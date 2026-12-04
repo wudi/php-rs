@@ -892,6 +892,25 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // an object with its own `get_properties` handler (SimpleXMLElement) hands
     // its table back as is, without the scope filtering
     if let Some(a) = crate::builtins::classes::object_properties_hook(vm, &o, false, true) {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if super::ev::has_object_properties(&o) {
+            let mut visible = ZArray::new();
+            for (key, value) in a.iter() {
+                let key = if let Key::Str(name) = &*key {
+                    if !vm.prop_name_accessible(o.ce(), name, scope.as_ref()) {
+                        continue;
+                    }
+                    let (_, plain) = crate::vm::objects::unmangle(name.as_bytes());
+                    Key::from_bytes(plain)
+                } else {
+                    key.clone()
+                };
+                if visible.get(&key).is_none() {
+                    visible.set(key, value.clone());
+                }
+            }
+            return Zval::arr(visible);
+        }
         return Zval::arr(a);
     }
     let mut out = ZArray::new();
@@ -913,9 +932,12 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // object with its own `get_properties` handler (SimpleXMLElement) keeps
     // handing its table back as is, without the scope filtering.
     if crate::builtins::classes::hooked_props(&o) {
-        let table = vm.hooked_object_props(&o, crate::vm::objects::HookedProps::ObjectVars);
-        for (k, v) in table.iter() {
-            let Key::Str(s) = &*k else { continue };
+        let table = vm.hooked_object_props(
+            &o,
+            crate::vm::objects::HookedProps::ObjectVars(scope.as_ref().map(|scope| scope.id)),
+        );
+        let entries = table.iter().filter_map(|(k, v)| {
+            let Key::Str(s) = &*k else { return None };
             // `zend_check_property_access` runs on the table's own key, then
             // `zend_unmangle_property_name_ex` names the result
             let (cls, plain) = crate::vm::objects::unmangle(s.as_bytes());
@@ -924,12 +946,15 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 Some(b"*") => crate::vm::objects::check_protected(&ce, scope.as_ref()),
                 Some(c) => scope.as_ref().is_some_and(|sc| sc.name.as_bytes() == c),
             };
-            if visible {
-                // `zend_hash_str_add_new`: the first writer wins
-                let key = ZStr::from_slice(plain);
-                if out.get(&Key::Str(key.clone())).is_none() {
-                    out.set(Key::Str(key), v.clone());
-                }
+            visible.then(|| (Key::Str(ZStr::from_slice(plain)), v.clone()))
+        });
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if super::ev::has_object_properties(&o) {
+            return Zval::arr(ZArray::from_property_buckets(entries));
+        }
+        for (key, value) in entries {
+            if out.get(&key).is_none() {
+                out.set(key, value);
             }
         }
         return Zval::arr(out);
@@ -1010,6 +1035,9 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `zend_get_properties_no_lazy_init` uses the std properties table, not
     // `get_properties_for` (which is what an array cast goes through), and
     // `zend_proptable_to_symtable` turns a numeric name into an int key.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    let props = super::ev::properties(vm, &o, false).unwrap_or_else(|| vm.object_props_no_init(&o));
+    #[cfg(not(all(unix, feature = "ext-ev")))]
     let props = vm.object_props_no_init(&o);
     let mut out = ZArray::with_capacity(props.len());
     for (k, v) in props.iter() {

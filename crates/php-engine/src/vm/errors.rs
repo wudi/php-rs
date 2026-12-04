@@ -102,8 +102,8 @@ fn clear_trace_args(o: &ZObj) {
 /// rethrows the in-flight exception render forever (bug70944).
 pub fn set_previous(ex: &ZObj, prev: &ZObj) {
     if ZObj::ptr_eq(ex, prev)
-        || prev.flags() & crate::object::oflags::GRACEFUL_EXIT != 0
-        || ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0
+        || prev.flags() & crate::object::oflags::EXIT_EXCEPTION != 0
+        || ex.flags() & crate::object::oflags::EXIT_EXCEPTION != 0
     {
         return;
     }
@@ -213,6 +213,16 @@ impl Vm<'_> {
 
     /// The same, at another level (`php_error_docref(NULL, E_DEPRECATED, ...)`).
     pub fn docref_message(&mut self, level: i64, func: &str, msg: &[u8]) {
+        self.docref_message_with_ref(level, func, None, msg)
+    }
+
+    pub(crate) fn docref_message_with_ref(
+        &mut self,
+        level: i64,
+        func: &str,
+        docref: Option<&str>,
+        msg: &[u8],
+    ) {
         let origin = format!("{func}()");
         let mut m = origin.clone().into_bytes();
         m.extend_from_slice(b": ");
@@ -224,7 +234,10 @@ impl Vm<'_> {
             .unwrap_or_default();
         if self.ini_on(b"html_errors") && !root.is_empty() {
             // "function.require_once" -> "function.require-once", lowercased
-            let docref = format!("function.{}", func.to_ascii_lowercase().replace('_', "-"));
+            let docref = docref.map_or_else(
+                || format!("function.{}", func.to_ascii_lowercase().replace('_', "-")),
+                str::to_owned,
+            );
             let ext = self
                 .ini
                 .get(b"docref_ext".as_slice())
@@ -554,12 +567,35 @@ impl Vm<'_> {
 
     /// Throw an exception object (`zend_throw_exception_internal`).
     pub fn throw(&mut self, ex: ZObj) {
+        if self.unwind_exit_pending() {
+            return;
+        }
         if let Some(prev) = self.exception.take()
             && !ZObj::ptr_eq(&prev, &ex)
         {
             set_previous(&ex, &prev);
         }
         self.exception = Some(ex);
+    }
+
+    pub(crate) fn throw_unwind_exit(&mut self) {
+        if self.exception.is_none() && !self.bailout {
+            // The internal unwind marker has no trace that could retain PHP arguments.
+            let exit = self.new_stdclass();
+            exit.set_flag(crate::object::oflags::UNWIND_EXIT);
+            self.exception = Some(exit);
+        }
+    }
+
+    pub(crate) fn unwind_exit_pending(&self) -> bool {
+        self.exception
+            .as_ref()
+            .is_some_and(|ex| ex.flags() & crate::object::oflags::UNWIND_EXIT != 0)
+    }
+
+    /// A PHP exit pending on the stack or a request stop from an internal handler.
+    pub fn is_exiting(&self) -> bool {
+        self.exiting || self.unwind_exit_pending()
     }
 
     /// A parameter error raised from an internal handler belongs to the call
@@ -1056,8 +1092,20 @@ impl Vm<'_> {
         if !f.is_user() {
             // `debug_backtrace_get_args` walks ZEND_CALL_NUM_ARGS — the count
             // actually passed — not the default-filled args array
-            for v in f.args.iter().take((f.num_args as usize).min(f.args.len())) {
-                a.push(v.deref());
+            let count = (f.num_args as usize).min(f.args.len());
+            for i in 0..count {
+                let argument = || f.args.at(i).deref();
+                #[cfg(all(unix, feature = "ext-ev"))]
+                let value = f
+                    .slots
+                    .get(i)
+                    .filter(|value| !value.is_undef())
+                    .map_or_else(argument, Zval::deref);
+                #[cfg(not(all(unix, feature = "ext-ev")))]
+                let value = argument();
+                // A named argument can leave an earlier slot undefined if
+                // validation throws before filling in the defaults.
+                a.push(if value.is_undef() { Zval::Null } else { value });
             }
             return a;
         }
@@ -1106,7 +1154,7 @@ impl Vm<'_> {
         }
         loop {
             // zend_is_unwind_exit: an exit skips the handler entirely
-            if ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 {
+            if ex.flags() & crate::object::oflags::EXIT_EXCEPTION != 0 {
                 return None;
             }
             if self.exception_handler.is_undef() {
@@ -1123,6 +1171,10 @@ impl Vm<'_> {
             let _ = self.call_value(&h, vec![Zval::Obj(ex.clone())]);
             self.exc_handler_call = false;
             match self.exception.take() {
+                Some(next) if next.flags() & crate::object::oflags::UNWIND_EXIT != 0 => {
+                    self.exiting = true;
+                    return None;
+                }
                 None => {
                     // Zend's restore step: the saved handler comes back only
                     // when the call left no handler installed
@@ -1149,6 +1201,10 @@ impl Vm<'_> {
         let Some(ex) = self.exception.take() else {
             return;
         };
+        if ex.flags() & crate::object::oflags::UNWIND_EXIT != 0 {
+            self.exiting = true;
+            return;
+        }
         if self.exiting && self.bailout {
             return;
         }

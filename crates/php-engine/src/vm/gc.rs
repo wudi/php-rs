@@ -613,8 +613,14 @@ fn children(graph: &Graph, k: Key) -> Vec<Key> {
                     }
                     return out;
                 }
-                for v in o.props.borrow().iter() {
-                    zval_key(graph, v, &mut out);
+                #[cfg(all(unix, feature = "ext-ev"))]
+                let hidden_data_slot = crate::builtins::ev::gc_hidden_data_slot(&o);
+                #[cfg(not(all(unix, feature = "ext-ev")))]
+                let hidden_data_slot: Option<usize> = None;
+                for (index, v) in o.props.borrow().iter().enumerate() {
+                    if hidden_data_slot != Some(index) {
+                        zval_key(graph, v, &mut out);
+                    }
                 }
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
                     d.for_each_entry(|_, value| zval_key(graph, value, &mut out));

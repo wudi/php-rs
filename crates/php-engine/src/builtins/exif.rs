@@ -9,12 +9,11 @@
 #![forbid(unsafe_code)]
 
 use crate::args::Arguments as CallArgs;
-use std::cell::RefMut;
 
 use super::string::php_sprintf;
 use super::{BuiltinFn, arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
-use crate::resource::{Stream, StreamData};
+use crate::resource::{Stream, StreamBorrow, StreamData};
 use crate::vm::Vm;
 use crate::vm::errors::E;
 use crate::zval::{ZStr, Zval};
@@ -1185,7 +1184,7 @@ struct Thumbnail {
 )]
 enum Src<'a> {
     Owned(Stream),
-    Borrowed(RefMut<'a, Stream>),
+    Borrowed(StreamBorrow<'a>),
 }
 
 impl std::ops::Deref for Src<'_> {

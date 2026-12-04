@@ -23,6 +23,13 @@ use crate::zval::{ZRef, ZStr, Zval};
 /// zend.max_allowed_stack_size).
 const MAX_FRAMES: usize = 50_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallableCheck {
+    Quiet,
+    Warn,
+    NativeMethod,
+}
+
 /// " ($name)" for an argument error, empty when the arg has no arg_info
 /// (never for the variadic tail, zend_execute_API.c:643).
 fn param_suffix(func: &Func, arg_num: usize) -> String {
@@ -255,19 +262,41 @@ impl Vm<'_> {
         v: &Zval,
         for_dynamic_call: bool,
     ) -> Option<Call> {
+        self.resolve_callable(fi, v, for_dynamic_call, false)
+    }
+
+    /// Resolve a callback invoked through Zend's `zend_call_method`. A
+    /// receiver supplies the called scope, otherwise the lookup class does.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    pub(crate) fn callable_to_method_call(&mut self, fi: usize, v: &Zval) -> Option<Call> {
+        // PECL checks callability before publishing the callback. This is
+        // where Zend reports relative-name deprecations, even on failure.
+        if !self.check_callable_at(v, None, fi, CallableCheck::NativeMethod)
+            || self.callable_registration_interrupted()
+        {
+            return None;
+        }
+        self.resolve_callable(fi, v, false, true)
+    }
+
+    fn resolve_callable(
+        &mut self,
+        fi: usize,
+        v: &Zval,
+        for_dynamic_call: bool,
+        use_lookup_scope: bool,
+    ) -> Option<Call> {
         match v {
             Zval::Str(s) => {
                 if let Some(p) = find_double_colon(s) {
                     let cname = ZStr::from_slice(&s[..p]);
                     let mname = &s[p + 2..];
-                    let Some(ce) = self.callable_class(&cname) else {
+                    let Some(ce) = self.callable_class_ex(&cname, use_lookup_scope) else {
                         self.lookup_class_or_error(&cname);
                         return None;
                     };
-                    let mut c = self.static_call_for(fi, &ce, mname, None)?;
-                    // self/parent/static callables keep the caller's late
-                    // static scope (`zend_is_callable_check_class`)
-                    self.forward_relative_scope(fi, &cname, &ce, &mut c);
+                    let c =
+                        self.resolve_named_callable(fi, &cname, &ce, mname, use_lookup_scope)?;
                     return self.finish_dynamic_static(for_dynamic_call, c);
                 }
                 match self.find_function(s) {
@@ -312,14 +341,9 @@ impl Vm<'_> {
                                 self.lookup_class_or_error(&cname);
                                 return None;
                             };
-                            self.error(
-                                crate::vm::E::DEPRECATED,
-                                format!(
-                                    "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                                    o.class_name().c_str(),
-                                    mname.to_string_lossy()
-                                ),
-                            );
+                            if !use_lookup_scope {
+                                self.warn_qualified_callable(o.ce(), &mname);
+                            }
                             let m2 = &mname[p + 2..];
                             return self.static_call_for(fi, &ce, m2, Some(o.clone()));
                         }
@@ -327,34 +351,40 @@ impl Vm<'_> {
                     }
                     Zval::Str(cname) => {
                         // "self"/"parent"/"static" resolve against this scope
-                        let Some(ce) = self.callable_class(&cname) else {
+                        let Some(ce) = self.callable_class_ex(&cname, use_lookup_scope) else {
                             self.lookup_class_or_error(&cname);
                             return None;
                         };
                         if let Some(p) = find_double_colon(&mname) {
                             // ["Class", "Parent::method"]: the member names
                             // its own class (`zend_is_callable_check_func`)
-                            let cname = ZStr::from_slice(&mname[..p]);
+                            let qualifier = ZStr::from_slice(&mname[..p]);
                             // the member is relative to the first array member
                             let Some(parent) =
-                                self.callable_class_in(&cname, true, Some(ce.clone()), fi)
+                                self.callable_class_in(&qualifier, true, Some(ce.clone()), fi)
                             else {
-                                self.lookup_class_or_error(&cname);
+                                self.lookup_class_or_error(&qualifier);
                                 return None;
                             };
-                            self.error(
-                                crate::vm::E::DEPRECATED,
-                                format!(
-                                    "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                                    ce.name.c_str(),
-                                    mname.to_string_lossy()
-                                ),
-                            );
+                            if use_lookup_scope && !ce.instance_of(&parent) {
+                                return None;
+                            }
+                            if !use_lookup_scope {
+                                self.warn_qualified_callable(&ce, &mname);
+                            }
                             let c = self.static_call_for(fi, &parent, &mname[p + 2..], None)?;
+                            if use_lookup_scope
+                                && c.this.is_some()
+                                && c.magic_name.is_none()
+                                && !self.callable_binds_this(fi, &cname, &ce)
+                                && !self.callable_binds_this(fi, &qualifier, &parent)
+                            {
+                                return None;
+                            }
                             return self.finish_dynamic_static(for_dynamic_call, c);
                         }
-                        let mut c = self.static_call_for(fi, &ce, &mname, None)?;
-                        self.forward_relative_scope(fi, &cname, &ce, &mut c);
+                        let c =
+                            self.resolve_named_callable(fi, &cname, &ce, &mname, use_lookup_scope)?;
                         self.finish_dynamic_static(for_dynamic_call, c)
                     }
                     _ => {
@@ -388,7 +418,7 @@ impl Vm<'_> {
             }
             Zval::Ref(r) => {
                 let v = r.get();
-                self.callable_to_call(fi, &v, for_dynamic_call)
+                self.resolve_callable(fi, &v, for_dynamic_call, use_lookup_scope)
             }
             other => {
                 self.plain_error(format!(
@@ -398,6 +428,47 @@ impl Vm<'_> {
                 None
             }
         }
+    }
+
+    fn resolve_named_callable(
+        &mut self,
+        fi: usize,
+        name: &ZStr,
+        ce: &Rc<ClassEntry>,
+        method: &[u8],
+        use_lookup_scope: bool,
+    ) -> Option<Call> {
+        let mut call = self.static_call_for(fi, ce, method, None)?;
+        if use_lookup_scope {
+            // zend_is_callable_check_class only binds an ambient instance
+            // to an explicit class name if the registering scope extends it.
+            if call.this.is_some()
+                && call.magic_name.is_none()
+                && !self.callable_binds_this(fi, name, ce)
+            {
+                return None;
+            }
+        } else {
+            self.forward_relative_scope(fi, name, ce, &mut call);
+        }
+        Some(call)
+    }
+
+    fn callable_binds_this(&self, fi: usize, name: &ZStr, lookup: &Rc<ClassEntry>) -> bool {
+        Self::is_relative_callable_class(name)
+            || self.scope_of(fi).is_some_and(|scope| {
+                scope.instance_of(lookup)
+                    && self.frames[fi]
+                        .this
+                        .as_ref()
+                        .is_some_and(|this| this.ce().instance_of(&scope))
+            })
+    }
+
+    fn is_relative_callable_class(name: &ZStr) -> bool {
+        name.eq_ignore_ascii_case(b"self")
+            || name.eq_ignore_ascii_case(b"parent")
+            || name.eq_ignore_ascii_case(b"static")
     }
 
     /// A dynamic `Class::method` or `['Class', 'method']` call never forwards
@@ -2139,6 +2210,14 @@ impl Vm<'_> {
         // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
         let bundled = self.bundled_function_semantics(func);
         let own_zpp = bundled && crate::builtins::zpp_skipped(func);
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let own_zpp = own_zpp || (!bundled && crate::builtins::ev::uses_native_parameters(func));
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let preserve_ev_scalars = !bundled
+            && func.scope.is_some_and(|scope| {
+                let class = crate::class::class_by_id(scope);
+                self.extensions.class_owner(class.lcname.as_bytes()) == Some("ev")
+            });
         // a stub `= UNKNOWN` default carries no arginfo `default_value`, so the
         // native ZPP's own ZEND_PARSE_PARAMETERS_START owns the arity
         let (min_args, max_args) = if bundled {
@@ -2326,8 +2405,16 @@ impl Vm<'_> {
                 (None, Some(d)) => d,
                 (None, None) => continue,
             };
+            #[cfg(all(unix, feature = "ext-ev"))]
+            let ev_path =
+                preserve_ev_scalars && i == 0 && crate::builtins::ev::has_path_argument(func);
+            #[cfg(not(all(unix, feature = "ext-ev")))]
+            let ev_path = false;
             // already the declared type: skip the coercion/error scaffolding
-            if over.is_none() && t.accepts_scalar(self.frames[idx].args.value_type(i).unwrap()) {
+            if !ev_path
+                && over.is_none()
+                && t.accepts_scalar(self.frames[idx].args.value_type(i).unwrap())
+            {
                 continue;
             }
             // the declared arginfo type, for the null deprecation message
@@ -2366,7 +2453,28 @@ impl Vm<'_> {
                         (&v, &nv),
                         (Zval::Obj(a), Zval::Obj(b)) if crate::object::ZObj::ptr_eq(a, b)
                     );
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    let preserve = preserve_ev_scalars
+                        && matches!(&nv, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_));
+                    let invalid_path =
+                        ev_path && matches!(&nv, Zval::Str(path) if path.as_bytes().contains(&0));
                     let old = self.frames[idx].args.replace(i, nv).unwrap().into_value();
+                    if invalid_path {
+                        // The exception trace sees the string produced by ZPP.
+                        drop(old);
+                        self.arg_value_error(i + 1, "must not contain any null bytes");
+                        return false;
+                    }
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    if preserve {
+                        let original = if old.is_ref() { old.deref() } else { old };
+                        // Zend's numeric and boolean ZPP writes to a C local.
+                        // Preserve the source value in this native frame's slots.
+                        let slots = &mut self.frames[idx].slots;
+                        slots.resize_undef(i + 1);
+                        slots[i] = original;
+                        continue;
+                    }
                     if same {
                         if let Zval::Obj(o) = old {
                             o.drop_borrow();
@@ -3056,6 +3164,22 @@ impl Vm<'_> {
         fi: usize,
         suppress: bool,
     ) -> bool {
+        let check = if suppress {
+            CallableCheck::Quiet
+        } else {
+            CallableCheck::Warn
+        };
+        self.check_callable_at(v, name_out, fi, check)
+    }
+
+    fn check_callable_at(
+        &mut self,
+        v: &Zval,
+        name_out: Option<&mut ZStr>,
+        fi: usize,
+        check: CallableCheck,
+    ) -> bool {
+        let suppress = check == CallableCheck::Quiet;
         let scope = self.scope_of(fi);
         let name = callable_name(v);
         if let Some(n) = name_out {
@@ -3068,6 +3192,11 @@ impl Vm<'_> {
                     let Some(ce) = self.callable_class_at(&cname, suppress, fi) else {
                         return false;
                     };
+                    if check == CallableCheck::NativeMethod
+                        && self.callable_registration_interrupted()
+                    {
+                        return false;
+                    }
                     return self.method_callable(&ce, &s[p + 2..], scope.as_ref(), None);
                 }
                 self.find_function(s).is_some()
@@ -3084,37 +3213,23 @@ impl Vm<'_> {
                 match t {
                     Zval::Obj(o) => {
                         let ce = o.ce().clone();
-                        self.obj_method_callable(&ce, &m, scope.as_ref(), &o, suppress, fi)
+                        self.obj_method_callable(&ce, &m, scope.as_ref(), &o, check, fi)
                     }
                     Zval::Str(c) => {
                         let Some(ce) = self.callable_class_at(&c, suppress, fi) else {
                             return false;
                         };
+                        if check == CallableCheck::NativeMethod
+                            && self.callable_registration_interrupted()
+                        {
+                            return false;
+                        }
                         match find_double_colon(&m) {
-                            Some(p) => {
-                                let cname = ZStr::from_slice(&m[..p]);
-                                if !suppress {
-                                    self.error(
-                                        crate::vm::E::DEPRECATED,
-                                        format!(
-                                            "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                                            ce.name.c_str(),
-                                            m.to_string_lossy()
-                                        ),
-                                    );
-                                }
-                                // the member names its own class, relative to
-                                // the first member (`ce_org` in Zend)
-                                match self.callable_class_in(&cname, true, Some(ce.clone()), fi) {
-                                    Some(parent) => self.method_callable(
-                                        &parent,
-                                        &m[p + 2..],
-                                        scope.as_ref(),
-                                        None,
-                                    ),
-                                    None => false,
-                                }
-                            }
+                            Some(p) => self
+                                .qualified_callable_class(&ce, &m, p, fi, check)
+                                .is_some_and(|parent| {
+                                    self.method_callable(&parent, &m[p + 2..], scope.as_ref(), None)
+                                }),
                             None => self.method_callable(&ce, &m, scope.as_ref(), None),
                         }
                     }
@@ -3135,10 +3250,14 @@ impl Vm<'_> {
             }
             Zval::Ref(r) => {
                 let v = r.get();
-                self.is_callable_at(&v, None, fi, suppress)
+                self.check_callable_at(&v, None, fi, check)
             }
             _ => false,
         }
+    }
+
+    fn callable_registration_interrupted(&self) -> bool {
+        self.exception.is_some() || self.bailout || self.exiting || self.abandoning
     }
 
     /// self/parent/static callables look the method up on the resolved class
@@ -3151,11 +3270,7 @@ impl Vm<'_> {
         lookup: &Rc<ClassEntry>,
         call: &mut Call,
     ) {
-        let rel = matches!(
-            name.as_bytes().to_ascii_lowercase().as_slice(),
-            b"self" | b"parent" | b"static"
-        );
-        if !rel {
+        if !Self::is_relative_callable_class(name) {
             return;
         }
         if let Some(cs) = self.frames[fi].called_scope.clone()
@@ -3163,12 +3278,6 @@ impl Vm<'_> {
         {
             call.called_scope = Some(cs);
         }
-    }
-
-    /// `zend_is_callable_check_class` for a class-name string: "self",
-    /// "parent" and "static" resolve against the calling scope (deprecated).
-    pub(crate) fn callable_class(&mut self, name: &ZStr) -> Option<Rc<ClassEntry>> {
-        self.callable_class_ex(name, false)
     }
 
     /// `suppress_deprecation` skips the E_DEPRECATED (ZPP's is_callable check
@@ -3234,31 +3343,58 @@ impl Vm<'_> {
         m: &ZStr,
         scope: Option<&Rc<ClassEntry>>,
         o: &ZObj,
-        suppress: bool,
+        check: CallableCheck,
         fi: usize,
     ) -> bool {
         let Some(p) = find_double_colon(m) else {
             return self.method_callable(ce, m, scope, Some(o));
         };
-        let cname = ZStr::from_slice(&m[..p]);
         let mname = &m[p + 2..];
-        if !suppress {
-            self.error(
-                crate::vm::E::DEPRECATED,
-                format!(
-                    "Callables of the form [\"{}\", \"{}\"] are deprecated",
-                    ce.name.c_str(),
-                    String::from_utf8_lossy(m)
-                ),
-            );
-        }
-        let Some(parent) = self.callable_class_in(&cname, true, Some(ce.clone()), fi) else {
+        let Some(parent) = self.qualified_callable_class(ce, m, p, fi, check) else {
             return false;
         };
         if !o.ce().instance_of(&parent) {
             return false;
         }
         self.method_callable(&parent, mname, scope, Some(o))
+    }
+
+    fn qualified_callable_class(
+        &mut self,
+        ce: &Rc<ClassEntry>,
+        method: &ZStr,
+        separator: usize,
+        fi: usize,
+        check: CallableCheck,
+    ) -> Option<Rc<ClassEntry>> {
+        if check == CallableCheck::Warn {
+            self.warn_qualified_callable(ce, method);
+        }
+        let name = ZStr::from_slice(&method[..separator]);
+        let parent = self.callable_class_in(&name, true, Some(ce.clone()), fi)?;
+        if check == CallableCheck::NativeMethod {
+            // zend_is_callable_check_func checks the class relationship
+            // before reporting the deprecated form, even if the method is missing.
+            if !ce.instance_of(&parent) {
+                return None;
+            }
+            self.warn_qualified_callable(ce, method);
+            if self.callable_registration_interrupted() {
+                return None;
+            }
+        }
+        Some(parent)
+    }
+
+    fn warn_qualified_callable(&mut self, ce: &ClassEntry, method: &ZStr) {
+        self.error(
+            crate::vm::E::DEPRECATED,
+            format!(
+                "Callables of the form [\"{}\", \"{}\"] are deprecated",
+                ce.name.c_str(),
+                method.to_string_lossy()
+            ),
+        );
     }
 
     fn method_callable(

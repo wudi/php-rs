@@ -935,6 +935,10 @@ fn parse_class_arg(vm: &mut Vm, args: &mut CallArgs, argno: usize, base: &str) -
 
 /// Objects whose `get_properties` handler is not the std one.
 fn overloaded_props(o: &ZObj) -> bool {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if super::ev::has_object_properties(o) {
+        return true;
+    }
     if super::spl_fixed::is_fixed(o) {
         return true;
     }
@@ -983,6 +987,9 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
                 file,
                 line,
             );
+            if vm.exception.is_some() || vm.bailout || vm.is_exiting() {
+                return;
+            }
             if is_spl_array(&src) {
                 if just_array {
                     ar_flags = with_data(&src, |d| d.flags).unwrap_or(0) & !SPL_ARRAY_INT_MASK;

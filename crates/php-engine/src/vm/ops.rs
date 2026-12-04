@@ -240,6 +240,7 @@ pub fn to_long(v: &Zval) -> i64 {
         Zval::Arr(a) => (!a.is_empty()) as i64,
         Zval::Obj(_) => 1,
         Zval::Resource(r) => r.id,
+        Zval::Indirect(property) => i64::from(property.type_info()),
         Zval::Ref(r) => to_long(&r.borrow()),
     }
 }
@@ -255,6 +256,7 @@ pub fn to_double(v: &Zval) -> f64 {
         Zval::Arr(a) => (!a.is_empty()) as i64 as f64,
         Zval::Obj(_) => 1.0,
         Zval::Resource(r) => r.id as f64,
+        Zval::Indirect(property) => f64::from(property.type_info()),
         Zval::Ref(r) => to_double(&r.borrow()),
     }
 }
@@ -270,7 +272,7 @@ fn skip_ws(s: &[u8]) -> &[u8] {
 /// `zend_is_true` without diagnostics.
 pub fn truthy(v: &Zval) -> bool {
     match v {
-        Zval::Undef | Zval::Null => false,
+        Zval::Undef | Zval::Null | Zval::Indirect(_) => false,
         Zval::Bool(b) => *b,
         Zval::Long(l) => *l != 0,
         Zval::Double(d) => *d != 0.0,
@@ -664,6 +666,9 @@ impl Vm<'_> {
             }
             Zval::Obj(o) => return self.object_to_string(o),
             Zval::Resource(r) => ZStr::from(format!("Resource id #{}", r.id)),
+            Zval::Indirect(property) => {
+                ZStr::from(format!("Resource id #{}", property.type_info()))
+            }
             Zval::Ref(r) => {
                 let v = r.get();
                 return self.to_zstr(&v);
@@ -738,6 +743,9 @@ impl Vm<'_> {
             Zval::Arr(_) => b"Array".to_vec(),
             Zval::Obj(o) => o.class_name().to_vec(),
             Zval::Resource(r) => format!("Resource id #{}", r.id).into_bytes(),
+            Zval::Indirect(property) => {
+                format!("Resource id #{}", property.type_info()).into_bytes()
+            }
             Zval::Ref(r) => self.zval_to_bytes_silent(&r.borrow()),
         }
     }
@@ -772,7 +780,7 @@ impl Vm<'_> {
                     Some(info.num)
                 }
             },
-            Zval::Arr(_) | Zval::Resource(_) => {
+            Zval::Arr(_) | Zval::Resource(_) | Zval::Indirect(_) => {
                 self.binop_error(op, a, b);
                 None
             }
@@ -843,7 +851,7 @@ impl Vm<'_> {
             },
             Zval::Undef | Zval::Null | Zval::Bool(false) => Some(0),
             Zval::Bool(true) => Some(1),
-            Zval::Arr(_) | Zval::Resource(_) => {
+            Zval::Arr(_) | Zval::Resource(_) | Zval::Indirect(_) => {
                 self.binop_error(op, a, b);
                 None
             }
@@ -1393,6 +1401,9 @@ impl Vm<'_> {
             if matches!(b, Arr(_)) {
                 return -1;
             }
+            if matches!(a, Indirect(_)) || matches!(b, Indirect(_)) {
+                return -1;
+            }
             let x = convert_scalar_to_number_silent(a);
             let y = convert_scalar_to_number_silent(b);
             return self.compare(&x, &y);
@@ -1428,6 +1439,7 @@ impl Vm<'_> {
             }
             (Arr(_), _) => 1,
             (_, Arr(_)) => -1,
+            (Indirect(_), _) | (_, Indirect(_)) => -1,
             _ => {
                 let x = convert_scalar_to_number_silent(a);
                 let y = convert_scalar_to_number_silent(b);
@@ -1474,7 +1486,7 @@ impl Vm<'_> {
         r
     }
 
-    fn compare_arrays_impl(&mut self, x: &ArrayHandle, y: &ArrayHandle) -> i32 {
+    pub(crate) fn compare_arrays_impl(&mut self, x: &ZArray, y: &ZArray) -> i32 {
         let d = x.len() as i64 - y.len() as i64;
         if d != 0 {
             return if d > 0 { 1 } else { -1 };
@@ -1506,6 +1518,13 @@ impl Vm<'_> {
         // property hashtables. That stack check reports "during comparison";
         // the object-handler wording is only for the declared-property walk.
         let via_properties_table = a.dyn_props.borrow().is_some() || b.dyn_props.borrow().is_some();
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let ev = crate::builtins::ev::comparison(a, b);
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let via_properties_table = via_properties_table
+            || ev
+                .as_ref()
+                .is_some_and(|properties| properties.materialized());
         if COMPARING.with(|c| c.borrow().len() >= MAX_COMPARISON_DEPTH) {
             if via_properties_table {
                 self.plain_error("Maximum call stack size reached during comparison");
@@ -1516,17 +1535,29 @@ impl Vm<'_> {
         }
         a.set_flag(crate::object::oflags::COMPARING);
         COMPARING.with(|c| c.borrow_mut().push(0));
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let r = match ev {
+            Some(comparison) => comparison.compare(self, a, b, via_properties_table),
+            None => self.compare_objects_props(a, b),
+        };
+        #[cfg(not(all(unix, feature = "ext-ev")))]
         let r = self.compare_objects_props(a, b);
         COMPARING.with(|c| c.borrow_mut().pop());
         a.clear_flag(crate::object::oflags::COMPARING);
         r
     }
 
-    fn compare_objects_props(&mut self, a: &crate::object::ZObj, b: &crate::object::ZObj) -> i32 {
+    pub(crate) fn compare_object_slots(
+        &mut self,
+        a: &crate::object::ZObj,
+        b: &crate::object::ZObj,
+        mut project: impl FnMut(usize) -> (Option<Zval>, Option<Zval>),
+    ) -> i32 {
         let n = a.props.borrow().len();
         for i in 0..n {
-            let p1 = a.props.borrow()[i].clone();
-            let p2 = b.props.borrow()[i].clone();
+            let (p1, p2) = project(i);
+            let p1 = p1.unwrap_or_else(|| a.props.borrow()[i].clone());
+            let p2 = p2.unwrap_or_else(|| b.props.borrow()[i].clone());
             match (p1.is_undef(), p2.is_undef()) {
                 (false, false) => {
                     let r = self.compare(&p1, &p2);
@@ -1537,6 +1568,14 @@ impl Vm<'_> {
                 (true, true) => {}
                 _ => return 1,
             }
+        }
+        0
+    }
+
+    fn compare_objects_props(&mut self, a: &crate::object::ZObj, b: &crate::object::ZObj) -> i32 {
+        let r = self.compare_object_slots(a, b, |_| (None, None));
+        if r != 0 {
+            return r;
         }
         // dynamic properties
         let da = a.dyn_props.borrow().as_ref().map(|d| (**d).clone());
@@ -1566,6 +1605,7 @@ impl Vm<'_> {
     /// `increment_function`; returns the new value.
     pub fn increment(&mut self, v: &Zval) -> Zval {
         match v {
+            Zval::Indirect(_) => v.clone(),
             Zval::Long(l) => match l.checked_add(1) {
                 Some(r) => Zval::Long(r),
                 None => Zval::Double(*l as f64 + 1.0),
@@ -1640,9 +1680,9 @@ impl Vm<'_> {
                 None => Zval::Double(*l as f64 - 1.0),
             },
             Zval::Double(d) => Zval::Double(d - 1.0),
-            Zval::Undef | Zval::Null => {
+            Zval::Undef | Zval::Null | Zval::Indirect(_) => {
                 self.warn("Decrement on type null has no effect, this will change in the next major version of PHP");
-                Zval::Null
+                if v.is_undef() { Zval::Null } else { v.clone() }
             }
             Zval::Bool(_) => {
                 self.warn("Decrement on type bool has no effect, this will change in the next major version of PHP");

@@ -378,7 +378,7 @@ impl Freeze {
             Zval::Double(v) => Value::Double(v.to_bits()),
             Zval::Str(v) => Value::Str(self.string(v)),
             Zval::Arr(v) => Value::Array(self.array(v)?),
-            Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) => return None,
+            Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) | Zval::Indirect(_) => return None,
         })
     }
     fn array(&mut self, a: &ArrayHandle) -> Option<Id> {

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use crate::array::ZArray;
 use crate::byte_buffer::ByteBuffer;
-use crate::object::ZObj;
+use crate::object::{WeakZObj, ZObj};
 use crate::read_pin::ReadPin;
 use crate::resource::Resource;
 
@@ -451,6 +451,42 @@ pub enum Zval {
     Obj(ZObj),
     Ref(ZRef),
     Resource(Rc<Resource>),
+    /// An indirect property bucket copied out of Zend's hooked iterator.
+    Indirect(Rc<IndirectProperty>),
+}
+
+/// Reads the type of the original property without retaining its object or
+/// accessing a detached slot. The iterator's value itself remains indirect.
+pub struct IndirectProperty {
+    object: WeakZObj,
+    slot: u32,
+    initial_type: u32,
+}
+
+impl IndirectProperty {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    pub(crate) fn value(object: &ZObj, slot: u32) -> Zval {
+        let initial_type = object.props.borrow()[slot as usize].zend_type_info();
+        let object = object.downgrade();
+        let _metadata = crate::mem::pause();
+        Zval::Indirect(Rc::new(Self {
+            object,
+            slot,
+            initial_type,
+        }))
+    }
+
+    pub(crate) fn type_info(&self) -> u32 {
+        let Some(object) = self.object.upgrade() else {
+            return self.initial_type;
+        };
+        let Ok(props) = object.props.try_borrow() else {
+            return self.initial_type;
+        };
+        props
+            .get(self.slot as usize)
+            .map_or(self.initial_type, Zval::zend_type_info)
+    }
 }
 
 /// `IS_*` type codes, for `zend_get_type_by_const` style dispatch.
@@ -466,9 +502,29 @@ pub enum Ty {
     Array,
     Object,
     Resource,
+    Indirect,
 }
 
 impl Zval {
+    /// Zend's zval type tag and flags. An indirect iterator value can expose
+    /// these bits through a cast without accessing the original slot address.
+    fn zend_type_info(&self) -> u32 {
+        match self {
+            Zval::Undef => 0,
+            Zval::Null => 1,
+            Zval::Bool(false) => 2,
+            Zval::Bool(true) => 3,
+            Zval::Long(_) => 4,
+            Zval::Double(_) => 5,
+            Zval::Str(s) => 6 | if s.is_interned() { 0 } else { 1 << 8 },
+            Zval::Arr(_) => 7 | (3 << 8),
+            Zval::Obj(_) => 8 | (3 << 8),
+            Zval::Resource(_) => 9 | (1 << 8),
+            Zval::Ref(_) => 10 | (3 << 8),
+            Zval::Indirect(_) => 12,
+        }
+    }
+
     #[inline]
     pub fn str(b: impl Into<ZStr>) -> Zval {
         Zval::Str(b.into())
@@ -525,6 +581,7 @@ impl Zval {
             Zval::Arr(_) => Ty::Array,
             Zval::Obj(_) => Ty::Object,
             Zval::Resource(_) => Ty::Resource,
+            Zval::Indirect(_) => Ty::Indirect,
             Zval::Ref(r) => r.borrow().ty(),
         }
     }
@@ -540,6 +597,7 @@ impl Zval {
             Zval::Arr(_) => "array",
             Zval::Obj(_) => "object",
             Zval::Resource(_) => "resource",
+            Zval::Indirect(_) => "callable",
             Zval::Ref(r) => r.borrow().type_name(),
         }
     }
@@ -574,6 +632,7 @@ impl Zval {
                 }
             }
             Zval::Ref(r) => r.borrow().gettype(),
+            Zval::Indirect(_) => "unknown type",
         }
     }
 
@@ -610,6 +669,7 @@ impl fmt::Debug for Zval {
             Zval::Obj(o) => write!(f, "object({})#{}", o.class_name().c_str(), o.handle()),
             Zval::Ref(r) => write!(f, "&{:?}", *r.borrow()),
             Zval::Resource(r) => write!(f, "resource({})", r.id),
+            Zval::Indirect(property) => write!(f, "indirect({})", property.type_info()),
         }
     }
 }

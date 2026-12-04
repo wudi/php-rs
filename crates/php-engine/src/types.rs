@@ -92,6 +92,7 @@ impl TypeDecl {
             Ty::Array => m & mask::ARRAY != 0,
             Ty::Object => m & mask::OBJECT != 0,
             Ty::Resource => m & mask::RESOURCE != 0,
+            Ty::Indirect => false,
         }
     }
 

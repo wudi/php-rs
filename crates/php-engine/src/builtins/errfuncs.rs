@@ -13,45 +13,19 @@ use crate::zval::{ZStr, Zval};
 
 /// `ZEND_FUNCTION(exit)`. `die` is the same function.
 pub(crate) fn exit_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if has_arg(a, 0) {
-        match &arg(a, 0) {
-            Zval::Long(l) => vm.exit_status = *l as i32,
-            Zval::Bool(b) => vm.exit_status = i32::from(*b),
-            Zval::Double(d) => {
-                // ZPP's "l" conversion warns before truncating
-                if d.fract() != 0.0 && d.is_finite() {
-                    let shown = vm
-                        .to_zstr(&Zval::Double(*d))
-                        .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
-                        .unwrap_or_default();
-                    vm.deprecated(format!(
-                        "Implicit conversion from float {shown} to int loses precision"
-                    ));
-                }
-                vm.exit_status = *d as i64 as i32
-            }
-            Zval::Str(s) => {
-                let s = s.clone();
-                vm.echo_bytes(&s);
-                if vm.exception.is_some() {
-                    return Zval::Null;
-                }
-            }
-            Zval::Null => {
-                vm.deprecated(
-                    "exit(): Passing null to parameter #1 ($status) of type string|int is deprecated",
-                );
-            }
-            other => {
-                vm.type_error(format!(
-                    "exit(): Argument #1 ($status) must be of type string|int, {} given",
-                    other.value_name()
-                ));
-                return Zval::Null;
+    if vm.exception.is_some() || vm.bailout || vm.is_exiting() {
+        return Zval::Null;
+    }
+    match arg(a, 0) {
+        Zval::Long(status) => vm.exit_status = status as i32,
+        Zval::Str(message) => {
+            if !message.is_empty() {
+                vm.echo_bytes(&message);
             }
         }
+        _ => return Zval::Null,
     }
-    vm.exiting = true;
+    vm.throw_unwind_exit();
     Zval::Null
 }
 

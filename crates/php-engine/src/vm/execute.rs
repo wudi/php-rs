@@ -703,7 +703,7 @@ impl Vm<'_> {
                 self.frames[fi].ip = tc.catch_op;
                 return true;
             } else if op_num < tc.finally_op {
-                if self.exiting {
+                if self.is_exiting() {
                     cur = i.checked_sub(1);
                     continue;
                 }
@@ -730,7 +730,7 @@ impl Vm<'_> {
                 if let Zval::Obj(prev) = pending {
                     match &self.exception {
                         // an unwinding graceful exit discards the pending exception
-                        Some(ex) if ex.flags() & crate::object::oflags::GRACEFUL_EXIT != 0 => {}
+                        Some(ex) if ex.flags() & crate::object::oflags::EXIT_EXCEPTION != 0 => {}
                         Some(ex) => {
                             let ex = ex.clone();
                             super::errors::set_previous(&ex, &prev);
@@ -1993,16 +1993,13 @@ impl Vm<'_> {
                 }
             }
             Exit => {
-                // `exit`/`die` share ZEND_FUNCTION(exit)'s argument handling,
-                // including the fractional-float deprecation (ZPP's "l").
+                // Older bytecode has a dedicated Exit opcode.
                 let args: Vec<Zval> = if op.op1.is_unused() {
                     Vec::new()
                 } else {
                     vec![self.rd(fi, op.op1)]
                 };
-                crate::builtins::errfuncs::exit_fn(self, &mut crate::args::Arguments::from(args));
-                // an output handler that throws aborts the exit
-                if self.exception.is_some() {}
+                self.call_value(&Zval::from("exit"), args);
             }
             BeginSilence => {
                 let old = self.error_reporting;
@@ -2218,7 +2215,7 @@ impl Vm<'_> {
             },
         );
         let Zval::Str(cname) = cname else { return };
-        let matches = ex.flags() & crate::object::oflags::GRACEFUL_EXIT == 0
+        let matches = ex.flags() & crate::object::oflags::EXIT_EXCEPTION == 0
             && match self.find_class_noload(&cname) {
                 Some(ce) => ex.ce().instance_of(&ce),
                 None => false,

@@ -25,6 +25,8 @@ const NO_CTORLESS: &[&[u8]] = &[
     b"curlmultihandle",
     b"dom\\htmldocument",
     b"dom\\xmldocument",
+    b"ev",
+    b"evloop",
     b"fiber",
     b"fibererror",
     b"generator",
@@ -2779,6 +2781,10 @@ fn rprop_get_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if super::ev::has_native_property(&o, name.as_bytes()) {
+        return vm.read_property(&o, &name, None, false);
+    }
     if p.is_virtual() {
         // with a get hook the raw read goes through the hook trampoline, which
         // cannot touch a virtual backing slot; without one it is write-only
@@ -2830,6 +2836,11 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if super::ev::has_native_property(&o, name.as_bytes()) {
+        vm.write_property_scoped(&o, &name, arg(args, 1), None, false);
+        return Zval::Null;
+    }
     if p.is_virtual() {
         // with a set hook the raw write goes through the hook trampoline, which
         // cannot touch a virtual backing slot; without one it is read-only
@@ -2862,7 +2873,13 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 /// `reflection_property_check_lazy_compatible`.
-fn lazy_compatible(vm: &mut Vm, p: Option<PropInfoRef>, name: &ZStr, method: &str) -> bool {
+fn lazy_compatible(
+    vm: &mut Vm,
+    p: Option<PropInfoRef>,
+    name: &ZStr,
+    method: &str,
+    _object: &ZObj,
+) -> bool {
     let ce = get_class(&this(vm));
     let Some(p) = p else {
         vm.throw_error(
@@ -2901,6 +2918,18 @@ fn lazy_compatible(vm: &mut Vm, p: Option<PropInfoRef>, name: &ZStr, method: &st
         );
         return false;
     }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if super::ev::has_object_properties(_object) {
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Can not use {} on internal class {}",
+                method,
+                _object.class_name().c_str()
+            ),
+        );
+        return false;
+    }
     true
 }
 fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2912,7 +2941,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let o = lazy::unwrap_instance(o);
     let eff = effective_prop(vm, &name, &o);
-    if !lazy_compatible(vm, eff.clone(), &name, M) {
+    if !lazy_compatible(vm, eff.clone(), &name, M, &o) {
         return Zval::Null;
     }
     let Some(p) = eff else { return Zval::Null };
@@ -2968,7 +2997,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let o = lazy::unwrap_instance(o);
     let eff = effective_prop(vm, &name, &o);
-    if !lazy_compatible(vm, eff.clone(), &name, M) {
+    if !lazy_compatible(vm, eff.clone(), &name, M, &o) {
         return Zval::Null;
     }
     let Some(p) = eff else { return Zval::Null };
@@ -3753,6 +3782,7 @@ fn zval_type_name(v: &Zval) -> &'static str {
         Zval::Obj(_) => "object",
         Zval::Resource(_) => "resource",
         Zval::Ref(_) => "reference",
+        Zval::Indirect(_) => "callable",
     }
 }
 /// `format_default_value`: `smart_str_append_zval` first, then the

@@ -671,9 +671,11 @@ pub(crate) fn read_body(
             return Err(());
         }
     }
-    // `file_get_contents` disables the read buffer on a stdio stream
-    // (file.c:416), so each php_stream_read goes straight to the ops
-    s.chunk_size = 1;
+    // Keep network streams buffered so reaching EOF dispatches the stream's
+    // completion notification. PHP disables buffering only for stdio here.
+    if !s.data.is_network() {
+        s.chunk_size = 1;
+    }
     const CHUNK_SIZE: u64 = 8192;
     let max = length.unwrap_or(u64::MAX);
     if max == 0 {
@@ -740,9 +742,10 @@ fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         0
     };
     let data_arg = arg(args, 1);
+    let stream_payload = data_arg.deref();
     // file.c:460: a resource payload must be a stream (TypeError before opening)
-    if let Zval::Resource(r) = data_arg.deref()
-        && !matches!(&*r.kind.borrow(), ResourceKind::Stream(_))
+    if let Zval::Resource(r) = &stream_payload
+        && r.borrow_stream().is_none()
     {
         vm.throw_error(
             "TypeError",
@@ -750,7 +753,6 @@ fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Bool(false);
     }
-    let from_stream = matches!(data_arg.deref(), Zval::Resource(_));
     #[cfg(target_os = "wasi")]
     if flags & 2 != 0 {
         vm.warn("file_put_contents(): Exclusive locks are unavailable on WASI");
@@ -775,11 +777,24 @@ fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
         // file.c:496 copies a stream payload to the end
-        if from_stream {
-            let Some(mut src) = stream_of(vm, &data_arg) else {
+        if let Zval::Resource(resource) = &stream_payload {
+            #[cfg(all(target_os = "linux", feature = "ext-ev"))]
+            let mut total = match super::streams::copy_ev_file_range(
+                vm,
+                resource,
+                super::streams::FileCopyTarget::Local(&mut s),
+                -1,
+            ) {
+                super::streams::FileCopy::Complete(total) => return Zval::Long(total),
+                super::streams::FileCopy::Buffered(total) => total,
+                super::streams::FileCopy::Failed => return Zval::Bool(false),
+            };
+            #[cfg(not(all(target_os = "linux", feature = "ext-ev")))]
+            let mut total = 0i64;
+            let Some(mut src) = resource.borrow_stream() else {
+                vm.arg_type_error(1, "must be an open stream resource");
                 return Zval::Bool(false);
             };
-            let mut total = 0i64;
             let mut failed = false;
             loop {
                 match src.read_some(8192, vm) {
@@ -1606,6 +1621,8 @@ fn zip_ops_stat(s: &Stream) -> Option<super::zip::ZipStat> {
 pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
     match &s.data {
         StreamData::File(f) => stat_file(f).ok(),
+        #[cfg(all(unix, feature = "ext-ev"))]
+        StreamData::EvFd { fd, .. } => ev_descriptor_stat(fd),
         StreamData::Memory { buf, spill, .. } => match spill {
             Some(f) => stat_file(f).ok(),
             None => Some(StatBuf {
@@ -1703,6 +1720,11 @@ fn fstat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Some(stat) => arr(stat.to_array()),
         None => Zval::Bool(false),
     }
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+fn ev_descriptor_stat(fd: &super::ev::fd::WatcherFd) -> Option<StatBuf> {
+    fd.file().and_then(|file| stat_file(&file)).ok()
 }
 
 pub(crate) fn stat_open_stream(vm: &mut Vm, s: &mut Stream) -> Option<StatBuf> {
@@ -3877,14 +3899,17 @@ fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         // ZEND_TRY_ASSIGN_REF_LONG(wouldblock, 0) before the lock attempt
         *r.0.val.borrow_mut() = Zval::Long(0);
     }
-    let f = match &s.data {
+    use std::os::fd::AsRawFd;
+    let fd = match &s.data {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        StreamData::EvFd { fd, .. } => fd.number(),
         #[cfg(feature = "ext-zlib")]
         StreamData::Gz(g) => {
             // the gzio ops forward LOCKING to the inner stream
             let StreamData::File(f) = &g.inner.data else {
                 return Zval::Bool(false);
             };
-            f
+            f.as_raw_fd()
         }
         _ => {
             let StreamData::File(f) = &s.data else {
@@ -3900,11 +3925,9 @@ fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 // every other ops lacks set_option LOCKING: NOTIMPL, a silent false
                 return Zval::Bool(false);
             };
-            f
+            f.as_raw_fd()
         }
     };
-    use std::os::fd::AsRawFd;
-    let fd = f.as_raw_fd();
     let mut lop = 0;
     if op & 1 != 0 {
         lop |= libc::LOCK_SH;
@@ -3935,18 +3958,37 @@ fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn fsync_common(vm: &mut Vm, args: &mut CallArgs, data: bool) -> Zval {
     let v = arg(args, 0);
-    let Some(s) = stream_of(vm, &v) else {
+    #[allow(unused_mut)]
+    let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    // only the plain wrapper answers SYNC_API; the zlib ops return NOTIMPL
-    let StreamData::File(f) = &s.data else {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if matches!(s.data, StreamData::EvFd { .. }) {
+        let (fd, unread, flushed, _initialize_stream_cast) = s.prepare_ev_sync(vm);
         drop(s);
-        let fname = vm.current_function_name();
-        vm.warn(format!("{fname}(): Can't fsync this stream!"));
-        return Zval::Bool(false);
-    };
+        #[cfg(target_os = "linux")]
+        if _initialize_stream_cast && let Zval::Resource(resource) = &v {
+            super::ev::fd::initialize_stream_cast(vm, resource);
+        }
+        if unread > 0 {
+            let fname = vm.current_function_name();
+            vm.warn(format!(
+                "{fname}(): {unread} bytes of buffered data lost during stream conversion!"
+            ));
+        }
+        return Zval::Bool(flushed && super::ev::fd::sync(fd, data));
+    }
+    // only the plain wrapper answers SYNC_API; the zlib ops return NOTIMPL
     use std::os::fd::AsRawFd;
-    let fd = f.as_raw_fd();
+    let fd = match &s.data {
+        StreamData::File(file) => file.as_raw_fd(),
+        _ => {
+            drop(s);
+            let fname = vm.current_function_name();
+            vm.warn(format!("{fname}(): Can't fsync this stream!"));
+            return Zval::Bool(false);
+        }
+    };
     let rc = unsafe {
         if data {
             // libc doesn't export fdatasync on every target; fsync covers it
@@ -3994,6 +4036,26 @@ fn set_buffer(vm: &mut Vm, args: &mut CallArgs, option: i64) -> Zval {
         };
         let ok = us.set_option(vm, option, value, arg2);
         return Zval::Long(if ok { 0 } else { -1 });
+    }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let StreamData::EvFd {
+        read_unbuffered,
+        stdio,
+        ..
+    } = &mut s.data
+    {
+        let size = crate::vm::ops::to_long(&arg(args, 1));
+        if option == 2 {
+            *read_unbuffered = size == 0;
+            return Zval::Long(0);
+        }
+        if let Some(stdio) = stdio.file_mut() {
+            return Zval::Long(if stdio.set_buffer(size as usize) {
+                0
+            } else {
+                -1
+            });
+        }
     }
     // READ_BUFFER is streams.c's fallback for every op that does not
     // implement it, so it always succeeds. WRITE_BUFFER needs a stdio FILE*
@@ -4071,7 +4133,7 @@ fn fscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // zend_fetch_resource2 with the File-Handle type name (file.c:945)
     if let Zval::Resource(r) = &v
-        && !matches!(&*r.kind.borrow(), ResourceKind::Stream(_))
+        && r.borrow_stream().is_none()
     {
         vm.throw_error(
             "TypeError",

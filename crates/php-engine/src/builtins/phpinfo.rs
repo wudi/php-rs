@@ -1741,6 +1741,12 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
             row(&["Module Version", module.version()]),
             row(&["LibYAML Version", "0.2.5"]),
         ],
+        #[cfg(all(unix, feature = "ext-ev"))]
+        "ev" => vec![
+            row(&["Ev support", "enabled"]),
+            row(&["Debug support", "disabled"]),
+            row(&["Version", module.version()]),
+        ],
         #[cfg(feature = "ext-parallel")]
         "parallel" => vec![
             row(&["parallel support", "enabled"]),

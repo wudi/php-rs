@@ -117,15 +117,19 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Func
     // T_EXIT, not T_STRING), so the stub cannot be parsed. The signature is
     // `string|int $status = 0`.
     if matches!(lcname, b"exit" | b"die") {
+        use crate::types::{TypeDecl, mask};
+
         let mut p = crate::func::ParamInfo::new("status");
+        p.ty = Some(TypeDecl::simple(mask::STRING | mask::LONG));
         p.default = Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(0)));
+        p.default_text = Some("0".to_owned());
         return FuncRef::new(Func {
             name: ZStr::from_slice(lcname),
             scope: None,
-            flags: acc::USER_ARG_INFO,
+            flags: 0,
             params: vec![p],
             required: 0,
-            ret_type: None,
+            ret_type: Some(TypeDecl::simple(mask::NEVER)),
             body: FuncBody::Builtin(handler),
             attrs: Vec::new(),
             doc: None,

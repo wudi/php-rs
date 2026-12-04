@@ -3115,20 +3115,6 @@ impl<'e> Compiler<'e> {
             return Ok(None);
         }
         match lc {
-            b"exit" | b"die" => {
-                // `exit($status)` / `die($status)`. A first-class `exit(...)`
-                // has no argument list and is compiled as a normal callable.
-                if args.len() > 1 {
-                    return Ok(None);
-                }
-                let v = if let Some(a) = args.first() {
-                    self.compile_expr(&a.value)?
-                } else {
-                    Operand::Unused
-                };
-                self.emit(Opcode::Exit, v, Operand::Unused, Operand::Unused);
-                Ok(Some(self.lit(Zval::Null)))
-            }
             b"func_get_args" if args.is_empty() => {
                 if self.cur_kind() == FnKind::Main {
                     return Ok(None);

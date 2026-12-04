@@ -128,11 +128,12 @@ fn setlocale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             Zval::Arr(_) | Zval::Null | Zval::Str(_) => true,
             Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => !strict,
             Zval::Obj(o) => !strict && o.ce().magic.tostring.is_some(),
-            Zval::Resource(_) | Zval::Undef => false,
+            Zval::Resource(_) | Zval::Undef | Zval::Indirect(_) => false,
             Zval::Ref(r) => {
                 let v = r.get();
                 matches!(v, Zval::Arr(_) | Zval::Null | Zval::Str(_))
-                    || (!strict && !matches!(v, Zval::Resource(_) | Zval::Undef))
+                    || (!strict
+                        && !matches!(v, Zval::Resource(_) | Zval::Undef | Zval::Indirect(_)))
             }
         };
         if !ok {

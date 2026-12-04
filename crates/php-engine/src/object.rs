@@ -57,6 +57,9 @@ pub mod oflags {
     pub const NATIVE_DTOR: u32 = 1 << 6;
     /// zend_create_graceful_exit(): unwinds through finally, never caught
     pub const GRACEFUL_EXIT: u32 = 1 << 7;
+    /// zend_create_unwind_exit(): unwinds local values, skipping catch and finally
+    pub const UNWIND_EXIT: u32 = 1 << 8;
+    pub const EXIT_EXCEPTION: u32 = GRACEFUL_EXIT | UNWIND_EXIT;
     /// freed by the cycle collector (IS_OBJ_FREE_CALLED)
     pub const FREE_CALLED: u32 = 1 << 9;
     /// `zobj->properties` has been built (`rebuild_object_properties`)
@@ -100,6 +103,11 @@ pub trait NativeData: Any {
     /// before invoking it, since the hook can borrow the object and run PHP.
     fn destructor(&self) -> Option<NativeDestructor> {
         None
+    }
+
+    /// Whether the native handler runs before the userland destructor.
+    fn destructor_before_user(&self) -> bool {
+        false
     }
 
     /// Zend's visible collection policy. A few upstream handlers deliberately
@@ -701,10 +709,12 @@ impl ZObj {
         }
     }
 
-    pub(crate) fn native_destructor(&self) -> Option<NativeDestructor> {
+    pub(crate) fn native_destructor(&self) -> Option<(NativeDestructor, bool)> {
         match &*self.0.extra.borrow() {
-            Extra::Generator(_) => Some(|vm, object| vm.generator_dtor(object)),
-            Extra::Native(data) => data.destructor(),
+            Extra::Generator(_) => Some((|vm, object| vm.generator_dtor(object), false)),
+            Extra::Native(data) => data
+                .destructor()
+                .map(|destructor| (destructor, data.destructor_before_user())),
             _ => None,
         }
     }

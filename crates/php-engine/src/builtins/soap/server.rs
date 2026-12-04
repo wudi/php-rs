@@ -928,15 +928,15 @@ fn handle_request(vm: &mut Vm, args: &mut CallArgs, object: ZObj) -> Zval {
         if crate::mem::overflow_pending() {
             return send_oom_fault(vm, &object, version, send_errors);
         }
+        if vm.is_exiting() {
+            return Zval::Null;
+        }
         if let Some(error) = vm.exception.take() {
             if let Some(fault) = response_fault(vm, version, error, send_errors) {
                 let response =
                     serialize_fault(vm, version, &fault, operation.as_ref(), &typemap, &[]);
                 send_fault(vm, &object, version, response);
             }
-            return Zval::Null;
-        }
-        if vm.exiting {
             return Zval::Null;
         }
         let Some((previous, previous_headers, previous_bindings, previous_stop)) =
@@ -1093,7 +1093,7 @@ fn handle_request(vm: &mut Vm, args: &mut CallArgs, object: ZObj) -> Zval {
             };
             vm.call_value(&callback, arguments)
         });
-        if !vm.exiting {
+        if !vm.is_exiting() {
             vm.ob_end(false);
         }
         let (headers, stop) = state(vm, &object, |state| {
@@ -1107,7 +1107,7 @@ fn handle_request(vm: &mut Vm, args: &mut CallArgs, object: ZObj) -> Zval {
         .unwrap_or_default();
         callback_headers.extend(headers);
         let headers = callback_headers;
-        if vm.exiting {
+        if vm.is_exiting() {
             return Zval::Null;
         }
         if crate::mem::overflow_pending() {
@@ -1206,7 +1206,7 @@ fn handle_request(vm: &mut Vm, args: &mut CallArgs, object: ZObj) -> Zval {
             }) {
                 Ok(response) => response,
                 Err(message) => {
-                    if vm.exiting {
+                    if vm.is_exiting() {
                         return Zval::Null;
                     }
                     let fault = if let Some(error) = vm.exception.take() {

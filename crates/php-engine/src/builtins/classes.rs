@@ -749,6 +749,10 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if super::parallel::deny_access(vm, o, "properties") {
         return Some(Zval::Undef);
     }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let Some(value) = super::ev::read_property(vm, o, _name.as_bytes()) {
+        return Some(value);
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -895,6 +899,10 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     if super::parallel::deny_access(vm, o, "properties") {
         return Some(None);
     }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let Some(value) = super::ev::write_property(vm, o, _name.as_bytes(), _v) {
+        return Some(value);
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -962,6 +970,10 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
 
 /// `spl_array_unset_property`: true when the store handled the unset.
 pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if super::ev::preserves_data_on_unset(o, name.as_bytes()) {
+        return true;
+    }
     if !o.ce().has_internal_handlers {
         return false;
     }
@@ -998,6 +1010,10 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
 /// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if super::ev::has_native_property(o, name.as_bytes()) {
+        return Some(true);
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -1036,6 +1052,10 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
 }
 
 pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) -> Option<bool> {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let Some(result) = super::ev::isset_property(vm, o, _name.as_bytes(), _empty) {
+        return Some(result);
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -1413,6 +1433,12 @@ pub fn object_properties_hook(
     for_debug: bool,
     purpose_object_vars: bool,
 ) -> Option<ZArray> {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if !(purpose_object_vars && hooked_props(o))
+        && let Some(properties) = super::ev::properties(vm, o, for_debug)
+    {
+        return Some(properties);
+    }
     // attributes_sensitive_parameter_value_get_properties_for returns NULL for
     // every purpose, so var_export, `(array)` and json_encode see no fields
     if o.ce().lcname.as_bytes() == b"sensitiveparametervalue" {

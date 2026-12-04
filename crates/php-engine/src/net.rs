@@ -221,6 +221,18 @@ pub fn err_text(code: i32) -> String {
 /// "host:port" or "[v6]:port".  On failure the string is the reference's
 /// `Failed to parse ...` text (empty when `get_err` is false).
 pub fn parse_host_port(s: &[u8], get_err: bool) -> Result<(Vec<u8>, u16), String> {
+    parse_host_port_inner(s, get_err, false)
+}
+
+pub(crate) fn parse_send_host_port(s: &[u8]) -> Result<(Vec<u8>, u16), String> {
+    parse_host_port_inner(s, false, true)
+}
+
+fn parse_host_port_inner(
+    s: &[u8],
+    get_err: bool,
+    allow_empty_port: bool,
+) -> Result<(Vec<u8>, u16), String> {
     if s.contains(&0) {
         return Err("The hostname must not contain null bytes".into());
     }
@@ -258,7 +270,12 @@ pub fn parse_host_port(s: &[u8], get_err: bool) -> Result<(Vec<u8>, u16), String
             String::new()
         });
     }
-    match s[..s.len() - 1].iter().position(|&c| c == b':') {
+    let host_end = if allow_empty_port {
+        s.len()
+    } else {
+        s.len() - 1
+    };
+    match s[..host_end].iter().position(|&c| c == b':') {
         Some(c) => Ok((s[..c].to_vec(), port(&s[c + 1..])?)),
         None if get_err => Err(format!(
             "Failed to parse address \"{}\"",
@@ -489,15 +506,24 @@ pub fn check_liveness(sock: &Sock) -> bool {
 
 /// `poll(2)` the fd.  `None` timeout waits forever — that is PHP's `tv_sec ==
 /// -1`, not "no wait".  Returns whether it became ready.
-#[allow(unsafe_code, reason = "poll the OS descriptor")]
 pub fn poll_ready(
     fd: std::os::unix::io::RawFd,
     write: bool,
     timeout: Option<std::time::Duration>,
 ) -> io::Result<bool> {
+    let events = if write { libc::POLLOUT } else { libc::POLLIN };
+    poll_for(fd, events, timeout)
+}
+
+#[allow(unsafe_code, reason = "poll the OS descriptor")]
+fn poll_for(
+    fd: std::os::unix::io::RawFd,
+    events: libc::c_short,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
-        events: if write { libc::POLLOUT } else { libc::POLLIN },
+        events,
         revents: 0,
     };
     let ms = match timeout {
@@ -515,6 +541,54 @@ pub fn poll_ready(
         }
         return Ok(n > 0);
     }
+}
+
+#[allow(
+    unsafe_code,
+    reason = "read the kernel send or receive timeout for a nonblocking descriptor"
+)]
+fn socket_timeout(
+    fd: std::os::unix::io::RawFd,
+    option: libc::c_int,
+) -> Option<std::time::Duration> {
+    let mut timeout: libc::timeval = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&timeout) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            std::ptr::from_mut(&mut timeout).cast(),
+            &mut len,
+        )
+    };
+    if result != 0 || (timeout.tv_sec == 0 && timeout.tv_usec == 0) {
+        return None;
+    }
+    let secs = u64::try_from(timeout.tv_sec).ok()?;
+    let micros = u64::try_from(timeout.tv_usec).ok()?;
+    Some(std::time::Duration::from_secs(secs) + std::time::Duration::from_micros(micros))
+}
+
+/// The transport uses the OS timeout instead of the PHP stream timeout.
+/// Start the deadline on the first wait and keep it across wakeups.
+fn wait_for_socket(
+    fd: std::os::unix::io::RawFd,
+    events: libc::c_short,
+    timeout_option: libc::c_int,
+    deadline: &std::cell::OnceCell<Option<std::time::Instant>>,
+) -> io::Result<bool> {
+    let deadline = deadline.get_or_init(|| {
+        socket_timeout(fd, timeout_option)
+            .and_then(|timeout| std::time::Instant::now().checked_add(timeout))
+    });
+    let wait = deadline.map(|end| {
+        let remaining = end.saturating_duration_since(std::time::Instant::now());
+        std::time::Duration::from_millis(
+            remaining.as_micros().div_ceil(1000).min(u64::MAX as u128) as u64
+        )
+    });
+    poll_for(fd, events, wait)
 }
 
 // ---------------------------------------------------------------------------
@@ -619,19 +693,10 @@ pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, Stri
     })
 }
 
-/// Unix addresses use the same storage size as the stream send target.
-#[repr(C)]
-struct UnixSocketAddress {
-    address: libc::sockaddr_un,
-    padding: [u8; std::mem::size_of::<libc::sockaddr_storage>()
-        - std::mem::size_of::<libc::sockaddr_un>()],
-}
-
 /// Keep the C address in its aligned structure until the socket call.
 enum SocketAddress {
     V4(libc::sockaddr_in),
     V6(libc::sockaddr_in6),
-    Unix(UnixSocketAddress, libc::socklen_t),
 }
 
 impl SocketAddress {
@@ -663,7 +728,6 @@ impl SocketAddress {
                 std::ptr::from_ref(addr).cast(),
                 std::mem::size_of_val(addr) as _,
             ),
-            Self::Unix(addr, len) => (std::ptr::from_ref(addr).cast(), *len),
         }
     }
 }
@@ -1040,6 +1104,53 @@ pub fn sockaddr_text(a: &SocketAddr) -> Vec<u8> {
     }
 }
 
+#[allow(unsafe_code, reason = "decode the aligned storage written by recvfrom")]
+fn recv_address_text(address: &libc::sockaddr_storage, len: libc::socklen_t) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let raw = std::ptr::from_ref(address);
+    match libc::c_int::from(address.ss_family) {
+        libc::AF_INET => {
+            let address = unsafe { &*raw.cast::<libc::sockaddr_in>() };
+            let ip = std::net::Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+            Some(sockaddr_text(&SocketAddr::from((
+                ip,
+                u16::from_be(address.sin_port),
+            ))))
+        }
+        libc::AF_INET6 => {
+            let address = unsafe { &*raw.cast::<libc::sockaddr_in6>() };
+            let ip = std::net::Ipv6Addr::from(address.sin6_addr.s6_addr);
+            Some(sockaddr_text(&SocketAddr::from((
+                ip,
+                u16::from_be(address.sin6_port),
+            ))))
+        }
+        libc::AF_UNIX => {
+            let address = unsafe { &*raw.cast::<libc::sockaddr_un>() };
+            let path_len =
+                (len as usize).saturating_sub(std::mem::offset_of!(libc::sockaddr_un, sun_path));
+            let path = &address.sun_path[..path_len.min(address.sun_path.len())];
+            let path_end = if path.first() == Some(&0) {
+                // Linux abstract names retain their leading and embedded NUL bytes.
+                path.len()
+            } else {
+                path.iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(path.len())
+            };
+            Some(
+                path[..path_end]
+                    .iter()
+                    .map(|byte| byte.to_ne_bytes()[0])
+                    .collect(),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn path_of(a: tokio::net::unix::SocketAddr) -> Option<Vec<u8>> {
     use std::os::unix::ffi::OsStrExt;
     a.as_pathname().map(|p| p.as_os_str().as_bytes().to_vec())
@@ -1082,6 +1193,10 @@ pub struct NetSocket {
     pub sock: Sock,
     /// `sock->is_blocked`
     pub blocked: bool,
+    /// A plain descriptor stream can change the OS blocking mode without
+    /// changing xp_socket.c's cached `is_blocked` for this socket stream.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    pub(crate) ev_fd_blocked: Option<bool>,
     /// `sock->timeout`; `None` is the C `tv_sec == -1` (never time out)
     pub timeout: Option<std::time::Duration>,
     /// `sock->timeout_event`
@@ -1173,10 +1288,20 @@ impl NetSocket {
         }
         self.eof
     }
+    pub(crate) fn set_stream_blocking(&mut self, block: bool) {
+        self.blocked = block;
+        #[cfg(all(unix, feature = "ext-ev"))]
+        {
+            self.ev_fd_blocked = None;
+        }
+    }
+
     pub fn new(sock: Sock) -> NetSocket {
         NetSocket {
             sock,
             blocked: true,
+            #[cfg(all(unix, feature = "ext-ev"))]
+            ev_fd_blocked: None,
             timeout: Some(std::time::Duration::from_secs(
                 DEFAULT_SOCKET_TIMEOUT as u64,
             )),
@@ -1308,105 +1433,99 @@ impl NetSocket {
         }
     }
 
-    /// `stream_socket_sendto` with an explicit address: `sock_sendto`
-    /// (xp_socket.c:275) is a bare `sendto`/`send`.  Our fds are non-blocking,
-    /// so a blocking stream polls for writability and retries like
-    /// `php_sockop_write`; a non-blocking one returns the transient errno.
+    /// `sock_sendto` sends through the transport without writing to the stream buffer.
     #[allow(unsafe_code, reason = "send a byte slice through the OS socket ABI")]
-    pub fn send_to(&mut self, data: &[u8], addr: &[u8]) -> Result<usize, i32> {
-        let (host, port) = parse_host_port(addr, false).map_err(|_| libc::EINVAL)?;
-        let fd = self.sock.fd();
-        // Some(_) is the sendto(2) target; None means a connected send(2)
-        let target = match &mut self.sock {
-            Sock::Udp(_) => {
-                let a = resolve(&host, port)
-                    .into_iter()
-                    .next()
-                    .ok_or(libc::EHOSTUNREACH)?;
-                Some(SocketAddress::ip(&a))
-            }
-            Sock::UnixDgram(_) => {
-                let base = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-                if host.len() > std::mem::size_of::<UnixSocketAddress>() - base {
-                    return Err(libc::EINVAL);
-                }
-                let (address, len) = crate::builtins::sockext::sockaddr_un(&host);
-                Some(SocketAddress::Unix(
-                    UnixSocketAddress {
-                        address,
-                        padding: [0; _],
-                    },
-                    len,
-                ))
-            }
-            Sock::None | Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => return Err(libc::EBADF),
-            #[cfg(feature = "native-openssl")]
-            Sock::Tls(s) => {
-                return std::io::Write::write(s, data).map_err(io_code);
-            }
-            Sock::Tcp(_) | Sock::Unix(_) => None,
-        };
-        let timeout = self.op_timeout();
-        self.timed_out = false;
+    pub fn send_to(&self, data: &[u8], oob: bool, target: Option<SocketAddr>) -> io::Result<usize> {
+        let fd = self.raw_fd();
+        let target = target.as_ref().map(SocketAddress::ip);
+        let mut flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+        if oob {
+            flags |= libc::MSG_OOB;
+        }
+        let deadline = std::cell::OnceCell::new();
         loop {
             let rc = unsafe {
                 match &target {
                     Some(address) => {
                         let (address, len) = address.raw_parts();
-                        libc::sendto(fd, data.as_ptr().cast(), data.len(), 0, address, len)
+                        libc::sendto(fd, data.as_ptr().cast(), data.len(), flags, address, len)
                     }
-                    None => libc::send(fd, data.as_ptr().cast(), data.len(), 0),
+                    None => libc::send(fd, data.as_ptr().cast(), data.len(), flags),
                 }
             };
             if rc >= 0 {
                 return Ok(rc as usize);
             }
-            let code = io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            // EWOULDBLOCK is EAGAIN on every platform we build for
-            if !self.blocked || !matches!(code, libc::EAGAIN | libc::EINTR) {
-                return Err(code);
+            let error = io::Error::last_os_error();
+            if !self.blocked || !is_would_block(&error) {
+                return Err(error);
             }
-            match poll_ready(fd, true, timeout) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.timed_out = true;
-                    return Err(libc::EAGAIN);
-                }
-                Err(e) => return Err(io_code(e)),
+            if !wait_for_socket(fd, libc::POLLOUT, libc::SO_SNDTIMEO, &deadline)? {
+                return Err(error);
             }
         }
     }
 
-    /// `stream_socket_recvfrom`: the bytes plus the sender's text address.
-    /// `flags` carries STREAM_PEEK/STREAM_OOB, which are `MSG_*` on the wire.
-    pub fn recv_from(&mut self, n: usize, _flags: i64) -> Result<(Vec<u8>, Option<Vec<u8>>), i32> {
-        let timeout = self.op_timeout();
-        self.timed_out = false;
-        let mut buf = vec![0u8; n.max(1)];
-        let r = match &mut self.sock {
-            Sock::Udp(s) => timed(timeout, s.recv_from(&mut buf)).map(|(k, a)| {
-                buf.truncate(k);
-                (buf, Some(sockaddr_text(&a)))
-            }),
-            Sock::UnixDgram(s) => timed(timeout, s.recv_from(&mut buf)).map(|(k, a)| {
-                buf.truncate(k);
-                (buf, path_of(a))
-            }),
-            _ => {
-                // connected streams ignore the address entirely
-                return self.read(n).map(|b| (b, None));
-            }
+    /// The transport receive bypasses stream buffers and their timeout bookkeeping.
+    #[allow(
+        unsafe_code,
+        reason = "receive bytes and an optional address through the OS socket ABI"
+    )]
+    pub fn recv_from(
+        &self,
+        n: usize,
+        flags: i64,
+        want_address: bool,
+    ) -> io::Result<(Vec<u8>, Option<Vec<u8>>)> {
+        const STREAM_OOB: i64 = 1;
+        const STREAM_PEEK: i64 = 2;
+
+        let fd = self.raw_fd();
+        let mut recv_flags = libc::MSG_DONTWAIT;
+        let events = if flags & STREAM_OOB != 0 {
+            recv_flags |= libc::MSG_OOB;
+            libc::POLLPRI
+        } else {
+            libc::POLLIN
         };
-        match r {
-            Ok(x) => Ok(x),
-            Err(e) if is_would_block(&e) => Err(0),
-            Err(e) if e.raw_os_error() == Some(libc::ETIMEDOUT) => {
-                self.timed_out = true;
-                Err(0)
+        if flags & STREAM_PEEK != 0 {
+            recv_flags |= libc::MSG_PEEK;
+        }
+        let mut buf = vec![0; n];
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let deadline = std::cell::OnceCell::new();
+        loop {
+            let mut len = std::mem::size_of_val(&address) as libc::socklen_t;
+            let count = unsafe {
+                if want_address {
+                    libc::recvfrom(
+                        fd,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        recv_flags,
+                        std::ptr::from_mut(&mut address).cast(),
+                        &mut len,
+                    )
+                } else {
+                    libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), recv_flags)
+                }
+            };
+            if count >= 0 {
+                buf.truncate(count as usize);
+                let peer = if want_address {
+                    recv_address_text(&address, len)
+                } else {
+                    None
+                };
+                return Ok((buf, peer));
             }
-            Err(_) => Err(0),
+            let error = io::Error::last_os_error();
+            if !self.blocked || !is_would_block(&error) {
+                return Err(error);
+            }
+            if !wait_for_socket(fd, events, libc::SO_RCVTIMEO, &deadline)? {
+                return Err(error);
+            }
         }
     }
 

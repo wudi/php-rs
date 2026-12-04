@@ -190,6 +190,7 @@ pub struct Frame {
     pub func: FuncRef,
     pub oa: Option<OpArrayRef>,
     pub ip: u32,
+    /// User opcode slots, or original ZPP scalar values for an Ev native frame.
     pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
@@ -3154,6 +3155,9 @@ impl Vm<'_> {
         let fatal = self.bailout;
         self.bailout = false;
         self.exiting = false;
+        if self.unwind_exit_pending() {
+            self.exception = None;
+        }
         // php_request_shutdown: EG(delayed_oom).state = NONE, so shutdown
         // callbacks start with a clean OOM state
         self.delayed_oom = None;
@@ -3239,7 +3243,10 @@ impl Vm<'_> {
                 None => crate::builtins::streams::close_stream(self, &r, true),
             }
             bailed |= self.bailout;
-            exited |= self.exiting;
+            exited |= self.is_exiting();
+            if self.unwind_exit_pending() {
+                self.exception = None;
+            }
         }
         self.bailout = had || bailed;
         self.exiting = had_exiting || exited;
@@ -3463,14 +3470,7 @@ impl Vm<'_> {
                 crate::builtins::exec::close_process(self, p);
                 continue;
             }
-            let r = std::rc::Rc::new(crate::resource::Resource {
-                id,
-                kind: std::cell::RefCell::new(kind),
-                nested_eof: std::cell::Cell::new(false),
-                pending_close: std::cell::Cell::new(false),
-                no_fclose: std::cell::Cell::new(false),
-                no_filter_remove: std::cell::Cell::new(0),
-            });
+            let r = std::rc::Rc::new(crate::resource::Resource::new(id, kind));
             crate::builtins::streams::close_stream(self, &r, true);
         }
         had
@@ -3509,10 +3509,13 @@ impl Vm<'_> {
         if self.abandoning {
             return;
         }
+        if let Some((destructor, true)) = o.native_destructor() {
+            destructor(self, o);
+        }
         if let Some(dtor) = o.ce().magic.dtor.clone() {
             self.call_destructor(o, &dtor);
         }
-        if let Some(destructor) = o.native_destructor() {
+        if let Some((destructor, false)) = o.native_destructor() {
             destructor(self, o);
         }
     }

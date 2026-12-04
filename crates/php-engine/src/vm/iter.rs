@@ -42,6 +42,10 @@ pub struct PropKey {
     pub info: Option<crate::class::PropInfoRef>,
 }
 
+#[cfg(all(unix, feature = "ext-ev"))]
+#[derive(Clone)]
+pub struct EvForeachCursor(crate::builtins::ev::PropertyWalk);
+
 #[derive(Clone)]
 pub enum FeIter {
     /// by-value over an array snapshot
@@ -69,7 +73,7 @@ pub enum FeIter {
         /// changes identity, seeding from that table's internal pointer.
         bound: usize,
     },
-    /// plain object properties (by value or by reference)
+    /// Object properties (by value or by reference)
     Props {
         obj: ZObj,
         /// (table key, iteration key, declaring property if the entry came
@@ -80,12 +84,16 @@ pub enum FeIter {
         /// Zend's `FE_FETCH_RW` warns on the next fetch when the result no
         /// longer holds an array or object; by-value `FE_FETCH_R` does not.
         checked: bool,
-        /// FE_RESET_RW's result holds the CV's reference; `FE_FETCH_RW`
-        /// dereferences it again, so the body may replace the object
+        /// For ordinary property tables, FE_RESET_RW's result holds the CV's
+        /// reference, so FE_FETCH_RW can follow reassignment in the body.
         tracked: Option<ZRef>,
         /// the object the entries were built from (the proxy, not the real
         /// instance); weak so it does not outlive the loop's own reference
         src: crate::object::WeakZObj,
+        /// Property hooks use a Zend iterator wrapper that owns its object.
+        handle: Option<IterHandle>,
+        #[cfg(all(unix, feature = "ext-ev"))]
+        ev_walk: Option<EvForeachCursor>,
     },
     /// SplDoublyLinkedList's native iterator (own cursor)
     Dll {
@@ -590,10 +598,11 @@ impl Vm<'_> {
                 } else {
                     o
                 };
-                // FE_RESET_RW makes the CV itself a reference
-                // (zend_vm_def.h:7006-7011): FE_FETCH_RW dereferences it again,
-                // so a body assignment to the variable switches the object
-                let tracked = if by_ref {
+                let hooked = crate::builtins::classes::hooked_props(&o);
+                let handle = hooked.then(IterHandle::take);
+                // FE_RESET_RW tracks the source variable for ordinary property
+                // tables. zend_hooked_object_get_iterator binds to the object.
+                let tracked = if by_ref && !hooked {
                     match (r, op.op1) {
                         (Some(r), _) => Some(r),
                         (None, Operand::Cv(i)) => {
@@ -610,12 +619,17 @@ impl Vm<'_> {
                 // `zend_hooked_object_get_iterator`: a class with hooked
                 // properties iterates `zho_build_properties_ex(true, ...)`,
                 // whose keys are the *declared table's* mangled names
-                let keys = if crate::builtins::classes::hooked_props(&o) {
+                let keys = if hooked {
                     self.hooked_iter_prop_names(&o, scope.as_ref())
                 } else {
                     self.visible_prop_names(&o, scope.as_ref())
                 };
-                if keys.is_empty() {
+                #[cfg(all(unix, feature = "ext-ev"))]
+                let ev_walk = self.start_ev_property_walk(&o, hooked);
+                let empty = keys.is_empty();
+                #[cfg(all(unix, feature = "ext-ev"))]
+                let empty = empty && ev_walk.is_none();
+                if empty {
                     self.frames[fi].ip = op.jmp;
                     return;
                 }
@@ -630,6 +644,9 @@ impl Vm<'_> {
                         checked: false,
                         tracked,
                         src: src.downgrade(),
+                        handle,
+                        #[cfg(all(unix, feature = "ext-ev"))]
+                        ev_walk,
                     },
                 );
             }
@@ -644,6 +661,19 @@ impl Vm<'_> {
                 self.frames[fi].ip = op.jmp;
             }
         }
+    }
+
+    #[cfg(all(unix, feature = "ext-ev"))]
+    fn start_ev_property_walk(&mut self, object: &ZObj, hooked: bool) -> Option<EvForeachCursor> {
+        let native = crate::builtins::ev::iteration_properties(self, object, false)?;
+        let slots = crate::builtins::ev::observe_property_walk(object)?;
+        if hooked {
+            let properties = self.object_std_props_with(object, false, Some(&native));
+            slots
+                .borrow_mut()
+                .start_hooked(object, &native, &properties);
+        }
+        Some(EvForeachCursor(slots))
     }
 
     /// Names of the properties visible from `scope`, in property-table order.
@@ -663,11 +693,17 @@ impl Vm<'_> {
         // iteration sees: it shadows the declared slots, whose live values
         // may have changed since (and gains no entry for a later init).
         let frozen = o.flags() & crate::object::oflags::PROPS_FROZEN != 0;
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let preserve_native = crate::builtins::ev::has_live_properties(o);
         let props = o.props.borrow();
         for info in ce.slots.iter().filter(|_| !frozen) {
-            // a hooked property is in the iteration table even with no value:
-            // `zho_build_properties_ex` asks for `force_ptr`
-            if props[info.slot as usize].is_undef() && !info.has_hooks() {
+            let defined = !props[info.slot as usize].is_undef();
+            #[cfg(all(unix, feature = "ext-ev"))]
+            let defined = defined
+                || preserve_native
+                    && info.flags & crate::func::acc::PUBLIC != 0
+                    && crate::builtins::ev::has_native_property(o, info.name.as_bytes());
+            if !defined {
                 continue;
             }
             let mangled = crate::vm::objects::mangle_prop_name(info);
@@ -948,6 +984,9 @@ impl Vm<'_> {
                 checked: _,
                 tracked,
                 src,
+                handle,
+                #[cfg(all(unix, feature = "ext-ev"))]
+                ev_walk,
             } => {
                 // FE_FETCH_RW reads the CV's reference again: a body
                 // assignment to it switches the iterated object (and
@@ -971,42 +1010,150 @@ impl Vm<'_> {
                         };
                         *obj = cur;
                         let scope = self.scope_of(fi);
-                        *keys = if crate::builtins::classes::hooked_props(obj) {
-                            self.hooked_iter_prop_names(obj, scope.as_ref())
-                        } else {
-                            self.visible_prop_names(obj, scope.as_ref())
-                        };
+                        *keys = self.visible_prop_names(obj, scope.as_ref());
+                        #[cfg(all(unix, feature = "ext-ev"))]
+                        {
+                            *ev_walk = self.start_ev_property_walk(obj, false);
+                        }
                         *pos = 0;
                     }
                 }
                 let scope = self.scope_of(fi);
-                let hooked = crate::builtins::classes::hooked_props(obj);
+                let hooked = handle.is_some();
+                // Zend retrieves the native table again on every fetch,
+                // including the final fetch at the end of the loop.
+                #[cfg(all(unix, feature = "ext-ev"))]
+                let native = if hooked {
+                    None
+                } else {
+                    crate::builtins::ev::iteration_properties(self, obj, *by_ref)
+                };
+                #[cfg(all(unix, feature = "ext-ev"))]
+                let ev_table = ev_walk.as_ref().and_then(|walk| {
+                    let overlay = if hooked {
+                        crate::builtins::ev::cached_properties(obj)
+                    } else {
+                        native.clone()
+                    }?;
+                    Some((walk, self.object_std_props_with(obj, false, Some(&overlay))))
+                });
                 loop {
-                    if *pos >= keys.len() {
-                        // Zend iterates the live property table: properties
-                        // added by the body are visited after the ones present
-                        // at FE_RESET
-                        let lives = if hooked {
-                            self.hooked_iter_dynamic_names(obj)
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    let ev_entry = if let Some((walk, table)) = &ev_table
+                        && (!hooked || *pos >= keys.len())
+                    {
+                        let key = if hooked {
+                            walk.0.borrow_mut().next_hooked_slot(table)?
                         } else {
-                            self.visible_prop_names(obj, scope.as_ref())
+                            let (key, position) = walk.0.borrow_mut().next_slot(table, *pos)?;
+                            *pos = position + 1;
+                            key
                         };
-                        let before = keys.len();
-                        for pair in lives {
-                            if !keys.iter().any(|k| k.key == pair.key) {
-                                keys.push(pair);
+                        let name = match &key {
+                            Key::Str(name) => name.clone(),
+                            Key::Int(index) => ZStr::from(index.to_string()),
+                        };
+                        if matches!(&key, Key::Str(_))
+                            && !self.prop_name_accessible(obj.ce(), &name, scope.as_ref())
+                        {
+                            continue;
+                        }
+                        let info = if hooked {
+                            None
+                        } else {
+                            obj.ce()
+                                .slots
+                                .iter()
+                                .find(|info| super::objects::mangle_prop_name(info) == name)
+                                .cloned()
+                        };
+                        let display = info
+                            .as_ref()
+                            .map_or_else(|| name.clone(), |info| info.name.clone());
+                        Some((
+                            PropKey {
+                                key: name,
+                                display,
+                                info,
+                            },
+                            key,
+                        ))
+                    } else {
+                        None
+                    };
+                    #[cfg(not(all(unix, feature = "ext-ev")))]
+                    let ev_entry: Option<(PropKey, Key)> = None;
+                    let (property, physical_key) = if let Some((property, key)) = ev_entry {
+                        (property, Some(key))
+                    } else {
+                        if *pos >= keys.len() {
+                            // Zend iterates the live property table: properties
+                            // added by the body are visited after the ones present
+                            // at FE_RESET
+                            let lives = if hooked {
+                                self.hooked_iter_dynamic_names(obj)
+                            } else {
+                                self.visible_prop_names(obj, scope.as_ref())
+                            };
+                            let before = keys.len();
+                            for pair in lives {
+                                if !keys.iter().any(|k| k.key == pair.key) {
+                                    keys.push(pair);
+                                }
+                            }
+                            if keys.len() == before {
+                                return None;
                             }
                         }
-                        if keys.len() == before {
-                            return None;
-                        }
-                    }
+                        let property = keys.get(*pos)?.clone();
+                        *pos += 1;
+                        (property, None)
+                    };
                     let PropKey {
                         key: name,
                         display,
                         info: entry,
-                    } = keys.get(*pos)?.clone();
-                    *pos += 1;
+                    } = property;
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    {
+                        if let Some(value) = native.as_ref().and_then(|table| {
+                            table.query_str(name.as_bytes(), |value| {
+                                if *by_ref {
+                                    value.clone()
+                                } else {
+                                    value.deref()
+                                }
+                            })
+                        }) {
+                            return Some((Zval::Str(display), value));
+                        }
+                        if hooked && entry.is_none() {
+                            let key = Key::Str(name.clone());
+                            let indirect_slot = obj.ce().slots.iter().find(|info| {
+                                !info.is_virtual()
+                                    && super::objects::mangle_prop_name(info) == name
+                                    && !obj.frozen_prop(&key)
+                            });
+                            if let Some(value) = crate::builtins::ev::cached_iteration_value(
+                                obj,
+                                &name,
+                                *by_ref,
+                                indirect_slot.map(|info| info.slot),
+                            ) {
+                                return Some((Zval::Str(display), value));
+                            }
+                        }
+                        if hooked
+                            && name.as_bytes() == b"data"
+                            && entry.as_ref().is_some_and(|info| !info.has_hooks())
+                            && let Some(value) = crate::builtins::ev::declared_data(obj, *by_ref)
+                        {
+                            if value.is_undef() {
+                                continue;
+                            }
+                            return Some((Zval::Str(display), value));
+                        }
+                    }
                     // the frozen table copy is the value, not the live slot
                     if obj.frozen_prop(&Key::Str(name.clone())) {
                         let mut d = obj.dyn_props.borrow_mut();
@@ -1024,10 +1171,10 @@ impl Vm<'_> {
                     // `zho_declared_it_fetch_current`: a hooked property with
                     // no get hook is skipped; by-reference iteration needs a
                     // `&get` hook, and the value comes from read_property
-                    {
+                    if hooked {
                         let ce = obj.ce().clone();
                         // the declared table names the property info directly
-                        let slot = entry.or_else(|| {
+                        let slot = entry.as_ref().cloned().or_else(|| {
                             ce.slots
                                 .iter()
                                 .find(|i| {
@@ -1126,7 +1273,13 @@ impl Vm<'_> {
                         return Some((key, props[i].deref()));
                     }
                     let key = Zval::Str(name.clone());
-                    match self.prop_lookup_inner(&ce, &name, scope.as_ref(), true) {
+                    // An ordinary property-table iterator accesses backing
+                    // slots directly after reassignment to a hooked object.
+                    let lookup = match entry.filter(|info| !hooked && info.has_hooks()) {
+                        Some(info) => super::objects::PropLookup::Slot(info.slot as usize, info),
+                        None => self.prop_lookup_inner(&ce, &name, scope.as_ref(), true),
+                    };
+                    match lookup {
                         super::objects::PropLookup::Slot(i, info) => {
                             // an unmangled key is a dynamic-table entry or a
                             // public slot: `zend_check_property_access(...,
@@ -1160,7 +1313,9 @@ impl Vm<'_> {
                             let Some(d) = d.as_mut() else { continue };
                             let k = Key::from_zstr(&name);
                             let k2 = Key::Str(name.clone());
-                            let lookup = if d.contains_key(&k2) { &k2 } else { &k };
+                            let lookup = physical_key
+                                .as_ref()
+                                .unwrap_or_else(|| if d.contains_key(&k2) { &k2 } else { &k });
                             let value = d.update(lookup, |slot| {
                                 if *by_ref {
                                     Zval::Ref(super::make_ref(slot))
@@ -1169,10 +1324,7 @@ impl Vm<'_> {
                                 }
                             });
                             let Some(value) = value else { continue };
-                            let key = match k {
-                                Key::Int(i) => Zval::Long(i),
-                                _ => key,
-                            };
+                            let key = physical_key.unwrap_or(k).to_zval();
                             return Some((key, value));
                         }
                     }

@@ -161,7 +161,7 @@ pub fn resolve(vm: &mut Vm, args: &CallArgs, i: usize, no_default: bool) -> Zval
             );
             return Zval::Null;
         };
-        if matches!(*r.kind.borrow(), ResourceKind::Context(_)) {
+        if matches!(r.kind.try_borrow().as_deref(), Ok(ResourceKind::Context(_))) {
             return v;
         }
         // zend_fetch_resource_ex: a resource of the wrong type is a TypeError
@@ -425,39 +425,26 @@ fn decode(vm: &mut Vm, v: &Zval) -> Option<Zval> {
         );
         return None;
     };
-    let mut k = r.kind.borrow_mut();
-    match &mut *k {
-        ResourceKind::Context(_) => {
-            drop(k);
-            Some(v.clone())
-        }
-        ResourceKind::Stream(s) => {
-            let c = match &s.context {
-                Some(c) => c.clone(),
-                None => {
-                    let c = make_resource(
-                        vm,
-                        ResourceKind::Context(ContextData {
-                            options: ZArray::new(),
-                            params: ZArray::new(),
-                            progress: 0,
-                            progress_max: 0,
-                            progress_on: false,
-                        }),
-                    );
-                    s.context = Some(c.clone());
-                    c
-                }
-            };
-            drop(k);
-            Some(c)
-        }
-        _ => {
-            drop(k);
-            vm.arg_type_error(1, "must be a valid stream/context");
-            None
-        }
+    if matches!(r.kind.try_borrow().as_deref(), Ok(ResourceKind::Context(_))) {
+        return Some(v.clone());
     }
+    let Some(mut stream) = r.borrow_stream() else {
+        vm.arg_type_error(1, "must be a valid stream/context");
+        return None;
+    };
+    let context = stream.context.get_or_insert_with(|| {
+        make_resource(
+            vm,
+            ResourceKind::Context(ContextData {
+                options: ZArray::new(),
+                params: ZArray::new(),
+                progress: 0,
+                progress_max: 0,
+                progress_on: false,
+            }),
+        )
+    });
+    Some(context.clone())
 }
 
 fn stream_context_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {

@@ -1338,15 +1338,14 @@ fn settle_reneg(vm: &mut Vm, resource: &Zval) {
 
 fn stream_socket_accept(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
+    let Some(s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
     let timeout = timeout_or_default(vm, args, 1);
     if !timeout.is_finite() {
         vm.arg_value_error(2, "must be a finite value");
         return Zval::Bool(false);
     }
-    let s = match stream_of(vm, &v) {
-        Some(s) => s,
-        None => return Zval::Bool(false),
-    };
     let StreamData::Net(n) = &s.data else {
         drop(s);
         vm.warn("stream_socket_accept(): Accept failed: Unknown error");
@@ -1420,72 +1419,121 @@ fn stream_socket_get_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `stream_socket_sendto`.
 fn stream_socket_sendto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    const STREAM_OOB: i64 = 1;
+
     let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
-    let addr = if has_arg(args, 3) {
+    let flags = crate::vm::ops::to_long(&arg(args, 2));
+    let address = if has_arg(args, 3) {
         vm.zval_to_bytes_silent(&arg(args, 3))
     } else {
         Vec::new()
     };
-    // an address needs the `host:port` shape (network.c's parser)
-    if !addr.is_empty() && net::parse_host_port(&addr, false).is_err() {
-        vm.warn(format!(
-            "stream_socket_sendto(): Failed to parse `{}' into a valid network address",
-            String::from_utf8_lossy(&addr)
-        ));
-        return Zval::Bool(false);
-    }
-    let Some(mut s) = stream_of(vm, &v) else {
-        return Zval::Bool(false);
-    };
-    let StreamData::Net(n) = &mut s.data else {
-        return Zval::Bool(false);
-    };
-    let r = if addr.is_empty() {
-        n.write(&data)
+    let target = if address.is_empty() {
+        None
     } else {
-        n.send_to(&data, &addr)
+        drop(s);
+        let Some(target) = stream_send_target(vm, &address) else {
+            return Zval::Bool(false);
+        };
+        let Some(stream) = stream_of(vm, &v) else {
+            return Zval::Bool(false);
+        };
+        s = stream;
+        Some(target)
     };
+    let oob = flags & STREAM_OOB != 0;
+    if (oob || target.is_some()) && !s.write_filters.is_empty() {
+        drop(s);
+        vm.warn(
+            "stream_socket_sendto(): Cannot write OOB data, or data to a targeted address on a filtered stream",
+        );
+        return Zval::Long(-1);
+    }
+    let StreamData::Net(n) = &s.data else {
+        // A valid stream whose ops do not implement XPORT_API returns -1.
+        return Zval::Long(-1);
+    };
+    let r = n.send_to(&data, oob, target);
+    drop(s);
     match r {
         Ok(k) => Zval::Long(k as i64),
-        Err(code) => {
+        Err(error) => {
             // xp_socket.c's SEND op warns with the strerror text and a
             // trailing newline, then returns -1
-            let text = if code == 0 {
-                "Destination address required".to_string()
-            } else {
-                os_error_text(code)
-            };
+            let text = os_error_text(error.raw_os_error().unwrap_or(libc::EIO));
             vm.warn(format!("stream_socket_sendto(): {text}\n"));
             Zval::Long(-1)
         }
     }
 }
 
+fn stream_send_target(vm: &mut Vm, address: &[u8]) -> Option<std::net::SocketAddr> {
+    if let Ok((host, port)) = net::parse_send_host_port(address) {
+        if let Some(target) = net::resolve_typed(&host, port, libc::SOCK_DGRAM)
+            .into_iter()
+            .next()
+        {
+            return Some(target);
+        }
+        let error = net::resolve_error(&host);
+        vm.warn(format!("stream_socket_sendto(): {error}"));
+        vm.warn(format!(
+            "stream_socket_sendto(): Failed to resolve `{}': {error}",
+            String::from_utf8_lossy(&host)
+        ));
+    }
+    vm.warn(format!(
+        "stream_socket_sendto(): Failed to parse `{}' into a valid network address",
+        String::from_utf8_lossy(address)
+    ));
+    None
+}
+
 /// `stream_socket_recvfrom`.
 fn stream_socket_recvfrom(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Bool(false);
+    };
+    let remote = args.get(3);
+    if let Some(Zval::Ref(address)) = remote.as_deref() {
+        // Resetting the output may destroy its old value and run user code.
+        drop(s);
+        vm.assign_to_typed_ref(address, Zval::Null);
+        vm.run_dtors_keep_exception();
+        if vm.bailout || vm.is_exiting() || vm.abandoning {
+            return Zval::Bool(false);
+        }
+        let Some(stream) = stream_of(vm, &v) else {
+            return Zval::Bool(false);
+        };
+        s = stream;
+    }
     let n = crate::vm::ops::to_long(&arg(args, 1));
     if n <= 0 {
-        vm.arg_value_error(2, "must be greater than 0");
+        if vm.exception.is_none() {
+            vm.arg_value_error(2, "must be greater than 0");
+        }
         return Zval::Bool(false);
     }
-    set_ref(args, 3, Zval::Null);
     let flags = if has_arg(args, 2) {
         crate::vm::ops::to_long(&arg(args, 2))
     } else {
         0
     };
-    let Some(mut s) = stream_of(vm, &v) else {
+    let StreamData::Net(ns) = &s.data else {
         return Zval::Bool(false);
     };
-    let StreamData::Net(ns) = &mut s.data else {
-        return Zval::Bool(false);
-    };
-    match ns.recv_from(n as usize, flags) {
+    let received = ns.recv_from(n as usize, flags, remote.is_some());
+    drop(s);
+    match received {
         Ok((buf, addr)) => {
-            if let Some(a) = addr {
-                set_ref(args, 3, Zval::Str(ZStr::new(a)));
+            if let (Some(a), Some(Zval::Ref(address))) = (addr, remote.as_deref()) {
+                vm.assign_to_typed_ref(address, Zval::Str(ZStr::new(a)));
             }
             Zval::Str(ZStr::new(buf))
         }
@@ -1741,8 +1789,12 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         // php_pgsql_fd_set_option: libpq's non-blocking flag
         return Zval::Bool(l.set_blocking(block));
     }
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let StreamData::EvFd { fd, .. } = &s.data {
+        return Zval::Bool(fd.set_blocking(block));
+    }
     if let StreamData::Net(n) = &mut s.data {
-        n.blocked = block;
+        n.set_stream_blocking(block);
     } else if let Some(fd) = s.as_raw_fd() {
         // plain_wrapper.c:730 flips O_NONBLOCK on the descriptor
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -1805,31 +1857,70 @@ fn stream_get_transports(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = args.first().map(|a| a.deref()).unwrap_or(Zval::Null);
     let enable = crate::vm::ops::truthy(&arg(args, 1));
-    let kind_arg = args.get(2).map(|v| v.deref());
     // A by-value parameter keeps its reference: use it so a stream closed by
     // the caller's error handler is seen as closed here too.
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    if !vm.extension_registry().builtin_enabled(b"openssl") {
+    if let Some(session) = args.deref_value(3)
+        && !session.is_null()
+    {
+        let Zval::Resource(session) = &session else {
+            vm.arg_type_error(
+                4,
+                &format!(
+                    "must be of type resource or null, {} given",
+                    session.value_name()
+                ),
+            );
+            return Zval::Bool(false);
+        };
+        let same = matches!(&v, Zval::Resource(stream) if std::rc::Rc::ptr_eq(stream, session));
+        if !same && session.borrow_stream().is_none() {
+            vm.arg_type_error(4, "must be an open stream resource");
+            return Zval::Bool(false);
+        }
+    }
+    let ctx = s.context.clone();
+    let kind = if enable {
+        let kind = match args.deref_value(2) {
+            Some(Zval::Long(kind)) => Some(kind),
+            _ => ctx.as_ref().and_then(|c| {
+                crate::builtins::context::get_option(vm, c, "ssl", "crypto_method")
+                    .map(|v| crate::vm::ops::to_long(&v))
+            }),
+        };
+        let Some(kind) = kind else {
+            vm.arg_value_error(3, "must be specified when enabling encryption");
+            return Zval::Bool(false);
+        };
+        Some(kind)
+    } else {
+        None
+    };
+
+    if !matches!(s.data, StreamData::Net(_)) || !vm.extension_registry().builtin_enabled(b"openssl")
+    {
         drop(s);
-        vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
-        return Zval::Bool(false);
+        vm.docref_message_with_ref(
+            crate::vm::E::WARNING,
+            "stream_socket_enable_crypto",
+            Some("streams.crypto"),
+            b"This stream does not support SSL/crypto",
+        );
+        // Unsupported setup fails. During disable, the same transport status
+        // passes through streamsfuncs.c's switch and yields true.
+        return Zval::Bool(!enable);
     }
     #[cfg(not(feature = "ext-openssl"))]
     {
-        let _ = (enable, kind_arg, s);
+        let _ = (kind, s);
         Zval::Bool(false)
     }
     #[cfg(feature = "ext-openssl")]
     {
         let mut s = s;
-        let StreamData::Net(_) = &s.data else {
-            vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
-            return Zval::Bool(false);
-        };
-        let ctx = s.context.clone();
-        if !enable {
+        let Some(kind) = kind else {
             // php_openssl_enable_crypto: SSL_shutdown sends close_notify, so the
             // peer's next read sees end-of-file; on a stream that never handshook
             // xp_ssl.c answers 0
@@ -1840,17 +1931,6 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 Sock::Tls(t) => Zval::Bool(t.shutdown_to_peer()),
                 _ => Zval::Long(0),
             };
-        }
-        let kind = match &kind_arg {
-            Some(Zval::Long(l)) => Some(*l),
-            _ => ctx.as_ref().and_then(|c| {
-                crate::builtins::context::get_option(vm, c, "ssl", "crypto_method")
-                    .map(|v| crate::vm::ops::to_long(&v))
-            }),
-        };
-        let Some(kind) = kind else {
-            vm.arg_value_error(3, "must be specified when enabling encryption");
-            return Zval::Bool(false);
         };
         let client = kind & CRYPTO_IS_CLIENT != 0;
         let mut o = tls_options(vm, &ctx, !client);

@@ -10,7 +10,8 @@ use crate::array::{Key, ZArray};
 use crate::byte_buffer::{ByteBuffer, ByteOutput};
 use crate::func::BuiltinFn;
 use crate::resource::{
-    ResourceKind, Stream, StreamData, WrapperData, make_resource, stream_of, stream_of_resource,
+    ResourceKind, Stream, StreamBorrow, StreamData, WrapperData, make_resource, stream_of,
+    stream_of_resource,
 };
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -2308,6 +2309,126 @@ pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: 
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "ext-ev"))]
+pub(crate) enum FileCopy {
+    Complete(i64),
+    Buffered(i64),
+    Failed,
+}
+
+#[cfg(all(target_os = "linux", feature = "ext-ev"))]
+pub(crate) enum FileCopyTarget<'a> {
+    Local(&'a mut Stream),
+    Resource(&'a crate::resource::Resource),
+}
+
+#[cfg(all(target_os = "linux", feature = "ext-ev"))]
+impl FileCopyTarget<'_> {
+    fn with_stream<T>(&mut self, operation: impl FnOnce(&mut Stream) -> T) -> Option<T> {
+        match self {
+            Self::Local(stream) => Some(operation(stream)),
+            Self::Resource(resource) => {
+                let mut stream = resource.borrow_stream()?;
+                Some(operation(&mut stream))
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "ext-ev"))]
+fn stdio_fd_for_copy(vm: &mut Vm, stream: &mut Stream) -> Option<i32> {
+    stream.synchronize_stdio_cast(vm);
+    if !stream.read_filters.is_empty() || !stream.write_filters.is_empty() {
+        return None;
+    }
+    stream.as_raw_fd()
+}
+
+/// Linux's stdio copy path attempts real descriptor casts before buffering.
+#[cfg(all(target_os = "linux", feature = "ext-ev"))]
+pub(crate) fn copy_ev_file_range(
+    vm: &mut Vm,
+    source: &crate::resource::Resource,
+    mut destination: FileCopyTarget<'_>,
+    max_len: i64,
+) -> FileCopy {
+    if max_len == 0 {
+        return FileCopy::Complete(0);
+    }
+    let Some((src_is_ev, src_is_stdio, src_is_buffered)) = source.borrow_stream().map(|s| {
+        (
+            s.is_ev_descriptor(),
+            s.stream_type == "STDIO",
+            s.unread_bytes() != 0,
+        )
+    }) else {
+        return FileCopy::Failed;
+    };
+    let Some((dst_is_ev, dst_is_stdio)) =
+        destination.with_stream(|s| (s.is_ev_descriptor(), s.stream_type == "STDIO"))
+    else {
+        return FileCopy::Failed;
+    };
+    if !(src_is_ev || dst_is_ev) || !src_is_stdio || !dst_is_stdio || src_is_buffered {
+        return FileCopy::Buffered(0);
+    }
+    // A descriptor cast can run user filters while it flushes. Leave each
+    // endpoint accessible while the other one runs its callbacks.
+    let Some(src_fd) = source
+        .borrow_stream()
+        .and_then(|mut s| stdio_fd_for_copy(vm, &mut s))
+    else {
+        return FileCopy::Buffered(0);
+    };
+    let Some(Some(dst_fd)) = destination.with_stream(|s| {
+        let fd = stdio_fd_for_copy(vm, s)?;
+        (!s.mode.as_bytes().starts_with(b"a")).then_some(fd)
+    }) else {
+        return FileCopy::Buffered(0);
+    };
+
+    let limit = usize::try_from(max_len)
+        .unwrap_or(usize::MAX)
+        .min(isize::MAX as usize);
+    // SAFETY: the endpoints are live resources or local streams. Null offset
+    // pointers tell the kernel to use and advance their current offsets.
+    let count = unsafe {
+        libc::copy_file_range(
+            src_fd,
+            std::ptr::null_mut(),
+            dst_fd,
+            std::ptr::null_mut(),
+            limit,
+            0,
+        )
+    } as i64;
+    if count > 0 {
+        let Some(mut stream) = source.borrow_stream() else {
+            return FileCopy::Failed;
+        };
+        stream.position = stream.position.saturating_add(count);
+        drop(stream);
+        if destination
+            .with_stream(|s| s.position = s.position.saturating_add(count))
+            .is_none()
+        {
+            return FileCopy::Failed;
+        }
+        if count == max_len || source.borrow_stream().is_some_and(|mut s| s.eof(vm)) {
+            FileCopy::Complete(count)
+        } else {
+            FileCopy::Buffered(count)
+        }
+    } else if count == 0 {
+        FileCopy::Complete(0)
+    } else {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINVAL | libc::EXDEV | libc::ENOSYS | libc::EIO) => FileCopy::Buffered(0),
+            _ => FileCopy::Failed,
+        }
+    }
+}
+
 fn fprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let f = match arg(args, 1) {
@@ -2372,6 +2493,9 @@ pub(crate) fn feof(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Zval::Resource(r) = &v
         && r.kind.try_borrow().is_err()
     {
+        if let Some(mut stream) = r.borrow_stream() {
+            return Zval::Bool(stream.eof(vm));
+        }
         return Zval::Bool(r.nested_eof.get());
     }
     let Some(mut s) = stream_of(vm, &v) else {
@@ -2548,6 +2672,15 @@ pub(crate) fn ftell(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Some(pos) = super::fs::dir_stream_tell(&v) {
         return Zval::Long(pos);
     }
+    if let Zval::Resource(resource) = &v
+        && let Some(position) = resource.filter_callback_position()
+    {
+        return if position < 0 {
+            Zval::Bool(false)
+        } else {
+            Zval::Long(position)
+        };
+    }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -2574,27 +2707,21 @@ pub(crate) fn fseek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
     };
-    let no_seek = no_seek(&s);
-    let ok = s.seek_sync(offset, whence, vm);
+    let warn_on_failed_seek = !plain_stdio_seek(&s) && no_seek(&s);
+    let result = s.seek_with_status(offset, whence, vm);
     drop(s);
-    // a non-seekable STDIO stream already warned inside seek (streams.c:1503);
-    // the socket's only seek is the in-buffer move and the forward SEEK_CUR
-    // emulation (streams.c:1395, 1460), and the rest warns here
-    if !ok && no_seek && !is_php_stdio(&v) {
+    if result.is_none() || (result == Some(false) && warn_on_failed_seek) {
         vm.warn("fseek(): Stream does not support seeking");
     }
-    Zval::Long(if ok { 0 } else { -1 })
+    Zval::Long(if result == Some(true) { 0 } else { -1 })
 }
 
-/// A `php://stdin|stdout|stderr|fd/N` handle: its seek path warns itself.
-fn is_php_stdio(v: &Zval) -> bool {
-    let Zval::Resource(r) = v.deref() else {
-        return false;
-    };
-    let k = r.kind.borrow();
-    let crate::resource::ResourceKind::Stream(s) = &*k else {
-        return false;
-    };
+/// Plain descriptor streams that can carry `PHP_STREAM_FLAG_NO_SEEK`.
+pub(crate) fn plain_stdio_seek(s: &Stream) -> bool {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if matches!(s.data, StreamData::EvFd { .. }) {
+        return true;
+    }
     s.stream_type == "STDIO" && s.wrapper_type == Some("PHP")
 }
 
@@ -2612,6 +2739,8 @@ pub(crate) fn no_seek(s: &crate::resource::Stream) -> bool {
         };
     }
     match s.data {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        StreamData::EvFd { seekable, .. } => !seekable,
         #[cfg(not(target_os = "wasi"))]
         StreamData::Net(_) => true,
         #[cfg(feature = "ext-bz2")]
@@ -2632,13 +2761,13 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let no_seek = no_seek(&s);
-    let ok = s.seek_sync(0, 0, vm);
+    let warn_on_failed_seek = !plain_stdio_seek(&s) && no_seek(&s);
+    let result = s.seek_with_status(0, 0, vm);
     drop(s);
-    if !ok && no_seek && !is_php_stdio(&v) {
+    if result.is_none() || (result == Some(false) && warn_on_failed_seek) {
         vm.warn("rewind(): Stream does not support seeking");
     }
-    Zval::Bool(ok)
+    Zval::Bool(result == Some(true))
 }
 
 pub(crate) fn fflush(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -2692,28 +2821,25 @@ fn ftruncate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(s.truncate(size as u64))
 }
 
-/// `php_stream_cast(PHP_STREAM_AS_FD_FOR_SELECT)`: the fd, or None when the
-/// ops set has no cast.  php://temp and data:// convert their memory backing
-/// to a tmpfile (memory.c:460); php://memory's own cast always fails.
-fn select_fd(s: &mut Stream) -> Option<i32> {
-    match &s.data {
-        // the placeholder a builtin leaves while it moves the socket out
-        StreamData::None => None,
-        // php://memory's cast always fails; php://temp and data:// convert
-        // their memory backing to a tmpfile (memory.c:460)
-        StreamData::Memory { .. } => match s.stream_type {
-            "MEMORY" => None,
-            _ => s.spill_for_select(),
-        },
-        // an ssl stream casts to its socket (xp_ssl.c's
-        // PHP_STREAM_AS_FD_FOR_SELECT); a placeholder has no descriptor and
-        // is skipped silently like Sock::None
-        #[cfg(not(target_os = "wasi"))]
-        StreamData::Net(n) if n.raw_fd() < 0 => Some(-1),
-        #[cfg(not(target_os = "wasi"))]
-        StreamData::Net(n) => Some(n.raw_fd()),
-        _ => s.as_raw_fd(),
+fn select_cast_fd(vm: &mut Vm, mut stream: StreamBorrow<'_>) -> Option<i32> {
+    if !stream.read_filters.is_empty() || !stream.write_filters.is_empty() {
+        drop(stream);
+        vm.warn("stream_select(): Cannot cast a filtered stream on this system");
+        return None;
     }
+    let label = stream.stream_type;
+    let fd = match &mut stream.data {
+        // A user-space stream casts through its own stream_cast.
+        StreamData::User(us) => us.cast(vm, 3),
+        _ => stream.descriptor_for_cast(vm, true, true),
+    };
+    drop(stream);
+    if fd.is_none() {
+        vm.warn(format!(
+            "stream_select(): Cannot represent a stream of type {label} as a select()able descriptor"
+        ));
+    }
+    fd
 }
 
 /// `stream_array_to_fd_set` (streamsfuncs.c:601): the fds of one array plus
@@ -2733,28 +2859,17 @@ fn select_fds(vm: &mut Vm, v: &Zval) -> (Vec<i32>, bool) {
             );
             continue;
         };
-        let mut k = r.kind.borrow_mut();
-        let ResourceKind::Stream(s) = &mut *k else {
+        let Some(stream) = r.borrow_stream() else {
             vm.throw_error(
                 "TypeError",
                 "stream_select(): supplied resource is not a valid stream resource",
             );
             continue;
         };
-        let fd = match &mut s.data {
-            // a user-space stream casts through its own stream_cast
-            StreamData::User(us) => us.cast(vm, 3),
-            _ => select_fd(s),
-        };
-        match fd {
-            None => vm.warn(format!(
-                "stream_select(): Cannot represent a stream of type {} as a select()able descriptor",
-                s.stream_type
-            )),
-            // a successful cast with no descriptor (Sock::None) is skipped
-            // without a word
-            Some(fd) if fd >= 0 => fds.push(fd),
-            Some(_) => {}
+        if let Some(fd) = select_cast_fd(vm, stream)
+            && fd >= 0
+        {
+            fds.push(fd);
         }
     }
     let any = !fds.is_empty();
@@ -2763,24 +2878,20 @@ fn select_fds(vm: &mut Vm, v: &Zval) -> (Vec<i32>, bool) {
 
 /// Rebuild a by-ref array from the fds that selected, keeping each entry's
 /// key and value (`stream_array_from_fd_set`, streamsfuncs.c:636).
-fn select_ready(v: &Zval, ready: &[i32]) {
+fn select_ready(vm: &mut Vm, v: &Zval, ready: &[i32]) {
     let Zval::Ref(r) = v else { return };
     let mut out = ZArray::new();
-    {
-        let cur = r.borrow();
-        let Zval::Arr(a) = cur.deref() else {
-            return;
-        };
-        for (k, e) in a.iter() {
-            let val = e.deref();
-            let Zval::Resource(res) = &val else { continue };
-            let fd = match &mut *res.kind.borrow_mut() {
-                ResourceKind::Stream(s) => select_fd(s),
-                _ => None,
-            };
-            if fd.is_some_and(|fd| ready.contains(&fd)) {
-                out.set(k.clone(), val);
-            }
+    let Zval::Arr(a) = r.get().deref() else {
+        return;
+    };
+    for (k, e) in a.iter() {
+        let val = e.deref();
+        let Zval::Resource(res) = &val else { continue };
+        let fd = res
+            .borrow_stream()
+            .and_then(|stream| select_cast_fd(vm, stream));
+        if fd.is_some_and(|fd| ready.contains(&fd)) {
+            out.set(k.clone(), val);
         }
     }
     r.set(Zval::arr(out));
@@ -2794,10 +2905,7 @@ fn select_emulated(v: &Zval) -> Vec<(Key, Zval)> {
     };
     a.iter()
         .filter(|(_, e)| match e.deref() {
-            Zval::Resource(r) => match &*r.kind.borrow() {
-                ResourceKind::Stream(s) => s.unread_bytes() > 0,
-                _ => false,
-            },
+            Zval::Resource(r) => r.borrow_stream().is_some_and(|s| s.unread_bytes() > 0),
             _ => false,
         })
         .map(|(k, e)| (k.clone(), e.deref()))
@@ -2917,9 +3025,9 @@ fn stream_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(false);
         }
     };
-    select_ready(&rv, &rfds);
-    select_ready(&wv, &wfds);
-    select_ready(&ev, &efds);
+    select_ready(vm, &rv, &rfds);
+    select_ready(vm, &wv, &wfds);
+    select_ready(vm, &ev, &efds);
     Zval::Long(n)
 }
 
@@ -2996,6 +3104,10 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Null;
     };
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let StreamData::EvFd { fd, seekable, .. } = &s.data {
+        return ev_descriptor_metadata(fd, *seekable, s.eof, s.unread_bytes());
+    }
     let mut a = ZArray::new();
     // the 3 defaults appear only when the ops' set_option does not implement
     // META_DATA_API: MEMORY, Input and Output. TEMP and RFC2397 answer OK
@@ -3075,6 +3187,32 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::arr(a)
 }
 
+#[cfg(all(unix, feature = "ext-ev"))]
+fn ev_descriptor_metadata(
+    fd: &super::ev::fd::WatcherFd,
+    seekable: bool,
+    eof: bool,
+    unread_bytes: i64,
+) -> Zval {
+    use super::ev::fd::WatcherFd;
+
+    Zval::arr(ZArray::from_entries(vec![
+        (Key::from("timed_out"), Zval::Bool(false)),
+        (Key::from("blocked"), Zval::Bool(fd.blocked())),
+        (Key::from("eof"), Zval::Bool(eof)),
+        (
+            Key::from("stream_type"),
+            Zval::Str(ZStr::from(WatcherFd::STREAM_TYPE)),
+        ),
+        (
+            Key::from("mode"),
+            Zval::Str(ZStr::from_slice(WatcherFd::STREAM_MODE)),
+        ),
+        (Key::from("unread_bytes"), Zval::Long(unread_bytes)),
+        (Key::from("seekable"), Zval::Bool(seekable)),
+    ]))
+}
+
 /// `stream->ops->seek && !(stream->flags & PHP_STREAM_FLAG_NO_SEEK)`
 /// (streamsfuncs.c:558). plain_wrapper.c's detect_is_seekable clears the flag
 /// for FIFOs and character devices, which is why a piped STDOUT is unseekable.
@@ -3083,6 +3221,8 @@ fn is_seekable(s: &Stream) -> bool {
         // the socket ops have no seek at all (xp_socket.c: `NULL, /* seek */`)
         #[cfg(not(target_os = "wasi"))]
         StreamData::Net(_) => false,
+        #[cfg(all(unix, feature = "ext-ev"))]
+        StreamData::EvFd { seekable, .. } => *seekable,
         // userspace.c: the ops always have a seek, but a wrapper without
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
         StreamData::User(us) => !us.no_seek,
@@ -3118,13 +3258,17 @@ fn is_seekable(s: &Stream) -> bool {
     }
 }
 
-/// `detect_is_seekable`: a FIFO or character device cannot seek.
-fn fd_is_seekable(fd: i32) -> bool {
+/// `detect_is_seekable`: FIFOs and most character devices cannot seek.
+pub(super) fn fd_is_seekable(fd: i32) -> bool {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return true;
     }
     let kind = st.st_mode & libc::S_IFMT;
+    #[cfg(target_os = "linux")]
+    if kind == libc::S_IFCHR {
+        return libc::major(st.st_rdev) == 1 && matches!(libc::minor(st.st_rdev), 1..=5 | 7);
+    }
     kind != libc::S_IFIFO && kind != libc::S_IFCHR
 }
 
@@ -3224,11 +3368,7 @@ fn stream_resolve_include_path(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn stream_is_local(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     if let Zval::Resource(r) = &v {
-        let wrapper = match &*r.kind.borrow() {
-            ResourceKind::Stream(s) => Some(s.wrapper_type),
-            _ => None,
-        };
-        let Some(wrapper) = wrapper else {
+        let Some(stream) = r.borrow_stream() else {
             // php_stream_from_zval's TypeError (streams.c:102): the function
             // name comes from the running builtin, like zend_throw_error
             let fname = vm.current_function_name();
@@ -3239,7 +3379,7 @@ fn stream_is_local(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(false);
         };
         return Zval::Bool(matches!(
-            wrapper,
+            stream.wrapper_type,
             Some("plainfile" | "PHP" | "glob" | "phar" | "zip")
         ));
     }
@@ -3291,8 +3431,23 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if has_arg(args, 2) {
         let off = crate::vm::ops::to_long(&arg(args, 2));
-        if off >= 0 && !s.seek_sync(off, 0, vm) {
-            return Zval::Bool(false);
+        let position = s.position;
+        if off >= 0 && position >= 0 && off != position {
+            let result = if off > position {
+                s.seek_with_status(off - position, 1, vm)
+            } else {
+                s.seek_with_status(off, 0, vm)
+            };
+            if result != Some(true) {
+                drop(s);
+                if result.is_none() {
+                    vm.warn("stream_get_contents(): Stream does not support seeking");
+                }
+                vm.warn(format!(
+                    "stream_get_contents(): Failed to seek to position {off} in the stream"
+                ));
+                return Zval::Bool(false);
+            }
         }
     }
     // `_php_stream_copy_to_mem`: a stat-able stream gets one falloc of
@@ -3435,7 +3590,7 @@ fn apply_filter(vm: &mut Vm, args: &mut CallArgs, append: bool, fname: &str) -> 
                     ));
                     return Zval::Bool(false);
                 }
-                Some(out) => {
+                Some((out, _)) => {
                     if let Some(mut s2) = stream_of(vm, &v) {
                         s2.rbuf.extend_from_slice(&out);
                         s2.writepos = s2.rbuf.len();
@@ -3787,6 +3942,11 @@ fn stream_isatty(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         StreamData::File(f) => {
             use std::os::fd::AsRawFd;
             f.as_raw_fd()
+        }
+        #[cfg(all(unix, feature = "ext-ev"))]
+        // A filter chain prevents casting the PHP stream to a file descriptor.
+        StreamData::EvFd { fd, .. } if s.read_filters.is_empty() && s.write_filters.is_empty() => {
+            fd.number()
         }
         StreamData::Stdin => 0,
         StreamData::Stdout => 1,

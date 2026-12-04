@@ -2,18 +2,28 @@
 
 #![deny(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, RefMut};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use crate::byte_buffer::ByteBuffer;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+#[derive(Default)]
 pub enum StreamData {
     /// placeholder while a builtin moves the socket out of a stream
+    #[default]
     None,
     File(std::fs::File),
+    #[cfg(all(unix, feature = "ext-ev"))]
+    EvFd {
+        fd: crate::builtins::ev::fd::WatcherFd,
+        seekable: bool,
+        read_unbuffered: bool,
+        stdio: crate::builtins::ev::fd::StdioCast,
+    },
     Stdin,
     Stdout,
     Stderr,
@@ -185,6 +195,16 @@ impl StreamData {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         match self {
             StreamData::File(f) => f.seek(pos),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd {
+                fd,
+                seekable: true,
+                stdio,
+                ..
+            } => match stdio.file_mut() {
+                Some(stdio) => stdio.seek(pos),
+                None => fd.file()?.seek(pos),
+            },
             StreamData::Memory {
                 buf,
                 pos: fpos,
@@ -235,6 +255,11 @@ impl StreamData {
     fn stream_position(&mut self) -> std::io::Result<u64> {
         match self {
             StreamData::File(f) => f.stream_position(),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd { fd, stdio, .. } => match stdio.file_mut() {
+                Some(stdio) => stdio.position(),
+                None => fd.file()?.stream_position(),
+            },
             StreamData::Memory { pos, spill, .. } => match spill {
                 Some(f) => f.stream_position(),
                 None => Ok(*pos as u64),
@@ -251,6 +276,7 @@ impl StreamData {
 /// The `wrapper_data` array a `data://` stream carries (memory.c:658).
 pub type WrapperData = std::rc::Rc<Vec<(ZStr, Zval)>>;
 
+#[derive(Default)]
 pub struct Stream {
     pub data: StreamData,
     pub path: ZStr,
@@ -322,6 +348,17 @@ fn read_plain_file(
 }
 
 impl Stream {
+    pub(crate) fn is_ev_descriptor(&self) -> bool {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        {
+            matches!(self.data, StreamData::EvFd { .. })
+        }
+        #[cfg(not(all(unix, feature = "ext-ev")))]
+        {
+            false
+        }
+    }
+
     pub fn unread_bytes(&self) -> i64 {
         self.writepos as i64 - self.readpos as i64
     }
@@ -334,10 +371,15 @@ impl Stream {
 
     /// Take up to `n` bytes out of the read buffer (streams.c:743).
     fn buffered_take(&mut self, n: usize) -> Vec<u8> {
+        let out = self.consume_read_buffer(n);
+        self.position = self.position.saturating_add(out.len() as i64);
+        out
+    }
+
+    fn consume_read_buffer(&mut self, n: usize) -> Vec<u8> {
         let k = n.min(self.writepos - self.readpos);
         let out = self.rbuf[self.readpos..self.readpos + k].to_vec();
         self.readpos += k;
-        self.position = self.position.saturating_add(k as i64);
         out
     }
 
@@ -351,7 +393,20 @@ impl Stream {
     fn direct_read(&self) -> bool {
         // streams.c:763: NO_BUFFER streams (memory/temp/rfc2397) and any
         // stream whose chunk size is 1 skip the read buffer
-        self.chunk_size == 1 || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397" | "ZLIB")
+        self.read_buffer_disabled()
+            || self.chunk_size == 1
+            || matches!(self.stream_type, "MEMORY" | "TEMP" | "RFC2397" | "ZLIB")
+    }
+
+    fn read_buffer_disabled(&self) -> bool {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let StreamData::EvFd {
+            read_unbuffered, ..
+        } = self.data
+        {
+            return read_unbuffered;
+        }
+        false
     }
 
     fn take_pending(&mut self) -> Vec<u8> {
@@ -423,6 +478,26 @@ impl Stream {
         let mut buf = vec![0u8; n];
         let got = match &mut self.data {
             StreamData::Stdin => std::io::stdin().read(&mut buf),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd {
+                fd,
+                seekable,
+                stdio,
+                ..
+            } => {
+                if let Some(stdio) = stdio.file_mut() {
+                    let (count, eof) = stdio.read(&mut buf, *seekable);
+                    self.eof = eof;
+                    if count != 0 {
+                        buf.truncate(count);
+                        self.pending_read = Some(buf);
+                    }
+                    vm.ext.stat_cache.clear();
+                    return Ok(count);
+                }
+                fd.watch_readiness(false)?;
+                read_plain_file(&mut fd.file()?, vm, &mut buf)
+            }
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
             #[cfg(not(target_os = "wasi"))]
@@ -562,21 +637,24 @@ impl Stream {
     fn read_impl(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<Vec<u8>> {
         // streams.c:738 drains the read buffer first: a buffered stream can be
         // switched to unbuffered (a removed filter chain, stream_set_chunk_size)
-        if self.direct_read() && self.read_filters.is_empty() && self.writepos == self.readpos {
+        if self.direct_read() && self.read_filters.is_empty() {
             // PHP_STREAM_FLAG_NO_BUFFER streams read straight into the
             // caller's buffer, so unread_bytes stays 0 (streams.c:763).
             // Only memory/temp keep reading after a short read (streams.c:802);
             // RFC2397 and Input stop after one. A read filter chain turns the
             // NO_BUFFER fast path off (streams.c:763 checks readfilters), so
             // the data goes through the buffered branch instead.
-            let mut out = Vec::new();
-            loop {
+            let mut out = self.buffered_take(n);
+            while out.len() < n {
                 let want = n - out.len();
                 let got = match self.ops_read(want, vm) {
                     Ok(k) => k,
                     Err(e) => {
                         self.note_direct_read_error(vm, want, &e);
-                        return Err(e);
+                        if out.is_empty() {
+                            return Err(e);
+                        }
+                        break;
                     }
                 };
                 self.position = self.position.saturating_add(got as i64);
@@ -595,9 +673,7 @@ impl Stream {
         let mut out = Vec::new();
         while out.len() < n {
             if self.writepos > self.readpos {
-                let take = (n - out.len()).min(self.writepos - self.readpos);
-                let chunk = self.buffered_take(take);
-                out.extend_from_slice(&chunk);
+                out.extend_from_slice(&self.consume_read_buffer(n - out.len()));
                 if out.len() >= n {
                     break;
                 }
@@ -623,14 +699,16 @@ impl Stream {
                 break; // a filter held the bytes: no data yet this round
             }
             if self.writepos > self.readpos {
-                let take = (n - out.len()).min(self.writepos - self.readpos);
-                out.extend_from_slice(&self.buffered_take(take));
+                out.extend_from_slice(&self.consume_read_buffer(n - out.len()));
             }
             if !self.greedy() {
                 // just break anyway, to avoid greedy reads on pipes/sockets
                 break;
             }
         }
+        // Count bytes delivered by this call after any seek or I/O performed
+        // in a filter callback has updated the stream's logical position.
+        self.position = self.position.saturating_add(out.len() as i64);
         Ok(out)
     }
 
@@ -645,68 +723,24 @@ impl Stream {
         // streams.c:747: a read that turns `eof` on reports STREAM_NOTIFY_COMPLETED
         let old_eof = self.eof;
         #[cfg(not(target_os = "wasi"))]
-        if let StreamData::Net(s) = &mut self.data
+        if let StreamData::Net(socket) = &self.data
             && self.read_filters.is_empty()
         {
-            if self.writepos > self.readpos {
-                self.rbuf.drain(..self.readpos);
-                self.writepos -= self.readpos;
-                self.readpos = 0;
-            } else {
-                self.rbuf.clear();
-                self.readpos = 0;
-                self.writepos = 0;
+            let tls = socket.sock.is_tls();
+            if !tls || self.readbuflen.saturating_sub(self.writepos) < self.chunk_size {
+                self.compact_read_buffer();
             }
-            // xp_socket.c's php_sockop_read waits only when neither the
-            // caller copied buffered bytes (streams.c:800) nor an earlier
-            // read left data in stream->readbuf (streams.c:755)
-            // the dechunk read filter runs over each raw chunk and writepos
-            // counts what it emitted, so a chunk header alone keeps reading
-            let mut got = 0;
-            loop {
-                s.buffered = self.buffered;
-                // Socket fread fills through here, not `ops_read`. A failed
-                // SSL_read still has to honor a renegotiation limit that
-                // tripped inside it (xp_ssl.c checks should_close after
-                // SSL_read, then reports EOF instead of the error).
-                let raw = s.read(self.chunk_size);
-                #[cfg(feature = "native-openssl")]
-                let reneg = match &s.sock {
-                    crate::net::Sock::Tls(session) => Some((
-                        crate::builtins::openssl_reneg::key(session.ssl()),
-                        s.owner_id,
-                    )),
-                    _ => None,
-                };
-                #[cfg(feature = "native-openssl")]
-                if let Some((key, owner)) = reneg
-                    && crate::builtins::openssl_reneg::after_read(vm, owner, key)
-                {
-                    s.shutdown(2);
-                    s.eof = true;
-                    self.eof = true;
-                    return Ok(0);
-                }
-                let raw = match raw {
-                    Ok(b) => {
-                        // php_sockop_read sets stream->eof on a zero-length recv
-                        self.eof |= s.eof;
-                        b
-                    }
-                    // php_sockop_read returning -1 does not set stream->eof; only
-                    // a zero-length recv does, and that is propagated above
-                    Err(_) => return Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
-                };
-                let empty = raw.is_empty();
-                let out = match &mut self.dechunk {
-                    Some(f) => f.feed(&raw),
-                    None => raw,
-                };
-                got += out.len();
-                self.rbuf.extend_from_slice(&out);
-                if got > 0 || empty || self.eof {
-                    break;
-                }
+            // A readiness cast uses the available space in the existing TLS
+            // buffer, even if stream_set_chunk_size() has since reduced the
+            // minimum amount of space requested for a refill.
+            let want = if tls {
+                self.buffered_read_size()?
+            } else {
+                self.chunk_size
+            };
+            let got = self.ops_read(want, vm)?;
+            if let Some(bytes) = self.pending_read.take() {
+                self.rbuf.extend_from_slice(&bytes);
             }
             self.writepos += got;
             if self.eof && !old_eof {
@@ -714,15 +748,7 @@ impl Stream {
             }
             return Ok(got);
         }
-        if self.writepos > self.readpos {
-            self.rbuf.drain(..self.readpos);
-            self.writepos -= self.readpos;
-            self.readpos = 0;
-        } else {
-            self.rbuf.clear();
-            self.readpos = 0;
-            self.writepos = 0;
-        }
+        self.compact_read_buffer();
         // streams.c:553: a filtered stream reads one chunk per round and feeds
         // it through the chain. The round whose read returned nothing still
         // runs the chain (with eof set that is FLUSH_CLOSE), which is what
@@ -794,18 +820,11 @@ impl Stream {
                 } else {
                     crate::builtins::filters::PSFS_FLAG_FLUSH_INC
                 };
-                // feof() in the callback cannot borrow this stream, so it reads
-                // this cell: `_php_stream_eof` for buffered data is false even
-                // when the raw read already set eof (streams.c:833)
-                let at_eof = self.eof && self.writepos == self.readpos;
-                for f in &filters {
-                    if let Some(r) = f.borrow().stream.as_ref().and_then(|w| w.upgrade()) {
-                        r.nested_eof.set(at_eof);
-                    }
-                }
-                match crate::builtins::filters::run_chain_status(vm, &filters, chunk, flags) {
-                    Some(out) => {
-                        self.writepos = self.rbuf.len();
+                let result = self.with_filter_state(&filters, || {
+                    crate::builtins::filters::run_chain_status(vm, &filters, chunk, flags)
+                });
+                match result {
+                    Some((out, _)) => {
                         self.rbuf.extend_from_slice(&out);
                         self.writepos = self.rbuf.len();
                     }
@@ -821,21 +840,7 @@ impl Stream {
             }
             return Ok(self.writepos - self.readpos);
         }
-        // `_php_stream_fill_read_buffer` (streams.c:703): when the buffer's
-        // free space is short of a chunk (or of `size`), it grows by exactly
-        // one chunk_size, and the ops read that free space
-        // the growth test is against chunk_size only, never the caller's size
-        if self.readbuflen.saturating_sub(self.writepos) < self.chunk_size {
-            let newlen = self.readbuflen.saturating_add(self.chunk_size);
-            // streams.c:719: fperealloc of the raw buffer is fallible; only a
-            // huge mapping checks the limit up front. Small buffer growth is
-            // paid by the allocator's own counters as the Vec grows.
-            if newlen > 2 * 1024 * 1024 - 4096 && crate::mem::demand_raw(newlen) {
-                return Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
-            }
-            self.readbuflen = newlen;
-        }
-        let want = self.readbuflen.saturating_sub(self.writepos).max(1);
+        let want = self.buffered_read_size()?;
         let got = match self.ops_read(want, vm) {
             Ok(k) => k,
             Err(e) => {
@@ -878,6 +883,30 @@ impl Stream {
             self.notify_completed(vm);
         }
         Ok(got)
+    }
+
+    fn compact_read_buffer(&mut self) {
+        if self.writepos > self.readpos {
+            self.rbuf.drain(..self.readpos);
+            self.writepos -= self.readpos;
+        } else {
+            self.rbuf.clear();
+            self.writepos = 0;
+        }
+        self.readpos = 0;
+    }
+
+    // streams.c:703: grow by one chunk if needed, then read into the whole tail.
+    fn buffered_read_size(&mut self) -> std::io::Result<usize> {
+        if self.readbuflen.saturating_sub(self.writepos) < self.chunk_size {
+            let newlen = self.readbuflen.saturating_add(self.chunk_size);
+            // Only a huge mapping checks the limit before the allocation.
+            if newlen > 2 * 1024 * 1024 - 4096 && crate::mem::demand_raw(newlen) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
+            }
+            self.readbuflen = newlen;
+        }
+        Ok(self.readbuflen.saturating_sub(self.writepos).max(1))
     }
 
     /// `php_stream_notify_completed(PHP_STREAM_CONTEXT(stream))`.
@@ -1179,14 +1208,16 @@ impl Stream {
             let _guard = crate::builtins::filters::lock_chain(&filters);
             // streams.c:1322: PSFS_ERR_FATAL sets consumed to -1, which
             // fwrite() reports as false
-            let out = crate::builtins::filters::run_chain_status(vm, &filters, data.to_vec(), 0)?;
+            let (out, consumed) = self.with_filter_state(&filters, || {
+                crate::builtins::filters::run_chain_status(vm, &filters, data.to_vec(), 0)
+            })?;
             for chunk in out.chunks(self.chunk_size.max(1)) {
                 let n = self.write_raw(chunk, vm)?;
                 if n < chunk.len() {
                     break;
                 }
             }
-            return Some(filters[0].borrow().consumed);
+            return Some(consumed);
         }
         // streams.c:1204: a user-space stream writes one chunk_size piece at
         // a time (each one a separate stream_write call)
@@ -1264,6 +1295,20 @@ impl Stream {
                 vm.ext.stat_cache.clear();
                 r
             }
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd {
+                fd,
+                seekable,
+                stdio,
+                ..
+            } => match stdio.file_mut() {
+                Some(stdio) => {
+                    stdio.write(*seekable);
+                    vm.ext.stat_cache.clear();
+                    Some(0)
+                }
+                None => fd.write(vm, data),
+            },
             StreamData::Stdout | StreamData::Output => {
                 // `php://stdout` is a real fd 1 under FPM: its bytes go into
                 // the master's pipe, not into the response body
@@ -1386,44 +1431,74 @@ impl Stream {
     /// new offset through the position — -1 on memory failure, unchanged
     /// on plain-file failure (plain_wrapper.c:632 leaves *newoffset alone).
     pub fn seek(&mut self, offset: i64, whence: i64, vm: &mut Vm) -> bool {
-        // streams.c:1395: a SEEK_CUR/SEEK_SET inside the read buffer just moves
-        // readpos. A socket has no seek op, so this is the only seek it has.
-        match whence {
-            1 if offset > 0 && offset as u64 <= (self.writepos - self.readpos) as u64 => {
-                self.readpos += offset as usize;
-                self.position += offset;
-                self.eof = false;
-                return true;
+        match self.seek_with_status(offset, whence, vm) {
+            Some(ok) => ok,
+            None => {
+                let fname = vm.current_function_name();
+                vm.warn(format!("{fname}(): Stream does not support seeking"));
+                false
             }
-            0 if offset > self.position
-                && offset <= self.position + (self.writepos - self.readpos) as i64 =>
-            {
-                self.readpos += (offset - self.position) as usize;
-                self.position = offset;
-                self.eof = false;
-                return true;
-            }
-            _ => {}
         }
+    }
+
+    /// `None` reports an unsupported seek so callers can release the stream
+    /// borrow before an error handler runs.
+    pub(crate) fn seek_with_status(
+        &mut self,
+        offset: i64,
+        whence: i64,
+        vm: &mut Vm,
+    ) -> Option<bool> {
+        // streams.c:1395: a SEEK_CUR/SEEK_SET inside the read buffer just moves
+        // readpos.
+        if !self.read_buffer_disabled() {
+            match whence {
+                1 if offset > 0 && offset as u64 <= (self.writepos - self.readpos) as u64 => {
+                    self.readpos += offset as usize;
+                    self.position += offset;
+                    self.eof = false;
+                    return Some(true);
+                }
+                0 if offset > self.position
+                    && offset <= self.position + (self.writepos - self.readpos) as i64 =>
+                {
+                    self.readpos += (offset - self.position) as usize;
+                    self.position = offset;
+                    self.eof = false;
+                    return Some(true);
+                }
+                _ => {}
+            }
+        }
+        // Plain streams marked NO_SEEK emulate a forward relative seek by
+        // reading. Other seeks leave their read buffer and position intact.
+        if crate::builtins::streams::plain_stdio_seek(self)
+            && crate::builtins::streams::no_seek(self)
+        {
+            if whence == 1 && offset >= 0 {
+                let mut left = offset;
+                while left > 0 {
+                    match self.read_impl(left.min(1024) as usize, vm) {
+                        Ok(b) if !b.is_empty() => left -= b.len() as i64,
+                        _ => return Some(false),
+                    }
+                }
+                self.eof = false;
+                return Some(true);
+            }
+            return None;
+        }
+        Some(self.seek_impl(offset, whence, vm))
+    }
+
+    fn seek_impl(&mut self, offset: i64, whence: i64, vm: &mut Vm) -> bool {
         // streams.c:1424: a write filter chain is flushed before the seek, so
         // data the filters hold lands at the old position
         if !self.write_filters.is_empty() {
-            let f = self.write_filters.clone();
-            let _guard = crate::builtins::filters::lock_chain(&f);
-            if let Some(out) = crate::builtins::filters::flush_chain(
-                vm,
-                &f,
-                crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
-                false,
-            ) {
-                self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
-            }
+            let filters = self.write_filters.clone();
+            let _guard = crate::builtins::filters::lock_chain(&filters);
+            self.flush_write_filters(vm, &filters);
         }
-        // a non-seekable STDIO stream (a pipe) falls through to the emulation
-        // in C, which warns and fails (streams.c:1452)
-        let stdio_noseek = self.stream_type == "STDIO"
-            && self.wrapper_type == Some("PHP")
-            && crate::builtins::streams::no_seek(self);
         // a socket has no seek op, so the emulation sees the original whence
         let orig_whence = whence;
         let (abs, whence) = match whence {
@@ -1463,23 +1538,6 @@ impl Stream {
             2 => (offset, 2),
             _ => return false,
         };
-        if stdio_noseek {
-            // streams.c:1452: emulate a forward SEEK_CUR with reads, else warn
-            if orig_whence == 1 && offset >= 0 {
-                let mut left = offset;
-                while left > 0 {
-                    match self.read_impl(left.min(1024) as usize, vm) {
-                        Ok(b) if !b.is_empty() => left -= b.len() as i64,
-                        _ => return false,
-                    }
-                }
-                self.eof = false;
-                return true;
-            }
-            let fname = vm.current_function_name();
-            vm.warn(format!("{fname}(): Stream does not support seeking"));
-            return false;
-        }
         #[cfg(feature = "ext-zlib")]
         if let StreamData::Gz(g) = &mut self.data {
             // php_gziop_seek: SEEK_END warns and fails; the gzFile's own
@@ -1627,12 +1685,14 @@ impl Stream {
         Some(self.position as u64)
     }
 
-    /// The OS descriptor behind a stream, when it has one (proc_open's
-    /// `php_stream_cast(PHP_STREAM_AS_FD)`).
+    /// The OS descriptor backing the stream, even when its PHP stream ops
+    /// cannot return it to a caller as a descriptor.
     pub fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
         match &self.data {
             StreamData::File(f) | StreamData::Duplex(f) => Some(f.as_raw_fd()),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd { fd, .. } => Some(fd.number()),
             StreamData::PipeRead(f) | StreamData::PipeWrite(f) => Some(f.as_raw_fd()),
             #[cfg(not(target_os = "wasi"))]
             StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
@@ -1652,6 +1712,51 @@ impl Stream {
             #[cfg(feature = "ext-pgsql")]
             StreamData::PgsqlLink(l) => Some(l.fd()),
             _ => None,
+        }
+    }
+
+    /// The PHP stream's descriptor cast. A probe must leave an in-memory
+    /// temporary stream alone, while a real cast can spill it to a file.
+    pub(crate) fn descriptor_for_cast(
+        &mut self,
+        vm: &mut Vm,
+        for_select: bool,
+        request_descriptor: bool,
+    ) -> Option<std::os::fd::RawFd> {
+        #[cfg(not(all(not(target_os = "wasi"), feature = "native-openssl")))]
+        let _ = (vm, for_select);
+        #[cfg(all(not(target_os = "wasi"), feature = "native-openssl"))]
+        if let StreamData::Net(socket) = &self.data
+            && let crate::net::Sock::Tls(tls) = &socket.sock
+        {
+            if !for_select {
+                return None;
+            }
+            // xp_ssl.c only drains pending plaintext on an actual select cast
+            // and only when PHP's own read buffer is empty.
+            if request_descriptor && self.readpos == self.writepos {
+                let pending = tls.pending();
+                if pending != 0 {
+                    let _ = self.fill_read_buffer(pending.min(self.chunk_size), vm);
+                }
+            }
+            return self.as_raw_fd();
+        }
+        match &self.data {
+            #[cfg(feature = "ext-zlib")]
+            StreamData::Gz(_) => None,
+            #[cfg(feature = "ext-pgsql")]
+            StreamData::PgsqlLink(link) => {
+                let fd = link.fd();
+                (fd >= 0).then_some(fd)
+            }
+            StreamData::Memory { spill, .. }
+                if matches!(self.stream_type, "TEMP" | "RFC2397")
+                    && (request_descriptor || spill.is_some()) =>
+            {
+                self.spill_for_select()
+            }
+            _ => self.as_raw_fd(),
         }
     }
 
@@ -1684,29 +1789,71 @@ impl Stream {
         spill.as_ref().map(|f| f.as_raw_fd())
     }
 
+    fn flush_write_filters(
+        &mut self,
+        vm: &mut Vm,
+        filters: &[Rc<RefCell<crate::builtins::filters::Filter>>],
+    ) -> bool {
+        let out = self.with_filter_state(filters, || {
+            crate::builtins::filters::flush_chain(
+                vm,
+                filters,
+                crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
+                false,
+            )
+        });
+        let Some(out) = out else {
+            return false;
+        };
+        self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
+        true
+    }
+
+    fn with_filter_state<T>(
+        &mut self,
+        filters: &[Rc<RefCell<crate::builtins::filters::Filter>>],
+        run: impl FnOnce() -> T,
+    ) -> T {
+        let Some(resource) = filters
+            .iter()
+            .find_map(|f| f.borrow().stream.as_ref().and_then(|w| w.upgrade()))
+        else {
+            return run();
+        };
+        let _state = FilterCallbackGuard {
+            resource: &resource,
+            previous_position: resource.filter_position.replace(Some(self.position)),
+            previous_eof: resource.nested_eof.replace(self.at_eof()),
+        };
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if matches!(self.data, StreamData::EvFd { .. }) {
+            let _stream = FilterStreamGuard::new(&resource, self);
+            return run();
+        }
+        run()
+    }
+
     pub fn flush(&mut self, vm: &mut Vm) -> bool {
         // streams.c:1313: a write filter chain first pushes the flush through
         // the chain; the bytes the last filter emits go to the stream
         if !self.write_filters.is_empty() {
-            let f = self.write_filters.clone();
-            let _guard = crate::builtins::filters::lock_chain(&f);
-            let Some(out) = crate::builtins::filters::flush_chain(
-                vm,
-                &f,
-                crate::builtins::filters::PSFS_FLAG_FLUSH_INC,
-                false,
-            ) else {
-                return false;
-            };
-            self.absorb_flush(crate::builtins::filters::Chain::Write, &out, vm);
-            if let StreamData::User(us) = &mut self.data {
-                return us.flush(vm);
+            let filters = self.write_filters.clone();
+            let _guard = crate::builtins::filters::lock_chain(&filters);
+            let flushed = self.flush_write_filters(vm, &filters);
+            // The descriptor stream reports its underlying flush result.
+            if !self.is_ev_descriptor() {
+                return flushed
+                    && match &mut self.data {
+                        StreamData::User(us) => us.flush(vm),
+                        _ => true,
+                    };
             }
-            return true;
         }
         match &mut self.data {
             StreamData::User(us) => us.flush(vm),
             StreamData::File(f) => f.flush().is_ok(),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd { stdio, .. } => stdio.file_mut().is_none_or(|stdio| stdio.flush()),
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
             // php_sockop_flush: a socket is unbuffered, so it always succeeds
@@ -1739,12 +1886,70 @@ impl Stream {
         }
     }
 
+    /// A descriptor cast (other than for select) flushes the stream and
+    /// reconciles its raw offset before checking whether the cast is supported.
+    pub(crate) fn synchronize_stdio_cast(&mut self, vm: &mut Vm) {
+        self.flush(vm);
+        if vm.exception.is_some() {
+            return;
+        }
+        match &mut self.data {
+            StreamData::User(wrapper) if !wrapper.no_seek => {
+                wrapper.seek(vm, self.position, 0);
+            }
+            StreamData::File(_) | StreamData::Memory { .. } => {
+                let _ = self.data.seek(SeekFrom::Start(self.position as u64));
+            }
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd { seekable: true, .. } => {
+                let _ = self.data.seek(SeekFrom::Start(self.position as u64));
+            }
+            _ => return,
+        }
+        self.rbuf.clear();
+        self.readpos = 0;
+        self.writepos = 0;
+    }
+
+    /// Before syncing, PHP casts the borrowed descriptor to a read-only FILE.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    pub(crate) fn prepare_ev_sync(&mut self, vm: &mut Vm) -> (std::os::fd::RawFd, i64, bool, bool) {
+        self.synchronize_stdio_cast(vm);
+        let unread = self.unread_bytes();
+        let filtered = !self.read_filters.is_empty() || !self.write_filters.is_empty();
+        let StreamData::EvFd { fd, stdio, .. } = &mut self.data else {
+            unreachable!("only EvIo descriptor streams use this path");
+        };
+        let initialize_stream_cast = stdio.prepare(fd, filtered);
+        let (warn, flushed) = match stdio.file_mut() {
+            Some(stdio) => (unread, stdio.flush()),
+            None => (0, true),
+        };
+        (fd.number(), warn, flushed, initialize_stream_cast)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ext-ev"))]
+    pub(crate) fn write_only_cast_read_size(&mut self, requested: usize) -> usize {
+        // A write-only read fails before adding any data. Simulate the size
+        // sent to its read op, including growth of an empty PHP read buffer.
+        if !self.read_filters.is_empty() {
+            return self.chunk_size;
+        }
+        if self.direct_read() {
+            return requested;
+        }
+        self.readbuflen = self.readbuflen.max(self.chunk_size);
+        self.readbuflen
+    }
+
     /// `php_stream_truncate_supported` (streams.c:1039): the ops answer
     /// PHP_STREAM_TRUNCATE_SUPPORTED. plain_wrapper refuses fd == -1; memory.c
     /// refuses a read-only buffer.
     pub fn truncate_supported(&self) -> bool {
         match &self.data {
             StreamData::File(_) => true,
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd { .. } => true,
             StreamData::Memory { spill, .. } => spill.is_some() || self.mode.as_bytes() != b"rb",
             _ => false,
         }
@@ -1753,6 +1958,8 @@ impl Stream {
     pub fn truncate(&mut self, size: u64) -> bool {
         match &mut self.data {
             StreamData::File(f) => f.set_len(size).is_ok(),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamData::EvFd { fd, .. } => fd.truncate(size),
             StreamData::Memory {
                 buf,
                 pos: fpos,
@@ -1887,7 +2094,11 @@ pub struct Resource {
     pub kind: RefCell<ResourceKind>,
     /// the eof a filter callback sees through `feof($this->stream)`: the
     /// stream is borrowed by the read that is running the callback
-    pub nested_eof: std::cell::Cell<bool>,
+    pub nested_eof: Cell<bool>,
+    filter_position: Cell<Option<i64>>,
+    /// The live EvIo stream is available here while its filter is running.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    filter_stream: RefCell<Option<Box<Stream>>>,
     /// a close() that arrived while an op held the stream (userspace.c's
     /// flush/close ops run without PHP_STREAM_FLAG_NO_FCLOSE)
     pub pending_close: std::cell::Cell<bool>,
@@ -1899,7 +2110,138 @@ pub struct Resource {
     pub no_filter_remove: std::cell::Cell<u8>,
 }
 
+struct FilterCallbackGuard<'a> {
+    resource: &'a Resource,
+    previous_position: Option<i64>,
+    previous_eof: bool,
+}
+
+impl Drop for FilterCallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.resource.filter_position.set(self.previous_position);
+        self.resource.nested_eof.set(self.previous_eof);
+    }
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+struct FilterStreamGuard<'a> {
+    resource: &'a Resource,
+    stream: &'a mut Stream,
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+impl<'a> FilterStreamGuard<'a> {
+    fn new(resource: &'a Resource, stream: &'a mut Stream) -> Self {
+        let previous = resource
+            .filter_stream
+            .replace(Some(Box::new(std::mem::take(stream))));
+        debug_assert!(previous.is_none());
+        Self { resource, stream }
+    }
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+impl Drop for FilterStreamGuard<'_> {
+    fn drop(&mut self) {
+        *self.stream = *self.resource.filter_stream.take().unwrap();
+    }
+}
+
+pub struct StreamBorrow<'a>(StreamBorrowInner<'a>);
+
+enum StreamBorrowInner<'a> {
+    Direct(RefMut<'a, Stream>),
+    #[cfg(all(unix, feature = "ext-ev"))]
+    Filter {
+        resource: &'a Resource,
+        stream: Option<Box<Stream>>,
+    },
+}
+
+impl Deref for StreamBorrow<'_> {
+    type Target = Stream;
+
+    fn deref(&self) -> &Stream {
+        match &self.0 {
+            StreamBorrowInner::Direct(stream) => stream,
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamBorrowInner::Filter { stream, .. } => stream.as_deref().unwrap(),
+        }
+    }
+}
+
+impl DerefMut for StreamBorrow<'_> {
+    fn deref_mut(&mut self) -> &mut Stream {
+        match &mut self.0 {
+            StreamBorrowInner::Direct(stream) => stream,
+            #[cfg(all(unix, feature = "ext-ev"))]
+            StreamBorrowInner::Filter { stream, .. } => stream.as_deref_mut().unwrap(),
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+impl Drop for StreamBorrowInner<'_> {
+    fn drop(&mut self) {
+        if let Self::Filter { resource, stream } = self {
+            let previous = resource.filter_stream.replace(stream.take());
+            debug_assert!(previous.is_none());
+        }
+    }
+}
+
 impl Resource {
+    pub(crate) fn new(id: i64, kind: ResourceKind) -> Self {
+        Self {
+            id,
+            kind: RefCell::new(kind),
+            nested_eof: Cell::new(false),
+            filter_position: Cell::new(None),
+            #[cfg(all(unix, feature = "ext-ev"))]
+            filter_stream: RefCell::new(None),
+            pending_close: std::cell::Cell::new(false),
+            no_fclose: std::cell::Cell::new(false),
+            no_filter_remove: std::cell::Cell::new(0),
+        }
+    }
+
+    pub(crate) fn filter_callback_position(&self) -> Option<i64> {
+        if self.kind.try_borrow().is_ok() {
+            return None;
+        }
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if self.filter_stream.borrow().is_some() {
+            return None;
+        }
+        self.filter_position.get()
+    }
+
+    pub(crate) fn borrow_stream(&self) -> Option<StreamBorrow<'_>> {
+        let kind = match self.kind.try_borrow_mut() {
+            Ok(kind) => kind,
+            Err(_) => {
+                #[cfg(all(unix, feature = "ext-ev"))]
+                {
+                    // A nested I/O operation can run more filters. Give it the
+                    // stream without holding a borrow on the callback slot.
+                    let stream = self.filter_stream.take()?;
+                    return Some(StreamBorrow(StreamBorrowInner::Filter {
+                        resource: self,
+                        stream: Some(stream),
+                    }));
+                }
+                #[cfg(not(all(unix, feature = "ext-ev")))]
+                return None;
+            }
+        };
+        RefMut::filter_map(kind, |kind| match kind {
+            ResourceKind::Stream(stream) => Some(stream),
+            _ => None,
+        })
+        .ok()
+        .map(|stream| StreamBorrow(StreamBorrowInner::Direct(stream)))
+    }
+
     pub fn is_closed(&self) -> bool {
         matches!(self.kind.try_borrow().as_deref(), Ok(ResourceKind::Closed))
     }
@@ -1997,46 +2339,37 @@ pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     // resource itself dies. Zend removes destroyed resources from its list,
     // so discard those dead entries before adding another one.
     vm.resources.retain(|w| w.strong_count() != 0);
-    let r = Rc::new(Resource {
-        id,
-        kind: RefCell::new(kind),
-        nested_eof: std::cell::Cell::new(false),
-        pending_close: std::cell::Cell::new(false),
-        no_fclose: std::cell::Cell::new(false),
-        no_filter_remove: std::cell::Cell::new(0),
-    });
+    let r = Rc::new(Resource::new(id, kind));
     vm.resources.push(Rc::downgrade(&r));
     Zval::Resource(r)
 }
 
 /// Borrow the stream a filter is attached to, without error reporting: the
 /// filter chain runs under a stream callback, not a builtin argument check.
-pub fn stream_of_resource<'a>(
-    _vm: &mut Vm,
-    r: &'a Resource,
-) -> Option<std::cell::RefMut<'a, Stream>> {
-    std::cell::RefMut::filter_map(r.kind.try_borrow_mut().ok()?, |k| match k {
-        ResourceKind::Stream(s) => Some(s),
-        _ => None,
-    })
-    .ok()
+pub fn stream_of_resource<'a>(_vm: &mut Vm, r: &'a Resource) -> Option<StreamBorrow<'a>> {
+    r.borrow_stream()
 }
 
 /// Borrow the stream inside a resource zval, or raise the PHP error.
-pub fn stream_of<'a>(vm: &mut Vm, v: &'a Zval) -> Option<std::cell::RefMut<'a, Stream>> {
+pub fn stream_of<'a>(vm: &mut Vm, v: &'a Zval) -> Option<StreamBorrow<'a>> {
+    stream_of_arg(vm, v, 1)
+}
+
+pub(crate) fn stream_of_arg<'a>(
+    vm: &mut Vm,
+    v: &'a Zval,
+    index: usize,
+) -> Option<StreamBorrow<'a>> {
     let Zval::Resource(r) = v else {
         vm.arg_type_error(
-            1,
+            index,
             &format!("must be of type resource, {} given", v.value_name()),
         );
         return None;
     };
-    if !matches!(*r.kind.borrow(), ResourceKind::Stream(_)) {
-        vm.arg_type_error(1, "must be an open stream resource");
-        return None;
+    let stream = r.borrow_stream();
+    if stream.is_none() {
+        vm.arg_type_error(index, "must be an open stream resource");
     }
-    Some(std::cell::RefMut::map(r.kind.borrow_mut(), |k| match k {
-        ResourceKind::Stream(s) => s,
-        _ => unreachable!(),
-    }))
+    stream
 }

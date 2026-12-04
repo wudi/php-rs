@@ -301,8 +301,8 @@ fn ser_intern(vm: &mut Vm, buf: &mut impl ByteOutput, v: &Zval, st: &RefCell<Ser
             ser_nested(vm, buf, &entries, a.len(), false, st, Some(a));
         }
         Zval::Obj(o) => ser_object(vm, buf, o, st),
-        // resources serialize as integer 0 (php_var_serialize_intern)
-        Zval::Resource(_) => buf.extend_from_slice(b"i:0;"),
+        // php_var_serialize_intern's fallback for resources and internal tags.
+        Zval::Resource(_) | Zval::Indirect(_) => buf.extend_from_slice(b"i:0;"),
         Zval::Ref(_) => {}
     }
 }
@@ -468,7 +468,23 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
         o
     };
     let incomplete = ser_class_name(buf, o);
+    #[cfg(not(all(unix, feature = "ext-ev")))]
     let entries = object_props(o);
+    #[cfg(all(unix, feature = "ext-ev"))]
+    let entries = {
+        let computed = super::ev::computed_properties(vm, o);
+        let mut entries = object_props_with(o, computed.as_deref());
+        if let Some(computed) = computed {
+            for (key, value) in computed.iter() {
+                if let Some((_, slot)) = entries.iter_mut().find(|(name, _)| name == &*key) {
+                    *slot = value.clone();
+                } else {
+                    entries.push((key.clone(), value.clone()));
+                }
+            }
+        }
+        entries
+    };
     let mut count = entries.len();
     if count > 0 && incomplete {
         count -= 1;
@@ -479,16 +495,31 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
 /// The serializable property table: initialized declared slots (mangled
 /// names) then dynamic properties, keys as stored (strings).
 pub(crate) fn object_props(o: &ZObj) -> Vec<(Key, Zval)> {
+    object_props_with(o, None)
+}
+
+fn object_props_with(o: &ZObj, overlay: Option<&ZArray>) -> Vec<(Key, Zval)> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     {
         let props = o.props.borrow();
         for info in &ce.slots {
-            let v = &props[info.slot as usize];
-            if v.is_undef() || info.is_virtual() {
+            if info.is_virtual() {
                 continue;
             }
-            out.push((Key::Str(mangle_prop_name(info)), elem(v, is_single_ref(v))));
+            let key = Key::Str(mangle_prop_name(info));
+            let v = &props[info.slot as usize];
+            let value = if v.is_undef() {
+                let Some(value) =
+                    overlay.and_then(|table| table.query(&key, |v| elem(v, is_single_ref(v))))
+                else {
+                    continue;
+                };
+                value
+            } else {
+                elem(v, is_single_ref(v))
+            };
+            out.push((key, value));
         }
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -514,7 +545,13 @@ enum Found {
 /// `php_var_serialize_get_sleep_props`.
 fn sleep_props(vm: &mut Vm, o: &ZObj, names: &ArrayHandle) -> Option<Vec<(ZStr, Zval)>> {
     let ce = o.ce().clone();
+    #[cfg(all(unix, feature = "ext-ev"))]
+    let computed = super::ev::computed_properties(vm, o);
     let find = |name: &[u8]| -> Found {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let Some(value) = computed.as_ref().and_then(|props| props.get_str(name)) {
+            return Found::Val(value.clone());
+        }
         for info in &ce.slots {
             if info.is_virtual() {
                 continue;

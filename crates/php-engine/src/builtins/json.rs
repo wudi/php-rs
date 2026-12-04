@@ -414,7 +414,13 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<ArraySnapshot<(Key, Zval)>> {
         return Some(out);
     }
     if let Some(a) = super::classes::object_properties_hook(vm, o, false, false) {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let ev_object = super::ev::has_object_properties(o);
         for (k, v) in a.iter() {
+            #[cfg(all(unix, feature = "ext-ev"))]
+            if ev_object && matches!(&*k, Key::Str(name) if name.first() == Some(&0)) {
+                continue;
+            }
             out.push((k.clone(), v.clone()));
         }
         return Some(out);
@@ -681,7 +687,7 @@ fn encode_zval(
             let v = r.get();
             return encode_zval(vm, buf, &v, options, enc);
         }
-        Zval::Resource(_) => {
+        Zval::Resource(_) | Zval::Indirect(_) => {
             // json_encoder.c:682: no partial flag means nothing is written
             enc.error_code = ERROR_UNSUPPORTED_TYPE;
             if options & PARTIAL_OUTPUT_ON_ERROR != 0 {

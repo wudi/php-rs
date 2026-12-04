@@ -257,6 +257,8 @@ struct ArrayBody {
     /// separate so an explicitly stored i64::MIN remains distinguishable.
     next_free: i64,
     next_free_present: bool,
+    /// Zend's add-new property walks can append buckets with the same name.
+    has_duplicate_keys: bool,
     /// `nInternalPointer` (position into `data`).
     ip: u32,
     /// Bumped whenever positions move (compaction / rebuild).
@@ -323,6 +325,7 @@ impl ArrayBody {
             n_live: self.n_live,
             next_free: self.next_free,
             next_free_present: self.next_free_present,
+            has_duplicate_keys: self.has_duplicate_keys && !empty,
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
             foreach_offset: self.foreach_offset,
@@ -535,6 +538,7 @@ impl ArrayBody {
             n_live: 0,
             next_free: 0,
             next_free_present: false,
+            has_duplicate_keys: false,
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -593,6 +597,7 @@ impl ArrayBody {
             n_live: n as u32,
             next_free: used as i64,
             next_free_present: n > 0,
+            has_duplicate_keys: false,
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -860,6 +865,12 @@ impl ArrayBody {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
+        if self.has_duplicate_keys {
+            return self
+                .data
+                .iter()
+                .rposition(|b| !b.val.is_undef() && *b.key == *k);
+        }
         match &self.index {
             None => match k {
                 Key::Int(i) if *i >= 0 && (*i as usize) < self.data.len() => {
@@ -893,6 +904,11 @@ impl ArrayBody {
     fn find_str_pos_with(&self, k: &[u8], hash: impl FnOnce() -> u64) -> Option<usize> {
         if self.storage_flags.get() & 1 != 0 {
             return None;
+        }
+        if self.has_duplicate_keys {
+            return self.data.iter().rposition(|b| {
+                !b.val.is_undef() && matches!(&*b.key, Key::Str(s) if s.as_bytes() == k)
+            });
         }
         let ix = self.index.as_ref()?;
         let data = &self.data;

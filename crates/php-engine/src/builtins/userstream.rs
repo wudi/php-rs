@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::object::ZObj;
+use crate::resource::{Resource, ResourceKind, Stream, StreamData};
 use crate::vm::Vm;
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -23,6 +24,31 @@ pub struct UserStream {
     pub no_seek: bool,
     /// the stream resource, for the PHP_STREAM_FLAG_NO_FCLOSE window
     pub res: std::rc::Weak<crate::resource::Resource>,
+}
+
+pub(crate) struct CastDescriptor {
+    pub number: i32,
+    // A descriptor cast borrows the returned stream without keeping it open.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    pub source: std::rc::Weak<crate::resource::Resource>,
+}
+
+struct StreamCloseGuard {
+    resource: Rc<Resource>,
+    previous: bool,
+}
+
+impl StreamCloseGuard {
+    fn new(resource: Rc<Resource>) -> Self {
+        let previous = resource.no_fclose.replace(true);
+        Self { resource, previous }
+    }
+}
+
+impl Drop for StreamCloseGuard {
+    fn drop(&mut self) {
+        self.resource.no_fclose.set(self.previous);
+    }
 }
 
 impl UserStream {
@@ -49,16 +75,6 @@ pub enum Called {
 
 impl UserStream {
     fn call(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>) -> Called {
-        self.call_as(vm, method, args, false)
-    }
-
-    /// The read/write/seek/cast ops run with PHP_STREAM_FLAG_NO_FCLOSE set
-    /// (userspace.c:570, 620, 745, 1418): a fclose() inside them only warns.
-    fn call_guarded(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>) -> Called {
-        self.call_as(vm, method, args, true)
-    }
-
-    fn call_as(&mut self, vm: &mut Vm, method: &str, args: Vec<Zval>, guard: bool) -> Called {
         let obj = self.obj.borrow().clone();
         let Some(obj) = obj else {
             return Called::Missing;
@@ -84,12 +100,7 @@ impl UserStream {
             }
             None => return Called::Missing,
         };
-        let res = if guard { self.res.upgrade() } else { None };
-        let saved = res.as_ref().map(|r| r.no_fclose.replace(true));
         let r = vm.invoke_call(call, args);
-        if let (Some(r), Some(saved)) = (&res, saved) {
-            r.no_fclose.set(saved);
-        }
         match (r, vm.exception.is_some()) {
             (Some(v), false) => Called::Value(v),
             (_, true) => Called::Threw,
@@ -120,9 +131,10 @@ impl UserStream {
 
     /// `php_userstreamop_read` (userspace.c:573).
     pub fn read(&mut self, vm: &mut Vm, count: usize) -> Option<Vec<u8>> {
-        let r = self.call_guarded(vm, "stream_read", vec![Zval::Long(count as i64)]);
+        let _guard = self.res.upgrade().map(StreamCloseGuard::new);
+        let r = self.call(vm, "stream_read", vec![Zval::Long(count as i64)]);
         let class = self.class.clone();
-        let data = match r {
+        let result = match r {
             Called::Threw => return None,
             Called::Missing => {
                 Self::not_implemented(vm, &class, "stream_read", true);
@@ -130,22 +142,25 @@ impl UserStream {
                 return None;
             }
             Called::Value(Zval::Bool(false)) => return None,
-            Called::Value(v) => self.coerce_read_value(vm, v)?,
+            Called::Value(value) => value,
         };
-        let mut out = data;
-        if out.len() > count {
+        let bytes = Self::coerce_read_value(vm, &result);
+        // Zend releases the stream_read result as part of converting it,
+        // before reporting an oversized result or asking about EOF.
+        drop(result);
+        vm.run_dtors_keep_exception();
+        let mut bytes = bytes?;
+        if bytes.len() > count {
             let f = vm.current_function_name();
             vm.warn(format!(
                 "{f}(): {class}::stream_read - read {} bytes more data than requested ({} read, {count} max) - excess data will be lost",
-                out.len() - count,
-                out.len(),
+                bytes.len() - count,
+                bytes.len(),
                 class = class.to_string_lossy()
             ));
-            out.truncate(count);
+            bytes.truncate(count);
         }
-        // userspace.c:664: the read op asks the wrapper for eof itself,
-        // still under NO_FCLOSE
-        match self.call_guarded(vm, "stream_eof", Vec::new()) {
+        match self.call(vm, "stream_eof", Vec::new()) {
             Called::Threw => return None,
             Called::Missing => {
                 Self::not_implemented(vm, &class, "stream_eof", true);
@@ -158,27 +173,31 @@ impl UserStream {
                 }
             }
         }
-        Some(out)
+        vm.run_dtors_keep_exception();
+        Some(bytes)
     }
 
     /// `try_convert_to_string` (userspace.c:617): an object without
     /// __toString is a fatal "Object of class X could not be converted".
-    fn coerce_read_value(&mut self, vm: &mut Vm, v: Zval) -> Option<Vec<u8>> {
+    fn coerce_read_value(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
         match v {
-            Zval::Obj(o) => vm.object_to_string(&o).map(|s| s.to_vec()),
-            Zval::Ref(r) => self.coerce_read_value(vm, r.get()),
+            Zval::Obj(o) => vm.object_to_string(o).map(|s| s.to_vec()),
+            Zval::Ref(r) => Self::coerce_read_value(vm, &r.get()),
             Zval::Undef | Zval::Null | Zval::Bool(false) => Some(Vec::new()),
-            other => Some(vm.zval_to_bytes_silent(&other)),
+            other => Some(vm.zval_to_bytes_silent(other)),
         }
     }
 
     /// `php_userstreamop_write` (userspace.c:511).
     pub fn write(&mut self, vm: &mut Vm, data: &[u8]) -> Option<usize> {
-        let r = self.call_guarded(
-            vm,
-            "stream_write",
-            vec![Zval::Str(ZStr::new(data.to_vec()))],
-        );
+        let r = {
+            let _guard = self.res.upgrade().map(StreamCloseGuard::new);
+            self.call(
+                vm,
+                "stream_write",
+                vec![Zval::Str(ZStr::new(data.to_vec()))],
+            )
+        };
         let class = self.class.clone();
         match r {
             Called::Threw => None,
@@ -219,8 +238,9 @@ impl UserStream {
     /// `php_userstreamop_seek` (userspace.c:731): stream_seek then stream_tell
     /// give the new offset.
     pub fn seek(&mut self, vm: &mut Vm, offset: i64, whence: i64) -> Option<i64> {
+        let _guard = self.res.upgrade().map(StreamCloseGuard::new);
         let class = self.class.clone();
-        match self.call_guarded(
+        let success = match self.call(
             vm,
             "stream_seek",
             vec![Zval::Long(offset), Zval::Long(whence)],
@@ -230,10 +250,13 @@ impl UserStream {
                 return None;
             }
             Called::Threw => return None,
-            Called::Value(v) if !Self::truthy(&v) => return None,
-            Called::Value(_) => {}
+            Called::Value(value) => crate::vm::ops::truthy(&value),
+        };
+        vm.run_dtors_keep_exception();
+        if !success {
+            return None;
         }
-        match self.call(vm, "stream_tell", Vec::new()) {
+        let position = match self.call(vm, "stream_tell", Vec::new()) {
             Called::Missing => {
                 Self::not_implemented(vm, &class, "stream_tell", false);
                 None
@@ -241,66 +264,156 @@ impl UserStream {
             Called::Threw => None,
             Called::Value(Zval::Long(l)) => Some(l),
             Called::Value(_) => None,
-        }
+        };
+        vm.run_dtors_keep_exception();
+        position
     }
 
     /// `php_userstreamop_cast` (userspace.c:1397): the fd of the stream the
     /// wrapper hands back, or None when it refuses.
     pub fn cast(&mut self, vm: &mut Vm, castas: i64) -> Option<i32> {
+        self.cast_with_errors(vm, castas, true).map(|fd| fd.number)
+    }
+
+    pub(crate) fn cast_with_errors(
+        &mut self,
+        vm: &mut Vm,
+        castas: i64,
+        report_errors: bool,
+    ) -> Option<CastDescriptor> {
         let class = self.class.clone();
-        match self.call_guarded(vm, "stream_cast", vec![Zval::Long(castas)]) {
-            Called::Threw => None,
+        let mode = if castas == 3 { 3 } else { 0 };
+        // userspace.c keeps the outer stream protected during validation and
+        // during a recursive cast of the stream returned by the callback.
+        let _guard = self.res.upgrade().map(StreamCloseGuard::new);
+        let value = match self.call(vm, "stream_cast", vec![Zval::Long(mode)]) {
+            Called::Threw => return None,
             Called::Missing => {
-                let f = vm.current_function_name();
-                vm.warn(format!(
-                    "{f}(): {}::stream_cast is not implemented!",
-                    class.to_string_lossy()
-                ));
-                None
+                if report_errors {
+                    let f = vm.current_function_name();
+                    vm.warn(format!(
+                        "{f}(): {}::stream_cast is not implemented!",
+                        class.to_string_lossy()
+                    ));
+                }
+                return None;
             }
-            Called::Value(v) if !Self::truthy(&v) => None,
-            // userspace.c:1443: returning the wrapper's own stream is refused
-            Called::Value(Zval::Resource(r)) if self.res.ptr_eq(&Rc::downgrade(&r)) => {
-                let f = vm.current_function_name();
-                vm.warn(format!(
-                    "{f}(): {class}::stream_cast must not return itself",
+            Called::Value(value) => value,
+        };
+        if !crate::vm::ops::truthy(&value) {
+            return None;
+        }
+        let invalid = if let Zval::Resource(resource) = value {
+            if self.res.ptr_eq(&Rc::downgrade(&resource)) {
+                if report_errors {
+                    let f = vm.current_function_name();
+                    vm.warn(format!(
+                        "{f}(): {class}::stream_cast must not return itself",
+                        class = class.to_string_lossy()
+                    ));
+                }
+                return None;
+            }
+            let mut kind = resource.kind.try_borrow_mut().ok()?;
+            if let ResourceKind::Stream(stream) = &mut *kind {
+                return Self::cast_returned_stream(vm, &resource, stream, castas, report_errors);
+            }
+            "resource"
+        } else {
+            "argument"
+        };
+
+        // php_stream_from_zval_no_verify validates a truthy return even on a
+        // probe. Only the warning controlled by retptr is skipped in that case.
+        let function = vm.current_function_name();
+        vm.type_error(format!(
+            "{function}(): supplied {invalid} is not a valid stream resource"
+        ));
+        if report_errors {
+            vm.docref_warning(
+                &function,
+                format!(
+                    "{class}::stream_cast must return a stream resource",
                     class = class.to_string_lossy()
-                ));
-                None
+                )
+                .as_bytes(),
+            );
+        }
+        None
+    }
+
+    fn cast_returned_stream(
+        vm: &mut Vm,
+        _resource: &Rc<Resource>,
+        stream: &mut Stream,
+        castas: i64,
+        request_descriptor: bool,
+    ) -> Option<CastDescriptor> {
+        // userspace.c calls the full php_stream_cast on the returned stream.
+        // It reports failure even while the outer cast is only probing.
+        if request_descriptor && castas != 3 {
+            stream.synchronize_stdio_cast(vm);
+        }
+        if vm.exception.is_some() {
+            return None;
+        }
+        if !stream.read_filters.is_empty() || !stream.write_filters.is_empty() {
+            vm.docref_warning(
+                &vm.current_function_name(),
+                b"Cannot cast a filtered stream on this system",
+            );
+            return None;
+        }
+        let fd = match &mut stream.data {
+            StreamData::User(wrapper) => wrapper.cast_with_errors(vm, castas, request_descriptor),
+            _ => stream
+                .descriptor_for_cast(vm, castas == 3, request_descriptor)
+                .map(|number| CastDescriptor {
+                    number,
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    source: Rc::downgrade(_resource),
+                }),
+        };
+        if fd.is_none() {
+            vm.docref_warning(
+                &vm.current_function_name(),
+                format!(
+                    "Cannot represent a stream of type {} as a {}",
+                    stream.stream_type,
+                    Self::cast_name(castas)
+                )
+                .as_bytes(),
+            );
+        } else if stream.unread_bytes() > 0 {
+            #[cfg(all(unix, feature = "ext-ev"))]
+            if matches!(
+                stream.data,
+                StreamData::EvFd {
+                    stdio: super::ev::fd::StdioCast::Stream,
+                    ..
+                }
+            ) {
+                return fd;
             }
-            // the returned stream may be the one whose kind is borrowed
-            Called::Value(Zval::Resource(r)) => match r.kind.try_borrow_mut() {
-                Ok(mut k) => match &mut *k {
-                    crate::resource::ResourceKind::Stream(s) => match &mut s.data {
-                        // userspace.c:1453: casting a returned user stream
-                        // recurses into its own stream_cast
-                        crate::resource::StreamData::User(us2) => {
-                            let fd = us2.cast(vm, castas);
-                            if fd.is_none() {
-                                // cast.c:316: the recursive cast runs with
-                                // show_err, so its failure is reported too
-                                let label = s.stream_type;
-                                let f = vm.current_function_name();
-                                vm.warn(format!(
-                                    "{f}(): Cannot represent a stream of type {label} as a select()able descriptor"
-                                ));
-                            }
-                            fd
-                        }
-                        _ => s.as_raw_fd(),
-                    },
-                    _ => None,
-                },
-                Err(_) => None,
-            },
-            Called::Value(_) => {
-                let f = vm.current_function_name();
-                vm.warn(format!(
-                    "{f}(): {class}::stream_cast must return a stream resource",
-                    class = class.to_string_lossy()
-                ));
-                None
-            }
+            // Unlike the outer EvIo cast, this recursive cast has no INTERNAL flag.
+            vm.docref_warning(
+                &vm.current_function_name(),
+                format!(
+                    "{} bytes of buffered data lost during stream conversion!",
+                    stream.unread_bytes()
+                )
+                .as_bytes(),
+            );
+        }
+        fd
+    }
+
+    pub(crate) fn cast_name(castas: i64) -> &'static str {
+        match castas {
+            0 => "STDIO FILE*",
+            1 => "File Descriptor",
+            2 => "Socket Descriptor",
+            _ => "select()able descriptor",
         }
     }
 

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::paths::{FetchMode, Keep, Loc};
 use super::{Frame, Vm};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, PropInfo, PropInfoRef, cflags};
+use crate::class::{ClassEntry, ClassId, PropInfo, PropInfoRef, cflags};
 use crate::func::{Func, FuncRef, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj, oflags};
 use crate::opcode::{Op, Opcode, Operand};
@@ -70,7 +70,7 @@ fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
         Zval::Arr(_) => mask::ARRAY,
         Zval::Obj(_) => mask::OBJECT,
         Zval::Resource(_) => mask::RESOURCE,
-        Zval::Ref(_) => return false,
+        Zval::Ref(_) | Zval::Indirect(_) => return false,
     };
     mask & kind != 0
 }
@@ -94,7 +94,7 @@ pub enum HookedProps {
     /// `ZEND_PROP_PURPOSE_VAR_EXPORT`: read_property, unmangled names
     VarExport,
     /// `ZEND_PROP_PURPOSE_GET_OBJECT_VARS`: read_property, unmangled names
-    ObjectVars,
+    ObjectVars(Option<ClassId>),
 }
 
 pub fn visibility_str(flags: u32) -> &'static str {
@@ -297,7 +297,7 @@ impl Vm<'_> {
         name: &ZStr,
         by_ref: bool,
     ) -> Option<Zval> {
-        let v = self.read_hooked_property(o, info, name, true);
+        let v = self.read_hooked_enumeration_value(o, info, name);
         if self.exception.is_some() {
             return None;
         }
@@ -311,6 +311,20 @@ impl Vm<'_> {
             });
         }
         Some(v.deref())
+    }
+
+    fn read_hooked_enumeration_value(&mut self, o: &ZObj, info: &PropInfoRef, name: &ZStr) -> Zval {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if name.as_bytes() == b"data"
+            && let Some(value) = crate::builtins::ev::native_data(o)
+        {
+            return value;
+        }
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let Some(value) = crate::builtins::ev::read_property(self, o, name) {
+            return value;
+        }
+        self.read_hooked_property(o, info, name, true)
     }
 
     /// `zho_build_properties_ex(zobj, check_access=true, force_ptr=true, false)`:
@@ -1493,6 +1507,12 @@ impl Vm<'_> {
         name: &ZStr,
         r: ZRef,
     ) -> Option<Zval> {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let Some(slot) = crate::builtins::ev::hooked_data_slot(o, name) {
+            let old = std::mem::replace(&mut o.props.borrow_mut()[slot], Zval::Ref(r.clone()));
+            drop(old);
+            return Some(r.get());
+        }
         let scope = self.scope_of(fi);
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, scope.as_ref()) {
@@ -1563,6 +1583,10 @@ impl Vm<'_> {
         // handlers that implement get_property_ptr_ptr themselves
         if let Some(loc) = crate::builtins::classes::property_location_hook(self, o, name, mode) {
             return loc;
+        }
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let Some(slot) = crate::builtins::ev::hooked_data_slot(o, name) {
+            return Loc::Ptr(super::paths::follow_declared(o, slot, keep));
         }
         crate::builtins::classes::property_ptr_hook(self, o, name);
         if self.exception.is_some() || self.bailout {
@@ -2015,6 +2039,13 @@ impl Vm<'_> {
         mode: FetchMode,
         keep: &mut Vec<Keep>,
     ) -> (Loc, Option<PropInfoRef>) {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let Some(slot) = crate::builtins::ev::hooked_data_slot(o, name) {
+            return (
+                Loc::Ptr(super::paths::declared_location(o, slot, keep)),
+                None,
+            );
+        }
         let loc = self.property_location(fi, o, name, mode, keep);
         // property_location follows refs; we need the slot itself
         if let Loc::Ptr(_) = loc {
@@ -2640,6 +2671,8 @@ impl Vm<'_> {
                     d.as_mut().and_then(|d| d.remove(&Key::Str(name.clone())))
                 };
                 if removed.is_some() {
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    crate::builtins::ev::notify_dynamic_property_removed(o, name);
                     drop(removed);
                     return;
                 }
@@ -3464,7 +3497,7 @@ impl Vm<'_> {
     pub fn object_to_array(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
         // a shadowed private property has one slot per declaring class, so the
         // cast reads the slots rather than the name-keyed hooked table
-        let a = if crate::builtins::classes::hooked_props(o) {
+        let a = if Self::use_standard_hooked_cast(o) {
             self.object_std_props(o, for_debug)
         } else {
             self.object_raw_props(o, for_debug)
@@ -3487,15 +3520,15 @@ impl Vm<'_> {
     pub fn object_raw_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
         // a class with hooks builds its own table, and for VAR_EXPORT the
         // consumer reads each hooked entry through read_property
-        if crate::builtins::classes::hooked_props(o) {
-            return self.hooked_object_props(o, HookedProps::VarExport);
-        }
         if for_debug {
             if let Some(a) = crate::builtins::classes::object_properties_hook(self, o, true, false)
             {
                 return a;
             }
             return self.object_std_props(o, true);
+        }
+        if crate::builtins::classes::hooked_props(o) {
+            return self.hooked_object_props(o, HookedProps::VarExport);
         }
         // ZEND_PROP_PURPOSE_VAR_EXPORT initializes a lazy object
         if crate::builtins::lazy::must_init(o) {
@@ -3542,7 +3575,7 @@ impl Vm<'_> {
     pub fn object_to_array_no_init(&mut self, o: &ZObj) -> ZArray {
         // ZEND_PROP_PURPOSE_ARRAY_CAST reads the handlers' table, so a hooked
         // property shows its backing slot rather than the get hook's value
-        let a = if crate::builtins::classes::hooked_props(o) {
+        let a = if Self::use_standard_hooked_cast(o) {
             self.object_slot_table(o)
         } else if let Some(hooked) =
             crate::builtins::classes::object_properties_hook(self, o, false, false)
@@ -3561,6 +3594,14 @@ impl Vm<'_> {
             out.set(k, v.clone());
         }
         out
+    }
+
+    fn use_standard_hooked_cast(o: &ZObj) -> bool {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if crate::builtins::ev::has_object_properties(o) {
+            return false;
+        }
+        crate::builtins::classes::hooked_props(o)
     }
 
     /// `(array)` of a std object whose properties hash was never built.
@@ -3657,11 +3698,12 @@ impl Vm<'_> {
     /// each hooked entry is read through read_property (and so runs the get
     /// hook) and in how a mangled private/protected name is presented.
     pub(crate) fn hooked_object_props(&mut self, o: &ZObj, purpose: HookedProps) -> ZArray {
-        ZArray::from_entries(
-            self.hooked_object_prop_entries(o, purpose, true)
-                .into_iter()
-                .collect(),
-        )
+        let entries = self.hooked_object_prop_entries(o, purpose, true);
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if crate::builtins::ev::has_object_properties(o) {
+            return ZArray::from_property_buckets(entries);
+        }
+        ZArray::from_entries(entries)
     }
 
     /// The `(name, value)` pairs of `zho_build_properties_ex`.
@@ -3680,6 +3722,8 @@ impl Vm<'_> {
             chain.push(x);
         }
         let mut entries: Vec<(ZStr, Zval)> = Vec::new();
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let cached = crate::builtins::ev::cached_properties(o);
         for pce in chain.iter().rev() {
             for info in pce.props.values() {
                 if info.is_static() {
@@ -3702,6 +3746,14 @@ impl Vm<'_> {
                 {
                     name = unmangled;
                 }
+                if info.has_hooks()
+                    && let HookedProps::ObjectVars(scope) = purpose
+                {
+                    let scope = scope.map(crate::class::class_by_id);
+                    if !self.prop_name_accessible(&ce, &name, scope.as_ref()) {
+                        continue;
+                    }
+                }
                 let val = if info.has_hooks() {
                     if info.is_virtual() {
                         // no backing slot: only the get hook has a value
@@ -3709,7 +3761,7 @@ impl Vm<'_> {
                             continue;
                         }
                         let n = info.name.clone();
-                        let v = self.read_hooked_property(o, info, &n, true);
+                        let v = self.read_hooked_enumeration_value(o, info, &n);
                         if self.exception.is_some() {
                             continue;
                         }
@@ -3720,7 +3772,7 @@ impl Vm<'_> {
                             continue;
                         }
                         let n = info.name.clone();
-                        let r = self.read_hooked_property(o, info, &n, true);
+                        let r = self.read_hooked_enumeration_value(o, info, &n);
                         if self.exception.is_some() {
                             continue;
                         }
@@ -3730,6 +3782,12 @@ impl Vm<'_> {
                     // a virtual property has no backing value to report
                     continue;
                 } else {
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    let v = (info.name.as_bytes() == b"data")
+                        .then(|| crate::builtins::ev::declared_data(o, false))
+                        .flatten()
+                        .unwrap_or_else(|| o.props.borrow()[info.slot as usize].clone());
+                    #[cfg(not(all(unix, feature = "ext-ev")))]
                     let v = o.props.borrow()[info.slot as usize].clone();
                     if v.is_undef() {
                         continue;
@@ -3744,6 +3802,14 @@ impl Vm<'_> {
             }
         }
         // dynamic properties follow, skipping the indirect backing slots
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if include_dynamic && let Some(table) = cached {
+            for (k, v) in table.iter() {
+                if let Key::Str(s) = &*k {
+                    entries.push((s.clone(), v.clone()));
+                }
+            }
+        }
         if include_dynamic && let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, v) in d.iter() {
                 if v.is_undef() {
@@ -3764,21 +3830,37 @@ impl Vm<'_> {
     /// `for_debug` selects `ZEND_PROP_PURPOSE_DEBUG`, which does not
     /// initialize a lazy object; every other purpose does.
     pub fn object_std_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
+        self.object_std_props_with(o, for_debug, None)
+    }
+
+    pub(crate) fn object_std_props_with(
+        &mut self,
+        o: &ZObj,
+        for_debug: bool,
+        overlay: Option<&ZArray>,
+    ) -> ZArray {
         if crate::builtins::lazy::must_init(o)
             && !for_debug
             && let Some(inst) = crate::builtins::lazy::init_lazy(self, o)
         {
-            return self.object_std_props(&inst, for_debug);
+            return self.object_std_props_with(&inst, for_debug, overlay);
         }
         let ce = o.ce().clone();
         let mut entries = Vec::new();
         let props = o.props.borrow();
         for info in &ce.slots {
+            let key = Key::Str(mangle_prop_name(info));
             let v = &props[info.slot as usize];
-            if v.is_undef() {
-                continue;
-            }
-            entries.push((Key::Str(mangle_prop_name(info)), v.clone()));
+            let value = if v.is_undef() {
+                // Zend's standard table retains the bucket for an unset slot.
+                let Some(value) = overlay.and_then(|table| table.query(&key, Zval::clone)) else {
+                    continue;
+                };
+                value
+            } else {
+                v.clone()
+            };
+            entries.push((key, value));
         }
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
@@ -3789,7 +3871,13 @@ impl Vm<'_> {
             }
         }
         o.order_props(&mut entries);
-        ZArray::from_entries(entries)
+        let mut properties = ZArray::from_entries(entries);
+        if let Some(overlay) = overlay {
+            for (key, value) in overlay.iter() {
+                properties.set(key.clone(), value.clone());
+            }
+        }
+        properties
     }
 
     // ---- ArrayAccess -------------------------------------------------------------------------------------

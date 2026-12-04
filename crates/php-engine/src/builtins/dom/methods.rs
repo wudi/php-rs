@@ -2843,7 +2843,7 @@ fn schema_validate(vm: &mut Vm, a: &mut CallArgs, is_file: bool) -> Zval {
     document::emit_parse_errors(vm, &fname, &errors);
     let _ = o;
     // a resolver that called die() ends the script here
-    if vm.exiting || vm.bailout {
+    if vm.is_exiting() || vm.bailout {
         return Zval::Bool(false);
     }
     if r < 0 {
@@ -2893,7 +2893,7 @@ fn relaxng_validate(vm: &mut Vm, a: &mut CallArgs, is_file: bool) -> Zval {
     });
     let fname = vm.current_function_name();
     document::emit_parse_errors(vm, &fname, &errors);
-    if vm.exiting || vm.bailout {
+    if vm.is_exiting() || vm.bailout {
         return Zval::Bool(false);
     }
     if r < 0 {

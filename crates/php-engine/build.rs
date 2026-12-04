@@ -539,6 +539,19 @@ fn main() {
         println!("cargo:rustc-link-lib=ffi");
     }
     build_timelib();
+    if std::env::var_os("CARGO_FEATURE_EXT_EV").is_some()
+        && std::env::var_os("CARGO_CFG_UNIX").is_some()
+    {
+        println!("cargo:rerun-if-changed=shim/ev_shim.c");
+        println!("cargo:rerun-if-changed=third_party/libev");
+        cc::Build::new()
+            .file("shim/ev_shim.c")
+            .include("third_party/libev")
+            .std("gnu11")
+            .define("NDEBUG", None)
+            .warnings(false)
+            .compile("php_rs_ev");
+    }
     if std::env::var_os("CARGO_FEATURE_EXT_LIBXML").is_some() {
         build_xml();
         build_dom();

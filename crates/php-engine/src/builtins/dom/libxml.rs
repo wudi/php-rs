@@ -412,7 +412,7 @@ unsafe extern "C" fn entity_loader(
     }
     let retval = vm.call_value(&cb, vec![string(id), string(url), Zval::arr(context)]);
     // the resolver exited (`die`) or bailed out: nothing more is reported
-    if vm.exiting || vm.bailout {
+    if vm.is_exiting() || vm.bailout {
         return std::ptr::null_mut();
     }
     match retval {
@@ -655,7 +655,7 @@ extern "C" fn generic_error(
         return;
     };
     let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
-    if msg.is_null() || vm.bailout || vm.exiting {
+    if msg.is_null() || vm.bailout || vm.is_exiting() {
         return;
     }
     let bytes = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().to_vec();

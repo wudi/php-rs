@@ -901,7 +901,7 @@ fn can_catch_child_exception(vm: &Vm, flags: i64) -> bool {
         && vm
             .exception
             .as_ref()
-            .is_some_and(|ex| ex.flags() & oflags::GRACEFUL_EXIT == 0)
+            .is_some_and(|ex| ex.flags() & oflags::EXIT_EXCEPTION == 0)
 }
 
 /// `spl_caching_it_next`.

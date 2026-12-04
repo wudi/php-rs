@@ -11,6 +11,9 @@
   See [PHP's licensing notes](https://www.php.net/license/).
 - **timelib** is vendored from php-src's `ext/date/lib` and includes its
   [MIT license](crates/php-engine/third_party/timelib/LICENSE.rst).
+- **libev 4.27** is vendored from PECL Ev 1.2.3 under the BSD license option.
+  See its [license](crates/php-engine/third_party/libev/LICENSE) and
+  [source provenance](crates/php-engine/third_party/libev/SOURCE).
 - **Lexbor** includes its [license](crates/php-engine/third_party/lexbor/LICENSE)
   and [notice](crates/php-engine/third_party/lexbor/NOTICE).
 - **file/libmagic** includes its

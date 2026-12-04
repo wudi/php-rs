@@ -180,6 +180,7 @@ fn var_dump_into(
     }
     match v {
         Zval::Undef | Zval::Null => out.extend_from_slice(b"NULL\n"),
+        Zval::Indirect(_) => out.extend_from_slice(b"UNKNOWN:0\n"),
         Zval::Bool(b) => out.extend_from_slice(if *b {
             b"bool(true)\n"
         } else {
@@ -553,7 +554,7 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
         return false;
     }
     match v {
-        Zval::Undef | Zval::Null => buf.extend_from_slice(b"NULL"),
+        Zval::Undef | Zval::Null | Zval::Indirect(_) => buf.extend_from_slice(b"NULL"),
         Zval::Bool(b) => buf.extend_from_slice(if *b { b"true" } else { b"false" }),
         Zval::Long(l) => {
             if *l == i64::MIN {
@@ -731,6 +732,7 @@ fn debug_zval_dump_into(
     }
     match v {
         Zval::Undef | Zval::Null => out.extend_from_slice(b"NULL\n"),
+        Zval::Indirect(_) => out.extend_from_slice(b"UNKNOWN:0\n"),
         Zval::Bool(b) => out.extend_from_slice(if *b {
             b"bool(true)\n"
         } else {

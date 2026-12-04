@@ -1,0 +1,6 @@
+libev 4.27 as bundled in PECL Ev 1.2.3
+https://pecl.php.net/get/ev-1.2.3.tgz
+SHA-256: 5ea937d3b81c24fd76a6772c2b202a13bc561a4348743a011bd1a7a39eb9fdba
+
+The C sources and headers are unchanged. php-rs builds them through
+../../shim/ev_shim.c.

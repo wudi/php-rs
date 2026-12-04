@@ -67,6 +67,9 @@ const SKF_AD_W_ABS_CODE: libc::c_ushort = 0x20; // BPF_LD | BPF_W | BPF_ABS
 #[cfg(target_os = "linux")]
 const SKF_RET_A_CODE: libc::c_ushort = 0x16; // BPF_RET | BPF_A
 
+#[cfg(all(unix, feature = "ext-ev"))]
+pub(super) type EvStreamLink = Rc<RefCell<std::rc::Weak<crate::resource::Resource>>>;
+
 /// `php_socket` (ext/sockets/php_sockets.h).
 struct SockState {
     /// `bsd_socket`; -1 is `IS_INVALID_SOCKET`
@@ -78,6 +81,9 @@ struct SockState {
     blocking: bool,
     /// `php_socket->zstream`: the imported/exported stream, if any
     zstream: Option<Zval>,
+    #[cfg(all(unix, feature = "ext-ev"))]
+    /// A borrowed Ev descriptor can outlive the Socket that exported its stream.
+    ev_stream: Option<EvStreamLink>,
 }
 
 impl Drop for SockState {
@@ -106,6 +112,25 @@ fn with_sock<R>(o: &ZObj, f: impl FnOnce(&mut SockState) -> R) -> Option<R> {
             .map(|c| f(&mut c.borrow_mut())),
         _ => None,
     }
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+pub(super) fn ev_fd(object: &ZObj) -> Option<(i32, EvStreamLink)> {
+    with_sock(object, |socket| {
+        (socket.fd >= 0
+            && (socket.error == 0 || (!socket.blocking && socket.error == libc::EINPROGRESS)))
+            .then(|| {
+                let link = socket.ev_stream.get_or_insert_with(|| {
+                    let stream = match &socket.zstream {
+                        Some(Zval::Resource(stream)) => Rc::downgrade(stream),
+                        _ => std::rc::Weak::new(),
+                    };
+                    Rc::new(RefCell::new(stream))
+                });
+                (socket.fd, link.clone())
+            })
+    })
+    .flatten()
 }
 
 fn with_addr<R>(o: &ZObj, f: impl FnOnce(&AddrState) -> R) -> Option<R> {
@@ -227,6 +252,8 @@ fn new_socket(vm: &mut Vm, fd: i32, domain: i32) -> Zval {
         error: 0,
         blocking: true,
         zstream: None,
+        #[cfg(all(unix, feature = "ext-ev"))]
+        ev_stream: None,
     })));
     Zval::Obj(o)
 }
@@ -238,6 +265,8 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         error: 0,
         blocking: true,
         zstream: None,
+        #[cfg(all(unix, feature = "ext-ev"))]
+        ev_stream: None,
     })))
 }
 
@@ -888,7 +917,7 @@ fn socket_set_nonblock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if let Some(mut s) = stream_mut(&z)
                 && let StreamData::Net(n) = &mut s.data
             {
-                n.blocked = false;
+                n.set_stream_blocking(false);
                 st.blocking = false;
                 return Zval::Bool(true);
             }
@@ -914,7 +943,7 @@ fn socket_set_block(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             && let Some(mut s) = stream_mut(&z)
             && let StreamData::Net(n) = &mut s.data
         {
-            n.blocked = true;
+            n.set_stream_blocking(true);
             st.blocking = true;
             return Zval::Bool(true);
         }
@@ -2349,30 +2378,37 @@ fn socket_import_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     };
-    let fd = {
-        let k = r.kind.borrow();
-        match &*k {
-            ResourceKind::Stream(s) => match &s.data {
-                StreamData::Net(n) => n.raw_fd(),
-                _ => {
-                    let fname = vm.current_function_name();
-                    vm.warn(format!(
-                        "{fname}(): Cannot represent a stream of type {} as a Socket Descriptor",
-                        s.stream_type
-                    ));
-                    return Zval::Bool(false);
-                }
-            },
-            _ => {
-                let fname = vm.current_function_name();
-                vm.throw_error(
-                    "TypeError",
-                    format!("{fname}(): supplied resource is not a valid stream resource"),
-                );
-                return Zval::Bool(false);
-            }
-        }
+    #[allow(unused_mut)]
+    let Some(mut stream) = r.borrow_stream() else {
+        let fname = vm.current_function_name();
+        vm.throw_error(
+            "TypeError",
+            format!("{fname}(): supplied resource is not a valid stream resource"),
+        );
+        return Zval::Bool(false);
     };
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if stream.is_ev_descriptor() {
+        // A socket descriptor cast synchronizes the stdio stream even
+        // though the plain wrapper only supports file descriptor casts.
+        stream.synchronize_stdio_cast(vm);
+        if !stream.read_filters.is_empty() || !stream.write_filters.is_empty() {
+            drop(stream);
+            vm.warn("socket_import_stream(): Cannot cast a filtered stream on this system");
+            return Zval::Bool(false);
+        }
+    }
+    let StreamData::Net(socket) = &stream.data else {
+        let label = stream.stream_type;
+        drop(stream);
+        let fname = vm.current_function_name();
+        vm.warn(format!(
+            "{fname}(): Cannot represent a stream of type {label} as a Socket Descriptor"
+        ));
+        return Zval::Bool(false);
+    };
+    let fd = socket.raw_fd();
+    drop(stream);
     let domain = unsafe {
         let mut sa: libc::sockaddr_storage = std::mem::zeroed();
         let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -2427,6 +2463,10 @@ fn socket_export_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         (libc::PF_UNIX, libc::SOCK_DGRAM) => "udg_socket",
         _ => "tcp_socket/ssl",
     };
+    // The exported stream inherits Socket's cached mode, while its borrowed
+    // stdio views observe the descriptor's mode before Tokio adopts it.
+    #[cfg(all(unix, feature = "ext-ev"))]
+    let fd_blocking = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK == 0;
     let Some(sock) = crate::net::adopt_fd(fd) else {
         vm.warn(format!(
             "{}(): Failed to create stream",
@@ -2436,6 +2476,10 @@ fn socket_export_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut s = crate::net::NetSocket::new(sock);
     s.blocked = blocking;
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if fd_blocking != blocking {
+        s.ev_fd_blocked = Some(fd_blocking);
+    }
     let stream = make_resource(
         vm,
         ResourceKind::Stream(crate::resource::Stream {
@@ -2463,7 +2507,15 @@ fn socket_export_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             chunk_size: crate::resource::CHUNK_SIZE,
         }),
     );
-    with_sock(&o, |st| st.zstream = Some(stream.clone()));
+    with_sock(&o, |st| {
+        #[cfg(all(unix, feature = "ext-ev"))]
+        if let Some(link) = &st.ev_stream
+            && let Zval::Resource(resource) = &stream
+        {
+            *link.borrow_mut() = Rc::downgrade(resource);
+        }
+        st.zstream = Some(stream.clone());
+    });
     stream
 }
 

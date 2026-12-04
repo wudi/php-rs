@@ -295,7 +295,7 @@ fn is_pure_immutable_depth(v: &Zval, depth: usize) -> bool {
         Zval::Arr(a) => a
             .iter()
             .all(|(_, elem)| is_pure_immutable_depth(&elem, depth + 1)),
-        Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) => false,
+        Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) | Zval::Indirect(_) => false,
     }
 }
 

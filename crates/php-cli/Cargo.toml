@@ -22,6 +22,7 @@ path = "src/lib.rs"
 
 [features]
 ext-yaml = ["php-engine/ext-yaml"]
+ext-ev = ["php-engine/ext-ev"]
 ext-parallel = ["php-engine/ext-parallel"]
 default = [
     "ext-openssl",

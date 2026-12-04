@@ -238,6 +238,7 @@ fn from_zval_inner(
         }
         Zval::Obj(_) => Err("objects cannot be stored in shared memory"),
         Zval::Resource(_) => Err("resources cannot be stored in shared memory"),
+        Zval::Indirect(_) => Err("unsupported value type for shared memory"),
     }
 }
 

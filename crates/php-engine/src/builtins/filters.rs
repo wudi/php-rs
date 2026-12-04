@@ -352,16 +352,16 @@ pub fn run_chain(
     } else {
         PSFS_FLAG_NORMAL
     };
-    run_chain_status(vm, chain, data, flags).unwrap_or_default()
+    run_chain_status(vm, chain, data, flags).map_or_else(Vec::new, |(out, _)| out)
 }
 
-/// As `run_chain`, but None is PSFS_ERR_FATAL, which borks the stream.
+/// Output and bytes consumed by the first filter. None is PSFS_ERR_FATAL.
 pub fn run_chain_status(
     vm: &mut crate::vm::Vm,
     chain: &[Rc<RefCell<Filter>>],
     data: Vec<u8>,
     flags: i64,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, usize)> {
     let _guard = lock_chain(chain);
     let mut brig = Brigade::default();
     // streams.c:591: no bucket is made for an empty read, so a flushing
@@ -369,22 +369,27 @@ pub fn run_chain_status(
     if !data.is_empty() {
         brig.push(Rc::new(RefCell::new(Bucket { buf: data })));
     }
-    for f in chain {
+    let mut consumed = 0;
+    for (index, f) in chain.iter().enumerate() {
         f.borrow_mut().consumed = brig.buckets.iter().map(|b| b.borrow().buf.len()).sum();
         let (status, out) = run_one(vm, f, brig, flags);
+        if index == 0 {
+            consumed = f.borrow().consumed;
+        }
         match status {
             PSFS_PASS_ON => brig = out,
             // FEED_ME discards whatever the filter appended
-            PSFS_FEED_ME => return Some(Vec::new()),
+            PSFS_FEED_ME => return Some((Vec::new(), consumed)),
             _ => return None,
         }
     }
-    Some(
+    Some((
         brig.buckets
             .into_iter()
             .flat_map(|b| std::mem::take(&mut b.borrow_mut().buf))
             .collect(),
-    )
+        consumed,
+    ))
 }
 
 /// `_php_stream_filter_flush` (filter.c:402): each stateful filter emits what
@@ -431,10 +436,7 @@ pub fn downstream(f: &Rc<RefCell<Filter>>) -> Vec<Rc<RefCell<Filter>>> {
         return one;
     };
     let chain = f.borrow().chain;
-    let Ok(k) = res.kind.try_borrow() else {
-        return one;
-    };
-    let crate::resource::ResourceKind::Stream(s) = &*k else {
+    let Some(s) = res.borrow_stream() else {
         return one;
     };
     let list = match chain {
@@ -454,10 +456,7 @@ pub fn unlink(f: &Rc<RefCell<Filter>>) {
         return;
     };
     let chain = f.borrow().chain;
-    let Ok(mut k) = res.kind.try_borrow_mut() else {
-        return;
-    };
-    let crate::resource::ResourceKind::Stream(s) = &mut *k else {
+    let Some(mut s) = res.borrow_stream() else {
         return;
     };
     let list = match chain {

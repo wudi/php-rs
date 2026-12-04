@@ -484,6 +484,7 @@ fn type_name(v: &Zval) -> String {
         Zval::Str(_) => "string".into(),
         Zval::Arr(_) => "array".into(),
         Zval::Resource(_) => "resource".into(),
+        Zval::Indirect(_) => "callable".into(),
     }
 }
 

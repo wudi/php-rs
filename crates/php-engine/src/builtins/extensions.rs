@@ -501,6 +501,8 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     super::parallel::DEFINITION,
     #[cfg(feature = "ext-yaml")]
     super::yaml::DEFINITION,
+    #[cfg(all(unix, feature = "ext-ev"))]
+    super::ev::DEFINITION,
 ];
 
 /// Names in module registry order, also used by Composer's platform inventory.

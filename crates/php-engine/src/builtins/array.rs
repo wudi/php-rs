@@ -840,6 +840,12 @@ fn elem_ref(r: &ZRef, k: &Key) -> Option<ZRef> {
     if let Some(o) = obj {
         let ce = o.ce().clone();
         if let Key::Str(kn) = k {
+            #[cfg(all(unix, feature = "ext-ev"))]
+            if let Some(Zval::Ref(reference)) =
+                super::ev::cached_iteration_value(&o, kn, true, None)
+            {
+                return Some(reference);
+            }
             let slot = ce
                 .slots
                 .iter()
@@ -868,38 +874,76 @@ fn elem_ref(r: &ZRef, k: &Key) -> Option<ZRef> {
     a.update(k, crate::vm::make_ref)
 }
 
-/// Live slot at or after `p` in the table behind `r` (a hash iterator's
-/// `pos`), plus the key and the table identity.
-fn slot_at(r: &ZRef, p: usize) -> Option<(Key, usize)> {
-    match &*r.borrow() {
+#[derive(Default)]
+struct WalkProperties {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    object: Option<crate::object::WeakZObj>,
+    #[cfg(all(unix, feature = "ext-ev"))]
+    slots: Option<super::ev::PropertyWalk>,
+}
+
+impl WalkProperties {
+    #[cfg(all(unix, feature = "ext-ev"))]
+    fn ev_slot(
+        &mut self,
+        object: &crate::object::ZObj,
+        properties: &ZArray,
+        mut pos: usize,
+    ) -> Option<(Key, usize)> {
+        let weak = object.downgrade();
+        if self
+            .object
+            .as_ref()
+            .is_none_or(|old| !crate::object::WeakZObj::ptr_eq(old, &weak))
+        {
+            self.slots = super::ev::observe_property_walk(object);
+            self.object = Some(weak);
+            pos = 0;
+        }
+        self.slots.as_ref()?.borrow_mut().next_slot(properties, pos)
+    }
+}
+
+/// Live slot at or after `p` in the table behind `r` (a hash iterator's `pos`).
+fn slot_at(_vm: &mut Vm, r: &ZRef, p: usize, _walk: &mut WalkProperties) -> Option<(Key, usize)> {
+    let object = match &*r.borrow() {
         Zval::Arr(a) => {
             let p = a.valid_pos(p);
-            a.entry_at(p).map(|(k, _)| (k.clone(), p))
+            return a.entry_at(p).map(|(k, _)| (k.clone(), p));
         }
-        Zval::Obj(o) => {
-            let a = {
-                let ce = o.ce().clone();
-                let mut out = ZArray::with_capacity(ce.slots.len());
-                for info in &ce.slots {
-                    if o.props.borrow()[info.slot as usize].is_undef() {
-                        continue;
-                    }
-                    out.set(
-                        Key::Str(crate::vm::objects::mangle_prop_name(info)),
-                        Zval::Null,
-                    );
-                }
-                if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    for (k, _) in d.iter() {
-                        out.set(k.clone(), Zval::Null);
-                    }
-                }
-                out
-            };
-            let p = a.valid_pos(p);
-            a.entry_at(p).map(|(k, _)| (k.clone(), p))
+        Zval::Obj(o) => o.clone(),
+        _ => return None,
+    };
+    #[cfg(all(unix, feature = "ext-ev"))]
+    if let Some(properties) = super::ev::properties(_vm, &object, false) {
+        return _walk.ev_slot(&object, &properties, p);
+    }
+
+    let ce = object.ce();
+    let mut out = ZArray::with_capacity(ce.slots.len());
+    for info in &ce.slots {
+        if object.props.borrow()[info.slot as usize].is_undef() {
+            continue;
         }
-        _ => None,
+        out.set(
+            Key::Str(crate::vm::objects::mangle_prop_name(info)),
+            Zval::Null,
+        );
+    }
+    if let Some(d) = object.dyn_props.borrow().as_ref() {
+        for (k, _) in d.iter() {
+            out.set(k.clone(), Zval::Null);
+        }
+    }
+    let p = out.valid_pos(p);
+    out.entry_at(p).map(|(k, _)| (k.clone(), p))
+}
+
+#[cfg(all(unix, feature = "ext-ev"))]
+fn refresh_ev_walk_properties(r: &ZRef, vm: &mut Vm) {
+    if let Zval::Obj(object) = r.get() {
+        // Zend reloads the object's properties after a callback throws.
+        super::ev::computed_properties(vm, &object);
     }
 }
 
@@ -921,6 +965,7 @@ fn walk(
         return;
     }
     let mut pos = 0usize;
+    let mut properties = WalkProperties::default();
     // the table the iterator position belongs to; a replaced table gets a
     // fresh iterator positioned at its internal pointer
     let mut table = match &*r.borrow() {
@@ -928,7 +973,9 @@ fn walk(
         _ => 0,
     };
     loop {
-        let Some((k, p)) = slot_at(r, pos) else { break };
+        let Some((k, p)) = slot_at(vm, r, pos, &mut properties) else {
+            break;
+        };
         pos = p + 1;
         let Some(er) = elem_ref(r, &k) else { continue };
         // elem_ref may have split the table (copy-on-write), so take the
@@ -950,6 +997,8 @@ fn walk(
             walk(vm, &er, call, extra, true, stack);
             stack.pop();
             if vm.exception.is_some() {
+                #[cfg(all(unix, feature = "ext-ev"))]
+                refresh_ev_walk_properties(r, vm);
                 break;
             }
             continue;
@@ -959,6 +1008,8 @@ fn walk(
             cargs.push(e.clone());
         }
         if vm.invoke_call_values(clone_call(call), cargs).is_none() && vm.exception.is_some() {
+            #[cfg(all(unix, feature = "ext-ev"))]
+            refresh_ev_walk_properties(r, vm);
             break;
         }
         // a non-array/object is an error (array.c:1621)

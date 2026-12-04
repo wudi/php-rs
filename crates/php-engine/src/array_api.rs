@@ -239,6 +239,24 @@ impl ZArray {
         Self::from_body(ArrayBody::from_entries(entries))
     }
 
+    #[cfg(all(unix, feature = "ext-ev"))]
+    pub(crate) fn from_property_buckets(entries: impl IntoIterator<Item = (Key, Zval)>) -> Self {
+        let entries = entries.into_iter();
+        let mut body = ArrayBody::with_capacity(entries.size_hint().0);
+        for (key, value) in entries {
+            // Like Zend's add-new, an existing key ends up in two buckets
+            // and ordinary lookup finds the one appended last.
+            if body.find_pos(&key).is_some() {
+                body.convert_to_hash();
+                body.has_duplicate_keys = true;
+                body.hash_insert_new(key, value);
+            } else {
+                body.set(key, value);
+            }
+        }
+        Self::from_body(body)
+    }
+
     pub fn get(&self, key: &Key) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
         let position = body.find_pos(key)?;

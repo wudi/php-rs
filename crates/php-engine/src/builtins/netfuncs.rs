@@ -12,7 +12,7 @@ use std::ffi::{CStr, CString};
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::resource::stream_of;
+use crate::resource::{stream_of, stream_of_arg};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -1666,23 +1666,41 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    if stream_of(vm, &from).is_none() {
+    let Some(ev_source) = stream_of(vm, &from).map(|s| s.is_ev_descriptor()) else {
         return Zval::Bool(false);
-    }
+    };
+    let Some(ev_destination) = stream_of_arg(vm, &to, 2).map(|s| s.is_ev_descriptor()) else {
+        return Zval::Bool(false);
+    };
     if pos > 0 {
-        let ok = match stream_of(vm, &from) {
-            Some(mut s) => s.seek_sync(pos, 0, vm),
-            None => false,
+        let Some(mut source) = stream_of(vm, &from) else {
+            return Zval::Bool(false);
         };
-        if !ok {
+        let result = source.seek_with_status(pos, 0, vm);
+        drop(source);
+        if result != Some(true) {
+            if result.is_none() {
+                vm.warn("stream_copy_to_stream(): Stream does not support seeking");
+            }
             vm.warn(format!(
                 "stream_copy_to_stream(): Failed to seek to position {pos} in the stream"
             ));
             return Zval::Bool(false);
         }
     }
-    if stream_of(vm, &to).is_none() {
-        return Zval::Bool(false);
+    let mut copied = 0i64;
+    #[cfg(all(target_os = "linux", feature = "ext-ev"))]
+    if let (Zval::Resource(source), Zval::Resource(destination)) = (&from, &to) {
+        match super::streams::copy_ev_file_range(
+            vm,
+            source,
+            super::streams::FileCopyTarget::Resource(destination),
+            maxlen,
+        ) {
+            super::streams::FileCopy::Complete(total) => return Zval::Long(total),
+            super::streams::FileCopy::Buffered(total) => copied = total,
+            super::streams::FileCopy::Failed => return Zval::Bool(false),
+        }
     }
     // streams.c:1801: an mmap-able source takes the mapped-copy path, whose
     // destination write is one fallible zend_string_frealloc for the whole
@@ -1700,7 +1718,6 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(false);
         }
     }
-    let mut copied = 0i64;
     loop {
         let want = if maxlen < 0 {
             8192
@@ -1719,7 +1736,7 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if chunk.is_empty() {
             break;
         }
-        let Some(mut dst) = stream_of(vm, &to) else {
+        let Some(mut dst) = stream_of_arg(vm, &to, 2) else {
             return Zval::Bool(false);
         };
         let mut off = 0;
@@ -1731,7 +1748,7 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         copied += chunk.len() as i64;
         drop(dst);
-        if chunk.len() < want {
+        if chunk.len() < want && !(ev_source || ev_destination) {
             break;
         }
     }

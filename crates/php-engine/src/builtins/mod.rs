@@ -172,6 +172,8 @@ pub mod stub_consts;
 pub mod build_identity {
     include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
 }
+#[cfg(all(unix, feature = "ext-ev"))]
+pub(crate) mod ev;
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
 pub mod stubs;

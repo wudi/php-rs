@@ -166,6 +166,11 @@ Build the optional builtin YAML extension with
 [PECL YAML 2.3 API](https://www.php.net/manual/en/book.yaml.php) and uses the
 Rust crate [libyaml-rs](https://github.com/yaml/libyaml-rs).
 
+Build the optional builtin Ev extension on Unix with
+`cargo build --release --locked -p php-cli --features ext-ev`. It provides the
+[PECL Ev API](https://www.php.net/manual/en/book.ev.php) using the bundled libev.
+See [the Ev test workflow](tests/README.md#ev-scenarios) for differential tests.
+
 Embedded hosts can select builtin modules and register Rust extensions through
 `php_engine::extension`. Native libraries use the versioned C API in
 [`include/php-rs/extension.h`](include/php-rs/extension.h) and load at startup with
