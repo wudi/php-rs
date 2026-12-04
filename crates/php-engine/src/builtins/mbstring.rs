@@ -10224,8 +10224,15 @@ fn strcut_legacy(e: Enc, st: &[u8], from: usize, length: usize) -> Vec<u8> {
     if length >= 20 {
         // the constant was picked by php-src on heuristics alone
         let r = p + length - 20;
+        let mut next_check = 65536usize;
         while p < r {
             f.dec_feed(st[p], true);
+            if f.out.len() >= next_check {
+                if crate::mem::demand_string_bytes(f.out.len()) {
+                    return Vec::new();
+                }
+                next_check = f.out.len().saturating_add(65536);
+            }
             p += 1;
         }
         if f.out.len() > length {
@@ -10414,6 +10421,9 @@ fn mb_strcut(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             }
         },
     };
+    if crate::mem::overflow_pending() || crate::mem::demand_string_bytes(bytes.len()) {
+        return Zval::Null;
+    }
     Zval::Str(ZStr::new(bytes))
 }
 
@@ -12505,14 +12515,11 @@ fn mb_encode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         Some(v) if has_arg(a, 4) => to_long(&v),
         _ => 0,
     };
-    Zval::Str(ZStr::new(mime_header_encode(
-        &st,
-        current(vm),
-        charset,
-        base64,
-        &lf,
-        indent,
-    )))
+    let out = mime_header_encode(&st, current(vm), charset, base64, &lf, indent);
+    if crate::mem::demand_string_bytes(out.len()) {
+        return Zval::Null;
+    }
+    Zval::Str(ZStr::new(out))
 }
 
 /// the `mail_charset` and `mail_header_encoding` of `mbfl_language_ptr_table`

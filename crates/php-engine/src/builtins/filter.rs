@@ -184,7 +184,11 @@ fn encode_html(value: &mut Zval, enc: &[bool; 256]) {
     if s.is_empty() {
         return;
     }
+    if crate::mem::demand_string_bytes(s.len()) {
+        return;
+    }
     let mut out = Vec::with_capacity(s.len());
+    let mut next_check = 65536usize;
     for &c in s.as_bytes() {
         if enc[c as usize] {
             out.extend_from_slice(b"&#");
@@ -193,6 +197,15 @@ fn encode_html(value: &mut Zval, enc: &[bool; 256]) {
         } else {
             out.push(c);
         }
+        if out.len() >= next_check {
+            if crate::mem::demand_string_bytes(out.len()) {
+                return;
+            }
+            next_check = out.len().saturating_add(65536);
+        }
+    }
+    if crate::mem::demand_string_bytes(out.len()) {
+        return;
     }
     *value = Zval::Str(ZStr::new(out));
 }
@@ -204,11 +217,15 @@ const DEFAULT_URL_ENCODE: &[u8] =
 /// `php_filter_encode_url`
 fn encode_url(value: &mut Zval, keep_list: &[u8]) {
     let Zval::Str(s) = value else { return };
+    let cap = s.len().saturating_mul(3);
+    if crate::mem::demand_string_bytes(cap) {
+        return;
+    }
     let mut keep = [false; 256];
     for &c in keep_list {
         keep[c as usize] = true;
     }
-    let mut out = Vec::with_capacity(s.len() * 3);
+    let mut out = Vec::with_capacity(cap);
     for &c in s.as_bytes() {
         if keep[c as usize] {
             out.push(c);
@@ -325,6 +342,9 @@ fn php_filter_full_special_chars(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> Fi
     };
     // php_escape_html_entities_ex(all=1, double_encode=0)
     let out = super::html::escape_entities_ex(vm, s.as_bytes(), true, quotes, false);
+    if crate::mem::overflow_pending() {
+        return Ok(());
+    }
     *value = Zval::Str(ZStr::new(out));
     Ok(())
 }

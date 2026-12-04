@@ -490,6 +490,9 @@ fn bzcompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
+    if crate::mem::demand_string_bytes(chunk_len) {
+        return Zval::Null;
+    }
     let mut dest = vec![0u8; chunk_len];
     let mut dest_len = chunk_len as c_uint;
     let error = unsafe {
@@ -514,6 +517,9 @@ fn bzcompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// them: a raw bzip2 stream, no PHP-facing warnings.
 pub fn bzip_bytes(data: &[u8]) -> Vec<u8> {
     let chunk_len = data.len() + data.len() / 100 + 600;
+    if crate::mem::demand_string_bytes(chunk_len) {
+        return Vec::new();
+    }
     let mut dest = vec![0u8; chunk_len];
     let mut dest_len = chunk_len as c_uint;
     let error = unsafe {
@@ -576,7 +582,12 @@ fn bzdecompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     bzs.next_in = source.as_ptr() as *mut c_char;
     bzs.avail_in = src_len as c_uint;
     // bzip2 usually offers at least 2:1, so that is the first guess
-    let mut dest = vec![0u8; src_len * 2 + 1];
+    let initial = src_len.saturating_mul(2).saturating_add(1);
+    if crate::mem::demand_string_bytes(initial) {
+        unsafe { BZ2_bzDecompressEnd(&mut bzs) };
+        return Zval::Null;
+    }
+    let mut dest = vec![0u8; initial];
     bzs.next_out = dest.as_mut_ptr() as *mut c_char;
     bzs.avail_out = (src_len * 2) as c_uint;
     let error = loop {
@@ -586,8 +597,13 @@ fn bzdecompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         // better than 2:1, so make room and carry on where we left off
         let size = total_out(&bzs);
+        let next = size.saturating_add(src_len).saturating_add(1);
+        if crate::mem::demand_string_bytes(next) {
+            unsafe { BZ2_bzDecompressEnd(&mut bzs) };
+            return Zval::Null;
+        }
         bzs.avail_out = src_len as c_uint;
-        dest.resize(size + src_len + 1, 0);
+        dest.resize(next, 0);
         bzs.next_out = unsafe { dest.as_mut_ptr().add(size) } as *mut c_char;
     };
     let out = if error == BZ_STREAM_END || error == BZ_OK {

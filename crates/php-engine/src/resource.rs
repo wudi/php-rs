@@ -1082,6 +1082,9 @@ impl Stream {
                     cpysz = maxlen - 1 - out.len();
                     done = true;
                 }
+                if crate::mem::demand_string_bytes(out.len().saturating_add(cpysz)) {
+                    return None;
+                }
                 let chunk = self.buffered_take(cpysz);
                 out.extend_from_slice(&chunk);
                 if done {

@@ -57,6 +57,10 @@ fn utf16(b: &[u8]) -> Option<Vec<u16>> {
         }
         return None;
     }
+    let bytes = (len as usize).saturating_add(1).saturating_mul(2);
+    if crate::mem::demand_raw(bytes) {
+        return Some(Vec::new());
+    }
     let mut out = vec![0u16; len as usize + 1];
     status = U_ZERO_ERROR;
     let mut got = 0i32;
@@ -151,6 +155,9 @@ fn normalize(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     let mut status: i32 = U_ZERO_ERROR;
     let mut cap = (uinput.len() * expansion).max(1);
+    if crate::mem::demand_raw(cap.saturating_add(1).saturating_mul(2)) {
+        return Zval::Null;
+    }
     let mut buf = vec![0u16; cap + 1];
     let mut needed = unsafe {
         icu::unorm2_normalize(

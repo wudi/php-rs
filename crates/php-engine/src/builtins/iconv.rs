@@ -581,7 +581,7 @@ fn iconv(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let (out, err) = convert_string(&input, &to, &from);
     show_error(vm, err, &to, &from);
     match out {
-        Some(b) => Zval::Str(ZStr::new(b)),
+        Some(b) => ZStr::try_from_slice(&b).map_or(Zval::Null, Zval::Str),
         None => Zval::Bool(false),
     }
 }
@@ -611,7 +611,7 @@ fn iconv_substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     match substr_impl(&st, offset, len, &enc) {
-        Ok(b) => Zval::Str(ZStr::new(b)),
+        Ok(b) => ZStr::try_from_slice(&b).map_or(Zval::Null, Zval::Str),
         Err(e) => {
             show_error(vm, e, b"UCS-4LE", &enc);
             Zval::Bool(false)
@@ -1186,7 +1186,7 @@ fn iconv_mime_decode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         show_error(vm, d.err, &enc, b"???");
         return Zval::Bool(false);
     }
-    Zval::Str(ZStr::new(d.out))
+    ZStr::try_from_slice(&d.out).map_or(Zval::Null, Zval::Str)
 }
 
 fn iconv_mime_decode_headers(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1541,7 +1541,7 @@ fn iconv_mime_encode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         &out_charset,
         &in_charset,
     ) {
-        Ok(b) => Zval::Str(ZStr::new(b)),
+        Ok(b) => ZStr::try_from_slice(&b).map_or(Zval::Null, Zval::Str),
         Err(e) => {
             show_error(vm, e, &out_charset, &in_charset);
             Zval::Bool(false)

@@ -644,6 +644,7 @@ fn ereg_replace(vm: &mut Vm, a: &mut CallArgs, icase: bool, is_callable: bool) -
     };
 
     let mut out: Vec<u8> = Vec::new();
+    let mut next_check = 65536usize;
     let mut pos = 0usize;
     let regs = Regs::new();
     let mut err = 0i32;
@@ -700,9 +701,18 @@ fn ereg_replace(vm: &mut Vm, a: &mut CallArgs, icase: bool, is_callable: bool) -
         } else if s.len() > pos {
             out.extend_from_slice(&s[pos..]);
         }
+        if out.len() >= next_check {
+            if crate::mem::demand_string_bytes(out.len()) {
+                return Zval::Null;
+            }
+            next_check = out.len().saturating_add(65536);
+        }
     }
     if err <= -2 {
         return Zval::Bool(false);
+    }
+    if crate::mem::demand_string_bytes(out.len()) {
+        return Zval::Null;
     }
     Zval::Str(ZStr::new(out))
 }
