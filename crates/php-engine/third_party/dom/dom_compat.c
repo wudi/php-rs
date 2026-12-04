@@ -1652,7 +1652,7 @@ void php_dom_shim_doc_attach_dtd(xmlDocPtr d, xmlDtdPtr dtd)
 		return;
 	}
 	d->intSubset = dtd;
-	dtd->parent = (xmlNodePtr) d;
+	dtd->parent = d;
 	dtd->doc = d;
 	d->children = (xmlNodePtr) dtd;
 	d->last = (xmlNodePtr) dtd;

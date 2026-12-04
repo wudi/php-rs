@@ -4,7 +4,7 @@ set -euo pipefail
 
 image=${1:?usage: release-framework-smoke.sh IMAGE}
 work=$(mktemp -d)
-network=phprs-smoke-$BASHPID
+network=phprs-smoke-$$
 db=$network-db
 app=$network-app
 password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
@@ -48,9 +48,9 @@ laravel_url=http://$(docker port "$app" 8081/tcp)
 
 curl --retry 3 --max-time 90 -fsSL https://wordpress.org/wordpress-6.9.4.tar.gz -o "$work/wordpress.tar.gz"
 tar -xzf "$work/wordpress.tar.gz" -C "$work"
-cp "$work/wordpress/wp-config-sample.php" "$work/wordpress/wp-config.php"
-sed -i -e 's/database_name_here/frameworks/' -e 's/username_here/frameworks/' \
-    -e "s/password_here/$password/" -e 's/localhost/mysql/' "$work/wordpress/wp-config.php"
+sed -e 's/database_name_here/frameworks/' -e 's/username_here/frameworks/' \
+    -e "s/password_here/$password/" -e 's/localhost/mysql/' \
+    "$work/wordpress/wp-config-sample.php" > "$work/wordpress/wp-config.php"
 docker exec "$app" php-rs -S 0.0.0.0:8080 -t /work/wordpress >"$work/wordpress.log" 2>&1 &
 for ((i=0; i<30; i++)); do
     if curl --max-time 10 -fsS "$wp_url/wp-admin/install.php" -o "$work/installer.html"; then break; fi
@@ -72,7 +72,7 @@ echo 'WordPress: installer and database-backed homepage passed'
 docker exec -w /work "$app" php-rs composer create-project \
     --no-interaction --no-dev --no-scripts --prefer-dist laravel/laravel laravel 13.0.0
 cd "$work/laravel"
-cp .env.example .env
+sed 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env.example > .env
 cat >> .env <<CONFIG
 
 DB_HOST=mysql
@@ -81,7 +81,6 @@ DB_DATABASE=frameworks
 DB_USERNAME=frameworks
 DB_PASSWORD=$password
 CONFIG
-sed -i 's/^DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env
 laravel() { docker exec -w /work/laravel "$app" php-rs "$@"; }
 laravel artisan package:discover --ansi
 laravel artisan key:generate --force

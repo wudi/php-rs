@@ -26,7 +26,9 @@ RUN set -eu; \
 # Link the real implementation statically so the archives need no extra .so.
 # GCC on arm64 needs lax conversions for sodium 1.0.21 ipcrypt NEON vectors.
 RUN set -eu; \
-    curl -fsSL https://download.libsodium.org/libsodium/releases/libsodium-1.0.21.tar.gz -o /tmp/libsodium.tar.gz; \
+    curl -fsSL --retry 3 --connect-timeout 15 --max-time 90 \
+        https://github.com/jedisct1/libsodium/releases/download/1.0.21-RELEASE/libsodium-1.0.21.tar.gz \
+        -o /tmp/libsodium.tar.gz; \
     echo '9e4285c7a419e82dedb0be63a72eea357d6943bc3e28e6735bf600dd4883feaf  /tmp/libsodium.tar.gz' | sha256sum -c -; \
     tar -xzf /tmp/libsodium.tar.gz -C /tmp; \
     cd /tmp/libsodium-1.0.21; \
