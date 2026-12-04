@@ -112,27 +112,39 @@ struct Connection {
     database: Option<Shared>,
     registry: Weak<Registry>,
     id: u32,
+    persistent: Option<PersistentKey>,
 }
 crate::native_leaf!(
     Connection,
     Connection {
         database: _,
         registry: _,
-        id: _
+        id: _,
+        persistent: _
     }
 );
 
 impl Connection {
-    fn close(&mut self) {
+    fn close(&mut self, explicit: bool) {
         if let Some(registry) = self.registry.upgrade() {
             registry.0.borrow_mut().retain(|entry| entry.id != self.id);
         }
-        self.database.take();
+        let database = self.database.take();
+        if explicit && let (Some(database), Some(key)) = (database, self.persistent.as_ref()) {
+            PERSISTENT.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.get(key).is_some_and(|pooled| {
+                    Rc::ptr_eq(pooled, &database) && Rc::strong_count(&database) == 2
+                }) {
+                    pool.remove(key);
+                }
+            });
+        }
     }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.close();
+        self.close(false);
     }
 }
 
@@ -159,11 +171,9 @@ fn connect_object(
         id,
         registry: Rc::downgrade(active),
         database: Some(Rc::clone(&database)),
+        persistent: persistent.clone(),
     });
     let mut entries = active.0.borrow_mut();
-    if let Some(key) = &persistent {
-        entries.retain(|entry| entry.persistent.as_ref() != Some(key));
-    }
     entries.push(RegistryEntry {
         id,
         database: Rc::downgrade(&database),
@@ -605,7 +615,7 @@ fn close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if db(vm, &value, 1).is_some()
         && let Zval::Obj(object) = value
     {
-        object.native::<Connection, _>(Connection::close);
+        object.native::<Connection, _>(|connection| connection.close(true));
     }
     Zval::Null
 }
@@ -802,8 +812,16 @@ fn handlers(_: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn list(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let active = registry(vm);
+    let entries = active.0.borrow();
     let mut result = ZArray::new();
-    for entry in active.0.borrow().iter() {
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(key) = &entry.persistent
+            && entries[index + 1..]
+                .iter()
+                .any(|later| later.persistent.as_ref() == Some(key))
+        {
+            continue;
+        }
         if let Some(database) = entry.database.upgrade() {
             result.set(
                 Key::Int(entry.id as i64),
