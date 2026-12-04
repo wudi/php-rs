@@ -10,7 +10,6 @@ use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::resource::{Resource, ResourceKind, make_resource, stream_of};
 use crate::vm::Vm;
@@ -2606,45 +2605,236 @@ pub static CONNECTION: BuiltinClass = BuiltinClass {
     ),
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("ftp_connect", ftp_connect),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("ftp", ftp_connect(
+        php_param!(hostname: string),
+        php_param!(port: int = php_default!(21)),
+        php_param!(timeout: int = php_default!(90))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
     #[cfg(feature = "ftp-tls")]
-    ("ftp_ssl_connect", ftp_ssl_connect),
-    ("ftp_login", ftp_login),
-    ("ftp_pwd", ftp_pwd),
-    ("ftp_cdup", ftp_cdup),
-    ("ftp_chdir", ftp_chdir),
-    ("ftp_exec", ftp_exec),
-    ("ftp_raw", ftp_raw),
-    ("ftp_mkdir", ftp_mkdir),
-    ("ftp_rmdir", ftp_rmdir),
-    ("ftp_chmod", ftp_chmod),
-    ("ftp_alloc", ftp_alloc),
-    ("ftp_nlist", ftp_nlist),
-    ("ftp_rawlist", ftp_rawlist),
-    ("ftp_mlsd", ftp_mlsd),
-    ("ftp_systype", ftp_systype),
-    ("ftp_fget", ftp_fget),
-    ("ftp_nb_fget", ftp_nb_fget),
-    ("ftp_pasv", ftp_pasv),
-    ("ftp_get", ftp_get),
-    ("ftp_nb_get", ftp_nb_get),
-    ("ftp_nb_continue", ftp_nb_continue),
-    ("ftp_fput", ftp_fput),
-    ("ftp_nb_fput", ftp_nb_fput),
-    ("ftp_put", ftp_put),
-    ("ftp_append", ftp_append),
-    ("ftp_nb_put", ftp_nb_put),
-    ("ftp_size", ftp_size),
-    ("ftp_mdtm", ftp_mdtm),
-    ("ftp_rename", ftp_rename),
-    ("ftp_delete", ftp_delete),
-    ("ftp_site", ftp_site),
-    ("ftp_close", ftp_close),
+    php_function!("ftp", ftp_ssl_connect(
+        php_param!(hostname: string),
+        php_param!(port: int = php_default!(21)),
+        php_param!(timeout: int = php_default!(90))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+    crate::builtins::signatures::Function {
+        name: "ftp_login",
+        module: "ftp",
+        handler: ftp_login,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"ftp"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"FTP\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"username"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(3),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("ftp", ftp_pwd(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
+    ) -> (false|string)),
+    php_function!("ftp", ftp_cdup(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("ftp", ftp_chdir(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(directory: string)
+    ) -> bool),
+    php_function!("ftp", ftp_exec(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(command: string)
+    ) -> bool),
+    php_function!("ftp", ftp_raw(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(command: string)
+    ) -> (null|array)),
+    php_function!("ftp", ftp_mkdir(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(directory: string)
+    ) -> (false|string)),
+    php_function!("ftp", ftp_rmdir(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(directory: string)
+    ) -> bool),
+    php_function!("ftp", ftp_chmod(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(permissions: int),
+        php_param!(filename: string)
+    ) -> (false|int)),
+    php_function!("ftp", ftp_alloc(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(size: int),
+        php_param!(&response: none = php_default!(null))
+    ) -> bool),
+    php_function!("ftp", ftp_nlist(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(directory: string)
+    ) -> (false|array)),
+    php_function!("ftp", ftp_rawlist(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(directory: string),
+        php_param!(recursive: bool = php_default!(false))
+    ) -> (false|array)),
+    php_function!("ftp", ftp_mlsd(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(directory: string)
+    ) -> (false|array)),
+    php_function!("ftp", ftp_systype(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
+    ) -> (false|string)),
+    php_function!("ftp", ftp_fget(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(stream: none),
+        php_param!(remote_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> bool),
+    php_function!("ftp", ftp_nb_fget(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(stream: none),
+        php_param!(remote_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> int),
+    php_function!("ftp", ftp_pasv(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(enable: bool)
+    ) -> bool),
+    php_function!("ftp", ftp_get(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(local_filename: string),
+        php_param!(remote_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> bool),
+    php_function!("ftp", ftp_nb_get(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(local_filename: string),
+        php_param!(remote_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("ftp", ftp_nb_continue(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
+    ) -> int),
+    php_function!("ftp", ftp_fput(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(remote_filename: string),
+        php_param!(stream: none),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> bool),
+    php_function!("ftp", ftp_nb_fput(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(remote_filename: string),
+        php_param!(stream: none),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> int),
+    php_function!("ftp", ftp_put(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(remote_filename: string),
+        php_param!(local_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> bool),
+    php_function!("ftp", ftp_append(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(remote_filename: string),
+        php_param!(local_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY))
+    ) -> bool),
+    php_function!("ftp", ftp_nb_put(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(remote_filename: string),
+        php_param!(local_filename: string),
+        php_param!(mode: int = php_constant_default!(FTP_BINARY)),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("ftp", ftp_size(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(filename: string)
+    ) -> int),
+    php_function!("ftp", ftp_mdtm(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(filename: string)
+    ) -> int),
+    php_function!("ftp", ftp_rename(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(from: string),
+        php_param!(to: string)
+    ) -> bool),
+    php_function!("ftp", ftp_delete(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(filename: string)
+    ) -> bool),
+    php_function!("ftp", ftp_site(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(command: string)
+    ) -> bool),
+    php_function!("ftp", ftp_close(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
+    ) -> bool),
     // `ZEND_RAW_FENTRY("ftp_quit", zif_ftp_close, ...)`: the same handler
-    ("ftp_quit", ftp_close),
-    ("ftp_set_option", ftp_set_option),
-    ("ftp_get_option", ftp_get_option),
+    php_function!("ftp", "ftp_quit" => ftp_close(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("ftp", ftp_set_option(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> true),
+    php_function!("ftp", ftp_get_option(
+        php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }]),
+        php_param!(option: int)
+    ) -> (bool|int)),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

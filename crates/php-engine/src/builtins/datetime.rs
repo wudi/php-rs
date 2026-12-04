@@ -17,7 +17,6 @@ use super::timelib_ffi as tl;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -4140,7 +4139,7 @@ pub(crate) fn format_local(fmt: &[u8], ts: i64, tz: &[u8]) -> Vec<u8> {
 
 /// `php_strftime`: format through libc, like the reference does.
 fn strftime_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
-    // the stub's #[\Deprecated] attribute emits the deprecation
+    // the declaration carries `#[\Deprecated]`
     let fmt = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -5594,7 +5593,7 @@ pub static DATE_PERIOD: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-/// `DATE_*` format constants (the stub's `DateTimeInterface::ATOM` refers to them).
+/// `DATE_*` format constants (also used by the `DateTimeInterface` declaration).
 pub fn register(vm: &mut Vm) {
     const STRS: &[(&str, &str)] = &[
         ("DATE_ATOM", "Y-m-d\\TH:i:sP"),
@@ -5625,66 +5624,207 @@ pub fn register(vm: &mut Vm) {
     }
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("date", date_fn),
-    ("gmdate", gmdate_fn),
-    ("strtotime", strtotime_fn),
-    ("strftime", strftime_fn),
-    ("gmstrftime", gmstrftime_fn),
-    ("gettimeofday", gettimeofday_fn),
-    ("date_sunrise", date_sunrise_fn),
-    ("date_sunset", date_sunset_fn),
-    ("date_sun_info", date_sun_info_fn),
-    ("mktime", mktime_fn),
-    ("gmmktime", gmmktime_fn),
-    ("checkdate", checkdate_fn),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("date", "date" => date_fn(
+        php_param!(format: string),
+        php_param!(timestamp: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("date", "gmdate" => gmdate_fn(
+        php_param!(format: string),
+        php_param!(timestamp: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("date", "strtotime" => strtotime_fn(
+        php_param!(datetime: string),
+        php_param!(baseTimestamp: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("date", "strftime" => strftime_fn(
+        php_param!(format: string),
+        php_param!(timestamp: (null|int) = php_default!(null))
+    ) -> (false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.1")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use IntlDateFormatter::format() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("date", "gmstrftime" => gmstrftime_fn(
+        php_param!(format: string),
+        php_param!(timestamp: (null|int) = php_default!(null))
+    ) -> (false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.1")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use IntlDateFormatter::format() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("standard", "gettimeofday" => gettimeofday_fn(
+        php_param!(as_float: bool = php_default!(false))
+    ) -> (float|array)),
+    php_function!("date", "date_sunrise" => date_sunrise_fn(
+        php_param!(timestamp: int),
+        php_param!(returnFormat: int = ("SUNFUNCS_RET_STRING", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"SUNFUNCS_RET_STRING"), fallback: None, line: 3 })),
+        php_param!(latitude: (null|float) = php_default!(null)),
+        php_param!(longitude: (null|float) = php_default!(null)),
+        php_param!(zenith: (null|float) = php_default!(null)),
+        php_param!(utcOffset: (null|float) = php_default!(null))
+    ) -> (false|int|float|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.1")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use date_sun_info() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 5),
+    php_function!("date", "date_sunset" => date_sunset_fn(
+        php_param!(timestamp: int),
+        php_param!(returnFormat: int = ("SUNFUNCS_RET_STRING", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"SUNFUNCS_RET_STRING"), fallback: None, line: 3 })),
+        php_param!(latitude: (null|float) = php_default!(null)),
+        php_param!(longitude: (null|float) = php_default!(null)),
+        php_param!(zenith: (null|float) = php_default!(null)),
+        php_param!(utcOffset: (null|float) = php_default!(null))
+    ) -> (false|int|float|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.1")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use date_sun_info() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 5),
+    php_function!("date", "date_sun_info" => date_sun_info_fn(
+        php_param!(timestamp: int),
+        php_param!(latitude: float),
+        php_param!(longitude: float)
+    ) -> array),
+    php_function!("date", "mktime" => mktime_fn(
+        php_param!(hour: int),
+        php_param!(minute: (null|int) = php_default!(null)),
+        php_param!(second: (null|int) = php_default!(null)),
+        php_param!(month: (null|int) = php_default!(null)),
+        php_param!(day: (null|int) = php_default!(null)),
+        php_param!(year: (null|int) = php_default!(null))
+    ) -> (false|int); line_end: 3),
+    php_function!("date", "gmmktime" => gmmktime_fn(
+        php_param!(hour: int),
+        php_param!(minute: (null|int) = php_default!(null)),
+        php_param!(second: (null|int) = php_default!(null)),
+        php_param!(month: (null|int) = php_default!(null)),
+        php_param!(day: (null|int) = php_default!(null)),
+        php_param!(year: (null|int) = php_default!(null))
+    ) -> (false|int); line_end: 3),
+    php_function!("date", "checkdate" => checkdate_fn(
+        php_param!(month: int),
+        php_param!(day: int),
+        php_param!(year: int)
+    ) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("strptime", strptime_fn),
-    ("date_default_timezone_set", date_default_timezone_set_fn),
-    ("date_default_timezone_get", date_default_timezone_get_fn),
-    ("idate", idate_fn),
-    ("localtime", localtime_fn),
-    ("getdate", getdate_fn),
-    ("date_parse", date_parse_fn),
-    ("date_parse_from_format", date_parse_from_format_fn),
-    ("date_get_last_errors", date_get_last_errors_fn),
-    ("timezone_offset_get", timezone_offset_get_fn),
-    ("timezone_transitions_get", timezone_transitions_get_fn),
-    ("timezone_location_get", timezone_location_get_fn),
-    ("timezone_open", timezone_open_fn),
-    ("timezone_name_get", timezone_name_get_fn),
-    ("timezone_name_from_abbr", timezone_name_from_abbr_fn),
-    ("timezone_version_get", timezone_version_get_fn),
-    ("timezone_identifiers_list", timezone_identifiers_list_fn),
-    (
-        "timezone_abbreviations_list",
-        timezone_abbreviations_list_fn,
-    ),
-    ("date_format", date_format_fn),
-    ("date_timestamp_get", date_timestamp_get_fn),
-    ("date_offset_get", date_offset_get_fn),
-    ("date_timezone_get", date_timezone_get_fn),
-    ("date_create", date_create_fn),
-    ("date_create_immutable", date_create_immutable_fn),
-    ("date_create_from_format", date_create_from_format_fn),
-    (
-        "date_create_immutable_from_format",
-        date_create_immutable_from_format_fn,
-    ),
-    ("date_modify", date_modify_fn),
-    ("date_add", date_add_fn),
-    ("date_sub", date_sub_fn),
-    ("date_diff", date_diff_fn),
-    ("date_timestamp_set", date_timestamp_set_fn),
-    ("date_timezone_set", date_timezone_set_fn),
-    ("date_date_set", date_date_set_fn),
-    ("date_time_set", date_time_set_fn),
-    ("date_isodate_set", date_isodate_set_fn),
-    ("date_interval_format", date_interval_format_fn),
-    (
-        "date_interval_create_from_date_string",
-        date_interval_create_from_date_string_fn,
-    ),
+    php_function!("standard", "strptime" => strptime_fn(
+        php_param!(timestamp: string),
+        php_param!(format: string)
+    ) -> (false|array); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.2")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use date_parse_from_format() (for locale-independent parsing), or IntlDateFormatter::parse() (for locale-dependent parsing) instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("date", "date_default_timezone_set" => date_default_timezone_set_fn(
+        php_param!(timezoneId: string)
+    ) -> bool),
+    php_function!("date", "date_default_timezone_get" => date_default_timezone_get_fn() -> string),
+    php_function!("date", "idate" => idate_fn(
+        php_param!(format: string),
+        php_param!(timestamp: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("date", "localtime" => localtime_fn(
+        php_param!(timestamp: (null|int) = php_default!(null)),
+        php_param!(associative: bool = php_default!(false))
+    ) -> array),
+    php_function!("date", "getdate" => getdate_fn(php_param!(timestamp: (null|int) = php_default!(null))) -> array),
+    php_function!("date", "date_parse" => date_parse_fn(php_param!(datetime: string)) -> array),
+    php_function!("date", "date_parse_from_format" => date_parse_from_format_fn(
+        php_param!(format: string),
+        php_param!(datetime: string)
+    ) -> array),
+    php_function!("date", "date_get_last_errors" => date_get_last_errors_fn() -> (false|array)),
+    php_function!("date", "timezone_offset_get" => timezone_offset_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }]),
+        php_param!(datetime: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }])
+    ) -> int),
+    php_function!("date", "timezone_transitions_get" => timezone_transitions_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }]),
+        php_param!(timestampBegin: int = ("PHP_INT_MIN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"PHP_INT_MIN"), fallback: None, line: 2 })),
+        php_param!(timestampEnd: int = php_default!(2147483647))
+    ) -> (false|array); line_end: 2),
+    php_function!("date", "timezone_location_get" => timezone_location_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }])
+    ) -> (false|array)),
+    php_function!("date", "timezone_open" => timezone_open_fn(
+        php_param!(timezone: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }]),
+    php_function!("date", "timezone_name_get" => timezone_name_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }])
+    ) -> string),
+    php_function!("date", "timezone_name_from_abbr" => timezone_name_from_abbr_fn(
+        php_param!(abbr: string),
+        php_param!(utcOffset: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(isDST: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|string)),
+    php_function!("date", "timezone_version_get" => timezone_version_get_fn() -> string),
+    php_function!("date", "timezone_identifiers_list" => timezone_identifiers_list_fn(
+        php_param!(timezoneGroup: int = ("DateTimeZone::ALL", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"DateTimeZone"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"DateTimeZone"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"ALL")))) })),
+        php_param!(countryCode: (null|string) = php_default!(null))
+    ) -> array),
+    php_function!("date", "timezone_abbreviations_list" => timezone_abbreviations_list_fn() -> array),
+    php_function!("date", "date_format" => date_format_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }]),
+        php_param!(format: string)
+    ) -> string),
+    php_function!("date", "date_timestamp_get" => date_timestamp_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }])
+    ) -> int),
+    php_function!("date", "date_offset_get" => date_offset_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }])
+    ) -> int),
+    php_function!("date", "date_timezone_get" => date_timezone_get_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }]),
+    php_function!("date", "date_create" => date_create_fn(
+        php_param!(datetime: string = ("'now'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"now"))))),
+        php_param!(timezone: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }] = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_create_immutable" => date_create_immutable_fn(
+        php_param!(datetime: string = ("'now'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"now"))))),
+        php_param!(timezone: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }] = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeImmutable"))] }]; line_end: 2),
+    php_function!("date", "date_create_from_format" => date_create_from_format_fn(
+        php_param!(format: string),
+        php_param!(datetime: string),
+        php_param!(timezone: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }] = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]; line_end: 2),
+    php_function!("date", "date_create_immutable_from_format" => date_create_immutable_from_format_fn(
+        php_param!(format: string),
+        php_param!(datetime: string),
+        php_param!(timezone: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }] = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeImmutable"))] }]; line_end: 2),
+    php_function!("date", "date_modify" => date_modify_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(modifier: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_add" => date_add_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(interval: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateInterval"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_sub" => date_sub_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(interval: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateInterval"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_diff" => date_diff_fn(
+        php_param!(baseObject: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }]),
+        php_param!(targetObject: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeInterface"))] }]),
+        php_param!(absolute: bool = php_default!(false))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateInterval"))] }]; line_end: 2),
+    php_function!("date", "date_timestamp_set" => date_timestamp_set_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(timestamp: int)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_timezone_set" => date_timezone_set_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_date_set" => date_date_set_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(year: int),
+        php_param!(month: int),
+        php_param!(day: int)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_time_set" => date_time_set_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(hour: int),
+        php_param!(minute: int),
+        php_param!(second: int = php_default!(0)),
+        php_param!(microsecond: int = php_default!(0))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]; line_end: 2),
+    php_function!("date", "date_isodate_set" => date_isodate_set_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(year: int),
+        php_param!(week: int),
+        php_param!(dayOfWeek: int = php_default!(1))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("date", "date_interval_format" => date_interval_format_fn(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateInterval"))] }]),
+        php_param!(format: string)
+    ) -> string),
+    php_function!("date", "date_interval_create_from_date_string" => date_interval_create_from_date_string_fn(
+        php_param!(datetime: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateInterval"))] }]),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

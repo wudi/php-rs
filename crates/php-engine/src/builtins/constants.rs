@@ -7,7 +7,6 @@ use std::rc::Rc;
 use super::{arg, has_arg};
 use crate::array::ZArray;
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -303,7 +302,7 @@ pub fn register(vm: &mut Vm) {
         ("STREAM_SHUT_WR", 1),
         ("STREAM_SHUT_RDWR", 2),
         ("STREAM_PF_INET", 2),
-        // STREAM_PF_INET6 comes from the platform stub table (30 on macOS,
+        // STREAM_PF_INET6 comes from the platform constant table (30 on macOS,
         // 10 on Linux)
         ("STREAM_PF_UNIX", 1),
         ("STREAM_IPPROTO_IP", 0),
@@ -388,7 +387,7 @@ pub fn register(vm: &mut Vm) {
         ("DEFAULT_INCLUDE_PATH", ".:"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
         // runs after this table (constants are first-wins). ICONV_IMPL and
-        // ICONV_VERSION likewise come from the platform stub table (libiconv
+        // ICONV_VERSION likewise come from the platform constant table (libiconv
         // on macOS, glibc on Linux).
     ];
     for (n, v) in strs {
@@ -418,14 +417,12 @@ pub fn register(vm: &mut Vm) {
         def(vm, "DBA_LMDB_USE_SUB_DIR", Zval::Long(0));
         def(vm, "DBA_LMDB_NO_SUB_DIR", Zval::Long(16384));
     }
-    register_stub_constants(vm);
+    register_reference_constants(vm);
 }
 
-/// Global `@cvalue` constants from the stubs (regenerated from the reference
-/// PHP by scripts/gen_stub_constants.php). Constants whose value depends on the
-/// build — paths, versions, the running binary — are already defined above and
-/// keep that value.
-fn register_stub_constants(vm: &mut Vm) {
+/// Register global constants from the generated reference table. Values such
+/// as paths, versions and the running binary were registered above.
+fn register_reference_constants(vm: &mut Vm) {
     use super::stub_consts::{ConstVal, GLOBAL_CONSTANTS};
     for (name, v) in GLOBAL_CONSTANTS {
         // the cli-server SAPI registers its own PHP_SAPI
@@ -672,8 +669,8 @@ fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut all = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();
     // zend_constant.module_number: an internal constant belongs to the module
-    // that registered it, which for ours is the stub file's module. The
-    // categories come out in registration order, "Core" first.
+    // recorded in its registration metadata. Enumerate categories in
+    // registration order, starting with Core.
     let mut modules: Vec<(&'static str, crate::array::ZArray)> =
         vec![("Core", crate::array::ZArray::new())];
     for k in vm
@@ -690,7 +687,7 @@ fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 user.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
                 continue;
             }
-            // SID is registered by ext/session even though its stub is Core's
+            // ext/session registers SID when enabled.
             let module = if k.as_bytes() == b"SID"
                 && vm
                     .extension_registry()
@@ -733,9 +730,13 @@ fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::arr(all)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("define", define),
-    ("defined", defined),
-    ("constant", constant),
-    ("get_defined_constants", get_defined_constants),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("Core", define(
+        php_param!(constant_name: string),
+        php_param!(value: mixed),
+        php_param!(case_insensitive: bool = php_default!(false))
+    ) -> bool),
+    php_function!("Core", defined(php_param!(constant_name: string)) -> bool),
+    php_function!("standard", constant(php_param!(name: string)) -> mixed),
+    php_function!("Core", get_defined_constants(php_param!(categorize: bool = php_default!(false))) -> array),
 ];

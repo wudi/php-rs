@@ -18,7 +18,7 @@ use rand_xoshiro::Xoshiro256StarStar;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::{BuiltinFn, FuncRef};
+use crate::func::FuncRef;
 use crate::object::{Extra, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::{to_double, to_long};
@@ -1634,16 +1634,28 @@ pub static RANDOMIZER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("lcg_value", lcg_value),
-    ("mt_srand", mt_srand),
-    ("srand", mt_srand),
-    ("mt_rand", mt_rand),
-    ("rand", rand),
-    ("mt_getrandmax", mt_getrandmax),
-    ("getrandmax", mt_getrandmax),
-    ("random_bytes", random_bytes),
-    ("random_int", random_int),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("random", lcg_value() -> float; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use \x5cRandom\x5cRandomizer::getFloat() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("random", mt_srand(
+        php_param!(seed: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(MT_RAND_MT19937))
+    ) -> void),
+    php_function!("random", "srand" => mt_srand(
+        php_param!(seed: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(MT_RAND_MT19937))
+    ) -> void),
+    php_function!("random", mt_rand(
+        php_param!(min: int = php_constant_default!(UNKNOWN)),
+        php_param!(max: int = php_constant_default!(UNKNOWN))
+    ) -> int),
+    php_function!("random", rand(
+        php_param!(min: int = php_constant_default!(UNKNOWN)),
+        php_param!(max: int = php_constant_default!(UNKNOWN))
+    ) -> int),
+    php_function!("random", mt_getrandmax() -> int),
+    php_function!("random", "getrandmax" => mt_getrandmax() -> int),
+    php_function!("random", random_bytes(php_param!(length: int)) -> string),
+    php_function!("random", random_int(php_param!(min: int), php_param!(max: int)) -> int),
 ];
 
 /// The `generate` method of a userland engine class, resolved the way

@@ -15,7 +15,6 @@ use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::args::Arguments as CallArgs;
 use crate::array::{ArrayHandle, BoxArray, Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::native_leaf;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -859,7 +858,7 @@ fn set_security(
 }
 
 fn opt_security_arg(vm: &Vm, args: &CallArgs, i: usize) -> Option<CString> {
-    // ZPP `"S|SSSSSS"`: omitted optionals stay NULL. Stub defaults fill `""`
+    // ZPP `"S|SSSSSS"`: omitted optionals stay NULL. Argument preparation fills `""`
     // into CallArgs, so gate on the frame's actual passed argc.
     let passed = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if i >= passed {
@@ -972,7 +971,7 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
             Some(arg(args, 2)),
         )
     } else if st & CMD_WALK != 0 {
-        // php-src initializes non_repeaters to 0. The stub default -1 is not
+        // php-src initializes non_repeaters to 0. The declared default of -1 is not
         // applied by Zend ZPP; materializing it makes net-snmp reject the PDU.
         let passed = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
         if passed > 1 && truthy(&arg(args, 1)) {
@@ -1683,29 +1682,156 @@ pub static SNMP_CLASS: BuiltinClass = BuiltinClass {
     )
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("snmpget", snmpget),
-    ("snmpgetnext", snmpgetnext),
-    ("snmpwalk", snmpwalk),
-    ("snmprealwalk", snmprealwalk),
-    ("snmpwalkoid", snmprealwalk),
-    ("snmpset", snmpset),
-    ("snmp_get_quick_print", snmp_get_quick_print),
-    ("snmp_set_quick_print", snmp_set_quick_print),
-    ("snmp_set_enum_print", snmp_set_enum_print),
-    ("snmp_set_oid_output_format", snmp_set_oid_output_format),
-    ("snmp_set_oid_numeric_print", snmp_set_oid_output_format),
-    ("snmp2_get", snmp2_get),
-    ("snmp2_getnext", snmp2_getnext),
-    ("snmp2_walk", snmp2_walk),
-    ("snmp2_real_walk", snmp2_real_walk),
-    ("snmp2_set", snmp2_set),
-    ("snmp3_get", snmp3_get),
-    ("snmp3_getnext", snmp3_getnext),
-    ("snmp3_walk", snmp3_walk),
-    ("snmp3_real_walk", snmp3_real_walk),
-    ("snmp3_set", snmp3_set),
-    ("snmp_set_valueretrieval", snmp_set_valueretrieval),
-    ("snmp_get_valueretrieval", snmp_get_valueretrieval),
-    ("snmp_read_mib", snmp_read_mib),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("snmp", snmpget(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> mixed),
+    php_function!("snmp", snmpgetnext(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> mixed),
+    php_function!("snmp", snmpwalk(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array)),
+    php_function!("snmp", snmprealwalk(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array)),
+    php_function!("snmp", "snmpwalkoid" => snmprealwalk(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array)),
+    php_function!("snmp", snmpset(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!("type": (string|array)),
+        php_param!(value: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> bool),
+    php_function!("snmp", snmp_get_quick_print() -> bool),
+    php_function!("snmp", snmp_set_quick_print(php_param!(enable: bool)) -> true),
+    php_function!("snmp", snmp_set_enum_print(php_param!(enable: bool)) -> true),
+    php_function!("snmp", snmp_set_oid_output_format(php_param!(format: int)) -> true),
+    php_function!("snmp", "snmp_set_oid_numeric_print" => snmp_set_oid_output_format(php_param!(format: int)) -> true),
+    php_function!("snmp", snmp2_get(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> mixed),
+    php_function!("snmp", snmp2_getnext(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> mixed),
+    php_function!("snmp", snmp2_walk(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array)),
+    php_function!("snmp", snmp2_real_walk(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array)),
+    php_function!("snmp", snmp2_set(
+        php_param!(hostname: string),
+        php_param!(community: string),
+        php_param!(object_id: (string|array)),
+        php_param!("type": (string|array)),
+        php_param!(value: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> bool),
+    php_function!("snmp", snmp3_get(
+        php_param!(hostname: string),
+        php_param!(security_name: string),
+        php_param!(security_level: string),
+        php_param!(auth_protocol: string),
+        php_param!(auth_passphrase: string),
+        php_param!(privacy_protocol: string),
+        php_param!(privacy_passphrase: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> mixed; line_end: 5),
+    php_function!("snmp", snmp3_getnext(
+        php_param!(hostname: string),
+        php_param!(security_name: string),
+        php_param!(security_level: string),
+        php_param!(auth_protocol: string),
+        php_param!(auth_passphrase: string),
+        php_param!(privacy_protocol: string),
+        php_param!(privacy_passphrase: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> mixed; line_end: 5),
+    php_function!("snmp", snmp3_walk(
+        php_param!(hostname: string),
+        php_param!(security_name: string),
+        php_param!(security_level: string),
+        php_param!(auth_protocol: string),
+        php_param!(auth_passphrase: string),
+        php_param!(privacy_protocol: string),
+        php_param!(privacy_passphrase: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array); line_end: 5),
+    php_function!("snmp", snmp3_real_walk(
+        php_param!(hostname: string),
+        php_param!(security_name: string),
+        php_param!(security_level: string),
+        php_param!(auth_protocol: string),
+        php_param!(auth_passphrase: string),
+        php_param!(privacy_protocol: string),
+        php_param!(privacy_passphrase: string),
+        php_param!(object_id: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array); line_end: 5),
+    php_function!("snmp", snmp3_set(
+        php_param!(hostname: string),
+        php_param!(security_name: string),
+        php_param!(security_level: string),
+        php_param!(auth_protocol: string),
+        php_param!(auth_passphrase: string),
+        php_param!(privacy_protocol: string),
+        php_param!(privacy_passphrase: string),
+        php_param!(object_id: (string|array)),
+        php_param!("type": (string|array)),
+        php_param!(value: (string|array)),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(retries: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> bool; line_end: 6),
+    php_function!("snmp", snmp_set_valueretrieval(php_param!(method: int)) -> true),
+    php_function!("snmp", snmp_get_valueretrieval() -> int),
+    php_function!("snmp", snmp_read_mib(php_param!(filename: string)) -> bool),
 ];

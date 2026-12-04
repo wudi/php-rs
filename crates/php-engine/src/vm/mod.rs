@@ -846,7 +846,7 @@ impl crate::compile::CompileEnv for Env<'_> {
     fn ct_eval_const(&self, name: &[u8]) -> Option<Zval> {
         let c = self.vm.find_constant_entry(name)?;
         // can_ct_eval_const: deprecated constants keep their runtime lookup
-        if crate::builtins::stubs::deprecated_const(name).is_some()
+        if crate::builtins::declarations::deprecated_const(name).is_some()
             || c.attrs
                 .iter()
                 .any(|a| a.name.eq_ignore_ascii_case(b"Deprecated"))
@@ -888,7 +888,7 @@ fn array_is_const(a: &ZArray, checks: &mut u32) -> bool {
     })
 }
 
-/// Compile environment for builtin stubs: nothing is "already declared".
+/// Compile environment for extension declarations supplied as PHP source.
 pub struct StubEnv;
 
 impl crate::compile::CompileEnv for StubEnv {
@@ -1276,7 +1276,7 @@ impl Vm<'_> {
             // An internal function entry lives in Zend's persistent heap, so its
             // first call does not show up in memory_get_usage()
             let _persistent = crate::mem::pause();
-            let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
+            let f = crate::builtins::declarations::make_builtin_func(self, key, handler);
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
             return Some(f);
         }
@@ -1477,16 +1477,14 @@ impl Vm<'_> {
         let marker = ZStr::from_slice(id.as_bytes());
         self.deprecating.push(marker);
         let suffix: Option<(String, String, bool)> = match &entry {
-            // stub constants are registered eagerly, so their attributes come
-            // from the stub table rather than the entry
+            // Look up deprecation metadata for eagerly registered internal constants.
             Some(c) => match crate::vm::classes::deprecation_suffix(self, &c.attrs, None) {
                 Some((since, message)) => Some((since, message, !c.internal)),
-                // the extension registered the constant without its
-                // #[Deprecated] attribute; the stub table still has it
-                None => crate::builtins::stubs::deprecated_const(name)
+                // The registration metadata supplies any attribute absent from the entry.
+                None => crate::builtins::declarations::deprecated_const(name)
                     .map(|(since, message)| (since.to_string(), message.to_string(), false)),
             },
-            None => crate::builtins::stubs::deprecated_const(name)
+            None => crate::builtins::declarations::deprecated_const(name)
                 .map(|(since, message)| (since.to_string(), message.to_string(), false)),
         };
         self.deprecating.pop();

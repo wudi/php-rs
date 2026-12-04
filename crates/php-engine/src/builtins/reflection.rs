@@ -1256,9 +1256,8 @@ pub fn is_reflection(o: &ZObj) -> bool {
 /// `reflection_object_get_debug_info`: the Reflected* dump is a single
 /// "name" member (plus "class" for class constants).
 pub fn debug_info(o: &ZObj) -> Option<ZArray> {
-    // `name`/`class` are real declared slots on every Reflected* object
-    // (reflection.stub.php); only a parameter reflection fills `name` from
-    // the func
+    // Reflection declares real `name` and `class` slots. Parameter reflection
+    // takes its `name` from the function's parameter metadata.
     if let Some((f, i)) = data(o, |d| match (&d.func, d.param) {
         (Some(f), Some(i)) => Some((f.clone(), i)),
         _ => None,
@@ -3286,8 +3285,7 @@ fn rty_get_types(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 fn ra_construct(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    // the stub declares `private function __construct()` with no body, but the
-    // C handler runs first and throws before any argument check
+    // The private constructor's native handler throws before argument validation.
     vm.throw_error(
         "ReflectionException",
         "Cannot directly instantiate ReflectionAttribute",
@@ -4639,7 +4637,7 @@ fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
             let name = f.name.to_ascii_lowercase();
             vm.extension_registry()
                 .function_owner(&name)
-                .or_else(|| super::stubs::module_name(&name))
+                .or_else(|| super::declarations::module_name(&name))
         }
         None => None,
     }
@@ -5629,8 +5627,8 @@ fn rm_get_prototype(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     );
     Zval::Null
 }
-/// `setAccessible()` has had no effect since PHP 8.1; the `#[\Deprecated]`
-/// attribute on the stub produces the notice.
+/// `setAccessible()` has had no effect since PHP 8.1. The `#[\Deprecated]`
+/// attribute on the method declaration produces the notice.
 fn set_accessible(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !matches!(arg(args, 0), Zval::Bool(_)) {
         vm.arg_error("TypeError", 1, "must be of type bool");
@@ -5641,7 +5639,7 @@ fn rm_is_destructor(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.name.eq_ignore_ascii_case(b"__destruct")))
 }
 fn rp_get_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    // the stub's #[\Deprecated] emits the deprecation
+    // The declaration carries `#[\Deprecated]`.
     let ty = with_param(vm, |p| p.ty.clone()).flatten();
     let name = match &ty {
         Some(t) if t.classes.len() == 1 => match &t.classes[0] {
@@ -5708,7 +5706,7 @@ fn pure_mask_without_null(t: &TypeDecl) -> u32 {
     t.mask & !mask::NULL
 }
 fn rp_is_array(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    // the stub's #[\Deprecated] emits the deprecation
+    // The declaration carries `#[\Deprecated]`.
     Zval::Bool(
         with_param(vm, |p| {
             p.ty.as_ref().is_some_and(|t| {
@@ -5720,7 +5718,7 @@ fn rp_is_array(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     )
 }
 fn rp_is_callable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    // the stub's #[\Deprecated] emits the deprecation
+    // The declaration carries `#[\Deprecated]`.
     Zval::Bool(
         with_param(vm, |p| {
             p.ty.as_ref()
@@ -5998,10 +5996,12 @@ fn module_classes(vm: &mut Vm, m: &str) -> Vec<Rc<ClassEntry>> {
             .filter_map(|definition| vm.find_class_noload(definition.name.as_bytes()))
             .collect();
     }
-    let mut names: Vec<&str> = super::stubs::class_order()
+    let mut names: Vec<&str> = super::declarations::class_order()
         .iter()
         .copied()
-        .filter(|n| super::stubs::module_name(&n.to_ascii_lowercase().into_bytes()) == Some(m))
+        .filter(|n| {
+            super::declarations::module_name(&n.to_ascii_lowercase().into_bytes()) == Some(m)
+        })
         .collect();
     for (_, name, before) in CLASS_MOVE.iter().filter(|(module, _, _)| *module == m) {
         let Some(pos) = names.iter().position(|n| n == name) else {
@@ -6383,7 +6383,7 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
             name,
             &v,
             "    ",
-            super::stubs::deprecated_const(name.as_bytes()).is_some(),
+            super::declarations::deprecated_const(name.as_bytes()).is_some(),
         ));
         n += 1;
     }
@@ -6440,7 +6440,7 @@ fn const_string(name: &str, v: &Zval, indent: &str, deprecated: bool) -> String 
         _ => zval_text(v),
     };
     // `_const_string`: `ZEND_CONSTANT_DEPRECATED` adds ", deprecated" to the
-    // flags, which is how a stub `#[\Deprecated]` constant prints
+    // flags when the constant has `#[\Deprecated]`.
     let flags = if deprecated {
         "<persistent, deprecated>"
     } else {
@@ -6726,7 +6726,7 @@ fn rconst_is_deprecated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     let name = c.name.as_bytes().to_vec();
-    Zval::Bool(!c.attrs.is_empty() || super::stubs::deprecated_const(&name).is_some())
+    Zval::Bool(!c.attrs.is_empty() || super::declarations::deprecated_const(&name).is_some())
 }
 
 // ---- ReflectionEnum / ReflectionEnumUnitCase / ReflectionFiber ---------------------------------
@@ -7027,8 +7027,10 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return empty();
     };
     let mut list = c.attrs.clone();
-    // stub constants carry their `#[\Deprecated]` only in the generated table
-    if list.is_empty() && c.internal && super::stubs::deprecated_const(c.name.as_bytes()).is_some()
+    // The registration table supplies attributes for internal constants.
+    if list.is_empty()
+        && c.internal
+        && super::declarations::deprecated_const(c.name.as_bytes()).is_some()
     {
         list.push(AttrDecl {
             name: ZStr::from("Deprecated"),

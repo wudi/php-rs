@@ -20,7 +20,6 @@ use std::ptr;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
@@ -687,8 +686,8 @@ fn entry_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     typed_obj(vm, args, i, b"ldap\\resultentry", "LDAP\\ResultEntry")
 }
 
-/// The class argument the generated arginfo names; the stub's own ZPP runs
-/// first, so this only fires for a subclass the stub let through.
+/// The declared class argument. The native type check runs first, so only
+/// subclasses accepted by argument preparation reach this check.
 fn typed_obj(vm: &mut Vm, args: &CallArgs, i: usize, lc: &[u8], name: &str) -> Option<ZObj> {
     let v = arg(args, i);
     if let Zval::Obj(o) = &v
@@ -893,7 +892,7 @@ fn berval_arg(v: &mut Vec<u8>) -> *mut Berval {
 // ---- connect / bind ------------------------------------------------------------------------
 
 fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // ZEND_NUM_ARGS(): the count the caller passed, before stub defaults were
+    // ZEND_NUM_ARGS(): the count the caller passed, before registered defaults were
     // filled in (ldap_connect($uri) must not look like the deprecated 2-arg form)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     // this build is OpenLDAP: ZPP is "|s!l", and more than two arguments are
@@ -4292,62 +4291,615 @@ pub static RESULT_ENTRY: BuiltinClass = BuiltinClass {
     ),
 };
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("ldap_connect", ldap_connect),
-    ("ldap_unbind", ldap_unbind),
-    ("ldap_close", ldap_unbind),
-    ("ldap_bind", ldap_bind),
-    ("ldap_bind_ext", ldap_bind_ext),
-    ("ldap_sasl_bind", ldap_sasl_bind),
-    ("ldap_read", ldap_read),
-    ("ldap_list", ldap_list),
-    ("ldap_search", ldap_search),
-    ("ldap_free_result", ldap_free_result),
-    ("ldap_count_entries", ldap_count_entries),
-    ("ldap_first_entry", ldap_first_entry),
-    ("ldap_next_entry", ldap_next_entry),
-    ("ldap_get_entries", ldap_get_entries),
-    ("ldap_first_attribute", ldap_first_attribute),
-    ("ldap_next_attribute", ldap_next_attribute),
-    ("ldap_get_attributes", ldap_get_attributes),
-    ("ldap_get_values_len", ldap_get_values_len),
-    ("ldap_get_values", ldap_get_values_len),
-    ("ldap_get_dn", ldap_get_dn),
-    ("ldap_explode_dn", ldap_explode_dn),
-    ("ldap_dn2ufn", ldap_dn2ufn),
-    ("ldap_add", ldap_add),
-    ("ldap_add_ext", ldap_add_ext),
-    ("ldap_delete", ldap_delete),
-    ("ldap_delete_ext", ldap_delete_ext),
-    ("ldap_modify_batch", ldap_modify_batch),
-    ("ldap_mod_add", ldap_mod_add),
-    ("ldap_mod_add_ext", ldap_mod_add_ext),
-    ("ldap_mod_replace", ldap_mod_replace),
-    ("ldap_modify", ldap_mod_replace),
-    ("ldap_mod_replace_ext", ldap_mod_replace_ext),
-    ("ldap_mod_del", ldap_mod_del),
-    ("ldap_mod_del_ext", ldap_mod_del_ext),
-    ("ldap_errno", ldap_errno),
-    ("ldap_error", ldap_error),
-    ("ldap_err2str", ldap_err2str),
-    ("ldap_compare", ldap_compare),
-    ("ldap_rename", ldap_rename),
-    ("ldap_rename_ext", ldap_rename_ext),
-    ("ldap_get_option", ldap_get_option),
-    ("ldap_set_option", ldap_set_option),
-    ("ldap_count_references", ldap_count_references),
-    ("ldap_first_reference", ldap_first_reference),
-    ("ldap_next_reference", ldap_next_reference),
-    ("ldap_parse_reference", ldap_parse_reference),
-    ("ldap_parse_result", ldap_parse_result),
-    ("ldap_set_rebind_proc", ldap_set_rebind_proc),
-    ("ldap_start_tls", ldap_start_tls),
-    ("ldap_escape", ldap_escape),
-    ("ldap_exop", ldap_exop),
-    ("ldap_exop_sync", ldap_exop_sync),
-    ("ldap_exop_passwd", ldap_exop_passwd),
-    ("ldap_exop_whoami", ldap_exop_whoami),
-    ("ldap_parse_exop", ldap_parse_exop),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("ldap", ldap_connect(
+        php_param!(uri: (null|string) = php_default!(null)),
+        php_param!(port: int = php_default!(389))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+    php_function!("ldap", ldap_unbind(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("ldap", "ldap_close" => ldap_unbind(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }])
+    ) -> bool),
+    crate::builtins::signatures::Function {
+        name: "ldap_bind",
+        module: "ldap",
+        handler: ldap_bind,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"ldap"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dn"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "ldap_bind_ext",
+        module: "ldap",
+        handler: ldap_bind_ext,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"ldap"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dn"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"controls"),
+                    ty: Some(crate::types::TypeDecl::simple(65)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl {
+                mask: 2,
+                classes: vec![crate::types::TypeClass::Name(
+                    crate::zval::ZStr::from_slice(b"LDAP\x5cResult"),
+                )],
+            }),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "ldap_sasl_bind",
+        module: "ldap",
+        handler: ldap_sasl_bind,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"ldap"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dn"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"mech"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"realm"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"authc_id"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"authz_id"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"props"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("ldap", ldap_read(
+        php_param!(ldap: none),
+        php_param!(base: (string|array)),
+        php_param!(filter: (string|array)),
+        php_param!(attributes: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(attributes_only: int = php_default!(0)),
+        php_param!(sizelimit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(timelimit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(deref: int = php_constant_default!(LDAP_DEREF_NEVER)),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 66, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_list(
+        php_param!(ldap: none),
+        php_param!(base: (string|array)),
+        php_param!(filter: (string|array)),
+        php_param!(attributes: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(attributes_only: int = php_default!(0)),
+        php_param!(sizelimit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(timelimit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(deref: int = php_constant_default!(LDAP_DEREF_NEVER)),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 66, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_search(
+        php_param!(ldap: none),
+        php_param!(base: (string|array)),
+        php_param!(filter: (string|array)),
+        php_param!(attributes: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(attributes_only: int = php_default!(0)),
+        php_param!(sizelimit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(timelimit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(deref: int = php_constant_default!(LDAP_DEREF_NEVER)),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 66, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_free_result(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }])
+    ) -> bool),
+    php_function!("ldap", ldap_count_entries(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }])
+    ) -> int),
+    php_function!("ldap", ldap_first_entry(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+    php_function!("ldap", ldap_next_entry(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+    php_function!("ldap", ldap_get_entries(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }])
+    ) -> (false|array)),
+    php_function!("ldap", ldap_first_attribute(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }])
+    ) -> (false|string)),
+    php_function!("ldap", ldap_next_attribute(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }])
+    ) -> (false|string)),
+    php_function!("ldap", ldap_get_attributes(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }])
+    ) -> array),
+    php_function!("ldap", ldap_get_values_len(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+        php_param!(attribute: string)
+    ) -> (false|array)),
+    php_function!("ldap", "ldap_get_values" => ldap_get_values_len(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+        php_param!(attribute: string)
+    ) -> (false|array)),
+    php_function!("ldap", ldap_get_dn(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }])
+    ) -> (false|string)),
+    php_function!("ldap", ldap_explode_dn(php_param!(dn: string), php_param!(with_attrib: int)) -> (false|array)),
+    php_function!("ldap", ldap_dn2ufn(php_param!(dn: string)) -> (false|string)),
+    php_function!("ldap", ldap_add(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_add_ext(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_delete(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_delete_ext(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_modify_batch(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(modifications_info: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_mod_add(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_mod_add_ext(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_mod_replace(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", "ldap_modify" => ldap_mod_replace(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_mod_replace_ext(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_mod_del(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_mod_del_ext(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(entry: array),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_errno(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }])
+    ) -> int),
+    php_function!("ldap", ldap_error(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }])
+    ) -> string),
+    php_function!("ldap", ldap_err2str(php_param!(errno: int)) -> string),
+    php_function!("ldap", ldap_compare(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(attribute: string),
+        php_param!(value: string),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> (bool|int)),
+    php_function!("ldap", ldap_rename(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(new_rdn: string),
+        php_param!(new_parent: string),
+        php_param!(delete_old_rdn: bool),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_rename_ext(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(dn: string),
+        php_param!(new_rdn: string),
+        php_param!(new_parent: string),
+        php_param!(delete_old_rdn: bool),
+        php_param!(controls: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_get_option(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(option: int),
+        php_param!(&value: none = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_set_option(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("ldap", ldap_count_references(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }])
+    ) -> int),
+    php_function!("ldap", ldap_first_reference(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+    php_function!("ldap", ldap_next_reference(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+    php_function!("ldap", ldap_parse_reference(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(entry: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResultEntry"))] }]),
+        php_param!(&referrals: none)
+    ) -> bool),
+    php_function!("ldap", ldap_parse_result(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+        php_param!(&error_code: none),
+        php_param!(&matched_dn: none = php_default!(null)),
+        php_param!(&error_message: none = php_default!(null)),
+        php_param!(&referrals: none = php_default!(null)),
+        php_param!(&controls: none = php_default!(null))
+    ) -> bool),
+    php_function!("ldap", ldap_set_rebind_proc(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(callback: (null|callable))
+    ) -> bool),
+    php_function!("ldap", ldap_start_tls(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("ldap", ldap_escape(
+        php_param!(value: string),
+        php_param!(ignore: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(flags: int = php_default!(0))
+    ) -> string),
+    php_function!("ldap", ldap_exop(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(request_oid: string),
+        php_param!(request_data: (null|string) = php_default!(null)),
+        php_param!(controls: (null|array) = php_default!(null)),
+        php_param!(&response_data: none = php_constant_default!(UNKNOWN)),
+        php_param!(&response_oid: none = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 6, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    php_function!("ldap", ldap_exop_sync(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(request_oid: string),
+        php_param!(request_data: (null|string) = php_default!(null)),
+        php_param!(controls: (null|array) = php_default!(null)),
+        php_param!(&response_data: none = php_default!(null)),
+        php_param!(&response_oid: none = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 6, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+    crate::builtins::signatures::Function {
+        name: "ldap_exop_passwd",
+        module: "ldap",
+        handler: ldap_exop_passwd,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"ldap"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"user"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(
+                        crate::zval::ZStr::from_slice(b""),
+                    ))),
+                    default_text: Some("''".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"old_password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(
+                        crate::zval::ZStr::from_slice(b""),
+                    ))),
+                    default_text: Some("''".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"new_password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(
+                        crate::zval::ZStr::from_slice(b""),
+                    ))),
+                    default_text: Some("''".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"controls"),
+                    ty: None,
+                    by_ref: true,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(38)),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("ldap", ldap_exop_whoami(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }])
+    ) -> (false|string)),
+    php_function!("ldap", ldap_parse_exop(
+        php_param!(ldap: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cConnection"))] }]),
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LDAP\x5cResult"))] }]),
+        php_param!(&response_data: none = php_default!(null)),
+        php_param!(&response_oid: none = php_default!(null))
+    ) -> bool),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

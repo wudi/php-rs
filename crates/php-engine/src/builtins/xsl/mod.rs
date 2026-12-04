@@ -100,7 +100,7 @@ fn is_validated(o: &ZObj, name: &ZStr) -> bool {
 }
 
 /// `xsl_objects_new`: the two limits default to libxslt's globals, so they
-/// cannot be declared in the stub.
+/// are initialized from the library at object creation.
 pub fn init_class_defaults(ce: &Rc<ClassEntry>, defaults: &mut [Zval]) {
     if ce.lcname.as_bytes() != b"xsltprocessor" {
         return;

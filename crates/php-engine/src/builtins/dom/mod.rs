@@ -1738,9 +1738,13 @@ pub fn xpath_docref(o: &ZObj) -> Option<Rc<DocRef>> {
     xpath::xpath_docref(o)
 }
 
-pub const FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("dom_import_simplexml", dom_import_simplexml),
-    ("dom\\import_simplexml", dom_import_simplexml_modern),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("dom", dom_import_simplexml(
+        php_param!(node: object)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DOMAttr")), crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DOMElement"))] }]),
+    php_function!("dom", "Dom\\import_simplexml" => dom_import_simplexml_modern(
+        php_param!(node: object)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dom\x5cAttr")), crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dom\x5cElement"))] }]; line_start: 2, line_end: 2),
 ];
 
 pub(crate) fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut CallArgs) -> Zval {

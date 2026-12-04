@@ -1,7 +1,8 @@
 <?php
 // requires: snmp
 
-// Omitted SNMPv3 arguments are NULL to ZPP, not the stub's empty-string default.
+// ZPP treats omitted SNMPv3 arguments as NULL. Reflection exposes the declared
+// empty-string defaults.
 $session = new SNMP(SNMP::VERSION_3, 'localhost', 'user');
 foreach ([
     ['authPriv'],

@@ -7,7 +7,6 @@ use super::icu::{self, U_ZERO_ERROR};
 use super::{error_reset, set_custom_msg, set_error_code};
 use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -587,14 +586,31 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     })))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("transliterator_create", create_fn),
-    ("transliterator_create_from_rules", create_from_rules),
-    ("transliterator_create_inverse", create_inverse),
-    ("transliterator_list_ids", list_ids),
-    ("transliterator_transliterate", transliterate),
-    ("transliterator_get_error_code", get_error_code),
-    ("transliterator_get_error_message", get_error_message),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "transliterator_create" => create_fn(
+        php_param!(id: string),
+        php_param!(direction: int = ("Transliterator::FORWARD", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Transliterator"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Transliterator"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FORWARD")))) }))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }]),
+    php_function!("intl", "transliterator_create_from_rules" => create_from_rules(
+        php_param!(rules: string),
+        php_param!(direction: int = ("Transliterator::FORWARD", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Transliterator"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Transliterator"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FORWARD")))) }))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }]),
+    php_function!("intl", "transliterator_create_inverse" => create_inverse(
+        php_param!(transliterator: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }])
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }]),
+    php_function!("intl", "transliterator_list_ids" => list_ids() -> (false|array)),
+    php_function!("intl", "transliterator_transliterate" => transliterate(
+        php_param!(transliterator: [crate::types::TypeDecl { mask: 32, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }]),
+        php_param!(string: string),
+        php_param!(start: int = php_default!(0)),
+        php_param!(end: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|string)),
+    php_function!("intl", "transliterator_get_error_code" => get_error_code(
+        php_param!(transliterator: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }])
+    ) -> int),
+    php_function!("intl", "transliterator_get_error_message" => get_error_message(
+        php_param!(transliterator: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Transliterator"))] }])
+    ) -> string),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

@@ -69,9 +69,8 @@ pub trait CompileEnv {
     fn function_location(&self, _lcname: &[u8]) -> Option<(ZStr, u32)> {
         None
     }
-    /// Is this a builtin stub declaration rather than user code? Zend never
-    /// compiles stubs, so declaration rules that would reject them (the
-    /// custom `assert()` ban) must not fire.
+    /// Internal extension declaration mode. This accepts reserved internal
+    /// function names such as `assert` when compiling extension metadata.
     fn is_stub(&self) -> bool {
         false
     }

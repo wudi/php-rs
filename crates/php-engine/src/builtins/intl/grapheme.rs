@@ -5,7 +5,6 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -1206,16 +1205,67 @@ fn levenshtein(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Long(ret)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("grapheme_strlen", strlen),
-    ("grapheme_strpos", strpos),
-    ("grapheme_stripos", stripos),
-    ("grapheme_strrpos", strrpos),
-    ("grapheme_strripos", strripos),
-    ("grapheme_substr", substr),
-    ("grapheme_strstr", strstr),
-    ("grapheme_stristr", stristr),
-    ("grapheme_str_split", str_split),
-    ("grapheme_levenshtein", levenshtein),
-    ("grapheme_extract", extract),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "grapheme_strlen" => strlen(php_param!(string: string)) -> (null|false|int)),
+    php_function!("intl", "grapheme_strpos" => strpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int)),
+    php_function!("intl", "grapheme_stripos" => stripos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int)),
+    php_function!("intl", "grapheme_strrpos" => strrpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int)),
+    php_function!("intl", "grapheme_strripos" => strripos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int)),
+    php_function!("intl", "grapheme_substr" => substr(
+        php_param!(string: string),
+        php_param!(offset: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|string)),
+    php_function!("intl", "grapheme_strstr" => strstr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(beforeNeedle: bool = php_default!(false)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|string)),
+    php_function!("intl", "grapheme_stristr" => stristr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(beforeNeedle: bool = php_default!(false)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|string)),
+    php_function!("intl", "grapheme_str_split" => str_split(
+        php_param!(string: string),
+        php_param!(length: int = php_default!(1))
+    ) -> (false|array)),
+    php_function!("intl", "grapheme_levenshtein" => levenshtein(
+        php_param!(string1: string),
+        php_param!(string2: string),
+        php_param!(insertion_cost: int = php_default!(1)),
+        php_param!(replacement_cost: int = php_default!(1)),
+        php_param!(deletion_cost: int = php_default!(1)),
+        php_param!(locale: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int)),
+    php_function!("intl", "grapheme_extract" => extract(
+        php_param!(haystack: string),
+        php_param!(size: int),
+        php_param!("type": int = php_constant_default!(GRAPHEME_EXTR_COUNT)),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(&next: none = php_default!(null))
+    ) -> (false|string)),
 ];

@@ -2,7 +2,6 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::native_leaf;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -375,9 +374,21 @@ fn sem_remove(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("sem_get", sem_get),
-    ("sem_acquire", sem_acquire),
-    ("sem_release", sem_release),
-    ("sem_remove", sem_remove),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("sysvsem", sem_get(
+        php_param!(key: int),
+        php_param!(max_acquire: int = php_default!(1)),
+        php_param!(permissions: int = php_default!(438)),
+        php_param!(auto_release: bool = php_default!(true))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSemaphore"))] }]),
+    php_function!("sysvsem", sem_acquire(
+        php_param!(semaphore: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSemaphore"))] }]),
+        php_param!(non_blocking: bool = php_default!(false))
+    ) -> bool),
+    php_function!("sysvsem", sem_release(
+        php_param!(semaphore: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSemaphore"))] }])
+    ) -> bool),
+    php_function!("sysvsem", sem_remove(
+        php_param!(semaphore: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSemaphore"))] }])
+    ) -> bool),
 ];

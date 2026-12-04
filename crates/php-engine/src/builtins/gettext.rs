@@ -7,7 +7,6 @@ use crate::args::Arguments as CallArgs;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong};
 
 use super::arg;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -334,17 +333,42 @@ fn bind_textdomain_codeset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 // registration order is the reference's `ext_functions` table
 // (`get_extension_funcs('gettext')` lists it in this order)
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("textdomain", textdomain),
-    ("gettext", gettext),
-    ("_", gettext),
-    ("dgettext", dgettext),
-    ("dcgettext", dcgettext),
-    ("bindtextdomain", bindtextdomain),
-    ("ngettext", ngettext),
-    ("dngettext", dngettext),
-    ("dcngettext", dcngettext),
-    ("bind_textdomain_codeset", bind_textdomain_codeset),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("gettext", textdomain(php_param!(domain: (null|string) = php_default!(null))) -> string),
+    php_function!("gettext", gettext(php_param!(message: string)) -> string),
+    php_function!("gettext", "_" => gettext(php_param!(message: string)) -> string),
+    php_function!("gettext", dgettext(php_param!(domain: string), php_param!(message: string)) -> string),
+    php_function!("gettext", dcgettext(
+        php_param!(domain: string),
+        php_param!(message: string),
+        php_param!(category: int)
+    ) -> string),
+    php_function!("gettext", bindtextdomain(
+        php_param!(domain: string),
+        php_param!(directory: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("gettext", ngettext(
+        php_param!(singular: string),
+        php_param!(plural: string),
+        php_param!(count: int)
+    ) -> string),
+    php_function!("gettext", dngettext(
+        php_param!(domain: string),
+        php_param!(singular: string),
+        php_param!(plural: string),
+        php_param!(count: int)
+    ) -> string),
+    php_function!("gettext", dcngettext(
+        php_param!(domain: string),
+        php_param!(singular: string),
+        php_param!(plural: string),
+        php_param!(count: int),
+        php_param!(category: int)
+    ) -> string),
+    php_function!("gettext", bind_textdomain_codeset(
+        php_param!(domain: string),
+        php_param!(codeset: (null|string) = php_default!(null))
+    ) -> (false|string)),
 ];
 
 #[cfg(test)]

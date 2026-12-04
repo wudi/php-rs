@@ -1088,17 +1088,45 @@ pub static MESSAGE_FORMATTER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("msgfmt_create", create_fn),
-    ("msgfmt_format", format),
-    ("msgfmt_format_message", format_message),
-    ("msgfmt_parse", parse),
-    ("msgfmt_parse_message", parse_message),
-    ("msgfmt_set_pattern", set_pattern),
-    ("msgfmt_get_pattern", get_pattern),
-    ("msgfmt_get_locale", get_locale),
-    ("msgfmt_get_error_code", get_error_code),
-    ("msgfmt_get_error_message", get_error_message),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "msgfmt_create" => create_fn(
+        php_param!(locale: string),
+        php_param!(pattern: string)
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }]),
+    php_function!("intl", "msgfmt_format" => format(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }]),
+        php_param!(values: array)
+    ) -> (false|string)),
+    php_function!("intl", "msgfmt_format_message" => format_message(
+        php_param!(locale: string),
+        php_param!(pattern: string),
+        php_param!(values: array)
+    ) -> (false|string)),
+    php_function!("intl", "msgfmt_parse" => parse(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }]),
+        php_param!(string: string)
+    ) -> (false|array)),
+    php_function!("intl", "msgfmt_parse_message" => parse_message(
+        php_param!(locale: string),
+        php_param!(pattern: string),
+        php_param!(message: string)
+    ) -> (false|array)),
+    php_function!("intl", "msgfmt_set_pattern" => set_pattern(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }]),
+        php_param!(pattern: string)
+    ) -> bool),
+    php_function!("intl", "msgfmt_get_pattern" => get_pattern(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "msgfmt_get_locale" => get_locale(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }])
+    ) -> string),
+    php_function!("intl", "msgfmt_get_error_code" => get_error_code(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }])
+    ) -> int),
+    php_function!("intl", "msgfmt_get_error_message" => get_error_message(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"MessageFormatter"))] }])
+    ) -> string),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

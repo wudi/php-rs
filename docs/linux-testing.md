@@ -53,8 +53,10 @@ constants at all.
 - `crates/php-engine/src/builtins/stub_consts_linux.rs` — Linux, from the
   reference image. `builtins/mod.rs` selects it for `target_os = "linux"`.
 
-Generate the Linux table in the reference image. Review any differences in
-enabled modules and native library versions before updating the table:
+The generator reads `scripts/reference_constant_inputs.json` and resolves the
+values against the pinned PHP. Run it in the Linux reference image and review
+differences in enabled modules and native library versions before updating the
+table.
 
 ```bash
 docker run --rm -v "$PWD:/src" -w /src php-rs-linux-ref \

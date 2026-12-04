@@ -161,10 +161,10 @@ impl Vm<'_> {
                 {
                     "enum"
                 }
-                None => match crate::builtins::stubs::class_stub(&lc) {
-                    Some(src) if src.starts_with("interface") => "interface",
-                    Some(src) if src.starts_with("trait") => "trait",
-                    Some(src) if src.starts_with("enum") => "enum",
+                None => match crate::builtins::declarations::builtin_class_kind(&lc) {
+                    Some(php_ast::ClassKind::Interface) => "interface",
+                    Some(php_ast::ClassKind::Trait) => "trait",
+                    Some(php_ast::ClassKind::Enum) => "enum",
                     _ => "class",
                 },
             };
@@ -2045,8 +2045,8 @@ impl Vm<'_> {
             flags |= cflags::IMPLICIT_ABSTRACT;
         }
 
-        // ZEND_ACC_NOT_SERIALIZABLE: @not-serializable stubs, anonymous
-        // classes, and anything extending them
+        // ZEND_ACC_NOT_SERIALIZABLE covers internal declarations, anonymous
+        // classes, and descendants of classes with this flag.
         let lc_name = name.to_ascii_lowercase();
         if decl.flags & cflags::ANON != 0
             || parent
@@ -2057,7 +2057,7 @@ impl Vm<'_> {
                     .extension_registry()
                     .class_definition(&lc_name)
                     .is_none()
-                && crate::builtins::stubs::is_not_serializable(&lc_name))
+                && crate::builtins::declarations::is_not_serializable(&lc_name))
         {
             flags |= cflags::NOT_SERIALIZABLE;
         }
@@ -2067,7 +2067,7 @@ impl Vm<'_> {
                 .extension_registry()
                 .class_definition(&lc_name)
                 .is_none()
-            && crate::builtins::stubs::is_strict_properties(&lc_name)
+            && crate::builtins::declarations::is_strict_properties(&lc_name)
         {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
@@ -3080,7 +3080,7 @@ impl Vm<'_> {
             defaults[i] = v;
         }
         // xsltMaxDepth/xsltMaxVars are library globals, so ext/xsl fills the
-        // two XSLTProcessor limits in at object creation instead of the stub
+        // two XSLTProcessor defaults in when it creates the object.
         #[cfg(feature = "ext-xsl")]
         crate::builtins::xsl::init_class_defaults(ce, &mut defaults);
         *ce.defaults.borrow_mut() = defaults;

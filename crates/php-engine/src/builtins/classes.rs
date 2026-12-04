@@ -1,10 +1,10 @@
-//! Builtin classes: lazy loading from stubs, native method binding, and the
+//! Builtin classes: lazy loading from declarations, native method binding, and the
 //! object-handler hook points used by the VM.
 
 use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
-use super::{BuiltinClass, stubs};
+use super::{BuiltinClass, declarations};
 use crate::array::ZArray;
 use crate::class::{ClassEntry, cflags};
 use crate::func::{BuiltinFn, FuncRef};
@@ -356,17 +356,17 @@ pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
 pub fn is_builtin_class(vm: &Vm, lc: &[u8]) -> bool {
     vm.extension_registry().class_definition(lc).is_some()
         || vm.extension_registry().symbol_available(lc)
-            && (stubs::class_stub(lc).is_some() || stubs::class_alias(lc).is_some())
+            && (declarations::builtin_class_kind(lc).is_some()
+                || declarations::class_alias(lc).is_some())
 }
 
-fn not_implemented(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
+pub(super) fn not_implemented(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let name = vm.current_function_name();
     vm.plain_error(format!("{name}() is not implemented in php-rs"));
     Zval::Null
 }
 
-/// Fill in `@cvalue NAME = UNKNOWN` class constants from the generated table
-/// (scripts/gen_stub_constants.php); the stub parser leaves them unresolved.
+/// Resolve class constant placeholders from the generated reference values.
 fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
     use super::stub_consts::{CLASS_CONSTANTS, ConstVal};
     let lc = d.name.to_ascii_lowercase();
@@ -374,8 +374,8 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
     let mut i = 0;
     while i < d.consts.len() {
         let c = &mut d.consts[i];
-        // a namespaced stub resolves `UNKNOWN` to "Ns\UNKNOWN", keeping the
-        // unresolved name as the fallback
+        // A namespaced declaration can use "Ns\UNKNOWN" with "UNKNOWN" as
+        // its fallback.
         if !matches!(&c.expr, crate::constexpr::CExpr::Const { name, fallback, .. }
             if name.as_bytes() == b"UNKNOWN"
                 || fallback.as_ref().is_some_and(|f| f.as_bytes() == b"UNKNOWN"))
@@ -389,8 +389,8 @@ fn resolve_cvalues(d: &mut crate::compile::ClassDecl) {
             (cls.as_bytes() == lc.as_bytes() || cls.as_bytes() == strip_ns)
                 && n.as_bytes() == c.name.as_bytes()
         }) else {
-            // the reference build does not define it (an `#ifndef` in the
-            // stub, e.g. `PDO_USE_MYSQLND`), so the class must not have it
+            // The reference omits conditional constants such as `PDO_USE_MYSQLND`
+            // on some builds. Mirror that availability.
             d.consts.remove(i);
             continue;
         };
@@ -412,7 +412,7 @@ fn exposed_doc(d: &ZStr) -> bool {
         .any(|w| w == b"@genstubs-expose-comment-block")
 }
 
-/// The `Target::method` of a stub docblock's `@implementation-alias`.
+/// The `Target::method` of a declaration's `@implementation-alias` annotation.
 fn alias_target(doc: &ZStr) -> Option<(ZStr, ZStr)> {
     const TAG: &[u8] = b"@implementation-alias ";
     let d = doc.as_bytes();
@@ -456,43 +456,8 @@ fn resolve_handler(
     None
 }
 
-fn stub_class_declaration(lc: &[u8]) -> Option<crate::compile::ClassDeclRef> {
-    let src = stubs::class_stub(lc)?;
-    let mut code = b"<?php ".to_vec();
-    code.extend_from_slice(src.as_bytes());
-    let prog = match php_parser::parse(&code) {
-        Ok(p) => p,
-        Err(e) => {
-            if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!(
-                    "stub parse error for {}: {} line {}",
-                    String::from_utf8_lossy(lc),
-                    e.message,
-                    e.line
-                );
-            }
-            return None;
-        }
-    };
-    let env = crate::vm::StubEnv;
-    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false, true) {
-        Ok(x) => x,
-        Err(e) => {
-            if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!(
-                    "stub compile error for {}: {} line {}",
-                    String::from_utf8_lossy(lc),
-                    e.msg,
-                    e.line
-                );
-            }
-            return None;
-        }
-    };
-    cf.classes
-        .into_iter()
-        .next()
-        .or_else(|| cf.main.classes.first().cloned())
+fn builtin_class_declaration(lc: &[u8]) -> Option<crate::compile::ClassDeclRef> {
+    Some((declarations::class_declaration(lc)?.materialize)())
 }
 
 /// Inspect builtin declarations without adding any classes to the request.
@@ -528,11 +493,11 @@ pub(crate) fn inherited_methods(
             crate::extension::declarations::compile_class(definition).ok()
         } else if !registry.symbol_available(class) {
             None
-        } else if let Some(alias) = stubs::class_alias(class) {
+        } else if let Some(alias) = declarations::class_alias(class) {
             fill(registry, linked, alias.as_bytes(), names, methods, visited);
             return;
         } else {
-            stub_class_declaration(class)
+            builtin_class_declaration(class)
         };
         let Some(declaration) = declaration else {
             return;
@@ -576,7 +541,7 @@ pub(crate) fn inherited_methods(
     methods
 }
 
-/// Compile and declare a builtin class from its stub.
+/// Materialize and link an internal class.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     // Internal class entries are persistent in Zend (registered in MINIT), so
     // their lazy materialization here must not show up in memory_get_usage().
@@ -613,8 +578,8 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     if !vm.extension_registry().symbol_available(lc) {
         return None;
     }
-    // a stub `@alias`: the same class entry registered under a second name
-    if let Some(target) = stubs::class_alias(lc) {
+    // a class alias: the same class entry registered under a second name
+    if let Some(target) = declarations::class_alias(lc) {
         let ce = match vm.classes.get(target.as_bytes()).cloned() {
             Some(c) => c,
             None => load_builtin_class(vm, target.as_bytes())?,
@@ -622,7 +587,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         vm.classes.insert(ZStr::from_slice(lc), ce.clone());
         return Some(ce);
     }
-    let decl = stub_class_declaration(lc)?;
+    let decl = builtin_class_declaration(lc)?;
     let mut d = (*decl).clone();
     d.flags |= cflags::INTERNAL;
     if lc == b"pdo" {
@@ -650,8 +615,8 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             if !matches!(f.body, crate::func::FuncBody::None) {
                 let lcm = f.name.to_ascii_lowercase();
-                // `@implementation-alias Target::method`: the stub declares the
-                // method under its own name but the body is the target's
+                // An `@implementation-alias` method keeps its declared name and
+                // uses the target's handler.
                 let alias = f.doc.as_ref().and_then(alias_target);
                 let (alias, target_ce) = match &alias {
                     Some((ce, m)) => (m.clone(), Some(ce.as_bytes())),
@@ -677,11 +642,11 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             for p in &mut f.params {
                 if let Some(t) = &mut p.ty {
-                    super::stubs::expand_stub_type(t);
+                    super::declarations::expand_internal_type(t);
                 }
             }
             if let Some(t) = &mut f.ret_type {
-                super::stubs::expand_stub_type(t);
+                super::declarations::expand_internal_type(t);
             }
             f.line_start = 0;
             f.line_end = 0;
@@ -701,7 +666,10 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         p.doc = p.doc.take().filter(exposed_doc);
         // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
         // (BcMath\Number's value/scale have no backing slot)
-        if crate::builtins::stubs::is_virtual_prop(lc, &p.name.as_bytes().to_ascii_lowercase()) {
+        if crate::builtins::declarations::is_virtual_prop(
+            lc,
+            &p.name.as_bytes().to_ascii_lowercase(),
+        ) {
             p.flags |= crate::func::acc::VIRTUAL;
         }
     }

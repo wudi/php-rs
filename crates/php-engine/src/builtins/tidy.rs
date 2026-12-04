@@ -8,7 +8,6 @@ use std::rc::Rc;
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::{Vm, ops};
 use crate::zval::{ZStr, Zval};
@@ -622,31 +621,89 @@ pub(crate) fn is_document(object: &ZObj) -> bool {
     object.ce().is_subclass_of_name(b"tidy") || object.ce().lcname.as_bytes() == b"tidynode"
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("tidy_parse_string", parse_string),
-    ("tidy_parse_file", parse_file),
-    ("tidy_repair_string", repair_string),
-    ("tidy_repair_file", repair_file),
-    ("tidy_clean_repair", clean_repair),
-    ("tidy_diagnose", diagnose),
-    ("tidy_get_output", output),
-    ("tidy_get_error_buffer", error_buffer),
-    ("tidy_get_release", release_date),
-    ("tidy_get_opt_doc", get_opt_doc),
-    ("tidy_get_config", get_config),
-    ("tidy_get_status", status),
-    ("tidy_get_html_ver", html_version),
-    ("tidy_is_xhtml", is_xhtml),
-    ("tidy_is_xml", is_xml),
-    ("tidy_error_count", errors),
-    ("tidy_warning_count", warnings),
-    ("tidy_access_count", access),
-    ("tidy_config_count", config_errors),
-    ("tidy_getopt", getopt),
-    ("tidy_get_root", root),
-    ("tidy_get_html", html),
-    ("tidy_get_head", head),
-    ("tidy_get_body", body),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("tidy", "tidy_parse_string" => parse_string(
+        php_param!(string: string),
+        php_param!(config: (null|string|array) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }]),
+    php_function!("tidy", "tidy_parse_file" => parse_file(
+        php_param!(filename: string),
+        php_param!(config: (null|string|array) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(useIncludePath: bool = php_default!(false))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }]),
+    php_function!("tidy", "tidy_repair_string" => repair_string(
+        php_param!(string: string),
+        php_param!(config: (null|string|array) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("tidy", "tidy_repair_file" => repair_file(
+        php_param!(filename: string),
+        php_param!(config: (null|string|array) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(useIncludePath: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("tidy", "tidy_clean_repair" => clean_repair(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> bool),
+    php_function!("tidy", "tidy_diagnose" => diagnose(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> bool),
+    php_function!("tidy", "tidy_get_output" => output(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> string),
+    php_function!("tidy", "tidy_get_error_buffer" => error_buffer(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> (false|string)),
+    php_function!("tidy", "tidy_get_release" => release_date() -> string),
+    php_function!("tidy", "tidy_get_opt_doc" => get_opt_doc(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }]),
+        php_param!(option: string)
+    ) -> (false|string)),
+    php_function!("tidy", "tidy_get_config" => get_config(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> array),
+    php_function!("tidy", "tidy_get_status" => status(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> int),
+    php_function!("tidy", "tidy_get_html_ver" => html_version(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> int),
+    php_function!("tidy", "tidy_is_xhtml" => is_xhtml(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> bool),
+    php_function!("tidy", "tidy_is_xml" => is_xml(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> bool),
+    php_function!("tidy", "tidy_error_count" => errors(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> int),
+    php_function!("tidy", "tidy_warning_count" => warnings(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> int),
+    php_function!("tidy", "tidy_access_count" => access(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> int),
+    php_function!("tidy", "tidy_config_count" => config_errors(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> int),
+    php_function!("tidy", "tidy_getopt" => getopt(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }]),
+        php_param!(option: string)
+    ) -> (bool|int|string)),
+    php_function!("tidy", "tidy_get_root" => root(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidyNode"))] }]),
+    php_function!("tidy", "tidy_get_html" => html(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidyNode"))] }]),
+    php_function!("tidy", "tidy_get_head" => head(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidyNode"))] }]),
+    php_function!("tidy", "tidy_get_body" => body(
+        php_param!(tidy: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidy"))] }])
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"tidyNode"))] }]),
 ];
 
 pub static TIDY: BuiltinClass = BuiltinClass {

@@ -17,7 +17,7 @@ var_dump((new ReflectionExtension('gettext'))->info());
 // the extension record: module number, function list and MINFO table
 echo new ReflectionExtension('gettext'), "\n";
 
-// ---- every function carries the module name and its stub signature
+// ---- reflection reports each function's owning module and registered signature
 foreach (get_extension_funcs('gettext') as $name) {
     $r = new ReflectionFunction($name);
     printf(

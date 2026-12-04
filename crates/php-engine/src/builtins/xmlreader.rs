@@ -446,7 +446,7 @@ pub fn debug_props(vm: &mut Vm, o: &ZObj) -> Option<crate::array::ZArray> {
     Some(a)
 }
 
-/// `xmlreader_get_method`: `open` and `XML` are static in the stub but get a
+/// `xmlreader_get_method`: `open` and `XML` are declared static and also get a
 /// non-static override, so `$reader->open()` loads into that object.
 pub fn wants_this(f: &crate::func::Func) -> bool {
     match &f.body {
@@ -1149,7 +1149,7 @@ pub static XML_READER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[];
 
 pub fn register(_vm: &mut Vm) {}
 

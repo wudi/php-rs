@@ -11,7 +11,6 @@ use crate::args::Arguments as CallArgs;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use crate::array::{ArraySnapshot, Key, ZArray};
-use crate::func::BuiltinFn;
 #[cfg(target_os = "macos")]
 use crate::object::ZObj;
 use crate::vm::Vm;
@@ -709,7 +708,7 @@ fn elem_string(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
 }
 
 fn exec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    // ZPP sees ZEND_NUM_ARGS(): the stub's `= []` defaults are filled by the
+    // ZPP sees ZEND_NUM_ARGS(): the declared `= []` defaults are filled by the
     // engine, but passing no `$env_vars` must inherit the environment rather
     // than exec with an empty one.
     let n = nargs(vm);
@@ -1222,32 +1221,70 @@ fn setqos_class(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("pcntl_fork", fork),
-    ("pcntl_waitpid", waitpid),
-    ("pcntl_wait", wait),
-    ("pcntl_waitid", waitid),
-    ("pcntl_signal", signal),
-    ("pcntl_signal_get_handler", signal_get_handler),
-    ("pcntl_signal_dispatch", signal_dispatch),
-    ("pcntl_sigprocmask", sigprocmask),
-    ("pcntl_wifexited", wifexited),
-    ("pcntl_wifstopped", wifstopped),
-    ("pcntl_wifcontinued", wifcontinued),
-    ("pcntl_wifsignaled", wifsignaled),
-    ("pcntl_wexitstatus", wexitstatus),
-    ("pcntl_wtermsig", wtermsig),
-    ("pcntl_wstopsig", wstopsig),
-    ("pcntl_exec", exec),
-    ("pcntl_alarm", alarm),
-    ("pcntl_get_last_error", get_last_error),
-    ("pcntl_errno", get_last_error),
-    ("pcntl_strerror", strerror),
-    ("pcntl_async_signals", async_signals),
-    ("pcntl_getpriority", getpriority),
-    ("pcntl_setpriority", setpriority),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("pcntl", "pcntl_fork" => fork() -> int),
+    php_function!("pcntl", "pcntl_waitpid" => waitpid(
+        php_param!(process_id: int),
+        php_param!(&status: none),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(&resource_usage: none = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> int),
+    php_function!("pcntl", "pcntl_wait" => wait(
+        php_param!(&status: none),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(&resource_usage: none = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> int),
+    php_function!("pcntl", "pcntl_waitid" => waitid(
+        php_param!(idtype: int = php_constant_default!(P_ALL)),
+        php_param!(id: (null|int) = php_default!(null)),
+        php_param!(&info: none = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(flags: int = php_constant_default!(WEXITED)),
+        php_param!(&resource_usage: none = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> bool),
+    php_function!("pcntl", "pcntl_signal" => signal(
+        php_param!(signal: int),
+        php_param!(handler: none),
+        php_param!(restart_syscalls: bool = php_default!(true))
+    ) -> bool),
+    php_function!("pcntl", "pcntl_signal_get_handler" => signal_get_handler(php_param!(signal: int)) -> none),
+    php_function!("pcntl", "pcntl_signal_dispatch" => signal_dispatch() -> bool),
+    php_function!("pcntl", "pcntl_sigprocmask" => sigprocmask(
+        php_param!(mode: int),
+        php_param!(signals: array),
+        php_param!(&old_signals: none = php_default!(null))
+    ) -> bool),
+    php_function!("pcntl", "pcntl_wifexited" => wifexited(php_param!(status: int)) -> bool),
+    php_function!("pcntl", "pcntl_wifstopped" => wifstopped(php_param!(status: int)) -> bool),
+    php_function!("pcntl", "pcntl_wifcontinued" => wifcontinued(php_param!(status: int)) -> bool),
+    php_function!("pcntl", "pcntl_wifsignaled" => wifsignaled(php_param!(status: int)) -> bool),
+    php_function!("pcntl", "pcntl_wexitstatus" => wexitstatus(php_param!(status: int)) -> (false|int)),
+    php_function!("pcntl", "pcntl_wtermsig" => wtermsig(php_param!(status: int)) -> (false|int)),
+    php_function!("pcntl", "pcntl_wstopsig" => wstopsig(php_param!(status: int)) -> (false|int)),
+    php_function!("pcntl", "pcntl_exec" => exec(
+        php_param!(path: string),
+        php_param!(args: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(env_vars: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> false),
+    php_function!("pcntl", "pcntl_alarm" => alarm(php_param!(seconds: int)) -> int),
+    php_function!("pcntl", "pcntl_get_last_error" => get_last_error() -> int),
+    php_function!("pcntl", "pcntl_errno" => get_last_error() -> int),
+    php_function!("pcntl", "pcntl_strerror" => strerror(php_param!(error_code: int)) -> string),
+    php_function!("pcntl", "pcntl_async_signals" => async_signals(
+        php_param!(enable: (bool|null) = php_default!(null))
+    ) -> bool),
+    php_function!("pcntl", "pcntl_getpriority" => getpriority(
+        php_param!(process_id: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(PRIO_PROCESS))
+    ) -> (false|int)),
+    php_function!("pcntl", "pcntl_setpriority" => setpriority(
+        php_param!(priority: int),
+        php_param!(process_id: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(PRIO_PROCESS))
+    ) -> bool),
     #[cfg(target_os = "macos")]
-    ("pcntl_getqos_class", getqos_class),
+    php_function!("pcntl", "pcntl_getqos_class" => getqos_class() -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Pcntl\x5cQosClass"))] }]),
     #[cfg(target_os = "macos")]
-    ("pcntl_setqos_class", setqos_class),
+    php_function!("pcntl", "pcntl_setqos_class" => setqos_class(
+        php_param!(qos_class: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Pcntl\x5cQosClass"))] }] = ("Pcntl\\QosClass::Default", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Pcntl\x5cQosClass"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Pcntl\x5cQosClass"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"Default")))) }))
+    ) -> void),
 ];

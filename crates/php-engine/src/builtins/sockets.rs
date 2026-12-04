@@ -9,7 +9,6 @@
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::builtins::streams::os_error_text;
-use crate::func::BuiltinFn;
 use crate::net::{self, Family, NetSocket, Sock};
 use crate::resource::{ResourceKind, Stream, StreamData, make_resource, stream_of};
 use crate::vm::Vm;
@@ -2242,20 +2241,83 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("stream_set_blocking", stream_set_blocking),
-    ("socket_set_blocking", stream_set_blocking),
-    ("stream_set_timeout", stream_set_timeout),
-    ("stream_get_transports", stream_get_transports),
-    ("stream_socket_enable_crypto", stream_socket_enable_crypto),
-    ("stream_socket_client", stream_socket_client),
-    ("stream_socket_server", stream_socket_server),
-    ("stream_socket_accept", stream_socket_accept),
-    ("stream_socket_get_name", stream_socket_get_name),
-    ("stream_socket_sendto", stream_socket_sendto),
-    ("stream_socket_recvfrom", stream_socket_recvfrom),
-    ("stream_socket_shutdown", stream_socket_shutdown),
-    ("stream_socket_pair", stream_socket_pair),
-    ("fsockopen", fsockopen),
-    ("pfsockopen", pfsockopen),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", stream_set_blocking(php_param!(stream: none), php_param!(enable: bool)) -> bool),
+    php_function!("standard", "socket_set_blocking" => stream_set_blocking(
+        php_param!(stream: none),
+        php_param!(enable: bool)
+    ) -> bool),
+    php_function!("standard", "socket_set_timeout" => stream_set_timeout(
+        php_param!(stream: none),
+        php_param!(seconds: int),
+        php_param!(microseconds: int = php_default!(0))
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.5")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use stream_set_timeout() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("standard", stream_set_timeout(
+        php_param!(stream: none),
+        php_param!(seconds: int),
+        php_param!(microseconds: int = php_default!(0))
+    ) -> bool),
+    php_function!("standard", stream_get_transports() -> array),
+    php_function!("standard", stream_socket_enable_crypto(
+        php_param!(stream: none),
+        php_param!(enable: bool),
+        php_param!(crypto_method: (null|int) = php_default!(null)),
+        php_param!(session_stream: none = php_default!(null))
+    ) -> (bool|int)),
+    php_function!("standard", stream_socket_client(
+        php_param!(address: string),
+        php_param!(&error_code: none = php_default!(null)),
+        php_param!(&error_message: none = php_default!(null)),
+        php_param!(timeout: (null|float) = php_default!(null)),
+        php_param!(flags: int = php_constant_default!(STREAM_CLIENT_CONNECT)),
+        php_param!(context: none = php_default!(null))
+    ) -> none),
+    php_function!("standard", stream_socket_server(
+        php_param!(address: string),
+        php_param!(&error_code: none = php_default!(null)),
+        php_param!(&error_message: none = php_default!(null)),
+        php_param!(flags: int = ("STREAM_SERVER_BIND | STREAM_SERVER_LISTEN", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"STREAM_SERVER_BIND"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"STREAM_SERVER_LISTEN"), fallback: None, line: 1 }), 1))),
+        php_param!(context: none = php_default!(null))
+    ) -> none),
+    php_function!("standard", stream_socket_accept(
+        php_param!(socket: none),
+        php_param!(timeout: (null|float) = php_default!(null)),
+        php_param!(&peer_name: none = php_default!(null))
+    ) -> none),
+    php_function!("standard", stream_socket_get_name(
+        php_param!(socket: none),
+        php_param!(remote: bool)
+    ) -> (false|string)),
+    php_function!("standard", stream_socket_sendto(
+        php_param!(socket: none),
+        php_param!(data: string),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(address: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int)),
+    php_function!("standard", stream_socket_recvfrom(
+        php_param!(socket: none),
+        php_param!(length: int),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(&address: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("standard", stream_socket_shutdown(php_param!(stream: none), php_param!(mode: int)) -> bool),
+    php_function!("standard", stream_socket_pair(
+        php_param!(domain: int),
+        php_param!("type": int),
+        php_param!(protocol: int)
+    ) -> (false|array)),
+    php_function!("standard", fsockopen(
+        php_param!(hostname: string),
+        php_param!(port: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(&error_code: none = php_default!(null)),
+        php_param!(&error_message: none = php_default!(null)),
+        php_param!(timeout: (null|float) = php_default!(null))
+    ) -> none),
+    php_function!("standard", pfsockopen(
+        php_param!(hostname: string),
+        php_param!(port: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(&error_code: none = php_default!(null)),
+        php_param!(&error_message: none = php_default!(null)),
+        php_param!(timeout: (null|float) = php_default!(null))
+    ) -> none),
 ];

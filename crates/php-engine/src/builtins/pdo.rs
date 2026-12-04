@@ -18,13 +18,14 @@ use std::rc::Rc;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::{BuiltinFn, FuncRef};
+use crate::func::FuncRef;
 use crate::object::{Extra, WeakZObj, ZObj};
 use crate::vm::Vm;
 use crate::vm::errors::{EX_CODE, set_ex_prop};
 use crate::zval::{ZStr, Zval};
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[("pdo_drivers", pdo_drivers)];
+pub static FUNCS: &[crate::builtins::signatures::Function] =
+    &[php_function!("PDO", pdo_drivers() -> array)];
 
 // ---- constants mirroring php_pdo_driver.h ------------------------------------
 
@@ -3252,7 +3253,7 @@ fn fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         Some(b"stdClass".to_vec())
     };
-    // the stub's defaults are filled in: ZEND_NUM_ARGS tells "passed"
+    // `ZEND_NUM_ARGS()` reports how many arguments the caller supplied.
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let ctor_args: Option<Zval> = if nargs > 1 && !arg(args, 1).is_null() {
         Some(arg(args, 1))
@@ -4544,9 +4545,8 @@ pub fn iter_for_each(o: &ZObj, f: &mut dyn FnMut(&Zval)) {
 
 // ---- deprecated PDO::sqlite* aliases -----------------------------------------
 //
-// The methods are declared on PDO's stub (so the `#[\Deprecated]` attribute
-// reports exactly like Zend's runtime-injected `Func`s) and reuse Pdo\Sqlite's
-// implementations.
+// The PDO declarations carry `#[\Deprecated]` on the methods that reuse
+// the `Pdo\Sqlite` handlers.
 
 #[cfg(feature = "ext-pdo-sqlite")]
 fn sqlite_create_function(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -4567,7 +4567,7 @@ fn sqlite_create_collation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 //
 // Same shape as the sqlite ones: `pdo_hash_methods` injects the pgsql
 // driver's `PDO_PGSql_Ext` methods on a pgsql connection only; here they are
-// declared on PDO's stub and reuse Pdo\Pgsql's implementations.
+// declared on PDO and use the `Pdo\Pgsql` handlers.
 
 #[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_copy_from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -4654,8 +4654,8 @@ fn driver_method_names(driver: &str) -> &'static [&'static [u8]] {
 }
 
 thread_local! {
-    /// Those methods' arginfo, lifted from the PDO stub at class load because
-    /// php's copies are built-in functions created per handle.
+    /// PDO driver method declarations saved at class load. Each PDO handle
+    /// receives its own copy.
     static DRIVER_METHODS: RefCell<Vec<FuncRef>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -4690,7 +4690,7 @@ pub fn driver_method(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<FuncRef> {
     }
     // php builds these functions with `scope = pdo_dbh_ce`, which is what the
     // deprecation message reads ("Method PDO::sqliteCreateFunction()"); the
-    // stub was compiled before the class was declared, so bind it here
+    // declarations existed before the class was linked, so bind the copy here
     let pdo = vm.find_class_noload(b"pdo");
     DRIVER_METHODS.with(|m| {
         let mut m = m.borrow_mut();

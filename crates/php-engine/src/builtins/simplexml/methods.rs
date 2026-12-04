@@ -78,7 +78,7 @@ fn this_sxe(vm: &mut Vm) -> Option<ZObj> {
     Some(o)
 }
 
-/// `zend_parse_parameters(none)`: the stub arginfo already checked the count.
+/// `zend_parse_parameters(none)`: argument preparation already checked the count.
 fn no_args(_vm: &mut Vm, _a: &mut CallArgs) {}
 
 fn opt_ns(a: &CallArgs) -> (Option<Vec<u8>>, bool) {

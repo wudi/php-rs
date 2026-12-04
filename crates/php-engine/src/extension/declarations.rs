@@ -283,11 +283,11 @@ fn prepare_signature(function: &mut crate::func::Func) {
             parameter.default_text = Some("UNKNOWN".into());
         }
         if let Some(ty) = &mut parameter.ty {
-            crate::builtins::stubs::expand_stub_type(ty);
+            crate::builtins::declarations::expand_internal_type(ty);
         }
     }
     if let Some(ty) = &mut function.ret_type {
-        crate::builtins::stubs::expand_stub_type(ty);
+        crate::builtins::declarations::expand_internal_type(ty);
     }
 }
 

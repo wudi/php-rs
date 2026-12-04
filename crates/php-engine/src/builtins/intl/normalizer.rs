@@ -280,10 +280,19 @@ fn get_raw_decomposition(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("normalizer_normalize", normalize),
-    ("normalizer_is_normalized", is_normalized),
-    ("normalizer_get_raw_decomposition", get_raw_decomposition),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "normalizer_normalize" => normalize(
+        php_param!(string: string),
+        php_param!(form: int = ("Normalizer::FORM_C", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Normalizer"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Normalizer"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FORM_C")))) }))
+    ) -> (false|string)),
+    php_function!("intl", "normalizer_is_normalized" => is_normalized(
+        php_param!(string: string),
+        php_param!(form: int = ("Normalizer::FORM_C", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Normalizer"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Normalizer"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FORM_C")))) }))
+    ) -> bool),
+    php_function!("intl", "normalizer_get_raw_decomposition" => get_raw_decomposition(
+        php_param!(string: string),
+        php_param!(form: int = ("Normalizer::FORM_C", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Normalizer"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Normalizer"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FORM_C")))) }))
+    ) -> (null|string)),
 ];
 
 pub static NORMALIZER_METHODS: &[(&str, BuiltinFn)] = &[

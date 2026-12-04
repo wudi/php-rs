@@ -4,11 +4,10 @@
 //! through the linked libargon2 — the dylib the reference PHP links. No
 //! primitive is hand-written here.
 
-use super::{arg, has_arg};
+use super::arg;
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use crate::array::Key;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -482,16 +481,113 @@ fn password_algos(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     ]))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("password_hash", password_hash),
-    ("password_verify", password_verify),
-    ("password_get_info", password_get_info),
-    ("password_needs_rehash", password_needs_rehash),
-    ("password_algos", password_algos),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    crate::builtins::signatures::Function {
+        name: "password_hash",
+        module: "standard",
+        handler: password_hash,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"algo"),
+                    ty: Some(crate::types::TypeDecl::simple(41)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"options"),
+                    ty: Some(crate::types::TypeDecl::simple(64)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(
+                        crate::builtins::signatures::empty_array_default(),
+                    )),
+                    default_text: Some("[]".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(32)),
+            flags: 4096,
+            required: Some(2),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "password_verify",
+        module: "standard",
+        handler: password_verify,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"hash"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(2),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("standard", password_get_info(php_param!(hash: string)) -> array),
+    php_function!("standard", password_needs_rehash(
+        php_param!(hash: string),
+        php_param!(algo: (null|int|string)),
+        php_param!(options: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> bool),
+    php_function!("standard", password_algos() -> array),
 ];
-
-/// Keep `has_arg` re-exported for the stub's arity check below.
-#[allow(dead_code)]
-fn _arity(a: &CallArgs) -> bool {
-    has_arg(a, 1)
-}

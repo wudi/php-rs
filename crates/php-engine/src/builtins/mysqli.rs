@@ -3002,9 +3002,8 @@ fn mysqli_report_fn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn mysqli_get_client_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    // `php_error_docref(NULL, E_DEPRECATED, ...)` names the function. The
-    // stub's optional parameter is always filled in, so the real count is
-    // what distinguishes "no argument" from "NULL passed".
+    // `php_error_docref(NULL, E_DEPRECATED, ...)` names the function. Use the
+    // caller's argument count to distinguish omission from an explicit NULL.
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if vm.this().is_none() && nargs >= 1 {
         let f = vm.current_function_name();
@@ -3470,7 +3469,7 @@ fn mysqli_begin_transaction(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ));
         return Zval::Null;
     }
-    // the stub fills `$name` in with NULL, so "was it passed" is the real
+    // argument preparation fills `$name` in with NULL. Use the original
     // argument count, not `has_arg`
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let name = if nargs > begin + 1 && !arg(args, begin + 1).is_null() {
@@ -6385,113 +6384,633 @@ static STMT_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
 ];
 
 /// Every `mysqli_*()` function.
-pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("mysqli_affected_rows", mysqli_affected_rows),
-    ("mysqli_autocommit", mysqli_autocommit),
-    ("mysqli_begin_transaction", mysqli_begin_transaction),
-    ("mysqli_change_user", mysqli_change_user),
-    ("mysqli_character_set_name", mysqli_character_set_name),
-    ("mysqli_close", mysqli_close),
-    ("mysqli_commit", mysqli_commit),
-    ("mysqli_connect", mysqli_connect),
-    ("mysqli_connect_errno", mysqli_connect_errno),
-    ("mysqli_connect_error", mysqli_connect_error),
-    ("mysqli_data_seek", mysqli_data_seek),
-    ("mysqli_dump_debug_info", mysqli_dump_debug_info),
-    ("mysqli_debug", mysqli_debug),
-    ("mysqli_errno", mysqli_errno),
-    ("mysqli_error", mysqli_error),
-    ("mysqli_error_list", mysqli_error_list),
-    ("mysqli_stmt_execute", mysqli_stmt_execute),
-    ("mysqli_execute", mysqli_stmt_execute),
-    ("mysqli_execute_query", mysqli_execute_query),
-    ("mysqli_fetch_field", mysqli_fetch_field),
-    ("mysqli_fetch_fields", mysqli_fetch_fields),
-    ("mysqli_fetch_field_direct", mysqli_fetch_field_direct),
-    ("mysqli_fetch_lengths", mysqli_fetch_lengths),
-    ("mysqli_fetch_all", mysqli_fetch_all),
-    ("mysqli_fetch_array", mysqli_fetch_array),
-    ("mysqli_fetch_assoc", mysqli_fetch_assoc),
-    ("mysqli_fetch_object", mysqli_fetch_object),
-    ("mysqli_fetch_row", mysqli_fetch_row),
-    ("mysqli_fetch_column", mysqli_fetch_column),
-    ("mysqli_field_count", mysqli_field_count),
-    ("mysqli_field_seek", mysqli_field_seek),
-    ("mysqli_field_tell", mysqli_field_tell),
-    ("mysqli_free_result", mysqli_free_result),
-    ("mysqli_get_connection_stats", mysqli_get_connection_stats),
-    ("mysqli_get_client_stats", mysqli_get_client_stats),
-    ("mysqli_get_charset", mysqli_get_charset),
-    ("mysqli_get_client_info", mysqli_get_client_info),
-    ("mysqli_get_client_version", mysqli_get_client_version),
-    ("mysqli_get_links_stats", mysqli_get_links_stats),
-    ("mysqli_get_host_info", mysqli_get_host_info),
-    ("mysqli_get_proto_info", mysqli_get_proto_info),
-    ("mysqli_get_server_info", mysqli_get_server_info),
-    ("mysqli_get_server_version", mysqli_get_server_version),
-    ("mysqli_get_warnings", mysqli_get_warnings),
-    ("mysqli_init", mysqli_init_fn),
-    ("mysqli_info", mysqli_info),
-    ("mysqli_insert_id", mysqli_insert_id),
-    ("mysqli_kill", mysqli_kill),
-    ("mysqli_more_results", mysqli_more_results),
-    ("mysqli_multi_query", mysqli_multi_query),
-    ("mysqli_next_result", mysqli_next_result),
-    ("mysqli_num_fields", mysqli_num_fields),
-    ("mysqli_num_rows", mysqli_num_rows),
-    ("mysqli_options", mysqli_options),
-    ("mysqli_set_opt", mysqli_options),
-    ("mysqli_ping", mysqli_ping),
-    ("mysqli_poll", mysqli_poll),
-    ("mysqli_prepare", mysqli_prepare),
-    ("mysqli_report", mysqli_report_fn),
-    ("mysqli_query", mysqli_query),
-    ("mysqli_real_connect", mysqli_real_connect),
-    ("mysqli_real_escape_string", mysqli_real_escape_string_fn),
-    ("mysqli_escape_string", mysqli_real_escape_string_fn),
-    ("mysqli_real_query", mysqli_real_query),
-    ("mysqli_reap_async_query", mysqli_reap_async_query),
-    ("mysqli_release_savepoint", mysqli_release_savepoint),
-    ("mysqli_rollback", mysqli_rollback),
-    ("mysqli_savepoint", mysqli_savepoint),
-    ("mysqli_select_db", mysqli_select_db),
-    ("mysqli_set_charset", mysqli_set_charset),
-    ("mysqli_stmt_affected_rows", mysqli_stmt_affected_rows),
-    ("mysqli_stmt_attr_get", mysqli_stmt_attr_get),
-    ("mysqli_stmt_attr_set", mysqli_stmt_attr_set),
-    ("mysqli_stmt_bind_param", mysqli_stmt_bind_param),
-    ("mysqli_stmt_bind_result", mysqli_stmt_bind_result),
-    ("mysqli_stmt_close", mysqli_stmt_close),
-    ("mysqli_stmt_data_seek", mysqli_stmt_data_seek),
-    ("mysqli_stmt_errno", mysqli_stmt_errno),
-    ("mysqli_stmt_error", mysqli_stmt_error),
-    ("mysqli_stmt_error_list", mysqli_stmt_error_list),
-    ("mysqli_stmt_fetch", mysqli_stmt_fetch),
-    ("mysqli_stmt_field_count", mysqli_stmt_field_count),
-    ("mysqli_stmt_free_result", mysqli_stmt_free_result),
-    ("mysqli_stmt_get_result", mysqli_stmt_get_result),
-    ("mysqli_stmt_get_warnings", mysqli_stmt_get_warnings),
-    ("mysqli_stmt_init", mysqli_stmt_init),
-    ("mysqli_stmt_insert_id", mysqli_stmt_insert_id),
-    ("mysqli_stmt_more_results", mysqli_stmt_more_results),
-    ("mysqli_stmt_next_result", mysqli_stmt_next_result),
-    ("mysqli_stmt_num_rows", mysqli_stmt_num_rows),
-    ("mysqli_stmt_param_count", mysqli_stmt_param_count),
-    ("mysqli_stmt_prepare", mysqli_stmt_prepare),
-    ("mysqli_stmt_reset", mysqli_stmt_reset),
-    ("mysqli_stmt_result_metadata", mysqli_stmt_result_metadata),
-    ("mysqli_stmt_send_long_data", mysqli_stmt_send_long_data),
-    ("mysqli_stmt_store_result", mysqli_stmt_store_result),
-    ("mysqli_stmt_sqlstate", mysqli_stmt_sqlstate),
-    ("mysqli_sqlstate", mysqli_sqlstate),
-    ("mysqli_ssl_set", mysqli_ssl_set),
-    ("mysqli_stat", mysqli_stat),
-    ("mysqli_store_result", mysqli_store_result),
-    ("mysqli_thread_id", mysqli_thread_id),
-    ("mysqli_thread_safe", mysqli_thread_safe),
-    ("mysqli_use_result", mysqli_use_result),
-    ("mysqli_warning_count", mysqli_warning_count),
-    ("mysqli_refresh", mysqli_refresh),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("mysqli", mysqli_affected_rows(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> (int|string)),
+    php_function!("mysqli", mysqli_autocommit(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(enable: bool)
+    ) -> bool),
+    php_function!("mysqli", mysqli_begin_transaction(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(name: (null|string) = php_default!(null))
+    ) -> bool),
+    crate::builtins::signatures::Function {
+        name: "mysqli_change_user",
+        module: "mysqli",
+        handler: mysqli_change_user,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"mysql"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"mysqli"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"username"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"database"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(4),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("mysqli", mysqli_character_set_name(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_close(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> true),
+    php_function!("mysqli", mysqli_commit(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(name: (null|string) = php_default!(null))
+    ) -> bool),
+    crate::builtins::signatures::Function {
+        name: "mysqli_connect",
+        module: "mysqli",
+        handler: mysqli_connect,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"hostname"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"username"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 4,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"database"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"port"),
+                    ty: Some(crate::types::TypeDecl::simple(9)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"socket"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl {
+                mask: 2,
+                classes: vec![crate::types::TypeClass::Name(
+                    crate::zval::ZStr::from_slice(b"mysqli"),
+                )],
+            }),
+            flags: 4096,
+            required: Some(0),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 8,
+        }),
+    },
+    php_function!("mysqli", mysqli_connect_errno() -> int),
+    php_function!("mysqli", mysqli_connect_error() -> (null|string)),
+    php_function!("mysqli", mysqli_data_seek(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(offset: int)
+    ) -> bool),
+    php_function!("mysqli", mysqli_dump_debug_info(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_debug(php_param!(options: string)) -> true),
+    php_function!("mysqli", mysqli_errno(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_error(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_error_list(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> array),
+    php_function!("mysqli", mysqli_stmt_execute(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(params: (null|array) = php_default!(null))
+    ) -> bool),
+    php_function!("mysqli", "mysqli_execute" => mysqli_stmt_execute(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(params: (null|array) = php_default!(null))
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.5")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use mysqli_stmt_execute() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("mysqli", mysqli_execute_query(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(query: string),
+        php_param!(params: (null|array) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 6, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    php_function!("mysqli", mysqli_fetch_field(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> (false|object)),
+    php_function!("mysqli", mysqli_fetch_fields(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> array),
+    php_function!("mysqli", mysqli_fetch_field_direct(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(index: int)
+    ) -> (false|object)),
+    php_function!("mysqli", mysqli_fetch_lengths(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> (false|array)),
+    php_function!("mysqli", mysqli_fetch_all(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(mode: int = php_constant_default!(MYSQLI_NUM))
+    ) -> array),
+    php_function!("mysqli", mysqli_fetch_array(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(mode: int = php_constant_default!(MYSQLI_BOTH))
+    ) -> (null|false|array)),
+    php_function!("mysqli", mysqli_fetch_assoc(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> (null|false|array)),
+    php_function!("mysqli", mysqli_fetch_object(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(class: string = ("'stdClass'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"stdClass"))))),
+        php_param!(constructor_args: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> (null|false|object)),
+    php_function!("mysqli", mysqli_fetch_row(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> (null|false|array)),
+    php_function!("mysqli", mysqli_fetch_column(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(column: int = php_default!(0))
+    ) -> (null|false|int|float|string)),
+    php_function!("mysqli", mysqli_field_count(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_field_seek(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+        php_param!(index: int)
+    ) -> true),
+    php_function!("mysqli", mysqli_field_tell(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_free_result(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> void),
+    php_function!("mysqli", mysqli_get_connection_stats(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> array),
+    php_function!("mysqli", mysqli_get_client_stats() -> array),
+    php_function!("mysqli", mysqli_get_charset(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> (null|object)),
+    php_function!("mysqli", mysqli_get_client_info(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("mysqli", mysqli_get_client_version() -> int),
+    php_function!("mysqli", mysqli_get_links_stats() -> array),
+    php_function!("mysqli", mysqli_get_host_info(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_get_proto_info(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_get_server_info(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_get_server_version(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_get_warnings(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_warning"))] }]),
+    php_function!("mysqli", "mysqli_init" => mysqli_init_fn() -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+    php_function!("mysqli", mysqli_info(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> (null|string)),
+    php_function!("mysqli", mysqli_insert_id(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> (int|string)),
+    php_function!("mysqli", mysqli_kill(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(process_id: int)
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use KILL CONNECTION/QUERY SQL statement instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("mysqli", mysqli_more_results(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_multi_query(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(query: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_next_result(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_num_fields(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_num_rows(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }])
+    ) -> (int|string)),
+    php_function!("mysqli", mysqli_options(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("mysqli", "mysqli_set_opt" => mysqli_options(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("mysqli", mysqli_ping(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"because the reconnect feature has been removed in PHP 8.2 and this function is now redundant"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("mysqli", mysqli_poll(
+        php_param!(&read: (null|array)),
+        php_param!(&error: (null|array)),
+        php_param!(&reject: array),
+        php_param!(seconds: int),
+        php_param!(microseconds: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("mysqli", mysqli_prepare(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(query: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+    php_function!("mysqli", "mysqli_report" => mysqli_report_fn(php_param!(flags: int)) -> true),
+    php_function!("mysqli", mysqli_query(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(query: string),
+        php_param!(result_mode: int = php_constant_default!(MYSQLI_STORE_RESULT))
+    ) -> [crate::types::TypeDecl { mask: 6, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    crate::builtins::signatures::Function {
+        name: "mysqli_real_connect",
+        module: "mysqli",
+        handler: mysqli_real_connect,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"mysql"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"mysqli"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"hostname"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"username"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 5,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"database"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"port"),
+                    ty: Some(crate::types::TypeDecl::simple(9)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"socket"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"flags"),
+                    ty: Some(crate::types::TypeDecl::simple(8)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(0))),
+                    default_text: Some("0".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 11,
+        }),
+    },
+    php_function!("mysqli", "mysqli_real_escape_string" => mysqli_real_escape_string_fn(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(string: string)
+    ) -> string),
+    php_function!("mysqli", "mysqli_escape_string" => mysqli_real_escape_string_fn(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(string: string)
+    ) -> string),
+    php_function!("mysqli", mysqli_real_query(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(query: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_reap_async_query(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> [crate::types::TypeDecl { mask: 6, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    php_function!("mysqli", mysqli_release_savepoint(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(name: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_rollback(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(name: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("mysqli", mysqli_savepoint(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(name: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_select_db(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(database: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_set_charset(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(charset: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_affected_rows(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> (int|string)),
+    php_function!("mysqli", mysqli_stmt_attr_get(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(attribute: int)
+    ) -> int),
+    php_function!("mysqli", mysqli_stmt_attr_set(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(attribute: int),
+        php_param!(value: int)
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_bind_param(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(types: string),
+        php_param!(&...vars: mixed)
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_bind_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(&...vars: mixed)
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_close(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> true),
+    php_function!("mysqli", mysqli_stmt_data_seek(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(offset: int)
+    ) -> void),
+    php_function!("mysqli", mysqli_stmt_errno(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_stmt_error(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_stmt_error_list(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> array),
+    php_function!("mysqli", mysqli_stmt_fetch(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> (bool|null)),
+    php_function!("mysqli", mysqli_stmt_field_count(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_stmt_free_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> void),
+    php_function!("mysqli", mysqli_stmt_get_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    php_function!("mysqli", mysqli_stmt_get_warnings(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_warning"))] }]),
+    php_function!("mysqli", mysqli_stmt_init(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+    php_function!("mysqli", mysqli_stmt_insert_id(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> (int|string)),
+    php_function!("mysqli", mysqli_stmt_more_results(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_next_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_num_rows(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> (int|string)),
+    php_function!("mysqli", mysqli_stmt_param_count(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_stmt_prepare(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(query: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_reset(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_result_metadata(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    php_function!("mysqli", mysqli_stmt_send_long_data(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }]),
+        php_param!(param_num: int),
+        php_param!(data: string)
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_store_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> bool),
+    php_function!("mysqli", mysqli_stmt_sqlstate(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_stmt"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_sqlstate(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> string),
+    php_function!("mysqli", mysqli_ssl_set(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(key: (null|string)),
+        php_param!(certificate: (null|string)),
+        php_param!(ca_certificate: (null|string)),
+        php_param!(ca_path: (null|string)),
+        php_param!(cipher_algos: (null|string))
+    ) -> true; line_end: 8),
+    php_function!("mysqli", mysqli_stat(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> (false|string)),
+    php_function!("mysqli", mysqli_store_result(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(mode: int = php_default!(0))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    php_function!("mysqli", mysqli_thread_id(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_thread_safe() -> bool),
+    php_function!("mysqli", mysqli_use_result(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli_result"))] }]),
+    php_function!("mysqli", mysqli_warning_count(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }])
+    ) -> int),
+    php_function!("mysqli", mysqli_refresh(
+        php_param!(mysql: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"mysqli"))] }]),
+        php_param!(flags: int)
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use FLUSH SQL statement instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
 ];
 
 impl crate::object::NativeData for ObjState {

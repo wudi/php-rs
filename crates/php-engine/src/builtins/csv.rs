@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::resource::stream_of;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -441,10 +440,28 @@ fn str_getcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("fgetcsv", fgetcsv),
-    ("fputcsv", fputcsv),
-    ("str_getcsv", str_getcsv),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", fgetcsv(
+        php_param!(stream: none),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(separator: string = ("','", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b","))))),
+        php_param!(enclosure: string = ("'\"'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x22"))))),
+        php_param!(escape: string = ("'\\\\'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x5c")))))
+    ) -> (false|array)),
+    php_function!("standard", fputcsv(
+        php_param!(stream: none),
+        php_param!(fields: array),
+        php_param!(separator: string = ("','", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b","))))),
+        php_param!(enclosure: string = ("'\"'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x22"))))),
+        php_param!(escape: string = ("'\\\\'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x5c"))))),
+        php_param!(eol: string = ("\"\\n\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x0a")))))
+    ) -> (false|int)),
+    php_function!("standard", str_getcsv(
+        php_param!(string: string),
+        php_param!(separator: string = ("','", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b","))))),
+        php_param!(enclosure: string = ("'\"'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x22"))))),
+        php_param!(escape: string = ("'\\\\'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x5c")))))
+    ) -> array),
 ];
 
 // silence unused warnings for Key/Rc used by future extensions

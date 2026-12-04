@@ -12,7 +12,6 @@ use std::os::wasi::ffi::{OsStrExt, OsStringExt};
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::byte_buffer::ByteBuffer;
-use crate::func::BuiltinFn;
 use crate::resource::{ResourceKind, Stream, StreamData, make_resource, stream_of};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -1999,8 +1998,8 @@ fn filetype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn clearstatcache(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // the stub's default "" is not the C default (NULL): with no path the
-    // whole cache goes (filestat.c:697 clears CurrentStatFile unconditionally)
+    // An omitted path reaches Zend as NULL and clears the entire cache
+    // (`filestat.c:697` clears `CurrentStatFile` unconditionally).
     // filestat.c:727: $clear_realpath_cache decides whether the realpath
     // buckets go too; the first argument defaults to false
     let clear_realpath = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
@@ -2732,7 +2731,7 @@ fn touch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     // filestat.c:664 — an omitted or null mtime/atime means "now", and the
-    // args vec is default-filled (the stub's default is null), so the check
+    // args vec is default-filled (the declared default is null), so the check
     // must be for null, not for presence
     let mtime = match arg(args, 1).deref() {
         Zval::Null => now_secs(),
@@ -4215,90 +4214,185 @@ fn ftok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(i64::from(key))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("basename", basename),
-    ("dirname", dirname),
-    ("pathinfo", pathinfo),
-    ("realpath", realpath),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", basename(
+        php_param!(path: string),
+        php_param!(suffix: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> string),
+    php_function!("standard", dirname(php_param!(path: string), php_param!(levels: int = php_default!(1))) -> string),
+    php_function!("standard", pathinfo(
+        php_param!(path: string),
+        php_param!(flags: int = php_constant_default!(PATHINFO_ALL))
+    ) -> (string|array)),
+    php_function!("standard", realpath(php_param!(path: string)) -> (false|string)),
     #[cfg(not(target_os = "wasi"))]
-    ("ftok", ftok),
-    ("realpath_cache_get", realpath_cache_get),
-    ("realpath_cache_size", realpath_cache_size),
-    ("file_get_contents", file_get_contents),
-    ("get_meta_tags", get_meta_tags),
-    ("file_put_contents", file_put_contents),
-    ("file", file),
-    ("readfile", readfile),
-    ("fpassthru", fpassthru),
-    ("filesize", filesize),
-    ("filemtime", filemtime),
-    ("fileatime", fileatime),
-    ("filectime", filectime),
-    ("fileowner", fileowner),
-    ("filegroup", filegroup),
-    ("fileperms", fileperms),
-    ("fileinode", fileinode),
-    ("filetype", filetype),
-    ("file_exists", file_exists),
-    ("is_file", is_file),
-    ("is_dir", is_dir),
-    ("is_link", is_link),
-    ("is_readable", is_readable),
-    ("is_writable", is_writable),
-    ("is_writeable", is_writeable),
-    ("is_executable", is_executable),
-    ("stat", stat),
-    ("lstat", lstat),
-    ("fstat", fstat),
-    ("clearstatcache", clearstatcache),
-    ("mkdir", mkdir),
-    ("rmdir", rmdir),
-    ("unlink", unlink),
-    ("rename", rename_fn),
-    ("copy", copy_fn),
-    ("chmod", chmod),
+    php_function!("standard", ftok(php_param!(filename: string), php_param!(project_id: string)) -> int),
+    php_function!("standard", realpath_cache_get() -> array),
+    php_function!("standard", realpath_cache_size() -> int),
+    php_function!("standard", file_get_contents(
+        php_param!(filename: string),
+        php_param!(use_include_path: bool = php_default!(false)),
+        php_param!(context: none = php_default!(null)),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("standard", get_meta_tags(
+        php_param!(filename: string),
+        php_param!(use_include_path: bool = php_default!(false))
+    ) -> (false|array)),
+    php_function!("standard", file_put_contents(
+        php_param!(filename: string),
+        php_param!(data: mixed),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|int)),
+    php_function!("standard", file(
+        php_param!(filename: string),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("standard", readfile(
+        php_param!(filename: string),
+        php_param!(use_include_path: bool = php_default!(false)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|int)),
+    php_function!("standard", fpassthru(php_param!(stream: none)) -> int),
+    php_function!("standard", filesize(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", filemtime(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", fileatime(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", filectime(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", fileowner(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", filegroup(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", fileperms(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", fileinode(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", filetype(php_param!(filename: string)) -> (false|string)),
+    php_function!("standard", file_exists(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_file(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_dir(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_link(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_readable(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_writable(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_writeable(php_param!(filename: string)) -> bool),
+    php_function!("standard", is_executable(php_param!(filename: string)) -> bool),
+    php_function!("standard", stat(php_param!(filename: string)) -> (false|array)),
+    php_function!("standard", lstat(php_param!(filename: string)) -> (false|array)),
+    php_function!("standard", fstat(php_param!(stream: none)) -> (false|array)),
+    php_function!("standard", clearstatcache(
+        php_param!(clear_realpath_cache: bool = php_default!(false)),
+        php_param!(filename: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> void),
+    php_function!("standard", mkdir(
+        php_param!(directory: string),
+        php_param!(permissions: int = php_default!(511)),
+        php_param!(recursive: bool = php_default!(false)),
+        php_param!(context: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", rmdir(
+        php_param!(directory: string),
+        php_param!(context: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", unlink(
+        php_param!(filename: string),
+        php_param!(context: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", "rename" => rename_fn(
+        php_param!(from: string),
+        php_param!(to: string),
+        php_param!(context: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", "copy" => copy_fn(
+        php_param!(from: string),
+        php_param!(to: string),
+        php_param!(context: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", chmod(php_param!(filename: string), php_param!(permissions: int)) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("chown", chown),
+    php_function!("standard", chown(php_param!(filename: string), php_param!(user: (int|string))) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("chgrp", chgrp),
+    php_function!("standard", chgrp(php_param!(filename: string), php_param!(group: (int|string))) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("lchown", lchown),
+    php_function!("standard", lchown(php_param!(filename: string), php_param!(user: (int|string))) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("lchgrp", lchgrp),
-    ("touch", touch),
+    php_function!("standard", lchgrp(php_param!(filename: string), php_param!(group: (int|string))) -> bool),
+    php_function!("standard", touch(
+        php_param!(filename: string),
+        php_param!(mtime: (null|int) = php_default!(null)),
+        php_param!(atime: (null|int) = php_default!(null))
+    ) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("umask", umask),
-    ("link", link_fn),
-    ("symlink", symlink_fn),
-    ("readlink", readlink_fn),
-    ("linkinfo", linkinfo),
-    ("tempnam", tempnam),
-    ("tmpfile", tmpfile),
-    ("opendir", opendir_fn),
-    ("dir", dir_fn),
-    ("readdir", readdir),
-    ("rewinddir", rewinddir),
-    ("closedir", closedir),
-    ("scandir", scandir),
-    ("glob", glob_fn),
+    php_function!("standard", umask(php_param!(mask: (null|int) = php_default!(null))) -> int),
+    php_function!("standard", "link" => link_fn(php_param!(target: string), php_param!(link: string)) -> bool),
+    php_function!("standard", "symlink" => symlink_fn(php_param!(target: string), php_param!(link: string)) -> bool),
+    php_function!("standard", "readlink" => readlink_fn(php_param!(path: string)) -> (false|string)),
+    php_function!("standard", linkinfo(php_param!(path: string)) -> (false|int)),
+    php_function!("standard", tempnam(php_param!(directory: string), php_param!(prefix: string)) -> (false|string)),
+    php_function!("standard", tmpfile() -> none),
+    php_function!("standard", "opendir" => opendir_fn(
+        php_param!(directory: string),
+        php_param!(context: none = php_default!(null))
+    ) -> none),
+    php_function!("standard", "dir" => dir_fn(
+        php_param!(directory: string),
+        php_param!(context: none = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Directory"))] }]),
+    php_function!("standard", readdir(php_param!(dir_handle: none = php_default!(null))) -> (false|string)),
+    php_function!("standard", rewinddir(php_param!(dir_handle: none = php_default!(null))) -> void),
+    php_function!("standard", closedir(php_param!(dir_handle: none = php_default!(null))) -> void),
+    php_function!("standard", scandir(
+        php_param!(directory: string),
+        php_param!(sorting_order: int = php_constant_default!(SCANDIR_SORT_ASCENDING)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("standard", "glob" => glob_fn(
+        php_param!(pattern: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> (false|array)),
     #[cfg(not(target_os = "wasi"))]
-    ("fnmatch", fnmatch_fn),
+    php_function!("standard", "fnmatch" => fnmatch_fn(
+        php_param!(pattern: string),
+        php_param!(filename: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("flock", flock_fn),
-    ("fsync", fsync),
-    ("fdatasync", fdatasync),
-    ("stream_set_write_buffer", stream_set_write_buffer),
-    ("set_file_buffer", stream_set_write_buffer),
-    ("stream_set_read_buffer", stream_set_read_buffer),
+    php_function!("standard", "flock" => flock_fn(
+        php_param!(stream: none),
+        php_param!(operation: int),
+        php_param!(&would_block: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", fsync(php_param!(stream: none)) -> bool),
+    php_function!("standard", fdatasync(php_param!(stream: none)) -> bool),
+    php_function!("standard", stream_set_write_buffer(php_param!(stream: none), php_param!(size: int)) -> int),
+    php_function!("standard", "set_file_buffer" => stream_set_write_buffer(
+        php_param!(stream: none),
+        php_param!(size: int)
+    ) -> int),
+    php_function!("standard", stream_set_read_buffer(php_param!(stream: none), php_param!(size: int)) -> int),
     #[cfg(not(target_os = "wasi"))]
-    ("disk_free_space", disk_free_space),
+    php_function!("standard", disk_free_space(php_param!(directory: string)) -> (false|float)),
     #[cfg(not(target_os = "wasi"))]
-    ("diskfreespace", disk_free_space),
+    php_function!("standard", "diskfreespace" => disk_free_space(php_param!(directory: string)) -> (false|float)),
     #[cfg(not(target_os = "wasi"))]
-    ("disk_total_space", disk_total_space),
-    ("fgetss", deprecated_false),
-    ("is_uploaded_file", deprecated_false),
-    ("move_uploaded_file", deprecated_false),
-    ("delete", delete_fn),
-    ("fscanf", fscanf),
+    php_function!("standard", disk_total_space(php_param!(directory: string)) -> (false|float)),
+    crate::builtins::signatures::Function {
+        name: "fgetss",
+        module: "standard",
+        handler: deprecated_false,
+        signature: None,
+    },
+    php_function!("standard", "is_uploaded_file" => deprecated_false(php_param!(filename: string)) -> bool),
+    php_function!("standard", "move_uploaded_file" => deprecated_false(
+        php_param!(from: string),
+        php_param!(to: string)
+    ) -> bool),
+    crate::builtins::signatures::Function {
+        name: "delete",
+        module: "standard",
+        handler: delete_fn,
+        signature: None,
+    },
+    php_function!("standard", fscanf(
+        php_param!(stream: none),
+        php_param!(format: string),
+        php_param!(&...vars: mixed)
+    ) -> (null|false|int|array)),
 ];

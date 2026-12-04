@@ -3,7 +3,6 @@
 use super::arg;
 use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -713,4 +712,8 @@ fn sscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     scan_internal(vm, &string, &format, vars)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("sscanf", sscanf)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[php_function!("standard", sscanf(
+        php_param!(string: string),
+        php_param!(format: string),
+        php_param!(&...vars: mixed)
+    ) -> (null|int|array))];

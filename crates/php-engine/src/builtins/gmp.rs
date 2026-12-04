@@ -16,7 +16,6 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -2811,58 +2810,205 @@ pub static GMP: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("gmp_init", gmp_init),
-    ("gmp_import", gmp_import),
-    ("gmp_export", gmp_export),
-    ("gmp_intval", gmp_intval),
-    ("gmp_strval", gmp_strval),
-    ("gmp_add", gmp_add),
-    ("gmp_sub", gmp_sub),
-    ("gmp_mul", gmp_mul),
-    ("gmp_div_qr", gmp_div_qr),
-    ("gmp_div_q", gmp_div_q),
-    ("gmp_div_r", gmp_div_r),
-    ("gmp_div", gmp_div_q),
-    ("gmp_mod", gmp_mod),
-    ("gmp_divexact", gmp_divexact),
-    ("gmp_neg", gmp_neg),
-    ("gmp_abs", gmp_abs),
-    ("gmp_fact", gmp_fact),
-    ("gmp_sqrt", gmp_sqrt),
-    ("gmp_sqrtrem", gmp_sqrtrem),
-    ("gmp_root", gmp_root),
-    ("gmp_rootrem", gmp_rootrem),
-    ("gmp_pow", gmp_pow),
-    ("gmp_powm", gmp_powm),
-    ("gmp_perfect_square", gmp_perfect_square),
-    ("gmp_perfect_power", gmp_perfect_power),
-    ("gmp_prob_prime", gmp_prob_prime),
-    ("gmp_gcd", gmp_gcd),
-    ("gmp_gcdext", gmp_gcdext),
-    ("gmp_lcm", gmp_lcm),
-    ("gmp_invert", gmp_invert),
-    ("gmp_jacobi", gmp_jacobi),
-    ("gmp_legendre", gmp_legendre),
-    ("gmp_kronecker", gmp_kronecker),
-    ("gmp_cmp", gmp_cmp),
-    ("gmp_sign", gmp_sign),
-    ("gmp_random_seed", gmp_random_seed),
-    ("gmp_random_bits", gmp_random_bits),
-    ("gmp_random_range", gmp_random_range),
-    ("gmp_and", gmp_and),
-    ("gmp_or", gmp_or),
-    ("gmp_com", gmp_com),
-    ("gmp_xor", gmp_xor),
-    ("gmp_setbit", gmp_setbit),
-    ("gmp_clrbit", gmp_clrbit),
-    ("gmp_testbit", gmp_testbit),
-    ("gmp_scan0", gmp_scan0),
-    ("gmp_scan1", gmp_scan1),
-    ("gmp_popcount", gmp_popcount),
-    ("gmp_hamdist", gmp_hamdist),
-    ("gmp_nextprime", gmp_nextprime),
-    ("gmp_binomial", gmp_binomial),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("gmp", gmp_init(
+        php_param!(num: (int|string)),
+        php_param!(base: int = php_default!(0))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_import(
+        php_param!(data: string),
+        php_param!(word_size: int = php_default!(1)),
+        php_param!(flags: int = ("GMP_MSW_FIRST | GMP_NATIVE_ENDIAN", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"GMP_MSW_FIRST"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"GMP_NATIVE_ENDIAN"), fallback: None, line: 1 }), 1)))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_export(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(word_size: int = php_default!(1)),
+        php_param!(flags: int = ("GMP_MSW_FIRST | GMP_NATIVE_ENDIAN", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"GMP_MSW_FIRST"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"GMP_NATIVE_ENDIAN"), fallback: None, line: 1 }), 1)))
+    ) -> string),
+    php_function!("gmp", gmp_intval(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_strval(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(base: int = php_default!(10))
+    ) -> string),
+    php_function!("gmp", gmp_add(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_sub(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_mul(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_div_qr(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(rounding_mode: int = php_constant_default!(GMP_ROUND_ZERO))
+    ) -> array),
+    php_function!("gmp", gmp_div_q(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(rounding_mode: int = php_constant_default!(GMP_ROUND_ZERO))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_div_r(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(rounding_mode: int = php_constant_default!(GMP_ROUND_ZERO))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", "gmp_div" => gmp_div_q(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(rounding_mode: int = php_constant_default!(GMP_ROUND_ZERO))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_mod(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_divexact(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_neg(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_abs(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_fact(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_sqrt(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_sqrtrem(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> array),
+    php_function!("gmp", gmp_root(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(nth: int)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_rootrem(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(nth: int)
+    ) -> array),
+    php_function!("gmp", gmp_pow(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(exponent: int)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_powm(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(exponent: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(modulus: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_perfect_square(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> bool),
+    php_function!("gmp", gmp_perfect_power(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> bool),
+    php_function!("gmp", gmp_prob_prime(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(repetitions: int = php_default!(10))
+    ) -> int),
+    php_function!("gmp", gmp_gcd(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_gcdext(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> array),
+    php_function!("gmp", gmp_lcm(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_invert(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_jacobi(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_legendre(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_kronecker(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_cmp(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_sign(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_random_seed(
+        php_param!(seed: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> void),
+    php_function!("gmp", gmp_random_bits(
+        php_param!(bits: int)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_random_range(
+        php_param!(min: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(max: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_and(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_or(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_com(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_xor(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_setbit(
+        php_param!(num: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(index: int),
+        php_param!(value: bool = php_default!(true))
+    ) -> void),
+    php_function!("gmp", gmp_clrbit(
+        php_param!(num: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(index: int)
+    ) -> void),
+    php_function!("gmp", gmp_testbit(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(index: int)
+    ) -> bool),
+    php_function!("gmp", gmp_scan0(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(start: int)
+    ) -> int),
+    php_function!("gmp", gmp_scan1(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(start: int)
+    ) -> int),
+    php_function!("gmp", gmp_popcount(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_hamdist(
+        php_param!(num1: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(num2: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> int),
+    php_function!("gmp", gmp_nextprime(
+        php_param!(num: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }])
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+    php_function!("gmp", gmp_binomial(
+        php_param!(n: [crate::types::TypeDecl { mask: 40, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
+        php_param!(k: int)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"GMP"))] }]),
 ];
 
 #[cfg(test)]

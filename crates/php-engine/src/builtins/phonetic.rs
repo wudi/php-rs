@@ -2,7 +2,6 @@
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -326,4 +325,9 @@ fn metaphone(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(metaphone_of(&st, max))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("soundex", soundex), ("metaphone", metaphone)];
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("standard", soundex(php_param!(string: string)) -> string),
+    php_function!("standard", metaphone(
+        php_param!(string: string), php_param!(max_phonemes: int = php_default!(0))
+    ) -> string),
+];

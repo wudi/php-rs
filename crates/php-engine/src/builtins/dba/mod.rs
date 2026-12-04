@@ -7,7 +7,6 @@ mod ndbm;
 use super::{BuiltinClass, arg, fs};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::{Vm, ops};
 use crate::zval::{ZStr, Zval};
 use std::cell::RefCell;
@@ -839,22 +838,162 @@ fn construct(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("dba_open", open),
-    ("dba_popen", popen),
-    ("dba_close", close),
-    ("dba_exists", exists),
-    ("dba_fetch", fetch),
-    ("dba_key_split", key_split),
-    ("dba_firstkey", firstkey),
-    ("dba_nextkey", nextkey),
-    ("dba_list", list),
-    ("dba_delete", delete),
-    ("dba_insert", |vm, args| write(vm, args, true)),
-    ("dba_replace", |vm, args| write(vm, args, false)),
-    ("dba_sync", sync),
-    ("dba_optimize", optimize),
-    ("dba_handlers", handlers),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("dba", "dba_open" => open(
+        php_param!(path: string),
+        php_param!(mode: string),
+        php_param!(handler: (null|string) = php_default!(null)),
+        php_param!(permission: int = php_default!(420)),
+        php_param!(map_size: int = php_default!(0)),
+        php_param!(flags: (null|int) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }]),
+    php_function!("dba", "dba_popen" => popen(
+        php_param!(path: string),
+        php_param!(mode: string),
+        php_param!(handler: (null|string) = php_default!(null)),
+        php_param!(permission: int = php_default!(420)),
+        php_param!(map_size: int = php_default!(0)),
+        php_param!(flags: (null|int) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }]),
+    php_function!("dba", "dba_close" => close(
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> void),
+    php_function!("dba", "dba_exists" => exists(
+        php_param!(key: (string|array)),
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("dba", "dba_fetch" => fetch(
+        php_param!(key: (string|array)),
+        php_param!(dba: none),
+        php_param!(skip: none = php_default!(0))
+    ) -> (false|string)),
+    php_function!("dba", "dba_key_split" => key_split(php_param!(key: (null|false|string))) -> (false|array)),
+    php_function!("dba", "dba_firstkey" => firstkey(
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> (false|string)),
+    php_function!("dba", "dba_nextkey" => nextkey(
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> (false|string)),
+    php_function!("dba", "dba_list" => list() -> array),
+    php_function!("dba", "dba_delete" => delete(
+        php_param!(key: (string|array)),
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> bool),
+    crate::builtins::signatures::Function {
+        name: "dba_insert",
+        module: "dba",
+        handler: |vm, args| write(vm, args, true),
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"key"),
+                    ty: Some(crate::types::TypeDecl::simple(96)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"value"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dba"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"Dba\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(3),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "dba_replace",
+        module: "dba",
+        handler: |vm, args| write(vm, args, false),
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"key"),
+                    ty: Some(crate::types::TypeDecl::simple(96)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"value"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dba"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"Dba\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(3),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("dba", "dba_sync" => sync(
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("dba", "dba_optimize" => optimize(
+        php_param!(dba: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Dba\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("dba", "dba_handlers" => handlers(php_param!(full_info: bool = php_default!(false))) -> array),
 ];
 pub static CONNECTION: BuiltinClass =
     BuiltinClass::new("dba\\connection", &[("__construct", construct)]);

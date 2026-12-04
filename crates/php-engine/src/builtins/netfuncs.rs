@@ -1755,35 +1755,94 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(copied)
 }
 
-pub static FUNCS: &[(&str, super::BuiltinFn)] = &[
-    ("gethostname", gethostname),
-    ("gethostbyaddr", gethostbyaddr),
-    ("gethostbyname", gethostbyname_fn),
-    ("gethostbynamel", gethostbynamel),
-    ("getservbyname", getservbyname_fn),
-    ("getservbyport", getservbyport_fn),
-    ("getprotobyname", getprotobyname_fn),
-    ("getprotobynumber", getprotobynumber_fn),
-    ("inet_ntop", inet_ntop_fn),
-    ("inet_pton", inet_pton_fn),
-    ("ip2long", ip2long),
-    ("long2ip", long2ip),
-    ("dns_check_record", dns_check_record),
-    ("checkdnsrr", dns_check_record),
-    ("dns_get_record", dns_get_record),
-    ("dns_get_mx", dns_get_mx),
-    ("getmxrr", dns_get_mx),
-    ("setcookie", setcookie),
-    ("setrawcookie", setrawcookie),
-    ("stream_wrapper_register", stream_wrapper_register),
-    ("stream_register_wrapper", stream_wrapper_register),
-    ("stream_wrapper_unregister", stream_wrapper_unregister),
-    ("stream_wrapper_restore", stream_wrapper_restore),
-    ("stream_copy_to_stream", stream_copy_to_stream),
-    ("openlog", openlog),
-    ("closelog", closelog),
-    ("syslog", syslog_fn),
-    ("net_get_interfaces", net_get_interfaces),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", gethostname() -> (false|string)),
+    php_function!("standard", gethostbyaddr(php_param!(ip: string)) -> (false|string)),
+    php_function!("standard", "gethostbyname" => gethostbyname_fn(php_param!(hostname: string)) -> string),
+    php_function!("standard", gethostbynamel(php_param!(hostname: string)) -> (false|array)),
+    php_function!("standard", "getservbyname" => getservbyname_fn(
+        php_param!(service: string),
+        php_param!(protocol: string)
+    ) -> (false|int)),
+    php_function!("standard", "getservbyport" => getservbyport_fn(
+        php_param!(port: int),
+        php_param!(protocol: string)
+    ) -> (false|string)),
+    php_function!("standard", "getprotobyname" => getprotobyname_fn(php_param!(protocol: string)) -> (false|int)),
+    php_function!("standard", "getprotobynumber" => getprotobynumber_fn(php_param!(protocol: int)) -> (false|string)),
+    php_function!("standard", "inet_ntop" => inet_ntop_fn(php_param!(ip: string)) -> (false|string)),
+    php_function!("standard", "inet_pton" => inet_pton_fn(php_param!(ip: string)) -> (false|string)),
+    php_function!("standard", ip2long(php_param!(ip: string)) -> (false|int)),
+    php_function!("standard", long2ip(php_param!(ip: int)) -> string),
+    php_function!("standard", dns_check_record(
+        php_param!(hostname: string),
+        php_param!("type": string = ("'MX'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"MX")))))
+    ) -> bool),
+    php_function!("standard", "checkdnsrr" => dns_check_record(
+        php_param!(hostname: string),
+        php_param!("type": string = ("'MX'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"MX")))))
+    ) -> bool),
+    php_function!("standard", dns_get_record(
+        php_param!(hostname: string),
+        php_param!("type": int = php_constant_default!(DNS_ANY)),
+        php_param!(&authoritative_name_servers: none = php_default!(null)),
+        php_param!(&additional_records: none = php_default!(null)),
+        php_param!(raw: bool = php_default!(false))
+    ) -> (false|array)),
+    php_function!("standard", dns_get_mx(
+        php_param!(hostname: string),
+        php_param!(&hosts: none),
+        php_param!(&weights: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", "getmxrr" => dns_get_mx(
+        php_param!(hostname: string),
+        php_param!(&hosts: none),
+        php_param!(&weights: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", setcookie(
+        php_param!(name: string),
+        php_param!(value: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(expires_or_options: (int|array) = php_default!(0)),
+        php_param!(path: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(domain: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(secure: bool = php_default!(false)),
+        php_param!(httponly: bool = php_default!(false))
+    ) -> bool),
+    php_function!("standard", setrawcookie(
+        php_param!(name: string),
+        php_param!(value: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(expires_or_options: (int|array) = php_default!(0)),
+        php_param!(path: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(domain: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(secure: bool = php_default!(false)),
+        php_param!(httponly: bool = php_default!(false))
+    ) -> bool),
+    php_function!("standard", stream_wrapper_register(
+        php_param!(protocol: string),
+        php_param!(class: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> bool),
+    php_function!("standard", "stream_register_wrapper" => stream_wrapper_register(
+        php_param!(protocol: string),
+        php_param!(class: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> bool),
+    php_function!("standard", stream_wrapper_unregister(php_param!(protocol: string)) -> bool),
+    php_function!("standard", stream_wrapper_restore(php_param!(protocol: string)) -> bool),
+    php_function!("standard", stream_copy_to_stream(
+        php_param!(from: none),
+        php_param!(to: none),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("standard", openlog(
+        php_param!(prefix: string),
+        php_param!(flags: int),
+        php_param!(facility: int)
+    ) -> true),
+    php_function!("standard", closelog() -> true),
+    php_function!("standard", "syslog" => syslog_fn(php_param!(priority: int), php_param!(message: string)) -> true),
+    php_function!("standard", net_get_interfaces() -> (false|array)),
 ];
 
 #[cfg(test)]

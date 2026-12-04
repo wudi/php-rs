@@ -11,7 +11,6 @@ use pcre2_sys::*;
 use super::{arg, has_arg};
 use crate::array::{FastIndexMap, Key, ZArray};
 use crate::byte_buffer::ByteBuffer;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -1850,16 +1849,65 @@ pub fn regex_replace(
     Some((r, count))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("preg_match", preg_match),
-    ("preg_match_all", preg_match_all),
-    ("preg_replace", preg_replace),
-    ("preg_filter", preg_filter),
-    ("preg_replace_callback", preg_replace_callback),
-    ("preg_replace_callback_array", preg_replace_callback_array),
-    ("preg_split", preg_split),
-    ("preg_quote", preg_quote),
-    ("preg_grep", preg_grep),
-    ("preg_last_error", preg_last_error),
-    ("preg_last_error_msg", preg_last_error_msg),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("pcre", preg_match(
+        php_param!(pattern: string),
+        php_param!(subject: string),
+        php_param!(&matches: none = php_default!(null)),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("pcre", preg_match_all(
+        php_param!(pattern: string),
+        php_param!(subject: string),
+        php_param!(&matches: none = php_default!(null)),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("pcre", preg_replace(
+        php_param!(pattern: (string|array)),
+        php_param!(replacement: (string|array)),
+        php_param!(subject: (string|array)),
+        php_param!(limit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(&count: none = php_default!(null))
+    ) -> (null|string|array)),
+    php_function!("pcre", preg_filter(
+        php_param!(pattern: (string|array)),
+        php_param!(replacement: (string|array)),
+        php_param!(subject: (string|array)),
+        php_param!(limit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(&count: none = php_default!(null))
+    ) -> (null|string|array)),
+    php_function!("pcre", preg_replace_callback(
+        php_param!(pattern: (string|array)),
+        php_param!(callback: callable),
+        php_param!(subject: (string|array)),
+        php_param!(limit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(&count: none = php_default!(null)),
+        php_param!(flags: int = php_default!(0))
+    ) -> (null|string|array)),
+    php_function!("pcre", preg_replace_callback_array(
+        php_param!(pattern: array),
+        php_param!(subject: (string|array)),
+        php_param!(limit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(&count: none = php_default!(null)),
+        php_param!(flags: int = php_default!(0))
+    ) -> (null|string|array)),
+    php_function!("pcre", preg_split(
+        php_param!(pattern: string),
+        php_param!(subject: string),
+        php_param!(limit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1)))),
+        php_param!(flags: int = php_default!(0))
+    ) -> (false|array)),
+    php_function!("pcre", preg_quote(
+        php_param!(str: string),
+        php_param!(delimiter: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("pcre", preg_grep(
+        php_param!(pattern: string),
+        php_param!(array: array),
+        php_param!(flags: int = php_default!(0))
+    ) -> (false|array)),
+    php_function!("pcre", preg_last_error() -> int),
+    php_function!("pcre", preg_last_error_msg() -> string),
 ];

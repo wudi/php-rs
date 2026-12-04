@@ -13,7 +13,6 @@ use std::rc::Rc;
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::resource::{ResourceKind, StreamData, make_resource};
 use crate::vm::Vm;
@@ -4162,44 +4161,174 @@ pub static ADDRESS_INFO: BuiltinClass = BuiltinClass {
     ctor_error: Some("Cannot directly construct AddressInfo, use socket_addrinfo_lookup() instead"),
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("socket_select", socket_select),
-    ("socket_create_listen", socket_create_listen),
-    ("socket_accept", socket_accept),
-    ("socket_set_nonblock", socket_set_nonblock),
-    ("socket_set_block", socket_set_block),
-    ("socket_listen", socket_listen),
-    ("socket_close", socket_close),
-    ("socket_write", socket_write),
-    ("socket_read", socket_read),
-    ("socket_getsockname", socket_getsockname),
-    ("socket_getpeername", socket_getpeername),
-    ("socket_create", socket_create),
-    ("socket_connect", socket_connect),
-    ("socket_strerror", socket_strerror),
-    ("socket_bind", socket_bind),
-    ("socket_recv", socket_recv),
-    ("socket_send", socket_send),
-    ("socket_recvfrom", socket_recvfrom),
-    ("socket_sendto", socket_sendto),
-    ("socket_get_option", socket_get_option),
-    ("socket_getopt", socket_get_option),
-    ("socket_set_option", socket_set_option),
-    ("socket_setopt", socket_set_option),
-    ("socket_create_pair", socket_create_pair),
-    ("socket_shutdown", socket_shutdown),
-    ("socket_atmark", socket_atmark),
-    ("socket_last_error", socket_last_error),
-    ("socket_clear_error", socket_clear_error),
-    ("socket_import_stream", socket_import_stream),
-    ("socket_export_stream", socket_export_stream),
-    ("socket_sendmsg", socket_sendmsg),
-    ("socket_recvmsg", socket_recvmsg),
-    ("socket_cmsg_space", socket_cmsg_space),
-    ("socket_addrinfo_lookup", socket_addrinfo_lookup),
-    ("socket_addrinfo_connect", socket_addrinfo_connect),
-    ("socket_addrinfo_bind", socket_addrinfo_bind),
-    ("socket_addrinfo_explain", socket_addrinfo_explain),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("sockets", socket_select(
+        php_param!(&read: (null|array)),
+        php_param!(&write: (null|array)),
+        php_param!(&except: (null|array)),
+        php_param!(seconds: (null|int)),
+        php_param!(microseconds: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("sockets", socket_create_listen(
+        php_param!(port: int),
+        php_param!(backlog: int = php_constant_default!(SOMAXCONN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+    php_function!("sockets", socket_accept(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+    php_function!("sockets", socket_set_nonblock(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }])
+    ) -> bool),
+    php_function!("sockets", socket_set_block(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }])
+    ) -> bool),
+    php_function!("sockets", socket_listen(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(backlog: int = php_default!(0))
+    ) -> bool),
+    php_function!("sockets", socket_close(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }])
+    ) -> void),
+    php_function!("sockets", socket_write(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(data: string),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("sockets", socket_read(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(length: int),
+        php_param!(mode: int = php_constant_default!(PHP_BINARY_READ))
+    ) -> (false|string)),
+    php_function!("sockets", socket_getsockname(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(&address: none),
+        php_param!(&port: none = php_default!(null))
+    ) -> bool),
+    php_function!("sockets", socket_getpeername(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(&address: none),
+        php_param!(&port: none = php_default!(null))
+    ) -> bool),
+    php_function!("sockets", socket_create(
+        php_param!(domain: int),
+        php_param!("type": int),
+        php_param!(protocol: int)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+    php_function!("sockets", socket_connect(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(address: string),
+        php_param!(port: (null|int) = php_default!(null))
+    ) -> bool),
+    php_function!("sockets", socket_strerror(php_param!(error_code: int)) -> string),
+    php_function!("sockets", socket_bind(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(address: string),
+        php_param!(port: int = php_default!(0))
+    ) -> bool),
+    php_function!("sockets", socket_recv(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(&data: none),
+        php_param!(length: int),
+        php_param!(flags: int)
+    ) -> (false|int)),
+    php_function!("sockets", socket_send(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(data: string),
+        php_param!(length: int),
+        php_param!(flags: int)
+    ) -> (false|int)),
+    php_function!("sockets", socket_recvfrom(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(&data: none),
+        php_param!(length: int),
+        php_param!(flags: int),
+        php_param!(&address: none),
+        php_param!(&port: none = php_default!(null))
+    ) -> (false|int)),
+    php_function!("sockets", socket_sendto(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(data: string),
+        php_param!(length: int),
+        php_param!(flags: int),
+        php_param!(address: string),
+        php_param!(port: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("sockets", socket_get_option(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(level: int),
+        php_param!(option: int)
+    ) -> (false|int|array)),
+    php_function!("sockets", "socket_getopt" => socket_get_option(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(level: int),
+        php_param!(option: int)
+    ) -> (false|int|array)),
+    php_function!("sockets", socket_set_option(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(level: int),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("sockets", "socket_setopt" => socket_set_option(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(level: int),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("sockets", socket_create_pair(
+        php_param!(domain: int),
+        php_param!("type": int),
+        php_param!(protocol: int),
+        php_param!(&pair: none)
+    ) -> bool),
+    php_function!("sockets", socket_shutdown(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(mode: int = php_default!(2))
+    ) -> bool),
+    php_function!("sockets", socket_atmark(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }])
+    ) -> bool),
+    php_function!("sockets", socket_last_error(
+        php_param!(socket: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }] = php_default!(null))
+    ) -> int),
+    php_function!("sockets", socket_clear_error(
+        php_param!(socket: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }] = php_default!(null))
+    ) -> void),
+    php_function!("sockets", socket_import_stream(
+        php_param!(stream: none)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+    php_function!("sockets", socket_export_stream(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }])
+    ) -> none),
+    php_function!("sockets", socket_sendmsg(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(message: array),
+        php_param!(flags: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("sockets", socket_recvmsg(
+        php_param!(socket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+        php_param!(&message: array),
+        php_param!(flags: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("sockets", socket_cmsg_space(
+        php_param!(level: int),
+        php_param!("type": int),
+        php_param!(num: int = php_default!(0))
+    ) -> (null|int)),
+    php_function!("sockets", socket_addrinfo_lookup(
+        php_param!(host: string),
+        php_param!(service: (null|string) = php_default!(null)),
+        php_param!(hints: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> (false|array)),
+    php_function!("sockets", socket_addrinfo_connect(
+        php_param!(address: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"AddressInfo"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+    php_function!("sockets", socket_addrinfo_bind(
+        php_param!(address: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"AddressInfo"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Socket"))] }]),
+    php_function!("sockets", socket_addrinfo_explain(
+        php_param!(address: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"AddressInfo"))] }])
+    ) -> array),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

@@ -10,8 +10,8 @@
 
 use crate::args::Arguments as CallArgs;
 
+use super::arg;
 use super::string::php_sprintf;
-use super::{BuiltinFn, arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::resource::{Stream, StreamBorrow, StreamData};
 use crate::vm::Vm;
@@ -4472,7 +4472,7 @@ fn set_ref(v: &Zval, val: Zval) {
 }
 
 fn exif_tagname(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // the stub's `int` arginfo already did ZPP
+    // argument preparation already coerced the declared `int`
     let tag = match arg(args, 0) {
         Zval::Long(l) => l,
         _ => return Zval::Bool(false),
@@ -6086,13 +6086,34 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], value: &[u8]) -> bool {
 
 pub fn register(_vm: &mut Vm) {}
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("exif_tagname", exif_tagname),
-    ("exif_read_data", exif_read_data),
-    ("exif_thumbnail", exif_thumbnail),
-    ("exif_imagetype", exif_imagetype),
-    ("getimagesize", getimagesize),
-    ("getimagesizefromstring", getimagesizefromstring),
-    ("image_type_to_mime_type", image_type_to_mime_type_fn),
-    ("image_type_to_extension", image_type_to_extension),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("exif", exif_tagname(php_param!(index: int)) -> (false|string)),
+    php_function!("exif", exif_read_data(
+        php_param!(file: none),
+        php_param!(required_sections: (null|string) = php_default!(null)),
+        php_param!(as_arrays: bool = php_default!(false)),
+        php_param!(read_thumbnail: bool = php_default!(false))
+    ) -> (false|array)),
+    php_function!("exif", exif_thumbnail(
+        php_param!(file: none),
+        php_param!(&width: none = php_default!(null)),
+        php_param!(&height: none = php_default!(null)),
+        php_param!(&image_type: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("exif", exif_imagetype(php_param!(filename: string)) -> (false|int)),
+    php_function!("standard", getimagesize(
+        php_param!(filename: string),
+        php_param!(&image_info: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("standard", getimagesizefromstring(
+        php_param!(string: string),
+        php_param!(&image_info: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("standard", "image_type_to_mime_type" => image_type_to_mime_type_fn(
+        php_param!(image_type: int)
+    ) -> string),
+    php_function!("standard", image_type_to_extension(
+        php_param!(image_type: int),
+        php_param!(include_dot: bool = php_default!(true))
+    ) -> (false|string)),
 ];

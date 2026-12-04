@@ -18,7 +18,6 @@ use std::rc::Rc;
 use super::arg;
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfoRef, cflags};
-use crate::func::BuiltinFn;
 use crate::identity_set::IdentitySet;
 use crate::object::{SLOT_RO_INIT, ZObj, oflags};
 use crate::vm::Vm;
@@ -2332,4 +2331,10 @@ fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     unserialize_with_options(vm, &data, opts.as_ref(), "unserialize")
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("serialize", serialize), ("unserialize", unserialize)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", serialize(php_param!(value: mixed)) -> string),
+    php_function!("standard", unserialize(
+        php_param!(data: string),
+        php_param!(options: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> mixed),
+];

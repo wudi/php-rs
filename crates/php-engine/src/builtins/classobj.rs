@@ -2022,42 +2022,100 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Obj(n)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("clone", clone_fn),
-    ("get_class", get_class),
-    ("get_parent_class", get_parent_class),
-    ("get_called_class", get_called_class),
-    ("get_object_vars", get_object_vars),
-    ("get_mangled_object_vars", get_mangled_object_vars),
-    ("get_class_vars", get_class_vars),
-    ("get_class_methods", get_class_methods),
-    ("method_exists", method_exists),
-    ("property_exists", property_exists),
-    ("class_exists", class_exists),
-    ("interface_exists", interface_exists),
-    ("trait_exists", trait_exists),
-    ("enum_exists", enum_exists),
-    ("is_a", is_a),
-    ("is_subclass_of", is_subclass_of),
-    ("get_declared_classes", get_declared_classes),
-    ("get_declared_interfaces", get_declared_interfaces),
-    ("get_declared_traits", get_declared_traits),
-    ("class_implements", class_implements),
-    ("class_parents", class_parents),
-    ("class_uses", class_uses),
-    ("spl_object_id", spl_object_id),
-    ("spl_object_hash", spl_object_hash),
-    ("spl_autoload_register", spl_autoload_register),
-    ("spl_autoload_unregister", spl_autoload_unregister),
-    ("spl_autoload_functions", spl_autoload_functions),
-    ("spl_autoload_call", spl_autoload_call),
-    ("spl_autoload", spl_autoload),
-    ("spl_autoload_extensions", spl_autoload_extensions),
-    ("spl_classes", spl_classes),
-    ("iterator_to_array", iterator_to_array),
-    ("iterator_count", iterator_count),
-    ("iterator_apply", iterator_apply),
-    ("class_alias", class_alias),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    crate::builtins::signatures::Function {
+        name: "clone",
+        module: "Core",
+        handler: clone_fn,
+        signature: None,
+    },
+    php_function!("Core", get_class(php_param!(object: object = php_constant_default!(UNKNOWN))) -> string),
+    php_function!("Core", get_parent_class(
+        php_param!(object_or_class: (string|object) = php_constant_default!(UNKNOWN))
+    ) -> (false|string)),
+    php_function!("Core", get_called_class() -> string),
+    php_function!("Core", get_object_vars(php_param!(object: object)) -> array),
+    php_function!("Core", get_mangled_object_vars(php_param!(object: object)) -> array),
+    php_function!("Core", get_class_vars(php_param!(class: string)) -> array),
+    php_function!("Core", get_class_methods(php_param!(object_or_class: (string|object))) -> array),
+    php_function!("Core", method_exists(php_param!(object_or_class: none), php_param!(method: string)) -> bool),
+    php_function!("Core", property_exists(php_param!(object_or_class: none), php_param!(property: string)) -> bool),
+    php_function!("Core", class_exists(
+        php_param!(class: string),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> bool),
+    php_function!("Core", interface_exists(
+        php_param!(interface: string),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> bool),
+    php_function!("Core", trait_exists(
+        php_param!("trait": string),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> bool),
+    php_function!("Core", enum_exists(
+        php_param!("enum": string),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> bool),
+    php_function!("Core", is_a(
+        php_param!(object_or_class: mixed),
+        php_param!(class: string),
+        php_param!(allow_string: bool = php_default!(false))
+    ) -> bool),
+    php_function!("Core", is_subclass_of(
+        php_param!(object_or_class: mixed),
+        php_param!(class: string),
+        php_param!(allow_string: bool = php_default!(true))
+    ) -> bool),
+    php_function!("Core", get_declared_classes() -> array),
+    php_function!("Core", get_declared_interfaces() -> array),
+    php_function!("Core", get_declared_traits() -> array),
+    php_function!("SPL", class_implements(
+        php_param!(object_or_class: none),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> (false|array)),
+    php_function!("SPL", class_parents(
+        php_param!(object_or_class: none),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> (false|array)),
+    php_function!("SPL", class_uses(
+        php_param!(object_or_class: none),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> (false|array)),
+    php_function!("SPL", spl_object_id(php_param!(object: object)) -> int),
+    php_function!("SPL", spl_object_hash(php_param!(object: object)) -> string),
+    php_function!("SPL", spl_autoload_register(
+        php_param!(callback: (null|callable) = php_default!(null)),
+        php_param!(throw: bool = php_default!(true)),
+        php_param!(prepend: bool = php_default!(false))
+    ) -> bool),
+    php_function!("SPL", spl_autoload_unregister(php_param!(callback: callable)) -> bool),
+    php_function!("SPL", spl_autoload_functions() -> array),
+    php_function!("SPL", spl_autoload_call(php_param!(class: string)) -> void),
+    php_function!("SPL", spl_autoload(
+        php_param!(class: string),
+        php_param!(file_extensions: (null|string) = php_default!(null))
+    ) -> void),
+    php_function!("SPL", spl_autoload_extensions(
+        php_param!(file_extensions: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("SPL", spl_classes() -> array),
+    php_function!("SPL", iterator_to_array(
+        php_param!(iterator: [crate::types::TypeDecl { mask: crate::types::mask::ARRAY, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Traversable"))] }]),
+        php_param!(preserve_keys: bool = php_default!(true))
+    ) -> array),
+    php_function!("SPL", iterator_count(
+        php_param!(iterator: [crate::types::TypeDecl { mask: crate::types::mask::ARRAY, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Traversable"))] }])
+    ) -> int),
+    php_function!("SPL", iterator_apply(
+        php_param!(iterator: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Traversable"))] }]),
+        php_param!(callback: callable),
+        php_param!(args: (null|array) = php_default!(null))
+    ) -> int),
+    php_function!("Core", class_alias(
+        php_param!(class: string),
+        php_param!(alias: string),
+        php_param!(autoload: bool = php_default!(true))
+    ) -> bool),
 ];
 
 #[allow(dead_code)]

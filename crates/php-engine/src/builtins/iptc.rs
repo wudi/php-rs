@@ -3,7 +3,6 @@
 use super::arg;
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -286,4 +285,10 @@ fn iptcparse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("iptcembed", iptcembed), ("iptcparse", iptcparse)];
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("standard", iptcembed(
+        php_param!(iptc_data: string), php_param!(filename: string),
+        php_param!(spool: int = php_default!(0))
+    ) -> (string|bool)),
+    php_function!("standard", iptcparse(php_param!(iptc_block: string)) -> (array|false)),
+];

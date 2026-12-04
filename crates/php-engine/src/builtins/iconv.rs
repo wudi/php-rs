@@ -10,7 +10,6 @@ use super::mbstring::{self, Enc};
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -1687,15 +1686,50 @@ pub fn ob_handler(vm: &mut Vm, data: &[u8]) -> Vec<u8> {
     }
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("iconv", iconv),
-    ("iconv_strlen", iconv_strlen),
-    ("iconv_substr", iconv_substr),
-    ("iconv_strpos", iconv_strpos),
-    ("iconv_strrpos", iconv_strrpos),
-    ("iconv_get_encoding", iconv_get_encoding),
-    ("iconv_set_encoding", iconv_set_encoding),
-    ("iconv_mime_encode", iconv_mime_encode),
-    ("iconv_mime_decode", iconv_mime_decode),
-    ("iconv_mime_decode_headers", iconv_mime_decode_headers),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("iconv", iconv(
+        php_param!(from_encoding: string),
+        php_param!(to_encoding: string),
+        php_param!(string: string)
+    ) -> (false|string)),
+    php_function!("iconv", iconv_strlen(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("iconv", iconv_substr(
+        php_param!(string: string),
+        php_param!(offset: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("iconv", iconv_strpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("iconv", iconv_strrpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("iconv", iconv_get_encoding(
+        php_param!("type": string = ("'all'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"all")))))
+    ) -> (false|string|array)),
+    php_function!("iconv", iconv_set_encoding(php_param!("type": string), php_param!(encoding: string)) -> bool),
+    php_function!("iconv", iconv_mime_encode(
+        php_param!(field_name: string),
+        php_param!(field_value: string),
+        php_param!(options: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> (false|string)),
+    php_function!("iconv", iconv_mime_decode(
+        php_param!(string: string),
+        php_param!(mode: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("iconv", iconv_mime_decode_headers(
+        php_param!(headers: string),
+        php_param!(mode: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|array)),
 ];

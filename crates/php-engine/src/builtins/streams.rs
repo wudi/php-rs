@@ -8,7 +8,6 @@ use std::rc::Rc;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::byte_buffer::{ByteBuffer, ByteOutput};
-use crate::func::BuiltinFn;
 use crate::resource::{
     ResourceKind, Stream, StreamBorrow, StreamData, WrapperData, make_resource, stream_of,
     stream_of_resource,
@@ -3956,42 +3955,108 @@ fn stream_isatty(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(unsafe { libc::isatty(fd) } == 1)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("fopen", fopen),
-    ("fread", fread),
-    ("fgetc", fgetc),
-    ("fgets", fgets),
-    ("fwrite", fwrite),
-    ("fprintf", fprintf),
-    ("vfprintf", vfprintf),
-    ("feof", feof),
-    ("fclose", fclose),
-    ("ftell", ftell),
-    ("fseek", fseek),
-    ("rewind", rewind),
-    ("fflush", fflush),
-    ("ftruncate", ftruncate),
-    ("stream_get_contents", stream_get_contents),
-    ("stream_get_meta_data", stream_get_meta_data),
-    ("stream_select", stream_select),
-    ("stream_get_line", stream_get_line),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", fopen(
+        php_param!(filename: string),
+        php_param!(mode: string),
+        php_param!(use_include_path: bool = php_default!(false)),
+        php_param!(context: none = php_default!(null))
+    ) -> none),
+    php_function!("standard", fread(php_param!(stream: none), php_param!(length: int)) -> (false|string)),
+    php_function!("standard", fgetc(php_param!(stream: none)) -> (false|string)),
+    php_function!("standard", fgets(
+        php_param!(stream: none),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("standard", fwrite(
+        php_param!(stream: none),
+        php_param!(data: string),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("standard", fprintf(
+        php_param!(stream: none),
+        php_param!(format: string),
+        php_param!(...values: mixed)
+    ) -> int),
+    php_function!("standard", vfprintf(
+        php_param!(stream: none),
+        php_param!(format: string),
+        php_param!(values: array)
+    ) -> int),
+    php_function!("standard", feof(php_param!(stream: none)) -> bool),
+    php_function!("standard", fclose(php_param!(stream: none)) -> bool),
+    php_function!("standard", ftell(php_param!(stream: none)) -> (false|int)),
+    php_function!("standard", fseek(
+        php_param!(stream: none),
+        php_param!(offset: int),
+        php_param!(whence: int = php_constant_default!(SEEK_SET))
+    ) -> int),
+    php_function!("standard", rewind(php_param!(stream: none)) -> bool),
+    php_function!("standard", fflush(php_param!(stream: none)) -> bool),
+    php_function!("standard", ftruncate(php_param!(stream: none), php_param!(size: int)) -> bool),
+    php_function!("standard", stream_get_contents(
+        php_param!(stream: none),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(offset: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|string)),
+    php_function!("standard", stream_get_meta_data(php_param!(stream: none)) -> array),
+    php_function!("standard", stream_select(
+        php_param!(&read: (null|array)),
+        php_param!(&write: (null|array)),
+        php_param!(&except: (null|array)),
+        php_param!(seconds: (null|int)),
+        php_param!(microseconds: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("standard", stream_get_line(
+        php_param!(stream: none),
+        php_param!(length: int),
+        php_param!(ending: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|string)),
     // basic_functions_arginfo.h: a raw fentry alias of stream_get_meta_data
-    ("socket_get_status", stream_get_meta_data),
-    ("stream_is_local", stream_is_local),
-    ("stream_resolve_include_path", stream_resolve_include_path),
-    ("stream_filter_append", stream_filter_append),
-    ("stream_filter_prepend", stream_filter_prepend),
-    ("stream_filter_remove", stream_filter_remove),
-    ("stream_filter_register", stream_filter_register),
-    ("stream_get_filters", stream_get_filters),
-    ("stream_bucket_make_writeable", stream_bucket_make_writeable),
-    ("stream_bucket_new", stream_bucket_new),
-    ("stream_bucket_append", stream_bucket_append),
-    ("stream_bucket_prepend", stream_bucket_prepend),
-    ("stream_get_wrappers", stream_get_wrappers),
-    ("stream_set_chunk_size", stream_set_chunk_size),
-    ("stream_supports_lock", stream_supports_lock),
-    ("stream_isatty", stream_isatty),
+    php_function!("standard", "socket_get_status" => stream_get_meta_data(php_param!(stream: none)) -> array),
+    php_function!("standard", stream_is_local(php_param!(stream: none)) -> bool),
+    php_function!("standard", stream_resolve_include_path(php_param!(filename: string)) -> (false|string)),
+    php_function!("standard", stream_filter_append(
+        php_param!(stream: none),
+        php_param!(filter_name: string),
+        php_param!(mode: int = php_default!(0)),
+        php_param!(params: mixed = php_constant_default!(UNKNOWN))
+    ) -> none),
+    php_function!("standard", stream_filter_prepend(
+        php_param!(stream: none),
+        php_param!(filter_name: string),
+        php_param!(mode: int = php_default!(0)),
+        php_param!(params: mixed = php_constant_default!(UNKNOWN))
+    ) -> none),
+    php_function!("standard", stream_filter_remove(php_param!(stream_filter: none)) -> bool),
+    php_function!("standard", stream_filter_register(
+        php_param!(filter_name: string),
+        php_param!(class: string)
+    ) -> bool),
+    php_function!("standard", stream_get_filters() -> array),
+    php_function!("standard", stream_bucket_make_writeable(
+        php_param!(brigade: none)
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"StreamBucket"))] }]),
+    php_function!("standard", stream_bucket_new(
+        php_param!(stream: none),
+        php_param!(buffer: string)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"StreamBucket"))] }]),
+    php_function!("standard", stream_bucket_append(
+        php_param!(brigade: none),
+        php_param!(bucket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"StreamBucket"))] }])
+    ) -> void),
+    php_function!("standard", stream_bucket_prepend(
+        php_param!(brigade: none),
+        php_param!(bucket: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"StreamBucket"))] }])
+    ) -> void),
+    php_function!("standard", stream_get_wrappers() -> array),
+    php_function!("standard", stream_set_chunk_size(php_param!(stream: none), php_param!(size: int)) -> int),
+    php_function!("standard", stream_supports_lock(php_param!(stream: none)) -> bool),
+    php_function!("standard", stream_isatty(php_param!(stream: none)) -> bool),
     // basic_functions_arginfo.h: fputs is a raw fentry alias of fwrite
-    ("fputs", fwrite),
+    php_function!("standard", "fputs" => fwrite(
+        php_param!(stream: none),
+        php_param!(data: string),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|int)),
 ];

@@ -1,5 +1,5 @@
 <?php
-// socket_set_blocking() is stream_set_blocking() (basic_functions.stub.php:3508)
+// Both registered names control the stream's blocking mode.
 $server = stream_socket_server('tcp://127.0.0.1:0');
 $name = stream_socket_get_name($server, false);
 $client = stream_socket_client("tcp://$name");

@@ -1,6 +1,5 @@
 <?php
-// Builtin class constants and global constants declared as `@cvalue` in the
-// stubs; their values come from the generated stub_consts.rs table.
+// Global and class constant values supplied by the generated reference tables.
 
 // SPL
 var_dump(ArrayIterator::STD_PROP_LIST, ArrayIterator::ARRAY_AS_PROPS);

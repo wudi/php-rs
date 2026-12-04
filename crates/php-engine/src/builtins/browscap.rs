@@ -2,7 +2,6 @@
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 use std::rc::Rc;
@@ -169,4 +168,8 @@ fn get_browser(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("get_browser", get_browser)];
+pub static FUNCS: &[crate::builtins::signatures::Function] =
+    &[php_function!("standard", get_browser(
+        php_param!(user_agent: (null|string) = php_default!(null)),
+        php_param!(return_array: bool = php_default!(false))
+    ) -> (false|array|object))];

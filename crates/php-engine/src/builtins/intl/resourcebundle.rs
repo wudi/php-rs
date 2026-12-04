@@ -490,7 +490,7 @@ fn ctor(
     true
 }
 
-/// The three constructor arguments, already coerced by the stub.
+/// The three constructor arguments, already coerced by native argument preparation.
 fn ctor_args(vm: &Vm, a: &mut CallArgs, base: usize) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
     let sarg = |i: usize| match arg(a, base + i).deref() {
         Zval::Null | Zval::Undef => None,
@@ -805,13 +805,27 @@ pub static RESOURCE_BUNDLE: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("resourcebundle_create", create_fn),
-    ("resourcebundle_get", get),
-    ("resourcebundle_count", count),
-    ("resourcebundle_locales", locales),
-    ("resourcebundle_get_error_code", get_error_code),
-    ("resourcebundle_get_error_message", get_error_message),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "resourcebundle_create" => create_fn(
+        php_param!(locale: (null|string)),
+        php_param!(bundle: (null|string)),
+        php_param!(fallback: bool = php_default!(true))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"ResourceBundle"))] }]),
+    php_function!("intl", "resourcebundle_get" => get(
+        php_param!(bundle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"ResourceBundle"))] }]),
+        php_param!(index: (int|string)),
+        php_param!(fallback: bool = php_default!(true))
+    ) -> [crate::types::TypeDecl { mask: 105, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"ResourceBundle"))] }]),
+    php_function!("intl", "resourcebundle_count" => count(
+        php_param!(bundle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"ResourceBundle"))] }])
+    ) -> int),
+    php_function!("intl", "resourcebundle_locales" => locales(php_param!(bundle: string)) -> (false|array)),
+    php_function!("intl", "resourcebundle_get_error_code" => get_error_code(
+        php_param!(bundle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"ResourceBundle"))] }])
+    ) -> int),
+    php_function!("intl", "resourcebundle_get_error_message" => get_error_message(
+        php_param!(bundle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"ResourceBundle"))] }])
+    ) -> string),
 ];
 
 impl crate::object::NativeData for RbIterData {

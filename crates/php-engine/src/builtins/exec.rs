@@ -10,7 +10,6 @@ use std::os::unix::process::CommandExt;
 
 use super::{arg, has_arg};
 use crate::array::ZArray;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -1242,18 +1241,38 @@ fn pclose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("exec", php_exec),
-    ("system", php_system),
-    ("passthru", php_passthru),
-    ("shell_exec", php_shell_exec),
-    ("escapeshellarg", php_escapeshellarg),
-    ("escapeshellcmd", php_escapeshellcmd),
-    ("proc_nice", php_proc_nice),
-    ("proc_open", proc_open),
-    ("proc_get_status", proc_get_status),
-    ("proc_terminate", proc_terminate),
-    ("proc_close", proc_close),
-    ("popen", popen),
-    ("pclose", pclose),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", "exec" => php_exec(
+        php_param!(command: string),
+        php_param!(&output: none = php_default!(null)),
+        php_param!(&result_code: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("standard", "system" => php_system(
+        php_param!(command: string),
+        php_param!(&result_code: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("standard", "passthru" => php_passthru(
+        php_param!(command: string),
+        php_param!(&result_code: none = php_default!(null))
+    ) -> (null|false)),
+    php_function!("standard", "shell_exec" => php_shell_exec(php_param!(command: string)) -> (null|false|string)),
+    php_function!("standard", "escapeshellarg" => php_escapeshellarg(php_param!(arg: string)) -> string),
+    php_function!("standard", "escapeshellcmd" => php_escapeshellcmd(php_param!(command: string)) -> string),
+    php_function!("standard", "proc_nice" => php_proc_nice(php_param!(priority: int)) -> bool),
+    php_function!("standard", proc_open(
+        php_param!(command: (string|array)),
+        php_param!(descriptor_spec: array),
+        php_param!(&pipes: none),
+        php_param!(cwd: (null|string) = php_default!(null)),
+        php_param!(env_vars: (null|array) = php_default!(null)),
+        php_param!(options: (null|array) = php_default!(null))
+    ) -> none),
+    php_function!("standard", proc_get_status(php_param!(process: none)) -> array),
+    php_function!("standard", proc_terminate(
+        php_param!(process: none),
+        php_param!(signal: int = php_default!(15))
+    ) -> bool),
+    php_function!("standard", proc_close(php_param!(process: none)) -> int),
+    php_function!("standard", popen(php_param!(command: string), php_param!(mode: string)) -> none),
+    php_function!("standard", pclose(php_param!(handle: none)) -> int),
 ];

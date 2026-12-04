@@ -12,7 +12,6 @@ use num_traits::Zero;
 
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -2015,21 +2014,65 @@ pub static NUMBER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("bcadd", bcadd),
-    ("bcsub", bcsub),
-    ("bcmul", bcmul),
-    ("bcdiv", bcdiv),
-    ("bcmod", bcmod),
-    ("bcdivmod", bcdivmod),
-    ("bcpowmod", bcpowmod),
-    ("bcpow", bcpow),
-    ("bcsqrt", bcsqrt),
-    ("bccomp", bccomp),
-    ("bcscale", bcscale),
-    ("bcfloor", bcfloor),
-    ("bcceil", bcceil),
-    ("bcround", bcround),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("bcmath", bcadd(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcsub(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcmul(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcdiv(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcmod(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcdivmod(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> array),
+    php_function!("bcmath", bcpowmod(
+        php_param!(num: string),
+        php_param!(exponent: string),
+        php_param!(modulus: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcpow(
+        php_param!(num: string),
+        php_param!(exponent: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bcsqrt(
+        php_param!(num: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("bcmath", bccomp(
+        php_param!(num1: string),
+        php_param!(num2: string),
+        php_param!(scale: (null|int) = php_default!(null))
+    ) -> int),
+    php_function!("bcmath", bcscale(php_param!(scale: (null|int) = php_default!(null))) -> int),
+    php_function!("bcmath", bcfloor(php_param!(num: string)) -> string),
+    php_function!("bcmath", bcceil(php_param!(num: string)) -> string),
+    php_function!("bcmath", bcround(
+        php_param!(num: string),
+        php_param!(precision: int = php_default!(0)),
+        php_param!(mode: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"RoundingMode"))] }] = ("RoundingMode::HalfAwayFromZero", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"RoundingMode"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"RoundingMode"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"HalfAwayFromZero")))) }))
+    ) -> string),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

@@ -2,7 +2,6 @@
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -273,16 +272,28 @@ pub(crate) fn qp_decode_pub(st: &[u8]) -> Vec<u8> {
     out
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("md5", md5),
-    ("md5_file", md5_file),
-    ("sha1", sha1),
-    ("sha1_file", sha1_file),
-    ("crc32", crc32),
-    ("base64_encode", base64_encode),
-    ("base64_decode", base64_decode_fn),
-    ("quoted_printable_encode", quoted_printable_encode),
-    ("quoted_printable_decode", quoted_printable_decode),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", md5(php_param!(string: string), php_param!(binary: bool = php_default!(false))) -> string),
+    php_function!("standard", md5_file(
+        php_param!(filename: string),
+        php_param!(binary: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", sha1(
+        php_param!(string: string),
+        php_param!(binary: bool = php_default!(false))
+    ) -> string),
+    php_function!("standard", sha1_file(
+        php_param!(filename: string),
+        php_param!(binary: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", crc32(php_param!(string: string)) -> int),
+    php_function!("standard", base64_encode(php_param!(string: string)) -> string),
+    php_function!("standard", "base64_decode" => base64_decode_fn(
+        php_param!(string: string),
+        php_param!(strict: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", quoted_printable_encode(php_param!(string: string)) -> string),
+    php_function!("standard", quoted_printable_decode(php_param!(string: string)) -> string),
 ];
 
 #[cfg(test)]

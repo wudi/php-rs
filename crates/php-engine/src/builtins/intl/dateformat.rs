@@ -9,7 +9,6 @@ use super::icu::{self, U_ZERO_ERROR};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -1749,27 +1748,84 @@ pub static DATE_FORMATTER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("datefmt_create", create_fn),
-    ("datefmt_get_datetype", get_date_type),
-    ("datefmt_get_timetype", get_time_type),
-    ("datefmt_get_calendar", get_calendar),
-    ("datefmt_set_calendar", set_calendar),
-    ("datefmt_get_calendar_object", get_calendar_object),
-    ("datefmt_get_timezone_id", get_timezone_id),
-    ("datefmt_get_timezone", get_timezone),
-    ("datefmt_set_timezone", set_time_zone),
-    ("datefmt_set_pattern", set_pattern),
-    ("datefmt_get_pattern", get_pattern),
-    ("datefmt_get_locale", get_locale),
-    ("datefmt_set_lenient", set_lenient),
-    ("datefmt_is_lenient", is_lenient),
-    ("datefmt_format", format),
-    ("datefmt_format_object", format_object),
-    ("datefmt_parse", parse),
-    ("datefmt_localtime", localtime),
-    ("datefmt_get_error_code", get_error_code),
-    ("datefmt_get_error_message", get_error_message),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "datefmt_create" => create_fn(
+        php_param!(locale: (null|string)),
+        php_param!(dateType: int = ("IntlDateFormatter::FULL", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"IntlDateFormatter"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"IntlDateFormatter"), line: 3, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FULL")))) })),
+        php_param!(timeType: int = ("IntlDateFormatter::FULL", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"IntlDateFormatter"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"IntlDateFormatter"), line: 4, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"FULL")))) })),
+        php_param!(timezone: none = php_default!(null)),
+        php_param!(calendar: [crate::types::TypeDecl { mask: 9, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }] = php_default!(null)),
+        php_param!(pattern: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]; line_end: 8),
+    php_function!("intl", "datefmt_get_datetype" => get_date_type(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "datefmt_get_timetype" => get_time_type(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "datefmt_get_calendar" => get_calendar(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "datefmt_set_calendar" => set_calendar(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(calendar: [crate::types::TypeDecl { mask: 9, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "datefmt_get_calendar_object" => get_calendar_object(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> [crate::types::TypeDecl { mask: 3, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+    php_function!("intl", "datefmt_get_timezone_id" => get_timezone_id(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "datefmt_get_timezone" => get_timezone(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "datefmt_set_timezone" => set_time_zone(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(timezone: none)
+    ) -> bool),
+    php_function!("intl", "datefmt_set_pattern" => set_pattern(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(pattern: string)
+    ) -> bool),
+    php_function!("intl", "datefmt_get_pattern" => get_pattern(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "datefmt_get_locale" => get_locale(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!("type": int = php_constant_default!(ULOC_ACTUAL_LOCALE))
+    ) -> (false|string)),
+    php_function!("intl", "datefmt_set_lenient" => set_lenient(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(lenient: bool)
+    ) -> void),
+    php_function!("intl", "datefmt_is_lenient" => is_lenient(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> bool),
+    php_function!("intl", "datefmt_format" => format(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(datetime: none)
+    ) -> (false|string)),
+    php_function!("intl", "datefmt_format_object" => format_object(
+        php_param!(datetime: none),
+        php_param!(format: none = php_default!(null)),
+        php_param!(locale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "datefmt_parse" => parse(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(string: string),
+        php_param!(&offset: none = php_default!(null))
+    ) -> (false|int|float)),
+    php_function!("intl", "datefmt_localtime" => localtime(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }]),
+        php_param!(string: string),
+        php_param!(&offset: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("intl", "datefmt_get_error_code" => get_error_code(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> int),
+    php_function!("intl", "datefmt_get_error_message" => get_error_message(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlDateFormatter"))] }])
+    ) -> string),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

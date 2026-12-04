@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::{BuiltinFn, FuncRef, acc};
+use crate::func::{FuncRef, acc};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::closure::ClosureData;
@@ -1285,19 +1285,39 @@ fn version_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(b)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("version_compare", version_compare),
-    ("func_get_args", func_get_args),
-    ("func_num_args", func_num_args),
-    ("func_get_arg", func_get_arg),
-    ("function_exists", function_exists),
-    ("is_callable", is_callable),
-    ("call_user_func", call_user_func),
-    ("call_user_func_array", call_user_func_array),
-    ("forward_static_call", forward_static_call),
-    ("forward_static_call_array", forward_static_call_array),
-    ("get_defined_functions", get_defined_functions),
-    ("get_defined_vars", get_defined_vars),
-    ("get_included_files", get_included_files),
-    ("get_required_files", get_included_files),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", version_compare(
+        php_param!(version1: string),
+        php_param!(version2: string),
+        php_param!(operator: (null|string) = php_default!(null))
+    ) -> (bool|int)),
+    php_function!("Core", func_get_args() -> array),
+    php_function!("Core", func_num_args() -> int),
+    php_function!("Core", func_get_arg(php_param!(position: int)) -> mixed),
+    php_function!("Core", function_exists(php_param!(function: string)) -> bool),
+    php_function!("standard", is_callable(
+        php_param!(value: mixed),
+        php_param!(syntax_only: bool = php_default!(false)),
+        php_param!(&callable_name: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", call_user_func(
+        php_param!(callback: callable),
+        php_param!(...args: mixed)
+    ) -> mixed),
+    php_function!("standard", call_user_func_array(
+        php_param!(callback: callable),
+        php_param!(args: array)
+    ) -> mixed),
+    php_function!("standard", forward_static_call(
+        php_param!(callback: callable),
+        php_param!(...args: mixed)
+    ) -> mixed),
+    php_function!("standard", forward_static_call_array(
+        php_param!(callback: callable),
+        php_param!(args: array)
+    ) -> mixed),
+    php_function!("Core", get_defined_functions(php_param!(exclude_disabled: bool = php_default!(true))) -> array),
+    php_function!("Core", get_defined_vars() -> array),
+    php_function!("Core", get_included_files() -> array),
+    php_function!("Core", "get_required_files" => get_included_files() -> array),
 ];

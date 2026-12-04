@@ -21,7 +21,6 @@ pub(crate) use values::{SOAP_FAULT, SOAP_HEADER, SOAP_PARAM, SOAP_VAR};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::builtins::dom::encoding::Encoding;
-use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::{Vm, ops};
 use crate::zval::{ZStr, Zval};
@@ -96,9 +95,33 @@ fn use_soap_error_handler(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(std::mem::replace(&mut vm.ext.soap_error_handler, enable))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("use_soap_error_handler", use_soap_error_handler),
-    ("is_soap_fault", values::is_soap_fault),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("soap", use_soap_error_handler(php_param!(enable: bool = php_default!(true))) -> bool),
+    crate::builtins::signatures::Function {
+        name: "is_soap_fault",
+        module: "soap",
+        handler: values::is_soap_fault,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![crate::func::ParamInfo {
+                name: crate::zval::ZStr::from_slice(b"object"),
+                ty: Some(crate::types::TypeDecl::simple(8447)),
+                by_ref: false,
+                variadic: false,
+                default: None,
+                default_text: None,
+                attrs: vec![],
+                promoted: 0,
+                prefer_ref: false,
+            }],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
 ];
 
 fn version(value: &Zval) -> SoapVersion {

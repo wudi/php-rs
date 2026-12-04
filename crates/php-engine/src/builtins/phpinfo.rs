@@ -34,7 +34,6 @@ use std::ffi::{CStr, c_void};
 use crate::array::Key;
 use crate::builtins::constants::PHP_VERSION;
 use crate::builtins::{arg, has_arg};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -979,8 +978,8 @@ pub fn platform_library_versions() -> Vec<(&'static str, String)> {
         ("lib-fileinfo-libmagic", magic_version()),
         #[cfg(feature = "ext-gd")]
         ("lib-gd", gd_version()),
-        ("lib-gmp", stub_string("GMP_VERSION")),
-        ("lib-iconv", stub_string("ICONV_VERSION")),
+        ("lib-gmp", reference_constant_string("GMP_VERSION")),
+        ("lib-iconv", reference_constant_string("ICONV_VERSION")),
         #[cfg(feature = "ext-libxml")]
         ("lib-libxml", unsafe {
             CStr::from_ptr(crate::builtins::xml::php_xml_shim_libxml_dotted_version())
@@ -1051,7 +1050,7 @@ pub fn platform_library_versions() -> Vec<(&'static str, String)> {
     libraries
 }
 
-fn stub_string(name: &str) -> String {
+fn reference_constant_string(name: &str) -> String {
     use crate::builtins::stub_consts::{ConstVal, GLOBAL_CONSTANTS};
     GLOBAL_CONSTANTS
         .iter()
@@ -2618,7 +2617,10 @@ fn openssl_default_cert_area() -> *const libc::c_char {
     unsafe { X509_get_default_cert_area() }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("phpinfo", phpinfo), ("phpcredits", phpcredits)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", phpinfo(php_param!(flags: int = php_constant_default!(INFO_ALL))) -> true),
+    php_function!("standard", phpcredits(php_param!(flags: int = php_constant_default!(CREDITS_ALL))) -> true),
+];
 
 #[cfg(test)]
 mod tests {

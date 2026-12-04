@@ -146,8 +146,9 @@ pub fn zpp_failed(vm: &mut crate::vm::Vm, func: &crate::func::Func) {
                     | b"intl_get_error_message"
                     | b"intl_error_name"
                     | b"intl_is_failure"
-            ) && crate::builtins::stubs::module_name(func.name.to_ascii_lowercase().as_bytes())
-                == Some("intl")
+            ) && crate::builtins::declarations::module_name(
+                func.name.to_ascii_lowercase().as_bytes(),
+            ) == Some("intl")
         }
     };
     if in_intl {
@@ -241,9 +242,8 @@ pub fn check_status(vm: &mut crate::vm::Vm, code: UErrorCode, msg: &str) -> bool
 /// `intl_error_name` set (common_error.c).
 pub mod common;
 
-/// Register the classes whose native state this module owns. Everything else
-/// (constants, the function table, the stubs) is already wired by the generic
-/// stub machinery.
+/// Install the native class state for Intl. The registry supplies Intl
+/// declarations and function handlers.
 pub fn register(vm: &mut crate::vm::Vm) {
     classes::register(vm);
 }
@@ -309,11 +309,9 @@ pub fn debug_props(o: &ZObj) -> Option<ZArray> {
     None
 }
 
-/// `get_extension_funcs("intl")`: every procedural function the module
-/// registers. The stub file declares them grouped by sub-extension, and
-/// `ext_functions` lists them in that order.
+/// Intl procedural handlers grouped by their registration tables.
 pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
-    let tables: &[&[(&str, crate::func::BuiltinFn)]] = &[
+    let tables: &[&[crate::builtins::signatures::Function]] = &[
         FUNCS,
         locale::FUNCS,
         collator::FUNCS,
@@ -328,5 +326,8 @@ pub fn all_funcs() -> Vec<(&'static str, crate::func::BuiltinFn)> {
         transliterator::FUNCS,
         resourcebundle::FUNCS,
     ];
-    tables.iter().flat_map(|t| t.iter().copied()).collect()
+    tables
+        .iter()
+        .flat_map(|t| t.iter().map(|f| (f.name, f.handler)))
+        .collect()
 }

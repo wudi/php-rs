@@ -2,7 +2,6 @@
 
 use super::arg;
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -151,7 +150,7 @@ fn convert_uudecode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("convert_uuencode", convert_uuencode),
-    ("convert_uudecode", convert_uudecode),
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("standard", convert_uuencode(php_param!(string: string)) -> string),
+    php_function!("standard", convert_uudecode(php_param!(string: string)) -> (string|false)),
 ];

@@ -1,8 +1,8 @@
 //! Static extension definitions shared by registration and introspection.
 //!
 //! This is the reference build's module registry, including extensions whose
-//! native implementation is still partial. Declaration ownership stays in the
-//! generated stub metadata; having a stub is not what makes a module loaded.
+//! native implementation is still partial. Registrations record the owning
+//! PHP extension alongside the native handler and signature.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +10,7 @@
 use crate::args::Arguments as CallArgs;
 use std::sync::{Arc, LazyLock, Weak};
 
+use super::signatures;
 use crate::extension::{
     ClassDefinition, ConstantDefinition, FunctionDefinition, IniDefinition, IniStage,
 };
@@ -122,6 +123,7 @@ pub struct ExtensionDefinition {
     pub(crate) native: Option<&'static crate::extension::native::NativeModule>,
     pub name: &'static str,
     pub function_tables: &'static [FunctionTable],
+    rust_functions: &'static [&'static [signatures::Function]],
     pub function_definitions: &'static [FunctionDefinition],
     pub constants: &'static [ConstantDefinition],
     pub classes: &'static [ClassDefinition],
@@ -163,6 +165,7 @@ impl ExtensionDefinition {
             module_number,
             module_number_explicit: false,
             function_tables: &[],
+            rust_functions: &[],
             function_definitions: &[],
             constants: &[],
             classes: &[],
@@ -187,6 +190,14 @@ impl ExtensionDefinition {
 
     pub const fn with_tables(mut self, tables: &'static [FunctionTable]) -> Self {
         self.function_tables = tables;
+        self
+    }
+
+    const fn with_rust_functions(
+        mut self,
+        functions: &'static [&'static [signatures::Function]],
+    ) -> Self {
+        self.rust_functions = functions;
         self
     }
 
@@ -293,7 +304,7 @@ fn zip_version() -> &'static str {
 pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("Core")
         .with_install(0, install_core)
-        .with_tables(&[
+        .with_rust_functions(&[
             super::funcs::FUNCS,
             super::classobj::FUNCS,
             super::errfuncs::FUNCS,
@@ -304,59 +315,60 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
         ]),
     ExtensionDefinition::builtin("date")
         .with_install(1, super::datetime::register)
-        .with_tables(&[super::datetime::FUNCS]),
+        .with_rust_functions(&[super::datetime::FUNCS]),
     ExtensionDefinition::builtin("lexbor"),
     #[cfg(feature = "ext-openssl")]
     ExtensionDefinition::builtin("openssl")
         .with_install(11, super::openssl::register)
-        .with_tables(&[super::openssl::FUNCS]),
+        .with_rust_functions(&[super::openssl::FUNCS]),
     ExtensionDefinition::builtin("pcre")
         .with_install(3, super::pcre::register)
-        .with_tables(&[super::pcre::FUNCS]),
+        .with_rust_functions(&[super::pcre::FUNCS]),
     #[cfg(feature = "ext-sqlite3")]
-    ExtensionDefinition::builtin("sqlite3").with_tables(&[super::sqlite3::FUNCS]),
+    ExtensionDefinition::builtin("sqlite3").with_rust_functions(&[super::sqlite3::FUNCS]),
     #[cfg(feature = "ext-zlib")]
     ExtensionDefinition::builtin("zlib")
         .with_install(5, super::zlib::register)
-        .with_tables(&[super::zlib::FUNCS]),
-    ExtensionDefinition::builtin("bcmath").with_tables(&[super::bcmath::FUNCS]),
+        .with_rust_functions(&[super::zlib::FUNCS]),
+    ExtensionDefinition::builtin("bcmath").with_rust_functions(&[super::bcmath::FUNCS]),
     #[cfg(feature = "ext-bz2")]
-    ExtensionDefinition::builtin("bz2").with_tables(&[super::bz2::FUNCS]),
-    ExtensionDefinition::builtin("calendar").with_tables(&[super::calendar::FUNCS]),
-    ExtensionDefinition::builtin("ctype"),
+    ExtensionDefinition::builtin("bz2").with_rust_functions(&[super::bz2::FUNCS]),
+    ExtensionDefinition::builtin("calendar").with_rust_functions(&[super::calendar::FUNCS]),
+    ExtensionDefinition::builtin("ctype").with_rust_functions(&[super::locale::CTYPE_FUNCTIONS]),
     #[cfg(feature = "ext-curl")]
-    ExtensionDefinition::builtin("curl").with_tables(&[super::curl::FUNCS]),
+    ExtensionDefinition::builtin("curl").with_rust_functions(&[super::curl::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("dba").with_tables(&[super::dba::FUNCS]),
+    ExtensionDefinition::builtin("dba").with_rust_functions(&[super::dba::FUNCS]),
     ExtensionDefinition::builtin("uri"),
-    ExtensionDefinition::builtin("json").with_tables(&[super::json::FUNCS]),
+    ExtensionDefinition::builtin("json").with_rust_functions(&[super::json::RUST_FUNCTIONS]),
     #[cfg(feature = "ext-mbstring")]
     ExtensionDefinition::builtin("mbstring")
         .with_install(4, super::mbregex::register)
-        .with_tables(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
+        .with_rust_functions(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
     ExtensionDefinition::builtin("SPL"),
     #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("FFI").with_request_hooks(Some(super::ffi::rinit), None),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("fileinfo").with_tables(&[super::fileinfo::FUNCS]),
-    ExtensionDefinition::builtin("filter").with_tables(&[super::filter::FUNCS]),
+    ExtensionDefinition::builtin("fileinfo").with_rust_functions(&[super::fileinfo::FUNCS]),
+    ExtensionDefinition::builtin("filter").with_rust_functions(&[super::filter::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("ftp")
         .with_install(19, super::ftp::register)
-        .with_tables(&[super::ftp::FUNCS]),
+        .with_rust_functions(&[super::ftp::FUNCS]),
     #[cfg(feature = "ext-gd")]
     ExtensionDefinition::builtin("gd")
         .with_install(13, super::gd::register)
-        .with_tables(&[super::gd::FUNCS]),
+        .with_rust_functions(&[super::gd::FUNCS]),
     #[cfg(feature = "ext-gettext")]
-    ExtensionDefinition::builtin("gettext").with_tables(&[super::gettext::FUNCS]),
-    ExtensionDefinition::builtin("gmp").with_tables(&[super::gmp::FUNCS]),
-    ExtensionDefinition::builtin("hash").with_tables(&[super::hash::FUNCS, super::hashext::FUNCS]),
-    ExtensionDefinition::builtin("iconv").with_tables(&[super::iconv::FUNCS]),
+    ExtensionDefinition::builtin("gettext").with_rust_functions(&[super::gettext::FUNCS]),
+    ExtensionDefinition::builtin("gmp").with_rust_functions(&[super::gmp::FUNCS]),
+    ExtensionDefinition::builtin("hash")
+        .with_rust_functions(&[super::hash::FUNCS, super::hashext::FUNCS]),
+    ExtensionDefinition::builtin("iconv").with_rust_functions(&[super::iconv::FUNCS]),
     #[cfg(feature = "ext-intl")]
     ExtensionDefinition::builtin("intl")
         .with_install(16, super::intl::register)
-        .with_tables(&[
+        .with_rust_functions(&[
             super::intl::FUNCS,
             super::intl::locale::FUNCS,
             super::intl::collator::FUNCS,
@@ -375,17 +387,20 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("session")
         .with_request_hooks(Some(super::session::rinit), Some(super::session::rshutdown))
         .with_install(6, super::session::register)
-        .with_tables(&[super::session::FUNCS]),
+        .with_rust_functions(&[super::session::FUNCS]),
     #[cfg(feature = "ext-ldap")]
-    ExtensionDefinition::builtin("ldap").with_tables(&[super::ldap::FUNCS]),
+    ExtensionDefinition::builtin("ldap").with_rust_functions(&[super::ldap::FUNCS]),
     ExtensionDefinition::builtin("standard")
         .with_install(2, super::streams::register_stdio)
-        .with_tables(&[
+        .with_rust_functions(&[
+            super::string::RUST_FUNCTIONS,
+            super::array::RUST_FUNCTIONS,
+            super::highlight::RUST_FUNCTIONS,
+            super::phonetic::RUST_FUNCTIONS,
+            super::uuencode::RUST_FUNCTIONS,
+            super::iptc::RUST_FUNCTIONS,
             super::string::FUNCS,
-            super::highlight::FUNCS,
             super::crypt::FUNCS,
-            super::phonetic::FUNCS,
-            super::uuencode::FUNCS,
             super::pack::FUNCS,
             super::scanf::FUNCS,
             super::html::FUNCS,
@@ -408,26 +423,25 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
             super::fs::FUNCS,
             super::http::FUNCS,
             super::password::FUNCS,
-            super::iptc::FUNCS,
         ]),
     #[cfg(feature = "ext-libxml")]
     ExtensionDefinition::builtin("libxml")
-        .with_tables(&[super::dom::libxml::FUNCS])
+        .with_rust_functions(&[super::dom::libxml::FUNCS])
         .with_install(8, super::dom::libxml::register)
         .with_request_hooks(None, Some(super::dom::libxml::rshutdown))
         .with_post_shutdown(super::dom::libxml::post_deactivate),
     #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
     ExtensionDefinition::builtin("mysqlnd").with_version(super::mysqli::mysqlnd_version),
     #[cfg(feature = "ext-mysqli")]
-    ExtensionDefinition::builtin("mysqli").with_tables(&[super::mysqli::FUNCS]),
+    ExtensionDefinition::builtin("mysqli").with_rust_functions(&[super::mysqli::FUNCS]),
     #[cfg(feature = "ext-odbc")]
-    ExtensionDefinition::builtin("odbc").with_tables(&[super::odbc::FUNCS]),
+    ExtensionDefinition::builtin("odbc").with_rust_functions(&[super::odbc::FUNCS]),
     ExtensionDefinition::builtin("Zend OPcache").with_zend_extension(),
     #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("pcntl")
         .with_request_hooks(None, Some(super::pcntl::rshutdown))
-        .with_tables(&[super::pcntl::FUNCS]),
-    ExtensionDefinition::builtin("PDO").with_tables(&[super::pdo::FUNCS]),
+        .with_rust_functions(&[super::pcntl::FUNCS]),
+    ExtensionDefinition::builtin("PDO").with_rust_functions(&[super::pdo::FUNCS]),
     #[cfg(feature = "ext-pdo-dblib")]
     ExtensionDefinition::builtin("pdo_dblib"),
     #[cfg(feature = "ext-pdo-mysql")]
@@ -439,63 +453,63 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     #[cfg(feature = "ext-pdo-sqlite")]
     ExtensionDefinition::builtin("pdo_sqlite"),
     #[cfg(feature = "ext-pgsql")]
-    ExtensionDefinition::builtin("pgsql").with_tables(&[super::pgsql::FUNCS]),
+    ExtensionDefinition::builtin("pgsql").with_rust_functions(&[super::pgsql::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("Phar")
         .with_install(17, super::phar::register)
-        .with_tables(&[super::phar::objects::FUNCS]),
+        .with_rust_functions(&[super::phar::objects::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("posix").with_tables(&[super::posix::FUNCS]),
-    ExtensionDefinition::builtin("random").with_tables(&[super::random::FUNCS]),
+    ExtensionDefinition::builtin("posix").with_rust_functions(&[super::posix::FUNCS]),
+    ExtensionDefinition::builtin("random").with_rust_functions(&[super::random::FUNCS]),
     #[cfg(feature = "ext-readline")]
-    ExtensionDefinition::builtin("readline").with_tables(&[super::readline::FUNCS]),
+    ExtensionDefinition::builtin("readline").with_rust_functions(&[super::readline::FUNCS]),
     ExtensionDefinition::builtin("Reflection"),
     ExtensionDefinition::builtin("exif")
         .with_install(7, super::exif::register)
-        .with_tables(&[super::exif::FUNCS]),
+        .with_rust_functions(&[super::exif::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("shmop").with_tables(&[super::shmop::FUNCS]),
+    ExtensionDefinition::builtin("shmop").with_rust_functions(&[super::shmop::FUNCS]),
     #[cfg(feature = "ext-simplexml")]
-    ExtensionDefinition::builtin("SimpleXML").with_tables(&[super::simplexml::FUNCS]),
+    ExtensionDefinition::builtin("SimpleXML").with_rust_functions(&[super::simplexml::FUNCS]),
     #[cfg(feature = "ext-snmp")]
-    ExtensionDefinition::builtin("snmp").with_tables(&[super::snmp::FUNCS]),
+    ExtensionDefinition::builtin("snmp").with_rust_functions(&[super::snmp::FUNCS]),
     #[cfg(not(feature = "ext-snmp"))]
     ExtensionDefinition::builtin("snmp"),
     #[cfg(feature = "ext-soap")]
-    ExtensionDefinition::builtin("soap").with_tables(&[super::soap::FUNCS]),
+    ExtensionDefinition::builtin("soap").with_rust_functions(&[super::soap::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("sockets")
-        .with_tables(&[super::sockets::FUNCS, super::sockext::FUNCS]),
+        .with_rust_functions(&[super::sockets::FUNCS, super::sockext::FUNCS]),
     #[cfg(feature = "ext-sodium")]
     ExtensionDefinition::builtin("sodium")
         .with_install(12, super::sodium::register)
-        .with_tables(&[super::sodium::FUNCS]),
+        .with_rust_functions(&[super::sodium::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sysvmsg").with_tables(&[super::sysvmsg::FUNCS]),
+    ExtensionDefinition::builtin("sysvmsg").with_rust_functions(&[super::sysvmsg::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sysvsem").with_tables(&[super::sysvsem::FUNCS]),
+    ExtensionDefinition::builtin("sysvsem").with_rust_functions(&[super::sysvsem::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
-    ExtensionDefinition::builtin("sysvshm").with_tables(&[super::sysvshm::FUNCS]),
+    ExtensionDefinition::builtin("sysvshm").with_rust_functions(&[super::sysvshm::FUNCS]),
     #[cfg(feature = "ext-tidy")]
-    ExtensionDefinition::builtin("tidy").with_tables(&[super::tidy::FUNCS]),
-    ExtensionDefinition::builtin("tokenizer").with_tables(&[super::tokenizer::FUNCS]),
+    ExtensionDefinition::builtin("tidy").with_rust_functions(&[super::tidy::FUNCS]),
+    ExtensionDefinition::builtin("tokenizer").with_rust_functions(&[super::tokenizer::FUNCS]),
     #[cfg(feature = "ext-dom")]
     ExtensionDefinition::builtin("dom")
-        .with_tables(&[super::dom::FUNCS])
+        .with_rust_functions(&[super::dom::FUNCS])
         .with_version(dom_version),
     #[cfg(feature = "ext-xml")]
-    ExtensionDefinition::builtin("xml").with_tables(&[super::xml::FUNCS]),
+    ExtensionDefinition::builtin("xml").with_rust_functions(&[super::xml::FUNCS]),
     #[cfg(feature = "ext-xmlreader")]
     ExtensionDefinition::builtin("xmlreader")
         .with_install(9, super::xmlreader::register)
-        .with_tables(&[super::xmlreader::FUNCS]),
+        .with_rust_functions(&[super::xmlreader::FUNCS]),
     #[cfg(feature = "ext-xmlwriter")]
-    ExtensionDefinition::builtin("xmlwriter").with_tables(&[super::xmlwriter::FUNCS]),
+    ExtensionDefinition::builtin("xmlwriter").with_rust_functions(&[super::xmlwriter::FUNCS]),
     #[cfg(feature = "ext-xsl")]
     ExtensionDefinition::builtin("xsl").with_install(18, super::xsl::register),
     #[cfg(feature = "ext-zip")]
     ExtensionDefinition::builtin("zip")
-        .with_tables(&[super::zip::FUNCS])
+        .with_rust_functions(&[super::zip::FUNCS])
         .with_version(zip_version),
     #[cfg(feature = "ext-parallel")]
     super::parallel::DEFINITION,
@@ -558,9 +572,27 @@ fn install_core(vm: &mut Vm) {
     super::constants::register(vm);
 }
 
-const CORE_FUNCTIONS: FunctionTable = &[
-    ("exit", super::errfuncs::exit_fn),
-    ("die", super::errfuncs::exit_fn),
+static CORE_FUNCTIONS: &[crate::builtins::signatures::Function] = &[
+    crate::builtins::signatures::Function {
+        name: "exit",
+        module: "Core",
+        handler: super::errfuncs::exit_fn,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![php_param!(status: (string|int) = php_default!(0))],
+            return_type: php_type!(never),
+            ..Default::default()
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "die",
+        module: "Core",
+        handler: super::errfuncs::exit_fn,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![php_param!(status: (string|int) = php_default!(0))],
+            return_type: php_type!(never),
+            ..Default::default()
+        }),
+    },
 ];
 
 #[derive(Clone, Copy)]
@@ -569,6 +601,7 @@ pub struct NativeFunction {
     pub module: &'static str,
     pub handler: BuiltinFn,
     pub declaration: Option<&'static str>,
+    signature: Option<fn() -> signatures::Signature>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -828,6 +861,7 @@ impl ExtensionRegistry {
                                 module: module.name,
                                 handler,
                                 declaration: None,
+                                signature: None,
                             },
                         )?;
                     }
@@ -847,6 +881,7 @@ impl ExtensionRegistry {
                             module: module.name,
                             handler: definition.handler,
                             declaration: Some(definition.declaration),
+                            signature: None,
                         },
                     )?;
                 }
@@ -867,8 +902,8 @@ impl ExtensionRegistry {
                 let key = class.name.to_ascii_lowercase().into_bytes();
                 // Engine-native handlers still recognize several reserved class
                 // identities by name. Custom classes use their own namespace.
-                let builtin = super::stubs::class_stub(&key).is_some()
-                    || super::stubs::class_alias(&key).is_some()
+                let builtin = super::declarations::builtin_class_kind(&key).is_some()
+                    || super::declarations::class_alias(&key).is_some()
                     || reference_class_owner(&key).is_some();
                 if builtin
                     || custom_classes
@@ -896,7 +931,7 @@ impl ExtensionRegistry {
                     return Err(RegistryError::DuplicateConstant(name));
                 }
                 let key = crate::extension::declarations::constant_key(name.as_bytes());
-                let builtin = super::stubs::const_module(&key).is_some_and(|owner| {
+                let builtin = super::declarations::const_module(&key).is_some_and(|owner| {
                     find(owner).is_some_and(|index| definitions[index].builtin)
                 });
                 if builtin || custom_constants.insert(key, module.name).is_some() {
@@ -1052,7 +1087,7 @@ impl ExtensionRegistry {
         self.find(name).is_some_and(|module| module.builtin)
     }
 
-    /// Native stub metadata is available only for an enabled builtin module.
+    /// Check whether the declaration belongs to an enabled builtin module.
     pub fn symbol_available(&self, name: &[u8]) -> bool {
         #[cfg(target_os = "wasi")]
         if [b"fiber".as_slice(), b"fibererror", b"reflectionfiber"]
@@ -1065,7 +1100,7 @@ impl ExtensionRegistry {
             return true;
         }
         let lowercase = name.to_ascii_lowercase();
-        let owner = super::stubs::module_name(&lowercase)
+        let owner = super::declarations::module_name(&lowercase)
             .or_else(|| reference_class_owner(&lowercase))
             .unwrap_or("Core");
         self.builtin_enabled(owner.as_bytes())
@@ -1089,7 +1124,7 @@ impl ExtensionRegistry {
         self.custom_classes
             .get(lowercase)
             .map(|(owner, _, _)| *owner)
-            .or_else(|| super::stubs::module_name(lowercase))
+            .or_else(|| super::declarations::module_name(lowercase))
             .or_else(|| reference_class_owner(lowercase))
     }
 
@@ -1118,7 +1153,7 @@ impl ExtensionRegistry {
     pub fn constant_available(&self, name: &[u8]) -> bool {
         self.all_builtins
             || self.builtin_enabled(
-                super::stubs::const_module(name)
+                super::declarations::const_module(name)
                     .unwrap_or("Core")
                     .as_bytes(),
             )
@@ -1162,19 +1197,19 @@ impl ExtensionRegistry {
     }
     pub fn constant_owner(&self, name: &[u8]) -> Option<&'static str> {
         if self.custom_constants.is_empty() {
-            return super::stubs::const_module(name);
+            return super::declarations::const_module(name);
         }
         self.custom_constants
             .get(&crate::extension::declarations::constant_key(name))
             .copied()
-            .or_else(|| super::stubs::const_module(name))
+            .or_else(|| super::declarations::const_module(name))
     }
     pub fn constant_names(&self, module: &str) -> Vec<&'static str> {
         let Some(definition) = self.find(module.as_bytes()) else {
             return Vec::new();
         };
         if definition.builtin {
-            super::stubs::const_order()
+            super::declarations::const_order()
                 .iter()
                 .filter(|(_, owner)| *owner == definition.name)
                 .map(|(name, _)| *name)
@@ -1188,6 +1223,20 @@ impl ExtensionRegistry {
         }
     }
     pub fn function_declaration(&self, name: &[u8]) -> Option<FunctionDefinition> {
+        let function = self.registered_function(name)?;
+        Some(FunctionDefinition {
+            name: function.name,
+            declaration: function.declaration?,
+            handler: function.handler,
+        })
+    }
+
+    pub(super) fn materialize_rust_function(&self, name: &[u8]) -> Option<crate::func::FuncRef> {
+        let function = self.registered_function(name)?;
+        Some((function.signature?)().materialize(function.name.as_bytes(), function.handler))
+    }
+
+    fn registered_function(&self, name: &[u8]) -> Option<&NativeFunction> {
         let lowercase;
         let name = if name.iter().any(u8::is_ascii_uppercase) {
             lowercase = name.to_ascii_lowercase();
@@ -1195,14 +1244,8 @@ impl ExtensionRegistry {
         } else {
             name
         };
-        let function = self
-            .functions
-            .get(*self.function_index.get(std::str::from_utf8(name).ok()?)?)?;
-        Some(FunctionDefinition {
-            name: function.name,
-            declaration: function.declaration?,
-            handler: function.handler,
-        })
+        self.functions
+            .get(*self.function_index.get(std::str::from_utf8(name).ok()?)?)
     }
 
     pub(crate) fn is_custom_function(&self, name: &[u8]) -> bool {
@@ -1618,16 +1661,24 @@ fn add_function(
     if name.is_empty()
         || name.starts_with('\\')
         || name.as_bytes().contains(&0)
-        || (function.declaration.is_none() && name.bytes().any(|b| b.is_ascii_uppercase()))
+        || (function.declaration.is_none()
+            && function.signature.is_none()
+            && name.bytes().any(|b| b.is_ascii_uppercase()))
     {
         return Err(RegistryError::InvalidFunctionName(name));
     }
     let key = name.to_ascii_lowercase();
     if let Some(&previous) = names.get(&key) {
         let previous = &functions[previous];
+        let same_signature = match (previous.signature, function.signature) {
+            (None, None) => true,
+            (Some(left), Some(right)) => std::ptr::fn_addr_eq(left, right),
+            _ => false,
+        };
         if previous.module != function.module
             || !std::ptr::fn_addr_eq(previous.handler, function.handler)
             || previous.declaration != function.declaration
+            || !same_signature
         {
             return Err(RegistryError::DuplicateFunction(name));
         }
@@ -1646,49 +1697,27 @@ fn builtin_functions() -> Result<&'static [NativeFunction], RegistryError> {
         let mut functions = Vec::new();
         let mut names = std::collections::HashMap::new();
         for module in DEFINITIONS {
-            for table in module.function_tables {
-                for &(name, handler) in *table {
-                    let owner = if let Some(owner) = super::stubs::module_name(name.as_bytes()) {
-                        let Some(definition) = DEFINITIONS.iter().find(|definition| {
-                            same_name(definition.name.as_bytes(), owner.as_bytes())
-                        }) else {
-                            // A shared implementation table must not reattribute
-                            // a compiled-out provider's functions to its neighbour.
-                            continue;
-                        };
-                        definition.name
-                    } else {
-                        module.name
-                    };
+            for table in module.rust_functions {
+                for function in *table {
+                    if !DEFINITIONS
+                        .iter()
+                        .any(|definition| definition.name == function.module)
+                    {
+                        continue;
+                    }
                     add_function(
                         &mut functions,
                         &mut names,
                         NativeFunction {
-                            name,
-                            module: owner,
-                            handler,
+                            name: function.name,
+                            module: function.module,
+                            handler: function.handler,
                             declaration: None,
+                            signature: function.signature,
                         },
                     )?;
                 }
             }
-        }
-        // `socket_set_timeout` is a ZEND_RAW_FENTRY alias of `stream_set_timeout`
-        // (basic_functions.stub.php). The stub's deprecation is keyed by the
-        // called name, so both names share one handler.
-        if let Some(&idx) = names.get("stream_set_timeout") {
-            let handler = functions[idx].handler;
-            let module = functions[idx].module;
-            add_function(
-                &mut functions,
-                &mut names,
-                NativeFunction {
-                    name: "socket_set_timeout",
-                    module,
-                    handler,
-                    declaration: None,
-                },
-            )?;
         }
         Ok(functions)
     });

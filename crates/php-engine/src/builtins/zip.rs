@@ -14,7 +14,6 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, this_obj};
 use crate::array::{ArraySnapshot, Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::resource::{ResourceKind, StreamData, make_resource};
 use crate::vm::Vm;
@@ -654,7 +653,7 @@ pub fn object_properties(vm: &mut Vm, o: &ZObj, _for_debug: bool) -> Option<ZArr
     }
     for (k, v) in vm.object_std_props(o, _for_debug).iter() {
         if v.is_undef() {
-            // the stub's @readonly typed props are never backed
+            // the typed `@readonly` properties are never backed
             continue;
         }
         a.set(k.clone(), v.clone());
@@ -3145,20 +3144,40 @@ fn zip_entry_compressionmethod_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zip_entry_info(vm, args, 3)
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("zip_open", zip_open_fn),
-    ("zip_close", zip_close_fn),
-    ("zip_read", zip_read_fn),
-    ("zip_entry_open", zip_entry_open_fn),
-    ("zip_entry_close", zip_entry_close_fn),
-    ("zip_entry_read", zip_entry_read_fn),
-    ("zip_entry_name", zip_entry_name_fn),
-    ("zip_entry_compressedsize", zip_entry_compressedsize_fn),
-    ("zip_entry_filesize", zip_entry_filesize_fn),
-    (
-        "zip_entry_compressionmethod",
-        zip_entry_compressionmethod_fn,
-    ),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("zip", "zip_open" => zip_open_fn(
+        php_param!(filename: string)
+    ) -> none; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::open() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_close" => zip_close_fn(
+        php_param!(zip: none)
+    ) -> void; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::close() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_read" => zip_read_fn(
+        php_param!(zip: none)
+    ) -> none; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::statIndex() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_open" => zip_entry_open_fn(
+        php_param!(zip_dp: none),
+        php_param!(zip_entry: none),
+        php_param!(mode: string = ("'rb'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"rb")))))
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_close" => zip_entry_close_fn(
+        php_param!(zip_entry: none)
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_read" => zip_entry_read_fn(
+        php_param!(zip_entry: none),
+        php_param!(len: int = php_default!(1024))
+    ) -> (false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::getFromIndex() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_name" => zip_entry_name_fn(
+        php_param!(zip_entry: none)
+    ) -> (false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::statIndex() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_compressedsize" => zip_entry_compressedsize_fn(
+        php_param!(zip_entry: none)
+    ) -> (false|int); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::statIndex() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_filesize" => zip_entry_filesize_fn(
+        php_param!(zip_entry: none)
+    ) -> (false|int); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::statIndex() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("zip", "zip_entry_compressionmethod" => zip_entry_compressionmethod_fn(
+        php_param!(zip_entry: none)
+    ) -> (false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use ZipArchive::statIndex() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
 ];
 
 /// `phpversion("zip")` / `ReflectionExtension::getVersion()`.

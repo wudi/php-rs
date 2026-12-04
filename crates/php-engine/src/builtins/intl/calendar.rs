@@ -13,7 +13,6 @@ use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_cod
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::builtins::{BuiltinClass, arg, has_arg};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
@@ -1508,8 +1507,8 @@ fn greg_body(vm: &mut Vm, a: &mut CallArgs, o: &ZObj) -> bool {
     true
 }
 
-/// The `Z_PARAM_*` type check a stub does not describe (the gregorian
-/// constructor's params are untyped in the stub).
+/// Apply the Gregorian constructor's `Z_PARAM_*` checks to its untyped
+/// parameters.
 fn coerce_manual(vm: &mut Vm, a: &CallArgs, i: usize, m: u32) -> Option<Zval> {
     let v = arg(a, i);
     let func = vm.frames.last()?.func.clone();
@@ -1822,77 +1821,197 @@ pub static GREGORIAN_CALENDAR: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("intlcal_create_instance", create_instance),
-    (
-        "intlcal_get_keyword_values_for_locale",
-        get_keyword_values_for_locale,
-    ),
-    ("intlcal_get_now", get_now),
-    ("intlcal_get_available_locales", get_available_locales),
-    ("intlcal_get", get),
-    ("intlcal_get_time", get_time),
-    ("intlcal_set_time", set_time),
-    ("intlcal_add", add),
-    ("intlcal_set_time_zone", set_time_zone),
-    ("intlcal_after", after),
-    ("intlcal_before", before),
-    ("intlcal_set", set),
-    ("intlcal_roll", roll),
-    ("intlcal_clear", clear),
-    ("intlcal_field_difference", field_difference),
-    ("intlcal_get_actual_maximum", get_actual_maximum),
-    ("intlcal_get_actual_minimum", get_actual_minimum),
-    ("intlcal_get_day_of_week_type", get_day_of_week_type),
-    ("intlcal_get_first_day_of_week", get_first_day_of_week),
-    ("intlcal_get_least_maximum", get_least_maximum),
-    ("intlcal_get_greatest_minimum", get_greatest_minimum),
-    ("intlcal_get_locale", get_locale),
-    ("intlcal_get_maximum", get_maximum),
-    (
-        "intlcal_get_minimal_days_in_first_week",
-        get_minimal_days_in_first_week,
-    ),
-    (
-        "intlcal_set_minimal_days_in_first_week",
-        set_minimal_days_in_first_week,
-    ),
-    ("intlcal_get_minimum", get_minimum),
-    ("intlcal_get_time_zone", get_time_zone),
-    ("intlcal_get_type", get_type),
-    ("intlcal_get_weekend_transition", get_weekend_transition),
-    ("intlcal_in_daylight_time", in_daylight_time),
-    ("intlcal_is_lenient", is_lenient),
-    ("intlcal_is_set", is_set),
-    ("intlcal_is_equivalent_to", is_equivalent_to),
-    ("intlcal_is_weekend", is_weekend),
-    ("intlcal_set_first_day_of_week", set_first_day_of_week),
-    ("intlcal_set_lenient", set_lenient),
-    (
-        "intlcal_get_repeated_wall_time_option",
-        get_repeated_wall_time_option,
-    ),
-    ("intlcal_equals", equals),
-    (
-        "intlcal_get_skipped_wall_time_option",
-        get_skipped_wall_time_option,
-    ),
-    (
-        "intlcal_set_repeated_wall_time_option",
-        set_repeated_wall_time_option,
-    ),
-    (
-        "intlcal_set_skipped_wall_time_option",
-        set_skipped_wall_time_option,
-    ),
-    ("intlcal_from_date_time", from_date_time),
-    ("intlcal_to_date_time", to_date_time),
-    ("intlcal_get_error_code", get_error_code),
-    ("intlcal_get_error_message", get_error_message),
-    ("intlgregcal_create_instance", greg_create_instance),
-    ("intlgregcal_set_gregorian_change", set_gregorian_change),
-    ("intlgregcal_get_gregorian_change", get_gregorian_change),
-    ("intlgregcal_is_leap_year", is_leap_year),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "intlcal_create_instance" => create_instance(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 33, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone")), crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }] = php_default!(null)),
+        php_param!(locale: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+    php_function!("intl", "intlcal_get_keyword_values_for_locale" => get_keyword_values_for_locale(
+        php_param!(keyword: string),
+        php_param!(locale: string),
+        php_param!(onlyCommon: bool)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlIterator"))] }]),
+    php_function!("intl", "intlcal_get_now" => get_now() -> float),
+    php_function!("intl", "intlcal_get_available_locales" => get_available_locales() -> array),
+    php_function!("intl", "intlcal_get" => get(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_time" => get_time(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> (false|float)),
+    php_function!("intl", "intlcal_set_time" => set_time(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(timestamp: float)
+    ) -> bool),
+    php_function!("intl", "intlcal_add" => add(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int),
+        php_param!(value: int)
+    ) -> bool),
+    php_function!("intl", "intlcal_set_time_zone" => set_time_zone(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(timezone: [crate::types::TypeDecl { mask: 33, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone")), crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_after" => after(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(other: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_before" => before(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(other: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_set" => set(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(year: int),
+        php_param!(month: int),
+        php_param!(dayOfMonth: int = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(hour: int = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(minute: int = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(second: int = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> true; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use IntlCalendar::set(), IntlCalendar::setDate(), or IntlCalendar::setDateTime() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("intl", "intlcal_roll" => roll(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("intl", "intlcal_clear" => clear(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: (null|int) = php_default!(null))
+    ) -> true),
+    php_function!("intl", "intlcal_field_difference" => field_difference(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(timestamp: float),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_actual_maximum" => get_actual_maximum(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_actual_minimum" => get_actual_minimum(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_day_of_week_type" => get_day_of_week_type(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(dayOfWeek: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_first_day_of_week" => get_first_day_of_week(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_least_maximum" => get_least_maximum(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_greatest_minimum" => get_greatest_minimum(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_locale" => get_locale(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!("type": int)
+    ) -> (false|string)),
+    php_function!("intl", "intlcal_get_maximum" => get_maximum(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_minimal_days_in_first_week" => get_minimal_days_in_first_week(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_set_minimal_days_in_first_week" => set_minimal_days_in_first_week(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(days: int)
+    ) -> true),
+    php_function!("intl", "intlcal_get_minimum" => get_minimum(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_time_zone" => get_time_zone(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "intlcal_get_type" => get_type(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> string),
+    php_function!("intl", "intlcal_get_weekend_transition" => get_weekend_transition(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(dayOfWeek: int)
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_in_daylight_time" => in_daylight_time(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_is_lenient" => is_lenient(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_is_set" => is_set(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(field: int)
+    ) -> bool),
+    php_function!("intl", "intlcal_is_equivalent_to" => is_equivalent_to(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(other: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_is_weekend" => is_weekend(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(timestamp: (null|float) = php_default!(null))
+    ) -> bool),
+    php_function!("intl", "intlcal_set_first_day_of_week" => set_first_day_of_week(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(dayOfWeek: int)
+    ) -> true),
+    php_function!("intl", "intlcal_set_lenient" => set_lenient(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(lenient: bool)
+    ) -> true),
+    php_function!("intl", "intlcal_get_repeated_wall_time_option" => get_repeated_wall_time_option(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> int),
+    php_function!("intl", "intlcal_equals" => equals(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(other: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> bool),
+    php_function!("intl", "intlcal_get_skipped_wall_time_option" => get_skipped_wall_time_option(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> int),
+    php_function!("intl", "intlcal_set_repeated_wall_time_option" => set_repeated_wall_time_option(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(option: int)
+    ) -> true),
+    php_function!("intl", "intlcal_set_skipped_wall_time_option" => set_skipped_wall_time_option(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+        php_param!(option: int)
+    ) -> true),
+    php_function!("intl", "intlcal_from_date_time" => from_date_time(
+        php_param!(datetime: [crate::types::TypeDecl { mask: 32, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+        php_param!(locale: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }]),
+    php_function!("intl", "intlcal_to_date_time" => to_date_time(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTime"))] }]),
+    php_function!("intl", "intlcal_get_error_code" => get_error_code(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "intlcal_get_error_message" => get_error_message(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlCalendar"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "intlgregcal_create_instance" => greg_create_instance(
+        php_param!(timezoneOrYear: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(localeOrMonth: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(day: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(hour: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(minute: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(second: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlGregorianCalendar"))] }]; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use IntlGregorianCalendar::__construct(), IntlGregorianCalendar::createFromDate(), or IntlGregorianCalendar::createFromDateTime() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("intl", "intlgregcal_set_gregorian_change" => set_gregorian_change(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlGregorianCalendar"))] }]),
+        php_param!(timestamp: float)
+    ) -> bool),
+    php_function!("intl", "intlgregcal_get_gregorian_change" => get_gregorian_change(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlGregorianCalendar"))] }])
+    ) -> float),
+    php_function!("intl", "intlgregcal_is_leap_year" => is_leap_year(
+        php_param!(calendar: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlGregorianCalendar"))] }]),
+        php_param!(year: int)
+    ) -> bool),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.
