@@ -1372,13 +1372,10 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
                     ),
                 }
             }
-            k => (
-                k.clone(),
-                match k {
-                    Key::Int(i) => i.to_string(),
-                    _ => continue,
-                },
-            ),
+            Key::Int(i) => {
+                let s = i.to_string();
+                (Key::Str(ZStr::from(s.as_str())), s)
+            }
         };
         // object_properties_load: a non-declared key is a dynamic property,
         // with the usual deprecation for classes that forbid them.

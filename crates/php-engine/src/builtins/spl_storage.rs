@@ -165,23 +165,30 @@ fn want_storage(vm: &mut Vm, argno: usize, v: &Zval) -> Option<ZObj> {
 pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
-        let Key::Str(s) = &*k else { continue };
-        let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
-        match ce.slots.iter().find(|p| {
-            crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
-                || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
-        }) {
-            Some(info) => o.props.borrow_mut()[info.slot as usize] = v.clone(),
-            None => {
-                // object_properties_load: dynamic creation still warns
-                if !vm.check_dynamic_creation_unser(o, plain).unwrap_or(false) {
-                    return;
+        let (key, name) = match &*k {
+            Key::Str(s) => {
+                let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
+                if let Some(info) = ce.slots.iter().find(|p| {
+                    crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
+                        || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
+                }) {
+                    o.props.borrow_mut()[info.slot as usize] = v.clone();
+                    continue;
                 }
-                let mut d = o.dyn_props.borrow_mut();
-                d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
-                    .set(Key::Str(s.clone()), v.clone());
+                (Key::Str(s.clone()), plain.to_vec())
             }
+            Key::Int(i) => {
+                let s = i.to_string();
+                (Key::Str(ZStr::from(s.as_str())), s.into_bytes())
+            }
+        };
+        // object_properties_load: dynamic creation still warns
+        if !vm.check_dynamic_creation_unser(o, &name).unwrap_or(false) {
+            return;
         }
+        let mut d = o.dyn_props.borrow_mut();
+        d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
+            .set(key, v.clone());
     }
 }
 
@@ -490,7 +497,7 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
-    let mut a = vm.object_to_array(&o, true);
+    let mut a = vm.object_std_props(&o, true);
     let storage = with_storage(&o, |d| {
         let mut e = ZArray::new();
         for (obj, info, _) in &d.items {

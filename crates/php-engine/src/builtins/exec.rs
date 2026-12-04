@@ -458,7 +458,35 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 );
                 return Zval::Bool(false);
             }
-            let raw = crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd());
+            let is_user = matches!(
+                &*r.kind.borrow(),
+                crate::resource::ResourceKind::Stream(s)
+                    if matches!(s.data, crate::resource::StreamData::User(_))
+            );
+            let raw = if is_user {
+                let prev_no_fclose = r.no_fclose.replace(true);
+                let fd = if let Some(mut s) = crate::resource::stream_of(vm, &v) {
+                    s.flush(vm);
+                    if vm.exception.is_none()
+                        && let crate::resource::StreamData::User(us) = &mut s.data
+                    {
+                        us.cast(vm, 0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                r.no_fclose.set(prev_no_fclose);
+                if fd.is_none() && vm.exception.is_none() {
+                    vm.warn(
+                        "proc_open(): Cannot represent a stream of type user-space as a File Descriptor",
+                    );
+                }
+                fd
+            } else {
+                crate::resource::stream_of(vm, &v).and_then(|s| s.as_raw_fd())
+            };
             // cast.c:333: the buffered bytes are lost to the child
             if let Some(unread) = crate::resource::stream_of(vm, &v)
                 .map(|s| s.unread_bytes())
