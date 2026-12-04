@@ -2,7 +2,6 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -359,20 +358,27 @@ fn nl_langinfo(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("ctype_digit", ctype_digit),
-    ("ctype_alpha", ctype_alpha),
-    ("ctype_alnum", ctype_alnum),
-    ("ctype_upper", ctype_upper),
-    ("ctype_lower", ctype_lower),
-    ("ctype_punct", ctype_punct),
-    ("ctype_space", ctype_space),
-    ("ctype_print", ctype_print),
-    ("ctype_graph", ctype_graph),
-    ("ctype_xdigit", ctype_xdigit),
-    ("ctype_cntrl", ctype_cntrl),
-    ("setlocale", setlocale),
-    ("localeconv", localeconv),
-    ("nl_langinfo", nl_langinfo),
-    ("strcoll", strcoll),
+pub(super) static CTYPE_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("ctype", ctype_digit(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_alpha(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_alnum(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_upper(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_lower(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_punct(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_space(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_print(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_graph(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_xdigit(php_param!(text: mixed)) -> bool),
+    php_function!("ctype", ctype_cntrl(php_param!(text: mixed)) -> bool),
+];
+
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", setlocale(
+        php_param!(category: int),
+        php_param!(locales: none),
+        php_param!(...rest: none)
+    ) -> (false|string)),
+    php_function!("standard", localeconv() -> array),
+    php_function!("standard", nl_langinfo(php_param!(item: int)) -> (false|string)),
+    php_function!("standard", strcoll(php_param!(string1: string), php_param!(string2: string)) -> int),
 ];

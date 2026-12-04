@@ -12,7 +12,6 @@ use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
 use crate::byte_buffer::{ByteBuffer, ByteOutput};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -12664,55 +12663,219 @@ fn conv_mimetype(vm: &mut Vm) -> Option<Vec<u8>> {
     }
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("mb_internal_encoding", mb_internal_encoding),
-    ("mb_get_info", mb_get_info),
-    ("mb_substitute_character", mb_substitute_character),
-    ("mb_language", mb_language),
-    ("mb_http_output", mb_http_output),
-    ("mb_http_input", mb_http_input),
-    ("mb_parse_str", mb_parse_str),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("mbstring", mb_internal_encoding(
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (bool|string)),
+    php_function!("mbstring", mb_get_info(
+        php_param!("type": string = ("'all'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"all")))))
+    ) -> (null|false|int|string|array)),
+    php_function!("mbstring", mb_substitute_character(
+        php_param!(substitute_character: (null|int|string) = php_default!(null))
+    ) -> (bool|int|string)),
+    php_function!("mbstring", mb_language(php_param!(language: (null|string) = php_default!(null))) -> (bool|string)),
+    php_function!("mbstring", mb_http_output(php_param!(encoding: (null|string) = php_default!(null))) -> (bool|string)),
+    php_function!("mbstring", mb_http_input(
+        php_param!("type": (null|string) = php_default!(null))
+    ) -> (false|string|array)),
+    php_function!("mbstring", mb_parse_str(php_param!(string: string), php_param!(&result: none)) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("mb_send_mail", mb_send_mail),
-    ("mb_list_encodings", mb_list_encodings),
-    ("mb_encoding_aliases", mb_encoding_aliases),
-    ("mb_preferred_mime_name", mb_preferred_mime_name),
-    ("mb_encode_mimeheader", mb_encode_mimeheader),
-    ("mb_decode_mimeheader", mb_decode_mimeheader),
-    ("mb_detect_order", mb_detect_order),
-    ("mb_detect_encoding", mb_detect_encoding),
-    ("mb_check_encoding", mb_check_encoding),
-    ("mb_encode_numericentity", mb_encode_numericentity),
-    ("mb_decode_numericentity", mb_decode_numericentity),
-    ("mb_convert_encoding", mb_convert_encoding),
-    ("mb_convert_variables", mb_convert_variables),
-    ("mb_strlen", mb_strlen),
-    ("mb_substr", mb_substr),
-    ("mb_strcut", mb_strcut),
-    ("mb_str_split", mb_str_split),
-    ("mb_strpos", mb_strpos),
-    ("mb_stripos", mb_stripos),
-    ("mb_strrpos", mb_strrpos),
-    ("mb_strripos", mb_strripos),
-    ("mb_strstr", mb_strstr),
-    ("mb_stristr", mb_stristr),
-    ("mb_strrchr", mb_strrchr),
-    ("mb_strrichr", mb_strrichr),
-    ("mb_substr_count", mb_substr_count),
-    ("mb_convert_case", mb_convert_case),
-    ("mb_convert_kana", mb_convert_kana),
-    ("mb_strtoupper", mb_strtoupper),
-    ("mb_strtolower", mb_strtolower),
-    ("mb_ucfirst", mb_ucfirst),
-    ("mb_lcfirst", mb_lcfirst),
-    ("mb_str_pad", mb_str_pad),
-    ("mb_trim", mb_trim),
-    ("mb_ltrim", mb_ltrim),
-    ("mb_rtrim", mb_rtrim),
-    ("mb_scrub", mb_scrub),
-    ("mb_ord", mb_ord),
-    ("mb_chr", mb_chr),
-    ("mb_strwidth", mb_strwidth),
-    ("mb_strimwidth", mb_strimwidth),
-    ("mb_output_handler", mb_output_handler),
+    php_function!("mbstring", mb_send_mail(
+        php_param!(to: string),
+        php_param!(subject: string),
+        php_param!(message: string),
+        php_param!(additional_headers: (string|array) = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(additional_params: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_list_encodings() -> array),
+    php_function!("mbstring", mb_encoding_aliases(php_param!(encoding: string)) -> array),
+    php_function!("mbstring", mb_preferred_mime_name(php_param!(encoding: string)) -> (false|string)),
+    php_function!("mbstring", mb_encode_mimeheader(
+        php_param!(string: string),
+        php_param!(charset: (null|string) = php_default!(null)),
+        php_param!(transfer_encoding: (null|string) = php_default!(null)),
+        php_param!(newline: string = ("\"\\r\\n\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x0d\x0a"))))),
+        php_param!(indent: int = php_default!(0))
+    ) -> string),
+    php_function!("mbstring", mb_decode_mimeheader(php_param!(string: string)) -> string),
+    php_function!("mbstring", mb_detect_order(
+        php_param!(encoding: (null|string|array) = php_default!(null))
+    ) -> (bool|array)),
+    php_function!("mbstring", mb_detect_encoding(
+        php_param!(string: string),
+        php_param!(encodings: (null|string|array) = php_default!(null)),
+        php_param!(strict: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("mbstring", mb_check_encoding(
+        php_param!(value: (null|string|array) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_encode_numericentity(
+        php_param!(string: string),
+        php_param!(map: array),
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(hex: bool = php_default!(false))
+    ) -> string),
+    php_function!("mbstring", mb_decode_numericentity(
+        php_param!(string: string),
+        php_param!(map: array),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_convert_encoding(
+        php_param!(string: (string|array)),
+        php_param!(to_encoding: string),
+        php_param!(from_encoding: (null|string|array) = php_default!(null))
+    ) -> (false|string|array)),
+    php_function!("mbstring", mb_convert_variables(
+        php_param!(to_encoding: string),
+        php_param!(from_encoding: (string|array)),
+        php_param!(&var: mixed),
+        php_param!(&...vars: mixed)
+    ) -> (false|string)),
+    php_function!("mbstring", mb_strlen(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> int),
+    php_function!("mbstring", mb_substr(
+        php_param!(string: string),
+        php_param!(start: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_strcut(
+        php_param!(string: string),
+        php_param!(start: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_str_split(
+        php_param!(string: string),
+        php_param!(length: int = php_default!(1)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> array),
+    php_function!("mbstring", mb_strpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("mbstring", mb_stripos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("mbstring", mb_strrpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("mbstring", mb_strripos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("mbstring", mb_strstr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("mbstring", mb_stristr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("mbstring", mb_strrchr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("mbstring", mb_strrichr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("mbstring", mb_substr_count(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> int),
+    php_function!("mbstring", mb_convert_case(
+        php_param!(string: string),
+        php_param!(mode: int),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_convert_kana(
+        php_param!(string: string),
+        php_param!(mode: string = ("'KV'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"KV"))))),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_strtoupper(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_strtolower(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_ucfirst(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_lcfirst(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_str_pad(
+        php_param!(string: string),
+        php_param!(length: int),
+        php_param!(pad_string: string = ("' '", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" "))))),
+        php_param!(pad_type: int = php_constant_default!(STR_PAD_RIGHT)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_trim(
+        php_param!(string: string),
+        php_param!(characters: (null|string) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_ltrim(
+        php_param!(string: string),
+        php_param!(characters: (null|string) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_rtrim(
+        php_param!(string: string),
+        php_param!(characters: (null|string) = php_default!(null)),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_scrub(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_ord(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("mbstring", mb_chr(
+        php_param!(codepoint: int),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("mbstring", mb_strwidth(
+        php_param!(string: string),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> int),
+    php_function!("mbstring", mb_strimwidth(
+        php_param!(string: string),
+        php_param!(start: int),
+        php_param!(width: int),
+        php_param!(trim_marker: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("mbstring", mb_output_handler(php_param!(string: string), php_param!(status: int)) -> string),
 ];

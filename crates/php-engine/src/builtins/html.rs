@@ -17,7 +17,6 @@ mod map_win1252;
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -875,9 +874,27 @@ fn get_html_translation_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::arr(a)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("htmlspecialchars", htmlspecialchars),
-    ("htmlentities", htmlentities),
-    ("html_entity_decode", html_entity_decode),
-    ("get_html_translation_table", get_html_translation_table),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", htmlspecialchars(
+        php_param!(string: string),
+        php_param!(flags: int = ("ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_QUOTES"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_SUBSTITUTE"), fallback: None, line: 1 }), 1)), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_HTML401"), fallback: None, line: 1 }), 1))),
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(double_encode: bool = php_default!(true))
+    ) -> string),
+    php_function!("standard", htmlentities(
+        php_param!(string: string),
+        php_param!(flags: int = ("ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_QUOTES"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_SUBSTITUTE"), fallback: None, line: 1 }), 1)), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_HTML401"), fallback: None, line: 1 }), 1))),
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(double_encode: bool = php_default!(true))
+    ) -> string),
+    php_function!("standard", html_entity_decode(
+        php_param!(string: string),
+        php_param!(flags: int = ("ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_QUOTES"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_SUBSTITUTE"), fallback: None, line: 1 }), 1)), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_HTML401"), fallback: None, line: 1 }), 1))),
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("standard", get_html_translation_table(
+        php_param!(table: int = php_constant_default!(HTML_SPECIALCHARS)),
+        php_param!(flags: int = ("ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_QUOTES"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_SUBSTITUTE"), fallback: None, line: 1 }), 1)), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_HTML401"), fallback: None, line: 1 }), 1))),
+        php_param!(encoding: string = ("'UTF-8'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"UTF-8")))))
+    ) -> array),
 ];

@@ -21,7 +21,6 @@ use curl::easy::{Easy2, Handler};
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::resource::ResourceKind;
 use crate::vm::Vm;
@@ -2563,7 +2562,7 @@ fn curl_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             vm.current_function_name()
         ));
     }
-    // no-op since PHP 8.0; the stub's #[\Deprecated] emits the warning
+    // no-op since PHP 8.0; the registered `#[\Deprecated]` emits the warning
     Zval::Null
 }
 
@@ -3501,42 +3500,118 @@ pub static CURLSTRINGFILE: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("curl_init", curl_init),
-    ("curl_setopt", curl_setopt),
-    ("curl_setopt_array", curl_setopt_array),
-    ("curl_exec", curl_exec),
-    ("curl_getinfo", curl_getinfo),
-    ("curl_errno", curl_errno),
-    ("curl_error", curl_error),
-    ("curl_strerror", curl_strerror),
-    ("curl_reset", curl_reset),
-    ("curl_escape", curl_escape),
-    ("curl_unescape", curl_unescape),
-    ("curl_version", curl_version),
-    ("curl_close", curl_close),
-    ("curl_copy_handle", curl_copy_handle),
-    ("curl_upkeep", curl_upkeep),
-    ("curl_pause", curl_pause),
-    ("curl_file_create", curl_file_create),
-    ("curl_share_init", curl_share_init),
-    ("curl_share_close", curl_share_close),
-    ("curl_share_setopt", curl_share_setopt),
-    ("curl_share_errno", curl_share_errno),
-    ("curl_share_strerror", curl_share_strerror),
-    ("curl_share_init_persistent", curl_share_init_persistent),
-    ("curl_multi_init", curl_multi_init),
-    ("curl_multi_close", curl_multi_close),
-    ("curl_multi_add_handle", curl_multi_add_handle),
-    ("curl_multi_remove_handle", curl_multi_remove_handle),
-    ("curl_multi_exec", curl_multi_exec),
-    ("curl_multi_select", curl_multi_select),
-    ("curl_multi_getcontent", curl_multi_getcontent),
-    ("curl_multi_info_read", curl_multi_info_read),
-    ("curl_multi_errno", curl_multi_errno),
-    ("curl_multi_strerror", curl_multi_strerror),
-    ("curl_multi_setopt", curl_multi_setopt),
-    ("curl_multi_get_handles", curl_multi_get_handles),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("curl", curl_init(
+        php_param!(url: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+    php_function!("curl", curl_setopt(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+        php_param!(option: int),
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("curl", curl_setopt_array(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+        php_param!(options: array)
+    ) -> bool),
+    php_function!("curl", curl_exec(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> (bool|string)),
+    php_function!("curl", curl_getinfo(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+        php_param!(option: (null|int) = php_default!(null))
+    ) -> mixed),
+    php_function!("curl", curl_errno(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> int),
+    php_function!("curl", curl_error(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> string),
+    php_function!("curl", curl_strerror(php_param!(error_code: int)) -> (null|string)),
+    php_function!("curl", curl_reset(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> void),
+    php_function!("curl", curl_escape(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+        php_param!(string: string)
+    ) -> (false|string)),
+    php_function!("curl", curl_unescape(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+        php_param!(string: string)
+    ) -> (false|string)),
+    php_function!("curl", curl_version() -> (false|array)),
+    php_function!("curl", curl_close(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> void; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.5")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"as it has no effect since PHP 8.0"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("curl", curl_copy_handle(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+    php_function!("curl", curl_upkeep(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> bool),
+    php_function!("curl", curl_pause(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }]),
+        php_param!(flags: int)
+    ) -> int),
+    php_function!("curl", curl_file_create(
+        php_param!(filename: string),
+        php_param!(mime_type: (null|string) = php_default!(null)),
+        php_param!(posted_filename: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CURLFile"))] }]),
+    php_function!("curl", curl_share_init() -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlShareHandle"))] }]),
+    php_function!("curl", curl_share_close(
+        php_param!(share_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlShareHandle"))] }])
+    ) -> void; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.5")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"as it has no effect since PHP 8.0"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("curl", curl_share_setopt(
+        php_param!(share_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlShareHandle"))] }]),
+        php_param!(option: int),
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("curl", curl_share_errno(
+        php_param!(share_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlShareHandle"))] }])
+    ) -> int),
+    php_function!("curl", curl_share_strerror(php_param!(error_code: int)) -> (null|string)),
+    php_function!("curl", curl_share_init_persistent(
+        php_param!(share_options: array)
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlSharePersistentHandle"))] }]),
+    php_function!("curl", curl_multi_init() -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+    php_function!("curl", curl_multi_close(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }])
+    ) -> void),
+    php_function!("curl", curl_multi_add_handle(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> int),
+    php_function!("curl", curl_multi_remove_handle(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> int),
+    php_function!("curl", curl_multi_exec(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+        php_param!(&still_running: none)
+    ) -> int),
+    php_function!("curl", curl_multi_select(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+        php_param!(timeout: float = ("1.0", crate::constexpr::CExpr::Lit(crate::zval::Zval::Double(f64::from_bits(4607182418800017408)))))
+    ) -> int),
+    php_function!("curl", curl_multi_getcontent(
+        php_param!(handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlHandle"))] }])
+    ) -> (null|string)),
+    php_function!("curl", curl_multi_info_read(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+        php_param!(&queued_messages: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("curl", curl_multi_errno(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }])
+    ) -> int),
+    php_function!("curl", curl_multi_strerror(php_param!(error_code: int)) -> (null|string)),
+    php_function!("curl", curl_multi_setopt(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }]),
+        php_param!(option: int),
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("curl", curl_multi_get_handles(
+        php_param!(multi_handle: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"CurlMultiHandle"))] }])
+    ) -> array),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

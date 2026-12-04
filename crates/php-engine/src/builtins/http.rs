@@ -15,7 +15,6 @@ use crate::array::{Key, ZArray};
 use crate::builtins::string::url_encode;
 #[cfg(not(target_os = "wasi"))]
 use crate::byte_buffer::ByteBuffer;
-use crate::func::BuiltinFn;
 #[cfg(not(target_os = "wasi"))]
 use crate::net;
 use crate::object::ZObj;
@@ -2507,14 +2506,20 @@ fn cache_request_parse_body_options(vm: &mut Vm, options: &ZArray) -> bool {
     true
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("http_build_query", http_build_query),
-    ("http_get_last_response_headers", get_last_response_headers),
-    (
-        "http_clear_last_response_headers",
-        clear_last_response_headers,
-    ),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", http_build_query(
+        php_param!(data: (array|object)),
+        php_param!(numeric_prefix: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(arg_separator: (null|string) = php_default!(null)),
+        php_param!(encoding_type: int = php_constant_default!(PHP_QUERY_RFC1738))
+    ) -> string),
+    php_function!("standard", "http_get_last_response_headers" => get_last_response_headers() -> (null|array)),
+    php_function!("standard", "http_clear_last_response_headers" => clear_last_response_headers() -> void),
     #[cfg(not(target_os = "wasi"))]
-    ("get_headers", get_headers),
-    ("request_parse_body", request_parse_body),
+    php_function!("standard", get_headers(
+        php_param!(url: string),
+        php_param!(associative: bool = php_default!(false)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("standard", request_parse_body(php_param!(options: (null|array) = php_default!(null))) -> array),
 ];

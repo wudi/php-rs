@@ -2,7 +2,6 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::native_leaf;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -536,12 +535,33 @@ fn shm_remove_var(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("shm_attach", shm_attach),
-    ("shm_detach", shm_detach),
-    ("shm_has_var", shm_has_var),
-    ("shm_remove", shm_remove),
-    ("shm_put_var", shm_put_var),
-    ("shm_get_var", shm_get_var),
-    ("shm_remove_var", shm_remove_var),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("sysvshm", shm_attach(
+        php_param!(key: int),
+        php_param!(size: (null|int) = php_default!(null)),
+        php_param!(permissions: int = php_default!(438))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }]),
+    php_function!("sysvshm", shm_detach(
+        php_param!(shm: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }])
+    ) -> true),
+    php_function!("sysvshm", shm_has_var(
+        php_param!(shm: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }]),
+        php_param!(key: int)
+    ) -> bool),
+    php_function!("sysvshm", shm_remove(
+        php_param!(shm: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }])
+    ) -> bool),
+    php_function!("sysvshm", shm_put_var(
+        php_param!(shm: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }]),
+        php_param!(key: int),
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("sysvshm", shm_get_var(
+        php_param!(shm: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }]),
+        php_param!(key: int)
+    ) -> mixed),
+    php_function!("sysvshm", shm_remove_var(
+        php_param!(shm: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvSharedMemory"))] }]),
+        php_param!(key: int)
+    ) -> bool),
 ];

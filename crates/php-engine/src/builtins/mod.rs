@@ -1,5 +1,7 @@
-//! Builtin functions and classes. Signatures come from php-src stubs
-//! (`stubs.rs`); this module holds the native implementations.
+//! Rust registrations, declarations and implementations of internal PHP APIs.
+
+#[macro_use]
+pub mod signatures;
 
 pub mod array;
 pub mod bcmath;
@@ -7,6 +9,7 @@ mod browscap;
 #[cfg(feature = "ext-bz2")]
 pub mod bz2;
 pub mod calendar;
+mod class_declarations;
 pub mod class_registry;
 pub mod classes;
 pub mod classobj;
@@ -123,6 +126,7 @@ pub mod random;
 #[cfg(feature = "ext-readline")]
 pub mod readline;
 pub mod reflection;
+mod registration_metadata;
 pub mod scanf;
 pub mod serialize;
 pub mod session;
@@ -172,11 +176,11 @@ pub mod stub_consts;
 pub mod build_identity {
     include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
 }
+pub mod declarations;
 #[cfg(all(unix, feature = "ext-ev"))]
 pub(crate) mod ev;
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
-pub mod stubs;
 #[cfg(feature = "ext-tidy")]
 pub mod tidy;
 pub mod timelib_ffi;
@@ -579,7 +583,7 @@ pub fn register(vm: &mut Vm) -> Result<(), extensions::RegistryError> {
     vm.extension_registry().clone().install(vm)
 }
 
-/// Builtin arguments whose runtime ZPP type differs from the generated stub
+/// Builtin arguments whose runtime ZPP type differs from the registered
 /// signature. `strtr` is frameless (ext/standard/string.c:3457: the 2-arg form
 /// takes an array, the 3-arg form a string); `hash_equals` parses raw zvals
 /// ("zz") and does its own strict check (ext/hash/hash.c:1114).
@@ -611,7 +615,7 @@ pub fn zpp_arg_override(
             mask::MIXED
         }
         // Z_PARAM_OBJ_OR_STR_OR_NULL takes any object and casts it to string
-        // afterwards; the stub's IntlTimeZone|DateTimeZone|string|null would
+        // afterwards; the registered IntlTimeZone|DateTimeZone|string|null would
         // reject a plain object with a TypeError instead
         1 if (eq(b"createinstance") || eq(b"settimezone"))
             && func.scope.is_some_and(|s| {
@@ -623,7 +627,7 @@ pub fn zpp_arg_override(
         1 if eq(b"intlcal_create_instance") => mask::OBJECT | mask::STRING | mask::NULL,
         2 if eq(b"intlcal_set_time_zone") => mask::OBJECT | mask::STRING | mask::NULL,
         // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
-        // with its own message ("an object or a valid class name"); the stub's
+        // with its own message ("an object or a valid class name"); the registered
         // object|string would coerce an int and report "string given"
         1 if eq(b"get_class_methods") || eq(b"get_parent_class") => mask::MIXED,
         // Z_PARAM_NUMBER (math.c:1354): an int stays an int, and the message
@@ -631,8 +635,8 @@ pub fn zpp_arg_override(
         1 if eq(b"number_format") => mask::LONG | mask::DOUBLE,
         // Z_PARAM_ZVAL then its own `> IS_STRING` check (basic_functions.c:1996)
         2 if eq(b"ini_set") || eq(b"ini_alter") => mask::MIXED,
-        // ext/xml's handler setters parse "OF!"/"OS"/"Oz" themselves: the
-        // stub's callable|string|null would report the wrong TypeError
+        // The XML handler setters parse "OF!"/"OS"/"Oz" and report their own
+        // TypeErrors.
         2 | 3
             if eq(b"xml_set_element_handler")
                 || eq(b"xml_set_character_data_handler")
@@ -649,9 +653,9 @@ pub fn zpp_arg_override(
         // Z_PARAM_STR_OR_NULL (file.c:1647): null is taken silently
         6 if eq(b"fputcsv") => mask::STRING | mask::NULL,
         // SplDoublyLinkedList's offset* params are typed by docblock only
-        // (spl_dllist.stub.php), so the stub leaves them untyped
+        // in php-src, so the registration leaves them untyped
         // CachingIterator's are `string` in ZPP only (spl_iterators.c: "S"):
-        // the stub documents them without a type
+        // the registration leaves those parameters untyped
         1 if eq(b"offsetget") || eq(b"offsetexists") || eq(b"offsetunset") || eq(b"offsetset") => {
             let scope = func
                 .scope
@@ -677,7 +681,7 @@ pub fn zpp_arg_override(
             match scope.as_deref() {
                 Some(b"recursiveiteratoriterator") | Some(b"recursivetreeiterator") => mask::OBJECT,
                 // spl_dual_it_construct's "O" with ce_inner = RecursiveIterator
-                // (the stub says Iterator)
+                // (the registered parameter is Iterator)
                 Some(b"recursivecachingiterator") => {
                     return Some(TypeDecl {
                         mask: 0,
@@ -730,14 +734,14 @@ pub fn zpp_arg_override(
         n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
         // `mysqli_fetch_object` parses "O|Ch": `C` runs `try_convert_to_string`,
         // so an object reaches the handler and raises the conversion Error
-        // instead of the stub's `string` TypeError
+        // instead of the registered `string` TypeError
         1 if eq(b"fetch_object") => mask::STRING | mask::OBJECT,
         2 if eq(b"mysqli_fetch_object") => mask::STRING | mask::OBJECT,
         // same handler: the class argument is parsed first, so an object there
         // must fail before "h" rejects the constructor-args argument
         2 if eq(b"fetch_object") => mask::ARRAY | mask::OBJECT,
         3 if eq(b"mysqli_fetch_object") => mask::ARRAY | mask::OBJECT,
-        // `Closure::fromCallable`'s stub says `callable`, but its body runs
+        // `Closure::fromCallable` declares a `callable` parameter, but its body runs
         // `zend_create_closure_from_callable` itself and reports "Failed to
         // create closure from callable: ..." (zend_closures.c:410)
         1 if eq(b"fromcallable")
@@ -811,8 +815,8 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
     }
 }
 
-/// Native ZPP arity when it differs from the stub's, because a stub parameter
-/// declared `= UNKNOWN` carries no `default_value` for Zend to count with.
+/// Native ZPP arity overrides for declarations with `UNKNOWN` defaults.
+/// Zend's arginfo carries no default value for those parameters.
 /// `mt_rand()`/`rand()` take no argument at all or otherwise exactly two
 /// (random.c:523 parses `ZEND_PARSE_PARAMETERS_START(2, 2)` after the argc==0
 /// shortcut).
@@ -859,14 +863,14 @@ pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num
     }
 }
 
-/// A stub parameter declared `= UNKNOWN` has no arginfo `default_value`:
+/// An `UNKNOWN` parameter default has no arginfo `default_value`.
 /// `zend_verify_missing_args` cannot fill a named-arg gap for it.
 pub fn zpp_unknown_default(param: &crate::func::ParamInfo) -> bool {
     param.default_text.as_deref() == Some("UNKNOWN")
 }
 
-/// `reflection_method_invoke` checks the abstract flag *before* its own ZPP,
-/// so the stub arginfo must not run ahead of it at all.
+/// `reflection_method_invoke` checks the abstract flag before its own ZPP.
+/// Preserve that order by deferring validation to the handler.
 pub fn zpp_skipped(func: &crate::func::Func) -> bool {
     // DatePeriod::__construct tries three QUIET overloads, then throws its own
     // TypeError (php_date.c:5194)
@@ -886,8 +890,8 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
             && func.scope.is_some_and(|s| {
                 crate::class::class_by_id(s).lcname.as_bytes() == b"closure"
             }))
-        // session_set_save_handler parses "O|b" / "ffffff|f!f!f!" itself: the
-        // stub's `callable` types would report the wrong argument first
+        // session_set_save_handler parses "O|b" / "ffffff|f!f!f!" and controls
+        // which argument error it reports first.
         || (func.scope.is_none()
             && func
                 .name

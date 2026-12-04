@@ -45,7 +45,6 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::Extra;
 use crate::resource::ResourceKind;
 use crate::vm::Vm;
@@ -186,13 +185,33 @@ pub static FINFO: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("finfo_open", finfo_open_func),
-    ("finfo_close", finfo_close_func),
-    ("finfo_set_flags", finfo_set_flags_func),
-    ("finfo_file", finfo_file_func),
-    ("finfo_buffer", finfo_buffer_func),
-    ("mime_content_type", mime_content_type_func),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("fileinfo", "finfo_open" => finfo_open_func(
+        php_param!(flags: int = php_constant_default!(FILEINFO_NONE)),
+        php_param!(magic_database: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"finfo"))] }]),
+    php_function!("fileinfo", "finfo_close" => finfo_close_func(
+        php_param!(finfo: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"finfo"))] }])
+    ) -> true; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.5")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"as finfo objects are freed automatically"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("fileinfo", "finfo_set_flags" => finfo_set_flags_func(
+        php_param!(finfo: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"finfo"))] }]),
+        php_param!(flags: int)
+    ) -> true),
+    php_function!("fileinfo", "finfo_file" => finfo_file_func(
+        php_param!(finfo: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"finfo"))] }]),
+        php_param!(filename: string),
+        php_param!(flags: int = php_constant_default!(FILEINFO_NONE)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("fileinfo", "finfo_buffer" => finfo_buffer_func(
+        php_param!(finfo: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"finfo"))] }]),
+        php_param!(string: string),
+        php_param!(flags: int = php_constant_default!(FILEINFO_NONE)),
+        php_param!(context: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("fileinfo", "mime_content_type" => mime_content_type_func(
+        php_param!(filename: none)
+    ) -> (false|string)),
 ];
 
 // ---- Implementation helpers -------------------------------------------------

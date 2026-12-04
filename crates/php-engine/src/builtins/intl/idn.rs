@@ -5,14 +5,13 @@
 use super::icu::{self, U_ZERO_ERROR};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 use super::super::{arg, has_arg};
 
-/// `INTL_IDNA_VARIANT_UTS46` (php_intl.stub.php).
+/// `INTL_IDNA_VARIANT_UTS46` in php-src's `php_intl.stub.php`.
 const INTL_IDNA_VARIANT_UTS46: i64 = 1;
 
 fn to_46(vm: &mut Vm, a: &mut CallArgs, to_ascii: bool) -> Zval {
@@ -137,5 +136,17 @@ fn idn_to_utf8(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     to_46(vm, a, false)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] =
-    &[("idn_to_ascii", idn_to_ascii), ("idn_to_utf8", idn_to_utf8)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", idn_to_ascii(
+        php_param!(domain: string),
+        php_param!(flags: int = php_constant_default!(IDNA_DEFAULT)),
+        php_param!(variant: int = php_constant_default!(INTL_IDNA_VARIANT_UTS46)),
+        php_param!(&idna_info: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", idn_to_utf8(
+        php_param!(domain: string),
+        php_param!(flags: int = php_constant_default!(IDNA_DEFAULT)),
+        php_param!(variant: int = php_constant_default!(INTL_IDNA_VARIANT_UTS46)),
+        php_param!(&idna_info: none = php_default!(null))
+    ) -> (false|string)),
+];

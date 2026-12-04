@@ -3689,4 +3689,4 @@ fn create_info(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(spl_directory::FsData::new_info()))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[];

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::dom::ffi;
 use super::xmlrw::{self, cbuf};
-use super::{BuiltinClass, BuiltinFn, arg, has_arg, this_obj};
+use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj};
 use crate::resource::{Resource, ResourceKind, make_resource, stream_of_resource};
@@ -1101,49 +1101,186 @@ pub static XML_WRITER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("xmlwriter_open_uri", xmlwriter_open_uri),
-    ("xmlwriter_open_memory", xmlwriter_open_memory),
-    ("xmlwriter_set_indent", xmlwriter_set_indent),
-    ("xmlwriter_set_indent_string", xmlwriter_set_indent_string),
-    ("xmlwriter_start_comment", xmlwriter_start_comment),
-    ("xmlwriter_end_comment", xmlwriter_end_comment),
-    ("xmlwriter_start_attribute", xmlwriter_start_attribute),
-    ("xmlwriter_end_attribute", xmlwriter_end_attribute),
-    ("xmlwriter_write_attribute", xmlwriter_write_attribute),
-    ("xmlwriter_start_attribute_ns", xmlwriter_start_attribute_ns),
-    ("xmlwriter_write_attribute_ns", xmlwriter_write_attribute_ns),
-    ("xmlwriter_start_element", xmlwriter_start_element),
-    ("xmlwriter_end_element", xmlwriter_end_element),
-    ("xmlwriter_full_end_element", xmlwriter_full_end_element),
-    ("xmlwriter_start_element_ns", xmlwriter_start_element_ns),
-    ("xmlwriter_write_element", xmlwriter_write_element),
-    ("xmlwriter_write_element_ns", xmlwriter_write_element_ns),
-    ("xmlwriter_start_pi", xmlwriter_start_pi),
-    ("xmlwriter_end_pi", xmlwriter_end_pi),
-    ("xmlwriter_write_pi", xmlwriter_write_pi),
-    ("xmlwriter_start_cdata", xmlwriter_start_cdata),
-    ("xmlwriter_end_cdata", xmlwriter_end_cdata),
-    ("xmlwriter_write_cdata", xmlwriter_write_cdata),
-    ("xmlwriter_text", xmlwriter_text),
-    ("xmlwriter_write_raw", xmlwriter_write_raw),
-    ("xmlwriter_start_document", xmlwriter_start_document),
-    ("xmlwriter_end_document", xmlwriter_end_document),
-    ("xmlwriter_write_comment", xmlwriter_write_comment),
-    ("xmlwriter_start_dtd", xmlwriter_start_dtd),
-    ("xmlwriter_end_dtd", xmlwriter_end_dtd),
-    ("xmlwriter_write_dtd", xmlwriter_write_dtd),
-    ("xmlwriter_start_dtd_element", xmlwriter_start_dtd_element),
-    ("xmlwriter_end_dtd_element", xmlwriter_end_dtd_element),
-    ("xmlwriter_write_dtd_element", xmlwriter_write_dtd_element),
-    ("xmlwriter_start_dtd_attlist", xmlwriter_start_dtd_attlist),
-    ("xmlwriter_end_dtd_attlist", xmlwriter_end_dtd_attlist),
-    ("xmlwriter_write_dtd_attlist", xmlwriter_write_dtd_attlist),
-    ("xmlwriter_start_dtd_entity", xmlwriter_start_dtd_entity),
-    ("xmlwriter_end_dtd_entity", xmlwriter_end_dtd_entity),
-    ("xmlwriter_write_dtd_entity", xmlwriter_write_dtd_entity),
-    ("xmlwriter_output_memory", xmlwriter_output_memory),
-    ("xmlwriter_flush", xmlwriter_flush),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("xmlwriter", xmlwriter_open_uri(
+        php_param!(uri: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+    php_function!("xmlwriter", xmlwriter_open_memory() -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+    php_function!("xmlwriter", xmlwriter_set_indent(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(enable: bool)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_set_indent_string(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(indentation: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_comment(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_comment(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_attribute(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_attribute(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_attribute(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(value: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_attribute_ns(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(prefix: (null|string)),
+        php_param!(name: string),
+        php_param!(namespace: (null|string))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_attribute_ns(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(prefix: (null|string)),
+        php_param!(name: string),
+        php_param!(namespace: (null|string)),
+        php_param!(value: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_full_end_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_element_ns(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(prefix: (null|string)),
+        php_param!(name: string),
+        php_param!(namespace: (null|string))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(content: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_element_ns(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(prefix: (null|string)),
+        php_param!(name: string),
+        php_param!(namespace: (null|string)),
+        php_param!(content: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_pi(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(target: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_pi(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_pi(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(target: string),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_cdata(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_cdata(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_cdata(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_text(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_raw(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_document(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(version: (null|string) = ("'1.0'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"1.0"))))),
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(standalone: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_document(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_comment(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_dtd(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(qualifiedName: string),
+        php_param!(publicId: (null|string) = php_default!(null)),
+        php_param!(systemId: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_dtd(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_dtd(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(publicId: (null|string) = php_default!(null)),
+        php_param!(systemId: (null|string) = php_default!(null)),
+        php_param!(content: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_dtd_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(qualifiedName: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_dtd_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_dtd_element(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_dtd_attlist(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_dtd_attlist(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_dtd_attlist(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(content: string)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_start_dtd_entity(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(isParam: bool)
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_end_dtd_entity(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }])
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_write_dtd_entity(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(name: string),
+        php_param!(content: string),
+        php_param!(isParam: bool = php_default!(false)),
+        php_param!(publicId: (null|string) = php_default!(null)),
+        php_param!(systemId: (null|string) = php_default!(null)),
+        php_param!(notationData: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("xmlwriter", xmlwriter_output_memory(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(flush: bool = php_default!(true))
+    ) -> string),
+    php_function!("xmlwriter", xmlwriter_flush(
+        php_param!(writer: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLWriter"))] }]),
+        php_param!(empty: bool = php_default!(true))
+    ) -> (int|string)),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

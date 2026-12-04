@@ -10,7 +10,6 @@ use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use crate::array::{ArraySnapshot, Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::resource::{ContextData, ResourceKind, make_resource};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -604,13 +603,23 @@ fn stream_context_set_default(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     c
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("stream_context_create", stream_context_create),
-    ("stream_context_get_options", stream_context_get_options),
-    ("stream_context_get_params", stream_context_get_params),
-    ("stream_context_set_option", stream_context_set_option),
-    ("stream_context_set_options", stream_context_set_options),
-    ("stream_context_set_params", stream_context_set_params),
-    ("stream_context_get_default", stream_context_get_default),
-    ("stream_context_set_default", stream_context_set_default),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", stream_context_create(
+        php_param!(options: (null|array) = php_default!(null)),
+        php_param!(params: (null|array) = php_default!(null))
+    ) -> none),
+    php_function!("standard", stream_context_get_options(php_param!(stream_or_context: none)) -> array),
+    php_function!("standard", stream_context_get_params(php_param!(context: none)) -> array),
+    php_function!("standard", stream_context_set_option(
+        php_param!(context: none),
+        php_param!(wrapper_or_options: (string|array)),
+        php_param!(option_name: (null|string) = php_default!(null)),
+        php_param!(value: mixed = php_constant_default!(UNKNOWN))
+    ) -> true),
+    php_function!("standard", stream_context_set_options(php_param!(context: none), php_param!(options: array)) -> true),
+    php_function!("standard", stream_context_set_params(php_param!(context: none), php_param!(params: array)) -> true),
+    php_function!("standard", stream_context_get_default(
+        php_param!(options: (null|array) = php_default!(null))
+    ) -> none),
+    php_function!("standard", stream_context_set_default(php_param!(options: array)) -> none),
 ];

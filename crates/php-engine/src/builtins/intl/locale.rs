@@ -1419,28 +1419,56 @@ fn minimize_subtags(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     subtags(vm, a, false)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("locale_get_default", get_default),
-    ("locale_set_default", set_default),
-    ("locale_get_primary_language", get_primary_language),
-    ("locale_get_script", get_script),
-    ("locale_get_region", get_region),
-    ("locale_get_keywords", get_keywords),
-    ("locale_get_display_script", get_display_script),
-    ("locale_get_display_region", get_display_region),
-    ("locale_get_display_name", get_display_name),
-    ("locale_get_display_language", get_display_language),
-    ("locale_get_display_variant", get_display_variant),
-    ("locale_compose", compose),
-    ("locale_parse", parse),
-    ("locale_get_all_variants", get_all_variants),
-    ("locale_filter_matches", filter_matches),
-    ("locale_canonicalize", canonicalize),
-    ("locale_lookup", lookup),
-    ("locale_accept_from_http", accept_from_http),
-    ("locale_is_right_to_left", is_right_to_left),
-    ("locale_add_likely_subtags", add_likely_subtags),
-    ("locale_minimize_subtags", minimize_subtags),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "locale_get_default" => get_default() -> string),
+    php_function!("intl", "locale_set_default" => set_default(php_param!(locale: string)) -> true),
+    php_function!("intl", "locale_get_primary_language" => get_primary_language(
+        php_param!(locale: string)
+    ) -> (null|string)),
+    php_function!("intl", "locale_get_script" => get_script(php_param!(locale: string)) -> (null|string)),
+    php_function!("intl", "locale_get_region" => get_region(php_param!(locale: string)) -> (null|string)),
+    php_function!("intl", "locale_get_keywords" => get_keywords(php_param!(locale: string)) -> (null|false|array)),
+    php_function!("intl", "locale_get_display_script" => get_display_script(
+        php_param!(locale: string),
+        php_param!(displayLocale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "locale_get_display_region" => get_display_region(
+        php_param!(locale: string),
+        php_param!(displayLocale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "locale_get_display_name" => get_display_name(
+        php_param!(locale: string),
+        php_param!(displayLocale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "locale_get_display_language" => get_display_language(
+        php_param!(locale: string),
+        php_param!(displayLocale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "locale_get_display_variant" => get_display_variant(
+        php_param!(locale: string),
+        php_param!(displayLocale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "locale_compose" => compose(php_param!(subtags: array)) -> (false|string)),
+    php_function!("intl", "locale_parse" => parse(php_param!(locale: string)) -> (null|array)),
+    php_function!("intl", "locale_get_all_variants" => get_all_variants(php_param!(locale: string)) -> (null|array)),
+    php_function!("intl", "locale_filter_matches" => filter_matches(
+        php_param!(languageTag: string),
+        php_param!(locale: string),
+        php_param!(canonicalize: bool = php_default!(false))
+    ) -> (bool|null)),
+    php_function!("intl", "locale_canonicalize" => canonicalize(php_param!(locale: string)) -> (null|string)),
+    php_function!("intl", "locale_lookup" => lookup(
+        php_param!(languageTag: array),
+        php_param!(locale: string),
+        php_param!(canonicalize: bool = php_default!(false)),
+        php_param!(defaultLocale: (null|string) = php_default!(null))
+    ) -> (null|string)),
+    php_function!("intl", "locale_accept_from_http" => accept_from_http(php_param!(header: string)) -> (false|string)),
+    php_function!("intl", "locale_is_right_to_left" => is_right_to_left(php_param!(locale: string)) -> bool),
+    php_function!("intl", "locale_add_likely_subtags" => add_likely_subtags(
+        php_param!(locale: string)
+    ) -> (false|string)),
+    php_function!("intl", "locale_minimize_subtags" => minimize_subtags(php_param!(locale: string)) -> (false|string)),
 ];
 
 /// The `Locale` static methods, which share the procedural bodies.

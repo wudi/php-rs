@@ -2225,8 +2225,8 @@ impl Vm<'_> {
                 let class = crate::class::class_by_id(scope);
                 self.extensions.class_owner(class.lcname.as_bytes()) == Some("ev")
             });
-        // a stub `= UNKNOWN` default carries no arginfo `default_value`, so the
-        // native ZPP's own ZEND_PARSE_PARAMETERS_START owns the arity
+        // An `UNKNOWN` parameter default leaves arity validation to the
+        // native handler's parameter parser.
         let (min_args, max_args) = if bundled {
             crate::builtins::zpp_arity(func, n).unwrap_or((required, nparams))
         } else {

@@ -1,6 +1,5 @@
-//! ext/intl's builtin classes. The stubs give each class its shape (methods,
-//! constants, signatures); this registers the native bodies and the object
-//! state each one carries.
+//! Native method handlers and object state for ext/intl classes. Their Rust
+//! declarations supply signatures, properties and constants.
 
 use crate::builtins::BuiltinClass;
 
@@ -15,9 +14,7 @@ pub static LOCALE: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-/// Every ext/intl class with a native body. Classes the stubs declare but no
-/// slice implements yet still load from their stub (the generic path), so this
-/// only lists what has real behaviour.
+/// ext/intl classes with native method handlers or native object state.
 pub static CLASSES: &[&BuiltinClass] = &[
     &LOCALE,
     &super::uconverter::CONVERTER,

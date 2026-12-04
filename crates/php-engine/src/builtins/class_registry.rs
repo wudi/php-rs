@@ -1,8 +1,7 @@
 //! The reference build's `EG(class_table)` and interface registry in MINIT
 //! order, which `get_declared_classes()`/`get_declared_interfaces()` report.
 //! Captured from `/opt/homebrew/bin/php -n` (see the tests' expected output);
-//! php-rs implements a subset, so the registry cannot be derived from its own
-//! stubs. Keep in step with the reference binary.
+//! Keep this registry in step with the reference binary's full class table.
 
 pub const CLASSES: &[&str] = &[
     "InternalIterator",

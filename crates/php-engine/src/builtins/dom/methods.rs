@@ -4473,7 +4473,7 @@ pub fn text_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     // `DOMText::__construct` takes an optional value; omitting it leaves the
-    // node content NULL, which is not the same as an empty string. The stub's
+    // node content NULL, which is not the same as an empty string. The declared
     // `= ""` default is pushed into `a`, so count the caller's arguments.
     let data = (vm.frame().num_args > 0).then(|| arg_bytes(vm, a, 0));
     let c = data.as_deref().map(cstr);

@@ -7,7 +7,6 @@ use std::ops::Deref;
 use super::{arg, has_arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::byte_buffer::{ByteBuffer, ByteOutput};
-use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::vm::fmt;
@@ -1358,10 +1357,19 @@ fn json_last_error_msg(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::from(error_msg(vm.ext.json_last_error))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("json_encode", json_encode),
-    ("json_decode", json_decode),
-    ("json_validate", json_validate),
-    ("json_last_error", json_last_error),
-    ("json_last_error_msg", json_last_error_msg),
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("json", json_encode(
+        php_param!(value: mixed), php_param!(flags: int = php_default!(0)),
+        php_param!(depth: int = php_default!(512))
+    ) -> (string|false)),
+    php_function!("json", json_decode(
+        php_param!(json: string), php_param!(associative: (bool|null) = php_default!(null)),
+        php_param!(depth: int = php_default!(512)), php_param!(flags: int = php_default!(0))
+    ) -> mixed),
+    php_function!("json", json_validate(
+        php_param!(json: string), php_param!(depth: int = php_default!(512)),
+        php_param!(flags: int = php_default!(0))
+    ) -> bool),
+    php_function!("json", json_last_error() -> int),
+    php_function!("json", json_last_error_msg() -> string),
 ];

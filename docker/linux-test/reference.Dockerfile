@@ -30,8 +30,8 @@ RUN git init -q /opt/php-src \
     && git fetch -q --depth 1 origin "$PHP_SRC_REV" \
     && git checkout -q --detach FETCH_HEAD
 
-# Same revision and system libraries as the engine build, so every @cvalue the
-# stubs declare resolves to the value this platform's headers define.
+# Use the same system libraries as the engine build so the reference resolves
+# the constant manifest with the platform's header values.
 RUN export PATH="$TOOLCHAIN_PATH" \
     && cd /opt/php-src \
     && ./buildconf --force \

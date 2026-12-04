@@ -3,7 +3,6 @@
 
 use super::{error_message, icu, set_custom_msg, set_error_code};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -28,11 +27,11 @@ pub fn intl_error_name(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::from(icu::error_name(to_long(&arg(a, 0)) as i32))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("intl_get_error_code", intl_get_error_code),
-    ("intl_get_error_message", intl_get_error_message),
-    ("intl_is_failure", intl_is_failure),
-    ("intl_error_name", intl_error_name),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", intl_get_error_code() -> int),
+    php_function!("intl", intl_get_error_message() -> string),
+    php_function!("intl", intl_is_failure(php_param!(errorCode: int)) -> bool),
+    php_function!("intl", intl_error_name(php_param!(errorCode: int)) -> string),
 ];
 
 // ---- INI -------------------------------------------------------------------------------------

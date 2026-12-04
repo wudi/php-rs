@@ -1,8 +1,7 @@
 //! php-engine: a PHP 8.5 compiler and virtual machine modelled on Zend.
 //!
 //! Pipeline: php-parser AST → `compile` (op arrays) → `vm` (executor).
-//! Builtin functions/classes live in `builtins`, with signatures taken from
-//! php-src stub files.
+//! Builtin implementations and their Rust declarations live in `builtins`.
 
 pub mod args;
 pub mod array;

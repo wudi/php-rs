@@ -2,7 +2,6 @@
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -207,9 +206,15 @@ fn highlight_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("highlight_string", highlight_string),
-    ("highlight_file", highlight_file),
-    ("php_strip_whitespace", php_strip_whitespace),
-    ("show_source", highlight_file),
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("standard", highlight_string(
+        php_param!(string: string), php_param!("return": bool = php_default!(false))
+    ) -> (string|true)),
+    php_function!("standard", highlight_file(
+        php_param!(filename: string), php_param!("return": bool = php_default!(false))
+    ) -> (string|bool)),
+    php_function!("standard", php_strip_whitespace(php_param!(filename: string)) -> string),
+    php_function!("standard", "show_source" => highlight_file(
+        php_param!(filename: string), php_param!("return": bool = php_default!(false))
+    ) -> (string|bool)),
 ];

@@ -13,7 +13,7 @@ use crate::array::ArrayHandle;
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::constexpr::CExpr;
-use crate::func::{AttrDecl, BuiltinFn};
+use crate::func::AttrDecl;
 use crate::vm::Vm;
 use crate::vm::make_ref;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -3726,45 +3726,52 @@ pub fn register(vm: &mut Vm) {
     sync_ini(vm);
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("session_name", session_name),
-    ("session_module_name", session_module_name),
-    ("session_save_path", session_save_path),
-    ("session_id", session_id),
-    ("session_create_id", session_create_id),
-    ("session_regenerate_id", session_regenerate_id),
-    ("session_decode", session_decode_fn),
-    ("session_encode", session_encode_fn),
-    ("session_destroy", session_destroy_fn),
-    ("session_unset", session_unset),
-    ("session_gc", session_gc_fn),
-    ("session_get_cookie_params", session_get_cookie_params),
-    ("session_write_close", session_write_close),
-    ("session_commit", session_write_close),
-    ("session_abort", session_abort_fn),
-    ("session_reset", session_reset_fn),
-    ("session_status", session_status_fn),
-    ("session_register_shutdown", session_register_shutdown_fn),
-    ("session_set_save_handler", session_set_save_handler),
-    ("session_cache_limiter", session_cache_limiter),
-    ("session_cache_expire", session_cache_expire),
-    ("session_set_cookie_params", session_set_cookie_params),
-    ("session_start", session_start),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("session", session_name(php_param!(name: (null|string) = php_default!(null))) -> (false|string)),
+    php_function!("session", session_module_name(
+        php_param!(module: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("session", session_save_path(php_param!(path: (null|string) = php_default!(null))) -> (false|string)),
+    php_function!("session", session_id(php_param!(id: (null|string) = php_default!(null))) -> (false|string)),
+    php_function!("session", session_create_id(
+        php_param!(prefix: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|string)),
+    php_function!("session", session_regenerate_id(php_param!(delete_old_session: bool = php_default!(false))) -> bool),
+    php_function!("session", "session_decode" => session_decode_fn(php_param!(data: string)) -> bool),
+    php_function!("session", "session_encode" => session_encode_fn() -> (false|string)),
+    php_function!("session", "session_destroy" => session_destroy_fn() -> bool),
+    php_function!("session", session_unset() -> bool),
+    php_function!("session", "session_gc" => session_gc_fn() -> (false|int)),
+    php_function!("session", session_get_cookie_params() -> array),
+    php_function!("session", session_write_close() -> bool),
+    php_function!("session", "session_commit" => session_write_close() -> bool),
+    php_function!("session", "session_abort" => session_abort_fn() -> bool),
+    php_function!("session", "session_reset" => session_reset_fn() -> bool),
+    php_function!("session", "session_status" => session_status_fn() -> int),
+    php_function!("session", "session_register_shutdown" => session_register_shutdown_fn() -> void),
+    php_function!("session", session_set_save_handler(
+        php_param!(open: none),
+        php_param!(close: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 3 })),
+        php_param!(read: callable = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 4 })),
+        php_param!(write: callable = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 5 })),
+        php_param!(destroy: callable = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 6 })),
+        php_param!(gc: callable = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 7 })),
+        php_param!(create_sid: (null|callable) = php_default!(null)),
+        php_param!(validate_sid: (null|callable) = php_default!(null)),
+        php_param!(update_timestamp: (null|callable) = php_default!(null))
+    ) -> bool; line_end: 11),
+    php_function!("session", session_cache_limiter(
+        php_param!(value: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("session", session_cache_expire(php_param!(value: (null|int) = php_default!(null))) -> (false|int)),
+    php_function!("session", session_set_cookie_params(
+        php_param!(lifetime_or_options: (int|array)),
+        php_param!(path: (null|string) = php_default!(null)),
+        php_param!(domain: (null|string) = php_default!(null)),
+        php_param!(secure: (bool|null) = php_default!(null)),
+        php_param!(httponly: (bool|null) = php_default!(null))
+    ) -> bool),
+    php_function!("session", session_start(
+        php_param!(options: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> bool),
 ];
-
-/// The class stub's `mod_user_is_open` bookkeeping helper used by tests.
-#[allow(dead_code)]
-fn module_is_open(vm: &Vm) -> bool {
-    vm.ext.session.mod_user_is_open
-}
-
-#[allow(dead_code)]
-fn current_serializer(vm: &Vm) -> Option<Serializer> {
-    vm.ext.session.serializer
-}
-
-// keep `HashMap`/`Write` out of the import list while the module is new
-#[allow(unused_imports)]
-use std::collections::HashMap as _;
-#[allow(unused_imports)]
-use std::io::Write as _;

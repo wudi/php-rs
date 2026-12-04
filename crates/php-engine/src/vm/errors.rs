@@ -50,7 +50,7 @@ pub fn error_type_str(t: i64) -> &'static str {
     }
 }
 
-/// Exception property slots (declared order in the Exception/Error stubs).
+/// Exception property slots in the declaration order of Exception and Error.
 pub const EX_MESSAGE: usize = 0;
 pub const EX_STRING: usize = 1;
 pub const EX_CODE: usize = 2;
@@ -1058,8 +1058,8 @@ impl Vm<'_> {
             let Some(v) = a.query(&k, Zval::clone) else {
                 continue;
             };
-            // the constructor is a no-op stub; set the readonly slot directly
-            // (calling into it here would re-enter trace building)
+            // Initialize the readonly slot directly to avoid re-entering trace
+            // construction through the constructor.
             let o = self.instantiate_raw(&ce);
             if let Some(slot) = o.props.borrow_mut().first_mut() {
                 *slot = v;

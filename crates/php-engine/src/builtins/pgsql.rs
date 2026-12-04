@@ -3,7 +3,7 @@
 //!
 //! The `PQ*`/`lo_*` declarations and the shared error-text helpers live in
 //! `builtins/libpq.rs`; this module is the PHP surface: `PgSql\Connection`,
-//! `PgSql\Result` and `PgSql\Lob`, the 123 stub functions, the `pgsql.*` INI
+//! `PgSql\Result` and `PgSql\Lob`, the 123 registered functions, the `pgsql.*` INI
 //! directives and the phpinfo section.
 //!
 //! Ownership mirrors `pgsql.c` exactly: a connection owns its `PGconn` and
@@ -514,7 +514,7 @@ fn conn_or_default(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<Rc<LinkShar
 /// The mandatory `PgSql\Connection $connection` prologue.
 fn conn_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<(*mut PGconn, Rc<LinkShared>), ()> {
     let Some(o) = opt_conn_arg(vm, args, i)? else {
-        // the stub's type check already rejected a non-object
+        // argument preparation already checked the object type
         vm.plain_error(CLOSED_LINK);
         return Err(());
     };
@@ -5253,133 +5253,557 @@ pub fn pg_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 // ---- function table ------------------------------------------------------------
 
-pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("pg_connect", pg_connect),
-    ("pg_pconnect", pg_pconnect),
-    ("pg_connect_poll", pg_connect_poll),
-    ("pg_close", pg_close),
-    ("pg_dbname", pg_dbname),
-    ("pg_last_error", pg_last_error),
-    ("pg_errormessage", pg_last_error),
-    ("pg_options", pg_options),
-    ("pg_port", pg_port),
-    ("pg_tty", pg_tty),
-    ("pg_host", pg_host),
-    ("pg_version", pg_version),
-    ("pg_jit", pg_jit),
-    ("pg_parameter_status", pg_parameter_status),
-    ("pg_ping", pg_ping),
-    ("pg_query", pg_query),
-    ("pg_exec", pg_query),
-    ("pg_query_params", pg_query_params),
-    ("pg_prepare", pg_prepare),
-    ("pg_execute", pg_execute),
-    ("pg_num_rows", pg_num_rows),
-    ("pg_numrows", pg_num_rows),
-    ("pg_num_fields", pg_num_fields),
-    ("pg_numfields", pg_num_fields),
-    ("pg_affected_rows", pg_affected_rows),
-    ("pg_cmdtuples", pg_affected_rows),
-    ("pg_last_notice", pg_last_notice),
-    ("pg_field_table", pg_field_table),
-    ("pg_field_name", pg_field_name),
-    ("pg_fieldname", pg_field_name),
-    ("pg_field_size", pg_field_size),
-    ("pg_fieldsize", pg_field_size),
-    ("pg_field_type", pg_field_type),
-    ("pg_fieldtype", pg_field_type),
-    ("pg_field_type_oid", pg_field_type_oid),
-    ("pg_field_num", pg_field_num),
-    ("pg_fieldnum", pg_field_num),
-    ("pg_fetch_result", pg_fetch_result),
-    ("pg_result", pg_fetch_result),
-    ("pg_fetch_row", pg_fetch_row),
-    ("pg_fetch_assoc", pg_fetch_assoc),
-    ("pg_fetch_array", pg_fetch_array),
-    ("pg_fetch_object", pg_fetch_object),
-    ("pg_fetch_all", pg_fetch_all),
-    ("pg_fetch_all_columns", pg_fetch_all_columns),
-    ("pg_result_seek", pg_result_seek),
-    ("pg_field_prtlen", pg_field_prtlen),
-    ("pg_fieldprtlen", pg_fieldprtlen),
-    ("pg_field_is_null", pg_field_is_null),
-    ("pg_fieldisnull", pg_fieldisnull),
-    ("pg_free_result", pg_free_result),
-    ("pg_freeresult", pg_free_result),
-    ("pg_last_oid", pg_last_oid),
-    ("pg_getlastoid", pg_last_oid),
-    ("pg_result_status", pg_result_status),
-    ("pg_result_error", pg_result_error),
-    ("pg_result_error_field", pg_result_error_field),
-    ("pg_result_memory_size", pg_result_memory_size),
-    ("pg_connection_status", pg_connection_status),
-    ("pg_transaction_status", pg_transaction_status),
-    ("pg_connection_reset", pg_connection_reset),
-    ("pg_get_pid", pg_get_pid),
-    ("pg_socket", pg_socket),
-    ("pg_consume_input", pg_consume_input),
-    ("pg_flush", pg_flush),
-    ("pg_get_notify", pg_get_notify),
-    ("pg_client_encoding", pg_client_encoding),
-    ("pg_clientencoding", pg_client_encoding),
-    ("pg_set_client_encoding", pg_set_client_encoding),
-    ("pg_setclientencoding", pg_set_client_encoding),
-    ("pg_set_error_verbosity", pg_set_error_verbosity),
-    (
-        "pg_set_error_context_visibility",
-        pg_set_error_context_visibility,
-    ),
-    ("pg_escape_string", pg_escape_string),
-    ("pg_escape_bytea", pg_escape_bytea),
-    ("pg_unescape_bytea", pg_unescape_bytea),
-    ("pg_escape_literal", pg_escape_literal),
-    ("pg_escape_identifier", pg_escape_identifier),
-    ("pg_connection_busy", pg_connection_busy),
-    ("pg_cancel_query", pg_cancel_query),
-    ("pg_send_query", pg_send_query),
-    ("pg_send_query_params", pg_send_query_params),
-    ("pg_send_prepare", pg_send_prepare),
-    ("pg_send_execute", pg_send_execute),
-    ("pg_get_result", pg_get_result),
-    ("pg_copy_to", pg_copy_to),
-    ("pg_copy_from", pg_copy_from),
-    ("pg_put_line", pg_put_line),
-    ("pg_end_copy", pg_end_copy),
-    ("pg_put_copy_data", pg_put_copy_data),
-    ("pg_put_copy_end", pg_put_copy_end),
-    ("pg_trace", pg_trace),
-    ("pg_untrace", pg_untrace),
-    ("pg_lo_create", pg_lo_create),
-    ("pg_locreate", pg_lo_create),
-    ("pg_lo_unlink", pg_lo_unlink),
-    ("pg_lounlink", pg_lo_unlink),
-    ("pg_lo_open", pg_lo_open),
-    ("pg_loopen", pg_lo_open),
-    ("pg_lo_close", pg_lo_close),
-    ("pg_loclose", pg_lo_close),
-    ("pg_lo_read", pg_lo_read),
-    ("pg_loread", pg_lo_read),
-    ("pg_lo_write", pg_lo_write),
-    ("pg_lowrite", pg_lo_write),
-    ("pg_lo_read_all", pg_lo_read_all),
-    ("pg_loreadall", pg_lo_read_all),
-    ("pg_lo_seek", pg_lo_seek),
-    ("pg_lo_tell", pg_lo_tell),
-    ("pg_lo_truncate", pg_lo_truncate),
-    ("pg_lo_import", pg_lo_import),
-    ("pg_loimport", pg_lo_import),
-    ("pg_lo_export", pg_lo_export),
-    ("pg_loexport", pg_lo_export),
-    ("pg_change_password", pg_change_password),
-    ("pg_close_stmt", pg_close_stmt),
-    ("pg_set_chunked_rows_size", pg_set_chunked_rows_size),
-    ("pg_socket_poll", pg_socket_poll),
-    ("pg_meta_data", pg_meta_data),
-    ("pg_convert", pg_convert),
-    ("pg_insert", pg_insert),
-    ("pg_update", pg_update),
-    ("pg_delete", pg_delete),
-    ("pg_select", pg_select),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("pgsql", pg_connect(
+        php_param!(connection_string: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+    php_function!("pgsql", pg_pconnect(
+        php_param!(connection_string: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+    php_function!("pgsql", pg_connect_poll(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> int),
+    php_function!("pgsql", pg_close(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> true),
+    php_function!("pgsql", pg_dbname(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", pg_last_error(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", "pg_errormessage" => pg_last_error(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_last_error() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_options(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", pg_port(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", pg_tty(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", pg_host(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", pg_version(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> array),
+    php_function!("pgsql", pg_jit(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> array),
+    php_function!("pgsql", pg_parameter_status(
+        php_param!(connection: none),
+        php_param!(name: string = php_constant_default!(UNKNOWN))
+    ) -> (false|string)),
+    php_function!("pgsql", pg_ping(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> bool),
+    php_function!("pgsql", pg_query(
+        php_param!(connection: none),
+        php_param!(query: string = php_constant_default!(UNKNOWN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", "pg_exec" => pg_query(
+        php_param!(connection: none),
+        php_param!(query: string = php_constant_default!(UNKNOWN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_query_params(
+        php_param!(connection: none),
+        php_param!(query: none),
+        php_param!(params: array = php_constant_default!(UNKNOWN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_prepare(
+        php_param!(connection: none),
+        php_param!(statement_name: string),
+        php_param!(query: string = php_constant_default!(UNKNOWN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_execute(
+        php_param!(connection: none),
+        php_param!(statement_name: none),
+        php_param!(params: array = php_constant_default!(UNKNOWN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_num_rows(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int),
+    php_function!("pgsql", "pg_numrows" => pg_num_rows(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_num_rows() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_num_fields(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int),
+    php_function!("pgsql", "pg_numfields" => pg_num_fields(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_num_fields() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_affected_rows(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int),
+    php_function!("pgsql", "pg_cmdtuples" => pg_affected_rows(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_affected_rows() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_last_notice(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(mode: int = php_constant_default!(PGSQL_NOTICE_LAST))
+    ) -> (bool|string|array)),
+    php_function!("pgsql", pg_field_table(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int),
+        php_param!(oid_only: bool = php_default!(false))
+    ) -> (false|int|string)),
+    php_function!("pgsql", pg_field_name(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> string),
+    php_function!("pgsql", "pg_fieldname" => pg_field_name(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> string; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_field_name() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_field_size(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> int),
+    php_function!("pgsql", "pg_fieldsize" => pg_field_size(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_field_size() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_field_type(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> string),
+    php_function!("pgsql", "pg_fieldtype" => pg_field_type(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> string; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_field_type() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_field_type_oid(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> (int|string)),
+    php_function!("pgsql", pg_field_num(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: string)
+    ) -> int),
+    php_function!("pgsql", "pg_fieldnum" => pg_field_num(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: string)
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_field_num() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_fetch_result(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: none),
+        php_param!(field: (int|string) = php_constant_default!(UNKNOWN))
+    ) -> (null|false|string)),
+    php_function!("pgsql", "pg_result" => pg_fetch_result(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: none),
+        php_param!(field: (int|string) = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> (null|false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_fetch_result() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_fetch_row(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(PGSQL_NUM))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_fetch_assoc(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_fetch_array(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(PGSQL_BOTH))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_fetch_object(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null)),
+        php_param!(class: string = ("'stdClass'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"stdClass"))))),
+        php_param!(constructor_args: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> (false|object)),
+    php_function!("pgsql", pg_fetch_all(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(mode: int = php_constant_default!(PGSQL_ASSOC))
+    ) -> array),
+    php_function!("pgsql", pg_fetch_all_columns(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field: int = php_default!(0))
+    ) -> array),
+    php_function!("pgsql", pg_result_seek(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: int)
+    ) -> bool),
+    php_function!("pgsql", pg_field_prtlen(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: none),
+        php_param!(field: (int|string) = php_constant_default!(UNKNOWN))
+    ) -> (false|int)),
+    php_function!("pgsql", pg_fieldprtlen(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: none),
+        php_param!(field: (int|string) = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> (false|int); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_field_prtlen() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_field_is_null(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: none),
+        php_param!(field: (int|string) = php_constant_default!(UNKNOWN))
+    ) -> (false|int)),
+    php_function!("pgsql", pg_fieldisnull(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(row: none),
+        php_param!(field: (int|string) = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> (false|int); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_field_is_null() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_free_result(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> bool),
+    php_function!("pgsql", "pg_freeresult" => pg_free_result(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_free_result() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_last_oid(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> (false|int|string)),
+    php_function!("pgsql", "pg_getlastoid" => pg_last_oid(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> (false|int|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_last_oid() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_result_status(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(mode: int = php_constant_default!(PGSQL_STATUS_LONG))
+    ) -> (int|string)),
+    php_function!("pgsql", pg_result_error(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> (false|string)),
+    php_function!("pgsql", pg_result_error_field(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+        php_param!(field_code: int)
+    ) -> (null|false|string)),
+    php_function!("pgsql", pg_result_memory_size(
+        php_param!(result: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }])
+    ) -> int),
+    php_function!("pgsql", pg_connection_status(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> int),
+    php_function!("pgsql", pg_transaction_status(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> int),
+    php_function!("pgsql", pg_connection_reset(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("pgsql", pg_get_pid(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> int),
+    php_function!("pgsql", pg_socket(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> none),
+    php_function!("pgsql", pg_consume_input(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("pgsql", pg_flush(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> (bool|int)),
+    php_function!("pgsql", pg_get_notify(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(mode: int = php_constant_default!(PGSQL_ASSOC))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_client_encoding(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("pgsql", "pg_clientencoding" => pg_client_encoding(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> string; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_client_encoding() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_set_client_encoding(
+        php_param!(connection: none),
+        php_param!(encoding: string = php_constant_default!(UNKNOWN))
+    ) -> int),
+    php_function!("pgsql", "pg_setclientencoding" => pg_set_client_encoding(
+        php_param!(connection: none),
+        php_param!(encoding: string = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_set_client_encoding() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_set_error_verbosity(
+        php_param!(connection: none),
+        php_param!(verbosity: int = php_constant_default!(UNKNOWN))
+    ) -> (false|int)),
+    php_function!("pgsql", pg_set_error_context_visibility(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(visibility: int)
+    ) -> int),
+    php_function!("pgsql", pg_escape_string(
+        php_param!(connection: none),
+        php_param!(string: string = php_constant_default!(UNKNOWN))
+    ) -> string),
+    php_function!("pgsql", pg_escape_bytea(
+        php_param!(connection: none),
+        php_param!(string: string = php_constant_default!(UNKNOWN))
+    ) -> string),
+    php_function!("pgsql", pg_unescape_bytea(php_param!(string: string)) -> string),
+    php_function!("pgsql", pg_escape_literal(
+        php_param!(connection: none),
+        php_param!(string: string = php_constant_default!(UNKNOWN))
+    ) -> (false|string)),
+    php_function!("pgsql", pg_escape_identifier(
+        php_param!(connection: none),
+        php_param!(string: string = php_constant_default!(UNKNOWN))
+    ) -> (false|string)),
+    php_function!("pgsql", pg_connection_busy(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("pgsql", pg_cancel_query(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("pgsql", pg_send_query(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(query: string)
+    ) -> (bool|int)),
+    php_function!("pgsql", pg_send_query_params(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(query: string),
+        php_param!(params: array)
+    ) -> (bool|int)),
+    php_function!("pgsql", pg_send_prepare(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(statement_name: string),
+        php_param!(query: string)
+    ) -> (bool|int)),
+    php_function!("pgsql", pg_send_execute(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(statement_name: string),
+        php_param!(params: array)
+    ) -> (bool|int)),
+    php_function!("pgsql", pg_get_result(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_copy_to(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(separator: string = ("\"\\t\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x09"))))),
+        php_param!(null_as: string = ("'\\\\\\\\N'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x5c\x5cN")))))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_copy_from(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(rows: [crate::types::TypeDecl { mask: 64, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Traversable"))] }]),
+        php_param!(separator: string = ("\"\\t\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x09"))))),
+        php_param!(null_as: string = ("'\\\\\\\\N'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x5c\x5cN")))))
+    ) -> bool),
+    php_function!("pgsql", pg_put_line(
+        php_param!(connection: none),
+        php_param!(query: string = php_constant_default!(UNKNOWN))
+    ) -> bool),
+    php_function!("pgsql", pg_end_copy(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> bool),
+    php_function!("pgsql", pg_put_copy_data(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(cmd: string)
+    ) -> int),
+    php_function!("pgsql", pg_put_copy_end(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(error: (null|string) = php_default!(null))
+    ) -> int),
+    php_function!("pgsql", pg_trace(
+        php_param!(filename: string),
+        php_param!(mode: string = ("'w'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"w"))))),
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null)),
+        php_param!(trace_mode: int = php_default!(0))
+    ) -> bool),
+    php_function!("pgsql", pg_untrace(
+        php_param!(connection: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }] = php_default!(null))
+    ) -> true),
+    php_function!("pgsql", pg_lo_create(
+        php_param!(connection: none = php_constant_default!(UNKNOWN)),
+        php_param!(oid: none = php_constant_default!(UNKNOWN))
+    ) -> (false|int|string)),
+    php_function!("pgsql", "pg_locreate" => pg_lo_create(
+        php_param!(connection: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(oid: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> (false|int|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_create() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_unlink(
+        php_param!(connection: none),
+        php_param!(oid: none = php_constant_default!(UNKNOWN))
+    ) -> bool),
+    php_function!("pgsql", "pg_lounlink" => pg_lo_unlink(
+        php_param!(connection: none),
+        php_param!(oid: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_unlink() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_open(
+        php_param!(connection: none),
+        php_param!(oid: none = php_constant_default!(UNKNOWN)),
+        php_param!(mode: string = php_constant_default!(UNKNOWN))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+    php_function!("pgsql", "pg_loopen" => pg_lo_open(
+        php_param!(connection: none),
+        php_param!(oid: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(mode: string = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_open() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_close(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }])
+    ) -> bool),
+    php_function!("pgsql", "pg_loclose" => pg_lo_close(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }])
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_close() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_read(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+        php_param!(length: int = php_default!(8192))
+    ) -> (false|string)),
+    php_function!("pgsql", "pg_loread" => pg_lo_read(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+        php_param!(length: int = php_default!(8192))
+    ) -> (false|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_read() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_write(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+        php_param!(data: string),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("pgsql", "pg_lowrite" => pg_lo_write(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+        php_param!(data: string),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> (false|int); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_write() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_read_all(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }])
+    ) -> int),
+    php_function!("pgsql", "pg_loreadall" => pg_lo_read_all(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }])
+    ) -> int; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_read_all() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_seek(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+        php_param!(offset: int),
+        php_param!(whence: int = php_constant_default!(SEEK_CUR))
+    ) -> bool),
+    php_function!("pgsql", pg_lo_tell(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }])
+    ) -> int),
+    php_function!("pgsql", pg_lo_truncate(
+        php_param!(lob: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cLob"))] }]),
+        php_param!(size: int)
+    ) -> bool),
+    php_function!("pgsql", pg_lo_import(
+        php_param!(connection: none),
+        php_param!(filename: none = php_constant_default!(UNKNOWN)),
+        php_param!(oid: none = php_constant_default!(UNKNOWN))
+    ) -> (false|int|string)),
+    php_function!("pgsql", "pg_loimport" => pg_lo_import(
+        php_param!(connection: none),
+        php_param!(filename: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(oid: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> (false|int|string); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_import() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("pgsql", pg_lo_export(
+        php_param!(connection: none),
+        php_param!(oid: none = php_constant_default!(UNKNOWN)),
+        php_param!(filename: none = php_constant_default!(UNKNOWN))
+    ) -> bool),
+    php_function!("pgsql", "pg_loexport" => pg_lo_export(
+        php_param!(connection: none),
+        php_param!(oid: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 })),
+        php_param!(filename: none = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"use pg_lo_export() instead"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    crate::builtins::signatures::Function {
+        name: "pg_change_password",
+        module: "pgsql",
+        handler: pg_change_password,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"connection"),
+                    ty: Some(crate::types::TypeDecl {
+                        mask: 0,
+                        classes: vec![crate::types::TypeClass::Name(
+                            crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"),
+                        )],
+                    }),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"user"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(6)),
+            flags: 4096,
+            required: Some(3),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("pgsql", pg_close_stmt(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Pgsql\x5cConnection"))] }]),
+        php_param!(statement_name: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_set_chunked_rows_size(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(size: int)
+    ) -> bool),
+    php_function!("pgsql", pg_socket_poll(
+        php_param!(socket: none),
+        php_param!(read: int),
+        php_param!(write: int),
+        php_param!(timeout: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> int),
+    php_function!("pgsql", pg_meta_data(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(extended: bool = php_default!(false))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_convert(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(values: array),
+        php_param!(flags: int = php_default!(0))
+    ) -> (false|array)),
+    php_function!("pgsql", pg_insert(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(values: array),
+        php_param!(flags: int = php_constant_default!(PGSQL_DML_EXEC))
+    ) -> [crate::types::TypeDecl { mask: 38, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cResult"))] }]),
+    php_function!("pgsql", pg_update(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(values: array),
+        php_param!(conditions: array),
+        php_param!(flags: int = php_constant_default!(PGSQL_DML_EXEC))
+    ) -> (bool|string)),
+    php_function!("pgsql", pg_delete(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(conditions: array),
+        php_param!(flags: int = php_constant_default!(PGSQL_DML_EXEC))
+    ) -> (bool|string)),
+    php_function!("pgsql", pg_select(
+        php_param!(connection: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"PgSql\x5cConnection"))] }]),
+        php_param!(table_name: string),
+        php_param!(conditions: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(flags: int = php_constant_default!(PGSQL_DML_EXEC)),
+        php_param!(mode: int = php_constant_default!(PGSQL_ASSOC))
+    ) -> (false|string|array)),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

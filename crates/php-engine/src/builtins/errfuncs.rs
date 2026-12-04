@@ -5,7 +5,6 @@ use crate::array::ArrayHandle;
 
 use super::{arg, has_arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::ops::to_long;
 use crate::vm::{E, Vm};
@@ -3682,93 +3681,155 @@ fn assert_options(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Long(old as i64)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("error_reporting", error_reporting),
-    ("set_error_handler", set_error_handler),
-    ("restore_error_handler", restore_error_handler),
-    ("get_error_handler", get_error_handler),
-    ("set_exception_handler", set_exception_handler),
-    ("restore_exception_handler", restore_exception_handler),
-    ("get_exception_handler", get_exception_handler),
-    ("trigger_error", trigger_error),
-    ("user_error", trigger_error),
-    ("error_log", error_log),
-    ("error_get_last", error_get_last),
-    ("error_clear_last", error_clear_last),
-    ("debug_backtrace", debug_backtrace),
-    ("debug_print_backtrace", debug_print_backtrace),
-    ("register_shutdown_function", register_shutdown_function),
-    ("register_tick_function", register_tick_function),
-    ("unregister_tick_function", unregister_tick_function),
-    ("ini_get", ini_get),
-    ("ini_get_all", ini_get_all),
-    ("ini_set", ini_set),
-    ("ini_parse_quantity", ini_parse_quantity),
-    ("ini_alter", ini_set),
-    ("ini_restore", ini_restore),
-    ("set_include_path", set_include_path),
-    ("get_include_path", get_include_path),
-    ("dl", dl),
-    ("cli_set_process_title", cli_set_process_title),
-    ("cli_get_process_title", cli_get_process_title),
-    ("gc_collect_cycles", gc_collect_cycles),
-    ("gc_enabled", gc_enabled),
-    ("gc_enable", gc_enable),
-    ("gc_disable", gc_disable),
-    ("gc_mem_caches", gc_mem_caches),
-    ("gc_status", gc_status),
-    ("memory_get_usage", memory_get_usage),
-    ("memory_get_peak_usage", memory_get_peak_usage),
-    ("memory_reset_peak_usage", memory_reset_peak_usage),
-    ("php_sapi_name", php_sapi_name),
-    ("phpversion", phpversion),
-    ("zend_version", zend_version),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("Core", error_reporting(php_param!(error_level: (null|int) = php_default!(null))) -> int),
+    php_function!("Core", set_error_handler(
+        php_param!(callback: (null|callable)),
+        php_param!(error_levels: int = php_constant_default!(E_ALL))
+    ) -> none),
+    php_function!("Core", restore_error_handler() -> true),
+    php_function!("Core", get_error_handler() -> (null|callable)),
+    php_function!("Core", set_exception_handler(php_param!(callback: (null|callable))) -> none),
+    php_function!("Core", restore_exception_handler() -> true),
+    php_function!("Core", get_exception_handler() -> (null|callable)),
+    php_function!("Core", trigger_error(
+        php_param!(message: string),
+        php_param!(error_level: int = php_constant_default!(E_USER_NOTICE))
+    ) -> true),
+    php_function!("Core", "user_error" => trigger_error(
+        php_param!(message: string),
+        php_param!(error_level: int = php_constant_default!(E_USER_NOTICE))
+    ) -> true),
+    php_function!("standard", error_log(
+        php_param!(message: string),
+        php_param!(message_type: int = php_default!(0)),
+        php_param!(destination: (null|string) = php_default!(null)),
+        php_param!(additional_headers: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("standard", error_get_last() -> (null|array)),
+    php_function!("standard", error_clear_last() -> void),
+    php_function!("Core", debug_backtrace(
+        php_param!(options: int = php_constant_default!(DEBUG_BACKTRACE_PROVIDE_OBJECT)),
+        php_param!(limit: int = php_default!(0))
+    ) -> array),
+    php_function!("Core", debug_print_backtrace(
+        php_param!(options: int = php_default!(0)),
+        php_param!(limit: int = php_default!(0))
+    ) -> void),
+    php_function!("standard", register_shutdown_function(
+        php_param!(callback: callable),
+        php_param!(...args: mixed)
+    ) -> void),
+    php_function!("standard", register_tick_function(
+        php_param!(callback: callable),
+        php_param!(...args: mixed)
+    ) -> bool),
+    php_function!("standard", unregister_tick_function(php_param!(callback: callable)) -> void),
+    php_function!("standard", ini_get(php_param!(option: string)) -> (false|string)),
+    php_function!("standard", ini_get_all(
+        php_param!(extension: (null|string) = php_default!(null)),
+        php_param!(details: bool = php_default!(true))
+    ) -> (false|array)),
+    php_function!("standard", ini_set(
+        php_param!(option: string),
+        php_param!(value: (bool|null|int|float|string))
+    ) -> (false|string)),
+    php_function!("standard", ini_parse_quantity(php_param!(shorthand: string)) -> int),
+    php_function!("standard", "ini_alter" => ini_set(
+        php_param!(option: string),
+        php_param!(value: (bool|null|int|float|string))
+    ) -> (false|string)),
+    php_function!("standard", ini_restore(php_param!(option: string)) -> void),
+    php_function!("standard", set_include_path(php_param!(include_path: string)) -> (false|string)),
+    php_function!("standard", get_include_path() -> (false|string)),
+    php_function!("standard", dl(php_param!(extension_filename: string)) -> bool),
+    php_function!("standard", cli_set_process_title(php_param!(title: string)) -> bool),
+    php_function!("standard", cli_get_process_title() -> (null|string)),
+    php_function!("Core", gc_collect_cycles() -> int),
+    php_function!("Core", gc_enabled() -> bool),
+    php_function!("Core", gc_enable() -> void),
+    php_function!("Core", gc_disable() -> void),
+    php_function!("Core", gc_mem_caches() -> int),
+    php_function!("Core", gc_status() -> array),
+    php_function!("standard", memory_get_usage(php_param!(real_usage: bool = php_default!(false))) -> int),
+    php_function!("standard", memory_get_peak_usage(php_param!(real_usage: bool = php_default!(false))) -> int),
+    php_function!("standard", memory_reset_peak_usage() -> void),
+    php_function!("standard", php_sapi_name() -> (false|string)),
+    php_function!("standard", phpversion(php_param!(extension: (null|string) = php_default!(null))) -> (false|string)),
+    php_function!("Core", zend_version() -> string),
     #[cfg(not(target_os = "wasi"))]
-    ("php_uname", php_uname),
-    ("getenv", getenv),
-    ("putenv", putenv),
-    ("microtime", microtime),
-    ("time", time),
-    ("hrtime", hrtime),
-    ("usleep", usleep),
-    ("time_sleep_until", time_sleep_until),
-    ("time_nanosleep", time_nanosleep),
-    ("sleep", sleep),
-    ("getopt", getopt),
-    ("set_time_limit", set_time_limit),
-    ("extension_loaded", extension_loaded),
-    ("get_loaded_extensions", get_loaded_extensions),
+    php_function!("standard", php_uname(
+        php_param!(mode: string = ("'a'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"a")))))
+    ) -> string),
+    php_function!("standard", getenv(
+        php_param!(name: (null|string) = php_default!(null)),
+        php_param!(local_only: bool = php_default!(false))
+    ) -> (false|string|array)),
+    php_function!("standard", putenv(php_param!(assignment: string)) -> bool),
+    php_function!("standard", microtime(php_param!(as_float: bool = php_default!(false))) -> (float|string)),
+    php_function!("date", time() -> int),
+    php_function!("standard", hrtime(php_param!(as_number: bool = php_default!(false))) -> (false|int|float|array)),
+    php_function!("standard", usleep(php_param!(microseconds: int)) -> void),
+    php_function!("standard", time_sleep_until(php_param!(timestamp: float)) -> bool),
+    php_function!("standard", time_nanosleep(php_param!(seconds: int), php_param!(nanoseconds: int)) -> (bool|array)),
+    php_function!("standard", sleep(php_param!(seconds: int)) -> int),
+    php_function!("standard", getopt(
+        php_param!(short_options: string),
+        php_param!(long_options: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(&rest_index: none = php_default!(null))
+    ) -> (false|array)),
+    php_function!("standard", set_time_limit(php_param!(seconds: int)) -> bool),
+    php_function!("Core", extension_loaded(php_param!(extension: string)) -> bool),
+    php_function!("Core", get_loaded_extensions(php_param!(zend_extensions: bool = php_default!(false))) -> array),
     #[cfg(not(target_os = "wasi"))]
-    ("getmypid", getmypid),
-    ("getmyuid", getmyuid),
-    ("getmygid", getmygid),
-    ("getmyinode", getmyinode),
-    ("getlastmod", getlastmod),
+    php_function!("standard", getmypid() -> (false|int)),
+    php_function!("standard", getmyuid() -> (false|int)),
+    php_function!("standard", getmygid() -> (false|int)),
+    php_function!("standard", getmyinode() -> (false|int)),
+    php_function!("standard", getlastmod() -> (false|int)),
     #[cfg(not(target_os = "wasi"))]
-    ("get_current_user", get_current_user),
+    php_function!("standard", get_current_user() -> string),
     #[cfg(not(target_os = "wasi"))]
-    ("getrusage", getrusage),
+    php_function!("standard", getrusage(php_param!(mode: int = php_default!(0))) -> (false|array)),
     #[cfg(not(target_os = "wasi"))]
-    ("sys_getloadavg", sys_getloadavg),
-    ("connection_aborted", connection_aborted),
-    ("get_extension_funcs", get_extension_funcs),
-    ("get_cfg_var", get_cfg_var),
-    ("getcwd", getcwd),
-    ("chdir", chdir),
+    php_function!("standard", sys_getloadavg() -> (false|array)),
+    php_function!("standard", connection_aborted() -> int),
+    php_function!("Core", get_extension_funcs(php_param!(extension: string)) -> (false|array)),
+    php_function!("standard", get_cfg_var(php_param!(option: string)) -> (false|string|array)),
+    php_function!("standard", getcwd() -> (false|string)),
+    php_function!("standard", chdir(php_param!(directory: string)) -> bool),
     #[cfg(not(target_os = "wasi"))]
-    ("chroot", chroot),
-    ("sys_get_temp_dir", sys_get_temp_dir),
-    ("headers_sent", headers_sent),
-    ("header_register_callback", header_register_callback),
-    ("headers_list", headers_list),
-    ("header", header),
-    ("header_remove", header_remove),
-    ("http_response_code", http_response_code),
-    ("ignore_user_abort", ignore_user_abort),
-    ("connection_status", connection_status),
-    ("ob_implicit_flush_dummy", noop_true),
-    ("assert", assert_fn),
-    ("assert_options", assert_options),
+    php_function!("standard", chroot(php_param!(directory: string)) -> bool),
+    php_function!("standard", sys_get_temp_dir() -> string),
+    php_function!("standard", headers_sent(
+        php_param!(&filename: none = php_default!(null)),
+        php_param!(&line: none = php_default!(null))
+    ) -> bool),
+    php_function!("standard", header_register_callback(php_param!(callback: callable)) -> bool),
+    php_function!("standard", headers_list() -> array),
+    php_function!("standard", header(
+        php_param!(header: string),
+        php_param!(replace: bool = php_default!(true)),
+        php_param!(response_code: int = php_default!(0))
+    ) -> void),
+    php_function!("standard", header_remove(php_param!(name: (null|string) = php_default!(null))) -> void),
+    php_function!("standard", http_response_code(php_param!(response_code: int = php_default!(0))) -> (bool|int)),
+    php_function!("standard", ignore_user_abort(php_param!(enable: (bool|null) = php_default!(null))) -> int),
+    php_function!("standard", connection_status() -> int),
+    crate::builtins::signatures::Function {
+        name: "ob_implicit_flush_dummy",
+        module: "Core",
+        handler: noop_true,
+        signature: None,
+    },
+    php_function!("standard", "assert" => assert_fn(
+        php_param!(assertion: mixed),
+        php_param!(description: [crate::types::TypeDecl { mask: 33, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Throwable"))] }] = php_default!(null))
+    ) -> bool),
+    php_function!("standard", assert_options(
+        php_param!(option: int),
+        php_param!(value: mixed = ("UNKNOWN", crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"UNKNOWN"), fallback: None, line: 2 }))
+    ) -> mixed; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.3"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
 ];
 
 #[cfg(test)]

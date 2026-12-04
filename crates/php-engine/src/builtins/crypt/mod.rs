@@ -6,7 +6,6 @@ mod bf_tables;
 use super::arg;
 use crate::args::Arguments as CallArgs;
 use crate::builtins::hash::md5_digest;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -1019,7 +1018,51 @@ fn des_crypt(key: &[u8], setting: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("crypt", crypt)];
+pub static FUNCS: &[crate::builtins::signatures::Function] =
+    &[crate::builtins::signatures::Function {
+        name: "crypt",
+        module: "standard",
+        handler: crypt,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"string"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"salt"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(32)),
+            flags: 4096,
+            required: Some(2),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    }];
 
 /// The crypt result for a setting, or None when it cannot be honoured. This
 /// is `php_crypt()`'s dispatch without the PHP-level "*0"/"*1" fallback, which

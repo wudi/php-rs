@@ -3,7 +3,6 @@
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -546,4 +545,14 @@ fn size_of_var(n: i64) -> i64 {
     n
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("pack", pack), ("unpack", unpack)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", pack(
+        php_param!(format: string),
+        php_param!(...values: mixed)
+    ) -> string),
+    php_function!("standard", unpack(
+        php_param!(format: string),
+        php_param!(string: string),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|array)),
+];

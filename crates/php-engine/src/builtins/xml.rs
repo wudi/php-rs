@@ -19,7 +19,6 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj, object_by_handle};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -1551,58 +1550,95 @@ fn xml_parser_get_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 // ---- registration -----------------------------------------------------------
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("xml_parser_create", xml_parser_create),
-    ("xml_parser_create_ns", xml_parser_create_ns),
-    ("xml_set_object", xml_set_object),
-    ("xml_set_element_handler", xml_set_element_handler),
-    (
-        "xml_set_character_data_handler",
-        xml_set_character_data_handler,
-    ),
-    (
-        "xml_set_processing_instruction_handler",
-        xml_set_processing_instruction_handler,
-    ),
-    ("xml_set_default_handler", xml_set_default_handler),
-    (
-        "xml_set_unparsed_entity_decl_handler",
-        xml_set_unparsed_entity_decl_handler,
-    ),
-    (
-        "xml_set_notation_decl_handler",
-        xml_set_notation_decl_handler,
-    ),
-    (
-        "xml_set_external_entity_ref_handler",
-        xml_set_external_entity_ref_handler,
-    ),
-    (
-        "xml_set_start_namespace_decl_handler",
-        xml_set_start_namespace_decl_handler,
-    ),
-    (
-        "xml_set_end_namespace_decl_handler",
-        xml_set_end_namespace_decl_handler,
-    ),
-    ("xml_parse", xml_parse),
-    ("xml_parse_into_struct", xml_parse_into_struct),
-    ("xml_get_error_code", xml_get_error_code),
-    ("xml_error_string", xml_error_string),
-    ("xml_get_current_line_number", xml_get_current_line_number),
-    (
-        "xml_get_current_column_number",
-        xml_get_current_column_number,
-    ),
-    ("xml_get_current_byte_index", xml_get_current_byte_index),
-    ("xml_parser_free", xml_parser_free),
-    ("xml_parser_set_option", xml_parser_set_option),
-    ("xml_parser_get_option", xml_parser_get_option),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("xml", xml_parser_create(
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+    php_function!("xml", xml_parser_create_ns(
+        php_param!(encoding: (null|string) = php_default!(null)),
+        php_param!(separator: string = ("':'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b":")))))
+    ) -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+    php_function!("xml", xml_set_object(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(object: object)
+    ) -> true; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.4")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"provide a proper method callable to xml_set_*_handler() functions"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("xml", xml_set_element_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(start_handler: (null|string|callable)),
+        php_param!(end_handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_character_data_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_processing_instruction_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_default_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_unparsed_entity_decl_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_notation_decl_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_external_entity_ref_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_start_namespace_decl_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_set_end_namespace_decl_handler(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(handler: (null|string|callable))
+    ) -> true),
+    php_function!("xml", xml_parse(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(data: string),
+        php_param!(is_final: bool = php_default!(false))
+    ) -> int),
+    php_function!("xml", xml_parse_into_struct(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(data: string),
+        php_param!(&values: none),
+        php_param!(&index: none = php_default!(null))
+    ) -> (false|int)),
+    php_function!("xml", xml_get_error_code(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }])
+    ) -> int),
+    php_function!("xml", xml_error_string(php_param!(error_code: int)) -> (null|string)),
+    php_function!("xml", xml_get_current_line_number(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }])
+    ) -> int),
+    php_function!("xml", xml_get_current_column_number(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }])
+    ) -> int),
+    php_function!("xml", xml_get_current_byte_index(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }])
+    ) -> int),
+    php_function!("xml", xml_parser_free(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }])
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.5")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"as it has no effect since PHP 8.0"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("xml", xml_parser_set_option(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(option: int),
+        php_param!(value: none)
+    ) -> bool),
+    php_function!("xml", xml_parser_get_option(
+        php_param!(parser: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"XMLParser"))] }]),
+        php_param!(option: int)
+    ) -> (bool|int|string)),
 ];
 
 /// The LIBXML_* constants `ext/libxml` registers. XML_ERROR_*/XML_OPTION_*/
-/// XML_SAX_IMPL come from the stub's `@cvalue` declarations instead
-/// (`stub_consts.rs`).
+/// XML_SAX_IMPL come from the generated reference constant table.
 pub fn register(vm: &mut Vm) {
     let dotted = unsafe {
         let p = php_xml_shim_libxml_dotted_version();

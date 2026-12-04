@@ -5,7 +5,6 @@
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -1071,25 +1070,47 @@ fn cal_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     cal_info_one(cal)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("cal_days_in_month", cal_days_in_month),
-    ("cal_from_jd", cal_from_jd),
-    ("cal_info", cal_info),
-    ("cal_to_jd", cal_to_jd),
-    ("easter_date", easter_date),
-    ("easter_days", easter_days),
-    ("frenchtojd", frenchtojd),
-    ("gregoriantojd", gregoriantojd),
-    ("jddayofweek", jddayofweek),
-    ("jdmonthname", jdmonthname),
-    ("jdtofrench", jdtofrench),
-    ("jdtogregorian", jdtogregorian),
-    ("jdtojewish", jdtojewish),
-    ("jdtojulian", jdtojulian),
-    ("jdtounix", jdtounix),
-    ("jewishtojd", jewishtojd),
-    ("juliantojd", juliantojd),
-    ("unixtojd", unixtojd),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("calendar", cal_days_in_month(
+        php_param!(calendar: int),
+        php_param!(month: int),
+        php_param!(year: int)
+    ) -> int),
+    php_function!("calendar", cal_from_jd(php_param!(julian_day: int), php_param!(calendar: int)) -> array),
+    php_function!("calendar", cal_info(php_param!(calendar: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))) -> array),
+    php_function!("calendar", cal_to_jd(
+        php_param!(calendar: int),
+        php_param!(month: int),
+        php_param!(day: int),
+        php_param!(year: int)
+    ) -> int),
+    php_function!("calendar", easter_date(
+        php_param!(year: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(CAL_EASTER_DEFAULT))
+    ) -> int),
+    php_function!("calendar", easter_days(
+        php_param!(year: (null|int) = php_default!(null)),
+        php_param!(mode: int = php_constant_default!(CAL_EASTER_DEFAULT))
+    ) -> int),
+    php_function!("calendar", frenchtojd(php_param!(month: int), php_param!(day: int), php_param!(year: int)) -> int),
+    php_function!("calendar", gregoriantojd(php_param!(month: int), php_param!(day: int), php_param!(year: int)) -> int),
+    php_function!("calendar", jddayofweek(
+        php_param!(julian_day: int),
+        php_param!(mode: int = php_constant_default!(CAL_DOW_DAYNO))
+    ) -> (int|string)),
+    php_function!("calendar", jdmonthname(php_param!(julian_day: int), php_param!(mode: int)) -> string),
+    php_function!("calendar", jdtofrench(php_param!(julian_day: int)) -> string),
+    php_function!("calendar", jdtogregorian(php_param!(julian_day: int)) -> string),
+    php_function!("calendar", jdtojewish(
+        php_param!(julian_day: int),
+        php_param!(hebrew: bool = php_default!(false)),
+        php_param!(flags: int = php_default!(0))
+    ) -> string),
+    php_function!("calendar", jdtojulian(php_param!(julian_day: int)) -> string),
+    php_function!("calendar", jdtounix(php_param!(julian_day: int)) -> int),
+    php_function!("calendar", jewishtojd(php_param!(month: int), php_param!(day: int), php_param!(year: int)) -> int),
+    php_function!("calendar", juliantojd(php_param!(month: int), php_param!(day: int), php_param!(year: int)) -> int),
+    php_function!("calendar", unixtojd(php_param!(timestamp: (null|int) = php_default!(null))) -> (false|int)),
 ];
 
 #[cfg(test)]

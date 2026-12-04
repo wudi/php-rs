@@ -115,9 +115,8 @@ libraries, 17 from Homebrew. It included the full extension set, builtin
 Composer, `clap`, FPM and the builtin HTTP server. The standalone
 `php-rs-runtime` uses `php-engine` with `default-features = false`.
 Its `runtime` profile uses `opt-level = "z"`, fat LTO,
-`strip = "symbols"` and `panic = "abort"`. The engine build script omits
-stub text for disabled extensions from `.rodata` based on
-`CARGO_FEATURE_EXT_*`. Argon2 linking is controlled by the optional
+`strip = "symbols"` and `panic = "abort"`. Cargo features gate the Rust
+declarations for optional extensions. Argon2 linking is controlled by the optional
 `password-argon2` feature. [Runtime manifest](../crates/php-runtime/Cargo.toml)
 and [engine build script](../crates/php-engine/build.rs).
 

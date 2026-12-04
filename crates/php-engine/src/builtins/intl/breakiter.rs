@@ -581,7 +581,7 @@ fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn get_parts_iterator(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    // the stub types $type as string, so this is the coerced text
+    // argument preparation coerces the declared string parameter
     let key_type = match a.first() {
         Some(v) => vm.to_long_cast(&v.deref()),
         None => 0,

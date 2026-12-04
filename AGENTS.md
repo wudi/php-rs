@@ -105,10 +105,10 @@ VM. The crates under `crates/` own these layers.
 - `php-engine` compiles ASTs to Zend-like op arrays in `src/compile/` and
   `src/opcode.rs`. `src/vm/` handles values, call frames, errors, include
   and eval, generators, fibers and GC. `src/builtins/` implements extensions.
-  `build.rs` slices php-src stubs into per-declaration snippets for lazy
-  signature parsing, compiles vendored C and C++ with `cc`, and configures
-  native linking. The native sources include timelib, Lexbor and shims for
-  DOM, XML, XSL, MySQL and Intl.
+  Internal signatures are declared in the Rust function registration tables
+  and class declarations. `build.rs` compiles vendored C and C++ with `cc`
+  and configures native linking. The native sources include timelib, Lexbor
+  and shims for DOM, XML, XSL, MySQL and Intl.
 - `php-cli` builds `php-rs` and `php-fpm`. Default file execution and
   `--run` use `php_engine::Vm`, which owns the output buffers. The option
   table is in `src/cli.rs` and order-dependent mode conflicts are handled in
@@ -181,13 +181,13 @@ target/php-reference-8.5.14-dev/sapi/cli/php -n scripts/gen_extension_metadata.p
   crates/php-engine/src/builtins/extension_metadata.rs
 ```
 
-### Stub constants
+### Reference constants
 
-`scripts/gen_stub_constants.php` reads `@cvalue` declarations initialized to
-`UNKNOWN` in `crates/php-engine/stubs/`. It reads PHP values through
-`constant()` and `ReflectionClass::getConstant()`, reports unavailable
-constants to stderr and leaves them undefined in the table. Omit the output
-path to write to stdout.
+`scripts/gen_stub_constants.php` reads global names and platform-dependent class
+constants from `scripts/reference_constant_inputs.json`. It reads PHP values through
+`constant()` and `ReflectionClass::getConstant()`, reports unavailable constants
+to stderr and leaves them undefined in the table. Omit the output path to write
+to stdout.
 
 ```sh
 ref=target/php-reference-8.5.14-dev/sapi/cli/php
@@ -210,7 +210,7 @@ docker run --rm -v "$PWD:/src" -w /src php-rs-linux-ref \
 `GLOBAL_CONSTANTS` registers after the handwritten table in
 `builtins/constants.rs`, which supplies runtime build values such as install
 paths, `PHP_BINARY` and `PCRE_VERSION`. `builtins/classes.rs` substitutes
-`CLASS_CONSTANTS` into stub class declarations. See the
+`CLASS_CONSTANTS` into internal class declarations. See the
 [build identity guide](docs/php-8.5.14-upgrade.md#tests-that-compare-build-metadata)
 for tests that need the reference's install paths and other build metadata.
 

@@ -15,10 +15,9 @@ The registry rejects ambiguous names, missing required dependencies, conflicts,
 cycles and conflicting native function handlers. Missing optional dependencies
 are allowed. Module lookup is case-insensitive and length-aware.
 
-Implementation files are not necessarily PHP extension boundaries. A table may
-contain Core and standard functions together. The registry attributes each native
-function with the generated stub metadata instead of assuming Rust file names
-identify PHP modules. Native handler lookup remains a direct function pointer.
+An implementation table can contain functions from several PHP extensions.
+Each native function registration identifies its owning extension explicitly.
+Native handler lookup remains a direct function pointer.
 
 The following orders are deliberately distinct:
 
@@ -67,21 +66,51 @@ Native handlers in mixed Rust files are normalized before selection, so ctype
 can be enabled independently of standard. Builtin implementation tables cannot
 be replaced through the public builder; custom modules have their own tables.
 
-`ExtensionDefinition::new` creates a custom module; `with_tables` attaches native
-functions and `with_version` supplies its version. Custom functions participate
-in `get_extension_funcs` and reflection without pretending they belong to a
-php-src stub module. The public `php_engine::extension` module reexports the
-authoring API. This Rust API is separate from the versioned external native ABI. Run the
-working embedded-host example with:
+`ExtensionDefinition::new` creates a custom module. `with_tables` attaches native
+functions and `with_version` supplies its version. `get_extension_funcs` and
+reflection report each custom function under its registered module. The public
+`php_engine::extension` module reexports the Rust authoring API. To run the
+embedded-host example, use:
 
 ```sh
 cargo run -p php-engine --example extension
 ```
 
+## Bundled declarations
+
+Use `php_function!` with `php_param!` in the same table as the native handler.
+Use `php_method!` in the owning class declaration. These macros construct PHP
+signature metadata as Rust data, including parameter names, types and defaults.
+
+```rust
+php_function!("standard", sort(
+    php_param!(&array: array),
+    php_param!(flags: int = php_constant_default!(SORT_REGULAR))
+) -> true)
+```
+
+Use `prefer &` for a parameter that prefers a reference, `...` for variadic
+parameters, and a string literal for a PHP parameter name that is a Rust keyword.
+An internal class declares methods, inheritance, properties and constants in
+`builtins/class_declarations.rs`. The VM materializes its own function and class
+objects on demand.
+
+For example, `JsonSerializable` declares its method with the public, abstract
+and tentative return type flags.
+
+```rust
+php_method!(b"jsonSerialize", () -> mixed;
+    flags: acc::PUBLIC | acc::ABSTRACT | acc::TENTATIVE_RETURN_TYPE)
+```
+
+The `functions/native_rust_signatures.php` differential case checks calls,
+named arguments, by-reference parameters and Reflection metadata.
+
 ## Native function, constant and INI declarations
 
-`with_functions` takes `FunctionDefinition` records: registered name, native
-handler and PHP declaration source without an opening tag. Namespace/import
+For an embedded host or native extension, `with_functions` takes
+`FunctionDefinition` records with the registered name, native handler and PHP
+declaration source without an opening tag. Namespace/import
 statements and one empty function are permitted. Registry preparation parses and
 compiles the signature, rejects executable code and mismatched/duplicate names,
 and stores no compiled PHP values. Each VM lazily materializes its own metadata.
@@ -375,9 +404,9 @@ CLI native-loader tests also run with these optional features disabled. On macOS
 Foundation backends such as PCRE, timelib, password hashing and shared text/URI
 helpers remain required by the bundled engine. This feature set controls optional
 native provider families; registry selection controls the PHP module surface.
-Generated PHP stub metadata remains available to identify ownership, but cannot
-activate a module whose implementation was compiled out. Shared implementation
-tables discard functions owned by absent providers.
+Rust declarations identify the owning module. Shared implementation tables
+discard functions owned by absent providers, and Cargo features gate the
+corresponding class declarations.
 
 Phar compression and signature inventories follow the selected request registry.
 Archive open rejects unavailable whole-file and entry compression before decoding;
@@ -412,7 +441,7 @@ The extension SDK implements the following contracts:
 - [x] Route native class behavior, constants and INI ownership through the registry,
   retaining lazy declarations and PHP-visible ordering.
 - [x] Provide a supported registry selection/construction path for embedded hosts;
-  unavailable modules must not be materialized from otherwise-present stubs.
+  gate declarations on the enabled module set.
 - [x] Finish lifecycle contracts for failed startup, request shutdown, post-shutdown,
   process/persistent state and cleanup across reusable worker requests.
 - [x] Provide request-scoped native state that exposes held PHP references to GC,

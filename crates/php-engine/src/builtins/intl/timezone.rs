@@ -9,7 +9,6 @@ use std::ffi::c_char;
 use super::icu::{self, U_ZERO_ERROR};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -958,35 +957,81 @@ pub static TIMEZONE: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("intltz_create_time_zone", create_time_zone),
-    ("intltz_from_date_time_zone", from_date_time_zone),
-    ("intltz_create_default", create_default),
-    ("intltz_get_gmt", get_gmt),
-    ("intltz_get_unknown", get_unknown),
-    ("intltz_create_enumeration", create_enumeration),
-    ("intltz_count_equivalent_ids", count_equivalent_ids),
-    (
-        "intltz_create_time_zone_id_enumeration",
-        create_time_zone_id_enumeration,
-    ),
-    ("intltz_get_canonical_id", get_canonical_id),
-    ("intltz_get_region", get_region),
-    ("intltz_get_tz_data_version", get_tz_data_version),
-    ("intltz_get_equivalent_id", get_equivalent_id),
-    ("intltz_get_iana_id", get_iana_id),
-    ("intltz_get_id", get_id),
-    ("intltz_use_daylight_time", use_daylight_time),
-    ("intltz_get_offset", get_offset),
-    ("intltz_get_raw_offset", get_raw_offset),
-    ("intltz_has_same_rules", has_same_rules),
-    ("intltz_get_display_name", get_display_name),
-    ("intltz_get_dst_savings", get_dst_savings),
-    ("intltz_to_date_time_zone", to_date_time_zone),
-    ("intltz_get_error_code", get_error_code),
-    ("intltz_get_error_message", get_error_message),
-    ("intltz_get_windows_id", get_windows_id),
-    ("intltz_get_id_for_windows_id", get_id_for_windows_id),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "intltz_create_time_zone" => create_time_zone(
+        php_param!(timezoneId: string)
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "intltz_from_date_time_zone" => from_date_time_zone(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }])
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "intltz_create_default" => create_default() -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "intltz_get_gmt" => get_gmt() -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "intltz_get_unknown" => get_unknown() -> [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+    php_function!("intl", "intltz_create_enumeration" => create_enumeration(
+        php_param!(countryOrRawOffset: (null|int|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlIterator"))] }]),
+    php_function!("intl", "intltz_count_equivalent_ids" => count_equivalent_ids(
+        php_param!(timezoneId: string)
+    ) -> (false|int)),
+    php_function!("intl", "intltz_create_time_zone_id_enumeration" => create_time_zone_id_enumeration(
+        php_param!("type": int),
+        php_param!(region: (null|string) = php_default!(null)),
+        php_param!(rawOffset: (null|int) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlIterator"))] }]),
+    php_function!("intl", "intltz_get_canonical_id" => get_canonical_id(
+        php_param!(timezoneId: string),
+        php_param!(&isSystemId: none = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "intltz_get_region" => get_region(php_param!(timezoneId: string)) -> (false|string)),
+    php_function!("intl", "intltz_get_tz_data_version" => get_tz_data_version() -> (false|string)),
+    php_function!("intl", "intltz_get_equivalent_id" => get_equivalent_id(
+        php_param!(timezoneId: string),
+        php_param!(offset: int)
+    ) -> (false|string)),
+    php_function!("intl", "intltz_get_iana_id" => get_iana_id(php_param!(timezoneId: string)) -> (false|string)),
+    php_function!("intl", "intltz_get_id" => get_id(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "intltz_use_daylight_time" => use_daylight_time(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> bool),
+    php_function!("intl", "intltz_get_offset" => get_offset(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+        php_param!(timestamp: float),
+        php_param!(local: bool),
+        php_param!(&rawOffset: none),
+        php_param!(&dstOffset: none)
+    ) -> bool),
+    php_function!("intl", "intltz_get_raw_offset" => get_raw_offset(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> int),
+    php_function!("intl", "intltz_has_same_rules" => has_same_rules(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+        php_param!(other: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> bool),
+    php_function!("intl", "intltz_get_display_name" => get_display_name(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }]),
+        php_param!(dst: bool = php_default!(false)),
+        php_param!(style: int = ("IntlTimeZone::DISPLAY_LONG", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"IntlTimeZone"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"IntlTimeZone"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"DISPLAY_LONG")))) })),
+        php_param!(locale: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("intl", "intltz_get_dst_savings" => get_dst_savings(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> int),
+    php_function!("intl", "intltz_to_date_time_zone" => to_date_time_zone(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"DateTimeZone"))] }]),
+    php_function!("intl", "intltz_get_error_code" => get_error_code(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "intltz_get_error_message" => get_error_message(
+        php_param!(timezone: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"IntlTimeZone"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "intltz_get_windows_id" => get_windows_id(php_param!(timezoneId: string)) -> (false|string)),
+    php_function!("intl", "intltz_get_id_for_windows_id" => get_id_for_windows_id(
+        php_param!(timezoneId: string),
+        php_param!(region: (null|string) = php_default!(null))
+    ) -> (false|string)),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

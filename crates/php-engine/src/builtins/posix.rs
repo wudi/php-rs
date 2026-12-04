@@ -4,7 +4,6 @@ use crate::args::Arguments as CallArgs;
 use std::os::fd::RawFd;
 
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::resource::{ResourceKind, Stream, StreamData};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -805,49 +804,75 @@ fn ctermid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zs(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("posix_kill", kill),
-    ("posix_getpid", getpid),
-    ("posix_getppid", getppid),
-    ("posix_getuid", getuid),
-    ("posix_setuid", setuid),
-    ("posix_geteuid", geteuid),
-    ("posix_seteuid", seteuid),
-    ("posix_getgid", getgid),
-    ("posix_setgid", setgid),
-    ("posix_getegid", getegid),
-    ("posix_setegid", setegid),
-    ("posix_getgroups", getgroups),
-    ("posix_getlogin", getlogin),
-    ("posix_getpgrp", getpgrp),
-    ("posix_setsid", setsid),
-    ("posix_setpgid", setpgid),
-    ("posix_getpgid", getpgid),
-    ("posix_getsid", getsid),
-    ("posix_uname", uname),
-    ("posix_times", times),
-    ("posix_ctermid", ctermid),
-    ("posix_ttyname", ttyname),
-    ("posix_isatty", isatty),
-    ("posix_getcwd", getcwd),
-    ("posix_mkfifo", mkfifo),
-    ("posix_mknod", mknod),
-    ("posix_access", access),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("posix", "posix_kill" => kill(php_param!(process_id: int), php_param!(signal: int)) -> bool),
+    php_function!("posix", "posix_getpid" => getpid() -> int),
+    php_function!("posix", "posix_getppid" => getppid() -> int),
+    php_function!("posix", "posix_getuid" => getuid() -> int),
+    php_function!("posix", "posix_setuid" => setuid(php_param!(user_id: int)) -> bool),
+    php_function!("posix", "posix_geteuid" => geteuid() -> int),
+    php_function!("posix", "posix_seteuid" => seteuid(php_param!(user_id: int)) -> bool),
+    php_function!("posix", "posix_getgid" => getgid() -> int),
+    php_function!("posix", "posix_setgid" => setgid(php_param!(group_id: int)) -> bool),
+    php_function!("posix", "posix_getegid" => getegid() -> int),
+    php_function!("posix", "posix_setegid" => setegid(php_param!(group_id: int)) -> bool),
+    php_function!("posix", "posix_getgroups" => getgroups() -> (false|array)),
+    php_function!("posix", "posix_getlogin" => getlogin() -> (false|string)),
+    php_function!("posix", "posix_getpgrp" => getpgrp() -> int),
+    php_function!("posix", "posix_setsid" => setsid() -> int),
+    php_function!("posix", "posix_setpgid" => setpgid(
+        php_param!(process_id: int),
+        php_param!(process_group_id: int)
+    ) -> bool),
+    php_function!("posix", "posix_getpgid" => getpgid(php_param!(process_id: int)) -> (false|int)),
+    php_function!("posix", "posix_getsid" => getsid(php_param!(process_id: int)) -> (false|int)),
+    php_function!("posix", "posix_uname" => uname() -> (false|array)),
+    php_function!("posix", "posix_times" => times() -> (false|array)),
+    php_function!("posix", "posix_ctermid" => ctermid() -> (false|string)),
+    php_function!("posix", "posix_ttyname" => ttyname(php_param!(file_descriptor: none)) -> (false|string)),
+    php_function!("posix", "posix_isatty" => isatty(php_param!(file_descriptor: none)) -> bool),
+    php_function!("posix", "posix_getcwd" => getcwd() -> (false|string)),
+    php_function!("posix", "posix_mkfifo" => mkfifo(php_param!(filename: string), php_param!(permissions: int)) -> bool),
+    php_function!("posix", "posix_mknod" => mknod(
+        php_param!(filename: string),
+        php_param!(flags: int),
+        php_param!(major: int = php_default!(0)),
+        php_param!(minor: int = php_default!(0))
+    ) -> bool),
+    php_function!("posix", "posix_access" => access(
+        php_param!(filename: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> bool),
     // macOS libc has no eaccess() (config.m4's AC_CHECK_FUNCS failed on the
     // reference build), so posix_eaccess does not exist there
     #[cfg(not(target_os = "macos"))]
-    ("posix_eaccess", eaccess),
-    ("posix_getgrnam", getgrnam),
-    ("posix_getgrgid", getgrgid),
-    ("posix_getpwnam", getpwnam),
-    ("posix_getpwuid", getpwuid),
-    ("posix_getrlimit", getrlimit),
-    ("posix_setrlimit", setrlimit),
-    ("posix_get_last_error", posix_get_last_error),
-    ("posix_errno", posix_get_last_error),
-    ("posix_strerror", strerror),
-    ("posix_initgroups", initgroups),
-    ("posix_sysconf", sysconf),
-    ("posix_pathconf", pathconf),
-    ("posix_fpathconf", fpathconf),
+    php_function!("posix", "posix_eaccess" => eaccess(
+        php_param!(filename: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> bool),
+    php_function!("posix", "posix_getgrnam" => getgrnam(php_param!(name: string)) -> (false|array)),
+    php_function!("posix", "posix_getgrgid" => getgrgid(php_param!(group_id: int)) -> (false|array)),
+    php_function!("posix", "posix_getpwnam" => getpwnam(php_param!(username: string)) -> (false|array)),
+    php_function!("posix", "posix_getpwuid" => getpwuid(php_param!(user_id: int)) -> (false|array)),
+    php_function!("posix", "posix_getrlimit" => getrlimit(
+        php_param!(resource: (null|int) = php_default!(null))
+    ) -> (false|array)),
+    php_function!("posix", "posix_setrlimit" => setrlimit(
+        php_param!(resource: int),
+        php_param!(soft_limit: int),
+        php_param!(hard_limit: int)
+    ) -> bool),
+    php_function!("posix", posix_get_last_error() -> int),
+    php_function!("posix", "posix_errno" => posix_get_last_error() -> int),
+    php_function!("posix", "posix_strerror" => strerror(php_param!(error_code: int)) -> string),
+    php_function!("posix", "posix_initgroups" => initgroups(
+        php_param!(username: string),
+        php_param!(group_id: int)
+    ) -> bool),
+    php_function!("posix", "posix_sysconf" => sysconf(php_param!(conf_id: int)) -> int),
+    php_function!("posix", "posix_pathconf" => pathconf(php_param!(path: string), php_param!(name: int)) -> (false|int)),
+    php_function!("posix", "posix_fpathconf" => fpathconf(
+        php_param!(file_descriptor: none),
+        php_param!(name: int)
+    ) -> (false|int)),
 ];

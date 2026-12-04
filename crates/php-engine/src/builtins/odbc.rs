@@ -2,8 +2,8 @@
 //!
 //! Linked against the same `libodbc` the reference PHP uses. Shared FFI
 //! declarations and `php_odbc_connstr_*` helpers live in `unixodbc.rs`; this
-//! module is the PHP surface: `Odbc\Connection`, `Odbc\Result`, the stub
-//! functions, and the `odbc.*` INI defaults.
+//! module is the PHP surface: `Odbc\Connection`, `Odbc\Result`, the native
+//! function registrations, and the `odbc.*` INI defaults.
 
 use std::cell::{Cell, RefCell};
 use std::os::raw::c_void;
@@ -2778,61 +2778,354 @@ pub static ODBC_RESULT: BuiltinClass = BuiltinClass {
     ),
 };
 
-pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("odbc_close_all", odbc_close_all),
-    ("odbc_binmode", odbc_binmode),
-    ("odbc_longreadlen", odbc_longreadlen),
-    ("odbc_prepare", odbc_prepare),
-    ("odbc_execute", odbc_execute),
-    ("odbc_cursor", odbc_cursor),
-    ("odbc_data_source", odbc_data_source),
-    ("odbc_exec", odbc_exec),
-    ("odbc_do", odbc_do),
-    ("odbc_fetch_object", odbc_fetch_object),
-    ("odbc_fetch_array", odbc_fetch_array),
-    ("odbc_fetch_into", odbc_fetch_into),
-    ("odbc_fetch_row", odbc_fetch_row),
-    ("odbc_result", odbc_result),
-    ("odbc_result_all", odbc_result_all),
-    ("odbc_free_result", odbc_free_result),
-    ("odbc_connect", odbc_connect),
-    ("odbc_pconnect", odbc_pconnect),
-    ("odbc_close", odbc_close),
-    ("odbc_num_rows", odbc_num_rows),
-    ("odbc_next_result", odbc_next_result),
-    ("odbc_num_fields", odbc_num_fields),
-    ("odbc_field_name", odbc_field_name),
-    ("odbc_field_type", odbc_field_type),
-    ("odbc_field_len", odbc_field_len),
-    ("odbc_field_precision", odbc_field_precision),
-    ("odbc_field_scale", odbc_field_scale),
-    ("odbc_field_num", odbc_field_num),
-    ("odbc_autocommit", odbc_autocommit),
-    ("odbc_commit", odbc_commit),
-    ("odbc_rollback", odbc_rollback),
-    ("odbc_error", odbc_error),
-    ("odbc_errormsg", odbc_errormsg),
-    ("odbc_setoption", odbc_setoption),
-    ("odbc_tables", odbc_tables),
-    ("odbc_columns", odbc_columns),
-    ("odbc_gettypeinfo", odbc_gettypeinfo),
-    ("odbc_primarykeys", odbc_primarykeys),
-    ("odbc_procedurecolumns", odbc_procedurecolumns),
-    ("odbc_procedures", odbc_procedures),
-    ("odbc_foreignkeys", odbc_foreignkeys),
-    ("odbc_specialcolumns", odbc_specialcolumns),
-    ("odbc_statistics", odbc_statistics),
-    ("odbc_tableprivileges", odbc_tableprivileges),
-    ("odbc_columnprivileges", odbc_columnprivileges),
-    (
-        "odbc_connection_string_is_quoted",
-        odbc_connection_string_is_quoted,
-    ),
-    (
-        "odbc_connection_string_should_quote",
-        odbc_connection_string_should_quote,
-    ),
-    ("odbc_connection_string_quote", odbc_connection_string_quote),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("odbc", odbc_close_all() -> void),
+    php_function!("odbc", odbc_binmode(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(mode: int)
+    ) -> true),
+    php_function!("odbc", odbc_longreadlen(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(length: int)
+    ) -> true),
+    php_function!("odbc", odbc_prepare(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(query: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_execute(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(params: array = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> bool),
+    php_function!("odbc", odbc_cursor(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }])
+    ) -> (false|string)),
+    php_function!("odbc", odbc_data_source(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(fetch_type: int)
+    ) -> (null|false|array)),
+    php_function!("odbc", odbc_exec(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(query: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_do(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(query: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_fetch_object(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"stdClass"))] }]),
+    php_function!("odbc", odbc_fetch_array(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null))
+    ) -> (false|array)),
+    php_function!("odbc", odbc_fetch_into(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(&array: none),
+        php_param!(row: (null|int) = php_default!(null))
+    ) -> (false|int)),
+    php_function!("odbc", odbc_fetch_row(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(row: (null|int) = php_default!(null))
+    ) -> bool),
+    php_function!("odbc", odbc_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: (int|string))
+    ) -> (bool|null|string)),
+    php_function!("odbc", odbc_result_all(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(format: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> (false|int); flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.1"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("odbc", odbc_free_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }])
+    ) -> true),
+    crate::builtins::signatures::Function {
+        name: "odbc_connect",
+        module: "odbc",
+        handler: odbc_connect,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dsn"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"user"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"cursor_option"),
+                    ty: Some(crate::types::TypeDecl::simple(8)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Const {
+                        name: crate::zval::ZStr::from_slice(b"SQL_CUR_USE_DRIVER"),
+                        fallback: None,
+                        line: 1,
+                    }),
+                    default_text: Some("SQL_CUR_USE_DRIVER".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl {
+                mask: 2,
+                classes: vec![crate::types::TypeClass::Name(
+                    crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"),
+                )],
+            }),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "odbc_pconnect",
+        module: "odbc",
+        handler: odbc_pconnect,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"dsn"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"user"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"password"),
+                    ty: Some(crate::types::TypeDecl::simple(33)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                    default_text: Some("null".to_owned()),
+                    attrs: vec![crate::func::AttrDecl {
+                        name: crate::zval::ZStr::from_slice(b"SensitiveParameter"),
+                        args: vec![],
+                        line: 1,
+                        strict_types: false,
+                        validation_error: None,
+                    }],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"cursor_option"),
+                    ty: Some(crate::types::TypeDecl::simple(8)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Const {
+                        name: crate::zval::ZStr::from_slice(b"SQL_CUR_USE_DRIVER"),
+                        fallback: None,
+                        line: 1,
+                    }),
+                    default_text: Some("SQL_CUR_USE_DRIVER".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: false,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl {
+                mask: 2,
+                classes: vec![crate::types::TypeClass::Name(
+                    crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"),
+                )],
+            }),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("odbc", odbc_close(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }])
+    ) -> void),
+    php_function!("odbc", odbc_num_rows(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }])
+    ) -> int),
+    php_function!("odbc", odbc_next_result(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }])
+    ) -> bool),
+    php_function!("odbc", odbc_num_fields(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }])
+    ) -> int),
+    php_function!("odbc", odbc_field_name(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> (false|string)),
+    php_function!("odbc", odbc_field_type(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> (false|string)),
+    php_function!("odbc", odbc_field_len(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("odbc", odbc_field_precision(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("odbc", odbc_field_scale(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: int)
+    ) -> (false|int)),
+    php_function!("odbc", odbc_field_num(
+        php_param!(statement: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(field: string)
+    ) -> (false|int)),
+    php_function!("odbc", odbc_autocommit(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(enable: (bool|null) = php_default!(null))
+    ) -> (bool|int)),
+    php_function!("odbc", odbc_commit(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("odbc", odbc_rollback(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }])
+    ) -> bool),
+    php_function!("odbc", odbc_error(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("odbc", odbc_errormsg(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }] = php_default!(null))
+    ) -> string),
+    php_function!("odbc", odbc_setoption(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection")), crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+        php_param!(which: int),
+        php_param!(option: int),
+        php_param!(value: int)
+    ) -> bool),
+    php_function!("odbc", odbc_tables(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string) = php_default!(null)),
+        php_param!(schema: (null|string) = php_default!(null)),
+        php_param!(table: (null|string) = php_default!(null)),
+        php_param!(types: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_columns(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string) = php_default!(null)),
+        php_param!(schema: (null|string) = php_default!(null)),
+        php_param!(table: (null|string) = php_default!(null)),
+        php_param!(column: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_gettypeinfo(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(data_type: int = php_default!(0))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_primarykeys(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string)),
+        php_param!(schema: string),
+        php_param!(table: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_procedurecolumns(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string) = php_default!(null)),
+        php_param!(schema: (null|string) = php_default!(null)),
+        php_param!(procedure: (null|string) = php_default!(null)),
+        php_param!(column: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_procedures(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string) = php_default!(null)),
+        php_param!(schema: (null|string) = php_default!(null)),
+        php_param!(procedure: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_foreignkeys(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(pk_catalog: (null|string)),
+        php_param!(pk_schema: string),
+        php_param!(pk_table: string),
+        php_param!(fk_catalog: string),
+        php_param!(fk_schema: string),
+        php_param!(fk_table: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_specialcolumns(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!("type": int),
+        php_param!(catalog: (null|string)),
+        php_param!(schema: string),
+        php_param!(table: string),
+        php_param!(scope: int),
+        php_param!(nullable: int)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_statistics(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string)),
+        php_param!(schema: string),
+        php_param!(table: string),
+        php_param!(unique: int),
+        php_param!(accuracy: int)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_tableprivileges(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string)),
+        php_param!(schema: string),
+        php_param!(table: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_columnprivileges(
+        php_param!(odbc: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cConnection"))] }]),
+        php_param!(catalog: (null|string)),
+        php_param!(schema: string),
+        php_param!(table: string),
+        php_param!(column: string)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Odbc\x5cResult"))] }]),
+    php_function!("odbc", odbc_connection_string_is_quoted(php_param!(str: string)) -> bool),
+    php_function!("odbc", odbc_connection_string_should_quote(php_param!(str: string)) -> bool),
+    php_function!("odbc", odbc_connection_string_quote(php_param!(str: string)) -> string),
 ];
 
 crate::native_leaf!(

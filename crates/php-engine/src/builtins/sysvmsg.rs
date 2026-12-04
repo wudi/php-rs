@@ -3,7 +3,6 @@
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::native_leaf;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -457,12 +456,38 @@ fn msg_receive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("msg_get_queue", msg_get_queue),
-    ("msg_send", msg_send),
-    ("msg_receive", msg_receive),
-    ("msg_remove_queue", msg_remove_queue),
-    ("msg_stat_queue", msg_stat_queue),
-    ("msg_set_queue", msg_set_queue),
-    ("msg_queue_exists", msg_queue_exists),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("sysvmsg", msg_get_queue(
+        php_param!(key: int),
+        php_param!(permissions: int = php_default!(438))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvMessageQueue"))] }]),
+    php_function!("sysvmsg", msg_send(
+        php_param!(queue: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvMessageQueue"))] }]),
+        php_param!(message_type: int),
+        php_param!(message: none),
+        php_param!(serialize: bool = php_default!(true)),
+        php_param!(blocking: bool = php_default!(true)),
+        php_param!(&error_code: none = php_default!(null))
+    ) -> bool),
+    php_function!("sysvmsg", msg_receive(
+        php_param!(queue: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvMessageQueue"))] }]),
+        php_param!(desired_message_type: int),
+        php_param!(&received_message_type: none),
+        php_param!(max_message_size: int),
+        php_param!(&message: mixed),
+        php_param!(unserialize: bool = php_default!(true)),
+        php_param!(flags: int = php_default!(0)),
+        php_param!(&error_code: none = php_default!(null))
+    ) -> bool; line_end: 10),
+    php_function!("sysvmsg", msg_remove_queue(
+        php_param!(queue: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvMessageQueue"))] }])
+    ) -> bool),
+    php_function!("sysvmsg", msg_stat_queue(
+        php_param!(queue: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvMessageQueue"))] }])
+    ) -> (false|array)),
+    php_function!("sysvmsg", msg_set_queue(
+        php_param!(queue: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SysvMessageQueue"))] }]),
+        php_param!(data: array)
+    ) -> bool),
+    php_function!("sysvmsg", msg_queue_exists(php_param!(key: int)) -> bool),
 ];

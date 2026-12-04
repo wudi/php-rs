@@ -1488,7 +1488,7 @@ fn attr_lval(options: &ZArray, idx: i64, def: i64) -> i64 {
 }
 
 /// The `Pdo\Dblib` class: inherits every PDO handler and declares no methods of
-/// its own (pdo_dblib.stub.php carries only constants).
+/// its own. See php-src's `pdo_dblib.stub.php` for the connection constants.
 pub static PDO_DBLIB: crate::builtins::BuiltinClass = crate::builtins::BuiltinClass {
     name: "pdo\\dblib",
     methods: &[],

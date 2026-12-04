@@ -267,7 +267,7 @@ fn assign_ref(vm: &mut Vm, slot: &Zval, v: &Zval) -> bool {
 }
 
 /// The by-ref `&$errors` / `&$softErrors` argument was passed by the caller.
-/// `prepare_builtin_args` always fills the stub's `null` default, so presence
+/// `prepare_builtin_args` always fills the declared `null` default, so presence
 /// has to be read off the zval kind rather than off the argument count.
 fn want_errors(args: &CallArgs, idx: usize) -> bool {
     matches!(args.get(idx).as_deref(), Some(Zval::Ref(_)))

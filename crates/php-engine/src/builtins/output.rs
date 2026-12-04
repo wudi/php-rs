@@ -358,23 +358,27 @@ fn print_dummy(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(1)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("ob_start", ob_start),
-    ("ob_get_contents", ob_get_contents),
-    ("ob_get_length", ob_get_length),
-    ("ob_get_level", ob_get_level),
-    ("ob_get_clean", ob_get_clean),
-    ("ob_get_flush", ob_get_flush),
-    ("ob_end_clean", ob_end_clean),
-    ("ob_end_flush", ob_end_flush),
-    ("ob_clean", ob_clean),
-    ("ob_flush", ob_flush),
-    ("flush", flush),
-    ("output_add_rewrite_var", output_add_rewrite_var),
-    ("output_reset_rewrite_vars", output_reset_rewrite_vars),
-    ("ob_implicit_flush", ob_implicit_flush),
-    ("ob_list_handlers", ob_list_handlers),
-    ("ob_get_status", ob_get_status),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", ob_start(
+        php_param!(callback: none = php_default!(null)),
+        php_param!(chunk_size: int = php_default!(0)),
+        php_param!(flags: int = php_constant_default!(PHP_OUTPUT_HANDLER_STDFLAGS))
+    ) -> bool),
+    php_function!("standard", ob_get_contents() -> (false|string)),
+    php_function!("standard", ob_get_length() -> (false|int)),
+    php_function!("standard", ob_get_level() -> int),
+    php_function!("standard", ob_get_clean() -> (false|string)),
+    php_function!("standard", ob_get_flush() -> (false|string)),
+    php_function!("standard", ob_end_clean() -> bool),
+    php_function!("standard", ob_end_flush() -> bool),
+    php_function!("standard", ob_clean() -> bool),
+    php_function!("standard", ob_flush() -> bool),
+    php_function!("standard", flush() -> void),
+    php_function!("standard", output_add_rewrite_var(php_param!(name: string), php_param!(value: string)) -> bool),
+    php_function!("standard", output_reset_rewrite_vars() -> bool),
+    php_function!("standard", ob_implicit_flush(php_param!(enable: bool = php_default!(true))) -> void),
+    php_function!("standard", ob_list_handlers() -> array),
+    php_function!("standard", ob_get_status(php_param!(full_status: bool = php_default!(false))) -> array),
 ];
 
 #[allow(dead_code)]

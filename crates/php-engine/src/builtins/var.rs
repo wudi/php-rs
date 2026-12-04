@@ -8,7 +8,6 @@ use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 
 type DumpEntry = (Key, Zval, Option<String>);
-use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::vm::fmt;
@@ -1241,35 +1240,63 @@ fn settype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("var_dump", var_dump),
-    ("print_r", print_r),
-    ("var_export", var_export),
-    ("debug_zval_dump", debug_zval_dump),
-    ("gettype", gettype),
-    ("get_debug_type", get_debug_type),
-    ("is_null", is_null),
-    ("is_bool", is_bool),
-    ("is_int", is_int),
-    ("is_integer", is_int),
-    ("is_long", is_int),
-    ("is_float", is_float),
-    ("is_double", is_float),
-    ("is_string", is_string),
-    ("is_array", is_array),
-    ("is_object", is_object),
-    ("is_scalar", is_scalar),
-    ("is_resource", is_resource),
-    ("get_resource_type", get_resource_type),
-    ("get_resource_id", get_resource_id),
-    ("get_resources", get_resources),
-    ("is_numeric", is_numeric),
-    ("is_iterable", is_iterable),
-    ("is_countable", is_countable),
-    ("intval", intval),
-    ("floatval", floatval),
-    ("doubleval", floatval),
-    ("boolval", boolval),
-    ("strval", strval),
-    ("settype", settype),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", var_dump(
+        php_param!(value: mixed),
+        php_param!(...values: mixed)
+    ) -> void),
+    php_function!("standard", print_r(
+        php_param!(value: mixed),
+        php_param!("return": bool = php_default!(false))
+    ) -> (true|string)),
+    php_function!("standard", var_export(
+        php_param!(value: mixed),
+        php_param!("return": bool = php_default!(false))
+    ) -> (null|string)),
+    php_function!("standard", debug_zval_dump(
+        php_param!(value: mixed),
+        php_param!(...values: mixed)
+    ) -> void),
+    php_function!("standard", gettype(php_param!(value: mixed)) -> string),
+    php_function!("standard", get_debug_type(
+        php_param!(value: mixed)
+    ) -> string),
+    php_function!("standard", is_null(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_bool(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_int(php_param!(value: mixed)) -> bool),
+    php_function!("standard", "is_integer" => is_int(
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("standard", "is_long" => is_int(
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("standard", is_float(php_param!(value: mixed)) -> bool),
+    php_function!("standard", "is_double" => is_float(
+        php_param!(value: mixed)
+    ) -> bool),
+    php_function!("standard", is_string(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_array(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_object(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_scalar(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_resource(php_param!(value: mixed)) -> bool),
+    php_function!("Core", get_resource_type(php_param!(resource: none)) -> string),
+    php_function!("Core", get_resource_id(php_param!(resource: none)) -> int),
+    php_function!("Core", get_resources(php_param!("type": (null|string) = php_default!(null))) -> array),
+    php_function!("standard", is_numeric(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_iterable(php_param!(value: mixed)) -> bool),
+    php_function!("standard", is_countable(php_param!(value: mixed)) -> bool),
+    php_function!("standard", intval(
+        php_param!(value: mixed),
+        php_param!(base: int = php_default!(10))
+    ) -> int),
+    php_function!("standard", floatval(php_param!(value: mixed)) -> float),
+    php_function!("standard", "doubleval" => floatval(
+        php_param!(value: mixed)
+    ) -> float),
+    php_function!("standard", boolval(php_param!(value: mixed)) -> bool),
+    php_function!("standard", strval(php_param!(value: mixed)) -> string),
+    php_function!("standard", settype(
+        php_param!(&var: mixed),
+        php_param!("type": string)
+    ) -> bool),
 ];

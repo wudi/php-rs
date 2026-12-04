@@ -787,23 +787,47 @@ fn readline_on_new_line(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("readline", php_readline as BuiltinFn),
-    ("readline_info", readline_info),
-    ("readline_add_history", readline_add_history),
-    ("readline_clear_history", readline_clear_history),
-    ("readline_read_history", readline_read_history),
-    ("readline_write_history", readline_write_history),
-    ("readline_completion_function", readline_completion_function),
-    (
-        "readline_callback_handler_install",
-        readline_callback_handler_install,
-    ),
-    ("readline_callback_read_char", readline_callback_read_char),
-    (
-        "readline_callback_handler_remove",
-        readline_callback_handler_remove,
-    ),
-    ("readline_redisplay", readline_redisplay),
-    ("readline_on_new_line", readline_on_new_line),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    crate::builtins::signatures::Function {
+        name: "readline",
+        module: "readline",
+        handler: php_readline as BuiltinFn,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![crate::func::ParamInfo {
+                name: crate::zval::ZStr::from_slice(b"prompt"),
+                ty: Some(crate::types::TypeDecl::simple(33)),
+                by_ref: false,
+                variadic: false,
+                default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Null)),
+                default_text: Some("null".to_owned()),
+                attrs: vec![],
+                promoted: 0,
+                prefer_ref: false,
+            }],
+            return_type: Some(crate::types::TypeDecl::simple(34)),
+            flags: 4096,
+            required: Some(0),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("readline", readline_info(
+        php_param!(var_name: (null|string) = php_default!(null)),
+        php_param!(value: none = php_default!(null))
+    ) -> mixed),
+    php_function!("readline", readline_add_history(php_param!(prompt: string)) -> true),
+    php_function!("readline", readline_clear_history() -> true),
+    php_function!("readline", readline_read_history(php_param!(filename: (null|string) = php_default!(null))) -> bool),
+    php_function!("readline", readline_write_history(php_param!(filename: (null|string) = php_default!(null))) -> bool),
+    php_function!("readline", readline_completion_function(php_param!(callback: callable)) -> bool),
+    php_function!("readline", readline_callback_handler_install(
+        php_param!(prompt: string),
+        php_param!(callback: callable)
+    ) -> true),
+    php_function!("readline", readline_callback_read_char() -> void),
+    php_function!("readline", readline_callback_handler_remove() -> bool),
+    php_function!("readline", readline_redisplay() -> void),
+    php_function!("readline", readline_on_new_line() -> void),
 ];

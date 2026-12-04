@@ -22,7 +22,6 @@ use php_lexer::{Token, TokenKind};
 use super::{BuiltinClass, arg};
 use crate::array::ZArray;
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::vm::errors::{self, E};
@@ -513,8 +512,13 @@ fn token_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::from(token_type_name(id).unwrap_or("UNKNOWN"))
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] =
-    &[("token_get_all", token_get_all), ("token_name", token_name)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("tokenizer", token_get_all(
+        php_param!(code: string),
+        php_param!(flags: int = php_default!(0))
+    ) -> array),
+    php_function!("tokenizer", token_name(php_param!(id: int)) -> string),
+];
 
 pub static PHP_TOKEN: BuiltinClass = BuiltinClass::new(
     "phptoken",

@@ -1,7 +1,6 @@
 //! ext/shmop — System V shared memory, matching `ext/shmop/shmop.c`.
 
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::native_leaf;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -69,7 +68,7 @@ fn long_arg(args: &CallArgs, i: usize) -> i64 {
 }
 
 fn str_arg(args: &CallArgs, i: usize) -> ZStr {
-    // ZPP already coerced stub `string` parameters
+    // ZPP already coerced the declared `string` parameters
     match arg(args, i) {
         Zval::Str(s) => s,
         _ => ZStr::new(Vec::new()),
@@ -242,7 +241,7 @@ fn shmop_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::from_slice(slice))
 }
 
-/// `PHP_FUNCTION(shmop_close)` — NOP since PHP 8; stub `#[\Deprecated]` warns.
+/// `PHP_FUNCTION(shmop_close)` — NOP since PHP 8; the declaration carries `#[\Deprecated]`.
 fn shmop_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _ = shmop_arg(vm, args, 0);
     Zval::Null
@@ -317,11 +316,30 @@ fn shmop_delete(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("shmop_open", shmop_open),
-    ("shmop_read", shmop_read),
-    ("shmop_close", shmop_close),
-    ("shmop_size", shmop_size),
-    ("shmop_write", shmop_write),
-    ("shmop_delete", shmop_delete),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("shmop", shmop_open(
+        php_param!(key: int),
+        php_param!(mode: string),
+        php_param!(permissions: int),
+        php_param!(size: int)
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Shmop"))] }]),
+    php_function!("shmop", shmop_read(
+        php_param!(shmop: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Shmop"))] }]),
+        php_param!(offset: int),
+        php_param!(size: int)
+    ) -> string),
+    php_function!("shmop", shmop_close(
+        php_param!(shmop: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Shmop"))] }])
+    ) -> void; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"as Shmop objects are freed automatically"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("shmop", shmop_size(
+        php_param!(shmop: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Shmop"))] }])
+    ) -> int),
+    php_function!("shmop", shmop_write(
+        php_param!(shmop: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Shmop"))] }]),
+        php_param!(data: string),
+        php_param!(offset: int)
+    ) -> int),
+    php_function!("shmop", shmop_delete(
+        php_param!(shmop: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Shmop"))] }])
+    ) -> bool),
 ];

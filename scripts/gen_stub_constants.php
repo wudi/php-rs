@@ -9,13 +9,12 @@
  * reference build's headers). Linux builds use the sibling table generated
  * with a Linux PHP 8.5; see docs/linux-testing.md.
  *
- * The stubs in crates/php-engine/stubs/ declare their constants as
- * `@cvalue C_NAME` + `= UNKNOWN`; this script reads every such declaration and
- * asks the reference PHP binary for the value of the constant under its
- * declared name (the same binary the differential tests compare against), then
- * emits a lookup table used by the engine:
+ * The manifest in scripts/reference_constant_inputs.json records the constant
+ * names and their `@cvalue` metadata. The script asks the reference PHP binary
+ * for each declared value using the same binary as the differential tests.
+ * It emits two lookup tables for the engine:
  *
- *   GLOBAL_CONSTANTS   global stub constants, registered when not already
+ *   GLOBAL_CONSTANTS   global constants, registered when not already
  *                      defined by builtins/constants.rs
  *   CLASS_CONSTANTS    `@cvalue` class constants, substituted into the class
  *                      declaration by builtins/classes.rs
@@ -40,9 +39,9 @@ if (!is_executable($REF)) {
     exit(1);
 }
 
-$STUBS = dirname(__DIR__) . '/crates/php-engine/stubs';
-if (!is_dir($STUBS)) {
-    fwrite(STDERR, "error: stub directory not found at $STUBS\n");
+$MANIFEST = __DIR__ . '/reference_constant_inputs.json';
+if (!is_file($MANIFEST)) {
+    fwrite(STDERR, "error: constant manifest not found at $MANIFEST\n");
     exit(1);
 }
 
@@ -50,7 +49,7 @@ if (!is_dir($STUBS)) {
 // than in whatever `php` started this script. Only stdout is the table;
 // diagnostics (including deprecation notices) stay on stderr.
 if (realpath(PHP_BINARY) !== realpath($REF)) {
-    $err = tempnam(sys_get_temp_dir(), 'stub_consts_err');
+    $err = tempnam(sys_get_temp_dir(), 'reference_consts_err');
     $out = [];
     $status = 0;
     exec(escapeshellarg($REF) . ' -n ' . escapeshellarg(__FILE__) . ' ' . escapeshellarg($REF)
@@ -62,119 +61,13 @@ if (realpath(PHP_BINARY) !== realpath($REF)) {
     exit($status);
 }
 
-/** Every `const` declaration in the stubs, with its `@cvalue` name if it has one. */
-function stub_constants(string $dir): array
+/** Manifest rows are [fully-qualified name, @cvalue (or null), unknown]. */
+function constant_inputs(string $manifest): array
 {
-    $rows = [];
-    $files = glob("$dir/*.php");
-    sort($files);
-    foreach ($files as $file) {
-        $toks = PhpToken::tokenize(file_get_contents($file));
-        $n = count($toks);
-        $ns = '';
-        $depth = 0;
-        $class = null;
-        $classDepth = null;
-        for ($i = 0; $i < $n; $i++) {
-            $t = $toks[$i];
-            if ($t->is(T_NAMESPACE)) {
-                $j = $i + 1;
-                $name = '';
-                while ($j < $n && $toks[$j]->text !== ';' && $toks[$j]->text !== '{') {
-                    $name .= $toks[$j]->text;
-                    $j++;
-                }
-                $ns = trim($name);
-            }
-            if ($t->text === '{') {
-                $depth++;
-            } elseif ($t->text === '}') {
-                $depth--;
-                if ($classDepth !== null && $depth < $classDepth) {
-                    $class = null;
-                    $classDepth = null;
-                }
-            }
-            if ($t->is(T_CLASS) || $t->is(T_INTERFACE) || $t->is(T_TRAIT) || $t->is(T_ENUM)) {
-                $j = $i + 1;
-                while ($j < $n && !$toks[$j]->is(T_STRING)) {
-                    $j++;
-                }
-                $class = $toks[$j]->text;
-                $classDepth = $depth + 1;
-            }
-            if (!$t->is(T_CONST)) {
-                continue;
-            }
-            // `const [type] NAME = VALUE;` — the name is the last token before `=`
-            $eq = $i;
-            while ($eq < $n && $toks[$eq]->text !== '=') {
-                $eq++;
-            }
-            $k = $eq - 1;
-            while ($k > $i && $toks[$k]->is(T_WHITESPACE)) {
-                $k--;
-            }
-            $name = $toks[$k]->text;
-            // docblock above, skipping an attribute and visibility/static/final
-            $cvalue = null;
-            for ($k = $i - 1; $k >= 0; $k--) {
-                $tk = $toks[$k];
-                if ($tk->is(T_WHITESPACE)) {
-                    continue;
-                }
-                if ($tk->is(T_PUBLIC) || $tk->is(T_PROTECTED) || $tk->is(T_PRIVATE)
-                    || $tk->is(T_STATIC) || $tk->is(T_FINAL)) {
-                    continue;
-                }
-                if ($tk->is(T_DOC_COMMENT)) {
-                    if (preg_match('/@cvalue\s+(\S+)/', $tk->text, $m)) {
-                        $cvalue = $m[1];
-                    }
-                    break;
-                }
-                if ($tk->text === ']') {
-                    $d = 1;
-                    // `#[` is a single T_ATTRIBUTE token whose text is "#["
-                    for ($k--; $k >= 0 && $d > 0; $k--) {
-                        if ($toks[$k]->text === ']') {
-                            $d++;
-                        } elseif ($toks[$k]->text === '[' || $toks[$k]->is(T_ATTRIBUTE)) {
-                            // `#[` is one T_ATTRIBUTE token, not `[`
-                            $d--;
-                        }
-                    }
-                    continue;
-                }
-                break;
-            }
-            // value text, for `= UNKNOWN` detection and literal passthrough
-            $j = $eq + 1;
-            $val = '';
-            $d = 0;
-            for (; $j < $n; $j++) {
-                $tx = $toks[$j]->text;
-                if ($tx === ';' && $d === 0) {
-                    break;
-                }
-                if ($tx === '[' || $tx === '(') {
-                    $d++;
-                } elseif ($tx === ']' || $tx === ')') {
-                    $d--;
-                }
-                $val .= $tx;
-            }
-            $prefix = $ns === '' ? '' : "$ns\\";
-            $rows[] = [
-                'file' => basename($file),
-                'class' => $class,
-                'full' => $class === null ? $prefix . $name : $prefix . "$class::$name",
-                'cvalue' => $cvalue,
-                'unknown' => trim($val) === 'UNKNOWN',
-            ];
-        }
-    }
-    return $rows;
+    $rows = json_decode(file_get_contents($manifest), true, flags: JSON_THROW_ON_ERROR);
+    return array_map(static fn(array $row): array => [
+        'full' => $row[0], 'cvalue' => $row[1], 'unknown' => $row[2],
+    ], $rows);
 }
 
 /** Rust literal for a PHP value, or null when the type has no representation. */
@@ -235,7 +128,7 @@ function cvalue_class_constant(?string $cvalue): mixed
     return $rc->hasConstant($name) ? $rc->getConstant($name) : null;
 }
 
-foreach (stub_constants($STUBS) as $row) {
+foreach (constant_inputs($MANIFEST) as $row) {
     $full = $row['full'];
     // These come from the running build or its build-identity table.
     if (in_array($full, [
@@ -250,7 +143,7 @@ foreach (stub_constants($STUBS) as $row) {
     }
     if (str_contains($full, '::')) {
         if ($row['cvalue'] === null || !$row['unknown']) {
-            continue; // literal class constants are compiled from the stub as they are
+            continue; // Literal class constants are supplied by their Rust declarations.
         }
         [$cls, $name] = explode('::', $full, 2);
         if ($cls !== '') {
@@ -340,11 +233,11 @@ foreach ($emit as $k => $line) {
     }
 }
 
-$rust = "//! Generated stub constant values (see scripts/gen_stub_constants.php).\n";
+$rust = "//! Generated constant values from the reference PHP build.\n";
 $rust .= "//!\n";
 $rust .= "//! See AGENTS.md for platform-specific regeneration instructions.\n";
 $rust .= "//! Do not edit by hand.\n\n";
-$rust .= "/// Value of a stub constant resolved from the reference PHP build.\n";
+$rust .= "/// Constant value resolved from the reference PHP build.\n";
 $rust .= "#[derive(Clone, Copy)]\n";
 $rust .= "pub enum ConstVal {\n";
 $rust .= "    Int(i64),\n";
@@ -353,7 +246,7 @@ $rust .= "    Str(&'static str),\n";
 $rust .= "    Bool(bool),\n";
 $rust .= "    Null,\n";
 $rust .= "}\n\n";
-$rust .= "/// Global `@cvalue` constants declared by the stubs, sorted by name.\n";
+$rust .= "/// Global constants from the reference manifest, sorted by name.\n";
 $rust .= "pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[\n";
 $rust .= $global_out;
 $rust .= "];\n\n";
@@ -372,13 +265,8 @@ fwrite(STDERR, sprintf(
     count($skipped)
 ));
 
-if ($argc > 2) {
-    $tmp = tempnam(sys_get_temp_dir(), 'stub_consts');
-    file_put_contents($tmp, $rust);
-} else {
-    $tmp = tempnam(sys_get_temp_dir(), 'stub_consts');
-    file_put_contents($tmp, $rust);
-}
+$tmp = tempnam(sys_get_temp_dir(), 'reference_consts');
+file_put_contents($tmp, $rust);
 
 $rustfmt = trim((string) shell_exec('command -v rustfmt 2>/dev/null'));
 if ($rustfmt === '') {

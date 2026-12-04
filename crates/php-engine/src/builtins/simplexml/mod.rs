@@ -209,10 +209,25 @@ pub fn doc_of(o: &ZObj) -> *mut ffi::xmlDoc {
 
 // ---- the module's public surface --------------------------------------------------------------
 
-pub const FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
-    ("simplexml_load_file", load_file),
-    ("simplexml_load_string", load_string),
-    ("simplexml_import_dom", import_dom),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("SimpleXML", "simplexml_load_file" => load_file(
+        php_param!(filename: string),
+        php_param!(class_name: (null|string) = ("SimpleXMLElement::class", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"SimpleXMLElement"))))),
+        php_param!(options: int = php_default!(0)),
+        php_param!(namespace_or_prefix: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(is_prefix: bool = php_default!(false))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SimpleXMLElement"))] }]),
+    php_function!("SimpleXML", "simplexml_load_string" => load_string(
+        php_param!(data: string),
+        php_param!(class_name: (null|string) = ("SimpleXMLElement::class", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"SimpleXMLElement"))))),
+        php_param!(options: int = php_default!(0)),
+        php_param!(namespace_or_prefix: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(is_prefix: bool = php_default!(false))
+    ) -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SimpleXMLElement"))] }]),
+    php_function!("SimpleXML", "simplexml_import_dom" => import_dom(
+        php_param!(node: object),
+        php_param!(class_name: (null|string) = ("SimpleXMLElement::class", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"SimpleXMLElement")))))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"SimpleXMLElement"))] }]),
 ];
 
 /// `phpversion("simplexml")`: the module registers `PHP_SIMPLEXML_VERSION`,

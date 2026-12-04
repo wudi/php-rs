@@ -1,9 +1,9 @@
-//! Generated stub constant values (see scripts/gen_stub_constants.php).
+//! Generated constant values from the reference PHP build.
 //!
 //! See AGENTS.md for platform-specific regeneration instructions.
 //! Do not edit by hand.
 
-/// Value of a stub constant resolved from the reference PHP build.
+/// Constant value resolved from the reference PHP build.
 #[derive(Clone, Copy)]
 pub enum ConstVal {
     Int(i64),
@@ -13,7 +13,7 @@ pub enum ConstVal {
     Null,
 }
 
-/// Global `@cvalue` constants declared by the stubs, sorted by name.
+/// Global constants from the reference manifest, sorted by name.
 pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("ABDAY_1", ConstVal::Int(14)),
     ("ABDAY_2", ConstVal::Int(15)),

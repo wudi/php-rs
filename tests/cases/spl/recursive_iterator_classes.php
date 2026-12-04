@@ -1,7 +1,6 @@
 <?php
-// The five stub classes that both extend a class and implement
-// RecursiveIterator with a covariant own-class return type used to recurse
-// forever while linking (the signature check re-entered their stub load).
+// A covariant return type can name the class being linked. Check that signature
+// validation does not try to declare that class a second time.
 foreach ([
     'RecursiveArrayIterator',
     'RecursiveCachingIterator',

@@ -7,7 +7,6 @@ use std::os::unix::process::CommandExt;
 
 use super::{arg, has_arg};
 use crate::array::Key;
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::Zval;
 
@@ -517,4 +516,12 @@ pub(crate) fn mail_call(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[("mail", mail_call)];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", "mail" => mail_call(
+        php_param!(to: string),
+        php_param!(subject: string),
+        php_param!(message: string),
+        php_param!(additional_headers: (string|array) = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default()))),
+        php_param!(additional_params: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"")))))
+    ) -> bool),
+];

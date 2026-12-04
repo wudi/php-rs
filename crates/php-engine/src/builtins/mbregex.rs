@@ -13,7 +13,6 @@ use onig_sys as sys;
 use super::mbstring::{self, Enc};
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
@@ -1134,23 +1133,69 @@ fn mb_ereg_search_setpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("mb_regex_encoding", mb_regex_encoding),
-    ("mb_regex_set_options", mb_regex_set_options),
-    ("mb_ereg", mb_ereg),
-    ("mb_eregi", mb_eregi),
-    ("mb_ereg_replace", mb_ereg_replace),
-    ("mb_eregi_replace", mb_eregi_replace),
-    ("mb_ereg_replace_callback", mb_ereg_replace_callback),
-    ("mb_split", mb_split),
-    ("mb_ereg_match", mb_ereg_match),
-    ("mb_ereg_search", mb_ereg_search),
-    ("mb_ereg_search_pos", mb_ereg_search_pos),
-    ("mb_ereg_search_regs", mb_ereg_search_regs),
-    ("mb_ereg_search_init", mb_ereg_search_init),
-    ("mb_ereg_search_getregs", mb_ereg_search_getregs),
-    ("mb_ereg_search_getpos", mb_ereg_search_getpos),
-    ("mb_ereg_search_setpos", mb_ereg_search_setpos),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("mbstring", mb_regex_encoding(
+        php_param!(encoding: (null|string) = php_default!(null))
+    ) -> (bool|string)),
+    php_function!("mbstring", mb_regex_set_options(php_param!(options: (null|string) = php_default!(null))) -> string),
+    php_function!("mbstring", mb_ereg(
+        php_param!(pattern: string),
+        php_param!(string: string),
+        php_param!(&matches: none = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_eregi(
+        php_param!(pattern: string),
+        php_param!(string: string),
+        php_param!(&matches: none = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_ereg_replace(
+        php_param!(pattern: string),
+        php_param!(replacement: string),
+        php_param!(string: string),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> (null|false|string)),
+    php_function!("mbstring", mb_eregi_replace(
+        php_param!(pattern: string),
+        php_param!(replacement: string),
+        php_param!(string: string),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> (null|false|string)),
+    php_function!("mbstring", mb_ereg_replace_callback(
+        php_param!(pattern: string),
+        php_param!(callback: callable),
+        php_param!(string: string),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> (null|false|string)),
+    php_function!("mbstring", mb_split(
+        php_param!(pattern: string),
+        php_param!(string: string),
+        php_param!(limit: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (false|array)),
+    php_function!("mbstring", mb_ereg_match(
+        php_param!(pattern: string),
+        php_param!(string: string),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_ereg_search(
+        php_param!(pattern: (null|string) = php_default!(null)),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_ereg_search_pos(
+        php_param!(pattern: (null|string) = php_default!(null)),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> (false|array)),
+    php_function!("mbstring", mb_ereg_search_regs(
+        php_param!(pattern: (null|string) = php_default!(null)),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> (false|array)),
+    php_function!("mbstring", mb_ereg_search_init(
+        php_param!(string: string),
+        php_param!(pattern: (null|string) = php_default!(null)),
+        php_param!(options: (null|string) = php_default!(null))
+    ) -> bool),
+    php_function!("mbstring", mb_ereg_search_getregs() -> (false|array)),
+    php_function!("mbstring", mb_ereg_search_getpos() -> int),
+    php_function!("mbstring", mb_ereg_search_setpos(php_param!(offset: int)) -> bool),
 ];
 
 /// `MB_ONIGURUMA_VERSION` comes from the linked Oniguruma.

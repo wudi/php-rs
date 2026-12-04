@@ -4260,89 +4260,267 @@ fn md5_dummy(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("strlen", strlen),
-    ("urlencode", urlencode),
-    ("rawurlencode", rawurlencode),
-    ("urldecode", urldecode),
-    ("rawurldecode", rawurldecode),
-    ("parse_url", parse_url),
-    ("strtok", strtok),
-    ("str_repeat", str_repeat),
-    ("substr", substr),
-    ("strpos", strpos),
-    ("stripos", stripos),
-    ("strrpos", strrpos),
-    ("strripos", strripos),
-    ("str_contains", str_contains),
-    ("str_starts_with", str_starts_with),
-    ("str_ends_with", str_ends_with),
-    ("strtolower", strtolower),
-    ("strtoupper", strtoupper),
-    ("ucfirst", ucfirst),
-    ("lcfirst", lcfirst),
-    ("ucwords", ucwords),
-    ("trim", trim),
-    ("ltrim", ltrim),
-    ("rtrim", rtrim),
-    ("chop", rtrim),
-    ("str_replace", str_replace),
-    ("str_ireplace", str_ireplace),
-    ("str_pad", str_pad),
-    ("str_split", str_split),
-    ("explode", explode),
-    ("implode", implode),
-    ("join", implode),
-    ("strrev", strrev),
-    ("strcmp", strcmp),
-    ("strcasecmp", strcasecmp),
-    ("strncmp", strncmp),
-    ("strncasecmp", strncasecmp),
-    ("strnatcmp", strnatcmp),
-    ("strnatcasecmp", strnatcasecmp),
-    ("substr_count", substr_count),
-    ("strstr", strstr),
-    ("strchr", strstr),
-    ("stristr", stristr),
-    ("strrchr", strrchr),
-    ("chr", chr),
-    ("ord", ord),
-    ("nl2br", nl2br),
-    ("hebrev", hebrev),
-    ("utf8_encode", utf8_encode),
-    ("utf8_decode", utf8_decode),
-    ("htmlspecialchars_decode", htmlspecialchars_decode),
-    ("parse_str", parse_str),
-    ("addslashes", addslashes),
-    ("stripslashes", stripslashes),
-    ("strtr", strtr),
-    ("substr_replace", substr_replace),
-    ("wordwrap", wordwrap),
-    ("chunk_split", chunk_split),
-    ("bin2hex", bin2hex),
-    ("hex2bin", hex2bin),
-    ("sprintf", sprintf),
-    ("printf", printf),
-    ("vsprintf", vsprintf),
-    ("vprintf", vprintf),
-    ("number_format", number_format),
-    ("str_word_count", str_word_count),
-    ("similar_text", similar_text),
-    ("levenshtein", levenshtein),
-    ("strpbrk", strpbrk),
-    ("strspn", strspn),
-    ("strcspn", strcspn),
-    ("substr_compare", substr_compare),
-    ("quotemeta", quotemeta),
-    ("addcslashes", addcslashes),
-    ("stripcslashes", stripcslashes),
-    ("strip_tags", strip_tags),
-    ("uniqid", uniqid),
-    ("count_chars", count_chars),
-    ("str_shuffle", str_shuffle),
-    ("str_rot13", str_rot13),
-    ("str_increment", str_increment),
-    ("str_decrement", str_decrement),
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] =
+    &[php_function!("Core", strlen(php_param!(string: string)) -> int)];
+
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", urlencode(php_param!(string: string)) -> string),
+    php_function!("standard", rawurlencode(php_param!(string: string)) -> string),
+    php_function!("standard", urldecode(php_param!(string: string)) -> string),
+    php_function!("standard", rawurldecode(php_param!(string: string)) -> string),
+    php_function!("standard", parse_url(
+        php_param!(url: string),
+        php_param!(component: int = ("-1", crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(-1))))
+    ) -> (null|false|int|string|array)),
+    php_function!("standard", strtok(
+        php_param!(string: string),
+        php_param!(token: (null|string) = php_default!(null))
+    ) -> (false|string)),
+    php_function!("standard", str_repeat(php_param!(string: string), php_param!(times: int)) -> string),
+    php_function!("standard", substr(
+        php_param!(string: string),
+        php_param!(offset: int),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> string),
+    php_function!("standard", strpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("standard", stripos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("standard", strrpos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("standard", strripos(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0))
+    ) -> (false|int)),
+    php_function!("standard", str_contains(php_param!(haystack: string), php_param!(needle: string)) -> bool),
+    php_function!("standard", str_starts_with(php_param!(haystack: string), php_param!(needle: string)) -> bool),
+    php_function!("standard", str_ends_with(php_param!(haystack: string), php_param!(needle: string)) -> bool),
+    php_function!("standard", strtolower(php_param!(string: string)) -> string),
+    php_function!("standard", strtoupper(php_param!(string: string)) -> string),
+    php_function!("standard", ucfirst(php_param!(string: string)) -> string),
+    php_function!("standard", lcfirst(php_param!(string: string)) -> string),
+    php_function!("standard", ucwords(
+        php_param!(string: string),
+        php_param!(separators: string = ("\" \\t\\r\\n\\f\\v\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" \x09\x0d\x0a\x0c\x0b")))))
+    ) -> string),
+    php_function!("standard", trim(
+        php_param!(string: string),
+        php_param!(characters: string = ("\" \\n\\r\\t\\v\\000\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" \x0a\x0d\x09\x0b\x00")))))
+    ) -> string),
+    php_function!("standard", ltrim(
+        php_param!(string: string),
+        php_param!(characters: string = ("\" \\n\\r\\t\\v\\000\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" \x0a\x0d\x09\x0b\x00")))))
+    ) -> string),
+    php_function!("standard", rtrim(
+        php_param!(string: string),
+        php_param!(characters: string = ("\" \\n\\r\\t\\v\\000\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" \x0a\x0d\x09\x0b\x00")))))
+    ) -> string),
+    php_function!("standard", "chop" => rtrim(
+        php_param!(string: string),
+        php_param!(characters: string = ("\" \\n\\r\\t\\v\\000\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" \x0a\x0d\x09\x0b\x00")))))
+    ) -> string),
+    php_function!("standard", str_replace(
+        php_param!(search: (string|array)),
+        php_param!(replace: (string|array)),
+        php_param!(subject: (string|array)),
+        php_param!(&count: none = php_default!(null))
+    ) -> (string|array)),
+    php_function!("standard", str_ireplace(
+        php_param!(search: (string|array)),
+        php_param!(replace: (string|array)),
+        php_param!(subject: (string|array)),
+        php_param!(&count: none = php_default!(null))
+    ) -> (string|array)),
+    php_function!("standard", str_pad(
+        php_param!(string: string),
+        php_param!(length: int),
+        php_param!(pad_string: string = ("' '", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b" "))))),
+        php_param!(pad_type: int = php_constant_default!(STR_PAD_RIGHT))
+    ) -> string),
+    php_function!("standard", str_split(php_param!(string: string), php_param!(length: int = php_default!(1))) -> array),
+    php_function!("standard", explode(
+        php_param!(separator: string),
+        php_param!(string: string),
+        php_param!(limit: int = php_constant_default!(PHP_INT_MAX))
+    ) -> array),
+    php_function!("standard", implode(
+        php_param!(separator: (string|array)),
+        php_param!(array: (null|array) = php_default!(null))
+    ) -> string),
+    php_function!("standard", "join" => implode(
+        php_param!(separator: (string|array)),
+        php_param!(array: (null|array) = php_default!(null))
+    ) -> string),
+    php_function!("standard", strrev(php_param!(string: string)) -> string),
+    php_function!("Core", strcmp(php_param!(string1: string), php_param!(string2: string)) -> int),
+    php_function!("Core", strcasecmp(php_param!(string1: string), php_param!(string2: string)) -> int),
+    php_function!("Core", strncmp(
+        php_param!(string1: string),
+        php_param!(string2: string),
+        php_param!(length: int)
+    ) -> int),
+    php_function!("Core", strncasecmp(
+        php_param!(string1: string),
+        php_param!(string2: string),
+        php_param!(length: int)
+    ) -> int),
+    php_function!("standard", strnatcmp(php_param!(string1: string), php_param!(string2: string)) -> int),
+    php_function!("standard", strnatcasecmp(php_param!(string1: string), php_param!(string2: string)) -> int),
+    php_function!("standard", substr_count(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> int),
+    php_function!("standard", strstr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", "strchr" => strstr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", stristr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", strrchr(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(before_needle: bool = php_default!(false))
+    ) -> (false|string)),
+    php_function!("standard", chr(php_param!(codepoint: int)) -> string),
+    php_function!("standard", ord(php_param!(character: string)) -> int),
+    php_function!("standard", nl2br(
+        php_param!(string: string),
+        php_param!(use_xhtml: bool = php_default!(true))
+    ) -> string),
+    php_function!("standard", hebrev(
+        php_param!(string: string),
+        php_param!(max_chars_per_line: int = php_default!(0))
+    ) -> string),
+    php_function!("standard", utf8_encode(
+        php_param!(string: string)
+    ) -> string; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.2")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"visit the php.net documentation for various alternatives"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("standard", utf8_decode(
+        php_param!(string: string)
+    ) -> string; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.2")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"visit the php.net documentation for various alternatives"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("standard", htmlspecialchars_decode(
+        php_param!(string: string),
+        php_param!(flags: int = ("ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML401", crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Binary(php_ast::BinOp::BitOr, Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_QUOTES"), fallback: None, line: 1 }), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_SUBSTITUTE"), fallback: None, line: 1 }), 1)), Box::new(crate::constexpr::CExpr::Const { name: crate::zval::ZStr::from_slice(b"ENT_HTML401"), fallback: None, line: 1 }), 1)))
+    ) -> string),
+    php_function!("standard", parse_str(php_param!(string: string), php_param!(&result: none)) -> void),
+    php_function!("standard", addslashes(php_param!(string: string)) -> string),
+    php_function!("standard", stripslashes(php_param!(string: string)) -> string),
+    php_function!("standard", strtr(
+        php_param!(string: string),
+        php_param!(from: (string|array)),
+        php_param!(to: (null|string) = php_default!(null))
+    ) -> string),
+    php_function!("standard", substr_replace(
+        php_param!(string: (string|array)),
+        php_param!(replace: (string|array)),
+        php_param!(offset: (int|array)),
+        php_param!(length: (null|int|array) = php_default!(null))
+    ) -> (string|array)),
+    php_function!("standard", wordwrap(
+        php_param!(string: string),
+        php_param!(width: int = php_default!(75)),
+        php_param!("break": string = ("\"\\n\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x0a"))))),
+        php_param!(cut_long_words: bool = php_default!(false))
+    ) -> string),
+    php_function!("standard", chunk_split(
+        php_param!(string: string),
+        php_param!(length: int = php_default!(76)),
+        php_param!(separator: string = ("\"\\r\\n\"", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"\x0d\x0a")))))
+    ) -> string),
+    php_function!("standard", bin2hex(php_param!(string: string)) -> string),
+    php_function!("standard", hex2bin(php_param!(string: string)) -> (false|string)),
+    php_function!("standard", sprintf(
+        php_param!(format: string),
+        php_param!(...values: mixed)
+    ) -> string),
+    php_function!("standard", printf(
+        php_param!(format: string),
+        php_param!(...values: mixed)
+    ) -> int),
+    php_function!("standard", vsprintf(php_param!(format: string), php_param!(values: array)) -> string),
+    php_function!("standard", vprintf(php_param!(format: string), php_param!(values: array)) -> int),
+    php_function!("standard", number_format(
+        php_param!(num: float),
+        php_param!(decimals: int = php_default!(0)),
+        php_param!(decimal_separator: (null|string) = ("'.'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"."))))),
+        php_param!(thousands_separator: (null|string) = ("','", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b",")))))
+    ) -> string),
+    php_function!("standard", str_word_count(
+        php_param!(string: string),
+        php_param!(format: int = php_default!(0)),
+        php_param!(characters: (null|string) = php_default!(null))
+    ) -> (int|array)),
+    php_function!("standard", similar_text(
+        php_param!(string1: string),
+        php_param!(string2: string),
+        php_param!(&percent: none = php_default!(null))
+    ) -> int),
+    php_function!("standard", levenshtein(
+        php_param!(string1: string),
+        php_param!(string2: string),
+        php_param!(insertion_cost: int = php_default!(1)),
+        php_param!(replacement_cost: int = php_default!(1)),
+        php_param!(deletion_cost: int = php_default!(1))
+    ) -> int),
+    php_function!("standard", strpbrk(php_param!(string: string), php_param!(characters: string)) -> (false|string)),
+    php_function!("standard", strspn(
+        php_param!(string: string),
+        php_param!(characters: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> int),
+    php_function!("standard", strcspn(
+        php_param!(string: string),
+        php_param!(characters: string),
+        php_param!(offset: int = php_default!(0)),
+        php_param!(length: (null|int) = php_default!(null))
+    ) -> int),
+    php_function!("standard", substr_compare(
+        php_param!(haystack: string),
+        php_param!(needle: string),
+        php_param!(offset: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(case_insensitive: bool = php_default!(false))
+    ) -> int),
+    php_function!("standard", quotemeta(php_param!(string: string)) -> string),
+    php_function!("standard", addcslashes(php_param!(string: string), php_param!(characters: string)) -> string),
+    php_function!("standard", stripcslashes(php_param!(string: string)) -> string),
+    php_function!("standard", strip_tags(
+        php_param!(string: string),
+        php_param!(allowed_tags: (null|string|array) = php_default!(null))
+    ) -> string),
+    php_function!("standard", uniqid(
+        php_param!(prefix: string = ("''", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b""))))),
+        php_param!(more_entropy: bool = php_default!(false))
+    ) -> string),
+    php_function!("standard", count_chars(
+        php_param!(string: string),
+        php_param!(mode: int = php_default!(0))
+    ) -> (string|array)),
+    php_function!("standard", str_shuffle(php_param!(string: string)) -> string),
+    php_function!("standard", str_rot13(php_param!(string: string)) -> string),
+    php_function!("standard", str_increment(php_param!(string: string)) -> string),
+    php_function!("standard", str_decrement(php_param!(string: string)) -> string),
 ];
 
 #[allow(dead_code)]

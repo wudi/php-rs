@@ -8,7 +8,6 @@ use super::{
 };
 use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -943,20 +942,59 @@ pub static COLLATOR: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("collator_create", create_fn),
-    ("collator_compare", compare),
-    ("collator_get_attribute", get_attribute),
-    ("collator_set_attribute", set_attribute),
-    ("collator_get_strength", get_strength),
-    ("collator_set_strength", set_strength),
-    ("collator_sort", sort),
-    ("collator_sort_with_sort_keys", sort_with_sort_keys),
-    ("collator_asort", asort),
-    ("collator_get_locale", get_locale),
-    ("collator_get_error_code", get_error_code),
-    ("collator_get_error_message", get_error_message),
-    ("collator_get_sort_key", get_sort_key),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "collator_create" => create_fn(
+        php_param!(locale: string)
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+    php_function!("intl", "collator_compare" => compare(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(string1: string),
+        php_param!(string2: string)
+    ) -> (false|int)),
+    php_function!("intl", "collator_get_attribute" => get_attribute(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(attribute: int)
+    ) -> (false|int)),
+    php_function!("intl", "collator_set_attribute" => set_attribute(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(attribute: int),
+        php_param!(value: int)
+    ) -> bool),
+    php_function!("intl", "collator_get_strength" => get_strength(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }])
+    ) -> int),
+    php_function!("intl", "collator_set_strength" => set_strength(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(strength: int)
+    ) -> true),
+    php_function!("intl", "collator_sort" => sort(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(&array: array),
+        php_param!(flags: int = ("Collator::SORT_REGULAR", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Collator"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Collator"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"SORT_REGULAR")))) }))
+    ) -> bool),
+    php_function!("intl", "collator_sort_with_sort_keys" => sort_with_sort_keys(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(&array: array)
+    ) -> bool),
+    php_function!("intl", "collator_asort" => asort(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(&array: array),
+        php_param!(flags: int = ("Collator::SORT_REGULAR", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"Collator"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"Collator"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"SORT_REGULAR")))) }))
+    ) -> bool),
+    php_function!("intl", "collator_get_locale" => get_locale(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!("type": int)
+    ) -> (false|string)),
+    php_function!("intl", "collator_get_error_code" => get_error_code(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }])
+    ) -> (false|int)),
+    php_function!("intl", "collator_get_error_message" => get_error_message(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "collator_get_sort_key" => get_sort_key(
+        php_param!(object: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Collator"))] }]),
+        php_param!(string: string)
+    ) -> (false|string)),
 ];
 
 #[allow(dead_code)]

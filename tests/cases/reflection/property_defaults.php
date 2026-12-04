@@ -1,7 +1,7 @@
 <?php
 // ReflectionProperty::getDefaultValue/hasDefaultValue: an untyped property
-// without a default is NULL, a typed one without a default is deprecated;
-// setAccessible() is a no-op (its stub carries #[\Deprecated])
+// without a default returns NULL. Fetching the default of a typed property
+// without one is deprecated. setAccessible() has no effect and is deprecated.
 define('FOO', 42);
 class T {
     public $foo;

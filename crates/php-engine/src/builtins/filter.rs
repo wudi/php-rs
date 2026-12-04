@@ -9,7 +9,6 @@ use crate::array::ArrayHandle;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::{Num, NumInfo, is_numeric_str, to_double, to_long, truthy};
 use crate::zval::{ZStr, Zval};
@@ -1748,14 +1747,31 @@ fn filter_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
 }
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("filter_has_var", filter_has_var),
-    ("filter_input", filter_input),
-    ("filter_var", filter_var),
-    ("filter_input_array", filter_input_array),
-    ("filter_var_array", filter_var_array),
-    ("filter_list", filter_list),
-    ("filter_id", filter_id),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("filter", filter_has_var(php_param!(input_type: int), php_param!(var_name: string)) -> bool),
+    php_function!("filter", filter_input(
+        php_param!("type": int),
+        php_param!(var_name: string),
+        php_param!(filter: int = php_constant_default!(FILTER_DEFAULT)),
+        php_param!(options: (int|array) = php_default!(0))
+    ) -> mixed),
+    php_function!("filter", filter_var(
+        php_param!(value: mixed),
+        php_param!(filter: int = php_constant_default!(FILTER_DEFAULT)),
+        php_param!(options: (int|array) = php_default!(0))
+    ) -> mixed),
+    php_function!("filter", filter_input_array(
+        php_param!("type": int),
+        php_param!(options: (int|array) = php_constant_default!(FILTER_DEFAULT)),
+        php_param!(add_empty: bool = php_default!(true))
+    ) -> (null|false|array)),
+    php_function!("filter", filter_var_array(
+        php_param!(array: array),
+        php_param!(options: (int|array) = php_constant_default!(FILTER_DEFAULT)),
+        php_param!(add_empty: bool = php_default!(true))
+    ) -> (null|false|array)),
+    php_function!("filter", filter_list() -> array),
+    php_function!("filter", filter_id(php_param!(name: string)) -> (false|int)),
 ];
 
 // ---- INI -----------------------------------------------------------------------------------

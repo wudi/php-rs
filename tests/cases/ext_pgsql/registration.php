@@ -1,7 +1,6 @@
 <?php
-// ext/pgsql registration: the 123 stub functions, the three PgSql classes,
-// the pgsql.* INI directives and the phpinfo section all come from the stub
-// and the module tables, so none of this needs a running server.
+// Check the registered functions, PgSql classes, INI directives and phpinfo
+// output. A pgsql connection is only needed for the connection tests.
 var_dump(extension_loaded("pgsql"));
 var_dump(extension_loaded("PGSQL"));
 var_dump(phpversion("pgsql"));

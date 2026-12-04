@@ -8,7 +8,6 @@ use std::rc::Rc;
 
 use super::{arg, has_arg};
 use crate::array::{ArrayEntries, ArraySnapshot, CursorPositions, Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::owned_vec::{OwnedRows, OwnedVec};
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
@@ -3861,92 +3860,274 @@ fn array_multisort(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("count", count),
-    ("sizeof", count),
-    ("array_keys", array_keys),
-    ("array_values", array_values),
-    ("array_change_key_case", array_change_key_case),
-    ("array_merge", array_merge),
-    ("array_merge_recursive", array_merge_recursive),
-    ("array_replace", array_replace),
-    ("array_replace_recursive", array_replace_recursive),
-    ("array_combine", array_combine),
-    ("array_flip", array_flip),
-    ("array_slice", array_slice),
-    ("array_splice", array_splice),
-    ("array_map", array_map),
-    ("array_filter", array_filter),
-    ("array_reduce", array_reduce),
-    ("array_walk", array_walk),
-    ("array_walk_recursive", array_walk_recursive),
-    ("in_array", in_array),
-    ("array_search", array_search),
-    ("array_key_exists", array_key_exists),
-    ("key_exists", array_key_exists),
-    ("array_key_first", array_key_first),
-    ("array_key_last", array_key_last),
-    ("array_push", array_push),
-    ("array_pop", array_pop),
-    ("array_shift", array_shift),
-    ("array_unshift", array_unshift),
-    ("array_reverse", array_reverse),
-    ("array_sum", array_sum),
-    ("array_product", array_product),
-    ("array_unique", array_unique),
-    ("array_fill", array_fill),
-    ("array_fill_keys", array_fill_keys),
-    ("array_pad", array_pad),
-    ("array_chunk", array_chunk),
-    ("array_column", array_column),
-    ("array_count_values", array_count_values),
-    ("array_is_list", array_is_list),
-    ("array_find", array_find),
-    ("array_find_key", array_find_key),
-    ("array_any", array_any),
-    ("array_all", array_all),
-    ("array_first", array_first),
-    ("array_last", array_last),
-    ("sort", sort),
-    ("rsort", rsort),
-    ("usort", usort),
-    ("asort", asort),
-    ("arsort", arsort),
-    ("uasort", uasort),
-    ("ksort", ksort),
-    ("krsort", krsort),
-    ("uksort", uksort),
-    ("natsort", natsort),
-    ("natcasesort", natcasesort),
-    ("shuffle", shuffle),
-    ("array_rand", array_rand),
-    ("array_diff", array_diff),
-    ("array_diff_key", array_diff_key),
-    ("array_diff_assoc", array_diff_assoc),
-    ("array_udiff", array_udiff),
-    ("array_diff_ukey", array_diff_ukey),
-    ("array_diff_uassoc", array_diff_uassoc),
-    ("array_udiff_assoc", array_udiff_assoc),
-    ("array_udiff_uassoc", array_udiff_uassoc),
-    ("array_intersect", array_intersect),
-    ("array_intersect_key", array_intersect_key),
-    ("array_intersect_assoc", array_intersect_assoc),
-    ("array_uintersect", array_uintersect),
-    ("array_intersect_ukey", array_intersect_ukey),
-    ("array_intersect_uassoc", array_intersect_uassoc),
-    ("array_uintersect_assoc", array_uintersect_assoc),
-    ("array_uintersect_uassoc", array_uintersect_uassoc),
-    ("range", range),
-    ("compact", compact),
-    ("extract", extract),
-    ("current", current),
-    ("pos", current),
-    ("key", key),
-    ("next", next),
-    ("prev", prev),
-    ("reset", reset),
-    ("end", end),
-    ("array_multisort", array_multisort),
+pub(super) static RUST_FUNCTIONS: &[super::signatures::Function] = &[
+    php_function!("standard", sort(php_param!(&array: array), php_param!(flags: int = php_constant_default!(SORT_REGULAR))) -> true),
+    php_function!("standard", array_multisort(php_param!(prefer &array: none), php_param!(&...rest: none)) -> true),
+];
+
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("standard", count(
+        php_param!(value: [crate::types::TypeDecl { mask: 64, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Countable"))] }]),
+        php_param!(mode: int = php_constant_default!(COUNT_NORMAL))
+    ) -> int),
+    php_function!("standard", "sizeof" => count(
+        php_param!(value: [crate::types::TypeDecl { mask: 64, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"Countable"))] }]),
+        php_param!(mode: int = php_constant_default!(COUNT_NORMAL))
+    ) -> int),
+    php_function!("standard", array_keys(
+        php_param!(array: array),
+        php_param!(filter_value: mixed = php_constant_default!(UNKNOWN)),
+        php_param!(strict: bool = php_default!(false))
+    ) -> array),
+    php_function!("standard", array_values(php_param!(array: array)) -> array),
+    php_function!("standard", array_change_key_case(
+        php_param!(array: array),
+        php_param!(case: int = php_constant_default!(CASE_LOWER))
+    ) -> array),
+    php_function!("standard", array_merge(php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_merge_recursive(php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_replace(php_param!(array: array), php_param!(...replacements: array)) -> array),
+    php_function!("standard", array_replace_recursive(
+        php_param!(array: array),
+        php_param!(...replacements: array)
+    ) -> array),
+    php_function!("standard", array_combine(php_param!(keys: array), php_param!(values: array)) -> array),
+    php_function!("standard", array_flip(php_param!(array: array)) -> array),
+    php_function!("standard", array_slice(
+        php_param!(array: array),
+        php_param!(offset: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(preserve_keys: bool = php_default!(false))
+    ) -> array),
+    php_function!("standard", array_splice(
+        php_param!(&array: array),
+        php_param!(offset: int),
+        php_param!(length: (null|int) = php_default!(null)),
+        php_param!(replacement: mixed = ("[]", crate::constexpr::CExpr::Lit(crate::builtins::signatures::empty_array_default())))
+    ) -> array),
+    php_function!("standard", array_map(
+        php_param!(callback: (null|callable)),
+        php_param!(array: array),
+        php_param!(...arrays: array)
+    ) -> array),
+    php_function!("standard", array_filter(
+        php_param!(array: array),
+        php_param!(callback: (null|callable) = php_default!(null)),
+        php_param!(mode: int = php_default!(0))
+    ) -> array),
+    php_function!("standard", array_reduce(
+        php_param!(array: array),
+        php_param!(callback: callable),
+        php_param!(initial: mixed = php_default!(null))
+    ) -> mixed),
+    php_function!("standard", array_walk(
+        php_param!(&array: (array|object)),
+        php_param!(callback: callable),
+        php_param!(arg: mixed = php_constant_default!(UNKNOWN))
+    ) -> true),
+    php_function!("standard", array_walk_recursive(
+        php_param!(&array: (array|object)),
+        php_param!(callback: callable),
+        php_param!(arg: mixed = php_constant_default!(UNKNOWN))
+    ) -> true),
+    php_function!("standard", in_array(
+        php_param!(needle: mixed),
+        php_param!(haystack: array),
+        php_param!(strict: bool = php_default!(false))
+    ) -> bool),
+    php_function!("standard", array_search(
+        php_param!(needle: mixed),
+        php_param!(haystack: array),
+        php_param!(strict: bool = php_default!(false))
+    ) -> (false|int|string)),
+    php_function!("standard", array_key_exists(php_param!(key: none), php_param!(array: array)) -> bool),
+    php_function!("standard", "key_exists" => array_key_exists(php_param!(key: none), php_param!(array: array)) -> bool),
+    php_function!("standard", array_key_first(php_param!(array: array)) -> (null|int|string)),
+    php_function!("standard", array_key_last(php_param!(array: array)) -> (null|int|string)),
+    php_function!("standard", array_push(
+        php_param!(&array: array),
+        php_param!(...values: mixed)
+    ) -> int),
+    php_function!("standard", array_pop(php_param!(&array: array)) -> mixed),
+    php_function!("standard", array_shift(php_param!(&array: array)) -> mixed),
+    php_function!("standard", array_unshift(
+        php_param!(&array: array),
+        php_param!(...values: mixed)
+    ) -> int),
+    php_function!("standard", array_reverse(
+        php_param!(array: array),
+        php_param!(preserve_keys: bool = php_default!(false))
+    ) -> array),
+    php_function!("standard", array_sum(php_param!(array: array)) -> (int|float)),
+    php_function!("standard", array_product(php_param!(array: array)) -> (int|float)),
+    php_function!("standard", array_unique(
+        php_param!(array: array),
+        php_param!(flags: int = php_constant_default!(SORT_STRING))
+    ) -> array),
+    php_function!("standard", array_fill(
+        php_param!(start_index: int),
+        php_param!(count: int),
+        php_param!(value: mixed)
+    ) -> array),
+    php_function!("standard", array_fill_keys(
+        php_param!(keys: array),
+        php_param!(value: mixed)
+    ) -> array),
+    php_function!("standard", array_pad(
+        php_param!(array: array),
+        php_param!(length: int),
+        php_param!(value: mixed)
+    ) -> array),
+    php_function!("standard", array_chunk(
+        php_param!(array: array),
+        php_param!(length: int),
+        php_param!(preserve_keys: bool = php_default!(false))
+    ) -> array),
+    php_function!("standard", array_column(
+        php_param!(array: array),
+        php_param!(column_key: (null|int|string)),
+        php_param!(index_key: (null|int|string) = php_default!(null))
+    ) -> array),
+    php_function!("standard", array_count_values(php_param!(array: array)) -> array),
+    php_function!("standard", array_is_list(php_param!(array: array)) -> bool),
+    php_function!("standard", array_find(
+        php_param!(array: array),
+        php_param!(callback: callable)
+    ) -> mixed),
+    php_function!("standard", array_find_key(
+        php_param!(array: array),
+        php_param!(callback: callable)
+    ) -> mixed),
+    php_function!("standard", array_any(php_param!(array: array), php_param!(callback: callable)) -> bool),
+    php_function!("standard", array_all(php_param!(array: array), php_param!(callback: callable)) -> bool),
+    php_function!("standard", array_first(php_param!(array: array)) -> mixed),
+    php_function!("standard", array_last(php_param!(array: array)) -> mixed),
+    php_function!("standard", rsort(
+        php_param!(&array: array),
+        php_param!(flags: int = php_constant_default!(SORT_REGULAR))
+    ) -> true),
+    php_function!("standard", usort(php_param!(&array: array), php_param!(callback: callable)) -> true),
+    php_function!("standard", asort(
+        php_param!(&array: array),
+        php_param!(flags: int = php_constant_default!(SORT_REGULAR))
+    ) -> true),
+    php_function!("standard", arsort(
+        php_param!(&array: array),
+        php_param!(flags: int = php_constant_default!(SORT_REGULAR))
+    ) -> true),
+    php_function!("standard", uasort(php_param!(&array: array), php_param!(callback: callable)) -> true),
+    php_function!("standard", ksort(
+        php_param!(&array: array),
+        php_param!(flags: int = php_constant_default!(SORT_REGULAR))
+    ) -> true),
+    php_function!("standard", krsort(
+        php_param!(&array: array),
+        php_param!(flags: int = php_constant_default!(SORT_REGULAR))
+    ) -> true),
+    php_function!("standard", uksort(php_param!(&array: array), php_param!(callback: callable)) -> true),
+    php_function!("standard", natsort(php_param!(&array: array)) -> true),
+    php_function!("standard", natcasesort(php_param!(&array: array)) -> true),
+    php_function!("standard", shuffle(php_param!(&array: array)) -> true),
+    php_function!("standard", array_rand(
+        php_param!(array: array),
+        php_param!(num: int = php_default!(1))
+    ) -> (int|string|array)),
+    php_function!("standard", array_diff(php_param!(array: array), php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_diff_key(php_param!(array: array), php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_diff_assoc(php_param!(array: array), php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_udiff(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_diff_ukey(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_diff_uassoc(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_udiff_assoc(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_udiff_uassoc(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_intersect(php_param!(array: array), php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_intersect_key(php_param!(array: array), php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_intersect_assoc(php_param!(array: array), php_param!(...arrays: array)) -> array),
+    php_function!("standard", array_uintersect(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_intersect_ukey(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_intersect_uassoc(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_uintersect_assoc(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", array_uintersect_uassoc(php_param!(array: array), php_param!(...rest: none)) -> array),
+    php_function!("standard", range(
+        php_param!(start: (int|float|string)),
+        php_param!(end: (int|float|string)),
+        php_param!(step: (int|float) = php_default!(1))
+    ) -> array),
+    php_function!("standard", compact(php_param!(var_name: none), php_param!(...var_names: none)) -> array),
+    crate::builtins::signatures::Function {
+        name: "extract",
+        module: "standard",
+        handler: extract,
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"array"),
+                    ty: Some(crate::types::TypeDecl::simple(64)),
+                    by_ref: true,
+                    variadic: false,
+                    default: None,
+                    default_text: None,
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: true,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"flags"),
+                    ty: Some(crate::types::TypeDecl::simple(8)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Const {
+                        name: crate::zval::ZStr::from_slice(b"EXTR_OVERWRITE"),
+                        fallback: None,
+                        line: 1,
+                    }),
+                    default_text: Some("EXTR_OVERWRITE".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: true,
+                },
+                crate::func::ParamInfo {
+                    name: crate::zval::ZStr::from_slice(b"prefix"),
+                    ty: Some(crate::types::TypeDecl::simple(32)),
+                    by_ref: false,
+                    variadic: false,
+                    default: Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(
+                        crate::zval::ZStr::from_slice(b""),
+                    ))),
+                    default_text: Some("''".to_owned()),
+                    attrs: vec![],
+                    promoted: 0,
+                    prefer_ref: true,
+                },
+            ],
+            return_type: Some(crate::types::TypeDecl::simple(8)),
+            flags: 4096,
+            required: Some(1),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("standard", current(
+        php_param!(array: (array|object))
+    ) -> mixed),
+    php_function!("standard", "pos" => current(
+        php_param!(array: (array|object))
+    ) -> mixed),
+    php_function!("standard", key(php_param!(array: (array|object))) -> (null|int|string)),
+    php_function!("standard", next(
+        php_param!(&array: (array|object))
+    ) -> mixed),
+    php_function!("standard", prev(
+        php_param!(&array: (array|object))
+    ) -> mixed),
+    php_function!("standard", reset(
+        php_param!(&array: (array|object))
+    ) -> mixed),
+    php_function!("standard", end(
+        php_param!(&array: (array|object))
+    ) -> mixed),
 ];
 
 #[cfg(all(test, feature = "heap-accounting-shadow"))]

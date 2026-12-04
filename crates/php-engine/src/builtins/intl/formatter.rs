@@ -6,7 +6,6 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use crate::args::Arguments as CallArgs;
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -1071,23 +1070,78 @@ pub static NUMBER_FORMATTER: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("numfmt_create", create_fn),
-    ("numfmt_format", format),
-    ("numfmt_parse", parse),
-    ("numfmt_format_currency", format_currency),
-    ("numfmt_parse_currency", parse_currency),
-    ("numfmt_set_attribute", set_attribute),
-    ("numfmt_get_attribute", get_attribute),
-    ("numfmt_set_text_attribute", set_text_attribute),
-    ("numfmt_get_text_attribute", get_text_attribute),
-    ("numfmt_set_symbol", set_symbol),
-    ("numfmt_get_symbol", get_symbol),
-    ("numfmt_set_pattern", set_pattern),
-    ("numfmt_get_pattern", get_pattern),
-    ("numfmt_get_locale", get_locale),
-    ("numfmt_get_error_code", get_error_code),
-    ("numfmt_get_error_message", get_error_message),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("intl", "numfmt_create" => create_fn(
+        php_param!(locale: string),
+        php_param!(style: int),
+        php_param!(pattern: (null|string) = php_default!(null))
+    ) -> [crate::types::TypeDecl { mask: 1, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+    php_function!("intl", "numfmt_format" => format(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(num: (int|float)),
+        php_param!("type": int = ("NumberFormatter::TYPE_DEFAULT", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"NumberFormatter"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"NumberFormatter"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"TYPE_DEFAULT")))) }))
+    ) -> (false|string)),
+    php_function!("intl", "numfmt_parse" => parse(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(string: string),
+        php_param!("type": int = ("NumberFormatter::TYPE_DOUBLE", crate::constexpr::CExpr::ClassConst { class: crate::constexpr::CClass::Named { name: crate::zval::ZStr::from_slice(b"NumberFormatter"), attr: crate::constexpr::NameAttr::NotFq }, src: crate::zval::ZStr::from_slice(b"NumberFormatter"), line: 1, name: Box::new(crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"TYPE_DOUBLE")))) })),
+        php_param!(&offset: none = php_default!(null))
+    ) -> (false|int|float)),
+    php_function!("intl", "numfmt_format_currency" => format_currency(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(amount: float),
+        php_param!(currency: string)
+    ) -> (false|string)),
+    php_function!("intl", "numfmt_parse_currency" => parse_currency(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(string: string),
+        php_param!(&currency: none),
+        php_param!(&offset: none = php_default!(null))
+    ) -> (false|float)),
+    php_function!("intl", "numfmt_set_attribute" => set_attribute(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(attribute: int),
+        php_param!(value: (int|float))
+    ) -> bool),
+    php_function!("intl", "numfmt_get_attribute" => get_attribute(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(attribute: int)
+    ) -> (false|int|float)),
+    php_function!("intl", "numfmt_set_text_attribute" => set_text_attribute(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(attribute: int),
+        php_param!(value: string)
+    ) -> bool),
+    php_function!("intl", "numfmt_get_text_attribute" => get_text_attribute(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(attribute: int)
+    ) -> (false|string)),
+    php_function!("intl", "numfmt_set_symbol" => set_symbol(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(symbol: int),
+        php_param!(value: string)
+    ) -> bool),
+    php_function!("intl", "numfmt_get_symbol" => get_symbol(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(symbol: int)
+    ) -> (false|string)),
+    php_function!("intl", "numfmt_set_pattern" => set_pattern(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!(pattern: string)
+    ) -> bool),
+    php_function!("intl", "numfmt_get_pattern" => get_pattern(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }])
+    ) -> (false|string)),
+    php_function!("intl", "numfmt_get_locale" => get_locale(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }]),
+        php_param!("type": int = php_constant_default!(ULOC_ACTUAL_LOCALE))
+    ) -> (false|string)),
+    php_function!("intl", "numfmt_get_error_code" => get_error_code(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }])
+    ) -> int),
+    php_function!("intl", "numfmt_get_error_message" => get_error_message(
+        php_param!(formatter: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"NumberFormatter"))] }])
+    ) -> string),
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.

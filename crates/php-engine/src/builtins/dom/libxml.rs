@@ -12,7 +12,7 @@ use std::os::raw::{c_char, c_int, c_void};
 
 use super::ffi;
 use crate::array::ZArray;
-use crate::builtins::{BuiltinFn, arg, has_arg};
+use crate::builtins::{arg, has_arg};
 use crate::resource::ResourceKind;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -577,22 +577,22 @@ pub fn set_streams_context(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-/// `get_extension_funcs('libxml')` reports the stub's declaration order.
-pub const FUNCS: &[(&str, BuiltinFn)] = &[
-    ("libxml_set_streams_context", set_streams_context),
-    ("libxml_use_internal_errors", use_internal_errors),
-    ("libxml_get_last_error", get_last_error),
-    ("libxml_get_errors", get_errors),
-    ("libxml_clear_errors", clear_errors),
-    ("libxml_disable_entity_loader", disable_entity_loader),
-    (
-        "libxml_set_external_entity_loader",
-        set_external_entity_loader,
-    ),
-    (
-        "libxml_get_external_entity_loader",
-        get_external_entity_loader,
-    ),
+/// `get_extension_funcs('libxml')` reports the reference registration order.
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    php_function!("libxml", "libxml_set_streams_context" => set_streams_context(php_param!(context: none)) -> void),
+    php_function!("libxml", "libxml_use_internal_errors" => use_internal_errors(
+        php_param!(use_errors: (bool|null) = php_default!(null))
+    ) -> bool),
+    php_function!("libxml", "libxml_get_last_error" => get_last_error() -> [crate::types::TypeDecl { mask: 2, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"LibXMLError"))] }]),
+    php_function!("libxml", "libxml_get_errors" => get_errors() -> array),
+    php_function!("libxml", "libxml_clear_errors" => clear_errors() -> void),
+    php_function!("libxml", "libxml_disable_entity_loader" => disable_entity_loader(
+        php_param!(disable: bool = php_default!(true))
+    ) -> bool; flags: 2048, attrs: vec![crate::func::AttrDecl { name: crate::zval::ZStr::from_slice(b"Deprecated"), args: vec![(Some(crate::zval::ZStr::from_slice(b"since")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"8.0")))), (Some(crate::zval::ZStr::from_slice(b"message")), crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"as external entity loading is disabled by default"))))], line: 1, strict_types: false, validation_error: None }], line_start: 2, line_end: 2),
+    php_function!("libxml", "libxml_set_external_entity_loader" => set_external_entity_loader(
+        php_param!(resolver_function: (null|callable))
+    ) -> true),
+    php_function!("libxml", "libxml_get_external_entity_loader" => get_external_entity_loader() -> (null|callable)),
 ];
 
 /// `php_libxml_streams_IO_open_write_wrapper`: the bytes libxml2 serialised

@@ -22,14 +22,13 @@ use libsqlite3_sys as ffi;
 
 use super::{BuiltinClass, arg, this_obj};
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::resource::{ResourceKind, StreamData, make_resource};
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZStr, Zval};
 
-pub const FUNCS: &[(&str, BuiltinFn)] = &[];
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[];
 
 /// ext/sqlite3 has no version of its own: `phpversion('sqlite3')` is PHP's.
 pub const VERSION: &str = crate::builtins::constants::PHP_VERSION;
@@ -252,7 +251,7 @@ fn create_db(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
 }
 
 fn create_stmt(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
-    // `new SQLite3Stmt` is refused by the stub's private constructor; the
+    // `new SQLite3Stmt` is refused by its private constructor. The
     // state is only ever installed by SQLite3::prepare()
     Extra::Native(Box::new(None::<StmtObj>))
 }
@@ -325,7 +324,7 @@ fn errmsg(db: *mut ffi::sqlite3) -> Vec<u8> {
     }
 }
 
-/// Was argument `i` actually passed? The caller fills stub defaults in, so
+/// Was argument `i` actually passed? Argument preparation fills in defaults, so
 /// `has_arg` cannot tell an omitted optional from an explicit one.
 fn passed(vm: &Vm, i: usize) -> bool {
     i < vm.frame().num_args as usize

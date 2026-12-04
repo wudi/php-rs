@@ -6,7 +6,6 @@ use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
-use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -1609,19 +1608,55 @@ fn parse_ini_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-pub static FUNCS: &[(&str, BuiltinFn)] = &[
-    ("php_ini_loaded_file", |vm, _| {
-        vm.ini_loaded_file
-            .clone()
-            .map(Zval::Str)
-            .unwrap_or(Zval::Bool(false))
-    }),
-    ("php_ini_scanned_files", |vm, _| {
-        vm.ini_scanned_files
-            .clone()
-            .map(Zval::Str)
-            .unwrap_or(Zval::Bool(false))
-    }),
-    ("parse_ini_string", parse_ini_string),
-    ("parse_ini_file", parse_ini_file),
+pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+    crate::builtins::signatures::Function {
+        name: "php_ini_loaded_file",
+        module: "standard",
+        handler: |vm, _| {
+            vm.ini_loaded_file
+                .clone()
+                .map(Zval::Str)
+                .unwrap_or(Zval::Bool(false))
+        },
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![],
+            return_type: Some(crate::types::TypeDecl::simple(34)),
+            flags: 4096,
+            required: Some(0),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    crate::builtins::signatures::Function {
+        name: "php_ini_scanned_files",
+        module: "standard",
+        handler: |vm, _| {
+            vm.ini_scanned_files
+                .clone()
+                .map(Zval::Str)
+                .unwrap_or(Zval::Bool(false))
+        },
+        signature: Some(|| crate::builtins::signatures::Signature {
+            params: vec![],
+            return_type: Some(crate::types::TypeDecl::simple(34)),
+            flags: 4096,
+            required: Some(0),
+            attrs: vec![],
+            doc: None,
+            line_start: 1,
+            line_end: 1,
+        }),
+    },
+    php_function!("standard", parse_ini_string(
+        php_param!(ini_string: string),
+        php_param!(process_sections: bool = php_default!(false)),
+        php_param!(scanner_mode: int = php_constant_default!(INI_SCANNER_NORMAL))
+    ) -> (false|array)),
+    php_function!("standard", parse_ini_file(
+        php_param!(filename: string),
+        php_param!(process_sections: bool = php_default!(false)),
+        php_param!(scanner_mode: int = php_constant_default!(INI_SCANNER_NORMAL))
+    ) -> (false|array)),
 ];

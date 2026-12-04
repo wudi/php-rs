@@ -176,8 +176,8 @@ impl CompileEnv for PrecompileEnv<'_> {
     fn class_exists(&self, lcname: &[u8]) -> bool {
         self.ctx.extensions.class_definition(lcname).is_some()
             || (self.ctx.extensions.symbol_available(lcname)
-                && (crate::builtins::stubs::class_stub(lcname).is_some()
-                    || crate::builtins::stubs::class_alias(lcname).is_some()))
+                && (crate::builtins::declarations::builtin_class_kind(lcname).is_some()
+                    || crate::builtins::declarations::class_alias(lcname).is_some()))
     }
     fn inherited_methods(&self, class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
         crate::builtins::classes::inherited_methods(&self.ctx.extensions, |_| None, class, names)
