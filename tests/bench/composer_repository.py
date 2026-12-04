@@ -226,6 +226,70 @@ def serve(root, commands):
             assert "checksum mismatch" in error
             assert not (project / "composer.lock").exists()
 
+            provider_app = package("provider-app", require={"bower-asset/example": "dev-main"})
+            asset = {"name": "bower-asset/example", "version": "dev-main", "type": "metapackage"}
+            asset_body = snapshot(asset)
+            asset_hash = hashlib.sha256(asset_body).hexdigest()
+            listing_body = encode({"providers": {
+                asset["name"]: {"sha256": asset_hash},
+                "bower-asset/unused": {"sha256": "0" * 64},
+            }})
+            listing_hash = hashlib.sha256(listing_body).hexdigest()
+            include_body = encode({"provider-includes": {
+                "p/provider-assets/%hash%.json": {"sha256": listing_hash},
+            }})
+            include_hash = hashlib.sha256(include_body).hexdigest()
+            provider_paths = {
+                f"/providers/p/provider-latest/{include_hash}.json": include_body,
+                f"/providers/p/provider-assets/{listing_hash}.json": listing_body,
+                f"/providers/p/{asset['name']}/{asset_hash}.json": asset_body,
+            }
+            bodies.update(provider_paths)
+            bodies["/providers/packages.json"] = encode({
+                "providers-url": "/providers/p/%package%/%hash%.json",
+                "provider-includes": {"p/provider-latest/%hash%.json": {"sha256": include_hash}},
+                "available-package-patterns": ["bower-asset/*", "npm-asset/*"],
+            })
+            provider_manifest = dict(
+                manifest,
+                require={"fixture/provider-app": "*"},
+                repositories=[
+                    {"packagist.org": False},
+                    {"type": "composer", "url": f"http://127.0.0.1:{server.server_port}/providers"},
+                    {"type": "package", "package": provider_app},
+                ],
+            )
+            provider_manifest["minimum-stability"] = "dev"
+            for producer, consumer in [("official", "rust"), ("rust", "official")]:
+                project = root / f"providers-{producer}"
+                project.mkdir()
+                (project / "composer.json").write_text(json.dumps(provider_manifest))
+                cache = project / "cache"
+                with guard:
+                    stats.clear()
+                expected = run(commands[producer], project, cache)
+                assert [(p["name"], p["version"]) for p in expected["packages"]] == [
+                    ("bower-asset/example", "dev-main"), ("fixture/provider-app", "1.0.0")
+                ]
+                with guard:
+                    assert stats == Counter([*provider_paths, "/providers/packages.json"])
+                    before = stats.copy()
+                (project / "composer.lock").unlink()
+                assert run(commands[consumer], project, cache, offline=True) == expected
+                with guard:
+                    assert stats == before
+
+            for path, contents in provider_paths.items():
+                project = root / ("bad-provider-" + path.split("/")[-2])
+                project.mkdir()
+                (project / "composer.json").write_text(json.dumps(provider_manifest))
+                bodies[path] = contents + b" "
+                error = run(commands["rust"], project, project / "cache", error=True)
+                assert "checksum mismatch" in error, error
+                assert not (project / "composer.lock").exists()
+                bodies[path] = contents
+            print("SHA-256 provider repositories resolve transitively and share offline caches")
+
             local = root / "local"
             local.mkdir()
             (local / "packages.json").write_bytes(encode({"packages": {

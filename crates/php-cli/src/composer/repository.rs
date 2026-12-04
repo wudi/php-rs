@@ -1,4 +1,5 @@
 use std::borrow::{Borrow, Cow};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -13,6 +14,7 @@ use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use url::Url;
 
 use super::{
@@ -77,14 +79,13 @@ impl Repository<'_> {
         if let Some(package) = self.packages.into_iter().find(|package| matches(package)) {
             return Ok(Some(package.into_owned()));
         }
-        if let Some(lazy) = self.lazy.filter(|lazy| lazy.admits(name)) {
+        if let Some(lazy) = self.lazy {
             let mut request = http()?;
             for dev in [false, true] {
-                let response = client.index(
-                    &mut request,
-                    &lazy.request(name, dev)?,
-                    lazy.cache.as_deref(),
-                )?;
+                let Some(index) = lazy.request(client, name, dev)? else {
+                    continue;
+                };
+                let response = client.index(&mut request, &index, lazy.cache.as_deref())?;
                 if let Some(packages) = response["packages"].get(name)
                     && let Some(package) =
                         expand_versions(packages, response["minified"].as_str(), None)?
@@ -124,14 +125,9 @@ impl Repository<'_> {
         if let Some(lazy) = self.lazy {
             let names = names
                 .iter()
-                .filter(|name| {
-                    selected.contains(name.as_str()) && !eager.contains(*name) && lazy.admits(name)
-                })
-                .collect::<Vec<_>>();
-            let requests = names
-                .iter()
-                .map(|name| lazy.request(name, true))
-                .collect::<Result<Vec<_>>>()?;
+                .filter(|name| selected.contains(name.as_str()) && !eager.contains(*name))
+                .map(String::as_str);
+            let (names, requests) = lazy.requests(client, names, lazy.providers.is_none())?;
             for (name, data) in names
                 .into_iter()
                 .zip(client.includes(&requests, lazy.cache.as_deref())?)
@@ -147,7 +143,7 @@ impl Repository<'_> {
                                     && has_default_branch_funding(package)
                             })
                 {
-                    funding.entry(name.clone()).or_insert(package);
+                    funding.entry(name.to_owned()).or_insert(package);
                 }
             }
         }
@@ -914,9 +910,13 @@ fn load_reachable(
                         && lazy.admits(name)
                         && fetched.insert((repository_id, name.clone()))
                     {
-                        jobs.push(((name, false), lazy.request(name, false)?));
-                        if flags.get(name).copied().unwrap_or(minimum) >= 20 {
-                            jobs.push(((name, true), lazy.request(name, true)?));
+                        if let Some(request) = lazy.request(client, name, false)? {
+                            jobs.push(((name, false), request));
+                        }
+                        if flags.get(name).copied().unwrap_or(minimum) >= 20
+                            && let Some(request) = lazy.request(client, name, true)?
+                        {
+                            jobs.push(((name, true), request));
                         }
                     }
                 }
@@ -1295,52 +1295,75 @@ fn parse_lazy_index(
     advisories: bool,
     filter_metadata: bool,
 ) -> Result<Option<LazyIndex>> {
-    Ok(if let Some(template) = metadata["metadata-url"].as_str() {
+    let (template, providers) = if let Some(template) = metadata["metadata-url"].as_str() {
         if !template.contains("%package%") {
             return Err("Composer metadata-url must contain %package%".into());
         }
-        let patterns = metadata["available-package-patterns"]
-            .as_array()
-            .map(|patterns| {
-                patterns
-                    .iter()
-                    .map(|pattern| {
-                        let pattern = pattern.as_str().ok_or("invalid Composer package pattern")?;
-                        let escaped = regex::escape(pattern).replace(r"\*", ".*");
-                        Ok(Regex::new(&format!("(?i)^{escaped}$"))?)
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .transpose()?;
-        let notification = metadata["notify-batch"]
-            .as_str()
-            .or_else(|| metadata["notify"].as_str())
-            .map(|value| root.join(value).map(|url| url.to_string()))
-            .transpose()?;
-        Some(LazyIndex {
-            root: root.clone(),
-            template: template.into(),
-            cache,
-            available: metadata["available-packages"].as_array().map(|names| {
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_ascii_lowercase)
-                    .collect()
+        (template, None)
+    } else if let Some(template) = metadata["providers-url"].as_str() {
+        if !template.contains("%package%") || !template.contains("%hash%") {
+            return Err("Composer providers-url must contain %package% and %hash%".into());
+        }
+        let listing = serde_json::json!({
+            "providers": &metadata["providers"],
+            "provider-includes": &metadata["provider-includes"],
+        });
+        (
+            template,
+            Some(ProviderListings {
+                listing,
+                hashes: OnceCell::new(),
             }),
-            patterns,
-            notification,
-            advisories,
-            filter_metadata,
-        })
+        )
     } else {
-        None
-    })
+        return Ok(None);
+    };
+    let patterns = metadata["available-package-patterns"]
+        .as_array()
+        .map(|patterns| {
+            patterns
+                .iter()
+                .map(|pattern| {
+                    let pattern = pattern.as_str().ok_or("invalid Composer package pattern")?;
+                    let escaped = regex::escape(pattern).replace(r"\*", ".*");
+                    Ok(Regex::new(&format!("(?i)^{escaped}$"))?)
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let notification = metadata["notify-batch"]
+        .as_str()
+        .or_else(|| metadata["notify"].as_str())
+        .map(|value| root.join(value).map(|url| url.to_string()))
+        .transpose()?;
+    Ok(Some(LazyIndex {
+        root: root.clone(),
+        template: template.into(),
+        providers,
+        cache,
+        available: metadata["available-packages"].as_array().map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .collect()
+        }),
+        patterns,
+        notification,
+        advisories,
+        filter_metadata,
+    }))
+}
+
+struct ProviderListings {
+    listing: Value,
+    hashes: OnceCell<HashMap<String, String>>,
 }
 
 struct LazyIndex {
     root: Url,
     template: String,
+    providers: Option<ProviderListings>,
     cache: Option<PathBuf>,
     available: Option<HashSet<String>>,
     patterns: Option<Vec<Regex>>,
@@ -1363,24 +1386,115 @@ impl LazyIndex {
                 .is_some_and(|patterns| patterns.iter().any(|pattern| pattern.is_match(name)))
     }
 
-    fn request(&self, name: &str, dev: bool) -> Result<Index> {
+    fn request(&self, client: &Client, name: &str, dev: bool) -> Result<Option<Index>> {
+        if !self.admits(name) {
+            return Ok(None);
+        }
+        if let Some(providers) = &self.providers {
+            // A provider response contains all versions, including dev branches.
+            if dev {
+                return Ok(None);
+            }
+            let hashes = match providers.hashes.get() {
+                Some(hashes) => hashes,
+                None => {
+                    let hashes = client.provider_hashes(
+                        &self.root,
+                        self.cache.as_deref(),
+                        &providers.listing,
+                    )?;
+                    providers.hashes.get_or_init(|| hashes)
+                }
+            };
+            return hashes
+                .get(name)
+                .map(|hash| {
+                    let address = self
+                        .template
+                        .replace("%package%", name)
+                        .replace("%hash%", hash);
+                    Ok(Index {
+                        url: index_url(&self.root, &address)?,
+                        key: format!("provider-{}.json", name.replace('/', "$")),
+                        checksum: Some(Checksum::Sha256(hash.clone())),
+                        optional: false,
+                        advisory: false,
+                    })
+                })
+                .transpose();
+        }
         let file = if dev {
             format!("{name}~dev")
         } else {
             name.to_owned()
         };
-        let url = self.root.join(&self.template.replace("%package%", &file))?;
-        if url.scheme() == "file" && self.root.scheme() != "file" {
-            return Err("remote Composer index cannot include a local file".into());
-        }
-        Ok(Index {
-            url,
+        Ok(Some(Index {
+            url: index_url(&self.root, &self.template.replace("%package%", &file))?,
             key: format!("provider-{}.json", file.replace('/', "~")),
-            sha1: None,
+            checksum: None,
             optional: true,
             advisory: (self.advisories || self.filter_metadata) && !dev,
-        })
+        }))
     }
+
+    fn requests<'a>(
+        &self,
+        client: &Client,
+        names: impl IntoIterator<Item = &'a str>,
+        dev: bool,
+    ) -> Result<(Vec<&'a str>, Vec<Index>)> {
+        let mut requests = Vec::new();
+        for name in names {
+            if let Some(request) = self.request(client, name, dev)? {
+                requests.push((name, request));
+            }
+        }
+        Ok(requests.into_iter().unzip())
+    }
+}
+
+fn index_url(root: &Url, address: &str) -> Result<Url> {
+    let url = root.join(address)?;
+    if url.scheme() == "file" && root.scheme() != "file" {
+        return Err("remote Composer index cannot include a local file".into());
+    }
+    Ok(url)
+}
+
+fn provider_hash(metadata: &Value) -> Result<&str> {
+    metadata["sha256"]
+        .as_str()
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "invalid Composer provider SHA-256 checksum".into())
+}
+
+fn add_provider_listing(
+    root: &Url,
+    data: &Value,
+    hashes: &mut HashMap<String, String>,
+    pending: &mut Vec<Index>,
+) -> Result<()> {
+    if let Some(entries) = data["providers"].as_object() {
+        for (name, metadata) in entries {
+            hashes.insert(
+                name.to_ascii_lowercase(),
+                provider_hash(metadata)?.to_owned(),
+            );
+        }
+    }
+    if let Some(includes) = data["provider-includes"].as_object() {
+        for (template, metadata) in includes.iter().rev() {
+            let hash = provider_hash(metadata)?;
+            pending.push(Index {
+                url: index_url(root, &template.replace("%hash%", hash))?,
+                key: cache_key(&template.replace("%hash%", "").replace('$', ""), ".$~_"),
+                checksum: Some(Checksum::Sha256(hash.to_owned())),
+                optional: false,
+                advisory: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 struct RepositoryIndex {
@@ -1499,7 +1613,7 @@ impl Client {
         let request = Index {
             url: root.clone(),
             key: "packages.json".into(),
-            sha1: None,
+            checksum: None,
             optional: false,
             advisory: false,
         };
@@ -1709,10 +1823,7 @@ impl Client {
             if use_metadata {
                 names.extend(advisory_names.iter().copied());
             }
-            let requests = names
-                .iter()
-                .map(|name| lazy.request(name, false))
-                .collect::<Result<Vec<_>>>()?;
+            let (names, requests) = lazy.requests(self, names, false)?;
             for (name, response) in names
                 .into_iter()
                 .zip(self.includes(&requests, cache.as_deref())?)
@@ -1852,7 +1963,7 @@ impl Client {
         let index = Index {
             url,
             key: "filter-summary.json".into(),
-            sha1: None,
+            checksum: None,
             optional: false,
             advisory: true,
         };
@@ -1907,10 +2018,7 @@ impl Client {
         let Some(lazy) = lazy else {
             return Ok(());
         };
-        let requests = names
-            .iter()
-            .map(|name| lazy.request(name, false))
-            .collect::<Result<Vec<_>>>()?;
+        let (names, requests) = lazy.requests(self, names, false)?;
         for (name, response) in names
             .into_iter()
             .zip(self.includes(&requests, lazy.cache.as_deref())?)
@@ -2027,6 +2135,9 @@ impl Client {
             advisories,
             filter.is_some(),
         )?;
+        if lazy.is_none() && metadata["providers-lazy-url"].is_string() {
+            return Err("Composer providers-lazy-url metadata is not yet supported".into());
+        }
         let packages = self.collect_packages(&root, cache.as_deref(), metadata)?;
         Ok(RepositoryIndex {
             packages,
@@ -2034,6 +2145,34 @@ impl Client {
             advisory_api,
             filter,
         })
+    }
+
+    fn provider_hashes(
+        &self,
+        root: &Url,
+        cache: Option<&Path>,
+        listing: &Value,
+    ) -> Result<HashMap<String, String>> {
+        let mut hashes = HashMap::new();
+        let mut pending = Vec::new();
+        let mut seen: HashMap<Url, Option<String>> = HashMap::new();
+        add_provider_listing(root, listing, &mut hashes, &mut pending)?;
+        if !pending.is_empty() {
+            let mut request = http()?;
+            while let Some(index) = pending.pop() {
+                let checksum = index.checksum();
+                if let Some(previous) = seen.get(&index.url) {
+                    if previous.as_deref() != checksum {
+                        return Err("conflicting Composer provider include checksums".into());
+                    }
+                    continue;
+                }
+                seen.insert(index.url.clone(), checksum.map(str::to_owned));
+                let data = self.index(&mut request, &index, cache)?;
+                add_provider_listing(root, &data, &mut hashes, &mut pending)?;
+            }
+        }
+        Ok(hashes)
     }
 
     fn collect_packages(
@@ -2049,13 +2188,6 @@ impl Client {
 
         loop {
             for mut index in data {
-                if !index["metadata-url"].is_string()
-                    && ["provider-includes", "providers-url", "providers-lazy-url"]
-                        .into_iter()
-                        .any(|key| index.get(key).is_some())
-                {
-                    return Err("lazy Composer repository metadata is not yet supported".into());
-                }
                 if let Some(entries) = index.get_mut("packages").and_then(Value::as_object_mut) {
                     for versions in entries.values_mut() {
                         match versions {
@@ -2069,10 +2201,7 @@ impl Client {
                 }
                 if let Some(includes) = index["includes"].as_object() {
                     for (name, metadata) in includes {
-                        let url = root.join(name)?;
-                        if url.scheme() == "file" && root.scheme() != "file" {
-                            return Err("remote Composer index cannot include a local file".into());
-                        }
+                        let url = index_url(root, name)?;
                         let sha1 = metadata["sha1"].as_str().map(str::to_ascii_lowercase);
                         match seen.get(&url) {
                             Some(previous) if previous != &sha1 => {
@@ -2084,7 +2213,7 @@ impl Client {
                                 pending.push(Index {
                                     url,
                                     key: cache_key(name, ".$~_"),
-                                    sha1,
+                                    checksum: sha1.map(Checksum::Sha1),
                                     optional: false,
                                     advisory: false,
                                 });
@@ -2280,14 +2409,14 @@ impl Client {
             .and_then(|path| fs::read(path).ok())
             .filter(|bytes| index.valid(bytes))
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if (index.sha1.is_some() || (self.offline && url.scheme() != "file"))
+        if (index.checksum.is_some() || (self.offline && url.scheme() != "file"))
             && let Some(cached) = cached
         {
             if let Some(hook) = &self.hook {
                 let context = serde_json::json!({"repository": url.as_str()});
                 hook.post_file_download(
                     path.as_deref(),
-                    index.sha1.as_deref(),
+                    index.checksum(),
                     url.as_str(),
                     "metadata",
                     &context,
@@ -2316,7 +2445,7 @@ impl Client {
                     let context = serde_json::json!({"repository": url.as_str()});
                     hook.post_file_download(
                         path.as_deref(),
-                        index.sha1.as_deref(),
+                        index.checksum(),
                         url.as_str(),
                         "metadata",
                         &context,
@@ -2348,7 +2477,7 @@ impl Client {
         if !data.is_object() {
             return Err("invalid Composer repository index".into());
         }
-        if index.sha1.is_none()
+        if index.checksum.is_none()
             && let Some(modified) = modified
         {
             data["last-modified"] = Value::String(modified);
@@ -2363,7 +2492,7 @@ impl Client {
             let context = serde_json::json!({"repository": url.as_str()});
             hook.post_file_download(
                 path.as_deref(),
-                index.sha1.as_deref(),
+                index.checksum(),
                 url.as_str(),
                 "metadata",
                 &context,
@@ -2489,16 +2618,39 @@ impl Client {
 struct Index {
     url: Url,
     key: String,
-    sha1: Option<String>,
+    checksum: Option<Checksum>,
     optional: bool,
     advisory: bool,
 }
 
 impl Index {
+    fn checksum(&self) -> Option<&str> {
+        self.checksum.as_ref().map(Checksum::as_str)
+    }
+
     fn valid(&self, bytes: &[u8]) -> bool {
-        self.sha1
-            .as_ref()
-            .is_none_or(|checksum| hex::encode(Sha1::digest(bytes)).eq_ignore_ascii_case(checksum))
+        match &self.checksum {
+            None => true,
+            Some(Checksum::Sha1(hash)) => {
+                hex::encode(Sha1::digest(bytes)).eq_ignore_ascii_case(hash)
+            }
+            Some(Checksum::Sha256(hash)) => {
+                hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(hash)
+            }
+        }
+    }
+}
+
+enum Checksum {
+    Sha1(String),
+    Sha256(String),
+}
+
+impl Checksum {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Sha1(hash) | Self::Sha256(hash) => hash,
+        }
     }
 }
 
