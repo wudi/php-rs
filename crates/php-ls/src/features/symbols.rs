@@ -734,7 +734,7 @@ namespace { class ApiRequest {} }
         for (name, declaration) in [
             ("strlen", "function strlen("),
             ("ArrayIterator", "class ArrayIterator"),
-            ("PHP_VERSION", "const PHP_VERSION "),
+            ("PHP_VERSION", "define('PHP_VERSION',"),
         ] {
             let hits = workspace_symbols(&server, name);
             let hit = hits.iter().find(|hit| hit.name == name).unwrap();

@@ -1066,7 +1066,9 @@ function run() {
             let start = lines.offset(&text, location.range.start);
             let end = lines.offset(&text, location.range.end);
             assert_eq!(&text[start..end], parameter);
-            assert!(text[..start].lines().last().unwrap().contains(declaration));
+            let (prefix, _) = text[..start].rsplit_once(declaration).unwrap();
+            let declaration_start = prefix.len();
+            assert!(!text[declaration_start..start].contains('{'));
         };
         for (label, nth, declaration, parameter) in [
             ("callback:", 0, "function array_map(", "$callback"),
@@ -1730,12 +1732,13 @@ class Bag implements \Countable { public function count(): int { return 0; } }
 
     #[test]
     fn builtin_definitions_open_original_stub_lines() {
-        let source = "<?php namespace App; strlen('x'); new \\ArrayIterator();";
+        let source = r"<?php namespace App; strlen('x'); new \ArrayIterator(); new \Swoole\Coroutine\Http\Client();";
         let server = test_server(&[("/builtin.php", source)]);
         let mut files = Vec::new();
         for (name, expected) in [
             ("strlen", "function strlen"),
             ("ArrayIterator", "class ArrayIterator"),
+            ("Client", "class Client"),
         ] {
             let locations = definition(
                 &server,

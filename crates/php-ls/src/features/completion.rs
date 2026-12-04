@@ -4223,7 +4223,7 @@ foo();
         let items = complete(&server, text, "new Exc", 0);
         let item = items
             .iter()
-            .find(|item| item.label == "Exception")
+            .find(|item| item.label == "Exception" && item.detail.as_deref() == Some("Exception"))
             .expect("Exception completion");
         let edits = item.additional_text_edits.as_ref().expect("import edit");
         assert_eq!(edits[0].new_text, "\nuse Exception;");

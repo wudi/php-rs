@@ -1,8 +1,4 @@
-//! Generates the builtin symbol table from the php-src stubs.
-//!
-//! The stubs under `../php-engine/stubs` are the same declarations the runtime
-//! compiles its builtins from. Parsing them at build time keeps the language
-//! server free of a runtime stub parse and of a link against `php-engine`.
+//! Generates the builtin symbol table from JetBrains/phpstorm-stubs.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -11,8 +7,8 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use php_ast::{
-    ClassDecl, ClassKind, ConstItem, Expr, ExprKind, FuncDecl, Member, Modifiers, Name, Param,
-    Span, Stmt, StmtKind, Type,
+    Attribute, ClassDecl, ClassKind, ConstItem, Expr, ExprKind, FuncDecl, Member, Modifiers, Name,
+    Param, Span, Stmt, StmtKind, Type,
 };
 
 struct Function {
@@ -82,17 +78,29 @@ struct StubSource<'a> {
     original: &'a str,
     file: &'a str,
     inserted_prefixes: Vec<usize>,
+    line_starts: Vec<usize>,
 }
 
 impl StubSource<'_> {
-    fn line_prefix(&self, offset: u32) -> (u32, &str) {
+    fn original_offset(&self, offset: u32) -> usize {
         let offset = offset as usize;
         let insertions = self
             .inserted_prefixes
             .partition_point(|start| *start < offset);
-        let prefix = &self.original[..offset - insertions * RESERVED_NAME_PREFIX.len()];
-        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
-        (line, prefix.rsplit('\n').next().unwrap())
+        offset - insertions * RESERVED_NAME_PREFIX.len()
+    }
+
+    fn line_prefix(&self, offset: u32) -> (u32, &str) {
+        let offset = self.original_offset(offset);
+        let line = self.line_starts.partition_point(|start| *start <= offset) - 1;
+        (line as u32, &self.original[self.line_starts[line]..offset])
+    }
+
+    fn preceding_doc(&self, offset: u32) -> Option<&[u8]> {
+        let text = self.original[..self.original_offset(offset)].trim_end();
+        let (prefix, comment) = text.strip_suffix("*/")?.rsplit_once("/*")?;
+        (comment.starts_with('*') && !comment.contains("*/"))
+            .then(|| &text.as_bytes()[prefix.len()..])
     }
 }
 
@@ -112,17 +120,39 @@ fn hash_index_inputs(path: &Path, fingerprint: &mut DefaultHasher) {
     }
 }
 
+fn stub_paths(dir: &Path, prefix: &str, files: &mut Vec<String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap();
+        let kind = entry.file_type()?;
+        if name.starts_with('.')
+            || (prefix.is_empty() && matches!(name, "meta" | "superglobals" | "tests"))
+        {
+            continue;
+        }
+        if kind.is_dir() {
+            stub_paths(&entry.path(), &format!("{prefix}{name}/"), files)?;
+        } else if kind.is_file() && !prefix.is_empty() && name.ends_with(".php") {
+            files.push(format!("{prefix}{name}"));
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let stub_dir = manifest.join("../php-engine/stubs");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let stub_dir = manifest.join("third_party/phpstorm-stubs");
     println!("cargo:rerun-if-changed={}", stub_dir.display());
-    println!("cargo:rerun-if-changed=build.rs");
-
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&stub_dir)
-        .unwrap_or_else(|err| panic!("cannot read {}: {err}", stub_dir.display()))
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.to_string_lossy().ends_with(".stub.php"))
-        .collect();
+    let mut files = Vec::new();
+    if !stub_dir.join("PhpStormStubsMap.php").is_file() {
+        panic!(
+            "php-ls needs the phpstorm-stubs submodule. Run `git submodule update --init` from the repository root."
+        );
+    }
+    stub_paths(&stub_dir, "", &mut files)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", stub_dir.display()));
     files.sort();
     let mut index_fingerprint = DefaultHasher::new();
     for input in [
@@ -145,16 +175,20 @@ fn main() {
     let mut failures = Vec::new();
     let mut locations = BTreeMap::new();
 
-    for path in &files {
-        let raw = std::fs::read(path).unwrap();
-        path.file_name().hash(&mut index_fingerprint);
+    for file in &files {
+        let path = stub_dir.join(file);
+        let raw = std::fs::read(&path).unwrap();
+        file.hash(&mut index_fingerprint);
         raw.hash(&mut index_fingerprint);
         let original = std::str::from_utf8(&raw).unwrap();
         let (src, inserted_prefixes) = sentinel_reserved_names(original);
         let stub = StubSource {
             original,
-            file: path.file_name().unwrap().to_str().unwrap(),
+            file,
             inserted_prefixes,
+            line_starts: std::iter::once(0)
+                .chain(original.match_indices('\n').map(|(index, _)| index + 1))
+                .collect(),
         };
         let source = src.as_bytes();
         let parsed =
@@ -165,6 +199,7 @@ fn main() {
                 collect(
                     &program,
                     String::new(),
+                    &stub,
                     source,
                     &mut functions,
                     &mut classes,
@@ -186,7 +221,7 @@ fn main() {
 
     resolve_parents(&mut classes);
 
-    // Guards against a silently empty or truncated table after php-src drift.
+    // Guards against a silently empty or truncated table after a stub update.
     assert!(
         functions.len() >= 2000,
         "expected >= 2000 builtin functions, got {}",
@@ -206,6 +241,9 @@ fn main() {
     functions.sort_by_cached_key(|entry| entry.fqn.to_lowercase());
     classes.sort_by_cached_key(|entry| entry.fqn.to_lowercase());
     constants.sort_by(|a, b| a.fqn.cmp(&b.fqn));
+    functions.dedup_by(|a, b| a.fqn.eq_ignore_ascii_case(&b.fqn));
+    classes.dedup_by(|a, b| a.fqn.eq_ignore_ascii_case(&b.fqn));
+    constants.dedup_by(|a, b| a.fqn == b.fqn);
 
     let mut out = String::new();
     write_functions(&mut out, &functions);
@@ -242,13 +280,12 @@ fn main() {
     out.push_str("];\n");
 
     out.push_str("pub static STUB_SOURCES: &[(&str, &[u8])] = &[\n");
-    for path in &files {
-        let name = path.file_name().unwrap().to_str().unwrap();
+    for name in &files {
+        let path = stub_dir.join(name);
         writeln!(out, "    ({name:?}, include_bytes!({path:?})),").unwrap();
     }
     out.push_str("];\n");
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("builtins_table.rs"), out).unwrap();
 }
 
@@ -264,6 +301,7 @@ fn collect_locations<'a>(
                 let (line, _) = source.line_prefix(offset);
                 let parameters = params
                     .iter()
+                    .filter(|param| available(&param.attrs))
                     .map(|param| {
                         let name = bytes_str(&param.name);
                         let (line, prefix) = source.line_prefix(param.name_span.start);
@@ -287,7 +325,7 @@ fn collect_locations<'a>(
                     namespace = "";
                 }
             }
-            StmtKind::Function(decl) => insert(
+            StmtKind::Function(decl) if available(&decl.attrs) => insert(
                 format!(
                     "function:{}",
                     qualify(
@@ -300,7 +338,7 @@ fn collect_locations<'a>(
                 &decl.params,
             ),
             StmtKind::Const(items) => {
-                for item in items {
+                for item in items.iter().filter(|item| available(&item.attrs)) {
                     insert(
                         format!("const:{}", qualify(namespace, bytes_str(&item.name))),
                         item.name_span.start,
@@ -308,7 +346,12 @@ fn collect_locations<'a>(
                     );
                 }
             }
-            StmtKind::Class(decl) => {
+            StmtKind::Expr(expr) => {
+                if let Some((name, offset)) = defined_constant(expr) {
+                    insert(format!("const:{name}"), offset, &[]);
+                }
+            }
+            StmtKind::Class(decl) if available(&decl.attrs) => {
                 let Some(name) = &decl.name else {
                     continue;
                 };
@@ -316,12 +359,12 @@ fn collect_locations<'a>(
                 insert(format!("class:{class}"), decl.name_span.start, &[]);
                 for member in &decl.members {
                     match member {
-                        Member::Method(method) => insert(
+                        Member::Method(method) if available(&method.attrs) => insert(
                             format!("method:{class}::{}", bytes_str(&method.name).to_lowercase()),
                             method.name_span.start,
                             &method.params,
                         ),
-                        Member::Properties { props, .. } => {
+                        Member::Properties { attrs, props, .. } if available(attrs) => {
                             for prop in props {
                                 insert(
                                     format!("property:{class}::{}", bytes_str(&prop.name)),
@@ -330,7 +373,7 @@ fn collect_locations<'a>(
                                 );
                             }
                         }
-                        Member::Consts { consts, .. } => {
+                        Member::Consts { attrs, consts, .. } if available(attrs) => {
                             for item in consts {
                                 insert(
                                     format!("member-const:{class}::{}", bytes_str(&item.name)),
@@ -340,13 +383,16 @@ fn collect_locations<'a>(
                             }
                         }
                         Member::EnumCase {
-                            name, name_span, ..
-                        } => insert(
+                            attrs,
+                            name,
+                            name_span,
+                            ..
+                        } if available(attrs) => insert(
                             format!("member-const:{class}::{}", bytes_str(name)),
                             name_span.start,
                             &[],
                         ),
-                        Member::UseTrait { .. } => {}
+                        _ => {}
                     }
                 }
             }
@@ -355,9 +401,8 @@ fn collect_locations<'a>(
     }
 }
 
-/// `function clone`, `function exit` and `function die` are not legal
-/// declarations, but the file also declares `stdClass`, so rename the three
-/// identifier tokens instead of dropping the file.
+/// Stubs use function declarations for the reserved clone, exit and die names.
+/// Rename them for parsing and keep their original names and offsets in the index.
 fn sentinel_reserved_names(src: &str) -> (String, Vec<usize>) {
     let mut text = String::with_capacity(src.len());
     let mut prefixes = Vec::new();
@@ -381,6 +426,7 @@ fn sentinel_reserved_names(src: &str) -> (String, Vec<usize>) {
 fn collect(
     program: &[Stmt],
     mut namespace: String,
+    source: &StubSource<'_>,
     src: &[u8],
     functions: &mut Vec<Function>,
     classes: &mut Vec<Class>,
@@ -391,23 +437,42 @@ fn collect(
             StmtKind::Namespace { name, body } => {
                 namespace = name.as_ref().map(name_str).unwrap_or("").to_owned();
                 if let Some(body) = body {
-                    collect(body, namespace.clone(), src, functions, classes, constants);
+                    collect(
+                        body,
+                        namespace.clone(),
+                        source,
+                        src,
+                        functions,
+                        classes,
+                        constants,
+                    );
                     namespace.clear();
                 }
             }
-            StmtKind::Function(decl) => {
-                if let Some(function) = function_entry(decl, &namespace, src) {
-                    functions.push(function);
-                }
+            StmtKind::Function(decl) if available(&decl.attrs) => {
+                functions.push(function_entry(decl, &namespace, src));
             }
-            StmtKind::Class(decl) => {
+            StmtKind::Class(decl) if available(&decl.attrs) => {
                 if let Some(entry) = class_entry(decl, &namespace, src) {
                     classes.push(entry);
                 }
             }
             StmtKind::Const(items) => {
-                for item in items {
+                for item in items.iter().filter(|item| available(&item.attrs)) {
                     constants.push(constant_entry(item, &namespace, src));
+                }
+            }
+            StmtKind::Expr(expr) => {
+                if let Some((name, _)) = defined_constant(expr) {
+                    let doc = source.preceding_doc(expr.span.start);
+                    // Upstream define() calls include values from a particular
+                    // PHP installation, such as PHP_VERSION and PHP_EOL.
+                    constants.push(make_constant(
+                        name,
+                        None,
+                        clean_doc(doc),
+                        doc_deprecated(doc),
+                    ));
                 }
             }
             _ => {}
@@ -415,19 +480,18 @@ fn collect(
     }
 }
 
-fn function_entry(decl: &FuncDecl, namespace: &str, src: &[u8]) -> Option<Function> {
+fn function_entry(decl: &FuncDecl, namespace: &str, src: &[u8]) -> Function {
     let name = bytes_str(&decl.name);
-    // Sentinels are emitted under their real names; `stdClass` must not get one.
     let name = name.trim_start_matches(RESERVED_NAME_PREFIX).to_owned();
     let fqn = qualify(namespace, &name);
-    Some(Function {
+    Function {
         params: render_params(&decl.params, src),
-        return_type: decl.return_type.as_ref().map(render_type),
+        return_type: stub_type(decl.return_type.as_ref(), &decl.attrs),
         doc: clean_doc(decl.doc.as_deref()),
-        deprecated: has_attribute(&decl.attrs),
+        deprecated: deprecated(&decl.attrs, decl.doc.as_deref()),
         name,
         fqn,
-    })
+    }
 }
 
 fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
@@ -454,13 +518,13 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
     let mut members = Vec::new();
     for member in &decl.members {
         match member {
-            Member::Method(method) => {
+            Member::Method(method) if available(&method.attrs) => {
                 let method_name = bytes_str(&method.name).to_owned();
                 let modifiers = modifier_text(&method.modifiers, "");
-                let ret = method
-                    .return_type
+                let return_type = stub_type(method.return_type.as_ref(), &method.attrs);
+                let ret = return_type
                     .as_ref()
-                    .map(|ty| format!(": {}", render_type(ty)))
+                    .map(|ty| format!(": {ty}"))
                     .unwrap_or_default();
                 members.push(MemberEntry::Method {
                     detail: format!(
@@ -468,22 +532,23 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
                         params_display(&method.params, src)
                     ),
                     params: render_params(&method.params, src),
-                    return_type: method.return_type.as_ref().map(render_type),
+                    return_type,
                     doc: clean_doc(method.doc.as_deref()),
                     is_static: method.modifiers.is_static,
-                    deprecated: has_attribute(&method.attrs),
+                    deprecated: deprecated(&method.attrs, method.doc.as_deref()),
                     name: method_name,
                 });
             }
             Member::Properties {
+                attrs,
                 modifiers,
                 ty,
                 props,
                 ..
-            } => {
+            } if available(attrs) => {
                 for prop in props {
                     let prop_name = bytes_str(&prop.name).to_owned();
-                    let type_text = ty.as_ref().map(|ty| format!("{} ", render_type(ty)));
+                    let type_text = stub_type(ty.as_ref(), attrs).map(|ty| format!("{ty} "));
                     members.push(MemberEntry::Property {
                         name: prop_name.clone(),
                         detail: format!(
@@ -500,7 +565,7 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
                 modifiers,
                 ty,
                 consts,
-            } => {
+            } if available(attrs) => {
                 for constant in consts {
                     let const_name = bytes_str(&constant.name).to_owned();
                     let type_text = ty.as_ref().map(|ty| format!(": {}", render_type(ty)));
@@ -521,18 +586,18 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
                         name: const_name,
                         detail,
                         doc: clean_doc(constant.doc.as_deref()),
-                        deprecated: has_attribute(attrs),
+                        deprecated: deprecated(attrs, constant.doc.as_deref()),
                     });
                 }
             }
             Member::EnumCase {
                 attrs, name, doc, ..
-            } => members.push(MemberEntry::EnumCase {
+            } if available(attrs) => members.push(MemberEntry::EnumCase {
                 name: bytes_str(name).to_owned(),
                 doc: clean_doc(doc.as_deref()),
-                deprecated: has_attribute(attrs),
+                deprecated: deprecated(attrs, doc.as_deref()),
             }),
-            Member::UseTrait { .. } => {}
+            _ => {}
         }
     }
 
@@ -540,7 +605,7 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
         name: name.to_owned(),
         fqn,
         kind,
-        deprecated: has_attribute(&decl.attrs) || doc_deprecated(decl.doc.as_deref()),
+        deprecated: deprecated(&decl.attrs, decl.doc.as_deref()),
         extends,
         implements,
         members,
@@ -548,20 +613,50 @@ fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
 }
 
 fn constant_entry(item: &ConstItem, namespace: &str, src: &[u8]) -> Constant {
-    let name = bytes_str(&item.name).to_owned();
-    let value = render_value(&item.value, src);
-    // Stub constants declare their value as `UNKNOWN` and take it from a C
-    // header at compile time; showing that placeholder would be wrong.
-    let value = value.filter(|value| value != "UNKNOWN");
+    make_constant(
+        &qualify(namespace, bytes_str(&item.name)),
+        render_value(&item.value, src),
+        None,
+        deprecated(&item.attrs, None),
+    )
+}
+
+fn defined_constant(expr: &Expr) -> Option<(&str, u32)> {
+    let ExprKind::Call(callee, Some(args)) = &expr.kind else {
+        return None;
+    };
+    let ExprKind::Name(name) = &callee.kind else {
+        return None;
+    };
+    if !name_str(name).eq_ignore_ascii_case("define") || name.kind == php_ast::NameKind::Relative {
+        return None;
+    }
+    let [name, _, ..] = args.as_slice() else {
+        return None;
+    };
+    let ExprKind::Str(bytes) = &name.value.kind else {
+        return None;
+    };
+    let constant = bytes_str(bytes);
+    (!constant.is_empty()).then_some((constant, name.value.span.start))
+}
+
+fn make_constant(
+    fqn: &str,
+    value: Option<String>,
+    doc: Option<String>,
+    deprecated: bool,
+) -> Constant {
+    let name = split_namespace(fqn).1;
     Constant {
-        fqn: qualify(namespace, &name),
-        name: name.clone(),
+        fqn: fqn.to_owned(),
+        name: name.to_owned(),
         detail: match value {
             Some(value) => format!("const {name} = {value}"),
             None => format!("const {name}"),
         },
-        doc: None,
-        deprecated: has_attribute(&item.attrs),
+        doc,
+        deprecated,
     }
 }
 
@@ -758,10 +853,11 @@ fn lit(value: &str) -> String {
 fn params_display(params: &[Param], src: &[u8]) -> String {
     let parts: Vec<String> = params
         .iter()
+        .filter(|param| available(&param.attrs))
         .map(|param| {
             let mut text = String::new();
-            if let Some(ty) = &param.ty {
-                text.push_str(&render_type(ty));
+            if let Some(ty) = stub_type(param.ty.as_ref(), &param.attrs) {
+                text.push_str(&ty);
                 text.push(' ');
             }
             if param.by_ref {
@@ -788,14 +884,18 @@ fn params_display(params: &[Param], src: &[u8]) -> String {
 
 fn render_params(params: &[Param], src: &[u8]) -> String {
     let mut out = String::new();
-    for (index, param) in params.iter().enumerate() {
+    for (index, param) in params
+        .iter()
+        .filter(|param| available(&param.attrs))
+        .enumerate()
+    {
         if index > 0 {
             out.push_str(", ");
         }
         out.push_str(&format!(
             "BuiltinParam {{ name: {}, ty: {}, default: {}, by_ref: {}, variadic: {} }}",
             lit(bytes_str(&param.name)),
-            lit(&param.ty.as_ref().map(render_type).unwrap_or_default()),
+            lit(&stub_type(param.ty.as_ref(), &param.attrs).unwrap_or_default()),
             opt(&param
                 .default
                 .as_ref()
@@ -872,10 +972,80 @@ fn doc_deprecated(doc: Option<&[u8]>) -> bool {
     })
 }
 
-fn has_attribute(attrs: &[php_ast::Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| name_str(&attr.name).eq_ignore_ascii_case("Deprecated"))
+const PHP_LEVEL: (u16, u16) = (8, 5);
+
+fn attribute<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a Attribute> {
+    attrs.iter().find(|attr| {
+        split_namespace(name_str(&attr.name))
+            .1
+            .eq_ignore_ascii_case(name)
+    })
+}
+
+fn attribute_arg<'a>(attr: &'a Attribute, name: &[u8], position: usize) -> Option<&'a Expr> {
+    attr.args.iter().enumerate().find_map(|(index, arg)| {
+        (arg.name
+            .as_deref()
+            .map_or(index == position, |key| key == name))
+        .then_some(&arg.value)
+    })
+}
+
+fn string_literal(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Str(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn language_level(expr: &Expr) -> Option<(u16, u16)> {
+    let mut parts = string_literal(expr)?.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+fn available(attrs: &[Attribute]) -> bool {
+    let Some(attr) = attribute(attrs, "PhpStormStubsElementAvailable") else {
+        return true;
+    };
+    let from = attribute_arg(attr, b"from", 0).and_then(language_level);
+    let to = attribute_arg(attr, b"to", 1).and_then(language_level);
+    from.is_none_or(|level| level <= PHP_LEVEL) && to.is_none_or(|level| PHP_LEVEL <= level)
+}
+
+fn stub_type(ty: Option<&Type>, attrs: &[Attribute]) -> Option<String> {
+    let Some(attr) = attribute(attrs, "LanguageLevelTypeAware") else {
+        return ty.map(render_type);
+    };
+    let specific = match attribute_arg(attr, b"languageLevelTypeMap", 0).map(|expr| &expr.kind) {
+        Some(ExprKind::Array(_, entries)) => entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| {
+                Some((
+                    language_level(entry.key.as_ref()?)?,
+                    string_literal(&entry.value)?,
+                ))
+            })
+            .filter(|(level, _)| *level <= PHP_LEVEL)
+            .max_by_key(|(level, _)| *level)
+            .map(|(_, ty)| ty),
+        _ => None,
+    };
+    let selected = specific.or_else(|| attribute_arg(attr, b"default", 1).and_then(string_literal));
+    match selected {
+        Some("") => None,
+        Some(ty) => Some(ty.to_owned()),
+        None => ty.map(render_type),
+    }
+}
+
+fn deprecated(attrs: &[Attribute], doc: Option<&[u8]>) -> bool {
+    match attribute(attrs, "Deprecated") {
+        Some(attr) => attribute_arg(attr, b"since", 2)
+            .and_then(language_level)
+            .is_none_or(|level| level <= PHP_LEVEL),
+        None => doc_deprecated(doc),
+    }
 }
 
 fn clean_doc(doc: Option<&[u8]>) -> Option<String> {

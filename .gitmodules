@@ -1,0 +1,3 @@
+[submodule "crates/php-ls/third_party/phpstorm-stubs"]
+	path = crates/php-ls/third_party/phpstorm-stubs
+	url = https://github.com/JetBrains/phpstorm-stubs.git

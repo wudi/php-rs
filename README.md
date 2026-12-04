@@ -87,8 +87,8 @@ exit code and both output streams displayed in the page.
 ### Build outputs
 
 The binaries are `target/release/php-rs` and `target/release/php-fpm`.
-The language server and its frontend dependencies run in Linux CI. Build it with
-`cargo build --release --locked -p php-ls` and see [its guide](docs/php-ls.md)
+To build the language server, run `git submodule update --init` and then
+`cargo build --release --locked -p php-ls`. See the [language server guide](docs/php-ls.md)
 for editor setup.
 
 ### GitHub Actions releases
@@ -187,6 +187,7 @@ Build the [pinned reference CLI](docs/php-8.5.14-upgrade.md), then run
 the local differential cases and upstream PHPTs:
 
 ```bash
+git submodule update --init
 cargo test --locked
 tests/run.sh
 python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
