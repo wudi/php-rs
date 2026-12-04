@@ -63,7 +63,7 @@ fn plain_tcp_and_crypto_absence_allow_error_handler_reentry() {
     server.join().unwrap();
     assert_eq!(
         output,
-        "plain:stream_socket_enable_crypto(): SSL is not supported on this stream:bool(false)\n0"
+        "plain:stream_socket_enable_crypto(): This stream does not support SSL/crypto:bool(false)\n0"
     );
 }
 
