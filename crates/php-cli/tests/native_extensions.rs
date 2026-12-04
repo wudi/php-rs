@@ -140,7 +140,19 @@ fn configuration_files_preserve_multiple_extension_entries_and_no_ini() {
     )
     .unwrap();
     assert_eq!(text(f.cli(&["-c",ini.to_str().unwrap(),"-r",r#"echo NativeGreeting\greet('PHP'), ':', NativeDemo\next(), ':', ini_get('native_demo.prefix');"#])),"Hello, PHP:1:file");
-    assert_eq!(text(f.cli(&["-n","-c",ini.to_str().unwrap(),"-r",r#"echo (int) extension_loaded('native_greeting'), (int) extension_loaded('native_demo');"#])),"00");
+    // Explicit -c is still loaded with -n (matching PHP CLI), while -n ignores PHPRC.
+    assert_eq!(text(f.cli(&["-n","-c",ini.to_str().unwrap(),"-r",r#"echo (int) extension_loaded('native_greeting'), (int) extension_loaded('native_demo');"#])),"11");
+    let no_ini_phprc = Command::new(env!("CARGO_BIN_EXE_php-rs"))
+        .env("PHPRC", &ini)
+        .env_remove("PHP_INI_SCAN_DIR")
+        .args([
+            "-n",
+            "-r",
+            r#"echo (int) extension_loaded('native_greeting'), (int) extension_loaded('native_demo');"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(text(no_ini_phprc), "00");
     let directory = format!("extension_dir={}", f.directory.display());
     assert_eq!(
         text(f.cli(&[
