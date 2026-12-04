@@ -1,13 +1,15 @@
-FROM debian:12-slim
+FROM ubuntu:26.04
 ARG TARGETARCH
 
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates libcurl4 libffi8 libpcre2-8-0 zlib1g \
-    && rm -rf /var/lib/apt/lists/*
+COPY runtime-packages.txt /tmp/runtime-packages.txt
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive \
+    xargs -r apt-get install -y --no-install-recommends < /tmp/runtime-packages.txt \
+    && rm -rf /var/lib/apt/lists/* /tmp/runtime-packages.txt
 
 COPY ${TARGETARCH}/bin/ /usr/local/bin/
 COPY ${TARGETARCH}/licenses/ /usr/share/doc/php-rs/
-RUN php-rs -n -r 'exit(array_sum([1, 2, 3]) === 6 ? 0 : 1);' && php-fpm -v
+RUN php-rs -n -r 'foreach (["mysqli", "pdo_mysql", "pdo_sqlite", "mbstring", "openssl", "dom", "fileinfo", "tokenizer", "xml"] as $module) { if (!extension_loaded($module)) { fwrite(STDERR, "Missing extension: $module\n"); exit(1); } }' \
+    && php-fpm -v
 
 WORKDIR /app
 ENTRYPOINT ["/usr/local/bin/php-rs"]
