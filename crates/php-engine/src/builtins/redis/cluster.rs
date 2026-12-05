@@ -408,8 +408,10 @@ impl Cluster {
             b"XREAD" | b"XREADGROUP" => {
                 let start = if *name == b"XREADGROUP" { 3 } else { 0 };
                 keys.get(start..).and_then(|args| {
-                    args.chunks_exact(2)
-                        .find_map(|pair| (pair[0] == b"STREAMS").then_some(&pair[1]))
+                    let (pairs, _) = args.as_chunks::<2>();
+                    pairs
+                        .iter()
+                        .find_map(|[name, key]| (*name == b"STREAMS").then_some(key))
                 })
             }
             _ => keys.first(),

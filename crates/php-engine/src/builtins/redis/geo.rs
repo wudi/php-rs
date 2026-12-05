@@ -202,11 +202,10 @@ fn build(
                     command.arg("CH");
                 }
             }
-            for triple in arguments.chunks_exact(3) {
-                command
-                    .arg(to_double(&triple[0]))
-                    .arg(to_double(&triple[1]));
-                command.arg(options.pack(vm, &triple[2])?);
+            let (locations, _) = arguments.as_chunks::<3>();
+            for [longitude, latitude, member] in locations {
+                command.arg(to_double(longitude)).arg(to_double(latitude));
+                command.arg(options.pack(vm, member)?);
             }
             Reply::Count
         }

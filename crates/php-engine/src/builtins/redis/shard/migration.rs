@@ -109,8 +109,9 @@ fn copy_commands(
                 })
                 .collect::<Option<Vec<_>>>()?;
             if write == "ZADD" {
-                for pair in elements.chunks_exact(2) {
-                    command.arg(&pair[1]).arg(&pair[0]);
+                let (entries, _) = elements.as_chunks::<2>();
+                for [member, score] in entries {
+                    command.arg(score).arg(member);
                 }
             } else {
                 command.arg(elements);

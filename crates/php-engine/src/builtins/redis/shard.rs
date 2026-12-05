@@ -108,10 +108,12 @@ impl Shards {
                 let mut data = host.clone();
                 data.push(b'-');
                 data.extend_from_slice(point.to_string().as_bytes());
+                let digest = Md5::digest(data);
+                let (points, _) = digest.as_chunks::<4>();
                 self.continuum.extend(
-                    Md5::digest(data)
-                        .chunks_exact(4)
-                        .map(|bytes| (u32::from_le_bytes(bytes.try_into().unwrap()), index)),
+                    points
+                        .iter()
+                        .map(|&bytes| (u32::from_le_bytes(bytes), index)),
                 );
             }
         }
