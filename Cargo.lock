@@ -797,6 +797,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastlz-rs"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aec3f2376b1a451070e235824e1d63d71663356dc117cd0d1cb7ae94cb5c3c09"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1981,6 +1987,7 @@ dependencies = [
  "curl-sys",
  "encoding_rs",
  "errno",
+ "fastlz-rs",
  "flate2",
  "fluent-uri 0.4.1",
  "getrandom 0.4.3",
@@ -2010,11 +2017,13 @@ dependencies = [
  "rand_pcg",
  "rand_xoshiro",
  "regex",
+ "rmp",
  "serde",
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.1",
  "smallvec",
+ "socket2",
  "time",
  "tokio",
  "xmloxide",
@@ -2312,6 +2321,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd124222d17ad93a644ed9d011a40f4fb64aa54275c08cc216524a9ea82fb09f"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]

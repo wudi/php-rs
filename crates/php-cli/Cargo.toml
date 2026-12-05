@@ -24,6 +24,7 @@ path = "src/lib.rs"
 ext-yaml = ["php-engine/ext-yaml"]
 ext-ev = ["php-engine/ext-ev"]
 ext-parallel = ["php-engine/ext-parallel"]
+ext-memcached = ["php-engine/ext-memcached"]
 default = [
     "ext-openssl",
     "ftp-tls",

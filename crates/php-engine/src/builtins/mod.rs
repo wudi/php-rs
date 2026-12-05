@@ -179,6 +179,8 @@ pub mod build_identity {
 pub mod declarations;
 #[cfg(all(unix, feature = "ext-ev"))]
 pub(crate) mod ev;
+#[cfg(feature = "ext-memcached")]
+pub(crate) mod memcached;
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
 #[cfg(feature = "ext-tidy")]
