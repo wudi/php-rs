@@ -119,6 +119,8 @@ pub struct PropertyHook {
     pub body: HookBody,
     /// first line of the hook (`zend_ast_decl.start_lineno`)
     pub line: u32,
+    /// line of the closing brace or semicolon (`zend_ast_decl.end_lineno`)
+    pub end_line: u32,
     /// the hook's name token
     pub name_span: Span,
     pub span: Span,

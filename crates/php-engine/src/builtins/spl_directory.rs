@@ -477,6 +477,7 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
+            temporary_path: None,
         }),
     );
     if let Zval::Resource(r) = &z {
@@ -1874,6 +1875,7 @@ fn open_stream(
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
+            temporary_path: None,
         }),
     );
     // spl_filesystem_file_open: the object owns the stream

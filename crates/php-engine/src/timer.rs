@@ -44,6 +44,19 @@ pub const POLL_INTERVAL: u32 = 1024;
 /// larger (or negative) to 0 to keep the kernel from rejecting the interval.
 const MAX_SECONDS: i64 = 999_999_999;
 
+#[cfg(not(target_os = "wasi"))]
+#[allow(unsafe_code)] // A valid subsecond timespec, with no remainder requested.
+fn sleep_until_signal(slice: Duration) -> bool {
+    if crate::builtins::pcntl::interrupt_requested() {
+        return false;
+    }
+    let request = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: slice.subsec_nanos().into(),
+    };
+    (unsafe { libc::nanosleep(&request, std::ptr::null_mut()) }) == 0
+}
+
 /// What the timer thread needs from the VM.
 #[cfg(not(target_os = "wasi"))]
 struct Shared {
@@ -476,6 +489,21 @@ impl crate::vm::Vm<'_> {
     /// instead of sleeping through it. Returns false when the limit expired
     /// and the fatal was raised.
     pub fn sleep_interruptible(&mut self, dur: Duration) -> bool {
+        self.sleep_in_slices(dur, |slice| {
+            std::thread::sleep(slice);
+            true
+        })
+    }
+
+    pub(crate) fn usleep_interruptible(&mut self, micros: u32) {
+        let duration = Duration::from_micros(u64::from(micros));
+        #[cfg(not(target_os = "wasi"))]
+        self.sleep_in_slices(duration, sleep_until_signal);
+        #[cfg(target_os = "wasi")]
+        self.sleep_interruptible(duration);
+    }
+
+    fn sleep_in_slices(&mut self, dur: Duration, sleep: impl Fn(Duration) -> bool) -> bool {
         let slice = Duration::from_millis(50);
         let start = Instant::now();
         loop {
@@ -491,7 +519,9 @@ impl crate::vm::Vm<'_> {
             if elapsed >= dur {
                 return true;
             }
-            std::thread::sleep(slice.min(dur - elapsed));
+            if !sleep(slice.min(dur - elapsed)) {
+                return true;
+            }
         }
     }
 

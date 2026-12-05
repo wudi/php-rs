@@ -513,6 +513,10 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
         .with_version(zip_version),
     #[cfg(feature = "ext-parallel")]
     super::parallel::DEFINITION,
+    #[cfg(feature = "ext-pcov")]
+    super::pcov::DEFINITION,
+    #[cfg(feature = "ext-xdebug")]
+    super::xdebug::DEFINITION,
     #[cfg(feature = "ext-yaml")]
     super::yaml::DEFINITION,
     #[cfg(all(unix, feature = "ext-ev"))]

@@ -1690,7 +1690,12 @@ impl Vm<'_> {
                 }
                 // A standalone JIT entry costs more than copying a literal.
                 // The caller's JIT can still inline this body.
-                if !nested
+                #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+                let can_optimize = self.can_skip_dispatch_for_coverage();
+                #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+                let can_optimize = true;
+                if can_optimize
+                    && !nested
                     && let Some(value) = oa.constant_return()
                     && self.can_return_constant(fi, ret, &call)
                 {
@@ -1701,7 +1706,8 @@ impl Vm<'_> {
                     return None;
                 }
                 #[cfg(feature = "jit")]
-                if self.jit_enabled
+                if can_optimize
+                    && self.jit_enabled
                     && let Some(outcome) =
                         self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
                 {

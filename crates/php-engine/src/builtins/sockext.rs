@@ -2504,6 +2504,7 @@ fn socket_export_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
+            temporary_path: None,
         }),
     );
     with_sock(&o, |st| {
@@ -4105,6 +4106,7 @@ fn read_fds(vm: &mut Vm, data: *const u8, len: usize) -> ZArray {
                     read_filters: Vec::new(),
                     write_filters: Vec::new(),
                     chunk_size: crate::resource::CHUNK_SIZE,
+                    temporary_path: None,
                 }),
             );
             out.push(r);

@@ -152,6 +152,20 @@ impl std::fmt::Display for StreamSeekError {
 impl std::error::Error for StreamSeekError {}
 
 impl StreamData {
+    /// Borrow the process descriptor through a duplicate that owns its lifetime.
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn standard_file(&self) -> Option<std::io::Result<std::fs::File>> {
+        use std::os::fd::AsFd;
+
+        let duplicate = match self {
+            Self::Stdin => std::io::stdin().as_fd().try_clone_to_owned(),
+            Self::Stdout => std::io::stdout().as_fd().try_clone_to_owned(),
+            Self::Stderr => std::io::stderr().as_fd().try_clone_to_owned(),
+            _ => return None,
+        };
+        Some(duplicate.map(std::fs::File::from))
+    }
+
     pub(crate) fn is_popen(&self) -> bool {
         #[cfg(not(target_os = "wasi"))]
         {
@@ -193,6 +207,10 @@ impl StreamData {
     /// The absolute target of a failed seek, exposed for ftell (streams.c:1448
     /// updates stream->position even when the ops->seek call fails).
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        #[cfg(not(target_os = "wasi"))]
+        if let Some(file) = self.standard_file() {
+            return file?.seek(pos);
+        }
         match self {
             StreamData::File(f) => f.seek(pos),
             #[cfg(all(unix, feature = "ext-ev"))]
@@ -253,6 +271,10 @@ impl StreamData {
         }
     }
     fn stream_position(&mut self) -> std::io::Result<u64> {
+        #[cfg(not(target_os = "wasi"))]
+        if let Some(file) = self.standard_file() {
+            return file?.stream_position();
+        }
         match self {
             StreamData::File(f) => f.stream_position(),
             #[cfg(all(unix, feature = "ext-ev"))]
@@ -276,9 +298,19 @@ impl StreamData {
 /// The `wrapper_data` array a `data://` stream carries (memory.c:658).
 pub type WrapperData = std::rc::Rc<Vec<(ZStr, Zval)>>;
 
+/// A named temporary stream keeps its path until the stream is closed.
+pub struct TemporaryStreamPath(pub(crate) std::path::PathBuf);
+
+impl Drop for TemporaryStreamPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Default)]
 pub struct Stream {
     pub data: StreamData,
+    pub temporary_path: Option<TemporaryStreamPath>,
     pub path: ZStr,
     pub mode: ZStr,
     pub readable: bool,
@@ -478,6 +510,10 @@ impl Stream {
         let mut buf = vec![0u8; n];
         let got = match &mut self.data {
             StreamData::Stdin => std::io::stdin().read(&mut buf),
+            #[cfg(not(target_os = "wasi"))]
+            StreamData::Stdout | StreamData::Stderr => {
+                read_plain_file(&mut self.data.standard_file().unwrap()?, vm, &mut buf)
+            }
             #[cfg(all(unix, feature = "ext-ev"))]
             StreamData::EvFd {
                 fd,

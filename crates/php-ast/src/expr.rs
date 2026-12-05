@@ -161,6 +161,8 @@ pub struct Closure {
     pub doc_span: Option<Span>,
     /// line of the `function` keyword (`decl->start_lineno`)
     pub kw_line: u32,
+    /// line of the closing brace (`decl->end_lineno`)
+    pub end_line: u32,
 }
 
 #[derive(Clone, PartialEq, Debug)]

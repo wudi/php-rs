@@ -93,6 +93,8 @@ pub mod fflags {
     /// `orig_generator->execute_fake` while its delegate is cleaned up: the
     /// trace skips it when it is the caller of a destructor
     pub const PLACEHOLDER: u32 = 1 << 19;
+    /// Frames that execute code in the caller's symbol table.
+    pub(super) const SHARED_SYMBOLS: u32 = INCLUDE | EVAL;
 }
 
 /// A call being prepared by INIT_* and SEND_* ops.
@@ -1805,7 +1807,7 @@ impl Vm<'_> {
             {
                 return (i, Some(s));
             }
-            if f.flags & fflags::NESTED == 0 || i == 0 {
+            if f.flags & fflags::SHARED_SYMBOLS == 0 || i == 0 {
                 return (i, None);
             }
             i -= 1;
@@ -1871,7 +1873,7 @@ impl Vm<'_> {
         let f = &self.frames[fi];
         // an include/eval shares the includer's symbol table: its names come
         // first, then the included file's own CVs
-        let mut a = if f.flags & fflags::NESTED != 0 && fi > 0 {
+        let mut a = if f.flags & fflags::SHARED_SYMBOLS != 0 && fi > 0 {
             self.frame_symbols(fi - 1)
         } else {
             ZArray::new()
@@ -2341,10 +2343,16 @@ impl Vm<'_> {
             self.included.insert(ZStr::from_slice(filename));
             self.included_order.push(ZStr::from_slice(filename));
         }
-        // php_execute_script_ex (main.c:2668): the ini files run before and
-        // after the primary script, all in the same request
-        let prepend = self.ini_script(b"auto_prepend_file");
-        let append = self.ini_script(b"auto_append_file");
+        // php_execute_script_ex runs the INI files in the same request as the
+        // primary script. CLI -r instead evaluates code directly.
+        let (prepend, append) = if self.direct_mode {
+            (None, None)
+        } else {
+            (
+                self.ini_script(b"auto_prepend_file"),
+                self.ini_script(b"auto_append_file"),
+            )
+        };
         // `opcache.preload` compiles/executes a file at engine startup so its
         // classes and traits exist before the main script. We have no separate
         // startup: run it once, before the request's auto_prepend_file.

@@ -501,9 +501,10 @@ fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             out.set(Key::Str(ZStr::from_slice(&n)), value);
             continue;
         }
-        // sqlite3.extension_dir is declared with a NULL default, so it has no
-        // value to report even though ini_get() shows ""
-        let null_default = n.as_slice() == b"sqlite3.extension_dir";
+        // These directives are declared with a NULL default, although
+        // ini_get() presents that default as an empty string.
+        let auto_script = is_auto_script_ini(&n);
+        let null_default = auto_script || n.as_slice() == b"sqlite3.extension_dir";
         let value = match vm.ini.get(n.as_slice()) {
             Some(v) => Some(v.clone()),
             None if null_default => None,
@@ -521,6 +522,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 Some(Zval::Str(s)) => Zval::Str(s.clone()),
                 Some(Zval::Long(l)) => Zval::from(l.to_string()),
                 Some(Zval::Bool(b)) => Zval::from(if *b { "1" } else { "" }),
+                _ if auto_script => Zval::Null,
                 _ if null_default => val.clone(),
                 _ => match ini_default(&n) {
                     Some(d) => Zval::from(d),
@@ -529,8 +531,9 @@ fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             };
             o.set(Key::from("global_value"), global);
             o.set(Key::from("local_value"), val);
-            // ext/session's own flags: the rest are PHP_INI_ALL
-            let access = if n.starts_with(b"session.") {
+            let access = if is_core_perdir_ini(&n) {
+                6 // PHP_INI_PERDIR | PHP_INI_SYSTEM
+            } else if n.starts_with(b"session.") {
                 crate::builtins::session::ini_access(&n)
             } else if matches!(n.as_slice(), b"sqlite3.defensive" | b"tidy.clean_output") {
                 1 // PHP_INI_USER
@@ -771,6 +774,14 @@ pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     #[cfg(feature = "ext-intl")]
     let hit = hit.or_else(|| crate::builtins::intl::common::ini_default(n));
     hit.or_else(|| crate::builtins::phpinfo::ini_extra_default(n))
+}
+
+fn is_auto_script_ini(name: &[u8]) -> bool {
+    matches!(name, b"auto_prepend_file" | b"auto_append_file")
+}
+
+fn is_core_perdir_ini(name: &[u8]) -> bool {
+    is_auto_script_ini(name) || name == b"max_input_time"
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -1428,6 +1439,9 @@ fn ini_set(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if matches!(arg(a, 1), Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) {
         vm.arg_type_error(2, "must be of type string|int|float|bool|null");
         return Zval::Null;
+    }
+    if matches!(arg(a, 0), Zval::Str(name) if is_core_perdir_ini(name.as_bytes())) {
+        return Zval::Bool(false);
     }
     ini_set_impl(vm, a, false)
 }
@@ -2188,7 +2202,7 @@ fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
 
 fn ini_restore(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
-    if !vm.extension_registry().ini_available(&n) {
+    if !vm.extension_registry().ini_available(&n) || is_core_perdir_ini(&n) {
         return Zval::Null;
     }
     if let Some(definition) = vm.extension_registry().ini_definition(&n) {
@@ -2838,9 +2852,7 @@ fn usleep(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must be greater than or equal to 0");
         return Zval::Null;
     }
-    if !vm.sleep_interruptible(std::time::Duration::from_micros(us as u64)) {
-        return Zval::Null;
-    }
+    vm.usleep_interruptible(us as u32);
     Zval::Null
 }
 
@@ -3395,7 +3407,7 @@ fn ignore_user_abort(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 /// `zend_ini_parse_bool` (zend_ini.c:563).
-fn ini_parse_bool(s: &[u8]) -> bool {
+pub(super) fn ini_parse_bool(s: &[u8]) -> bool {
     let ci = |w: &[u8]| s.len() == w.len() && s.eq_ignore_ascii_case(w);
     if ci(b"true") || ci(b"yes") || ci(b"on") {
         return true;
@@ -3437,6 +3449,10 @@ fn header_remove(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     let Some(name) = name else {
         vm.headers.clear();
+        #[cfg(feature = "ext-xdebug")]
+        if let Some(state) = vm.ext.xdebug.as_mut() {
+            state.headers.clear();
+        }
         return Zval::Null;
     };
     if name.contains(&b':') {

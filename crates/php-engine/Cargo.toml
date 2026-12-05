@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+ext-pcov = []
+ext-xdebug = []
 ext-yaml = ["dep:libyaml-rs"]
 ext-ev = []
 ext-parallel = []

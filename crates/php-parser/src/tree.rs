@@ -1684,6 +1684,7 @@ fn property_hook(ctx: &Ctx, n: &PNode) -> PropertyHook {
         params,
         body,
         line: ctx.line_of(n),
+        end_line: ctx.end_line_of(&c[6]),
         name_span: ctx.span(&c[2]),
         span: ctx.span(n),
     }
@@ -3268,6 +3269,7 @@ fn inline_function(
                 doc,
                 doc_span,
                 kw_line: ctx.line_of(&c[0]),
+                end_line: ctx.line_of(&c[11]),
             })),
             line,
             span,

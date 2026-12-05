@@ -1618,6 +1618,10 @@ fn zip_ops_stat(s: &Stream) -> Option<super::zip::ZipStat> {
 /// `php_stream_stat` for the ops that implement it: the plain file wrapper and
 /// memory.c's synthetic stat (TEMP forwards to its inner stream).
 pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
+    #[cfg(not(target_os = "wasi"))]
+    if let Some(file) = s.data.standard_file() {
+        return file.and_then(|file| stat_file(&file)).ok();
+    }
     match &s.data {
         StreamData::File(f) => stat_file(f).ok(),
         #[cfg(all(unix, feature = "ext-ev"))]
@@ -2038,6 +2042,16 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Bool(false);
     }
+    let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    if path.is_empty() || path.eq_ignore_ascii_case(b"file://") {
+        let reason = if recursive {
+            "Invalid path"
+        } else {
+            "No such file or directory"
+        };
+        vm.warn(format!("mkdir(): {reason}"));
+        return Zval::Bool(false);
+    }
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
     }
@@ -2062,7 +2076,6 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         };
     }
-    let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
     let options = (recursive as i64) | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
     if let Some(ok) = user_meta(
         vm,
@@ -3040,14 +3053,22 @@ fn open_temporary_fd(vm: &mut Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
     if check_open_basedir(vm, dir) {
         return None;
     }
-    if let Some(p) = do_open_temporary_file(vm, dir, pfx) {
-        return Some(p);
+    if let Some((_, path)) = do_open_temporary_file(vm, dir, pfx) {
+        return Some(path);
     }
     vm.notice("tempnam(): file created in the system's temporary directory");
     open_temporary_in_sys_dir(vm, pfx)
 }
 
 fn open_temporary_in_sys_dir(vm: &mut Vm, pfx: &[u8]) -> Option<Vec<u8>> {
+    let tmp = system_temporary_directory(vm);
+    if check_open_basedir(vm, &tmp) {
+        return None;
+    }
+    do_open_temporary_file(vm, &tmp, pfx).map(|(_, path)| path)
+}
+
+fn system_temporary_directory(vm: &Vm) -> Vec<u8> {
     let mut tmp = match vm.ini.get(b"sys_temp_dir".as_slice()) {
         Some(d) if !d.is_empty() => d.as_bytes().to_vec(),
         _ => std::env::temp_dir().as_os_str().as_bytes().to_vec(),
@@ -3055,14 +3076,11 @@ fn open_temporary_in_sys_dir(vm: &mut Vm, pfx: &[u8]) -> Option<Vec<u8>> {
     while tmp.last() == Some(&b'/') {
         tmp.pop();
     }
-    if check_open_basedir(vm, &tmp) {
-        return None;
-    }
-    do_open_temporary_file(vm, &tmp, pfx)
+    tmp
 }
 
 /// `php_do_open_temporary_file`: realpath the directory, then `mkstemp`.
-fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
+fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<(std::fs::File, Vec<u8>)> {
     let real = std::fs::canonicalize(os_path(&abs_path(vm, dir))).ok()?;
     let mut name = real.as_os_str().as_bytes().to_vec();
     if !name.ends_with(b"/") {
@@ -3087,9 +3105,9 @@ fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
             name.push(ALNUM[(c % 62) as usize]);
         }
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         match crate::platform::open_with_mode(&mut options, os_path(&name), 0o600) {
-            Ok(_) => return Some(name),
+            Ok(file) => return Some((file, name)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
         }
@@ -3098,49 +3116,26 @@ fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn tmpfile(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    let mut n = 0u32;
-    loop {
-        let name = std::env::temp_dir().join(format!("php{}", crate::platform::process_id() ^ n));
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&name)
-        {
-            Ok(f) => {
-                let _ = std::fs::remove_file(&name);
-                return make_resource(
-                    vm,
-                    ResourceKind::Stream(Stream {
-                        data: StreamData::File(f),
-                        path: ZStr::empty(),
-                        mode: ZStr::from("w+b"),
-                        readable: true,
-                        writable: true,
-                        eof: false,
-                        position: 0,
-                        stream_type: "STDIO",
-                        wrapper_type: None,
-                        wrapper_data: None,
-                        rbuf: Vec::new(),
-                        readbuflen: 0,
-                        dechunk: None,
-                        readpos: 0,
-                        writepos: 0,
-                        pending_read: None,
-                        buffered: false,
-                        context: None,
-                        persistent: false,
-                        read_filters: Vec::new(),
-                        write_filters: Vec::new(),
-                        chunk_size: crate::resource::CHUNK_SIZE,
-                    }),
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-            Err(_) => return Zval::Bool(false),
-        }
-    }
+    let dir = system_temporary_directory(vm);
+    // php_stream_fopen_tmpfile creates the file with the default temp-file
+    // flags. Access by path still uses the usual open_basedir checks.
+    let Some((file, path)) = do_open_temporary_file(vm, &dir, b"php") else {
+        return Zval::Bool(false);
+    };
+    let temporary_path = crate::resource::TemporaryStreamPath(os_path(&path).into());
+    let stream = Stream {
+        data: StreamData::File(file),
+        temporary_path: Some(temporary_path),
+        path: ZStr::new(path),
+        mode: ZStr::from("r+b"),
+        readable: true,
+        writable: true,
+        stream_type: "STDIO",
+        wrapper_type: Some("plainfile"),
+        chunk_size: crate::resource::CHUNK_SIZE,
+        ..Stream::default()
+    };
+    make_resource(vm, ResourceKind::Stream(stream))
 }
 
 // ---- Group E: directory iteration (dir.c) ----
@@ -3436,6 +3431,7 @@ fn dir_resource_ex(vm: &mut Vm, names: Vec<Vec<u8>>, seekable: bool) -> Zval {
                 spill: None,
             },
             path: ZStr::empty(),
+            temporary_path: None,
             mode: ZStr::from("r"),
             readable: true,
             writable: false,

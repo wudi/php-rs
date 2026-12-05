@@ -1089,6 +1089,8 @@ impl Vm<'_> {
                         return Err(CompileFail::Fatal);
                     }
                 }
+                #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+                self.coverage_file(&cf, is_eval);
                 for f in cf.functions {
                     self.declare_function(f);
                     if self.bailout {
@@ -1631,6 +1633,8 @@ impl Vm<'_> {
             (cf, mode, raw_len, src.len())
         };
 
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        self.coverage_file(&cf, false);
         for f in cf.functions {
             self.declare_function(f);
             if self.bailout {
@@ -1653,6 +1657,12 @@ impl Vm<'_> {
             self.halt_offsets.insert(fname, off);
         }
 
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        let exec_mode = if !self.can_skip_dispatch_for_coverage() {
+            crate::compiled_cache::ExecMode::NeedsFrame
+        } else {
+            exec_mode
+        };
         match exec_mode {
             crate::compiled_cache::ExecMode::PureHoisted => {}
             crate::compiled_cache::ExecMode::DeclOnly => self.exec_decl_only(&cf.main),

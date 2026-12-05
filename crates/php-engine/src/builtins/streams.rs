@@ -36,8 +36,8 @@ pub(crate) fn os_error_text(code: i32) -> String {
 
 /// fopen mode -> (readable, writable, open(2) flags). None = bad mode.
 pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, u32)> {
-    // php_stream_parse_fopen_modes (plain_wrapper.c:82): only mode[0] picks
-    // the flags and any '+' switches to read+write; other letters are ignored.
+    // php_stream_parse_fopen_modes (plain_wrapper.c:82): mode[0] picks the
+    // base flags and '+' switches to read+write.
     // Raw flags, because OpenOptions::append() seeks before every write where
     // O_APPEND alone would not.
     let mut flags: i32 = match mode.first()? {
@@ -57,6 +57,10 @@ pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, u32)> {
         libc::O_RDONLY
     };
     let writable = plus || flags & libc::O_WRONLY != 0;
+    #[cfg(not(target_os = "wasi"))]
+    if mode.contains(&b'e') {
+        flags |= libc::O_CLOEXEC;
+    }
     Some((!writable, writable, flags as u32))
 }
 
@@ -410,6 +414,7 @@ impl Opened {
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
+            temporary_path: None,
         };
         // a php://filter URL names filters to attach to the fresh stream
         attach_filters(vm, &mut s, &filters, fname);
@@ -3849,6 +3854,7 @@ pub fn register_stdio(vm: &mut Vm) {
                 read_filters: Vec::new(),
                 write_filters: Vec::new(),
                 chunk_size: crate::resource::CHUNK_SIZE,
+                temporary_path: None,
             }),
         );
         vm.define_constant(ZStr::from(name), r, true);

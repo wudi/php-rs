@@ -884,7 +884,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         .iter()
         .filter(|module| !module.is_builtin())
     {
-        v.push(custom_extension_section(module));
+        v.push(custom_extension_section(vm, module));
     }
     v
 }
@@ -1736,10 +1736,14 @@ fn print_module_section(p: &mut Printer, s: &Section, sort_ini: bool) {
         }
         p.table_end();
     }
+    #[cfg(feature = "ext-pcov")]
+    if s.module == "pcov" {
+        return;
+    }
     display_ini_entries(p, s.module, sort_ini);
 }
 
-fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> Section {
+fn custom_extension_section(_vm: &Vm, module: &super::extensions::ExtensionDefinition) -> Section {
     let rows = match module.name {
         #[cfg(feature = "ext-yaml")]
         "yaml" => vec![
@@ -1769,6 +1773,23 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
         "parallel" => vec![
             row(&["parallel support", "enabled"]),
             row(&["parallel version", module.version()]),
+        ],
+        #[cfg(feature = "ext-pcov")]
+        "pcov" => super::pcov::phpinfo_rows(_vm, module.version())
+            .iter()
+            .map(|(key, value)| row(&[key, value]))
+            .collect(),
+        #[cfg(feature = "ext-xdebug")]
+        "xdebug" => vec![
+            row(&["Version", module.version()]),
+            row(&[
+                "Code Coverage",
+                if super::xdebug::coverage_active(_vm) {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            ]),
         ],
         #[cfg(feature = "ext-memcached")]
         "memcached" => vec![
@@ -1853,7 +1874,7 @@ pub(crate) fn print_custom_extension(vm: &mut Vm, name: &[u8]) {
     let Some(module) = vm.extension_registry().find(name).copied() else {
         return;
     };
-    let section = custom_extension_section(&module);
+    let section = custom_extension_section(vm, &module);
     let text = vm.sapi_name != "cli-server";
     let mut printer = Printer {
         out: Vec::new(),

@@ -142,7 +142,7 @@ fn exit_code(st: std::process::ExitStatus) -> i64 {
 /// Run cmd via /bin/sh -c, capturing stdout. Returns None when popen would
 /// fail (sh itself cannot be executed). The child inherits stderr/stdin so
 /// sh's own diagnostics reach php's stderr exactly like popen("r").
-fn run_shell(cmd: &[u8]) -> Option<(i64, Vec<u8>)> {
+fn run_shell(cmd: &[u8], cwd: &[u8]) -> Option<(i64, Vec<u8>)> {
     use std::io::Read;
 
     let mut c = std::process::Command::new("/bin/sh");
@@ -150,6 +150,9 @@ fn run_shell(cmd: &[u8]) -> Option<(i64, Vec<u8>)> {
     // diagnostics name it "sh"
     c.arg0("sh");
     c.arg("-c").arg(std::ffi::OsStr::from_bytes(cmd));
+    if !cwd.is_empty() {
+        c.current_dir(std::ffi::OsStr::from_bytes(cwd));
+    }
     let Ok(mut child) = c.stdout(std::process::Stdio::piped()).spawn() else {
         return None;
     };
@@ -206,7 +209,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
     {
         r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
     }
-    let Some((status, out)) = run_shell(&cmd) else {
+    let Some((status, out)) = run_shell(&cmd, vm.cwd.as_bytes()) else {
         vm.warn(format!(
             "{fname}(): Unable to fork [{}]",
             String::from_utf8_lossy(&cmd)
@@ -296,7 +299,7 @@ fn php_shell_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(cmd) = cmd_bytes(vm, args, "shell_exec") else {
         return Zval::Bool(false);
     };
-    let Some((_, out)) = run_shell(&cmd) else {
+    let Some((_, out)) = run_shell(&cmd, vm.cwd.as_bytes()) else {
         vm.warn(format!(
             "shell_exec(): Unable to execute '{}'",
             String::from_utf8_lossy(&cmd)
@@ -635,7 +638,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 
     let cwd = match arg(args, 3) {
-        Zval::Null | Zval::Undef => None,
+        Zval::Null | Zval::Undef => (!vm.cwd.is_empty()).then(|| vm.cwd.to_vec()),
         v => Some(vm.zval_to_bytes_silent(&v)),
     };
     let env = match arg(args, 4) {
@@ -829,6 +832,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 read_filters: Vec::new(),
                 write_filters: Vec::new(),
                 chunk_size: crate::resource::CHUNK_SIZE,
+                temporary_path: None,
             }),
         );
         if let Zval::Resource(r) = &z {
@@ -863,6 +867,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 read_filters: Vec::new(),
                 write_filters: Vec::new(),
                 chunk_size: crate::resource::CHUNK_SIZE,
+                temporary_path: None,
             }),
         );
         if let Zval::Resource(r) = &z {
@@ -1204,6 +1209,7 @@ fn popen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
+            temporary_path: None,
         }),
     )
 }

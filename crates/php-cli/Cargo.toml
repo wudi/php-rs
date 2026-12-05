@@ -21,6 +21,8 @@ name = "php_cli"
 path = "src/lib.rs"
 
 [features]
+ext-pcov = ["php-engine/ext-pcov"]
+ext-xdebug = ["php-engine/ext-xdebug"]
 ext-yaml = ["php-engine/ext-yaml"]
 ext-ev = ["php-engine/ext-ev"]
 ext-parallel = ["php-engine/ext-parallel"]

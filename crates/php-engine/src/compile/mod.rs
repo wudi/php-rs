@@ -581,11 +581,33 @@ impl<'e> Compiler<'e> {
     }
 
     /// Compile a whole file/eval body.
-    pub fn compile_file(mut self, prog: &Program) -> CResult<(CompiledFile, CompileWarnings)> {
+    pub fn compile_file(self, prog: &Program) -> CResult<(CompiledFile, CompileWarnings)> {
+        self.compile_file_from_source(prog, None)
+    }
+
+    fn compile_file_from_source(
+        mut self,
+        prog: &Program,
+        source: Option<&[u8]>,
+    ) -> CResult<(CompiledFile, CompileWarnings)> {
         self.fns.push(FnCtx::new(FnKind::Main, ZStr::empty(), 1));
         if let Err(e) = self.compile_top_stmts(prog) {
             let e = self.with_warnings(e);
             return Err(e);
+        }
+        // Zend emits the implicit file return at the scanner's final line.
+        if let Some(source) = source {
+            let scanned = self
+                .halt_offset
+                .and_then(|end| source.get(..end))
+                .unwrap_or(source);
+            self.line = 1 + scanned
+                .iter()
+                .enumerate()
+                .filter(|&(i, &byte)| {
+                    byte == b'\n' || (byte == b'\r' && scanned.get(i + 1) != Some(&b'\n'))
+                })
+                .count() as u32;
         }
         let line = self.line;
         if self.is_eval {
@@ -1209,5 +1231,8 @@ pub fn compile(
     for (line, msg) in php_lexer::string_compile_warnings(src, short_tags) {
         c.compile_warning(crate::vm::E::COMPILE_WARNING, msg, line);
     }
-    c.compile_file(prog)
+    c.compile_file_from_source(
+        prog,
+        cfg!(any(feature = "ext-pcov", feature = "ext-xdebug")).then_some(src),
+    )
 }

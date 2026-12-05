@@ -93,6 +93,30 @@ cargo build --release --locked -p php-cli --features ext-yaml
 ./target/release/php-rs -n -r 'var_export(yaml_parse("answer: 42"));'
 ```
 
+Build with `ext-pcov` to collect line coverage with PHPUnit. From your PHP
+project directory, invoke its installed PHPUnit with the php-rs binary.
+
+```sh
+cargo build --release --locked -p php-cli --features ext-pcov
+/path/to/php-rs/target/release/php-rs -d pcov.directory=. vendor/bin/phpunit --coverage-text
+```
+
+`pcov.directory` defaults to the first available entry among `src`, `lib`,
+`app`, and the working directory. Set `pcov.exclude` to a PCRE pattern to
+exclude matching source paths.
+
+Build with `ext-xdebug` for PHPUnit's Xdebug line coverage driver. Enable it
+with `XDEBUG_MODE=coverage` so child processes inherit the mode.
+
+```sh
+cargo build --release --locked -p php-cli --features ext-xdebug
+XDEBUG_MODE=coverage /path/to/php-rs/target/release/php-rs vendor/bin/phpunit --coverage-text
+```
+
+This build feature implements Xdebug's line coverage API, path filters, and
+header observation. Branch coverage, path coverage, dead-code analysis, and
+step debugging require the upstream Xdebug extension in Zend PHP.
+
 On Unix, build with `ext-ev` for the
 [PECL Ev API](https://www.php.net/manual/en/book.ev.php) backed by the bundled
 libev. The [Ev test workflow](../tests/README.md#ev-scenarios) covers differential tests.

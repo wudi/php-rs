@@ -1544,7 +1544,7 @@ impl<'e> Compiler<'e> {
             c.by_ref,
             &c.body,
             line,
-            0,
+            c.end_line,
             false,
             &mut promoted,
             &uses,
@@ -1563,6 +1563,7 @@ impl<'e> Compiler<'e> {
             (fc.funcs.len() - 1) as u32
         };
         let t = self.new_tmp();
+        self.line = line;
         self.emit_ext(
             Opcode::DeclareLambdaFunction,
             Operand::Unused,
@@ -1625,6 +1626,7 @@ impl<'e> Compiler<'e> {
             (fc.funcs.len() - 1) as u32
         };
         let t = self.new_tmp();
+        self.line = line;
         self.emit_ext(
             Opcode::DeclareLambdaFunction,
             Operand::Unused,
@@ -2263,7 +2265,7 @@ impl<'e> Compiler<'e> {
                 h.by_ref,
                 &body,
                 hline,
-                0,
+                h.end_line,
                 false,
                 &mut promoted,
                 &[],

@@ -1,7 +1,7 @@
 //! Native reflection support (`ext/reflection/php_reflection.c`).
 
 use crate::args::{ArgumentValues, Arguments as CallArgs};
-use crate::array::{ArrayHandle, BoxArray};
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -2518,10 +2518,9 @@ fn static_value(vm: &mut Vm, id: crate::class::ClassId, p: &PropInfo) -> Zval {
     v
 }
 fn rprop_set_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let Some(p) = get_prop(&this(vm)) else {
-        return Zval::Null;
-    };
-    if p.is_static() {
+    let reflected = this(vm);
+    let prop = get_prop(&reflected);
+    if let Some(p) = prop.as_ref().filter(|p| p.is_static()) {
         // `z`, else `zz` with a deprecation for the single-argument form
         let value = if has_arg(args, 1) {
             if !matches!(arg(args, 0), Zval::Null | Zval::Obj(_)) {
@@ -2544,7 +2543,7 @@ fn rprop_set_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             arg(args, 0)
         };
         let value = match &p.ty {
-            Some(t) => match vm.coerce_prop_value_strict(&p, t, value, false) {
+            Some(t) => match vm.coerce_prop_value_strict(p, t, value, false) {
                 Some(v) => v,
                 None => return Zval::Null,
             },
@@ -2575,11 +2574,14 @@ fn rprop_set_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    let decl = crate::class::class_by_id(p.ce);
     // `EG(fake_scope) = intern->ce` + `write_property`: an unrelated object
     // gets a dynamic property rather than an error
-    let name = prop_ref_name(&this(vm)).unwrap_or_default();
-    vm.write_property_scoped(&target, &name, value, Some(&decl), false);
+    if let Some(name) = prop_ref_name(&reflected) {
+        let decl = prop
+            .map(|p| crate::class::class_by_id(p.ce))
+            .or_else(|| get_class(&reflected));
+        vm.write_property_scoped(&target, &name, value, decl.as_ref(), false);
+    }
     Zval::Null
 }
 fn rprop_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
@@ -7288,62 +7290,10 @@ fn attribute_object_ex(
         return None;
     }
     if let Some(f) = ce.magic.ctor.clone() {
-        // named attribute arguments keep their names (`zend_get_attribute_object`
-        // passes them through as named_params)
-        let mut vals: Vec<Zval> = Vec::new();
-        let mut named = ZArray::new();
-        for (k, v) in args.iter() {
-            match &*k {
-                // a named argument binds its parameter slot (`named_params`
-                // entries are resolved the same way by the call machinery)
-                Key::Str(s) => match f.params.iter().position(|p| p.name.eq_ignore_ascii_case(s)) {
-                    Some(i) => {
-                        while vals.len() <= i {
-                            vals.push(Zval::Undef);
-                        }
-                        if !vals[i].is_undef() {
-                            vm.plain_error(format!(
-                                "Named parameter ${} overwrites previous argument",
-                                s.to_string_lossy()
-                            ));
-                            return None;
-                        }
-                        vals[i] = v.deref();
-                    }
-                    None => {
-                        named.set(Key::Str(s.clone()), v.deref());
-                    }
-                },
-                Key::Int(i) => {
-                    let i = *i as usize;
-                    while vals.len() < i {
-                        vals.push(Zval::Undef);
-                    }
-                    if vals.len() == i {
-                        vals.push(v.deref());
-                    } else if !vals[i].is_undef() {
-                        let pname = f
-                            .params
-                            .get(i)
-                            .map(|p| p.name.to_string_lossy())
-                            .unwrap_or_default();
-                        vm.plain_error(format!(
-                            "Named parameter ${pname} overwrites previous argument"
-                        ));
-                        return None;
-                    } else {
-                        vals[i] = v.deref();
-                    }
-                }
-            }
-        }
         let mut call = Call::new(f);
         call.called_scope = Some(ce.clone());
         if !call.func.is_static() {
             call.this = Some(o.clone());
-        }
-        if !named.is_empty() {
-            call.named = Some(BoxArray::new(named));
         }
         // `zend_get_attribute_object` pushes a dummy user frame for the
         // declaration site, so traces show where the attribute occurs; its
@@ -7353,9 +7303,13 @@ fn attribute_object_ex(
             Some(f) => vm.push_trampoline_frame_strict(f, line, strict),
             None => false,
         };
-        let _ = vm.invoke_call(call, vals);
+        let result = vm.invoke_call_named(call, &args);
         if pushed {
             vm.pop_frame_silent();
+        }
+        if result.is_none() || vm.exception.is_some() {
+            o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+            return None;
         }
     } else {
         // `object_init_with_constructor`: no constructor, but a named argument
@@ -7365,6 +7319,7 @@ fn attribute_object_ex(
             .find(|key| matches!(&**key, Key::Str(_)))
             .as_deref()
         {
+            o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
             vm.throw_error(
                 "Error",
                 format!("Unknown named parameter ${}", s.to_string_lossy()),

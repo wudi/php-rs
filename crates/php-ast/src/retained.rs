@@ -172,7 +172,7 @@ measure_fields!(ClosureUse { name; by_ref, name_span, span });
 
 measure_fields!(Closure {
     params, uses, return_type, body, attrs, doc;
-    is_static, by_ref, doc_span, kw_line
+    is_static, by_ref, doc_span, kw_line, end_line
 });
 
 measure_fields!(ArrowFn {
@@ -296,7 +296,7 @@ impl Measure for HookBody {
 
 measure_fields!(PropertyHook {
     attrs, name, params, body;
-    modifiers, by_ref, line, name_span, span
+    modifiers, by_ref, line, end_line, name_span, span
 });
 
 impl Measure for Stmt {

@@ -335,6 +335,8 @@ impl Vm<'_> {
                 None => break,
             };
             let batch_loops = oa.has_integer_loops;
+            #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+            let batch_loops = batch_loops && self.can_skip_dispatch_for_coverage();
             #[cfg(all(test, feature = "jit"))]
             let batch_loops = batch_loops && self.integer_batches_enabled;
             if batch_loops {
@@ -354,12 +356,18 @@ impl Vm<'_> {
         let is_main = self.frames[fi].flags & fflags::MAIN != 0;
         #[cfg(feature = "jit")]
         let is_attached = self.frames[fi].flags & fflags::ATTACHED != 0;
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        let can_optimize = self.can_skip_dispatch_for_coverage();
+        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+        let can_optimize = true;
         // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
         // down a local keeps the per-op cost to one predictable branch
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         loop {
             let ip = self.frames[fi].ip as usize;
             let op = &ops[ip];
+            #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+            self.coverage_opcode(oa, op);
             // Usually the current location is just this op array and the
             // previous ip. Save only exceptional overrides before dispatch;
             // materialize the filename/line on the rare OOM path. Walking the
@@ -378,7 +386,7 @@ impl Vm<'_> {
                 op,
                 ip,
                 timeout_countdown,
-                can_fuse: location_override.is_none(),
+                can_fuse: can_optimize && location_override.is_none(),
             };
             self.dispatch(fi, &mut cursor);
             let DispatchCursor {
@@ -423,7 +431,7 @@ impl Vm<'_> {
             } else {
                 // Tier-1 Cranelift OSR on taken loop back-edges.
                 #[cfg(feature = "jit")]
-                if self.jit_enabled && (target_ip as usize) <= ip && !is_attached {
+                if can_optimize && self.jit_enabled && (target_ip as usize) <= ip && !is_attached {
                     let target_ip = target_ip as usize;
                     if self.try_jit_loop(fi, oa, target_ip, ip) {
                         if self.exception.is_some()
@@ -1540,8 +1548,8 @@ impl Vm<'_> {
                     // an include's CVs are references into the caller's symbol
                     // table, so unsetting one unsets the caller's variable
                     // (zend_detach_symbol_table)
-                    let nested = self.frames[fi].flags & fflags::NESTED != 0 && fi > 0;
-                    if nested {
+                    let shared = self.frames[fi].flags & fflags::SHARED_SYMBOLS != 0 && fi > 0;
+                    if shared {
                         let name = self.frames[fi]
                             .oa
                             .as_ref()

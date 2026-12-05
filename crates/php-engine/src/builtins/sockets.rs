@@ -144,6 +144,7 @@ fn make_stream_captured(
             read_filters: Vec::new(),
             write_filters: Vec::new(),
             chunk_size: crate::resource::CHUNK_SIZE,
+            temporary_path: None,
         }),
     );
     if let Zval::Resource(r) = &z

@@ -176,6 +176,8 @@ pub mod stub_consts;
 pub mod build_identity {
     include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
 }
+#[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+pub(crate) mod coverage;
 pub mod declarations;
 #[cfg(all(unix, feature = "ext-ev"))]
 pub(crate) mod ev;
@@ -187,6 +189,8 @@ pub(crate) mod memcached;
 pub(crate) mod mongodb;
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
+#[cfg(feature = "ext-pcov")]
+pub(crate) mod pcov;
 #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
 mod redis;
 #[cfg(all(
@@ -205,6 +209,8 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
+#[cfg(feature = "ext-xdebug")]
+pub(crate) mod xdebug;
 #[cfg(feature = "ext-libxml")]
 pub mod xml;
 mod xml_decode;
@@ -276,6 +282,10 @@ impl BuiltinClass {
 
 /// Per-extension mutable state.
 pub struct ExtState {
+    #[cfg(feature = "ext-pcov")]
+    pub(crate) pcov: Option<Box<pcov::State>>,
+    #[cfg(feature = "ext-xdebug")]
+    pub(crate) xdebug: Option<Box<xdebug::State>>,
     #[cfg(not(target_os = "wasi"))]
     pub(crate) ffi: ffi::State,
     #[cfg(feature = "ext-soap")]
@@ -471,6 +481,10 @@ pub struct ExtState {
 impl Default for ExtState {
     fn default() -> Self {
         ExtState {
+            #[cfg(feature = "ext-pcov")]
+            pcov: None,
+            #[cfg(feature = "ext-xdebug")]
+            xdebug: None,
             #[cfg(not(target_os = "wasi"))]
             ffi: Default::default(),
             #[cfg(feature = "ext-soap")]

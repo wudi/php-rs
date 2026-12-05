@@ -3055,13 +3055,16 @@ impl<'e> Compiler<'e> {
             let lc = n.text.to_ascii_lowercase();
             let plain = n.kind != NameKind::Relative && !n.text.contains(&b'\\');
             let in_global_ns = self.ns.is_none() || n.kind == NameKind::FullyQualified;
-            if plain
-                && lc == b"assert"
-                && self.env.function_is_builtin(b"assert")
-                && (in_global_ns || !self.use_fn.contains_key(&lc))
-                && let Some(args) = args
-            {
-                return self.compile_assert(n, args, line);
+            if let Some(args) = args {
+                let (primary, fallback) = self.resolve_function_name(n);
+                if fallback
+                    .as_ref()
+                    .unwrap_or(&primary)
+                    .eq_ignore_ascii_case(b"assert")
+                    && (fallback.is_some() || self.env.function_is_builtin(b"assert"))
+                {
+                    return self.compile_assert(callee, args, line);
+                }
             }
             if plain
                 && in_global_ns
@@ -3320,24 +3323,14 @@ impl<'e> Compiler<'e> {
         placeholders == nvals
     }
 
-    fn compile_assert(&mut self, n: &php_ast::Name, args: &[Arg], line: u32) -> CResult<Operand> {
-        let name = self.lit_str(if n.kind == NameKind::FullyQualified {
-            b"assert"
-        } else {
-            &n.text
-        });
+    fn compile_assert(&mut self, callee: &Expr, args: &[Arg], line: u32) -> CResult<Operand> {
         let check = self.emit(
             Opcode::AssertCheck,
             Operand::Unused,
             Operand::Unused,
             Operand::Unused,
         );
-        self.emit(
-            Opcode::InitFcallByName,
-            Operand::Unused,
-            name,
-            Operand::Unused,
-        );
+        self.compile_call_init(callee, line)?;
         self.compile_args(args)?;
         if args.len() == 1 {
             let msg = crate::compile::export::export_assert(&args[0]);

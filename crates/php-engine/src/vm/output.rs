@@ -349,6 +349,7 @@ impl Vm<'_> {
             return false;
         }
         let keep = self.sapi_header_keep;
+        let replace = self.sapi_header_replace;
         if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"HTTP/") {
             // sapi_extract_response_code: the first space followed by non-space
             self.response_code = line
@@ -404,12 +405,11 @@ impl Vm<'_> {
                 }
             }
         }
-        if keep {
-            // SAPI_HEADER_ADD/REPLACE: replace drops the earlier lines of the
-            // same name first (sapi_header_add_op)
-            if self.sapi_header_replace {
-                self.headers.retain(|h| !same_header_name(h, &stored));
-            }
+        #[cfg(feature = "ext-xdebug")]
+        let observe = self.ext.xdebug.is_some();
+        #[cfg(not(feature = "ext-xdebug"))]
+        let observe = false;
+        if keep || observe {
             // sapi_header_op: a Content-Type that gains the default charset is
             // rebuilt as "Content-type: <mimetype>"; otherwise it is kept as is
             if let Some(colon) = stored.iter().position(|&c| c == b':')
@@ -420,7 +420,20 @@ impl Vm<'_> {
                     stored = [b"Content-type: ".as_slice(), &v].concat();
                 }
             }
-            self.headers.push(stored);
+            #[cfg(feature = "ext-xdebug")]
+            if let Some(state) = self.ext.xdebug.as_mut() {
+                if replace {
+                    state.headers.retain(|h| !same_header_name(h, &stored));
+                }
+                state.headers.push(stored.clone());
+            }
+            if keep {
+                // SAPI_HEADER_REPLACE removes prior lines of the same name.
+                if replace {
+                    self.headers.retain(|h| !same_header_name(h, &stored));
+                }
+                self.headers.push(stored);
+            }
         }
         true
     }
@@ -448,7 +461,11 @@ impl Vm<'_> {
     /// `sapi_send_headers`: the default Content-type is added to the header
     /// list at send time, so `apache_response_headers()` sees it afterwards.
     pub fn send_default_content_type(&mut self) {
-        if !self.send_default_content_type || !self.sapi_header_keep {
+        #[cfg(feature = "ext-xdebug")]
+        let observe = self.ext.xdebug.is_some();
+        #[cfg(not(feature = "ext-xdebug"))]
+        let observe = false;
+        if !self.send_default_content_type || !(self.sapi_header_keep || observe) {
             return;
         }
         let charset = self
@@ -467,7 +484,13 @@ impl Vm<'_> {
             ct.extend_from_slice(b"; charset=");
             ct.extend_from_slice(&charset);
         }
-        self.headers.push(ct);
+        #[cfg(feature = "ext-xdebug")]
+        if let Some(state) = self.ext.xdebug.as_mut() {
+            state.headers.push(ct.clone());
+        }
+        if self.sapi_header_keep {
+            self.headers.push(ct);
+        }
         self.send_default_content_type = false;
     }
 
