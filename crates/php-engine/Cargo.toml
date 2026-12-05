@@ -17,6 +17,8 @@ ext-redis-lzf = ["ext-redis", "dep:lzf"]
 ext-redis-lz4 = ["ext-redis", "dep:lz4"]
 ext-redis-zstd = ["ext-redis", "dep:zstd"]
 ext-imap = ["native-openssl"]
+ext-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_decimal"]
+ext-pdo-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_decimal"]
 heap-accounting-shadow = []
 default = [
     "ext-openssl",
@@ -152,6 +154,10 @@ redis = { version = "1.7", default-features = false, optional = true }
 lzf = { version = "1", optional = true }
 lz4 = { version = "1", optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "time", "rust_decimal"], optional = true }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+rust_decimal = { version = "1", optional = true }
 corosensei = "0.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
 

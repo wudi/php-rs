@@ -347,6 +347,7 @@ include:
 | `ext-pgsql`, `ext-pdo-pgsql` | shared libpq |
 | `ext-sqlite3`, `ext-pdo-sqlite` | shared optional libsqlite3-sys/system SQLite |
 | `ext-mysqli`, `ext-pdo-mysql` | shared MySQL client shim/library |
+| `ext-sqlsrv`, `ext-pdo-sqlsrv` | none: pure-Rust TDS client (`tiberius`) on the shared tokio runtime; opt-in, not in `default`, see [SQL Server](sqlsrv.md) |
 
 The TLS backend is selected by `native-openssl`. The public OpenSSL extension,
 FTP-SSL and MySQL interfaces select it independently; compiling a backend consumer

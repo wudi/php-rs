@@ -99,6 +99,30 @@ binary otherwise has unresolved CSS/HTML symbols on ELF linkers, even though
 the same source links with macOS's archive resolution. Both libraries use the
 vendored source; fixing their order requires no replacement symbols.
 
+## SQL Server extensions on Linux
+
+The opt-in `sqlsrv` and `pdo_sqlsrv` extensions build and run in the same
+container. They need no extra system packages because the TDS client is pure
+Rust. Start the SQL Server fixture on the host (`scripts/test_servers.sh`, or
+see [SQL Server](sqlsrv.md#test-against-a-live-server)), then run a throwaway
+container that reaches it through `host.docker.internal`:
+
+```bash
+docker run --rm \
+  --add-host=host.docker.internal:host-gateway \
+  -v "$PWD:/src" -v php-rs-linux-target:/build/target -w /src \
+  php-rs-linux-ref bash -euo pipefail -c '
+    cargo test -p php-engine --features ext-sqlsrv,ext-pdo-sqlsrv --locked -- sqlsrv
+    cargo build --release -p php-cli --bin php-rs --features ext-sqlsrv,ext-pdo-sqlsrv --locked
+    /build/target/release/php-rs -n tests/cases/sqlsrv/extension_info.php
+    SQLSRV_TEST_SERVER="host.docker.internal,51433" SQLSRV_TEST_USER=sa \
+      SQLSRV_TEST_PASS="phpRs!Passw0rd" \
+      /build/target/release/php-rs -n tests/cases/sqlsrv/live_integration.php'
+```
+
+The reference image does not ship the `clippy` component. Run the three Clippy
+commands from `AGENTS.md` on the host.
+
 ## What the shims are for
 
 - **`cc-link-stub` + `link_stubs.c`**: bookworm's libraries predate symbols

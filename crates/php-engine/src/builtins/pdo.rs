@@ -1182,6 +1182,10 @@ fn driver_open(_vm: &Vm, name: &str) -> Option<OpenFn> {
         "odbc" if _vm.extension_registry().builtin_enabled(b"PDO_ODBC") => {
             Some(super::pdo_odbc::open)
         }
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
+        "sqlsrv" if _vm.extension_registry().find(b"pdo_sqlsrv").is_some() => {
+            Some(super::sqlsrv::pdo_driver::open)
+        }
         _ => None,
     }
 }
@@ -2228,6 +2232,10 @@ fn get_available_drivers(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         if vm.extension_registry().builtin_enabled(module.as_bytes()) {
             a.push(Zval::from(driver));
         }
+    }
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
+    if vm.extension_registry().find(b"pdo_sqlsrv").is_some() {
+        a.push(Zval::from("sqlsrv"));
     }
     Zval::arr(a)
 }
@@ -4622,6 +4630,7 @@ pub fn constant_module(name: &[u8]) -> Option<&'static str> {
         (b"MYSQL_".as_slice(), "pdo_mysql"),
         (b"ODBC_".as_slice(), "PDO_ODBC"),
         (b"SQLITE_".as_slice(), "pdo_sqlite"),
+        (b"SQLSRV_".as_slice(), "pdo_sqlsrv"),
     ]
     .into_iter()
     .find_map(|(prefix, module)| name.starts_with(prefix).then_some(module))
