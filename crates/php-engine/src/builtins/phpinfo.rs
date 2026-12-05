@@ -716,6 +716,20 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         ]
     );
     section!("Reflection", [["Reflection", "enabled"]]);
+    let save_handlers = {
+        #[cfg(feature = "ext-memcached")]
+        {
+            if vm.extension_registry().find(b"memcached").is_some() {
+                "files user memcached "
+            } else {
+                "files user "
+            }
+        }
+        #[cfg(not(feature = "ext-memcached"))]
+        {
+            "files user "
+        }
+    };
     section!(
         "session",
         [
@@ -723,7 +737,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             [
                 "Registered save handlers",
                 // both lists end in a space
-                "files user "
+                save_handlers
             ],
             [
                 "Registered serializer handlers",
@@ -1750,6 +1764,17 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
         "parallel" => vec![
             row(&["parallel support", "enabled"]),
             row(&["parallel version", module.version()]),
+        ],
+        #[cfg(feature = "ext-memcached")]
+        "memcached" => vec![
+            row(&["memcached support", "enabled"]),
+            row(&["Version", module.version()]),
+            row(&["libmemcached version", "pure-rust (1.0.18 compatible)"]),
+            row(&["SASL support", "yes"]),
+            row(&["Session support", "yes"]),
+            row(&["igbinary support", "yes"]),
+            row(&["json support", "yes"]),
+            row(&["msgpack support", "yes"]),
         ],
         _ => vec![row(&["Version", module.version()])],
     };
