@@ -5,142 +5,22 @@ A PHP 8.5 interpreter written in Rust.
 php-rs is a work in progress. It targets behavior compatible with PHP
 8.5.14-dev at php-src commit `50207d1f5ad`.
 
-## Build
+## Get started
 
-### macOS (Apple Silicon)
+Download a native package or run the Linux container from the
+[release guide](docs/releases.md). To build from source, install the
+[dependencies for your platform](docs/build.md) and run these commands from
+the repository root.
 
-The default interpreter build is developed and tested on Apple Silicon macOS.
-Install a current stable Rust toolchain, the Xcode Command Line Tools, and the
-native dependencies from Homebrew:
-
-```bash
-brew install pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium \
-  libzip mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
+```sh
 cargo build --release --locked -p php-cli
+./target/release/php-rs -v
+./target/release/php-rs -r 'echo "Hello from php-rs", PHP_EOL;'
+./target/release/php-rs script.php
 ```
 
-### Linux (Debian 12)
-
-Install the system dependencies as root.
-
-```bash
-apt-get update
-apt-get install -y --no-install-recommends build-essential pkg-config \
-  libcurl4-openssl-dev libffi-dev libpcre2-dev libssl-dev zlib1g-dev
-```
-
-With stable Rust installed, build and check both binaries from the repository root.
-
-```bash
-cargo build --release --locked -p php-cli --no-default-features
-./target/release/php-rs -n -r \
-  'echo json_encode(["linux" => PHP_OS_FAMILY === "Linux", "sum" => array_sum([1, 2, 3])]), PHP_EOL;'
-./target/release/php-fpm -v
-```
-
-Verified in a Debian 12 (Bookworm) arm64 container with Rust 1.100.1. The CLI check
-prints `{"linux":true,"sum":6}`. This build links against Debian's system
-libraries and leaves the default optional extensions and JIT disabled.
-See [Linux testing](docs/linux-testing.md) for the Docker setup used to test
-default-feature builds with native library shims.
-
-### WASI
-
-Build the WebAssembly command with [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases)
-and run it with [Wasmtime](https://docs.wasmtime.dev/cli-install.html).
-The smoke tests use WASI SDK 27, Wasmtime 39, and Node.js 24 or later for raw argument tests.
-
-```sh
-rustup target add wasm32-wasip1
-WASI_SDK_PATH=/path/to/wasi-sdk scripts/build_wasi.sh
-wasmtime run --dir=. target/wasm32-wasip1/release/php-rs-wasi.wasm main.php hello
-wasmtime run target/wasm32-wasip1/release/php-rs-wasi.wasm -r 'echo 42, PHP_EOL;'
-```
-
-The command accepts a script path, source after `-r`, or PHP source on
-standard input. It uses the existing php-rs VM and supports standard streams
-and local files in directories granted by the host. This build ships a reduced
-set of extensions. Networking, process creation, advisory file locking, FFI,
-stackful fibers, and native-code JIT are unavailable. Exit codes from 0 to
-125 pass through. Higher PHP exit codes, including fatal error code 255,
-return 1 for compatibility with WASI Preview 1 hosts. PHP execution time limits
-use a monotonic deadline checked by the VM and sleeping builtins. The
-`hard_timeout` setting requires the native timer thread. On WASI, blocked host
-calls can delay timeout reporting until the VM resumes.
-
-```sh
-python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm
-```
-
-After building the WASI command, install the browser WASI shim and serve the
-workspace from its root.
-
-```sh
-npm install --prefix target/wasi-browser --no-save --no-package-lock @bjorn3/browser_wasi_shim@0.4.2
-python3 -m http.server --bind 127.0.0.1 8000
-```
-
-Open [the browser smoke test](http://127.0.0.1:8000/tests/wasi/browser.html).
-It runs two checks on load and lets you run your own PHP source, with the
-exit code and both output streams displayed in the page.
-
-### Build outputs
-
-The binaries are `target/release/php-rs` and `target/release/php-fpm`.
-To build the language server, run `git submodule update --init` and then
-`cargo build --release --locked -p php-ls`. See the [language server guide](docs/php-ls.md)
-for editor setup.
-
-### GitHub Actions releases
-
-The [CI workflow](.github/workflows/ci.yml) checks formatting once and runs the
-`php-ls` protocol tests and WASI smoke tests in separate jobs. Pull requests,
-pushes to `master`, version tags such as `v0.1.0-exp.1`, and manual runs also
-check Clippy in all three feature configurations, build the native release
-with warnings denied, and run lexer, parser, and CLI HTTP server tests on
-macOS ARM64 and Linux ARM64/x86_64. Manual runs build the native and WASI packages.
-
-One preparation job fetches the locked Cargo dependencies into a shared cache
-of package archives and registry metadata. Each job caches its compiled output
-separately for its target and toolchain. Native builds also key their cache on
-native build dependencies.
-
-Run the workflow manually to download the release packages as Actions artifacts.
-Push a version tag to publish the three native archives and
-`php-rs-wasm32-wasip1.tar.gz` to GitHub Releases. Tags with a prerelease suffix,
-such as `v0.1.0-exp.1`, publish as GitHub prereleases. Each archive has a SHA-256
-checksum and includes the license notices. Native archives contain `php-rs`
-and `php-fpm`. The WASI archive contains `php-rs-wasi.wasm`, tested with
-Wasmtime. macOS packages use the default features and link to the Homebrew
-libraries listed above. Linux packages use the reduced Debian 12 build from
-[`docker/linux-release`](docker/linux-release/Dockerfile) and link to Debian
-system libraries. Linux Clippy runs in the [Linux test container](docs/linux-testing.md).
-
-Version tags also publish a Linux ARM64 and x86_64 image to GitHub Container
-Registry. The image uses the tested Debian 12 release binaries and defaults
-to the `php-rs` CLI. Pass a script path relative to `/app` or use `-r`.
-
-```sh
-docker run --rm -v "$PWD:/app" ghcr.io/wudi/php-rs:v0.1.0-exp.1 script.php
-docker run --rm --entrypoint php-fpm ghcr.io/wudi/php-rs:v0.1.0-exp.1 -v
-```
-
-## Use
-
-```bash
-export PATH="$PWD/target/release:$PATH"
-php-rs -v                     # product version and build information
-php-rs script.php            # run a file; extra args become $argv
-php-rs -r 'echo "hi\n";'     # run code without tags
-php-rs -l script.php         # lint
-php-rs --run script.php      # explicit run form
-php-rs --ast script.php      # dump the AST
-php-rs --tokens script.php   # token dump
-```
-
-Version output includes the Rust compiler, UTC build time, and short Git
-commit ID when the checkout is available. Set `SOURCE_DATE_EPOCH` to fix the
-reported build time for reproducible builds.
+See the [build guide](docs/build.md) for CLI options and PHP-FPM. To run PHP with
+Wasmtime or in a browser, follow the [WASI guide](docs/wasi.md).
 
 ## Architecture
 
@@ -161,25 +41,11 @@ See the [architecture notes](AGENTS.md#architecture) for more detail.
 
 ## Extensions
 
-Build the optional builtin YAML extension with
-`cargo build --release -p php-cli --features ext-yaml`. It implements the
-[PECL YAML 2.3 API](https://www.php.net/manual/en/book.yaml.php) and uses the
-Rust crate [libyaml-rs](https://github.com/yaml/libyaml-rs).
-
-Build the optional builtin Ev extension on Unix with
-`cargo build --release --locked -p php-cli --features ext-ev`. It provides the
-[PECL Ev API](https://www.php.net/manual/en/book.ev.php) using the bundled libev.
-See [the Ev test workflow](tests/README.md#ev-scenarios) for differential tests.
-
-Embedded hosts can select builtin modules and register Rust extensions through
-`php_engine::extension`. Native libraries use the versioned C API in
-[`include/php-rs/extension.h`](include/php-rs/extension.h) and load at startup with
-`-d extension=/path/to/module.so` or repeated `extension=` INI entries.
-
-See the [architecture and lifecycle contracts](docs/extension-architecture.md),
-the [Rust host example](crates/php-engine/examples/extension.rs), and the
-[C extension build instructions](examples/native/README.md). Zend extension
-binaries require adaptation to the php-rs API.
+- [Redis](docs/redis.md) and [Memcached](docs/memcached.md) cover optional native
+  modules for caching and PHP sessions.
+- [Optional build features](docs/build.md#optional-extensions) cover YAML and Ev.
+- [Extension architecture](docs/extension-architecture.md) covers embedding,
+  Rust modules, and the external C API.
 
 ## Testing
 

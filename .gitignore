@@ -1,4 +1,6 @@
 /target
+/dist/
+/tests/wasi/node_modules/
 /_t
 /_b
 *.swp

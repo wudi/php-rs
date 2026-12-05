@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>php-rs in the browser</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  main { width: min(48rem, calc(100% - 2rem)); margin: 2rem auto; }
+  textarea, pre { font: 0.95rem/1.5 ui-monospace, monospace; }
+  textarea { box-sizing: border-box; width: 100%; min-height: 10rem; padding: 0.75rem; }
+  label { display: block; margin-bottom: 0.5rem; }
+  button { font: inherit; margin: 0.75rem 0.5rem 0.75rem 0; }
+  h2 { font-size: 1rem; }
+  pre { padding: 0.75rem; border: 1px solid GrayText; min-height: 1.5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+  <h1>php-rs in the browser</h1>
+  <form>
+    <label for="source">PHP source</label>
+    <textarea id="source" spellcheck="false">&lt;?php
+echo json_encode(["sum" => array_sum([1, 2, 3])]), PHP_EOL;</textarea>
+    <button type="submit">Run PHP</button>
+    <output role="status"></output>
+  </form>
+  <h2>stdout</h2>
+  <pre id="stdout"></pre>
+  <h2>stderr</h2>
+  <pre id="stderr"></pre>
+</main>
+<script type="module">
+  import { runPhp } from "./php-rs.mjs";
+
+  const form = document.querySelector("form");
+  const button = form.querySelector("button");
+  const status = form.querySelector("output");
+  const out = document.querySelector("#stdout");
+  const err = document.querySelector("#stderr");
+  const decoder = new TextDecoder();
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    button.disabled = true;
+    status.value = "Running…";
+    out.textContent = err.textContent = "";
+    try {
+      const { exitCode, stdout, stderr } = await runPhp({ stdin: form.querySelector("textarea").value });
+      out.textContent = decoder.decode(stdout);
+      err.textContent = decoder.decode(stderr);
+      status.value = `Exit code ${exitCode}`;
+    } catch (error) {
+      status.value = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+</script>
+</html>

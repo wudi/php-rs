@@ -192,22 +192,20 @@ fn ser_key(buf: &mut impl ByteOutput, k: &Key) {
     }
 }
 
-/// `php_var_serialize_class_name`; returns whether it is an incomplete class.
-fn ser_class_name(buf: &mut impl ByteOutput, o: &ZObj) -> bool {
-    let (name, inc) = if is_incomplete(o.ce()) {
-        (
-            incomplete_class_name(o).unwrap_or_else(|| ZStr::from_slice(INCOMPLETE_CLASS)),
-            true,
-        )
+fn object_name(o: &ZObj) -> ZStr {
+    if is_incomplete(o.ce()) {
+        incomplete_class_name(o).unwrap_or_else(|| ZStr::from_slice(INCOMPLETE_CLASS))
     } else {
-        (o.ce().name.clone(), false)
-    };
+        o.ce().name.clone()
+    }
+}
+
+fn ser_class_name(buf: &mut impl ByteOutput, name: &[u8]) {
     buf.extend_from_slice(b"O:");
     buf.extend_from_slice(itoa::Buffer::new().format(name.len()).as_bytes());
     buf.extend_from_slice(b":\"");
-    buf.extend_from_slice(&name);
+    buf.extend_from_slice(name);
     buf.extend_from_slice(b"\":");
-    inc
 }
 
 /// A value to serialize as a nested element; refs with refcount 1 are
@@ -228,7 +226,6 @@ fn ser_nested(
     buf: &mut impl ByteOutput,
     entries: &[(Key, Zval)],
     count: usize,
-    mut incomplete: bool,
     st: &RefCell<SerState>,
     parent_arr: Option<&ArrayHandle>,
 ) {
@@ -236,13 +233,6 @@ fn ser_nested(
     buf.extend_from_slice(b":{");
     if count > 0 {
         for (k, v) in entries {
-            if incomplete
-                && let Key::Str(s) = k
-                && s.as_bytes() == MAGIC_MEMBER
-            {
-                incomplete = false;
-                continue;
-            }
             ser_key(buf, k);
             if let (Some(pa), Zval::Arr(a)) = (parent_arr, v)
                 && ArrayHandle::ptr_eq(pa, a)
@@ -297,7 +287,7 @@ fn ser_intern(vm: &mut Vm, buf: &mut impl ByteOutput, v: &Zval, st: &RefCell<Ser
         Zval::Arr(a) => {
             buf.extend_from_slice(b"a:");
             let entries = a.map_entries_owned(|k, v| (k.clone(), elem(v, is_single_ref(v))));
-            ser_nested(vm, buf, &entries, a.len(), false, st, Some(a));
+            ser_nested(vm, buf, &entries, a.len(), st, Some(a));
         }
         Zval::Obj(o) => ser_object(vm, buf, o, st),
         // php_var_serialize_intern's fallback for resources and internal tags.
@@ -307,35 +297,75 @@ fn ser_intern(vm: &mut Vm, buf: &mut impl ByteOutput, v: &Zval, st: &RefCell<Ser
 }
 
 fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<SerState>) {
+    match serialized_object(vm, o) {
+        Some(SerializedObject::Enum(name, case)) => {
+            buf.extend_from_slice(b"E:");
+            buf.extend_from_slice(
+                itoa::Buffer::new()
+                    .format(name.len() + 1 + case.len())
+                    .as_bytes(),
+            );
+            buf.extend_from_slice(b":\"");
+            buf.extend_from_slice(&name);
+            buf.push(b':');
+            buf.extend_from_slice(&case);
+            buf.extend_from_slice(b"\";");
+        }
+        Some(SerializedObject::State(name, a)) => {
+            ser_class_name(buf, &name);
+            let entries: Vec<(Key, Zval)> = a
+                .iter()
+                .map(|(k, v)| (k.clone(), elem(&v, is_single_ref(&v))))
+                .collect();
+            ser_nested(vm, buf, &entries, a.len(), st, None);
+        }
+        Some(SerializedObject::Properties(name, entries)) => {
+            ser_class_name(buf, &name);
+            ser_nested(vm, buf, &entries, entries.len(), st, None);
+        }
+        Some(SerializedObject::Custom(name, payload)) => ser_c_payload(buf, &name, &payload),
+        Some(SerializedObject::Null(invalidate_identity)) => {
+            if invalidate_identity
+                && let Some(x) = st.borrow_mut().ht.get_mut(&(o.as_ptr() as usize))
+            {
+                *x = -1;
+            }
+            buf.extend_from_slice(b"N;");
+        }
+        None => {}
+    }
+}
+
+pub(super) enum SerializedObject {
+    Enum(ZStr, ZStr),
+    State(ZStr, ArrayHandle),
+    Properties(ZStr, Vec<(Key, Zval)>),
+    Custom(ZStr, ZStr),
+    Null(bool),
+}
+
+/// Resolve the object's serialization handlers before writing its wire format.
+pub(super) fn serialized_object(vm: &mut Vm, o: &ZObj) -> Option<SerializedObject> {
     let ce = o.ce().clone();
     if ce.flags & cflags::NOT_SERIALIZABLE != 0 {
         vm.throw_error(
             "Exception",
             format!("Serialization of '{}' is not allowed", cname(&ce.name)),
         );
-        return;
+        return None;
     }
     if ce.is_enum() {
-        let case = super::enums::case_name(o);
-        buf.extend_from_slice(b"E:");
-        buf.extend_from_slice(
-            itoa::Buffer::new()
-                .format(ce.name.len() + 1 + case.len())
-                .as_bytes(),
-        );
-        buf.extend_from_slice(b":\"");
-        buf.extend_from_slice(&ce.name);
-        buf.push(b':');
-        buf.extend_from_slice(&case);
-        buf.extend_from_slice(b"\";");
-        return;
+        return Some(SerializedObject::Enum(
+            ce.name.clone(),
+            super::enums::case_name(o),
+        ));
     }
     if let Some(f) = ce.magic.serialize.clone() {
         vm.ext.serialize_lock += 1;
         let r = vm.call_method_func(o.clone(), f, Vec::new());
         vm.ext.serialize_lock -= 1;
         if vm.exception.is_some() {
-            return;
+            return None;
         }
         let a = match r {
             Some(Zval::Arr(a)) => a,
@@ -344,62 +374,42 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
                     "{}::__serialize() must return an array",
                     cname(&ce.name)
                 ));
-                return;
+                return None;
             }
         };
-        ser_class_name(buf, o);
-        let entries: Vec<(Key, Zval)> = a
-            .iter()
-            .map(|(k, v)| (k.clone(), elem(&v, is_single_ref(&v))))
-            .collect();
-        ser_nested(vm, buf, &entries, a.len(), false, st, None);
-        return;
+        return Some(SerializedObject::State(object_name(o), a));
     }
     if is_serializable_impl(&ce) {
         let f = ce.methods.get(b"serialize".as_slice()).cloned();
-        let r = match f {
-            Some(f) => vm.call_method_func(o.clone(), f, Vec::new()),
-            None => None,
-        };
-        let ok = match &r {
-            Some(Zval::Str(s)) if vm.exception.is_none() => {
-                ser_c_payload(buf, &ce.name, s);
-                true
-            }
-            Some(Zval::Null) => false,
-            _ => {
-                if vm.exception.is_none() {
-                    vm.throw_error(
-                        "Exception",
-                        format!(
-                            "{}::serialize() must return a string or NULL",
-                            cname(&ce.name)
-                        ),
-                    );
-                }
-                false
-            }
-        };
-        if !ok {
-            if let Some(x) = st.borrow_mut().ht.get_mut(&(o.as_ptr() as usize)) {
-                *x = -1;
-            }
-            buf.extend_from_slice(b"N;");
+        let r = f.and_then(|f| vm.call_method_func(o.clone(), f, Vec::new()));
+        if vm.exception.is_some() {
+            return None;
         }
-        return;
+        return match r {
+            Some(Zval::Str(s)) => Some(SerializedObject::Custom(ce.name.clone(), s)),
+            Some(Zval::Null) => Some(SerializedObject::Null(true)),
+            _ => {
+                vm.throw_error(
+                    "Exception",
+                    format!(
+                        "{}::serialize() must return a string or NULL",
+                        cname(&ce.name)
+                    ),
+                );
+                None
+            }
+        };
     }
-    // a native C unserializer (`ce->serialize`, like ext/gmp's)
+    // A native C serializer, like ext/gmp's.
     if super::classes::has_c_serialize(&ce) {
-        match super::classes::c_serialize(vm, o) {
-            Some(payload) if vm.exception.is_none() => ser_c_payload(buf, &ce.name, &payload),
-            _ => {
-                if let Some(x) = st.borrow_mut().ht.get_mut(&(o.as_ptr() as usize)) {
-                    *x = -1;
-                }
-                buf.extend_from_slice(b"N;");
-            }
-        }
-        return;
+        return match super::classes::c_serialize(vm, o) {
+            Some(payload) if vm.exception.is_none() => Some(SerializedObject::Custom(
+                ce.name.clone(),
+                ZStr::new(payload),
+            )),
+            _ if vm.exception.is_none() => Some(SerializedObject::Null(true)),
+            _ => None,
+        };
     }
     if !is_incomplete(&ce)
         && let Some(f) = ce.methods.get(b"__sleep".as_slice()).cloned()
@@ -408,7 +418,7 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
         let r = vm.call_method_func(o.clone(), f, Vec::new());
         vm.ext.serialize_lock -= 1;
         if vm.exception.is_some() {
-            return;
+            return None;
         }
         let names = match r {
             Some(Zval::Arr(a)) => a,
@@ -417,8 +427,7 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
                         "serialize(): {}::__sleep() should return an array only containing the names of instance-variables to serialize",
                         cname(&ce.name)
                     ));
-                buf.extend_from_slice(b"N;");
-                return;
+                return Some(SerializedObject::Null(false));
             }
         };
         // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
@@ -427,25 +436,16 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
         let o = if crate::builtins::lazy::must_init(o)
             && !crate::builtins::lazy::skip_on_serialize(o)
         {
-            match crate::builtins::lazy::init_lazy(vm, o) {
-                Some(inst) => {
-                    resolved = inst;
-                    &resolved
-                }
-                None => return,
-            }
+            resolved = crate::builtins::lazy::init_lazy(vm, o)?;
+            &resolved
         } else {
             // `zend_get_properties_no_lazy_init`: an initialized proxy
             // still reports its real instance's table
             &crate::builtins::lazy::unwrap_instance(o.clone())
         };
-        let Some(props) = sleep_props(vm, o, &names) else {
-            return;
-        };
-        ser_class_name(buf, o);
-        let entries: Vec<(Key, Zval)> = props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
-        ser_nested(vm, buf, &entries, entries.len(), false, st, None);
-        return;
+        let props = sleep_props(vm, o, &names)?;
+        let entries = props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
+        return Some(SerializedObject::Properties(object_name(o), entries));
     }
     // zend_std_get_properties(): an initialized proxy reports its instance's
     // table; otherwise initialize unless SKIP_INITIALIZATION_ON_SERIALIZE
@@ -455,18 +455,13 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
             resolved = crate::builtins::lazy::unwrap_instance(o.clone());
             &resolved
         } else {
-            match crate::builtins::lazy::init_lazy(vm, o) {
-                Some(inst) => {
-                    resolved = inst;
-                    &resolved
-                }
-                None => return,
-            }
+            resolved = crate::builtins::lazy::init_lazy(vm, o)?;
+            &resolved
         }
     } else {
         o
     };
-    let incomplete = ser_class_name(buf, o);
+    let name = object_name(o);
     #[cfg(not(all(unix, feature = "ext-ev")))]
     let entries = object_props(o);
     #[cfg(all(unix, feature = "ext-ev"))]
@@ -484,11 +479,11 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
         }
         entries
     };
-    let mut count = entries.len();
-    if count > 0 && incomplete {
-        count -= 1;
+    let mut entries = entries;
+    if is_incomplete(o.ce()) {
+        entries.retain(|(key, _)| !matches!(key, Key::Str(key) if key.as_bytes() == MAGIC_MEMBER));
     }
-    ser_nested(vm, buf, &entries, count, incomplete, st, None);
+    Some(SerializedObject::Properties(name, entries))
 }
 
 /// The serializable property table: initialized declared slots (mangled
@@ -685,6 +680,7 @@ impl SeqUnser {
             buf: &self.buf,
             max: self.buf.len(),
             st: self.st.clone(),
+            binary: None,
         };
         let root = parser.new_cell(Zval::Null);
         let orig_len = self.st.borrow().entries.len();
@@ -977,12 +973,16 @@ struct Parser<'a> {
     buf: &'a [u8],
     max: usize,
     st: Rc<RefCell<UnserState>>,
+    binary: Option<&'a [ZStr]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tok {
     /// R:/r: with the parsed id
     Ref(bool, u64),
+    /// A binary codec's shared array. PHP writes still use copy-on-write.
+    Copy(u64),
+    Interned(u64),
     Null,
     Bool(bool),
     Int,
@@ -1043,6 +1043,18 @@ impl<'a> Parser<'a> {
                     && self.at(e) == b';'
                 {
                     return (Tok::Ref(c0 == b'R', v), e + 1);
+                }
+            }
+            b'p' | b'F' | b'q' if self.binary.is_some() => {
+                if let Some((e, value)) = self.uiv(i)
+                    && self.at(e) == b';'
+                {
+                    let token = match c0 {
+                        b'p' => Tok::Copy(value),
+                        b'q' => Tok::Interned(value),
+                        _ => Tok::DblSpecial(f64::from_bits(value)),
+                    };
+                    return (token, e + 1);
                 }
             }
             b'b' => {
@@ -1205,7 +1217,11 @@ impl<'a> Parser<'a> {
                 ))
             }
             Tok::Str(big, len) => self.string(vm, p, start, cur, big, len),
-            Tok::Ref(..) | Tok::Arr | Tok::Obj(..) | Tok::Enum(_) => {
+            Tok::Interned(index) => {
+                *p = cur;
+                self.binary?.get(index as usize).cloned().map(Zval::Str)
+            }
+            Tok::Ref(..) | Tok::Copy(_) | Tok::Arr | Tok::Obj(..) | Tok::Enum(_) => {
                 *p = cur;
                 None
             }
@@ -1405,6 +1421,32 @@ impl<'a> Parser<'a> {
         }
         let (t, cur) = self.scan(start);
         match t {
+            Tok::Copy(id) => {
+                *p = cur;
+                let entry = id.checked_sub(1).and_then(|index| {
+                    self.st
+                        .borrow()
+                        .entries
+                        .get(index as usize)
+                        .cloned()
+                        .flatten()
+                });
+                let Some(entry) = entry else { return false };
+                let value = deref_cell(&entry.get());
+                if !matches!(value, Zval::Arr(_)) || ZRef::ptr_eq(&entry, rval) {
+                    return false;
+                }
+                rval.set(value);
+                true
+            }
+            Tok::Interned(index) => {
+                *p = cur;
+                let Some(value) = self.binary.and_then(|table| table.get(index as usize)) else {
+                    return false;
+                };
+                rval.set(Zval::Str(value.clone()));
+                true
+            }
             Tok::Ref(big, id) => {
                 *p = cur;
                 let id = id.wrapping_sub(1);
@@ -2258,6 +2300,7 @@ pub fn unserialize_with_options(
         buf,
         max: buf.len(),
         st: st.clone(),
+        binary: None,
     };
     let root = parser.new_cell(Zval::Null);
     let orig_len = st.borrow().entries.len();
@@ -2295,14 +2338,37 @@ pub fn unserialize_with_options(
 }
 
 /// Decode an embedded PHP value without the public unserialize() diagnostics.
-#[cfg(feature = "ext-yaml")]
+#[cfg(any(
+    feature = "ext-yaml",
+    all(not(target_os = "wasi"), feature = "ext-redis")
+))]
 pub(super) fn unserialize_embedded(vm: &mut Vm, buf: &[u8]) -> Option<Zval> {
+    unserialize_embedded_inner(vm, buf, None)
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(feature = "ext-redis-igbinary", feature = "ext-redis-msgpack")
+))]
+pub(super) fn unserialize_binary(vm: &mut Vm, buf: &[u8], strings: &[ZStr]) -> Option<Zval> {
+    vm.ext.serialize_lock += 1;
+    let result = unserialize_embedded_inner(vm, buf, Some(strings));
+    vm.ext.serialize_lock -= 1;
+    result
+}
+
+#[cfg(any(
+    feature = "ext-yaml",
+    all(not(target_os = "wasi"), feature = "ext-redis")
+))]
+fn unserialize_embedded_inner(vm: &mut Vm, buf: &[u8], binary: Option<&[ZStr]>) -> Option<Zval> {
     let st = unser_init(vm);
     let orig_len = st.borrow().entries.len();
     let parser = Parser {
         buf,
         max: buf.len(),
         st: st.clone(),
+        binary,
     };
     let root = parser.new_cell(Zval::Null);
     let result = if parser.unser(vm, &mut 0, &root) {

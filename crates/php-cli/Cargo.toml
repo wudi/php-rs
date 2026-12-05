@@ -24,6 +24,13 @@ path = "src/lib.rs"
 ext-yaml = ["php-engine/ext-yaml"]
 ext-ev = ["php-engine/ext-ev"]
 ext-parallel = ["php-engine/ext-parallel"]
+ext-memcached = ["php-engine/ext-memcached"]
+ext-redis = ["php-engine/ext-redis"]
+ext-redis-igbinary = ["php-engine/ext-redis-igbinary"]
+ext-redis-msgpack = ["php-engine/ext-redis-msgpack"]
+ext-redis-lzf = ["php-engine/ext-redis-lzf"]
+ext-redis-lz4 = ["php-engine/ext-redis-lz4"]
+ext-redis-zstd = ["php-engine/ext-redis-zstd"]
 default = [
     "ext-openssl",
     "ftp-tls",
@@ -114,6 +121,7 @@ tar = { version = "0.4.46", default-features = false }
 base64 = "0.23"
 url = "2"
 sha1 = "0.11"
+sha2 = "0.11.1"
 
 serde_json = { version = "1", features = ["raw_value"] }
 jsonschema = { version = "=0.58.3", default-features = false }
@@ -125,6 +133,3 @@ getrandom = "0.4"
 hex = "0.4"
 tempfile = "3"
 indicatif = "0.18"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-sha2 = "0.11.1"

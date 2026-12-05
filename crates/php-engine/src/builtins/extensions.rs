@@ -517,6 +517,14 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     super::yaml::DEFINITION,
     #[cfg(all(unix, feature = "ext-ev"))]
     super::ev::DEFINITION,
+    #[cfg(feature = "ext-memcached")]
+    super::memcached::DEFINITION,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis-igbinary"))]
+    super::redis::IGBINARY,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis-msgpack"))]
+    super::redis::MSGPACK,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+    super::redis::DEFINITION,
 ];
 
 /// Names in module registry order, also used by Composer's platform inventory.

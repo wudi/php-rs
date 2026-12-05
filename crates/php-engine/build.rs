@@ -391,6 +391,70 @@ fn build_pdo_mysql() {
     println!("cargo:rustc-link-lib=mysqlclient");
 }
 
+fn link_sodium(linux: bool) {
+    println!("cargo:rerun-if-env-changed=SODIUM_STATIC_LIB_DIR");
+    if let Some(dir) = std::env::var_os("SODIUM_STATIC_LIB_DIR") {
+        let lib = PathBuf::from(dir).join("libsodium.a");
+        assert!(
+            lib.is_file(),
+            "SODIUM_STATIC_LIB_DIR must contain {}",
+            lib.display()
+        );
+        println!("cargo:rerun-if-changed={}", lib.display());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            lib.parent().unwrap().display()
+        );
+        println!("cargo:rustc-link-lib=static=sodium");
+        return;
+    }
+
+    // Prefer Homebrew's libsodium on macOS. On Linux the linker uses the
+    // distro version unless SODIUM_LIB_DIR points to a newer installation.
+    println!("cargo:rerun-if-env-changed=SODIUM_LIB_DIR");
+    let sodium_lib = std::env::var("SODIUM_LIB_DIR")
+        .ok()
+        .filter(|p| {
+            let name = if linux {
+                "libsodium.so"
+            } else {
+                "libsodium.dylib"
+            };
+            Path::new(p).join(name).exists()
+        })
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/libsodium/lib";
+            Path::new(brew)
+                .join("libsodium.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    match sodium_lib {
+        Some(dir) if linux => {
+            // Other native libraries can add the system library directory
+            // earlier in the linker search path. Give this override a
+            // distinct link name while retaining the library's ELF SONAME.
+            let lib = Path::new(&dir).join("libsodium.so");
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let alias = out.join("libphprs_sodium.so");
+            match fs::remove_file(&alias) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("cannot remove {}: {error}", alias.display()),
+            }
+            std::os::unix::fs::symlink(fs::canonicalize(&lib).unwrap(), &alias).unwrap();
+            println!("cargo:rerun-if-changed={}", lib.display());
+            println!("cargo:rustc-link-search=native={}", out.display());
+            println!("cargo:rustc-link-lib=phprs_sodium");
+        }
+        Some(dir) => {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=sodium");
+        }
+        None => println!("cargo:rustc-link-lib=sodium"),
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PHPRS_BUILD_IDENTITY");
     let identity = std::env::var_os("PHPRS_BUILD_IDENTITY")
@@ -590,50 +654,7 @@ fn main() {
     }
 
     if std::env::var_os("CARGO_FEATURE_EXT_SODIUM").is_some() {
-        // Prefer Homebrew's libsodium on macOS. On Linux the linker uses the
-        // distro version unless SODIUM_LIB_DIR points to a newer installation.
-        println!("cargo:rerun-if-env-changed=SODIUM_LIB_DIR");
-        let sodium_lib = std::env::var("SODIUM_LIB_DIR")
-            .ok()
-            .filter(|p| {
-                let name = if linux {
-                    "libsodium.so"
-                } else {
-                    "libsodium.dylib"
-                };
-                Path::new(p).join(name).exists()
-            })
-            .or_else(|| {
-                let brew = "/opt/homebrew/opt/libsodium/lib";
-                Path::new(brew)
-                    .join("libsodium.dylib")
-                    .exists()
-                    .then(|| brew.to_string())
-            });
-        match sodium_lib {
-            Some(dir) if linux => {
-                // Other native libraries can add the system library directory
-                // earlier in the linker search path. Give this override a
-                // distinct link name while retaining the library's ELF SONAME.
-                let lib = Path::new(&dir).join("libsodium.so");
-                let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-                let alias = out.join("libphprs_sodium.so");
-                match fs::remove_file(&alias) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("cannot remove {}: {error}", alias.display()),
-                }
-                std::os::unix::fs::symlink(fs::canonicalize(&lib).unwrap(), &alias).unwrap();
-                println!("cargo:rerun-if-changed={}", lib.display());
-                println!("cargo:rustc-link-search=native={}", out.display());
-                println!("cargo:rustc-link-lib=phprs_sodium");
-            }
-            Some(dir) => {
-                println!("cargo:rustc-link-search=native={dir}");
-                println!("cargo:rustc-link-lib=sodium");
-            }
-            None => println!("cargo:rustc-link-lib=sodium"),
-        }
+        link_sodium(linux);
     }
 
     // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the

@@ -39,7 +39,7 @@ const CRYPTO_IS_CLIENT: i64 = 1;
 /// Whether the transport is one of xp_ssl.c's: those set
 /// `enable_on_connect`, so the handshake runs as part of CONNECT/ACCEPT.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tls {
+pub(super) enum Tls {
     Plain,
     /// The transport is TLS; the bit is the protocol pin the transport name
     /// carries (`tlsv1.2://`), applied on top of the context's crypto_method.
@@ -637,7 +637,7 @@ type ConnectedSocket = (Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>);
     clippy::too_many_arguments,
     reason = "Keep the socket, endpoint and TLS verification parameters explicit"
 )]
-fn tls_connect(
+pub(super) fn tls_connect(
     vm: &mut Vm,
     sock: Sock,
     tls: Tls,
@@ -1837,17 +1837,22 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `stream_get_transports`.
 fn stream_get_transports(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    let mut a = crate::array::ZArray::new();
-    for t in [
-        "tcp", "udp", "unix", "udg", "ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3",
-    ] {
-        if matches!(t, "tcp" | "udp" | "unix" | "udg")
-            || vm.extension_registry().builtin_enabled(b"openssl")
-        {
-            a.push(Zval::Str(ZStr::from(t)));
-        }
-    }
-    Zval::arr(a)
+    Zval::arr(
+        transport_names(vm)
+            .map(|name| Zval::Str(ZStr::from(name)))
+            .collect(),
+    )
+}
+
+pub(super) fn transport_names(vm: &Vm) -> impl Iterator<Item = &'static str> {
+    let tls: &[&str] = if vm.extension_registry().builtin_enabled(b"openssl") {
+        &["ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3"]
+    } else {
+        &[]
+    };
+    ["tcp", "udp", "unix", "udg"]
+        .into_iter()
+        .chain(tls.iter().copied())
 }
 
 /// `stream_socket_enable_crypto` (ext/standard/streamsfuncs.c:1497): run the
