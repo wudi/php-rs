@@ -95,8 +95,8 @@ fn hsieh_hash(key: &[u8]) -> u32 {
     }
     let mut hash = key.len() as u32;
     let rem = key.len() & 3;
-    let mut chunks = key.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, tail) = key.as_chunks::<4>();
+    for chunk in chunks {
         let lo = u32::from(u16::from_le_bytes([chunk[0], chunk[1]]));
         let hi = u32::from(u16::from_le_bytes([chunk[2], chunk[3]]));
         hash = hash.wrapping_add(lo);
@@ -104,7 +104,6 @@ fn hsieh_hash(key: &[u8]) -> u32 {
         hash = (hash << 16) ^ tmp;
         hash = hash.wrapping_add(hash >> 11);
     }
-    let tail = chunks.remainder();
     match rem {
         3 => {
             let lo = u32::from(u16::from_le_bytes([tail[0], tail[1]]));
