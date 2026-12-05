@@ -61,7 +61,8 @@ jobs:
     env:
       MACOS_FORMULAE: >-
         pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium
-        libzip mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
+        libzip mongo-c-driver mysql-client net-snmp openldap openssl@4 pcre2 sqlite
+        tidy-html5 unixodbc
     strategy:
       fail-fast: false
       matrix:

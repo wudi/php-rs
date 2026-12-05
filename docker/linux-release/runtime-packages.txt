@@ -1,5 +1,6 @@
 ca-certificates
 libargon2-1
+libbson2-2
 libbz2-1.0
 libcurl4t64
 libedit2
@@ -7,6 +8,7 @@ libffi8
 libgd3
 libicu78
 libldap2
+libmongoc2-2
 libmysqlclient24
 libodbc2
 libonig5

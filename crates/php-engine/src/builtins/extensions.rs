@@ -531,6 +531,8 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     super::sqlsrv::SQLSRV_DEFINITION,
     #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
     super::sqlsrv::PDO_SQLSRV_DEFINITION,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
+    super::mongodb::DEFINITION,
 ];
 
 /// Names in module registry order, also used by Composer's platform inventory.

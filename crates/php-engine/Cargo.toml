@@ -19,6 +19,7 @@ ext-redis-zstd = ["ext-redis", "dep:zstd"]
 ext-imap = ["native-openssl"]
 ext-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_decimal"]
 ext-pdo-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_decimal"]
+ext-mongodb = []
 heap-accounting-shadow = []
 default = [
     "ext-openssl",

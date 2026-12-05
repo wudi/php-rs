@@ -15,6 +15,9 @@ brew install pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium \
 cargo build --release --locked -p php-cli
 ```
 
+Install `mongo-c-driver` with Homebrew when running a native release or
+building with `ext-mongodb`.
+
 ## Linux release build
 
 Use Docker to build against the Ubuntu 26.04 libraries used by the native Linux
@@ -102,6 +105,15 @@ cargo build --release --locked -p php-cli --features ext-ev
 Pass a comma-separated feature list to enable multiple modules in one build.
 See [Redis](redis.md), [Memcached](memcached.md), [IMAP](imap.md), and
 [SQL Server](sqlsrv.md) for their build flags and connection examples.
+
+MongoDB support uses the system libmongoc and libbson. On apt-based Linux
+distributions, install `libmongoc-dev`. To enable the extension in a source
+build, pass `ext-mongodb`.
+
+```sh
+cargo build --release --locked -p php-cli --features ext-mongodb
+./target/release/php-rs -n --ri mongodb
+```
 
 Embedded hosts can select built-in modules and register Rust extensions through
 `php_engine::extension`. The [extension architecture guide](extension-architecture.md)

@@ -8,7 +8,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive \
 
 COPY ${TARGETARCH}/bin/ /usr/local/bin/
 COPY ${TARGETARCH}/licenses/ /usr/share/doc/php-rs/
-RUN php-rs -n -r 'foreach (["mysqli", "pdo_mysql", "pdo_sqlite", "mbstring", "openssl", "dom", "fileinfo", "tokenizer", "xml"] as $module) { if (!extension_loaded($module)) { fwrite(STDERR, "Missing extension: $module\n"); exit(1); } }' \
+RUN php-rs -n -r 'foreach (["mysqli", "pdo_mysql", "pdo_sqlite", "mbstring", "openssl", "dom", "fileinfo", "tokenizer", "xml", "mongodb"] as $module) { if (!extension_loaded($module)) { fwrite(STDERR, "Missing extension: $module\n"); exit(1); } }' \
     && php-fpm -v
 
 WORKDIR /app

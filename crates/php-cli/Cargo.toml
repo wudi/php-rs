@@ -34,6 +34,7 @@ ext-redis-zstd = ["php-engine/ext-redis-zstd"]
 ext-imap = ["php-engine/ext-imap"]
 ext-sqlsrv = ["php-engine/ext-sqlsrv"]
 ext-pdo-sqlsrv = ["php-engine/ext-pdo-sqlsrv"]
+ext-mongodb = ["php-engine/ext-mongodb"]
 default = [
     "ext-openssl",
     "ftp-tls",

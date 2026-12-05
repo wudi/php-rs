@@ -22,7 +22,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libcurl4-openssl-dev libzip-dev libtidy-dev libsqlite3-dev \
     libsodium-dev libargon2-dev libgd-dev \
     freetds-dev libpq-dev libldap2-dev libsasl2-dev \
-    default-libmysqlclient-dev libonig-dev libedit-dev libsnmp-dev unixodbc-dev \
+    default-libmysqlclient-dev libonig-dev libedit-dev libsnmp-dev unixodbc-dev libmongoc-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # libbz2-dev ships no bzip2.pc, so bzip2-sys would compile its vendored
