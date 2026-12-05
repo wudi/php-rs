@@ -16,6 +16,7 @@ ext-redis-msgpack = ["ext-redis", "dep:rmp"]
 ext-redis-lzf = ["ext-redis", "dep:lzf"]
 ext-redis-lz4 = ["ext-redis", "dep:lz4"]
 ext-redis-zstd = ["ext-redis", "dep:zstd"]
+ext-mongodb = []
 heap-accounting-shadow = []
 default = [
     "ext-openssl",

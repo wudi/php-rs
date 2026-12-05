@@ -1507,6 +1507,10 @@ impl Vm<'_> {
         if !Rc::ptr_eq(a.ce(), b.ce()) {
             return 1;
         }
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
+        if let Some(ord) = crate::builtins::mongodb::compare_objects(a, b) {
+            return ord;
+        }
         // `Z_PROTECT_RECURSION` on the left object only. A property that
         // points back at it (`$o->x = $o`) is the same object, so the next
         // `==` sees the flag instead of recursing forever.

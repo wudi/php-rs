@@ -525,6 +525,8 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     super::redis::MSGPACK,
     #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
     super::redis::DEFINITION,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
+    super::mongodb::DEFINITION,
 ];
 
 /// Names in module registry order, also used by Composer's platform inventory.

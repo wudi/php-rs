@@ -1794,6 +1794,11 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
             }
             rows
         }
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
+        "mongodb" => super::mongodb::phpinfo_rows()
+            .into_iter()
+            .map(|(k, v)| row(&[k, &v]))
+            .collect(),
         _ => vec![row(&["Version", module.version()])],
     };
     Section {

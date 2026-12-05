@@ -181,6 +181,8 @@ pub mod declarations;
 pub(crate) mod ev;
 #[cfg(feature = "ext-memcached")]
 pub(crate) mod memcached;
+#[cfg(all(not(target_os = "wasi"), feature = "ext-mongodb"))]
+pub(crate) mod mongodb;
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
 #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]

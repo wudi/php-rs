@@ -754,7 +754,105 @@ fn main() {
         println!("cargo:rustc-link-lib=sasl2");
     }
 
+    if std::env::var_os("CARGO_FEATURE_EXT_MONGODB").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("wasi")
+    {
+        build_mongodb();
+    }
+
     emit_index_abi_hash();
+}
+
+/// Compile the thin C shim over system libmongoc / libbson (supports both
+/// mongo-c-driver 2.x `mongoc2`/`bson2` and 1.x `libmongoc-1.0`/`libbson-1.0`).
+fn build_mongodb() {
+    println!("cargo:rerun-if-env-changed=MONGOC_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=MONGOC_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-changed=third_party/mongodb/mongoc_shim.c");
+
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    let mut libs: Vec<String> = Vec::new();
+
+    if let (Ok(inc), Ok(lib)) = (
+        std::env::var("MONGOC_INCLUDE_DIR"),
+        std::env::var("MONGOC_LIB_DIR"),
+    ) {
+        for p in std::env::split_paths(&inc) {
+            include_dirs.push(p);
+        }
+        lib_dirs.push(PathBuf::from(lib));
+        let is_v2 = lib_dirs.iter().any(|d| {
+            d.join("libmongoc2.dylib").exists()
+                || d.join("libmongoc2.so").exists()
+                || d.join("libmongoc2.a").exists()
+        });
+        if is_v2 {
+            libs.push("mongoc2".into());
+            libs.push("bson2".into());
+        } else {
+            libs.push("mongoc-1.0".into());
+            libs.push("bson-1.0".into());
+        }
+    } else {
+        let mut probed = false;
+        for (mc, bs) in [("mongoc2", "bson2"), ("libmongoc-1.0", "libbson-1.0")] {
+            let cflags = std::process::Command::new("pkg-config")
+                .args(["--cflags", "--libs", mc, bs])
+                .output();
+            if let Ok(out) = cflags
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for tok in text.split_whitespace() {
+                    if let Some(p) = tok.strip_prefix("-I") {
+                        include_dirs.push(PathBuf::from(p));
+                    } else if let Some(p) = tok.strip_prefix("-L") {
+                        lib_dirs.push(PathBuf::from(p));
+                    } else if let Some(l) = tok.strip_prefix("-l") {
+                        libs.push(l.to_string());
+                    }
+                }
+                probed = true;
+                break;
+            }
+        }
+        if !probed {
+            let brew = PathBuf::from("/opt/homebrew/opt/mongo-c-driver");
+            if brew.exists() {
+                if let Ok(entries) = fs::read_dir(brew.join("include")) {
+                    for entry in entries.flatten() {
+                        if entry.path().is_dir() {
+                            include_dirs.push(entry.path());
+                        }
+                    }
+                }
+                lib_dirs.push(brew.join("lib"));
+                if brew.join("lib/libmongoc2.dylib").exists() {
+                    libs.push("mongoc2".into());
+                    libs.push("bson2".into());
+                } else {
+                    libs.push("mongoc-1.0".into());
+                    libs.push("bson-1.0".into());
+                }
+            }
+        }
+    }
+
+    let mut b = cc::Build::new();
+    for dir in &include_dirs {
+        b.include(dir);
+    }
+    b.file("third_party/mongodb/mongoc_shim.c");
+    b.warnings(false).opt_level(2).compile("php_mongoc_shim");
+
+    for dir in &lib_dirs {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    for lib in &libs {
+        println!("cargo:rustc-link-lib={lib}");
+    }
 }
 
 /// Deterministic ABI fingerprint for precompiled bytecode embedded in `.phprs-idx` v2.
