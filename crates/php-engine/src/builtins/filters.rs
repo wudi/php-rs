@@ -224,16 +224,16 @@ pub fn match_factory(vm: &crate::vm::Vm, name: &str) -> Option<String> {
 
 /// `stream_get_filters()` (user_filters.c:487).
 pub fn filter_list(vm: &crate::vm::Vm) -> ZArray {
-    let mut a = ZArray::new();
-    for f in BUILTIN_FILTERS {
-        if builtin_available(vm, f) {
-            a.push(Zval::Str(ZStr::from(*f)));
-        }
-    }
-    for f in &vm.ext.registered_filters {
-        a.push(Zval::Str(f.clone()));
-    }
-    a
+    filter_names(vm).map(Zval::Str).collect()
+}
+
+pub(super) fn filter_names(vm: &crate::vm::Vm) -> impl Iterator<Item = ZStr> {
+    BUILTIN_FILTERS
+        .iter()
+        .copied()
+        .filter(|name| builtin_available(vm, name))
+        .map(ZStr::from)
+        .chain(vm.ext.registered_filters.iter().cloned())
 }
 
 /// Build a filter for `name`; None means `php_stream_filter_create` returns

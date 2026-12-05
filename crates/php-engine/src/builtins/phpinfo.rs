@@ -1604,45 +1604,49 @@ fn print_general(p: &mut Printer) {
         super::build_identity::DTRACE_SUPPORT,
     ]));
 
-    let wrappers = stream_list(p.vm, "stream_get_wrappers");
+    let wrappers = join_stream_names(p.vm.ext.wrappers.iter().cloned());
     stream_hash(p, "PHP Streams", &wrappers);
-    let transports = stream_list(p.vm, "stream_get_transports");
-    stream_hash(p, "Stream Socket Transports", &transports);
-    let filters = stream_list(p.vm, "stream_get_filters");
+    #[cfg(not(target_os = "wasi"))]
+    let transports = super::sockets::transport_names(p.vm)
+        .collect::<Vec<_>>()
+        .join(", ");
+    #[cfg(target_os = "wasi")]
+    let transports = "";
+    stream_hash(p, "Stream Socket Transports", transports.as_bytes());
+    let filters = join_stream_names(super::filters::filter_names(p.vm));
     stream_hash(p, "Stream Filters", &filters);
     p.table_end();
 }
 
-/// The values a `stream_get_*` builtin returns, in registration order.
-fn stream_list(vm: &mut Vm, name: &str) -> Vec<String> {
-    let r = vm.call_value(&Zval::Str(ZStr::from(name)), Vec::new());
-    match r {
-        Some(Zval::Arr(a)) => a
-            .iter()
-            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(&v)).into_owned())
-            .collect(),
-        _ => Vec::new(),
+fn join_stream_names(names: impl Iterator<Item = ZStr>) -> Vec<u8> {
+    let mut joined = Vec::new();
+    for (index, name) in names.enumerate() {
+        if index != 0 {
+            joined.extend_from_slice(b", ");
+        }
+        joined.extend_from_slice(name.as_bytes());
     }
+    joined
 }
 
 /// `php_info_print_stream_hash` (info.c:76): a leading newline and no trailing
 /// one in text mode, a plain two-column row in HTML.
-fn stream_hash(p: &mut Printer, name: &str, items: &[String]) {
-    if items.is_empty() {
-        p.row(&row(&[name, "none registered"]));
-        return;
-    }
+fn stream_hash(p: &mut Printer, name: &str, items: &[u8]) {
+    let items = if items.is_empty() {
+        b"none registered"
+    } else {
+        items
+    };
     if p.text {
         p.put("\nRegistered ");
         p.put(name);
         p.put(" => ");
-        p.put(&items.join(", "));
+        p.put_bytes(items);
     } else {
         p.put("<tr><td class=\"e\">Registered ");
         p.put(name);
         p.put("</td><td class=\"v\">");
-        let joined = items.join(", ");
-        let e = super::html::escape_html(p.vm, joined.as_bytes());
+        let e = super::html::escape_html(p.vm, items);
         p.put_bytes(&e);
         p.put("</td></tr>\n");
     }

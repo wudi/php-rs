@@ -15,6 +15,7 @@ CASES = (
     "closures/bind.php",
     "datetime/basic.php",
     "functions/generators.php",
+    "general_functions/phpinfo_streams.php",
     "json/encode.php",
     "oop/exceptions.php",
     "pcre/basic.php",

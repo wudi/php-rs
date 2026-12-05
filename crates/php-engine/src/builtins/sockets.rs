@@ -1837,17 +1837,22 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `stream_get_transports`.
 fn stream_get_transports(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    let mut a = crate::array::ZArray::new();
-    for t in [
-        "tcp", "udp", "unix", "udg", "ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3",
-    ] {
-        if matches!(t, "tcp" | "udp" | "unix" | "udg")
-            || vm.extension_registry().builtin_enabled(b"openssl")
-        {
-            a.push(Zval::Str(ZStr::from(t)));
-        }
-    }
-    Zval::arr(a)
+    Zval::arr(
+        transport_names(vm)
+            .map(|name| Zval::Str(ZStr::from(name)))
+            .collect(),
+    )
+}
+
+pub(super) fn transport_names(vm: &Vm) -> impl Iterator<Item = &'static str> {
+    let tls: &[&str] = if vm.extension_registry().builtin_enabled(b"openssl") {
+        &["ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3"]
+    } else {
+        &[]
+    };
+    ["tcp", "udp", "unix", "udg"]
+        .into_iter()
+        .chain(tls.iter().copied())
 }
 
 /// `stream_socket_enable_crypto` (ext/standard/streamsfuncs.c:1497): run the
