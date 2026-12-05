@@ -170,14 +170,15 @@ pub struct SessionState {
 
 impl SessionState {
     fn has_open_handler(&self) -> bool {
-        if self.mod_data.is_some() || self.mod_user_implemented {
-            return true;
-        }
+        let base = self.mod_data.is_some() || self.mod_user_implemented;
         #[cfg(feature = "ext-memcached")]
-        if self.memcached_data.is_some() {
-            return true;
+        {
+            base || self.memcached_data.is_some()
         }
-        false
+        #[cfg(not(feature = "ext-memcached"))]
+        {
+            base
+        }
     }
 }
 
