@@ -58,3 +58,49 @@ A truthy, invalid return from a user wrapper's `stream_cast()` can terminate
 the Linux PECL process during descriptor probing. php-rs raises the
 `TypeError` observed with the Darwin reference. The actual cast and retry
 scenario is differential-tested on both platforms.
+
+## Redis scenarios
+
+Build php-rs with the optional module.
+
+    cargo build -p php-cli --release --locked --features ext-redis
+
+Use the pinned PHP 8.5.14-dev reference with phpredis 6.3.0 built against it.
+Point `REF_PHP` at a wrapper that passes `-d extension=/absolute/path/to/redis.so`
+to that PHP binary and forwards all arguments. Verify the reference reports
+`phpversion('redis') === '6.3.0'` under `-n`.
+
+Set these variables to run the corresponding scenarios against clean, isolated
+fixtures.
+
+| Environment variable | Fixture |
+| --- | --- |
+| `PHP_RS_REDIS_PORT` | Standalone Redis on a loopback port with database numbers 0 through 3 available |
+| `PHP_RS_REDIS_SENTINEL_PORT` | Sentinel on loopback monitoring `127.0.0.1:6379` as `php-rs-redis`, quorum 1, without replicas or peer Sentinels |
+| `PHP_RS_REDIS_ARRAY_HOSTS` | Comma-separated loopback host:port entries for at least two standalone nodes |
+| `PHP_RS_REDIS_CLUSTER_PORT` | Loopback seed port of a cluster with three primaries and all slots assigned |
+| `PHP_RS_REDIS_REPLICA_CLUSTER_PORT` | Loopback seed port of a cluster with a synced replica for every primary |
+| `PHP_RS_REDIS_TLS_PORT`, `PHP_RS_REDIS_TLS_CA` | TLS-enabled standalone Redis on loopback and the path to its CA certificate |
+| `PHP_RS_REDIS_VECTOR_PORT` | Standalone Redis 8.4 or newer on loopback with vector-set commands enabled |
+
+Run the Redis cases serially with `tests/run.sh tests/cases/redis`.
+
+For phpredis's complete RedisArray suite, start four isolated standalone nodes
+and pass each port with a separate `--port` argument to
+`tests/TestRedis.php --class redisarray`. The upstream suite repopulates its
+shards. Start with empty fixture databases when running the differential cases
+afterward.
+
+The optional Cargo features `ext-redis-lzf`, `ext-redis-lz4` and
+`ext-redis-zstd` enable the corresponding phpredis wire formats. Enable the
+same codecs on the reference build. For an interoperability check, run
+`tests/cases/redis/compression.php` with `PHP_RS_REDIS_CODEC_MODE=write` on
+one interpreter and `PHP_RS_REDIS_CODEC_MODE=read` on the other, then swap them.
+
+Enable `ext-redis-igbinary` and `ext-redis-msgpack` to test the corresponding
+serializers. Load both PHP serializer extensions before loading a reference
+phpredis built with both serializers enabled. Set
+`PHP_RS_REDIS_BINARY_MODE=roundtrip` for the binary serializer differential
+case. With an isolated standalone Redis fixture, run
+`tests/cases/redis/binary_serializers.php` in `write` mode on one interpreter
+and `read` mode on the other to check interoperability.

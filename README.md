@@ -199,6 +199,16 @@ Build the optional builtin Ev extension on Unix with
 [PECL Ev API](https://www.php.net/manual/en/book.ev.php) using the bundled libev.
 See [the Ev test workflow](tests/README.md#ev-scenarios) for differential tests.
 
+Build the optional `redis` extension with
+`cargo build --release --locked -p php-cli --features ext-redis`.
+It uses the Rust `redis` crate for RESP and targets phpredis 6.3.0. The
+extension exposes `Redis`, `RedisArray`, `RedisCluster`, and `RedisSentinel`.
+It supports pipelines, transactions, subscriptions, Streams, vector sets,
+cluster replica routing, RedisArray key migration, and Redis-backed sessions.
+Behavioral parity is tested against phpredis. See the
+[Redis test workflow](tests/README.md#redis-scenarios) for fixtures and optional
+serialization and compression features.
+
 Embedded hosts can select builtin modules and register Rust extensions through
 `php_engine::extension`. Native libraries use the versioned C API in
 [`include/php-rs/extension.h`](include/php-rs/extension.h) and load at startup with

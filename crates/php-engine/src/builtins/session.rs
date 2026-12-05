@@ -48,6 +48,10 @@ pub enum Handler {
     User,
     #[cfg(feature = "ext-memcached")]
     Memcached,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+    Redis,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+    RedisCluster,
 }
 
 /// The serializer in use (`ps_serializer`).
@@ -118,6 +122,8 @@ pub struct SessionState {
     pub mod_data: Option<FilesData>,
     #[cfg(feature = "ext-memcached")]
     pub memcached_data: Option<super::memcached::session::MemcachedSessionData>,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+    pub(super) redis_data: Option<super::redis::session::SessionData>,
     /// `session.save_path` / `session.name` / ... live in `vm.ini`; these are
     /// the decoded forms `PS()` reads.
     pub save_path: ZStr,
@@ -170,15 +176,12 @@ pub struct SessionState {
 
 impl SessionState {
     fn has_open_handler(&self) -> bool {
-        let base = self.mod_data.is_some() || self.mod_user_implemented;
+        let open = self.mod_data.is_some() || self.mod_user_implemented;
         #[cfg(feature = "ext-memcached")]
-        {
-            base || self.memcached_data.is_some()
-        }
-        #[cfg(not(feature = "ext-memcached"))]
-        {
-            base
-        }
+        let open = open || self.memcached_data.is_some();
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        let open = open || self.redis_data.is_some();
+        open
     }
 }
 
@@ -190,6 +193,8 @@ impl Default for SessionState {
             mod_data: None,
             #[cfg(feature = "ext-memcached")]
             memcached_data: None,
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+            redis_data: None,
             save_path: ZStr::empty(),
             session_name: ZStr::from("PHPSESSID"),
             save_handler: None,
@@ -759,6 +764,15 @@ fn ini_long(vm: &Vm, name: &[u8]) -> i64 {
 
 /// `_php_find_ps_module`: case-insensitive.
 fn find_handler(vm: &Vm, name: &[u8]) -> Option<Handler> {
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+    if vm.extension_registry().find(b"redis").is_some() {
+        if name.eq_ignore_ascii_case(b"redis") {
+            return Some(Handler::Redis);
+        }
+        if name.eq_ignore_ascii_case(b"rediscluster") {
+            return Some(Handler::RedisCluster);
+        }
+    }
     if name.eq_ignore_ascii_case(b"files") {
         Some(Handler::Files)
     } else if name.eq_ignore_ascii_case(b"user") {
@@ -2060,6 +2074,8 @@ fn has_validate_sid(vm: &Vm) -> bool {
         Some(Handler::Files) => true,
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => true,
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => true,
         Some(Handler::User) => !vm.ext.session.mod_user_names.validate_sid.is_undef(),
         None => false,
     }
@@ -2067,12 +2083,14 @@ fn has_validate_sid(vm: &Vm) -> bool {
 
 /// The `s_update_timestamp` slot: only `user` overrides the dummy.
 fn has_update_timestamp(vm: &Vm) -> bool {
-    #[cfg(feature = "ext-memcached")]
-    if vm.ext.session.save_handler == Some(Handler::Memcached) {
-        return true;
+    match vm.ext.session.save_handler {
+        #[cfg(feature = "ext-memcached")]
+        Some(Handler::Memcached) => true,
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => true,
+        Some(Handler::User) => !vm.ext.session.mod_user_names.update_timestamp.is_undef(),
+        _ => false,
     }
-    vm.ext.session.save_handler == Some(Handler::User)
-        && !vm.ext.session.mod_user_names.update_timestamp.is_undef()
 }
 
 // =====================================================================================
@@ -2080,11 +2098,19 @@ fn has_update_timestamp(vm: &Vm) -> bool {
 // =====================================================================================
 
 fn handler_name(vm: &Vm) -> &'static str {
-    match vm.ext.session.save_handler {
+    save_handler_name(vm.ext.session.save_handler)
+}
+
+fn save_handler_name(handler: Option<Handler>) -> &'static str {
+    match handler {
         Some(Handler::Files) => "files",
         Some(Handler::User) => "user",
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => "memcached",
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis) => "redis",
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::RedisCluster) => "rediscluster",
         None => "",
     }
 }
@@ -2097,6 +2123,12 @@ fn handler_open(vm: &mut Vm) -> bool {
         Some(Handler::User) => user_open(vm, &save_path, &name),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::open(vm, &save_path, &name),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => {
+            let clustered = vm.ext.session.save_handler == Some(Handler::RedisCluster);
+            vm.ext.session.redis_data = super::redis::session::open(vm, &save_path, clustered);
+            vm.ext.session.redis_data.is_some()
+        }
         None => false,
     }
 }
@@ -2116,6 +2148,8 @@ fn handler_close(vm: &mut Vm) {
         Some(Handler::Memcached) => {
             super::memcached::session::close(vm);
         }
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => super::redis::session::close(vm),
         None => {}
     }
 }
@@ -2126,6 +2160,8 @@ fn handler_read(vm: &mut Vm, key: &[u8]) -> Option<ZStr> {
         Some(Handler::User) => user_read(vm, key),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::read(vm, key),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => super::redis::session::read(vm, key),
         None => None,
     }
 }
@@ -2136,6 +2172,8 @@ fn handler_write(vm: &mut Vm, key: &[u8], val: &[u8]) -> bool {
         Some(Handler::User) => user_write(vm, key, val),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::write(vm, key, val),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => super::redis::session::write(vm, key, val),
         None => false,
     }
 }
@@ -2146,6 +2184,8 @@ fn handler_destroy(vm: &mut Vm, key: &[u8]) -> bool {
         Some(Handler::User) => user_destroy(vm, key),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::destroy(vm, key),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => super::redis::session::destroy(vm, key),
         None => false,
     }
 }
@@ -2156,6 +2196,8 @@ fn handler_gc(vm: &mut Vm, maxlifetime: i64) -> i64 {
         Some(Handler::User) => user_gc(vm, maxlifetime),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::gc(vm, maxlifetime),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => 0,
         None => -1,
     }
 }
@@ -2166,6 +2208,8 @@ fn handler_create_sid(vm: &mut Vm) -> Option<ZStr> {
         Some(Handler::User) => user_create_sid(vm),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => create_id(vm),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => create_id(vm),
         None => create_id(vm),
     }
 }
@@ -2176,6 +2220,8 @@ fn handler_validate_sid(vm: &mut Vm, key: &[u8]) -> bool {
         Some(Handler::User) => user_validate_sid(vm, key),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::validate_sid(vm, key),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => super::redis::session::exists(vm, key),
         None => true,
     }
 }
@@ -2186,6 +2232,8 @@ fn handler_update_timestamp(vm: &mut Vm, key: &[u8], val: &[u8]) -> bool {
         Some(Handler::User) => user_update_timestamp(vm, key, val),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::update_timestamp(vm, key, val),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => super::redis::session::touch(vm, key),
         None => true,
     }
 }
@@ -3641,12 +3689,8 @@ fn sh_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let saved_path = std::mem::replace(&mut vm.ext.session.save_path, ZStr::from_slice(&path));
     let saved_name = std::mem::replace(&mut vm.ext.session.session_name, ZStr::from_slice(&name));
-    let ok = with_default_mod(vm, |vm| match vm.ext.session.save_handler {
-        Some(Handler::Files) => files_open(vm, &path, &name),
-        #[cfg(feature = "ext-memcached")]
-        Some(Handler::Memcached) => super::memcached::session::open(vm, &path, &name),
-        Some(Handler::User) => false,
-        None => false,
+    let ok = with_default_mod(vm, |vm| {
+        vm.ext.session.save_handler != Some(Handler::User) && handler_open(vm)
     });
     vm.ext.session.save_path = saved_path;
     vm.ext.session.session_name = saved_name;
@@ -3664,15 +3708,8 @@ fn sh_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.ext.session.mod_user_is_open = false;
     Zval::Bool(with_default_mod(vm, |vm| {
         !vm.ext.session.save_handler.is_none() && {
-            if vm.ext.session.save_handler == Some(Handler::Files) {
-                if let Some(d) = vm.ext.session.mod_data.as_mut() {
-                    files_close(d);
-                }
-                vm.ext.session.mod_data = None;
-            }
-            #[cfg(feature = "ext-memcached")]
-            if vm.ext.session.save_handler == Some(Handler::Memcached) {
-                super::memcached::session::close(vm);
+            if vm.ext.session.save_handler != Some(Handler::User) {
+                handler_close(vm);
             }
             true
         }
@@ -3689,6 +3726,8 @@ fn sh_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Some(Handler::Files) => files_read(vm, &key),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::read(vm, &key),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => handler_read(vm, &key),
         _ => None,
     }) {
         Some(s) => Zval::Str(s),
@@ -3708,6 +3747,8 @@ fn sh_write(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             Some(Handler::Files) => files_write(vm, &key, &val),
             #[cfg(feature = "ext-memcached")]
             Some(Handler::Memcached) => super::memcached::session::write(vm, &key, &val),
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+            Some(Handler::Redis | Handler::RedisCluster) => handler_write(vm, &key, &val),
             _ => false,
         }
     }))
@@ -3724,6 +3765,8 @@ fn sh_destroy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             Some(Handler::Files) => files_destroy(vm, &key),
             #[cfg(feature = "ext-memcached")]
             Some(Handler::Memcached) => super::memcached::session::destroy(vm, &key),
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+            Some(Handler::Redis | Handler::RedisCluster) => handler_destroy(vm, &key),
             _ => false,
         }
     }))
@@ -3739,6 +3782,8 @@ fn sh_gc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Some(Handler::Files) => files_gc(vm, max),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => super::memcached::session::gc(vm, max),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => handler_gc(vm, max),
         _ => -1,
     });
     if n < 0 {
@@ -3756,6 +3801,8 @@ fn sh_create_sid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         Some(Handler::Files) => files_create_sid(vm),
         #[cfg(feature = "ext-memcached")]
         Some(Handler::Memcached) => create_id(vm),
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        Some(Handler::Redis | Handler::RedisCluster) => handler_create_sid(vm),
         _ => None,
     }) {
         Some(id) => Zval::Str(id),
@@ -3763,13 +3810,7 @@ fn sh_create_sid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             if vm.exception.is_none() {
                 let msg = format!(
                     "Failed to create session ID: {}",
-                    match vm.ext.session.default_mod {
-                        Some(Handler::Files) => "files",
-                        Some(Handler::User) => "user",
-                        #[cfg(feature = "ext-memcached")]
-                        Some(Handler::Memcached) => "memcached",
-                        None => "",
-                    }
+                    save_handler_name(vm.ext.session.default_mod)
                 );
                 vm.throw_error("Error", msg);
             }

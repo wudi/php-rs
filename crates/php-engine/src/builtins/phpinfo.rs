@@ -716,29 +716,18 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         ]
     );
     section!("Reflection", [["Reflection", "enabled"]]);
-    let save_handlers = {
-        #[cfg(feature = "ext-memcached")]
-        {
-            if vm.extension_registry().find(b"memcached").is_some() {
-                "files user memcached "
-            } else {
-                "files user "
-            }
-        }
-        #[cfg(not(feature = "ext-memcached"))]
-        {
-            "files user "
-        }
-    };
+    let mut save_handlers = String::from("files user ");
+    if vm.extension_registry().find(b"memcached").is_some() {
+        save_handlers.push_str("memcached ");
+    }
+    if vm.extension_registry().find(b"redis").is_some() {
+        save_handlers.push_str("redis rediscluster ");
+    }
     section!(
         "session",
         [
             ["Session Support", "enabled"],
-            [
-                "Registered save handlers",
-                // both lists end in a space
-                save_handlers
-            ],
+            ["Registered save handlers", &save_handlers],
             [
                 "Registered serializer handlers",
                 "php_serialize php php_binary "
@@ -1776,6 +1765,35 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
             row(&["json support", "yes"]),
             row(&["msgpack support", "yes"]),
         ],
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+        "redis" => {
+            let serializers = [
+                "php",
+                "json",
+                #[cfg(feature = "ext-redis-igbinary")]
+                "igbinary",
+                #[cfg(feature = "ext-redis-msgpack")]
+                "msgpack",
+            ];
+            let mut rows = vec![
+                row(&["Redis Support", "enabled"]),
+                row(&["Redis Version", module.version()]),
+                row(&["Redis Sentinel Version", "1.0"]),
+                row(&["Available serializers", &serializers.join(", ")]),
+            ];
+            let compression: &[&str] = &[
+                #[cfg(feature = "ext-redis-lzf")]
+                "lzf",
+                #[cfg(feature = "ext-redis-zstd")]
+                "zstd",
+                #[cfg(feature = "ext-redis-lz4")]
+                "lz4",
+            ];
+            if !compression.is_empty() {
+                rows.push(row(&["Available compression", &compression.join(", ")]));
+            }
+            rows
+        }
         _ => vec![row(&["Version", module.version()])],
     };
     Section {

@@ -25,6 +25,12 @@ ext-yaml = ["php-engine/ext-yaml"]
 ext-ev = ["php-engine/ext-ev"]
 ext-parallel = ["php-engine/ext-parallel"]
 ext-memcached = ["php-engine/ext-memcached"]
+ext-redis = ["php-engine/ext-redis"]
+ext-redis-igbinary = ["php-engine/ext-redis-igbinary"]
+ext-redis-msgpack = ["php-engine/ext-redis-msgpack"]
+ext-redis-lzf = ["php-engine/ext-redis-lzf"]
+ext-redis-lz4 = ["php-engine/ext-redis-lz4"]
+ext-redis-zstd = ["php-engine/ext-redis-zstd"]
 default = [
     "ext-openssl",
     "ftp-tls",
