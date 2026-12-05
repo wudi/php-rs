@@ -100,8 +100,8 @@ cargo build --release --locked -p php-cli --features ext-ev
 ```
 
 Pass a comma-separated feature list to enable multiple modules in one build.
-See [Redis](redis.md) and [Memcached](memcached.md) for their build flags and
-connection examples.
+See [Redis](redis.md), [Memcached](memcached.md), and [IMAP](imap.md) for their
+build flags and connection examples.
 
 Embedded hosts can select built-in modules and register Rust extensions through
 `php_engine::extension`. The [extension architecture guide](extension-architecture.md)

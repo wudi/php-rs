@@ -1,0 +1,31 @@
+<?php
+// requires: imap
+var_dump(extension_loaded('imap'));
+var_dump(class_exists('IMAP\\Connection'));
+$rc = new ReflectionClass('IMAP\\Connection');
+var_dump($rc->isFinal());
+var_dump(ini_get('imap.enable_insecure_rsh'));
+var_dump(
+    NIL,
+    IMAP_OPENTIMEOUT,
+    IMAP_READTIMEOUT,
+    IMAP_WRITETIMEOUT,
+    IMAP_CLOSETIMEOUT,
+    OP_READONLY,
+    OP_HALFOPEN,
+    CL_EXPUNGE,
+    FT_UID,
+    FT_PEEK,
+    ST_UID,
+    CP_UID,
+    CP_MOVE,
+    SE_UID,
+    SA_ALL,
+    TYPETEXT,
+    TYPEMULTIPART,
+    ENCBASE64,
+    ENCQUOTEDPRINTABLE
+);
+var_dump(imap_errors());
+var_dump(imap_alerts());
+var_dump(imap_last_error());

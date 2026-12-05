@@ -104,3 +104,23 @@ phpredis built with both serializers enabled. Set
 case. With an isolated standalone Redis fixture, run
 `tests/cases/redis/binary_serializers.php` in `write` mode on one interpreter
 and `read` mode on the other to check interoperability.
+
+## IMAP scenarios
+
+Build php-rs with the optional IMAP module:
+
+    cargo build -p php-cli --release --locked --features ext-imap
+
+Run the offline and real-server cases with `tests/run.sh tests/cases/imap`
+against a reference PHP CLI with `ext-imap` enabled. Set these environment
+variables to run `tests/cases/imap/imap_real_server.php` against a live
+IMAP/POP3 server (for example, Dovecot or GreenMail in Docker):
+
+| Environment variable | Fixture |
+| --- | --- |
+| `PHP_RS_IMAP_HOST` | IMAP/POP3 server hostname or IP (e.g. `127.0.0.1`) |
+| `PHP_RS_IMAP_PORT` | Plain/STARTTLS IMAP port (default `143`) |
+| `PHP_RS_IMAP_TLS_PORT` | Optional IMAPS (implicit TLS) port (e.g. `993`) |
+| `PHP_RS_POP3_PORT` | Optional POP3 port (e.g. `110`) |
+| `PHP_RS_IMAP_USER` | Mailbox username |
+| `PHP_RS_IMAP_PASS` | Mailbox password |

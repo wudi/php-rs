@@ -31,6 +31,7 @@ ext-redis-msgpack = ["php-engine/ext-redis-msgpack"]
 ext-redis-lzf = ["php-engine/ext-redis-lzf"]
 ext-redis-lz4 = ["php-engine/ext-redis-lz4"]
 ext-redis-zstd = ["php-engine/ext-redis-zstd"]
+ext-imap = ["php-engine/ext-imap"]
 default = [
     "ext-openssl",
     "ftp-tls",

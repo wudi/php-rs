@@ -179,6 +179,8 @@ pub mod build_identity {
 pub mod declarations;
 #[cfg(all(unix, feature = "ext-ev"))]
 pub(crate) mod ev;
+#[cfg(all(not(target_os = "wasi"), feature = "ext-imap"))]
+mod imap;
 #[cfg(feature = "ext-memcached")]
 pub(crate) mod memcached;
 #[cfg(feature = "ext-parallel")]

@@ -1798,6 +1798,11 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
             }
             rows
         }
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-imap"))]
+        "imap" => vec![
+            row(&["IMAP c-Client Version", "2007f (pure-rust)"]),
+            row(&["SSL Support", "enabled"]),
+        ],
         _ => vec![row(&["Version", module.version()])],
     };
     Section {
