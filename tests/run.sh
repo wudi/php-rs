@@ -15,6 +15,11 @@ for e in ctype mbstring tokenizer iconv; do
 done
 REF_MODS="$("$REF" "${REF_ARGS[@]}" -m)"
 pass=0; fail=0; skip=0
+CASES=("$@")
+if [ "${#CASES[@]}" -eq 0 ]; then CASES=(tests/cases); fi
+for path in "${CASES[@]}"; do
+  [ -e "$path" ] || { echo "Test path missing: $path" >&2; exit 1; }
+done
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
 RESULTS="$(mktemp -d)" || exit 1
 trap 'rm -rf "$RESULTS"' EXIT
@@ -52,6 +57,6 @@ while IFS= read -r f; do
     echo "FAIL $f"
     fail=$((fail+1))
   fi
-done < <(find tests/cases -name '*.php' | sort)
+done < <(find "${CASES[@]}" -name '*.php' | sort)
 echo "passed $pass, failed $fail, skipped $skip"
 [ "$fail" -eq 0 ]

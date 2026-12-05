@@ -2230,7 +2230,14 @@ impl Vm<'_> {
         let (min_args, max_args) = if bundled {
             crate::builtins::zpp_arity(func, n).unwrap_or((required, nparams))
         } else {
-            (required, nparams)
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+            {
+                crate::builtins::redis_zpp_arity(self, func).unwrap_or((required, nparams))
+            }
+            #[cfg(not(all(not(target_os = "wasi"), feature = "ext-redis")))]
+            {
+                (required, nparams)
+            }
         };
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < min_args {
@@ -2272,7 +2279,11 @@ impl Vm<'_> {
         // beyond args.len() must be filled too (zend_vm callers of
         // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
         // as ER_EXISTS before). invoke/invokeArgs parse their own args.
-        let defaults_end = if own_zpp { n } else { nparams };
+        let defaults_end = if own_zpp || !bundled && min_args < required {
+            n
+        } else {
+            nparams
+        };
         for (i, p) in func.params.iter().enumerate().take(defaults_end).skip(n) {
             match &p.default {
                 // the `= UNKNOWN` cvalue sentinel is not a real default:
@@ -2405,7 +2416,11 @@ impl Vm<'_> {
             let over = if bundled {
                 crate::builtins::zpp_arg_override(func, i + 1, n)
             } else {
-                None
+                #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
+                let redis = crate::builtins::redis_zpp_arg_override(self, func, i + 1);
+                #[cfg(not(all(not(target_os = "wasi"), feature = "ext-redis")))]
+                let redis = None;
+                redis
             };
             let t = match (&over, &p.ty) {
                 (Some(o), _) => o,

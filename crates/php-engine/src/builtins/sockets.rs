@@ -39,7 +39,7 @@ const CRYPTO_IS_CLIENT: i64 = 1;
 /// Whether the transport is one of xp_ssl.c's: those set
 /// `enable_on_connect`, so the handshake runs as part of CONNECT/ACCEPT.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tls {
+pub(super) enum Tls {
     Plain,
     /// The transport is TLS; the bit is the protocol pin the transport name
     /// carries (`tlsv1.2://`), applied on top of the context's crypto_method.
@@ -637,7 +637,7 @@ type ConnectedSocket = (Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>);
     clippy::too_many_arguments,
     reason = "Keep the socket, endpoint and TLS verification parameters explicit"
 )]
-fn tls_connect(
+pub(super) fn tls_connect(
     vm: &mut Vm,
     sock: Sock,
     tls: Tls,

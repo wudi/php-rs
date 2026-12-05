@@ -10,6 +10,12 @@ ext-yaml = ["dep:libyaml-rs"]
 ext-ev = []
 ext-parallel = []
 ext-memcached = ["dep:fastlz-rs", "dep:flate2", "dep:rmp", "dep:socket2"]
+ext-redis = ["dep:crc", "dep:redis", "dep:socket2"]
+ext-redis-igbinary = ["ext-redis"]
+ext-redis-msgpack = ["ext-redis", "dep:rmp"]
+ext-redis-lzf = ["ext-redis", "dep:lzf"]
+ext-redis-lz4 = ["ext-redis", "dep:lz4"]
+ext-redis-zstd = ["ext-redis", "dep:zstd"]
 heap-accounting-shadow = []
 default = [
     "ext-openssl",
@@ -140,6 +146,11 @@ openssl-sys = { version = "0.9.117", optional = true }
 libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"], optional = true }
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
+crc = { version = "3", optional = true }
+redis = { version = "1.7", default-features = false, optional = true }
+lzf = { version = "1", optional = true }
+lz4 = { version = "1", optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 corosensei = "0.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
 

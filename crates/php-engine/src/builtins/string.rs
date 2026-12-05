@@ -1910,7 +1910,7 @@ pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, dept
 }
 
 /// `php_default_treat_data` for `PARSE_STRING`.
-fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
+pub(super) fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
     treat_data(vm, input, target, DataKind::String);
 }
 

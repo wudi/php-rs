@@ -527,7 +527,8 @@ fn host_byname(name: &[u8]) -> Option<Vec<u8>> {
     if he.is_null() {
         return None;
     }
-    let p = unsafe { *(*he).h_addr_list };
+    // Darwin's resolver can place the pointer array at an unaligned address.
+    let p = unsafe { (*he).h_addr_list.read_unaligned() };
     if p.is_null() {
         return None;
     }
@@ -568,7 +569,7 @@ fn gethostbynamel(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let mut a = ZArray::new();
     for i in 0.. {
-        let p = unsafe { *(*he).h_addr_list.add(i) };
+        let p = unsafe { (*he).h_addr_list.add(i).read_unaligned() };
         if p.is_null() {
             break;
         }
