@@ -6,6 +6,11 @@ on:
     branches: ['**']
     tags: ['v[0-9]*']
   workflow_dispatch:
+    inputs:
+      wasi_only:
+        description: Build and verify only the Wasmtime and browser packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,7 +55,7 @@ jobs:
 
   build:
     name: Build and test (${{ matrix.target }})
-    if: github.event_name != 'push' || github.ref_name == 'master' || github.ref_type == 'tag'
+    if: ${{ !inputs.wasi_only && (github.event_name != 'push' || github.ref_name == 'master' || github.ref_type == 'tag') }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
     env:
@@ -214,7 +219,7 @@ jobs:
       - run: python3 tests/bench/lsp_edit_correctness.py --require-clean --command 'target/release/php-ls --stdio'
 
   wasi:
-    name: Build and test WASI
+    name: Build and test Wasmtime and browser packages
     needs: prepare
     runs-on: ubuntu-24.04
     env:
@@ -257,13 +262,33 @@ jobs:
         env:
           RUSTFLAGS: -Dwarnings
         run: scripts/build_wasi.sh
-      - run: python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm
-
-      - name: Package the WASI release command
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+      - name: Package and verify the WASI archives
         run: |
-          bash .github/scripts/package-release.sh wasm32-wasip1 \
-            target/wasm32-wasip1/release php-rs-wasi.wasm
+          npm ci --prefix tests/wasi --ignore-scripts
+          bash .github/scripts/package-wasi.sh target/wasm32-wasip1/release/php-rs-wasi.wasm
+          (cd dist && sha256sum --check php-rs-wasm32-wasip1{,-browser}.tar.gz.sha256) | tee dist/wasi-test-results.txt
+          mkdir -p "$RUNNER_TEMP/wasi-verified/"{cli,browser}
+          tar -xzf dist/php-rs-wasm32-wasip1.tar.gz -C "$RUNNER_TEMP/wasi-verified/cli"
+          tar -xzf dist/php-rs-wasm32-wasip1-browser.tar.gz -C "$RUNNER_TEMP/wasi-verified/browser"
+          cmp "$RUNNER_TEMP/wasi-verified/"{cli,browser}/php-rs-wasi.wasm
+          printf '%s\n' 'The Wasmtime and browser packages contain identical WASM modules.' | tee -a dist/wasi-test-results.txt
+      - name: Compare the packaged command with reference PHP
+        run: |
+          docker build -t php-rs-linux-builder docker/linux-test
+          docker build -t php-rs-linux-ref -f docker/linux-test/reference.Dockerfile docker/linux-test
+          docker run --rm --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/wasi-verified/cli,dst=/wasi-package,readonly" \
+            --mount "type=bind,src=$(command -v wasmtime),dst=/usr/local/bin/wasmtime,readonly" \
+            --mount "type=bind,src=$(command -v node),dst=/usr/local/bin/node,readonly" \
+            -w /src php-rs-linux-ref bash -euc '
+              module=/wasi-package/php-rs-wasi.wasm
+              python3 tests/wasi/smoke.py "$module" --reference "$REF_PHP"
+              python3 tests/wasi/compat.py "$module" --reference "$REF_PHP"
+            ' 2>&1 | tee -a dist/wasi-test-results.txt
+      - name: Test the packaged browser API
+        run: |
+          tests/wasi/node_modules/.bin/playwright install --with-deps --only-shell chromium firefox webkit
+          node tests/wasi/browser.mjs "$RUNNER_TEMP/wasi-verified/browser" 2>&1 | tee -a dist/wasi-test-results.txt
 
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -295,7 +320,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu wasm32-wasip1; do
+          for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu wasm32-wasip1 wasm32-wasip1-browser; do
             sha256sum --check "php-rs-$target.tar.gz.sha256"
           done
           release_flags=(--verify-tag --generate-notes)
