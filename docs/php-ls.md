@@ -32,19 +32,24 @@ except framed LSP messages.
 
 ### Neovim
 
+For Neovim 0.11 and newer, register the server with the built-in LSP
+configuration API:
+
 ```lua
-vim.lsp.start({
-  name = 'php-ls',
-  cmd = { '/path/to/rust-php/target/release/php-ls', '--stdio' },
-  root_dir = vim.fs.root(0, { 'composer.json', '.git' }),
+vim.lsp.config('php_ls', {
+  cmd = { '/path/to/php-rs/target/release/php-ls', '--stdio' },
+  filetypes = { 'php' },
+  root_markers = { 'composer.json', '.git' },
   init_options = {
     indexVendor = true,
     inlayHints = { parameterNames = true, returnTypes = false },
   },
 })
+vim.lsp.enable('php_ls')
 ```
 
-With `nvim-lspconfig`, register it as a custom server:
+With older Neovim versions and `nvim-lspconfig`, register it as a custom
+server:
 
 ```lua
 require('lspconfig.configs').php_ls = {
@@ -57,11 +62,65 @@ require('lspconfig.configs').php_ls = {
 require('lspconfig').php_ls.setup({})
 ```
 
-### VS Code
+### VS Code and Cursor
 
-Any generic LSP client can launch it. With `vscode-languageclient`, use
-`/path/to/rust-php/target/release/php-ls` as the server command, `--stdio` as
-its argument, and register a document selector for `php`.
+The repository includes a production-ready VS Code client in
+`tools/php-ls-vscode`. It supports VS Code and Cursor, starts the server over
+stdio, persists the workspace index, forwards configuration changes, and
+provides status, restart, output, cache, and Code Lens commands. VS Code does
+not start arbitrary LSP servers from `settings.json` alone, so install this
+client instead of adding a generic LSP setting.
+
+Build the server and package the client from the repository root:
+
+```bash
+cargo build --release --locked -p php-ls
+cd tools/php-ls-vscode
+npm install
+npm run vscode:prepublish
+npx @vscode/vsce package --allow-missing-repository \
+  --out php-rs-language-server.vsix
+cd ../..
+```
+
+Install the generated `.vsix` from the Extensions view, or use the matching
+editor CLI:
+
+```bash
+code --install-extension tools/php-ls-vscode/php-rs-language-server.vsix --force
+cursor --install-extension tools/php-ls-vscode/php-rs-language-server.vsix --force
+```
+
+The client resolves `php-ls` in this order:
+
+1. `phpLs.serverPath`, if configured;
+2. `target/release/php-ls` under the first workspace folder;
+3. `php-ls` on `PATH`.
+
+The workspace setting is portable and works for a checkout at any path:
+
+```json
+{
+  "phpLs.serverPath": "${workspaceFolder}/target/release/php-ls"
+}
+```
+
+The client appends `--stdio` automatically when using stdio transport. Do not
+add `--stdio` to `phpLs.serverPath`; doing so would pass the flag twice and
+make `php-ls` exit with an argument error. If the executable is missing, the
+client offers a **Download php-ls** button linking to
+<https://github.com/wudi/php-rs>, and an **Open Settings** button for changing
+the path.
+
+Available commands include:
+
+- `php-rs: Restart Server`
+- `php-rs: Show Server Output`
+- `php-rs: Clear Index Cache`
+
+Set `phpLs.codeLens` to `true` to enable reference, implementation, override,
+and trait-user Code Lens. The client registers the command adapter required by
+`initializationOptions.codeLensCommand`.
 
 ## Features
 
@@ -276,12 +335,24 @@ defaults.
 | `formattingEmbedded` | `false` | format static HTML tag spacing, CSS and JavaScript in PHP templates |
 | `diagnostics.*` | all `false` | semantic diagnostics (table above) |
 | `inlayHints.parameterNames` | `true` | parameter-name hints at call sites |
+| `inlayHints.closureParameterTypes` | `true` | inferred parameter types for closures and arrow functions |
 | `inlayHints.returnTypes` | `false` | return-type hints on declarations |
 | `builtins` | `true` | offer builtin functions, classes and constants |
+| `documentRoot` | workspace root | base path for document links |
+| `codeLensCommand` | unset | client command receiving Code Lens locations |
 
 Changing an index-affecting setting (`exclude`, `extensions`, `indexVendor`,
 `maxIndexFiles`, `maxFileSize`, `shortOpenTag`) rescans the roots. A change to
 `shortOpenTag` also re-analyzes open documents.
+
+`storagePath` is an initialization-only option. When it is an absolute path,
+the server stores its prepared workspace index below `storagePath/php-ls-index`
+and reuses it after a restart. Clients should put this directory in their
+workspace storage area rather than in the source tree.
+
+The bundled VS Code/Cursor client exposes server settings under `phpLs.*`.
+`phpLs.serverPath` selects the executable and is client-only; it is not sent to
+the server. The remaining `phpLs.*` settings map to the server settings above.
 
 ## Workspace indexing
 

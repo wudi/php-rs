@@ -1,0 +1,8 @@
+src/**
+test/**
+esbuild.js
+node_modules/**
+.gitignore
+*.vsix
+package-lock.json
+dist/**/*.map
