@@ -24,3 +24,5 @@
 - **Composer** and the bundled SPDX library include their
   [Composer license](crates/php-cli/src/composer/runtime/LICENSE) and
   [SPDX library license](crates/php-cli/src/composer/runtime/spdx/LICENSE).
+- **@bjorn3/browser_wasi_shim** provides the browser WASI host. The browser
+  archive includes its MIT and Apache 2.0 licenses under `wasi-shim/`.

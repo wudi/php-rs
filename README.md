@@ -74,7 +74,8 @@ default-feature builds with native library shims.
 
 Build the WebAssembly command with [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases)
 and run it with [Wasmtime](https://docs.wasmtime.dev/cli-install.html).
-The smoke tests use WASI SDK 27, Wasmtime 39, and Node.js 24 or later for raw argument tests.
+CI builds with WASI SDK 27 and tests with Wasmtime 39.0.1. The raw argument
+tests use Node.js 24.
 
 ```sh
 rustup target add wasm32-wasip1
@@ -98,17 +99,44 @@ calls can delay timeout reporting until the VM resumes.
 python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm
 ```
 
-After building the WASI command, install the browser WASI shim and serve the
-workspace from its root.
+#### Browser
 
-```sh
-npm install --prefix target/wasi-browser --no-save --no-package-lock @bjorn3/browser_wasi_shim@0.4.2
-python3 -m http.server --bind 127.0.0.1 8000
+Unpack `php-rs-wasm32-wasip1-browser.tar.gz` and serve it over HTTP(S) on
+the same origin as the page that imports it. Keep the packaged files together.
+Open `index.html` for an example, or import the API from your own page.
+
+```js
+import { runPhp } from "./php-rs.mjs";
+
+const { exitCode, stdout, stderr } = await runPhp({
+  args: ["app/main.php", "hello"],
+  files: {
+    "app/main.php": "<?php require __DIR__ . '/lib.php'; echo greet($argv[1]);",
+    "app/lib.php": '<?php function greet($name) { return strtoupper($name); }',
+  },
+});
+
+console.log(exitCode, new TextDecoder().decode(stdout), new TextDecoder().decode(stderr));
 ```
 
-Open [the browser smoke test](http://127.0.0.1:8000/tests/wasi/browser.html).
-It runs two checks on load and lets you run your own PHP source, with the
-exit code and both output streams displayed in the page.
+Omit `args` to execute PHP source supplied as `stdin`, or pass
+`args: ["-r", code]` to supply inline code without PHP tags. `stdin` and file
+contents accept strings (encoded as UTF-8) or `Uint8Array`. `stdout` and
+`stderr` are separate `Uint8Array` results. File paths use slash-separated
+relative names. Each call has its own writable in-memory directory; writes
+are discarded when the call ends. A PHP error can return a nonzero
+`exitCode`. The Promise rejects on initialization failure, WASM traps or a
+Worker timeout. Set `timeoutMs` to change the default 15-second limit.
+
+The browser package uses the same WASM module and extension set as the
+Wasmtime package. CI tests Chromium, Firefox, and WebKit and records the
+versions in `wasi-test-results.txt`. To assemble the packages locally after
+building the command:
+
+```sh
+npm ci --prefix tests/wasi --ignore-scripts
+bash .github/scripts/package-wasi.sh target/wasm32-wasip1/release/php-rs-wasi.wasm
+```
 
 ### Build outputs
 
@@ -120,7 +148,7 @@ for editor setup.
 ### GitHub Actions releases
 
 The [CI workflow](.github/workflows/ci.yml) checks formatting once and runs the
-`php-ls` protocol tests and WASI smoke tests in separate jobs. Pull requests,
+`php-ls` protocol tests and WASI package tests in separate jobs. Pull requests,
 pushes to `master`, version tags such as `v0.1.0-exp.1`, and manual runs also
 check Clippy in all three feature configurations, build the native release
 with warnings denied, and run lexer, parser, and CLI HTTP server tests on
@@ -132,15 +160,18 @@ separately for its target and toolchain. Native builds also key their cache on
 native build dependencies.
 
 Run the workflow manually to download the release packages as Actions artifacts.
-Push a version tag to publish the three native archives and
-`php-rs-wasm32-wasip1.tar.gz` to GitHub Releases. Tags with a prerelease suffix,
+Select `wasi_only` to build just the two WASI archives and their test results.
+Push a version tag to publish the three native archives and both WASI archives
+to GitHub Releases. Tags with a prerelease suffix,
 such as `v0.1.0-exp.1`, publish as GitHub prereleases. Each archive has a SHA-256
 checksum and includes the license notices. Native archives contain `php-rs`
-and `php-fpm`. The WASI archive contains `php-rs-wasi.wasm`, tested with
-Wasmtime. The native builds enable all php-cli Cargo features. Apple Silicon builds link
+and `php-fpm`. `php-rs-wasm32-wasip1.tar.gz` contains the Wasmtime command.
+`php-rs-wasm32-wasip1-browser.tar.gz` contains the browser API and example.
+CI verifies the archives and tests the extracted packages before publishing.
+The native builds enable all php-cli Cargo features. Apple Silicon builds link
 to the Homebrew libraries above; Linux builds use the Ubuntu 26.04 release
-toolchain with real native libraries. The WASI artifact stays a separate reduced
-command and is not a WordPress or Laravel server. Linux Clippy runs in the
+toolchain with real native libraries. WASI packages have the reduced extension
+set described above. Linux Clippy runs in the
 [Linux test container](docs/linux-testing.md), whose stubs are not shipped.
 
 Version tags also publish a Linux ARM64 and x86_64 image to GitHub Container
