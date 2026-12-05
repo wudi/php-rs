@@ -185,6 +185,11 @@ pub(crate) mod memcached;
 pub(crate) mod parallel;
 #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
 mod redis;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(feature = "ext-sqlsrv", feature = "ext-pdo-sqlsrv")
+))]
+pub mod sqlsrv;
 #[cfg(feature = "ext-tidy")]
 pub mod tidy;
 pub mod timelib_ffi;
@@ -455,6 +460,8 @@ pub struct ExtState {
     pub ldap: ldap::LdapState,
     #[cfg(feature = "ext-snmp")]
     pub snmp: snmp::SnmpState,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+    pub(crate) sqlsrv: sqlsrv::SqlsrvRequestState,
 }
 
 impl Default for ExtState {
@@ -578,6 +585,8 @@ impl Default for ExtState {
             ldap: ldap::LdapState::default(),
             #[cfg(feature = "ext-snmp")]
             snmp: snmp::SnmpState::default(),
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+            sqlsrv: sqlsrv::SqlsrvRequestState::default(),
         }
     }
 }

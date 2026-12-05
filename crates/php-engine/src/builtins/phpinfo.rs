@@ -1747,6 +1747,18 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
             row(&["Module Version", module.version()]),
             row(&["LibYAML Version", "0.2.5"]),
         ],
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+        "sqlsrv" => vec![
+            row(&["sqlsrv support", "enabled"]),
+            row(&["ExtensionVer", module.version()]),
+            row(&["Backend", "pure-rust TDS (tiberius)"]),
+        ],
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
+        "pdo_sqlsrv" => vec![
+            row(&["pdo_sqlsrv support", "enabled"]),
+            row(&["ExtensionVer", module.version()]),
+            row(&["Backend", "pure-rust TDS (tiberius)"]),
+        ],
         #[cfg(all(unix, feature = "ext-ev"))]
         "ev" => vec![
             row(&["Ev support", "enabled"]),

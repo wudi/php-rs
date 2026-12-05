@@ -2092,6 +2092,12 @@ pub enum ResourceKind {
     /// zip_read()'s handle ("Zip Entry")
     #[cfg(feature = "ext-zip")]
     ZipEntry(Box<crate::builtins::zip::ZipEntry>),
+    /// sqlsrv_connect()'s handle ("SQLSRV Connection")
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+    SqlsrvConnection(Rc<RefCell<crate::builtins::sqlsrv::api::SqlsrvConnectionHandle>>),
+    /// sqlsrv_query()/sqlsrv_prepare()'s handle ("SQLSRV Statement")
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+    SqlsrvStatement(Rc<RefCell<crate::builtins::sqlsrv::api::SqlsrvStatementHandle>>),
     Closed,
 }
 
@@ -2274,6 +2280,10 @@ impl Resource {
             ResourceKind::ZipDir(_) => "Zip Directory",
             #[cfg(feature = "ext-zip")]
             ResourceKind::ZipEntry(_) => "Zip Entry",
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+            ResourceKind::SqlsrvConnection(_) => "SQLSRV Connection",
+            #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+            ResourceKind::SqlsrvStatement(_) => "SQLSRV Statement",
             ResourceKind::Closed => "Unknown",
         }
     }

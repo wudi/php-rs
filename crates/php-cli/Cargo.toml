@@ -31,6 +31,8 @@ ext-redis-msgpack = ["php-engine/ext-redis-msgpack"]
 ext-redis-lzf = ["php-engine/ext-redis-lzf"]
 ext-redis-lz4 = ["php-engine/ext-redis-lz4"]
 ext-redis-zstd = ["php-engine/ext-redis-zstd"]
+ext-sqlsrv = ["php-engine/ext-sqlsrv"]
+ext-pdo-sqlsrv = ["php-engine/ext-pdo-sqlsrv"]
 default = [
     "ext-openssl",
     "ftp-tls",

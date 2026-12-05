@@ -595,6 +595,10 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             super::pdo::constant_module(constant.name.as_bytes())
                 .is_none_or(|module| vm.extension_registry().builtin_enabled(module.as_bytes()))
         });
+        #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
+        if vm.extension_registry().find(b"pdo_sqlsrv").is_some() {
+            super::sqlsrv::pdo_driver::append_pdo_constants(&mut d.consts);
+        }
     }
     resolve_cvalues(&mut d);
     let builtin = find_builtin(lc);

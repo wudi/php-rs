@@ -525,6 +525,10 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     super::redis::MSGPACK,
     #[cfg(all(not(target_os = "wasi"), feature = "ext-redis"))]
     super::redis::DEFINITION,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+    super::sqlsrv::SQLSRV_DEFINITION,
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-pdo-sqlsrv"))]
+    super::sqlsrv::PDO_SQLSRV_DEFINITION,
 ];
 
 /// Names in module registry order, also used by Composer's platform inventory.
