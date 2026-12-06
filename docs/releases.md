@@ -55,7 +55,7 @@ Set `IMAGE` to the image with your chosen release tag. The default entry point
 is `php-rs`, with `/app` as its working directory.
 
 ```sh
-IMAGE=ghcr.io/wudi/php-rs:v0.1.0-exp.2
+IMAGE=ghcr.io/wudi/php-rs:v0.1.0-exp.3
 docker run --rm "$IMAGE" -r 'echo "hello", PHP_EOL;'
 docker run --rm -v "$PWD:/app" "$IMAGE" script.php
 docker run --rm --entrypoint php-fpm "$IMAGE" -v
@@ -73,7 +73,7 @@ for the two WASI archives and their test results.
 
 The [release workflow](../.github/workflows/ci.yml) publishes the archives and
 checksums to GitHub Releases and the container to GHCR on version tag pushes.
-Tags with a prerelease suffix, such as `v0.1.0-exp.2`, publish as prereleases.
+Tags with a prerelease suffix, such as `v0.1.0-exp.3`, publish as prereleases.
 CI checks archive checksums, compares the extracted WASI packages, and tests the
 extracted Wasmtime command and browser API before publishing.
 

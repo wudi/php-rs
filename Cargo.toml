@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/php-lexer", "crates/php-ast", "crates/php-parser", "crates/php-cli", "crates/php-engine", "crates/php-ls", "crates/php-runtime", "crates/php-wasi"]
 
 [workspace.package]
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 edition = "2024"
 license = "MIT"
 

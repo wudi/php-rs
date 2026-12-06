@@ -2125,14 +2125,14 @@ dependencies = [
 
 [[package]]
 name = "php-ast"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "php-cli"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "php-engine"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "allthehashes",
  "base64 0.23.1",
@@ -2235,11 +2235,11 @@ dependencies = [
 
 [[package]]
 name = "php-lexer"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 
 [[package]]
 name = "php-ls"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "bincode",
  "clap",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "php-parser"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "cfgrammar",
  "lrlex",
@@ -2279,14 +2279,14 @@ dependencies = [
 
 [[package]]
 name = "php-rs-wasi"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "php-engine",
 ]
 
 [[package]]
 name = "php-runtime"
-version = "0.1.0-exp.2"
+version = "0.1.0-exp.3"
 dependencies = [
  "php-engine",
 ]
