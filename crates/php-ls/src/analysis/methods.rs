@@ -12,6 +12,32 @@ pub(crate) enum MethodDeclaration<'a> {
     Builtin(&'static BuiltinMember),
 }
 
+/// Whether this spelling can capture a static method in the supplied scope.
+pub(super) fn static_callable(
+    index: &WorkspaceIndex,
+    class: &str,
+    name: &str,
+    scope: Option<&str>,
+) -> bool {
+    let MethodLookup::Found(owner, method, binding) = lookup(index, class, name) else {
+        return false;
+    };
+    if !method.is_static() || abstract_method(&method) {
+        return false;
+    }
+    let owner = binding.composed_in.as_deref().unwrap_or(&owner);
+    match binding.visibility.unwrap_or_else(|| method.visibility()) {
+        MemberVisibility::Public => true,
+        MemberVisibility::Protected => scope.is_some_and(|scope| {
+            super::types::class_is_a(index, scope, owner)
+                || super::types::class_is_a(index, owner, scope)
+        }),
+        MemberVisibility::Private => {
+            scope.is_some_and(|scope| index.canonical_class(scope).eq_ignore_ascii_case(owner))
+        }
+    }
+}
+
 impl MethodDeclaration<'_> {
     pub(crate) fn name(&self) -> &str {
         match self {
@@ -56,6 +82,13 @@ impl MethodDeclaration<'_> {
                 .any(|word| word == "static"),
         }
     }
+
+    pub(crate) fn is_final(&self) -> bool {
+        self.detail()
+            .split_whitespace()
+            .take_while(|word| *word != "function")
+            .any(|word| word == "final")
+    }
 }
 
 fn direct_method<'a>(index: &'a WorkspaceIndex, owner: &str, name: &str) -> MethodLookup<'a> {
@@ -70,7 +103,9 @@ fn direct_method<'a>(index: &'a WorkspaceIndex, owner: &str, name: &str) -> Meth
             MethodBinding::default(),
         );
     }
-    builtins::class(owner)
+    index
+        .builtins
+        .class(owner)
         .and_then(|class| builtins::member(class, builtins::MemberKind::Method, name))
         .map_or(MethodLookup::Missing, |member| {
             MethodLookup::Found(
@@ -230,7 +265,10 @@ pub(crate) fn concrete_method(
         && !index
             .class_entries(owner)
             .any(|(file, ordinal)| file.decls[ordinal].kind == super::DeclKind::Interface)
-        && !builtins::class(owner).is_some_and(|class| class.kind == "interface")
+        && !index
+            .builtins
+            .class(owner)
+            .is_some_and(|class| class.kind == "interface")
 }
 
 pub(crate) fn composed_trait_method<'a>(
@@ -369,7 +407,7 @@ pub(crate) fn method_detail(
     written: &str,
     visibility: Option<MemberVisibility>,
 ) -> String {
-    let mut detail = decl.detail.clone();
+    let mut detail = decl.detail.to_string();
     if !written.eq_ignore_ascii_case(&decl.name)
         && let Some((prefix, _)) = detail.split_once('(')
         && let Some(start) = prefix.rfind(&decl.name)

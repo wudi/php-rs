@@ -18,8 +18,10 @@ use lsp_types::{
 };
 use php_ast::Span;
 
-use crate::analysis::builtins;
-use crate::analysis::index::{DeclLocation, FileIndex, ReferenceKind, ReferenceRanges};
+use crate::analysis::index::{
+    CallReceiver, DeclLocation, FileIndex, IndexedCall, IndexedCallId, ReferenceKind,
+    ReferenceRanges,
+};
 use crate::analysis::resolve::{self, NsContext};
 use crate::analysis::types;
 use crate::analysis::{
@@ -28,7 +30,6 @@ use crate::analysis::{
 };
 use crate::features::{cancelled, null, ok, params, util};
 use crate::server::Server;
-use crate::uri;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     match request.method.as_str() {
@@ -37,7 +38,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
                 return Some(null(request));
             };
             let position = &params.text_document_position;
-            let Some(path) = uri::to_path(&position.text_document.uri) else {
+            let Some(path) = server.path_for(&position.text_document.uri) else {
                 return Some(null(request));
             };
             let target = if let Some(document) = server.documents.get(&path) {
@@ -79,7 +80,7 @@ pub(crate) fn cursor(
     server: &Server,
     position: &lsp_types::TextDocumentPositionParams,
 ) -> Option<(PathBuf, usize)> {
-    let path = uri::to_path(&position.text_document.uri)?;
+    let path = server.path_for(&position.text_document.uri)?;
     let document = server.documents.get(&path)?;
     Some((path, document.offset(position.position)))
 }
@@ -449,21 +450,10 @@ pub(crate) fn closed_local_response(
             let include_declaration = params::<ReferenceParams>(request)?
                 .context
                 .include_declaration;
-            let declaration = local.declaration_index();
-            let mut ranges: Vec<_> = local
-                .occurrences()
-                .filter(|(index, _)| include_declaration || Some(*index) != declaration)
-                .map(|(_, var)| snapshot.range(var.span))
-                .collect();
-            ranges.sort_unstable_by_key(range_key);
-            ranges.dedup();
-            Some(ok(
-                request,
-                ranges
-                    .into_iter()
-                    .map(|range| Location::new(uri.clone(), range))
-                    .collect::<Vec<_>>(),
-            ))
+            let hits = local_references(server, path, &local, include_declaration, |span| {
+                snapshot.range(span)
+            });
+            Some(ok(request, locations(server, &hits)))
         }
         r::GotoDefinition::METHOD | r::GotoDeclaration::METHOD => {
             let var = local.analysis.vars.get(local.declaration_index()?)?;
@@ -474,6 +464,31 @@ pub(crate) fn closed_local_response(
         }
         _ => None,
     }
+}
+
+pub(super) fn local_references(
+    server: &Server,
+    path: &Path,
+    local: &LocalBinding<'_>,
+    include_declaration: bool,
+    range: impl Fn(Span) -> Range,
+) -> Vec<Hit> {
+    let declaration = local.declaration_index();
+    let mut hits: Vec<_> = local
+        .occurrences()
+        .filter(|(index, _)| include_declaration || Some(*index) != declaration)
+        .map(|(index, var)| Hit {
+            path: path.to_owned(),
+            span: var.span,
+            range: Some(range(var.span)),
+            write: var.write,
+            declaration: Some(index) == declaration,
+        })
+        .collect();
+    hits.extend(super::rename::parameter_call_references(
+        server, path, local, false, range,
+    ));
+    hits
 }
 
 /// `$this` and superglobals are not renameable and have no declaration.
@@ -661,8 +676,8 @@ pub(super) fn receiver_type(
     let class = match receiver {
         Receiver::This | Receiver::SelfType => enclosing_class.map(str::to_owned),
         Receiver::Parent => server.index.class_parent(enclosing_class?),
-        Receiver::Class(class) | Receiver::New(class) => Some(class.clone()),
-        Receiver::Value(ty) => return Some(types::resolve_value(&server.index, ty)),
+        Receiver::Class(class) | Receiver::New(class) => Some(class.to_string()),
+        Receiver::Value(ty) => return Some(types::resolve_value(&server.index, &ty.as_type())),
         Receiver::Unknown => None,
     }?;
     Some(TypeRef::Class(class))
@@ -675,13 +690,170 @@ pub(crate) fn find(
     include_declaration: bool,
     include_vendor: bool,
 ) -> Vec<Hit> {
-    find_occurrences(
+    let mut hits = find_occurrences(
         server,
         target,
         &HashSet::new(),
         include_declaration,
         include_vendor,
-    )
+    );
+    if let Target::Variable {
+        path,
+        binding,
+        name,
+    } = target
+        && let Some(analysis) = server.analyses.get(path)
+        && let Some((_, origin)) = binding_occurrences(analysis, *binding, name).next()
+    {
+        hits.extend(super::rename::parameter_call_references(
+            server,
+            path,
+            &LocalBinding {
+                analysis,
+                origin,
+                scope: *binding,
+            },
+            include_vendor,
+            |span| server.range(path, span.start, span.end),
+        ));
+    }
+    let location = match target {
+        Target::Function(name) => types::selected_function(&server.index, &[name]),
+        Target::Member {
+            location,
+            kind: MemberKind::Method,
+        } => Some(location.clone()),
+        _ => None,
+    };
+    if let Some(location) = location {
+        for (file, call) in deferred_calls_to(server, &location) {
+            if !include_vendor && file.vendor {
+                continue;
+            }
+            hits.push(Hit {
+                path: file.path.clone(),
+                span: call.span,
+                range: call.range,
+                write: false,
+                declaration: false,
+            });
+        }
+    }
+    hits
+}
+
+pub(crate) struct DeferredCallIndex {
+    epoch: u64,
+    callers: HashMap<DeclLocation, Vec<IndexedCallId>>,
+}
+
+pub(super) fn deferred_calls_to<'a>(
+    server: &'a Server,
+    location: &DeclLocation,
+) -> Vec<(&'a FileIndex, IndexedCall<'a>)> {
+    let epoch = server.index.epoch();
+    if server
+        .deferred_call_index
+        .borrow()
+        .as_ref()
+        .is_none_or(|index| index.epoch != epoch)
+    {
+        let mut callers: HashMap<_, Vec<_>> = HashMap::new();
+        for (ordinal, id) in server.index.deferred_call_ids().enumerate() {
+            if ordinal % 64 == 0 {
+                server.check_cancelled();
+                if server.is_cancelled() {
+                    return Vec::new();
+                }
+            }
+            if let Some((_, call)) = server.index.call_by_id(id)
+                && let CallReceiver::DeferredCallable(target) = call.receiver
+            {
+                for destination in indexed_callable_declarations(server, target, false) {
+                    callers.entry(destination).or_default().push(id);
+                }
+            }
+        }
+        server
+            .deferred_call_index
+            .replace(Some(DeferredCallIndex { epoch, callers }));
+    }
+    let index = server.deferred_call_index.borrow();
+    let mut calls = Vec::new();
+    // The reverse index is derived from the snapshot. Only its candidates
+    // need to recheck disk files, including the dependencies of the factory.
+    for (ordinal, &id) in index
+        .as_ref()
+        .and_then(|index| index.callers.get(location))
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if ordinal % 64 == 0 {
+            server.check_cancelled();
+            if server.is_cancelled() {
+                break;
+            }
+        }
+        if let Some((file, call)) = server.index.call_by_id(id)
+            && file.is_current()
+            && let CallReceiver::DeferredCallable(target) = call.receiver
+            && callable_declarations(server, target).contains(location)
+        {
+            calls.push((file, call));
+        }
+    }
+    calls
+}
+
+/// Project declarations selected by an indirect call in the current index.
+pub(super) fn callable_declarations(
+    server: &Server,
+    target: &types::CallbackResult,
+) -> Vec<DeclLocation> {
+    indexed_callable_declarations(server, target, true)
+}
+
+fn indexed_callable_declarations(
+    server: &Server,
+    target: &types::CallbackResult,
+    verify_disk: bool,
+) -> Vec<DeclLocation> {
+    let mut locations = Vec::new();
+    let resolved = if verify_disk {
+        target.resolve_current_call_target(&server.index)
+    } else {
+        target.resolve_call_target(&server.index)
+    };
+    let Some(resolved) = resolved else {
+        return locations;
+    };
+    resolved.visit_call_targets(&mut |target| {
+        let location = match target {
+            types::CallbackResult::FunctionCallable { candidates, .. } => {
+                types::selected_function(&server.index, candidates)
+            }
+            types::CallbackResult::MethodCallable { receiver, name, .. } => {
+                let receiver = types::resolve_value(&server.index, receiver);
+                match member_on_receiver(server, &receiver, MemberKind::Method, name) {
+                    Some(Target::Member { location, .. }) => Some(location),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(location) = location
+            && (!verify_disk
+                || server
+                    .index
+                    .file_for(&location)
+                    .is_some_and(FileIndex::is_current))
+            && !locations.contains(&location)
+        {
+            locations.push(location);
+        }
+    });
+    locations
 }
 
 /// Collect references to a method and its same-name overrides in one pass.
@@ -929,8 +1101,8 @@ fn selected_name(server: &Server, context: &NsContext, reference: &NameRef) -> O
     let known = |name: &str| {
         server.index.has_named_declaration(kind, name)
             || match kind {
-                RefKind::Function => builtins::function(name).is_some(),
-                RefKind::Const => builtins::constant(name).is_some(),
+                RefKind::Function => server.index.builtins.function(name).is_some(),
+                RefKind::Const => server.index.builtins.constant(name).is_some(),
                 RefKind::Class => false,
             }
     };
@@ -955,9 +1127,10 @@ fn name_matches(server: &Server, file: &FileData, reference: &NameRef, target: &
             .eq_ignore_ascii_case(fqn),
         (Target::Function(fqn), RefKind::Function) => selected_name(server, context, reference)
             .is_some_and(|candidate| candidate.eq_ignore_ascii_case(fqn)),
-        (Target::Const(fqn), RefKind::Const) => {
-            selected_name(server, context, reference).is_some_and(|candidate| candidate == *fqn)
-        }
+        (Target::Const(fqn), RefKind::Const) => selected_name(server, context, reference)
+            .is_some_and(|candidate| {
+                resolve::constant_key(&candidate) == resolve::constant_key(fqn)
+            }),
         _ => false,
     }
 }
@@ -1060,7 +1233,7 @@ pub(crate) fn locations(server: &Server, hits: &[Hit]) -> Vec<Location> {
     let mut locations = Vec::new();
     for group in hits.chunk_by(|a, b| a.path == b.path) {
         let path = &group[0].path;
-        let Some(uri) = uri::from_path(path) else {
+        let Some(uri) = server.uri_for(path) else {
             continue;
         };
         let mut source = None;

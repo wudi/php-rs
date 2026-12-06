@@ -21,19 +21,22 @@ use lsp_types::{
     UnchangedDocumentDiagnosticReport, request as r,
 };
 
-use crate::analysis::builtins;
+use crate::analysis::callables::{
+    ArgumentBindings, FactoryLeaf, ParamSig, Signature, builtin_member_signature,
+    callable_signature, declaration_signature, function_signature, project_signature,
+    resolved_method, walk_factory_result,
+};
 use crate::analysis::index::IndexedVariableDiagnostics;
-use crate::analysis::resolve::{NsContext, UnboundVariableReads, first_variable_write, name_text};
+use crate::analysis::resolve::{UnboundVariableReads, first_variable_write, name_text};
 use crate::analysis::types::{self, TypeRef};
 use crate::analysis::{
     CallArg, CallSite, CallTarget, DeclKind, FileAnalysis, IndexedRecords, MemberKind, MemberRef,
-    MemberVisibility, ObjectBinding, Receiver, RefKind,
+    MemberVisibility, ObjectBinding, Receiver, RefKind, VersionDiagnostic,
 };
 use crate::features::references;
 use crate::features::util::MemberTarget;
 use crate::features::{ok, params, util};
 use crate::server::Server;
-use crate::uri;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     match request.method.as_str() {
@@ -41,7 +44,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let params = params::<DocumentDiagnosticParams>(request);
             let items = params
                 .as_ref()
-                .and_then(|params| uri::to_path(&params.text_document.uri))
+                .and_then(|params| server.path_for(&params.text_document.uri))
                 .map(|path| document_diagnostics(server, &path))
                 .unwrap_or_default();
             let previous = params.and_then(|params| params.previous_result_id);
@@ -100,12 +103,22 @@ fn diagnostics_for_document(
     let Some(file) = server.index.file(path) else {
         return Vec::new();
     };
-    if let Some((range, message)) = file.syntax_diagnostic.as_deref() {
-        return vec![syntax_diagnostic(*range, message)];
+    let version_diagnostics = file
+        .version_diagnostics
+        .iter()
+        .cloned()
+        .map(version_diagnostic);
+    if !file.syntax_diagnostics.is_empty() {
+        return file
+            .syntax_diagnostics
+            .iter()
+            .map(|(range, message)| syntax_diagnostic(*range, message))
+            .chain(version_diagnostics)
+            .collect();
     }
     if !needs_closed_snapshot(server, file, reuse_indexed_variables) {
         let reference_range = |index, _| file.reference_ranges.get(index);
-        let mut diagnostics = Vec::new();
+        let mut diagnostics: Vec<_> = version_diagnostics.collect();
         if server.config.diagnostics.undefined_class {
             undefined_names(
                 server,
@@ -151,7 +164,7 @@ fn diagnostics_for_document(
     ClosedSnapshot::read(
         path,
         server.config.max_file_size,
-        server.config.short_open_tag,
+        (&server.config).into(),
         server.config.diagnostics.return_types || server.config.diagnostics.unreachable_code,
     )
     .map_or_else(Vec::new, |snapshot| snapshot.diagnostics(server))
@@ -162,7 +175,7 @@ fn needs_closed_snapshot(
     file: &crate::analysis::index::FileIndex,
     reuse_indexed_variables: bool,
 ) -> bool {
-    if file.syntax_diagnostic.is_some() {
+    if !file.syntax_diagnostics.is_empty() {
         return false;
     }
     let settings = &server.config.diagnostics;
@@ -209,7 +222,7 @@ fn undefined_names(
                 }
                 let fqn = context.class_name(name);
                 if server.index.class_entries(&fqn).next().is_some()
-                    || builtins::class(&fqn).is_some()
+                    || server.index.builtins.class(&fqn).is_some()
                 {
                     continue;
                 }
@@ -219,7 +232,7 @@ fn undefined_names(
                 if reference.is_import
                     || context.function_candidates(name).iter().any(|fqn| {
                         server.index.has_named_declaration(RefKind::Function, fqn)
-                            || builtins::function(fqn).is_some()
+                            || server.index.builtins.function(fqn).is_some()
                     })
                 {
                     continue;
@@ -232,7 +245,7 @@ fn undefined_names(
                     "true" | "false" | "null"
                 ) || context.const_candidates(name).iter().any(|fqn| {
                     server.index.has_named_declaration(RefKind::Const, fqn)
-                        || builtins::constant(fqn).is_some()
+                        || server.index.builtins.constant(fqn).is_some()
                 }) {
                     continue;
                 }
@@ -261,7 +274,7 @@ impl ClosedSnapshot {
     fn read(
         path: &Path,
         max_file_size: u64,
-        short_open_tag: bool,
+        options: crate::analysis::AnalysisOptions,
         body_diagnostics: bool,
     ) -> Option<Self> {
         use std::io::Read;
@@ -283,7 +296,7 @@ impl ClosedSnapshot {
         } else {
             crate::analysis::analyze_at
         };
-        let analysis = analyze(path, text.as_bytes(), short_open_tag);
+        let analysis = analyze(path, text.as_bytes(), options);
         Some(Self {
             text,
             lines,
@@ -301,6 +314,24 @@ fn syntax_diagnostic(range: Range, message: &str) -> Diagnostic {
         severity: Some(DiagnosticSeverity::ERROR),
         source: Some("php-ls".to_owned()),
         message: message.to_owned(),
+        ..Diagnostic::default()
+    }
+}
+
+fn version_diagnostic(finding: VersionDiagnostic) -> Diagnostic {
+    Diagnostic {
+        range: finding.range,
+        severity: Some(if finding.deprecated {
+            DiagnosticSeverity::WARNING
+        } else {
+            DiagnosticSeverity::ERROR
+        }),
+        code: Some(lsp_types::NumberOrString::String(
+            "php-version-syntax".to_owned(),
+        )),
+        source: Some("php-ls".to_owned()),
+        message: finding.message,
+        tags: finding.deprecated.then(|| vec![DiagnosticTag::DEPRECATED]),
         ..Diagnostic::default()
     }
 }
@@ -376,7 +407,13 @@ fn invalid_static_call(
         .class_entries(declaring)
         .next()
         .map(|(file, ordinal)| file.decls[ordinal].fqn.as_str())
-        .or_else(|| builtins::class(declaring).map(|class| class.fqn))
+        .or_else(|| {
+            server
+                .index
+                .builtins
+                .class(declaring)
+                .map(|class| class.fqn)
+        })
         .unwrap_or(&class);
     let name = binding
         .alias
@@ -432,14 +469,22 @@ fn snapshot_diagnostics(
             lines.position(text, end as usize),
         )
     };
-    let mut diagnostics = Vec::new();
-    if let Some(error) = &analysis.parse_error {
-        diagnostics.push(syntax_diagnostic(
-            range(error.offset, error.offset.saturating_add(1)),
-            &error.message,
-        ));
-        return diagnostics;
+    let version_diagnostics = analysis.versioned_syntax.iter().map(|syntax| {
+        version_diagnostic(
+            analysis.version_diagnostic(range(syntax.span.start, syntax.span.end), syntax),
+        )
+    });
+    if analysis.parse_error.is_some() {
+        return analysis
+            .syntax_errors()
+            .map(|error| {
+                let span = error.span(text);
+                syntax_diagnostic(range(span.start, span.end), &error.message)
+            })
+            .chain(version_diagnostics)
+            .collect();
     }
+    let mut diagnostics: Vec<_> = version_diagnostics.collect();
     if server.config.diagnostics.unreachable_code && !analysis.exit_regions.is_empty() {
         diagnostics.extend(
             crate::analysis::reachability::unreachable(&server.index, analysis)
@@ -643,7 +688,9 @@ fn snapshot_diagnostics(
                         || (instance
                             && server.index.documented_properties(owner).is_some_and(
                                 |(_, _, _, properties)| {
-                                    properties.iter().any(|p| p.param.name == reference.name)
+                                    properties
+                                        .iter()
+                                        .any(|p| p.param.name.as_str() == reference.name.as_ref())
                                 },
                             ))
                         || ["__get", "__set"].into_iter().any(|name| {
@@ -735,7 +782,8 @@ fn snapshot_diagnostics(
         }));
         for call in &analysis.calls {
             if let CallTarget::Callable(target) = &call.target
-                && let types::CallbackResult::Branches(branches) = target.as_ref()
+                && let Some(resolved) = target.resolve_call_target(&server.index)
+                && let types::CallbackResult::Branches(branches) = resolved.as_ref()
             {
                 check_callable_branches(server, analysis, call, branches, &range, &mut diagnostics);
             } else {
@@ -766,7 +814,7 @@ fn check_callable_branches(
     let mut common = Vec::new();
     let mut branch_diagnostics = Vec::new();
     for (index, branch) in branches.iter().enumerate() {
-        let Some(signature) = callable_signature(server, analysis, branch) else {
+        let Some(signature) = callable_signature(&server.index, Some(analysis), branch) else {
             // Binding rules such as duplicate written names can still be
             // checked without a signature.
             check_call_arguments(server, analysis, call, None, true, range, diagnostics);
@@ -1042,7 +1090,7 @@ fn callback_contract_error(
         .callback_returns
         .iter()
         .find(|item| item.position == arg.index as usize)
-        && callback.result.is_call_target()
+        && callback.result.is_callable_value()
     {
         Cow::Borrowed(callback.result.as_ref())
     } else if let TypeRef::LocalDocAlias(alias) = &arg.ty {
@@ -1095,10 +1143,23 @@ fn known_callback_error(
     expected: &types::CallableContract,
     target: &types::CallbackResult,
 ) -> Option<String> {
+    compare_callback(server, records, expected, target, &mut 256)
+}
+
+fn compare_callback(
+    server: &Server,
+    records: &IndexedRecords,
+    expected: &types::CallableContract,
+    target: &types::CallbackResult,
+    remaining: &mut usize,
+) -> Option<String> {
+    *remaining = remaining.checked_sub(1)?;
+    let resolved = target.resolve_call_target(&server.index)?;
+    let target = resolved.as_ref();
     if let types::CallbackResult::Branches(branches) = target {
         let problems: Option<Vec<_>> = branches
             .iter()
-            .map(|branch| known_callback_error(server, records, expected, branch))
+            .map(|branch| compare_callback(server, records, expected, branch, remaining))
             .collect();
         return problems.filter(|items| !items.is_empty()).map(|items| {
             if items.iter().all(|item| item == &items[0]) {
@@ -1108,7 +1169,7 @@ fn known_callback_error(
             }
         });
     }
-    let actual = callable_signature(server, records, target)?;
+    let actual = callable_signature(&server.index, Some(records), target)?;
     if expected.closure_only
         && matches!(
             target,
@@ -1123,11 +1184,7 @@ fn known_callback_error(
     {
         return Some("the documented signature requires a Closure".into());
     }
-    let allowed = expected
-        .params
-        .iter()
-        .rposition(|param| !param.optional && !param.variadic)
-        .map_or(0, |position| position + 1);
+    let allowed = expected.required();
     let needs = actual
         .params
         .iter()
@@ -1146,8 +1203,55 @@ fn known_callback_error(
     {
         return Some("callback cannot accept all arguments permitted by the signature".into());
     }
+    let index = &server.index;
+    let inspect_nested = expected.output.has_signature()
+        || expected
+            .params
+            .iter()
+            .any(|param| param.slot.has_signature());
+    let doc = actual.doc.as_deref().map(crate::analysis::docblock::parse);
+    let owner = actual.class.as_deref();
+    let aliases = doc
+        .as_ref()
+        .and(owner)
+        .and_then(|owner| types::ClassTypeAliases::new(index, owner));
+    let receiver = doc.as_ref().and_then(|_| match target {
+        types::CallbackResult::MethodCallable { receiver, .. } => {
+            Some(types::resolve_value(index, receiver))
+        }
+        _ => owner.map(|class| TypeRef::Class(class.to_owned())),
+    });
+    let mut bindings = match (&receiver, owner) {
+        (Some(receiver), Some(owner)) => types::template_bindings(index, receiver, owner),
+        _ => Vec::new(),
+    };
+    if let Some(doc) = &doc {
+        bindings.retain(|(name, _)| !doc.templates.contains(name));
+        bindings.extend(
+            doc.templates
+                .iter()
+                .map(|name| (name.clone(), TypeRef::Unknown)),
+        );
+    }
+    let documented_slot = |text| {
+        types::callable_doc_slot(
+            index,
+            text,
+            aliases,
+            &actual.ctx,
+            receiver.as_ref(),
+            &bindings,
+            owner,
+        )
+    };
+    let documented_contract = match target {
+        types::CallbackResult::DocumentedCallable(alias) if inspect_nested => {
+            alias.callable_contract(index)
+        }
+        _ => None,
+    };
     for position in 0..expected.params.len().max(actual.params.len()) {
-        let Some(input) = expected.params.get(position).or(expected_rest) else {
+        let Some(input) = expected.parameter(position) else {
             break;
         };
         let Some(param) = actual.params.get(position).or(actual_rest) else {
@@ -1159,67 +1263,209 @@ fn known_callback_error(
                 position + 1
             ));
         }
-        let ty = param.documented_type.clone().or_else(|| {
-            param.ty.as_deref().map(|text| {
-                types::parse_type_text(
-                    text,
-                    &actual.ctx,
-                    actual.class.as_deref(),
-                    actual.parent.as_deref(),
-                )
-            })
+        let declared = param.ty.as_deref().map(|text| {
+            types::parse_type_text(
+                text,
+                &actual.ctx,
+                actual.class.as_deref(),
+                actual.parent.as_deref(),
+            )
         });
-        if let Some(ty) = ty
-            && input
-                .ty
-                .alternatives()
-                .iter()
-                .any(|input| definitely_incompatible(server, &ty, input, false, true))
+        let annotation = doc
+            .as_ref()
+            .and_then(|doc| doc.params.iter().find(|entry| entry.name == param.name))
+            .map(|entry| documented_slot(&entry.type_text).with_native_closure(declared.as_ref()));
+        let documented = annotation.as_ref().filter(|slot| {
+            declared.as_ref() != Some(&slot.ty) && slot.refines_native(index, declared.as_ref())
+        });
+        let documented = documented
+            .map(|slot| &slot.ty)
+            .or(param.documented_type.as_ref());
+        if declared.as_ref().is_some_and(|ty| {
+            input.slot.ty.alternatives().iter().any(|input| {
+                definitely_incompatible(server, ty, input, false, true)
+                    || types::callable_type_coverage_gap(index, input, ty)
+            })
+        }) || documented
+            .is_some_and(|ty| types::callable_contract_type_mismatch(index, &input.slot.ty, ty))
         {
             return Some(format!(
                 "callback parameter #{} cannot accept {}",
                 position + 1,
-                types::describe(&input.ty)
+                input.slot.describe()
             ));
+        }
+        if input.slot.has_signature() {
+            let slot = annotation.as_ref().filter(|slot| {
+                slot.has_signature()
+                    && declared
+                        .as_ref()
+                        .is_none_or(types::CallableSlot::can_refine)
+            });
+            let receiver = documented_contract
+                .as_ref()
+                .and_then(|contract| contract.parameter(position))
+                .map(|param| &param.slot)
+                .or(slot);
+            if let Some(receiver) = receiver
+                && types::nested_callable_mismatch(index, &input.slot, receiver)
+            {
+                return Some(format!(
+                    "callback parameter #{} cannot accept {} (expects {})",
+                    position + 1,
+                    input.slot.describe(),
+                    receiver.describe()
+                ));
+            }
         }
     }
     if matches!(
-        expected.output,
+        expected.output.ty,
         TypeRef::Unknown | TypeRef::Scalar("mixed" | "void")
     ) {
         return None;
     }
-    let index = &server.index;
-    let output = if let Some(text) = &actual.return_type {
+    let native_output = actual.return_type.as_ref().map(|text| {
         types::parse_type_text(
             text,
             &actual.ctx,
             actual.class.as_deref(),
             actual.parent.as_deref(),
         )
-    } else {
-        let args = types::CallArguments {
-            values: expected
-                .params
-                .iter()
-                .take(allowed)
-                .map(|param| (None, param.ty.clone()))
-                .collect(),
-            ..Default::default()
-        };
-        types::callable_return(index, target, &args, None)
-    };
-    output
-        .alternatives()
-        .iter()
-        .any(|ty| types::documented_callable_argument_mismatch(index, ty, &expected.output))
-        .then(|| {
-            format!(
+    });
+    let annotation = doc.as_ref().and_then(|doc| {
+        doc.phpstan_return
+            .as_deref()
+            .or(doc.psalm_return.as_deref())
+            .or(doc.return_type.as_deref())
+    });
+    let documented =
+        annotation.map(|text| documented_slot(text).with_native_closure(native_output.as_ref()));
+    if expected.output.has_signature() {
+        let refinable = native_output
+            .as_ref()
+            .is_none_or(types::CallableSlot::can_refine);
+        let slot = documented
+            .as_ref()
+            .filter(|slot| refinable && slot.has_signature());
+        let given = documented_contract
+            .as_ref()
+            .map(|contract| &contract.output)
+            .or(slot);
+        if let Some(given) = given
+            && types::nested_callable_mismatch(index, given, &expected.output)
+        {
+            return Some(format!(
                 "callback returns {}, expected {}",
-                types::describe(&output),
-                types::describe(&expected.output)
+                given.describe(),
+                expected.output.describe()
+            ));
+        }
+        if given.is_none()
+            && annotation
+                .is_none_or(|text| matches!(text, "callable" | "Closure" | "\\Closure" | "mixed"))
+            && refinable
+            && let Some((source, offset)) = actual.body
+            && let Some(returned) = source.returned_callable(offset)
+            && let Some(problem) = inferred_callable_error(
+                server,
+                &expected.output,
+                source,
+                offset,
+                returned,
+                remaining,
             )
-        })
+        {
+            return Some(format!(
+                "callback returns an incompatible callable, expected {} ({problem})",
+                expected.output.describe()
+            ));
+        }
+    }
+    let output = documented
+        .filter(|slot| slot.refines_native(index, native_output.as_ref()))
+        .map(|slot| slot.ty)
+        .or(native_output)
+        .unwrap_or_else(|| {
+            let args = types::CallArguments {
+                values: expected
+                    .params
+                    .iter()
+                    .take(allowed)
+                    .map(|param| (None, param.slot.ty.clone()))
+                    .collect(),
+                ..Default::default()
+            };
+            types::callable_return(index, target, &args, None)
+        });
+    types::callable_contract_type_mismatch(index, &output, &expected.output.ty).then(|| {
+        format!(
+            "callback returns {}, expected {}",
+            types::describe(&output),
+            expected.output.describe()
+        )
+    })
+}
+
+fn inferred_callable_error(
+    server: &Server,
+    expected: &types::CallableSlot,
+    source: &IndexedRecords,
+    offset: u32,
+    expression: &types::CallbackResult,
+    remaining: &mut usize,
+) -> Option<String> {
+    use std::ops::ControlFlow;
+
+    let result = walk_factory_result(
+        &server.index,
+        Some(source),
+        offset,
+        expression,
+        remaining,
+        &mut |leaf, remaining| {
+            let problem = match leaf {
+                FactoryLeaf::Documented(given) => {
+                    types::nested_callable_mismatch(&server.index, &given, expected)
+                        .then(|| format!("delegated factory returns {}", given.describe()))
+                }
+                FactoryLeaf::Target {
+                    expression, source, ..
+                } => {
+                    let Some(source) = source else {
+                        return ControlFlow::Continue(false);
+                    };
+                    let ty = match expression {
+                        types::CallbackResult::ClosureCallable { .. }
+                        | types::CallbackResult::FunctionCallable {
+                            first_class: true, ..
+                        }
+                        | types::CallbackResult::MethodCallable {
+                            first_class: true, ..
+                        } => TypeRef::Class("Closure".into()),
+                        types::CallbackResult::FunctionCallable {
+                            first_class: false, ..
+                        } => TypeRef::Scalar("string"),
+                        _ => TypeRef::Unknown,
+                    };
+                    let mut first_problem = None;
+                    let rejects = expected.rejects_callable(&server.index, &ty, &mut |contract| {
+                        if let Some(problem) =
+                            compare_callback(server, source, contract, expression, remaining)
+                        {
+                            first_problem.get_or_insert(problem);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    first_problem.filter(|_| rejects)
+                }
+            };
+            problem.map_or(ControlFlow::Continue(true), ControlFlow::Break)
+        },
+    );
+    result.break_value()
 }
 
 /// `define()` can create any constant at runtime, so a file that calls it is
@@ -1230,29 +1476,6 @@ fn defines_constants(analysis: &FileAnalysis) -> bool {
         matches!(&call.target, CallTarget::Function(name)
             if name_text(name).eq_ignore_ascii_case("define"))
     })
-}
-
-struct ParamSig {
-    name: String,
-    ty: Option<String>,
-    documented_type: Option<TypeRef>,
-    by_ref: bool,
-    variadic: bool,
-    has_default: bool,
-}
-
-struct Signature<'a> {
-    builtin: bool,
-    declaration: Option<&'a crate::analysis::Decl>,
-    doc: Option<String>,
-    params: Vec<ParamSig>,
-    return_type: Option<String>,
-    /// namespace context the parameter types were written in
-    ctx: NsContext,
-    /// declaring class, for `self`/`static`
-    class: Option<String>,
-    /// its parent, for `parent`
-    parent: Option<String>,
 }
 
 fn dependent_call_arguments(
@@ -1347,14 +1570,14 @@ fn call_signature<'a>(
     call: &CallSite,
 ) -> Option<Signature<'a>> {
     match &call.target {
-        CallTarget::Function(name) => function_signature(server, records, name, call.ctx),
-        CallTarget::Callable(target) => callable_signature(server, records, target),
+        CallTarget::Function(name) => function_signature(&server.index, records, name, call.ctx),
+        CallTarget::Callable(target) => callable_signature(&server.index, Some(records), target),
         CallTarget::Constructor { class } => constructor_signature(server, class),
         CallTarget::AnonymousConstructor { target, .. } => match target {
             crate::analysis::AnonymousConstructor::Declared(index) => {
                 let decl = records.decls.get(*index)?;
                 let context = records.contexts.get(decl.ctx as usize)?;
-                Some(declaration_signature(server, decl, context))
+                Some(declaration_signature(&server.index, decl, context))
             }
             crate::analysis::AnonymousConstructor::Inherited { .. }
             | crate::analysis::AnonymousConstructor::Composed(_) => {
@@ -1365,7 +1588,7 @@ fn call_signature<'a>(
         CallTarget::Method { receiver, name, .. } => {
             let ty = types::resolve_value(&server.index, &call.receiver_type);
             use crate::analysis::methods::MethodLookup;
-            match resolved_method(server, &ty, name) {
+            match resolved_method(&server.index, &ty, name) {
                 MethodLookup::Found(owner, target, _) => {
                     return signature_for_member(
                         server,
@@ -1380,123 +1603,6 @@ fn call_signature<'a>(
             member_signature(server, &class, name)
         }
     }
-}
-
-fn resolved_method<'a>(
-    server: &'a Server,
-    receiver: &TypeRef,
-    name: &str,
-) -> crate::analysis::methods::MethodLookup<'a> {
-    use crate::analysis::methods::MethodLookup;
-    let mut targets = receiver.alternatives().iter().filter_map(types::class_of);
-    if let Some(first) = targets.next()
-        && targets.any(|other| !other.eq_ignore_ascii_case(&first))
-    {
-        return MethodLookup::Conflict;
-    }
-    let sources = types::member_sources(&server.index, receiver);
-    types::method_from_sources(&server.index, &sources, name).0
-}
-
-fn callable_signature<'a>(
-    server: &'a Server,
-    records: &'a IndexedRecords,
-    target: &types::CallbackResult,
-) -> Option<Signature<'a>> {
-    use crate::analysis::methods::MethodLookup;
-    match target {
-        types::CallbackResult::FunctionCallable { candidates, .. } => {
-            signature_for_function_candidates(server, candidates)
-        }
-        types::CallbackResult::MethodCallable {
-            receiver,
-            name,
-            method_static,
-            first_class,
-            ..
-        } => {
-            let receiver = types::resolve_value(&server.index, receiver);
-            let MethodLookup::Found(owner, target, _) = resolved_method(server, &receiver, name)
-            else {
-                return None;
-            };
-            if *method_static && !*first_class && !target.is_static() {
-                return None;
-            }
-            signature_for_member(server, &owner, util::method_member_target(target))
-        }
-        types::CallbackResult::ClosureCallable { signature, .. } => Some(Signature {
-            builtin: false,
-            declaration: None,
-            doc: signature.doc.clone(),
-            params: signature.params.iter().map(project_param).collect(),
-            return_type: signature.return_type.clone(),
-            ctx: records.contexts.get(signature.ctx as usize)?.clone(),
-            class: signature.class.clone(),
-            parent: signature
-                .class
-                .as_deref()
-                .and_then(|class| server.index.class_parent(class)),
-        }),
-        types::CallbackResult::DocumentedCallable(alias) => Some(Signature {
-            builtin: false,
-            declaration: None,
-            doc: None,
-            return_type: None,
-            params: alias
-                .callable_parameters(&server.index)?
-                .into_iter()
-                .map(|param| ParamSig {
-                    name: param.name,
-                    ty: None,
-                    documented_type: Some(param.ty),
-                    by_ref: param.by_ref,
-                    variadic: param.variadic,
-                    has_default: param.optional,
-                })
-                .collect(),
-            ctx: NsContext::default(),
-            class: None,
-            parent: None,
-        }),
-        _ => None,
-    }
-}
-
-fn function_signature<'a>(
-    server: &'a Server,
-    records: &IndexedRecords,
-    name: &php_ast::Name,
-    ctx: u32,
-) -> Option<Signature<'a>> {
-    let context = records.contexts.get(ctx as usize)?;
-    signature_for_function_candidates(server, &context.function_candidates(name))
-}
-
-fn signature_for_function_candidates<'a>(
-    server: &'a Server,
-    candidates: &[String],
-) -> Option<Signature<'a>> {
-    for fqn in candidates {
-        let locations = server.index.function_decls(fqn);
-        if !locations.is_empty() {
-            return match locations.as_slice() {
-                [location] => project_signature(server, location),
-                _ => None,
-            };
-        }
-    }
-    let builtin = candidates.iter().find_map(|fqn| builtins::function(fqn))?;
-    Some(Signature {
-        builtin: true,
-        declaration: None,
-        doc: None,
-        params: builtin.params.iter().map(builtin_param).collect(),
-        return_type: builtin.return_type.map(str::to_owned),
-        ctx: NsContext::new(String::new()),
-        class: None,
-        parent: None,
-    })
 }
 
 fn constructor_signature<'a>(server: &'a Server, class: &str) -> Option<Signature<'a>> {
@@ -1521,139 +1627,10 @@ fn signature_for_member<'a>(
     target: MemberTarget,
 ) -> Option<Signature<'a>> {
     match target {
-        MemberTarget::Project(location) => project_signature(server, &location),
+        MemberTarget::Project(location) => project_signature(&server.index, &location),
         MemberTarget::Builtin(member) => {
-            let builtin = builtins::class(class);
-            Some(Signature {
-                builtin: true,
-                declaration: None,
-                doc: None,
-                params: member.params.iter().map(builtin_param).collect(),
-                return_type: member.return_type.map(str::to_owned),
-                ctx: NsContext::new(String::new()),
-                class: Some(builtin.map_or_else(|| class.to_owned(), |class| class.fqn.to_owned())),
-                parent: server
-                    .index
-                    .parents(&class.to_lowercase())
-                    .into_iter()
-                    .next(),
-            })
+            Some(builtin_member_signature(&server.index, class, member))
         }
-    }
-}
-
-fn builtin_param(param: &builtins::BuiltinParam) -> ParamSig {
-    ParamSig {
-        name: param.name.to_owned(),
-        ty: (!param.ty.is_empty()).then(|| param.ty.to_owned()),
-        documented_type: None,
-        by_ref: param.by_ref,
-        variadic: param.variadic,
-        has_default: param.default.is_some(),
-    }
-}
-
-fn project_param(param: &crate::analysis::ParamInfo) -> ParamSig {
-    ParamSig {
-        name: param.name.clone(),
-        ty: param.type_text.clone(),
-        documented_type: None,
-        by_ref: param.by_ref,
-        variadic: param.variadic,
-        has_default: param.default.is_some(),
-    }
-}
-
-fn project_signature<'a>(
-    server: &'a Server,
-    location: &crate::analysis::index::DeclLocation,
-) -> Option<Signature<'a>> {
-    let decl = server.index.decl(location)?;
-    let file = server.index.file(&location.path)?;
-    let ctx = file.contexts.get(decl.ctx as usize)?;
-    Some(declaration_signature(server, decl, ctx))
-}
-
-fn declaration_signature<'a>(
-    server: &Server,
-    decl: &'a crate::analysis::Decl,
-    ctx: &NsContext,
-) -> Signature<'a> {
-    let class = decl.container.as_deref().map(|container| {
-        server
-            .index
-            .class_decls(container)
-            .into_iter()
-            .next()
-            .and_then(|location| server.index.decl(&location))
-            .map(|decl| decl.fqn.clone())
-            .unwrap_or_else(|| container.to_owned())
-    });
-    let parent = class.as_deref().and_then(|class| {
-        server
-            .index
-            .parents(&class.to_lowercase())
-            .into_iter()
-            .next()
-    });
-    Signature {
-        builtin: false,
-        declaration: Some(decl),
-        doc: decl.doc.clone(),
-        params: decl.params.iter().map(project_param).collect(),
-        return_type: decl.return_type.clone(),
-        ctx: ctx.clone(),
-        class,
-        parent,
-    }
-}
-
-struct ArgumentBindings<'a> {
-    params: &'a [ParamSig],
-    supplied: smallvec::SmallVec<[bool; 8]>,
-    names: HashSet<&'a str>,
-    positional: usize,
-    variadic: bool,
-    has_signature: bool,
-    is_builtin: bool,
-    unknown_unpack: bool,
-}
-
-impl<'a> ArgumentBindings<'a> {
-    fn bind(&mut self, name: Option<&'a str>) -> Result<(), String> {
-        if let Some(name) = name {
-            if !self.names.insert(name) {
-                return Err(format!(
-                    "Named parameter ${name} overwrites previous argument"
-                ));
-            }
-            if let Some(index) = self.params.iter().position(|param| param.name == name) {
-                if self.supplied[index] && !self.params[index].variadic {
-                    return Err(format!(
-                        "Named parameter ${name} overwrites previous argument"
-                    ));
-                }
-                self.supplied[index] = true;
-            } else if self.has_signature && !self.variadic {
-                return Err(format!("Unknown named parameter ${name}"));
-            }
-        } else {
-            if !self.names.is_empty() {
-                return Err("Cannot use positional argument after named argument".into());
-            }
-            if !self.unknown_unpack {
-                if let Some(slot) = self.supplied.get_mut(self.positional) {
-                    *slot = true;
-                } else if self.is_builtin && !self.variadic {
-                    return Err(format!(
-                        "Too many arguments, expected at most {}",
-                        self.params.len()
-                    ));
-                }
-                self.positional += 1;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1663,17 +1640,7 @@ fn argument_binding_error(
 ) -> Option<(php_ast::Span, String)> {
     let mut unpacked = false;
     let mut written_named = false;
-    let params = signature.map_or(&[][..], |signature| &signature.params);
-    let mut bindings = ArgumentBindings {
-        params,
-        supplied: smallvec::SmallVec::from_elem(false, params.len()),
-        names: HashSet::new(),
-        positional: 0,
-        variadic: params.last().is_some_and(|param| param.variadic),
-        has_signature: signature.is_some(),
-        is_builtin: signature.is_some_and(|signature| signature.builtin),
-        unknown_unpack: false,
-    };
+    let mut bindings = ArgumentBindings::new(signature);
     for arg in &call.args {
         if arg.unpack {
             if written_named {
@@ -1685,8 +1652,10 @@ fn argument_binding_error(
             unpacked = true;
             if arg.literal_unpack
                 && let TypeRef::ArrayShape(fields, false) = &arg.ty
+                && fields.iter().all(|field| !field.optional)
             {
-                for (key, _) in fields {
+                for field in fields {
+                    let key = &field.key;
                     let integer = key
                         .parse::<i64>()
                         .is_ok_and(|value| value.to_string() == *key);
@@ -1714,15 +1683,7 @@ fn argument_binding_error(
     if bindings.unknown_unpack {
         return None;
     }
-    // A default before the last required parameter is effectively required.
-    let required = params
-        .iter()
-        .rposition(|param| !param.has_default && !param.variadic)?
-        + 1;
-    let omitted = bindings.supplied[..required]
-        .iter()
-        .position(|present| !present)?;
-    let name = &params[omitted].name;
+    let (omitted, name) = bindings.first_omitted()?;
     let name = if name.is_empty() {
         String::new()
     } else {
@@ -1789,13 +1750,16 @@ fn add_by_ref_writes<'a>(
         return;
     }
     let signatures = if let CallTarget::Callable(target) = &call.target {
+        let Some(target) = target.resolve_call_target(&server.index) else {
+            return;
+        };
         let branches = match target.as_ref() {
             types::CallbackResult::Branches(branches) => branches,
             single => std::slice::from_ref(single),
         };
         let Some(signatures) = branches
             .iter()
-            .map(|branch| callable_signature(server, records, branch))
+            .map(|branch| callable_signature(&server.index, Some(records), branch))
             .collect::<Option<Vec<_>>>()
         else {
             return;
@@ -1852,7 +1816,7 @@ fn is_a(server: &Server, child: &str, parent: &str) -> bool {
             continue;
         }
         queue.extend(server.index.parents(&current));
-        if let Some(class) = builtins::class(&current) {
+        if let Some(class) = server.index.builtins.class(&current) {
             queue.extend(
                 class
                     .extends
@@ -1866,7 +1830,7 @@ fn is_a(server: &Server, child: &str, parent: &str) -> bool {
 }
 
 fn known_class(server: &Server, class: &str) -> bool {
-    !server.index.class_decls(class).is_empty() || builtins::class(class).is_some()
+    !server.index.class_decls(class).is_empty() || server.index.builtins.class(class).is_some()
 }
 
 fn return_type_error(
@@ -2648,6 +2612,1636 @@ function check(bool $flag): void {
             })
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn callable_contracts_report_known_gaps_in_overlapping_types() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace Domain;
+use Closure;
+
+class Entity {}
+class Article extends Entity {}
+class Video extends Entity {}
+interface Readable {}
+interface Detailed extends Readable {}
+interface Independent {}
+class Combined implements Detailed, Independent {}
+/** @template-covariant T */
+interface Source {}
+
+/** @param callable(Entity): string $callback */
+function on_entity(callable $callback): void {}
+/** @param callable(Article): string $callback */
+function on_article(callable $callback): void {}
+/** @param callable(Readable): string $callback */
+function on_readable(callable $callback): void {}
+/** @param callable(object): string $callback */
+function on_object(callable $callback): void {}
+/** @param callable(bool): string $callback */
+function on_bool(callable $callback): void {}
+/** @param callable(true|false): string $callback */
+function on_bool_literals(callable $callback): void {}
+/** @param callable(int): string $callback */
+function on_int(callable $callback): void {}
+/** @param callable(string): string $callback */
+function on_text(callable $callback): void {}
+/** @param callable(class-string<Entity>): string $callback */
+function on_entity_class(callable $callback): void {}
+/** @param callable(array<string, Entity>): string $callback */
+function on_entity_map(callable $callback): void {}
+/** @param callable(array<Entity>): string $callback */
+function on_array(callable $callback): void {}
+/** @param callable(iterable<string, Entity>): string $callback */
+function on_iterable(callable $callback): void {}
+/** @param callable(Source<Entity>): string $callback */
+function on_source(callable $callback): void {}
+/** @param callable(): Article $callback */
+function article_factory(callable $callback): void {}
+/** @param callable(): true $callback */
+function true_factory(callable $callback): void {}
+/** @param callable(): (true|false) $callback */
+function bool_factory(callable $callback): void {}
+/** @param callable(): array<string, Article> $callback */
+function articles_factory(callable $callback): void {}
+/** @param callable(): iterable $callback */
+function iterable_factory(callable $callback): void {}
+/** @param callable(callable(Article): Entity): void $consumer */
+function provide_article_callback(callable $consumer): void {}
+/** @param callable(): callable(Entity): Article $factory */
+function provide_factory(callable $factory): void {}
+/** @param callable(): Closure(Entity): Entity $factory */
+function provide_closure_factory(callable $factory): void {}
+
+function read_entity(Entity $value): string { return $value::class; }
+function read_article(Article $value): string { return $value::class; }
+function read_article_or_video(Article|Video $value): string { return $value::class; }
+function read_detailed(Detailed $value): string { return $value::class; }
+function read_independent(Independent $value): string { return $value::class; }
+function read_unknown(UnknownEntity $value): string { return $value::class; }
+function read_true(true $value): string { return (string) $value; }
+function read_bool(bool $value): string { return (string) $value; }
+/** @param float $value */
+function read_float(float $value): string { return (string) $value; }
+/** @param 'draft'|'published' $value */
+function read_status(string $value): string { return $value; }
+/** @param class-string<Article> $value */
+function read_article_class(string $value): string { return $value; }
+/** @param class-string<Entity> $value */
+function read_entity_class(string $value): string { return $value; }
+/** @param array<string, Article> $values */
+function read_articles(array $values): string { return (string) count($values); }
+/** @param array<string, Entity> $values */
+function read_entities(array $values): string { return (string) count($values); }
+/** @param array<int, Entity> $values */
+function read_integer_keys(array $values): string { return (string) count($values); }
+/** @param iterable<string, Entity> $values */
+function read_iterable(iterable $values): string { return ''; }
+/** @param Source<Article> $input */
+function read_article_source(Source $input): string { return $input::class; }
+/** @param Source<Entity> $input */
+function read_entity_source(Source $input): string { return $input::class; }
+function entity(): Entity { return new Entity(); }
+/** @return Article */
+function entity_documented_as_article(): Entity { return new Article(); }
+function article(): Article { return new Article(); }
+function arbitrary_bool(): bool { return random_int(0, 1) === 1; }
+function always_true(): true { return true; }
+/** @return array<string, Entity> */
+function entity_map(): array { return ['entity' => new Entity()]; }
+/** @return array<string, Article> */
+function article_map(): array { return ['article' => new Article()]; }
+/** @return \ArrayIterator|int */
+function iterable_with_incompatible_doc(): iterable { return new \ArrayIterator(); }
+/** @param callable(Entity): Entity $provided */
+function needs_entity_callable(callable $provided): void { $provided(new Entity()); }
+/** @param callable(Article): Entity $provided */
+function needs_article_callable(callable $provided): void { $provided(new Article()); }
+function return_entity_callback(Entity $input): Entity { return $input; }
+function return_article_callback(Entity $input): Article { return new Article(); }
+function inferred_factory(): Closure { return return_entity_callback(...); }
+/** @return callable(Entity): Entity */
+function annotated_factory(): Closure { return return_entity_callback(...); }
+/** @return callable(Entity): Entity */
+function legacy_factory(): callable { return 'Domain\\return_entity_callback'; }
+
+/** @phpstan-type ArticleHandler callable(Article): string */
+class DirectCalls {
+    /** @param ArticleHandler $handler */
+    public static function maybe_valid(callable $handler, Entity $value): void {
+        $handler($value);
+    }
+}
+
+function check(): void {
+    on_entity(read_article(...)); // cannot accept Domain\Entity
+    on_entity(read_article_or_video(...)); // cannot accept Domain\Entity
+    on_entity(read_unknown(...));
+    on_article(read_entity(...));
+    on_readable(read_detailed(...)); // cannot accept Domain\Readable
+    on_readable(read_independent(...));
+    on_object(read_entity(...)); // cannot accept object
+    on_bool(read_true(...)); // cannot accept bool
+    on_bool(read_bool(...));
+    on_bool_literals(read_bool(...));
+    on_int(read_float(...));
+    on_text(read_status(...)); // cannot accept string
+    on_entity_class(read_article_class(...)); // cannot accept class-string<Domain\Entity>
+    on_entity_class(read_entity_class(...));
+    on_entity_map(read_articles(...)); // cannot accept array<string, Domain\Entity>
+    on_entity_map(read_entities(...));
+    on_array(read_integer_keys(...)); // cannot accept array<Domain\Entity>
+    on_iterable(read_entities(...)); // cannot accept iterable<string, Domain\Entity>
+    on_iterable(read_iterable(...));
+    on_source(read_article_source(...)); // cannot accept Domain\Source<Domain\Entity>
+    on_source(read_entity_source(...));
+    article_factory(entity(...)); // callback returns Domain\Entity, expected Domain\Article
+    article_factory(entity_documented_as_article(...));
+    article_factory(article(...));
+    true_factory(arbitrary_bool(...)); // callback returns bool, expected true
+    true_factory(always_true(...));
+    bool_factory(arbitrary_bool(...));
+    articles_factory(entity_map(...)); // returns array<string, Domain\Entity>, expected array<string, Domain\Article>
+    articles_factory(article_map(...));
+    iterable_factory(iterable_with_incompatible_doc(...));
+    provide_article_callback(needs_entity_callable(...)); // cannot accept callable(Domain\Article)
+    provide_article_callback(needs_article_callable(...));
+    provide_factory(inferred_factory(...)); // callback returns Domain\Entity, expected Domain\Article
+    provide_factory(annotated_factory(...)); // callback returns Closure(Domain\Entity): Domain\Entity
+    provide_factory(fn() => return_article_callback(...));
+    provide_closure_factory(legacy_factory(...)); // callback returns callable(Domain\Entity): Domain\Entity
+    provide_closure_factory(annotated_factory(...));
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/callable-coverage.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, message)| (line, message)))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual.len(), expected.len(), "{actual:#?}");
+        for ((actual_line, message), (line, snippet)) in actual.iter().zip(expected) {
+            assert_eq!(*actual_line, line, "{actual:#?}");
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn callable_contracts_cover_required_shape_fields_and_intersections() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace Coverage;
+use Closure;
+
+interface Readable {}
+interface Tagged {}
+interface Cached {}
+interface Independent {}
+class Plain implements Readable {}
+class Item implements Readable, Tagged {}
+class CachedItem extends Item implements Cached {}
+class OtherItem implements Readable, Independent {}
+class PrintableItem extends Item {
+    public function __toString(): string { return ''; }
+}
+abstract class AbstractItem implements Independent, Tagged {}
+
+/** @param callable(array{id?: int}): string $callback */
+function on_optional(callable $callback): void {}
+/** @param callable(array{id: int}): string $callback */
+function on_required(callable $callback): void {}
+/** @param callable(array{label: string}): string $callback */
+function on_missing(callable $callback): void {}
+/** @param callable(array{id: int, label: string}): string $callback */
+function on_width(callable $callback): void {}
+/** @param callable(array{label: string, ...}): string $callback */
+function on_open(callable $callback): void {}
+/** @param callable(array{child: array{id?: int}}): string $callback */
+function on_nested(callable $callback): void {}
+/** @param callable(array{0?: string}): string $callback */
+function on_numeric(callable $callback): void {}
+/** @param callable(array{'id?': int}): string $callback */
+function on_quoted(callable $callback): void {}
+/** @param callable(array): string $callback */
+function on_array(callable $callback): void {}
+/** @param callable(array{left?: int, right?: int}): string $callback */
+function on_optional_pair(callable $callback): void {}
+/** @param callable(array{left: int, right?: int}): string $callback */
+function on_required_pair(callable $callback): void {}
+/** @param callable(array{id?: string}): string $callback */
+function on_optional_text(callable $callback): void {}
+
+/** @param array{id: int} $row */
+function read_required(array $row): string { return (string) $row['id']; }
+/** @param array{id?: int} $row */
+function read_optional(array $row): string { return (string) ($row['id'] ?? 0); }
+/** @param array{child: array{id: int}} $row */
+function read_nested(array $row): string { return read_required($row['child']); }
+/** @param array{string} $row */
+function read_numeric(array $row): string { return $row[0]; }
+/** @param array{'id?': int} $row */
+function read_quoted(array $row): string { return (string) $row['id?']; }
+/** @param array{left: int}|array{right: int} $row */
+function read_either(array $row): string { return (string) ($row['left'] ?? $row['right']); }
+function read_any(array $row): string { return ''; }
+
+/** @param callable(): array{id: int} $callback */
+function required_factory(callable $callback): void {}
+/** @param callable(): array{id?: int} $callback */
+function optional_factory(callable $callback): void {}
+/** @param callable(): array<string, array{id: int}> $callback */
+function rows_factory(callable $callback): void {}
+/** @return array{id?: int} */
+function optional_row(): array { return []; }
+/** @return array{label: string, ...} */
+function open_row(): array { return ['label' => 'open']; }
+/** @return array<string, array{id?: int}> */
+function optional_rows(): array { return ['first' => []]; }
+function id_row() { return ['id' => 5]; }
+function extended_row() { return ['id' => 5, 'name' => 'extra']; }
+function empty_row() { return []; }
+
+/** @param callable(Readable): string $callback */
+function on_readable(callable $callback): void {}
+/** @param callable(Readable&Tagged): string $callback */
+function on_tagged(callable $callback): void {}
+/** @param callable(Readable&Tagged&Cached): string $callback */
+function on_cached(callable $callback): void {}
+/** @param callable((Readable&Tagged)|OtherItem): string $callback */
+function on_tagged_or_other(callable $callback): void {}
+/** @param callable(Tagged&Independent): string $callback */
+function on_abstract_intersection(callable $callback): void {}
+/** @param callable(Readable&Tagged&External): string $callback */
+function on_unknown_intersection(callable $callback): void {}
+/** @param callable(PrintableItem&Tagged): string $callback */
+function on_printable(callable $callback): void {}
+
+function read_item(Readable&Tagged $item): string { return $item::class; }
+function read_cached(Readable&Tagged&Cached $item): string { return $item::class; }
+function read_entry(Readable $item): string { return $item::class; }
+function read_either_item((Readable&Independent)|(Readable&Cached) $item): string { return $item::class; }
+function read_any_item((Readable&Tagged)|(Readable&Independent) $item): string { return $item::class; }
+function read_independent(Independent $item): string { return $item::class; }
+function read_printable(\Stringable $item): string { return (string) $item; }
+/** @param Readable&Tagged&External $item */
+function read_unknown(Readable $item): string { return $item::class; }
+
+/** @param callable(): (Readable&Tagged) $callback */
+function tagged_factory(callable $callback): void {}
+/** @param callable(): (Readable&Tagged&Cached) $callback */
+function cached_factory(callable $callback): void {}
+/** @param callable(): ((Readable&Tagged)|OtherItem) $callback */
+function dnf_factory(callable $callback): void {}
+function any_item(): Readable { return new Plain(); }
+function tagged_item(): Readable&Tagged { return new Item(); }
+function cached_item(): Readable&Tagged&Cached { return new CachedItem(); }
+function dnf_item(): (Readable&Tagged)|OtherItem { return new OtherItem(); }
+function unknown_item(): Readable&Tagged&External { throw new \LogicException(); }
+
+function check(): void {
+    on_optional(read_required(...)); // cannot accept array{id?: int}
+    on_optional(read_optional(...));
+    on_required(read_optional(...));
+    on_missing(read_required(...)); // cannot accept array{label: string}
+    on_width(read_required(...));
+    on_open(read_required(...)); // cannot accept array{label: string, ...}
+    on_nested(read_nested(...)); // cannot accept array{child: array{id?: int}}
+    on_numeric(read_numeric(...)); // cannot accept array{0?: string}
+    on_quoted(read_quoted(...));
+    on_quoted(read_required(...)); // cannot accept array{'id?': int}
+    on_array(read_required(...)); // cannot accept array
+    on_array(read_either(...)); // cannot accept array
+    on_optional_pair(read_either(...)); // cannot accept array{left?: int, right?: int}
+    on_required_pair(read_either(...));
+    on_optional_text(read_optional(...)); // cannot accept array{id?: string}
+    on_optional(read_any(...));
+    required_factory(optional_row(...)); // callback returns array{id?: int}
+    required_factory(open_row(...)); // callback returns array{label: string, ...}
+    required_factory(empty_row(...)); // callback returns array{}
+    required_factory(id_row(...));
+    required_factory(extended_row(...));
+    optional_factory(empty_row(...));
+    rows_factory(optional_rows(...)); // callback returns array<string, array{id?: int}>
+    on_readable(read_item(...)); // cannot accept Coverage\Readable
+    on_tagged(read_item(...));
+    on_tagged(read_entry(...));
+    on_tagged(read_cached(...)); // cannot accept Coverage\Readable&Coverage\Tagged
+    on_cached(read_item(...));
+    on_tagged(read_either_item(...)); // cannot accept Coverage\Readable&Coverage\Tagged
+    on_tagged(read_any_item(...));
+    on_tagged_or_other(read_item(...)); // cannot accept
+    on_tagged_or_other(read_any_item(...));
+    on_abstract_intersection(read_independent(...));
+    on_abstract_intersection(read_cached(...));
+    on_unknown_intersection(read_entry(...));
+    on_tagged(read_unknown(...));
+    on_printable(read_printable(...));
+    tagged_factory(any_item(...)); // callback returns Coverage\Readable
+    tagged_factory(tagged_item(...));
+    tagged_factory(cached_item(...));
+    cached_factory(tagged_item(...)); // callback returns Coverage\Readable&Coverage\Tagged
+    dnf_factory(any_item(...)); // callback returns Coverage\Readable
+    dnf_factory(dnf_item(...));
+    dnf_factory(unknown_item(...));
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/callable-shape-intersection-coverage.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, snippet)| (line, snippet)))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            expected.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            "{actual:#?}"
+        );
+        for ((_, message), (_, snippet)) in actual.iter().zip(expected) {
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_compare_nested_callable_signatures_in_both_directions() {
+        let source = r#"<?php
+/** @param callable(callable(int): string): void $consumer */
+function dispatch(callable $consumer): void {}
+/** @param callable(int|string): string $inner */
+function uses_both(callable $inner): void {}
+/** @param callable(int): string $inner */
+function uses_int(callable $inner): void {}
+/** @param callable(string): string $inner */
+function uses_string(callable $inner): void {}
+/** @param callable(int=): string $inner */
+function omits_arg(callable $inner): void {}
+function unknown_contract(callable $inner): void {}
+
+/** @param callable(): callable(int): string $factory */
+function register_factory(callable $factory): void {}
+/** @return callable(string): string */
+function wrong_factory(): Closure { return fn(string $value): string => $value; }
+/** @phpstan-return callable(mixed): string */
+function right_factory(): Closure { return fn(mixed $value): string => (string) $value; }
+/** @return callable(int): (string|int) */
+function returns_both(): Closure { return fn(int $value): int => $value; }
+/** @return callable(int): string */
+function needs_arg(): Closure { return fn(int $value): string => (string) $value; }
+/** @param callable(): callable(int=): string $factory */
+function register_optional(callable $factory): void {}
+/** @return callable(int &$value): string */
+function needs_ref(): Closure { return function(int &$value): string { return (string) $value; }; }
+/** @param callable(): callable(int...): string $factory */
+function register_variadic(callable $factory): void {}
+/** @return callable(int, int...): string */
+function needs_one(): Closure { return fn(int $first, int ...$rest): string => (string) $first; }
+/** @return callable(int...): string */
+function accepts_none(): Closure { return fn(int ...$values): string => ''; }
+
+/** @param callable(): ((callable(int): string)|(callable(string): string)) $factory */
+function register_either(callable $factory): void {}
+/** @return (callable(int): string)|(callable(string): string) */
+function either_factory(bool $flag = false): Closure {
+    return $flag ? fn(int $value): string => (string) $value : fn(string $value): string => $value;
+}
+
+function check(bool $flag): void {
+    dispatch(uses_both(...)); // parameter #1 cannot accept
+    dispatch(uses_string(...)); // parameter #1 cannot accept
+    dispatch(omits_arg(...)); // parameter #1 cannot accept
+    dispatch(uses_int(...));
+    dispatch(unknown_contract(...));
+    dispatch($flag ? uses_string(...) : uses_int(...));
+
+    register_factory(wrong_factory(...)); // returns Closure(string)
+    register_factory(right_factory(...));
+    register_factory(returns_both(...)); // returns Closure(int): string|int
+    register_factory(needs_ref(...)); // returns Closure(&int)
+    register_optional(needs_arg(...)); // returns Closure(int)
+    register_variadic(needs_one(...)); // returns Closure(int, ...int)
+    register_variadic(accepts_none(...));
+    register_either(either_factory(...));
+    register_factory(either_factory(...)); // returns (Closure(int): string)|(Closure(string): string)
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/nested-callables.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, message)| (line, message)))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual.len(), expected.len(), "{actual:#?}");
+        for ((actual_line, message), (line, snippet)) in actual.iter().zip(expected) {
+            assert_eq!(*actual_line, line, "{actual:#?}");
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_infer_returned_callable_signatures() {
+        let source = r#"<?php
+namespace App;
+use Closure;
+
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+/** @param callable(): (callable(int): string)|null $factory */
+function install_nullable(callable $factory): void {}
+/** @param callable(): ((callable(int): string)|(callable(string): string)) $factory */
+function install_either(callable $factory): void {}
+/** @param callable(): Closure(int): string $factory */
+function install_closure(callable $factory): void {}
+/** @param callable(): callable(): callable(int): string $factory */
+function install_twice(callable $factory): void {}
+
+function label(int $value): string { return (string) $value; }
+function repeat(string $value): string { return $value; }
+function wrong_fn(): callable { return repeat(...); }
+function right_fn() { return label(...); }
+function wrong_scalar() { return fn(int $value) => $value; }
+function missing_arg() { return function (int $value, string $label): string { return $label; }; }
+function reference_arg() { return function (int &$value): string { return (string) $value; }; }
+function string_name(): callable { return 'App\\label'; }
+function direct_alias(): Closure { $alias = repeat(...); return $alias; }
+function branch(bool $flag = false): Closure {
+    return $flag ? repeat(...) : label(...);
+}
+function dead_branch(): Closure {
+    if (false) { return repeat(...); }
+    return label(...);
+}
+function with_finally(): Closure {
+    try { return repeat(...); } finally { return label(...); }
+}
+function missing_return(bool $flag = false) {
+    if ($flag) { return repeat(...); }
+}
+function yield_first() {
+    yield 'item';
+    return repeat(...);
+}
+function opaque(?callable $cb = null): callable { return $cb ?? label(...); }
+function recursive(): callable { return recursive(); }
+function aliased_with_reference(): callable {
+    $result = repeat(...);
+    $alias =& $result;
+    $alias = label(...);
+    return $result;
+}
+
+final class Receivers {
+    private static function output(int $value): array { return [$value]; }
+    public static function output_factory(): Closure { return self::output(...); }
+    public function method_factory(): Closure { return function (string $value): string { return $value; }; }
+}
+class Overridable {
+    public function method_factory(): Closure { return repeat(...); }
+}
+final class Compatible extends Overridable {
+    public function method_factory(): Closure { return label(...); }
+}
+
+function check(bool $flag, Overridable $parent, Receivers $fixed): void {
+    install(wrong_fn(...)); // callback parameter #1 cannot accept int
+    install(right_fn(...));
+    install(wrong_scalar(...)); // callback returns int, expected string
+    install(missing_arg(...)); // callback requires 2 parameters
+    install(reference_arg(...)); // callback parameter #1 requires a reference
+    install(string_name(...));
+    install_closure(string_name(...)); // documented signature requires a Closure
+    install(direct_alias(...)); // callback parameter #1 cannot accept int
+    install(branch(...)); // callback parameter #1 cannot accept int
+    install_nullable(wrong_fn(...)); // callback parameter #1 cannot accept int
+    install_either(branch(...));
+    install(dead_branch(...));
+    install(with_finally(...));
+    install(missing_return(...));
+    install(yield_first(...));
+    install(opaque(...));
+    install(recursive(...));
+    install(aliased_with_reference(...));
+    install(fn(): Closure => fn(string $value): string => $value); // callback parameter #1 cannot accept int
+    install(function (): Closure { return repeat(...); }); // callback parameter #1 cannot accept int
+    install(Receivers::output_factory(...)); // callback returns array, expected string
+    install($fixed->method_factory(...)); // callback parameter #1 cannot accept int
+    install($parent->method_factory(...));
+    install($flag ? wrong_fn(...) : right_fn(...));
+    install_twice(fn() => fn() => repeat(...)); // callback parameter #1 cannot accept int
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/inferred-callables.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, message)| (line, message)))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual.len(), expected.len(), "{actual:#?}");
+        for ((actual_line, message), (line, snippet)) in actual.iter().zip(expected) {
+            assert_eq!(*actual_line, line, "{actual:#?}");
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn callable_history_respects_capture_scopes_and_enclosing_writes() {
+        let source = r#"<?php
+declare(strict_types=1);
+function wants_string(string $name): string { return $name; }
+function check(bool $flag): void {
+    $callback = wants_string(...);
+    $capture = fn() => $callback(42); // Argument #1 ($name) must be of type string, int given
+    $other = function (): void {
+        $callback = fn(int $value): int => $value;
+        $callback(42);
+    };
+    $callback = ($callback = wants_string(...)) !== null;
+    $callback(42);
+    if ($flag) {
+        $callback = wants_string(...);
+    } else {
+        $callback = null;
+    }
+    $callback(42);
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/callable-history.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let items = diagnostics(&server, &path);
+        let (line, message) = source
+            .lines()
+            .enumerate()
+            .find_map(|(line, text)| {
+                text.split_once(" // ")
+                    .map(|(_, message)| (line as u32, message))
+            })
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.range.start.line, item.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(line, message)],
+        );
+    }
+
+    #[test]
+    fn diagnostics_follow_factory_arguments_from_static_unpacking() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace Spread;
+use Closure;
+
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+function bad(string $value): string { return $value; }
+function good(int $value): string { return (string) $value; }
+function pass(callable $callback): callable { return $callback; }
+function select(int $ignored, callable $callback): callable { return $callback; }
+function from_factory(callable $factory): callable { return $factory(); }
+function make_bad(): Closure { return bad(...); }
+function make_good(): Closure { return good(...); }
+function positional(): callable { return pass(...[bad(...)]); }
+function positional_good(): callable { return pass(...[good(...)]); }
+function named(): callable { return select(...['callback' => bad(...), 'ignored' => 1]); }
+function named_good(): callable { return select(...['callback' => good(...), 'ignored' => 1]); }
+function long_array(): callable { return pass(...array('callback' => bad(...))); }
+function numeric_order(): callable { return select(...[5 => 1, -2 => bad(...)]); }
+function numeric_string(): callable { return select(...['3' => 0, '2' => bad(...)]); }
+function noncanonical_integer(): callable { return pass(...['00' => bad(...)]); }
+function positional_and_named(): callable { return select(...[10 => 1, 'callback' => bad(...)]); }
+function invalid_order(): callable { return select(...['callback' => bad(...), 0 => 1]); }
+function explicit_first(): callable { return select(1, ...[bad(...)]); }
+function explicit_named_last(): callable { return select(...[1], callback: bad(...)); }
+function duplicate_explicit(): callable { return select(...[1, bad(...)], callback: good(...)); }
+function separate_packs(): callable { return select(...[1], ...['callback' => bad(...)]); }
+function duplicate_packs(): callable {
+    return pass(...['callback' => bad(...)], ...['callback' => good(...)]);
+}
+function empty_pack(): callable { return pass(...[], callback: bad(...)); }
+function keys_overwrite(): callable { return pass(...['callback' => good(...), 'callback' => bad(...)]); }
+function keys_overwrite_safe(): callable { return pass(...['callback' => bad(...), 'callback' => good(...)]); }
+function numeric_overwrite(): callable { return pass(...[7 => good(...), '7' => bad(...)]); }
+function nested_numeric(): callable { return select(...[1, ...[0 => bad(...)] ]); }
+function nested_named(): callable { return pass(...['callback' => good(...), ...['callback' => bad(...)]]); }
+function nested_named_safe(): callable { return pass(...['callback' => bad(...), ...['callback' => good(...)]]); }
+function union_arrays(): callable { return select(...(['callback' => bad(...)] + ['ignored' => 1, 'callback' => good(...)])); }
+function union_arrays_safe(): callable { return pass(...(['callback' => good(...)] + ['callback' => bad(...)])); }
+function inline_choice(): callable { return pass(...(true ? [bad(...)] : [good(...)])); }
+function inline_assignment(): callable { return pass(...($args = ['callback' => bad(...)])); }
+function dynamic_choice(bool $flag = false): callable { return pass(...($flag ? [bad(...)] : [good(...)])); }
+function dynamic_pack(array $args = []): callable { return pass(...$args); }
+function dynamic_nested(array $args = []): callable { return pass(...[...$args, 'callback' => bad(...)]); }
+function dynamic_key(string $name = 'callback'): callable { return pass(...[$name => bad(...)]); }
+function reference_item(): callable { $cb = bad(...); return pass(...[&$cb]); }
+function pass_named(callable $value): callable { return pass(...['callback' => $value]); }
+function forwarded(): callable { return pass_named(...[bad(...)]); }
+function forwarded_good(): callable { return pass_named(...[good(...)]); }
+function invoked_factory(): callable { return from_factory(...['factory' => make_bad(...)]); }
+function invoked_factory_good(): callable { return from_factory(...[make_good(...)]); }
+
+final class Host {
+    public static function build(callable $callback): callable { return $callback; }
+    public function wrap(callable $callback): callable { return self::build(...[$callback]); }
+}
+function static_method(): callable { return Host::build(...['callback' => bad(...)]); }
+function instance_method(): callable { return (new Host())->wrap(...[bad(...)]); }
+function closure_factory(): callable {
+    $wrap = fn(callable $cb): callable => $cb;
+    return $wrap(...['cb' => bad(...)]);
+}
+
+function check(): void {
+    install(positional(...)); // callback parameter #1 cannot accept int
+    install(positional_good(...));
+    install(named(...)); // callback parameter #1 cannot accept int
+    install(named_good(...));
+    install(long_array(...)); // callback parameter #1 cannot accept int
+    install(numeric_order(...)); // callback parameter #1 cannot accept int
+    install(numeric_string(...)); // callback parameter #1 cannot accept int
+    install(noncanonical_integer(...));
+    install(positional_and_named(...)); // callback parameter #1 cannot accept int
+    install(invalid_order(...));
+    install(explicit_first(...)); // callback parameter #1 cannot accept int
+    install(explicit_named_last(...)); // callback parameter #1 cannot accept int
+    install(duplicate_explicit(...));
+    install(separate_packs(...)); // callback parameter #1 cannot accept int
+    install(duplicate_packs(...));
+    install(empty_pack(...)); // callback parameter #1 cannot accept int
+    install(keys_overwrite(...)); // callback parameter #1 cannot accept int
+    install(keys_overwrite_safe(...));
+    install(numeric_overwrite(...)); // callback parameter #1 cannot accept int
+    install(nested_numeric(...)); // callback parameter #1 cannot accept int
+    install(nested_named(...)); // callback parameter #1 cannot accept int
+    install(nested_named_safe(...));
+    install(union_arrays(...)); // callback parameter #1 cannot accept int
+    install(union_arrays_safe(...));
+    install(inline_choice(...)); // callback parameter #1 cannot accept int
+    install(inline_assignment(...)); // callback parameter #1 cannot accept int
+    install(dynamic_choice(...));
+    install(dynamic_pack(...));
+    install(dynamic_nested(...));
+    install(dynamic_key(...));
+    install(reference_item(...));
+    install(forwarded(...)); // callback parameter #1 cannot accept int
+    install(forwarded_good(...));
+    install(invoked_factory(...)); // callback parameter #1 cannot accept int
+    install(invoked_factory_good(...));
+    install(static_method(...)); // callback parameter #1 cannot accept int
+    install(instance_method(...)); // callback parameter #1 cannot accept int
+    install(closure_factory(...)); // callback parameter #1 cannot accept int
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/delegated-unpacking.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, snippet)| (line, snippet)))
+            .collect();
+        let check_start = source
+            .lines()
+            .position(|line| line == "function check(): void {")
+            .unwrap();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .filter(|item| item.range.start.line as usize > check_start)
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            expected.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            "{actual:#?}"
+        );
+        for ((_, message), (_, snippet)) in actual.iter().zip(expected) {
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_follow_factory_arguments_from_locals_and_indexed_arrays() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace Stored;
+use Closure;
+
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+function bad(string $value): string { return $value; }
+function good(int $value): string { return (string) $value; }
+function pass(callable $callback): callable { return $callback; }
+function select(int $ignored, callable $callback): callable { return $callback; }
+const BAD = ['callback' => __NAMESPACE__ . '\bad'];
+const GOOD = ['callback' => __NAMESPACE__ . '\good'];
+const WRAPPED = ['inner' => BAD];
+const POSITIONAL = [5 => 0, 1 => 'Stored\bad'];
+const STATIC_METHOD = ['callback' => 'Stored\Host::bad'];
+const PUBLIC_PAIR = ['callback' => [Host::class, 'bad']];
+const PRIVATE_PAIR = ['callback' => [Host::class, 'private_bad']];
+const NONSTATIC_PAIR = ['callback' => [Host::class, 'instance_bad']];
+const REVERSED_PAIR = ['callback' => [1 => 'bad', 0 => Host::class]];
+const EXTRA = ['ignored' => 42];
+const INVALID_ORDER = ['callback' => 'Stored\bad', 0 => 0];
+const INVALID_NAME = ['nonexistent' => 'Stored\bad'];
+
+function stored_bad(): callable { return pass(...BAD); }
+function stored_good(): callable { return pass(...GOOD); }
+function stored_offset(): callable { return pass(...WRAPPED['inner']); }
+function stored_positional(): callable { return select(...POSITIONAL); }
+function stored_union(): callable { return select(...(BAD + EXTRA + GOOD)); }
+function stored_spread(): callable { return pass(...[...GOOD, ...BAD]); }
+function stored_spread_safe(): callable { return pass(...[...BAD, ...GOOD]); }
+function stored_multiple(): callable { return select(...EXTRA, ...BAD); }
+function stored_duplicate(): callable { return pass(...BAD, ...GOOD); }
+function stored_named_last(): callable { return select(...BAD, ignored: 2); }
+function stored_invalid_order(): callable { return select(...INVALID_ORDER); }
+function stored_invalid_name(): callable { return pass(...INVALID_NAME); }
+function stored_unknown(): callable { return pass(...ABSENT); }
+function stored_cycle(): callable { return pass(...Host::CYCLE); }
+function stored_method(): callable { return pass(...STATIC_METHOD); }
+function stored_pair(): callable { return pass(...PUBLIC_PAIR); }
+function stored_private(): callable { return pass(...PRIVATE_PAIR); }
+function stored_nonstatic(): callable { return pass(...NONSTATIC_PAIR); }
+function stored_reverse(): callable { return pass(...REVERSED_PAIR); }
+
+final class Host {
+    private const ARGS = BAD;
+    public const CYCLE = self::CYCLE_ALIAS;
+    public const CYCLE_ALIAS = self::CYCLE;
+    public static function factory(): callable { return pass(...self::ARGS); }
+    public static function bad(string $value): string { return $value; }
+    private static function private_bad(string $value): string { return $value; }
+    public function instance_bad(string $value): string { return $value; }
+}
+function external_private_const(): callable { return pass(...Host::ARGS); }
+function local_bad(): callable { $args = [bad(...)]; return pass(...$args); }
+function local_good(): callable { $args = [good(...)]; return pass(...$args); }
+function local_alias(): callable {
+    $args = [bad(...)];
+    $copy = $args;
+    $args = [good(...)];
+    return pass(...$copy);
+}
+function local_constant(): callable { $args = BAD; return pass(...($args)); }
+function local_result(): callable {
+    $args = ['callback' => bad(...)];
+    $result = pass(...$args);
+    return $result;
+}
+function locals_multiple(): callable {
+    $one = [0];
+    $two = [bad(...)];
+    return select(...$one, ...$two);
+}
+function local_factory_parameter(callable $callback): callable {
+    $args = ['callback' => $callback];
+    return pass(...$args);
+}
+function local_forwarded(): callable { return local_factory_parameter(bad(...)); }
+function local_forwarded_good(): callable { return local_factory_parameter(good(...)); }
+function local_dimension_write(): callable { $args = [bad(...)]; $args[0] = good(...); return pass(...$args); }
+function replace(array &$args): int { $args = [good(...)]; return 0; }
+function local_mutating_call(): callable { $args = [bad(...)]; replace($args); return pass(...$args); }
+function local_argument_effect(): callable { $args = [bad(...)]; return select(replace($args), ...$args); }
+function local_reference(): callable { $args = [bad(...)]; $alias =& $args; $alias = [good(...)]; return pass(...$args); }
+function local_unset(): callable { $args = [bad(...)]; unset($args[0]); return pass(...$args); }
+function local_reassigned(): callable { $args = [bad(...)]; $args = [good(...)]; return pass(...$args); }
+function local_branch(bool $flag = true): callable {
+    $args = [bad(...)];
+    if ($flag) { $args = [good(...)]; }
+    return pass(...$args);
+}
+
+function check(): void {
+    install(stored_bad(...)); // callback parameter #1 cannot accept int
+    install(stored_good(...));
+    install(stored_offset(...)); // callback parameter #1 cannot accept int
+    install(stored_positional(...)); // callback parameter #1 cannot accept int
+    install(stored_union(...)); // callback parameter #1 cannot accept int
+    install(stored_spread(...)); // callback parameter #1 cannot accept int
+    install(stored_spread_safe(...));
+    install(stored_multiple(...)); // callback parameter #1 cannot accept int
+    install(stored_duplicate(...));
+    install(stored_named_last(...)); // callback parameter #1 cannot accept int
+    install(stored_invalid_order(...));
+    install(stored_invalid_name(...));
+    install(stored_unknown(...));
+    install(stored_cycle(...));
+    install(stored_method(...)); // callback parameter #1 cannot accept int
+    install(stored_pair(...)); // callback parameter #1 cannot accept int
+    install(stored_private(...));
+    install(stored_nonstatic(...));
+    install(stored_reverse(...)); // callback parameter #1 cannot accept int
+    install(Host::factory(...)); // callback parameter #1 cannot accept int
+    install(external_private_const(...));
+    install(local_bad(...)); // callback parameter #1 cannot accept int
+    install(local_good(...));
+    install(local_alias(...)); // callback parameter #1 cannot accept int
+    install(local_constant(...)); // callback parameter #1 cannot accept int
+    install(local_result(...)); // callback parameter #1 cannot accept int
+    install(locals_multiple(...)); // callback parameter #1 cannot accept int
+    install(local_forwarded(...)); // callback parameter #1 cannot accept int
+    install(local_forwarded_good(...));
+    install(local_dimension_write(...));
+    install(local_mutating_call(...));
+    install(local_argument_effect(...));
+    install(local_reference(...));
+    install(local_unset(...));
+    install(local_reassigned(...));
+    install(local_branch(...));
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/indexed-delegated-unpacking.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, snippet)| (line, snippet)))
+            .collect();
+        let check_start = source
+            .lines()
+            .position(|line| line == "function check(): void {")
+            .unwrap();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .filter(|item| item.range.start.line as usize > check_start)
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            expected.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            "{actual:#?}"
+        );
+        for ((_, message), (_, snippet)) in actual.iter().zip(expected) {
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_keep_factory_unpacks_from_agreeing_paths() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace Hooks;
+function bad(string $id): string { return $id; }
+function good(int $id): string { return (string) $id; }
+function forward(callable $callback): callable { return $callback; }
+function update(array &$pack): bool { $pack = ['callback' => good(...)]; return true; }
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+
+function agreeing(bool $choice = false): callable {
+    if ($choice) { $pack = ['callback' => bad(...)]; }
+    else { $pack = ['callback' => bad(...)]; }
+    return forward(...$pack);
+}
+function chain(int $choice = 0): callable {
+    if ($choice === 1) { $pack = ['callback' => bad(...)]; }
+    elseif ($choice === 2) { $pack = ['callback' => bad(...)]; }
+    else { $pack = ['callback' => bad(...)]; }
+    return forward(...$pack);
+}
+function copied(bool $choice = false): callable {
+    $defaults = ['callback' => bad(...)];
+    if (!$choice) { { $pack = $defaults; } }
+    else { $pack = $defaults; }
+    return forward(...$pack);
+}
+function unchanged(bool $choice = false): callable {
+    $pack = ['callback' => bad(...)];
+    if ($choice) { $unused = ['callback' => good(...)]; }
+    return forward(...$pack);
+}
+function early(bool $choice = false): callable {
+    if ($choice) { return good(...); }
+    else { $pack = ['callback' => bad(...)]; }
+    return forward(...$pack);
+}
+function literal(): callable {
+    $pack = ['callback' => bad(...)];
+    if (false) { $pack = ['callback' => good(...)]; }
+    return forward(...$pack);
+}
+function ternary(bool $choice = false): callable {
+    $pack = $choice ? ['callback' => bad(...)] : ['callback' => bad(...)];
+    return forward(...$pack);
+}
+function inside_branch(bool $choice = true): callable {
+    $pack = ['callback' => bad(...)];
+    if ($choice) { return forward(...$pack); }
+    return good(...);
+}
+function impure_condition(): callable {
+    $pack = ['callback' => bad(...)];
+    if (update($pack)) { $i = 1; }
+    return forward(...$pack);
+}
+function redefining_condition(): callable {
+    $pack = ['callback' => good(...)];
+    if (update($pack)) { $pack = ['callback' => bad(...)]; }
+    else { $pack = ['callback' => bad(...)]; }
+    return forward(...$pack);
+}
+function different(bool $choice = false): callable {
+    if ($choice) { $pack = ['callback' => bad(...)]; }
+    else { $pack = ['callback' => good(...)]; }
+    return forward(...$pack);
+}
+function optional(bool $choice = false): callable {
+    if ($choice) { $pack = ['callback' => bad(...)]; }
+    return forward(...$pack);
+}
+function mutated(bool $choice = false): callable {
+    $pack = ['callback' => bad(...)];
+    if ($choice) { $pack['callback'] = good(...); }
+    return forward(...$pack);
+}
+function missing_else(bool $choice = false): callable {
+    $pack = ['callback' => good(...)];
+    if ($choice) { $pack = ['callback' => bad(...)]; }
+    return forward(...$pack);
+}
+function different_ternary(bool $choice = false): callable {
+    $pack = $choice ? ['callback' => bad(...)] : ['callback' => good(...)];
+    return forward(...$pack);
+}
+function changed_after(bool $choice = false): callable {
+    if ($choice) { $pack = ['callback' => bad(...)]; }
+    else { $pack = ['callback' => bad(...)]; }
+    update($pack);
+    return forward(...$pack);
+}
+function same_good(bool $choice = false): callable {
+    if ($choice) { $pack = ['callback' => good(...)]; }
+    else { $pack = ['callback' => good(...)]; }
+    return forward(...$pack);
+}
+function check(): void {
+    install(agreeing(...)); // rejects int
+    install(chain(...)); // rejects int
+    install(copied(...)); // rejects int
+    install(unchanged(...)); // rejects int
+    install(early(...)); // rejects int
+    install(literal(...)); // rejects int
+    install(ternary(...)); // rejects int
+    install(inside_branch(...)); // rejects int
+    install(redefining_condition(...)); // rejects int
+    install(impure_condition(...));
+    install(different(...));
+    install(optional(...));
+    install(mutated(...));
+    install(missing_else(...));
+    install(different_ternary(...));
+    install(changed_after(...));
+    install(same_good(...));
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/factory-branches.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.ends_with(" // rejects int").then_some(line as u32))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .filter(|item| {
+                item.message
+                    .contains("callback parameter #1 cannot accept int")
+            })
+            .map(|item| item.range.start.line)
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn diagnostics_follow_direct_constant_callback_calls() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace ConstantCalls;
+
+function needs_int(int $value): string { return (string) $value; }
+function needs_text(string $value): string { return $value; }
+function accepts_both(int|string $value): string { return (string) $value; }
+function reset_handler(&$callback): void { $callback = accepts_both(...); }
+function reset_options(&$options): void { $options = [accepts_both(...)]; }
+const NUMBER = needs_int(...);
+const TEXT = namespace\needs_text(...);
+const ANONYMOUS = static function (int $amount): string { return (string) $amount; };
+const ALIAS = NUMBER;
+const TABLE = ['n' => NUMBER, 't' => TEXT, 'c' => ANONYMOUS, 'layers' => [TEXT]];
+const KEY = 'n';
+const MERGED = [...TABLE, 't' => NUMBER];
+const STRING_CB = __NAMESPACE__ . '\needs_int';
+const DUAL = accepts_both(...);
+
+class Target {
+    private static function captured(int $value): string { return (string) $value; }
+    public const CALLBACK = self::captured(...);
+    public static function public_target(string $value): string { return $value; }
+    public const STRING_PAIR = [self::class, 'public_target'];
+    public const PRIVATE_PAIR = [self::class, 'captured'];
+}
+
+function direct(bool $choose): void {
+    (NUMBER)('bad'); // must be of type int, string given
+    (NUMBER)(5);
+    (TEXT)(5); // must be of type string, int given
+    (TEXT)('good');
+    (ALIAS)('bad'); // must be of type int, string given
+    (ANONYMOUS)(amount: 'bad'); // must be of type int, string given
+    (ANONYMOUS)(amount: 5);
+    (ANONYMOUS)(unexpected: 5); // Unknown named parameter $unexpected
+    (ANONYMOUS)(); // Required argument #1 ($amount) is missing
+    (TABLE['n'])('bad'); // must be of type int, string given
+    (TABLE['c'])('bad'); // must be of type int, string given
+    (TABLE['layers'][0])(5); // must be of type string, int given
+    (TABLE[KEY])('bad'); // must be of type int, string given
+    (MERGED['t'])('bad'); // must be of type int, string given
+    (STRING_CB)('bad'); // must be of type int, string given
+    (Target::CALLBACK)('bad'); // must be of type int, string given
+    (Target::CALLBACK)(5);
+    (Target::STRING_PAIR)(5); // must be of type string, int given
+    (Target::PRIVATE_PAIR)('bad');
+    $handler = NUMBER;
+    $handler('bad'); // must be of type int, string given
+    $handler(5);
+    $copy = $handler;
+    $copy('bad'); // must be of type int, string given
+    $handler = TEXT;
+    $handler(5); // must be of type string, int given
+    $options = TABLE;
+    $key = 'c';
+    $selected = $options[$key];
+    $selected('bad'); // must be of type int, string given
+    $both = $choose ? NUMBER : TEXT;
+    $both([]); // No possible callable target accepts these arguments
+    $specific = $choose ? ANONYMOUS : NUMBER;
+    $specific('bad'); // No possible callable target accepts these arguments
+    $permitted = $choose ? DUAL : NUMBER;
+    $permitted('good');
+    $gone = TABLE;
+    unset($gone['n']);
+    ($gone['n'])('bad');
+    $updated = NUMBER;
+    reset_handler($updated);
+    $updated('good');
+    $changed = [NUMBER];
+    reset_options($changed);
+    ($changed[0])('good');
+    $replaced = TABLE;
+    $replaced['n'] = DUAL;
+    ($replaced['n'])('good');
+    (TABLE['absent'])('bad');
+    (ABSENT)('bad');
+}
+
+function reference_escape(): void {
+    $escaped = NUMBER;
+    $refs = [&$escaped];
+    $refs[0] = DUAL;
+    $escaped('good');
+}
+"#;
+        let config =
+            Config::from_value(&serde_json::json!({"diagnostics": { "typeErrors": true }}));
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, config);
+        let path = PathBuf::from("/virtual/direct-constant-callbacks.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, snippet)| (line, snippet)))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            expected.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+            "{actual:#?}"
+        );
+        for ((_, message), (_, snippet)) in actual.iter().zip(expected) {
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_follow_callable_constant_expressions() {
+        let source = r#"<?php
+declare(strict_types=1);
+namespace CallableConstants;
+use Closure;
+use function strlen as length_bad;
+
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+/** @param callable(): Closure(int): string $factory */
+function install_closure(callable $factory): void {}
+function bad(string $value): string { return $value; }
+function good(int $value): string { return (string) $value; }
+function relay(callable $callback): callable { return $callback; }
+function choose(int $ignored, callable $callback): callable { return $callback; }
+function invoke(callable $factory): callable { return $factory(); }
+
+const FN_BAD = ['callback' => bad(...)];
+const FN_GOOD = ['callback' => namespace\good(...)];
+const IMPORTED = ['callback' => length_bad(...)];
+const GLOBAL_FALLBACK = ['callback' => strtolower(...)];
+const ALIAS = FN_BAD;
+const NESTED = ['pack' => FN_BAD];
+const INLINE_BAD = ['callback' => static function (string $value): string { return $value; }];
+const INLINE_GOOD = ['callback' => static function (int $value): string { return (string) $value; }];
+const INLINE_RESULT = ['callback' => static function (int $value): int { return $value; }];
+const INLINE_REFERENCE = ['callback' => static function (int &$value): string { return (string) $value; }];
+const INLINE_OPTIONAL = ['callback' => static function (int $value, string $suffix = ''): string { return (string) $value . $suffix; }];
+const INLINE_REQUIRED = ['callback' => static function (int $value, string $suffix): string { return (string) $value . $suffix; }];
+const INLINE_DOC = [
+    'callback' =>
+        /** @return int */
+        static function (int $value) { return $value; }
+];
+const MAKE = ['factory' => static function (): Closure { return bad(...); }];
+const POSITIONAL = [0, \CallableConstants\bad(...)];
+
+class ParentFactory {
+    protected static function bad_parent(string $value): string { return $value; }
+}
+class Bound extends ParentFactory {
+    private static function bad_self(string $value): string { return $value; }
+    public static function good_self(int $value): string { return (string) $value; }
+    public const PRIVATE = ['callback' => self::bad_self(...)];
+    public const PROTECTED = ['callback' => parent::bad_parent(...)];
+    public const PUBLIC = ['callback' => self::good_self(...)];
+    public const ANONYMOUS = [
+        'callback' => static function (int $value): string { return self::good_self($value); }
+    ];
+}
+trait Recipe {
+    public const TRAIT_OPTIONS = ['callback' => self::apply(...)];
+    public const TRAIT_PARENT = ['callback' => parent::bad_parent(...)];
+}
+class StringHost extends ParentFactory {
+    use Recipe;
+    private static function apply(string $value): string { return $value; }
+}
+class IntHost extends ParentFactory {
+    use Recipe;
+    private static function apply(int $value): string { return (string) $value; }
+}
+class DerivedHost extends StringHost {
+    public static function apply(int $value): string { return (string) $value; }
+}
+class Unrelated {
+    public const INVALID = ['callback' => Bound::bad_self(...)];
+}
+
+function named(): callable { return relay(...FN_BAD); }
+function good_named(): callable { return relay(...FN_GOOD); }
+function imported(): callable { return relay(...IMPORTED); }
+function global_fallback(): callable { return relay(...GLOBAL_FALLBACK); }
+function alias(): callable { return relay(...ALIAS); }
+function offset(): callable { return relay(...NESTED['pack']); }
+function copied(): callable { $vars = ALIAS; $copy = $vars; return relay(...$copy); }
+function anonymous(): callable { return relay(...INLINE_BAD); }
+function compatible(): callable { return relay(...INLINE_GOOD); }
+function wrong_result(): callable { return relay(...INLINE_RESULT); }
+function wrong_doc_result(): callable { return relay(...INLINE_DOC); }
+function by_reference(): callable { return relay(...INLINE_REFERENCE); }
+function optional_arg(): callable { return relay(...INLINE_OPTIONAL); }
+function required_arg(): callable { return relay(...INLINE_REQUIRED); }
+function nested_factory(): callable { return invoke(...MAKE); }
+function with_position(): callable { return choose(...POSITIONAL); }
+function spread(): callable { return relay(...[...FN_GOOD, ...FN_BAD]); }
+function overwritten_good(): callable { return relay(...[...FN_BAD, ...FN_GOOD]); }
+function union_left(): callable { return relay(...(FN_BAD + FN_GOOD)); }
+function union_control(): callable { return relay(...(FN_GOOD + FN_BAD)); }
+function live_override(): callable { return relay(...[...FN_GOOD, 'callback' => bad(...)]); }
+function private_method(): callable { return relay(...Bound::PRIVATE); }
+function protected_method(): callable { return relay(...Bound::PROTECTED); }
+function public_method(): callable { return relay(...Bound::PUBLIC); }
+function bound_closure(): callable { return relay(...Bound::ANONYMOUS); }
+function trait_string(): callable { return relay(...StringHost::TRAIT_OPTIONS); }
+function trait_integer(): callable { return relay(...IntHost::TRAIT_OPTIONS); }
+function trait_inherited(): callable { return relay(...DerivedHost::TRAIT_OPTIONS); }
+function trait_parent(): callable { return relay(...DerivedHost::TRAIT_PARENT); }
+function inaccessible(): callable { return relay(...Unrelated::INVALID); }
+
+function check(): void {
+    install(named(...)); // callback parameter #1 cannot accept int
+    install(good_named(...));
+    install(imported(...)); // callback parameter #1 cannot accept int
+    install(global_fallback(...)); // callback parameter #1 cannot accept int
+    install(alias(...)); // callback parameter #1 cannot accept int
+    install(offset(...)); // callback parameter #1 cannot accept int
+    install(copied(...)); // callback parameter #1 cannot accept int
+    install(anonymous(...)); // callback parameter #1 cannot accept int
+    install(compatible(...));
+    install(wrong_result(...)); // callback returns int, expected string
+    install(wrong_doc_result(...)); // callback returns int, expected string
+    install(by_reference(...)); // callback parameter #1 requires a reference
+    install(optional_arg(...));
+    install(required_arg(...)); // callback requires 2 parameters
+    install(nested_factory(...)); // callback parameter #1 cannot accept int
+    install(with_position(...)); // callback parameter #1 cannot accept int
+    install(spread(...)); // callback parameter #1 cannot accept int
+    install(overwritten_good(...));
+    install(union_left(...)); // callback parameter #1 cannot accept int
+    install(union_control(...));
+    install(live_override(...)); // callback parameter #1 cannot accept int
+    install(private_method(...)); // callback parameter #1 cannot accept int
+    install(protected_method(...)); // callback parameter #1 cannot accept int
+    install(public_method(...));
+    install(bound_closure(...));
+    install(trait_string(...)); // callback parameter #1 cannot accept int
+    install(trait_integer(...));
+    install(trait_inherited(...)); // callback parameter #1 cannot accept int
+    install(trait_parent(...)); // callback parameter #1 cannot accept int
+    install(inaccessible(...));
+    install_closure(good_named(...));
+    install_closure(anonymous(...)); // callback parameter #1 cannot accept int
+    install_closure(private_method(...)); // callback parameter #1 cannot accept int
+}
+"#;
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, snippet)| (line, snippet)))
+            .collect();
+        let check_start = source
+            .lines()
+            .position(|line| line == "function check(): void {")
+            .unwrap();
+        for version in ["8.4", "8.5"] {
+            let config = Config::from_value(&serde_json::json!({
+                "phpVersion": version,
+                "diagnostics": { "typeErrors": true }
+            }));
+            let (connection, _client) = Connection::memory();
+            let mut server = Server::new(connection, config);
+            let path = PathBuf::from("/virtual/callable-constant-expressions.php");
+            server.open_document(path.clone(), 1, source.to_owned());
+            let items = diagnostics(&server, &path);
+            for feature in ["Closures", "First-class callables"] {
+                let version_message =
+                    format!("{feature} in constant expressions (requires PHP 8.5");
+                assert_eq!(
+                    items
+                        .iter()
+                        .any(|item| item.message.starts_with(&version_message)),
+                    version == "8.4",
+                    "{version}: {items:#?}"
+                );
+            }
+            let mut actual: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.range.start.line as usize > check_start)
+                .map(|item| (item.range.start.line as usize, item.message))
+                .collect();
+            if version == "8.4" {
+                assert!(actual.is_empty(), "{actual:#?}");
+                continue;
+            }
+            actual.sort_unstable();
+            assert_eq!(
+                actual.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+                expected.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+                "{actual:#?}"
+            );
+            for ((_, message), (_, snippet)) in actual.iter().zip(&expected) {
+                assert!(
+                    message.contains(snippet),
+                    "{message:?} should contain {snippet:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_unpacking_obeys_the_target_php_version() {
+        let source = r#"<?php
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+function relay(callable $cb): callable { return $cb; }
+function positional(): callable { return relay(...[function(string $x): string { return $x; }]); }
+function numeric_spread(): callable { return relay(...[...[function(string $x): string { return $x; }]]); }
+function named_unpack(): callable { return relay(...['cb' => function(string $x): string { return $x; }]); }
+function named_spread(): callable { return relay(...[...['cb' => function(string $x): string { return $x; }]]); }
+function named_after_unpack(): callable { return relay(...[], cb: function(string $x): string { return $x; }); }
+install('positional');
+install('numeric_spread');
+install('named_unpack');
+install('named_spread');
+install('named_after_unpack');
+"#;
+        for (version, expected) in [("7.3", 1), ("7.4", 2), ("8.0", 3), ("8.1", 5)] {
+            let config = Config::from_value(&serde_json::json!({
+                "phpVersion": version,
+                "diagnostics": { "typeErrors": true }
+            }));
+            let (connection, _client) = Connection::memory();
+            let mut server = Server::new(connection, config);
+            let path = PathBuf::from("/virtual/unpack-version.php");
+            server.open_document(path.clone(), 1, source.to_owned());
+            let actual: Vec<_> = diagnostics(&server, &path)
+                .into_iter()
+                .filter(|item| {
+                    item.message
+                        .contains("callback parameter #1 cannot accept int")
+                })
+                .map(|item| item.range.start.line)
+                .collect();
+            assert_eq!(actual, (9..9 + expected).collect::<Vec<_>>(), "{version}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_follow_delegated_factories_and_bound_callable_arguments() {
+        let source = r#"<?php
+namespace {
+    function fallback_factory(): \Closure { return fn(string $arg): string => $arg; }
+}
+namespace App {
+use Closure;
+
+/** @param callable(): callable(int): string $factory */
+function install(callable $factory): void {}
+/** @param callable(): ((callable(int): string)|(callable(string): string)) $factory */
+function install_either(callable $factory): void {}
+function bad(): Closure { return fn(string $arg): string => $arg; }
+function good(): Closure { return fn(int $arg): string => (string) $arg; }
+function delegate(): Closure { return bad(); }
+function double_delegate(): Closure { return delegate(); }
+function correct(): Closure { return good(); }
+function fallback(): Closure { return fallback_factory(); }
+function pass(callable $callback): callable { return $callback; }
+function reordered(int $ignored, callable $result): callable {
+    $local = $result;
+    return pass(callback: $local);
+}
+/** @template T
+ * @param T $value
+ * @return T
+ */
+function preserve($value) { return $value; }
+function forward_bad(): callable {
+    return reordered(result: fn(string $arg): string => $arg, ignored: 0);
+}
+function forward_good(): callable {
+    return reordered(result: fn(int $arg): string => (string) $arg, ignored: 0);
+}
+function generic_argument(): callable {
+    return preserve(fn(string $arg): string => $arg);
+}
+function run_factory(callable $factory): callable { return $factory(); }
+function indirect(): callable { return run_factory(bad(...)); }
+function indirect_good(): callable { return run_factory(good(...)); }
+function alias_result(): callable { $local = delegate(); return $local; }
+function local_factory(): callable { $make = bad(...); return $make(); }
+function branched(bool $flag = false): callable {
+    if ($flag) { $value = bad(); } else { $value = good(); }
+    return $value;
+}
+function conditional(bool $flag = false): callable { return $flag ? bad() : good(); }
+function with_finally(): Closure {
+    try { return bad(); } finally { return good(); }
+}
+/** @return callable(string): string */
+function documented(): Closure { return bad(); }
+function documented_relay(): Closure { return documented(); }
+function recursive_one(): Closure { return recursive_two(); }
+function recursive_two(): Closure { return recursive_one(); }
+function not_enough(): callable { return pass(); }
+function dynamically_unpacked(array $args = []): callable { return pass(...$args); }
+class Factory {
+    private static function hidden(): Closure { return bad(); }
+    public static function factory(): Closure { return self::hidden(); }
+    public static function late(): Closure { return static::customize(); }
+    public static function customize(): Closure { return bad(); }
+    public function virtual_factory(): Closure { return bad(); }
+    final public function fixed_factory(): Closure { return bad(); }
+}
+final class Compatible extends Factory {
+    public function virtual_factory(): Closure { return good(); }
+    public static function customize(): Closure { return good(); }
+}
+function exact_receiver(): Closure { return (new Factory())->virtual_factory(); }
+function possible_override(?Factory $factory = null): Closure { return ($factory ?? new Compatible())->virtual_factory(); }
+function final_receiver(Factory $factory = new Factory()): Closure { return $factory->fixed_factory(); }
+function check(bool $flag): void {
+    install(delegate(...)); // callback parameter #1 cannot accept int
+    install(double_delegate(...)); // callback parameter #1 cannot accept int
+    install(correct(...));
+    install(fallback(...)); // callback parameter #1 cannot accept int
+    install(forward_bad(...)); // callback parameter #1 cannot accept int
+    install(forward_good(...));
+    install(generic_argument(...)); // callback parameter #1 cannot accept int
+    install(indirect(...)); // callback parameter #1 cannot accept int
+    install(indirect_good(...));
+    install(alias_result(...)); // callback parameter #1 cannot accept int
+    install(local_factory(...)); // callback parameter #1 cannot accept int
+    install(branched(...)); // callback parameter #1 cannot accept int
+    install(conditional(...)); // callback parameter #1 cannot accept int
+    install_either(conditional(...));
+    install(with_finally(...));
+    install(documented_relay(...)); // delegated factory returns Closure(string): string
+    install(recursive_one(...));
+    install(not_enough(...));
+    install(dynamically_unpacked(...));
+    install(Factory::factory(...)); // callback parameter #1 cannot accept int
+    install(Compatible::late(...));
+    install(exact_receiver(...)); // callback parameter #1 cannot accept int
+    install(possible_override(...));
+    install(final_receiver(...)); // callback parameter #1 cannot accept int
+    install(fn(): Closure => bad()); // callback parameter #1 cannot accept int
+    install($flag ? delegate(...) : correct(...));
+}
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let path = PathBuf::from("/virtual/delegated-callables.php");
+        server.open_document(path.clone(), 1, source.to_owned());
+        let expected: Vec<_> = source
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.split_once(" // ").map(|(_, message)| (line, message)))
+            .collect();
+        let mut actual: Vec<_> = diagnostics(&server, &path)
+            .into_iter()
+            .map(|item| (item.range.start.line as usize, item.message))
+            .collect();
+        // The deliberately invalid call is diagnosed independently of its
+        // factory's result.
+        let binding = source
+            .lines()
+            .position(|line| line.contains("return pass();"))
+            .unwrap();
+        assert!(
+            actual
+                .iter()
+                .any(|(line, message)| *line == binding && message.contains("Required argument"))
+        );
+        actual.retain(|(line, _)| *line != binding);
+        actual.sort_unstable();
+        assert_eq!(actual.len(), expected.len(), "{actual:#?}");
+        for ((actual_line, message), (line, snippet)) in actual.iter().zip(expected) {
+            assert_eq!(*actual_line, line, "{actual:#?}");
+            assert!(
+                message.contains(snippet),
+                "{message:?} should contain {snippet:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_callable_aliases_use_the_current_provider_scope() {
+        let provider = r#"<?php
+namespace Values;
+class Selected {}
+class Replacement {}
+
+namespace Contracts;
+use Values\Selected as Item;
+/** @phpstan-type Inner callable(int): Item */
+class Signatures {}
+"#;
+        let consumer = r#"<?php
+namespace App;
+use Contracts\Signatures;
+use Values\Replacement;
+class Item {}
+
+/**
+ * @phpstan-import-type Inner from Signatures
+ * @phpstan-type Receiver callable(callable(int): Replacement): void
+ */
+class Dispatch {
+    /** @param callable(Inner): void $consumer */
+    public static function run(callable $consumer): void {}
+
+    /** @param callable(int): Replacement $inner */
+    public static function consume(callable $inner): void {}
+
+    /** @param Receiver $receiver */
+    public static function forward(callable $receiver): void {
+        self::run(self::consume(...)); // expected mismatch
+        self::run($receiver); // expected mismatch
+    }
+}
+"#;
+        let (connection, _client) = Connection::memory();
+        let mut server = Server::new(connection, Config::default());
+        server.config.diagnostics.type_errors = true;
+        let provider_path = PathBuf::from("/virtual/nested-callable-provider.php");
+        let consumer_path = PathBuf::from("/virtual/nested-callable-consumer.php");
+        server.open_document(provider_path.clone(), 1, provider.to_owned());
+        server.open_document(consumer_path.clone(), 1, consumer.to_owned());
+        let expected_lines: Vec<_> = consumer
+            .lines()
+            .enumerate()
+            .filter_map(|(line, text)| text.contains("// expected mismatch").then_some(line as u32))
+            .collect();
+        let mut actual_lines: Vec<_> = diagnostics(&server, &consumer_path)
+            .into_iter()
+            .map(|item| {
+                assert!(
+                    item.message
+                        .contains("cannot accept callable(int): Values\\Selected"),
+                    "{}",
+                    item.message
+                );
+                assert!(
+                    item.message
+                        .contains("expects callable(int): Values\\Replacement"),
+                    "{}",
+                    item.message
+                );
+                item.range.start.line
+            })
+            .collect();
+        actual_lines.sort_unstable();
+        assert_eq!(actual_lines, expected_lines);
+        server.open_document(
+            provider_path,
+            2,
+            provider.replace("use Values\\Selected", "use Values\\Replacement"),
+        );
+        assert!(diagnostics(&server, &consumer_path).is_empty());
     }
 
     #[test]

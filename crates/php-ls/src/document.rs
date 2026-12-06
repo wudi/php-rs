@@ -93,6 +93,7 @@ fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
 /// An open text document.
 pub struct Document {
     pub path: PathBuf,
+    pub(crate) client_uri: Option<lsp_types::Uri>,
     pub version: i32,
     pub text: String,
     pub lines: LineIndex,
@@ -103,6 +104,7 @@ impl Document {
         let lines = LineIndex::new(&text);
         Self {
             path,
+            client_uri: None,
             version,
             text,
             lines,

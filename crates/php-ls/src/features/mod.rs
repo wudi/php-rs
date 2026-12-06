@@ -7,6 +7,7 @@ pub mod completion;
 mod css;
 pub mod definition;
 pub mod diagnostics;
+mod embedded_echo;
 mod embedded_formatting;
 pub mod folding;
 pub mod formatting;

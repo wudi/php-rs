@@ -14,15 +14,19 @@ use lrpar::{Lexeme, Lexer, NonStreamingLexer};
 use php_lexer::TokenKind as K;
 
 lrpar::lrpar_mod!("zend.y");
+lrpar::lrpar_mod!("zend_legacy.y");
 include!(concat!(env!("OUT_DIR"), "/token_map.rs"));
 include!(concat!(env!("OUT_DIR"), "/rule_map.rs"));
 include!(concat!(env!("OUT_DIR"), "/err_table.rs"));
 
+mod legacy_syntax;
 pub mod lit;
 mod token_roles;
 pub(crate) mod tree;
+mod versioned_syntax;
 
 pub use token_roles::{FormattingSyntax, TokenRole};
+pub use versioned_syntax::{SyntaxChange, VersionedSyntax};
 
 use lit::Num;
 
@@ -331,13 +335,36 @@ fn parse_lexed_tree(
     tokens: &[php_lexer::Token],
     lex_errors: Vec<php_lexer::LexError>,
 ) -> Result<ParseNode, ParseError> {
+    parse_tree_with_offsets(src, tokens, lex_errors, false)
+}
+
+fn parse_tree_with_offsets(
+    src: &[u8],
+    tokens: &[php_lexer::Token],
+    lex_errors: Vec<php_lexer::LexError>,
+    allow_legacy_offsets: bool,
+) -> Result<ParseNode, ParseError> {
     let (lexer, lex_errors) = lexemes(src, tokens, lex_errors).map_err(|name| ParseError {
         line: 0,
         message: format!("no grammar terminal for {name}"),
         offset: 0,
         scanner: false,
     })?;
-    let (tree, errs) = zend_y::parse(&lexer);
+    let (mut tree, mut errs) = zend_y::parse(&lexer);
+    let mut legacy_offsets = false;
+    if allow_legacy_offsets && let Some(lrpar::LexParseError::ParseError(error)) = errs.first() {
+        let offset = error.lexeme().span().start();
+        if src.get(offset) == Some(&b'{') {
+            let (candidate, errors) = zend_legacy_y::parse(&lexer);
+            if errors.is_empty()
+                || matches!(errors.first(), Some(lrpar::LexParseError::ParseError(error))
+                    if error.lexeme().span().start() > offset)
+            {
+                (tree, errs) = (candidate, errors);
+                legacy_offsets = true;
+            }
+        }
+    }
     // a scanner error raised before the token the parser gave up on is the
     // error Zend reports (the scanner's T_ERROR token fails the parse there).
     // A nesting error at end of input is raised while scanning past the last
@@ -433,17 +460,20 @@ fn parse_lexed_tree(
             // The clause needs the whole token stream bison saw: it replays the
             // parse to the failing state because default reductions move the
             // error to a later state than lrpar reports.
-            let stream: Vec<u32> = lexer
-                .0
-                .iter()
-                .map(|l| l.tok_id())
-                .chain(std::iter::once(ERR_EOF))
-                .collect();
-            let mut names: Vec<&str> = vec![""; TOKENS.len()];
-            for (&k, &v) in ids {
-                names[v as usize] = k;
+            let mut clause = String::new();
+            if !legacy_offsets {
+                let stream: Vec<u32> = lexer
+                    .0
+                    .iter()
+                    .map(|l| l.tok_id())
+                    .chain(std::iter::once(ERR_EOF))
+                    .collect();
+                let mut names: Vec<&str> = vec![""; TOKENS.len()];
+                for (&k, &v) in ids {
+                    names[v as usize] = k;
+                }
+                clause = zend_err::expecting_clause(&stream, &names);
             }
-            let mut clause = zend_err::expecting_clause(&stream, &names);
             // `namespace NAMEspace\xyz` is scanned as a namespace-relative
             // name. Bison reports the only valid namespace-declaration
             // continuation here even though lrpar stops one reduction sooner.
@@ -704,6 +734,58 @@ pub fn parse_tokens_for_formatting(
     let program = build_ast(src, &tree, tokens)?;
     let syntax = token_roles::formatting_syntax(src, &tree, &program);
     Ok((program, syntax))
+}
+
+pub struct EditorParse {
+    pub program: php_ast::Program,
+    pub formatting: Option<FormattingSyntax>,
+    pub versioned_syntax: Vec<VersionedSyntax>,
+}
+
+/// Scan editor source, preserving identifier spellings from the selected PHP
+/// release. Byte ranges and trivia still refer to the written source.
+pub fn tokenize_for_editor(
+    src: &[u8],
+    short_tags: bool,
+    target: Option<(u16, u16)>,
+) -> (Vec<php_lexer::Token>, Vec<php_lexer::LexError>) {
+    let separate_names = target.is_some_and(|target| target < (8, 0));
+    let (mut tokens, errors) = php_lexer::tokenize_for_editor(src, short_tags, separate_names);
+    if let Some(target) = target {
+        tokens = legacy_syntax::adapt(src, tokens, target);
+    }
+    (tokens, errors)
+}
+
+/// Parse a buffer once, optionally retaining the grammar facts requested by an
+/// editor. The target limits reported language features and leaves the tree
+/// available for editing operations. Pass the tokens and errors returned by
+/// [tokenize_for_editor] for the same target.
+pub fn parse_tokens_for_editor(
+    src: &[u8],
+    tokens: &[php_lexer::Token],
+    errors: Vec<php_lexer::LexError>,
+    formatting: bool,
+    target: Option<(u16, u16)>,
+) -> Result<EditorParse, ParseError> {
+    let tree = parse_tree_with_offsets(
+        src,
+        tokens,
+        errors,
+        target.is_some_and(|release| release < (8, 0)),
+    )?;
+    let program = build_ast(src, &tree, tokens)?;
+    let formatting = formatting.then(|| token_roles::formatting_syntax(src, &tree, &program));
+    let versioned_syntax = versioned_syntax::check_syntax(src, tokens, &tree, target);
+    Ok(EditorParse {
+        program,
+        formatting,
+        versioned_syntax,
+    })
+}
+
+fn cast_spelling(text: &[u8]) -> Option<&[u8]> {
+    Some(text.strip_prefix(b"(")?.strip_suffix(b")")?.trim_ascii())
 }
 
 fn build_ast(

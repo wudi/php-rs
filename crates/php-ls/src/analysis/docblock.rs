@@ -1,6 +1,9 @@
 //! Minimal docblock scanning. Only the tags the server uses are parsed, and
 //! malformed input is ignored rather than reported.
 
+use std::borrow::Cow;
+use std::iter::Peekable;
+
 #[derive(Clone, Debug, Default)]
 pub struct DocBlock {
     pub templates: Vec<String>,
@@ -108,8 +111,6 @@ pub(super) enum TypeAlias<'a> {
     Imported { name: &'a str, class: &'a str },
 }
 
-use std::borrow::Cow;
-
 pub(super) fn has_type_aliases(doc: &str) -> bool {
     [
         "@phpstan-type",
@@ -179,37 +180,8 @@ pub(super) fn type_alias<'a>(doc: &'a str, target: &str) -> Option<Option<TypeAl
             }
             let body = tail[end..].trim_start();
             let body = body.strip_prefix('=').unwrap_or(body).trim_start();
-            let mut body = Cow::Borrowed(body);
-            while type_extent(&body).1 > 0
-                && lines.peek().is_some_and(|line| !line.starts_with('@'))
-            {
-                let body = body.to_mut();
-                body.push(' ');
-                body.push_str(lines.next().expect("peeked alias continuation"));
-            }
-            let (mut end, mut depth) = type_extent(&body);
-            // A callable alias can include a space between the return
-            // separator and its type, as in @param callable(): T.
-            if depth == 0
-                && body[..end].ends_with("):")
-                && body[..end]
-                    .split_once('(')
-                    .is_some_and(|(head, _)| matches!(head, "callable" | "Closure" | "\\Closure"))
-            {
-                let output = body[end..].trim_start();
-                let (length, output_depth) = type_extent(output);
-                end = body.len() - output.len() + length;
-                depth = output_depth;
-            }
-            if depth != 0 || end == 0 {
+            let Some(body) = continued_type(body, &mut lines, |_, _| {}) else {
                 continue;
-            }
-            let body = match body {
-                Cow::Borrowed(text) => Cow::Borrowed(&text[..end]),
-                Cow::Owned(mut text) => {
-                    text.truncate(end);
-                    Cow::Owned(text)
-                }
             };
             TypeAlias::Local(body)
         };
@@ -230,8 +202,11 @@ pub(super) fn has_call_effects(doc: &str) -> bool {
 pub fn parse(doc: &str) -> DocBlock {
     let mut block = DocBlock::default();
     let mut param_priorities = smallvec::SmallVec::<[u8; 8]>::new();
-    for line in doc.lines() {
-        let line = line.trim().trim_start_matches('*').trim();
+    let mut lines = doc
+        .lines()
+        .map(|line| line.trim().trim_start_matches('*').trim())
+        .peekable();
+    while let Some(line) = lines.next() {
         let Some(rest) = line.strip_prefix('@') else {
             continue;
         };
@@ -346,9 +321,16 @@ pub fn parse(doc: &str) -> DocBlock {
                     }
                 }
             }
-            "return" => block.return_type = Some(take_type(rest).0),
-            "phpstan-return" => block.phpstan_return = Some(take_type(rest).0),
-            "psalm-return" => block.psalm_return = Some(take_type(rest).0),
+            "return" | "phpstan-return" | "psalm-return" => {
+                let slot = match tag {
+                    "phpstan-return" => &mut block.phpstan_return,
+                    "psalm-return" => &mut block.psalm_return,
+                    _ => &mut block.return_type,
+                };
+                if let Some(ty) = continued_type(rest, &mut lines, |_, _| {}) {
+                    *slot = Some(ty.into_owned());
+                }
+            }
             "throws" | "phpstan-throws" | "psalm-throws" => {
                 let (ty, _) = take_type(rest);
                 if !ty.is_empty() {
@@ -479,16 +461,21 @@ pub(super) fn replace_type_names(
     Some(output)
 }
 
-fn member_tags(doc: &str) -> impl Iterator<Item = (&str, &str)> {
+fn member_lines(doc: &str) -> impl Iterator<Item = &str> {
     doc.strip_prefix("/**")
         .and_then(|doc| doc.strip_suffix("*/"))
         .into_iter()
         .flat_map(str::lines)
-        .filter_map(|line| {
-            let line = line.trim_start().trim_start_matches('*').trim_start();
-            let (tag, rest) = line.split_once(char::is_whitespace)?;
-            Some((tag, rest.trim_start()))
-        })
+        .map(|line| line.trim().trim_start_matches('*').trim())
+}
+
+fn split_tag(line: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = line.split_once(char::is_whitespace)?;
+    Some((tag, rest.trim_start()))
+}
+
+fn member_tags(doc: &str) -> impl Iterator<Item = (&str, &str)> {
+    member_lines(doc).filter_map(split_tag)
 }
 
 /// Byte offsets of a function parameter's name, excluding the dollar sign.
@@ -497,7 +484,11 @@ pub(crate) fn parameter_name_offsets(doc: &str, name: &str) -> Vec<usize> {
 
     let mut offsets = Vec::new();
     let offset_of = |part: &str| part.as_ptr() as usize - doc.as_ptr() as usize;
-    for (tag, rest) in member_tags(doc) {
+    let mut lines = member_lines(doc).peekable();
+    while let Some(line) = lines.next() {
+        let Some((tag, rest)) = split_tag(line) else {
+            continue;
+        };
         match tag {
             "@param"
             | "@phpstan-param"
@@ -530,8 +521,14 @@ pub(crate) fn parameter_name_offsets(doc: &str, name: &str) -> Vec<usize> {
                 }
             }
             "@return" | "@phpstan-return" | "@psalm-return" => {
-                let (_, end) = take_type(rest);
-                let mut pending = vec![&rest[..end]];
+                let mut origins = smallvec::SmallVec::<[(usize, usize); 4]>::new();
+                origins.push((0, offset_of(rest)));
+                let Some(annotation) = continued_type(rest, &mut lines, |at, raw| {
+                    origins.push((at, offset_of(raw)));
+                }) else {
+                    continue;
+                };
+                let mut pending = vec![annotation.as_ref()];
                 while let Some(ty) = pending.pop() {
                     let ty = ty.trim();
                     if !ty.contains(" is ") {
@@ -541,7 +538,10 @@ pub(crate) fn parameter_name_offsets(doc: &str, name: &str) -> Vec<usize> {
                         if let Some(parameter) = subject.strip_prefix('$')
                             && parameter == name
                         {
-                            offsets.push(offset_of(parameter));
+                            let offset = parameter.as_ptr() as usize - annotation.as_ptr() as usize;
+                            let (joined, source) =
+                                origins[origins.partition_point(|(at, _)| *at <= offset) - 1];
+                            offsets.push(source + offset - joined);
                         }
                         pending.extend([no, yes]);
                     } else if let Some(parts) = split_top(ty, '|') {
@@ -797,19 +797,7 @@ fn parse_param(rest: &str) -> Option<DocParam> {
 
 fn parse_named_type(rest: &str) -> Option<(DocParam, usize)> {
     let (type_text, end) = take_type(rest);
-    let mut tail = rest[end..].trim_start();
-    // Callable PHPDoc can have whitespace after the return separator.
-    let type_text = if type_text.ends_with("):")
-        && type_text
-            .split_once('(')
-            .is_some_and(|(head, _)| matches!(head, "callable" | "Closure" | "\\Closure"))
-    {
-        let (ret, end) = take_type(tail);
-        tail = tail[end..].trim_start();
-        format!("{type_text}{ret}")
-    } else {
-        type_text
-    };
+    let tail = rest[end..].trim_start();
     let mut words = tail.splitn(2, char::is_whitespace);
     let name = words
         .next()?
@@ -837,9 +825,44 @@ fn take_type(rest: &str) -> (String, usize) {
     (rest[..end].trim().to_owned(), end)
 }
 
+fn continued_type<'a>(
+    first: &'a str,
+    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
+    mut continuation: impl FnMut(usize, &'a str),
+) -> Option<Cow<'a, str>> {
+    let mut body = Cow::Borrowed(first);
+    let (end, depth) = loop {
+        let extent = type_extent(&body);
+        if extent.1 <= 0 || lines.peek().is_none_or(|line| line.starts_with('@')) {
+            break extent;
+        }
+        let text = body.to_mut();
+        text.push(' ');
+        let raw = lines.next().expect("peeked type continuation");
+        continuation(text.len(), raw);
+        text.push_str(raw);
+    };
+    if depth != 0 || end == 0 {
+        return None;
+    }
+    Some(match body {
+        Cow::Borrowed(text) => Cow::Borrowed(&text[..end]),
+        Cow::Owned(mut text) => {
+            text.truncate(end);
+            Cow::Owned(text)
+        }
+    })
+}
+
 fn type_extent(rest: &str) -> (usize, i32) {
+    let callable = rest
+        .strip_prefix('?')
+        .unwrap_or(rest)
+        .split_once('(')
+        .is_some_and(|(head, _)| matches!(head, "callable" | "Closure" | "\\Closure"));
     let mut depth = 0i32;
     let mut end = rest.len();
+    let mut return_separator = false;
     let mut quote = None;
     let mut escaped = false;
     for (i, byte) in rest.bytes().enumerate() {
@@ -857,13 +880,17 @@ fn type_extent(rest: &str) -> (usize, i32) {
             quote = Some(byte);
             continue;
         }
+        if matches!(byte, b' ' | b'\t') && depth <= 0 {
+            if return_separator {
+                continue;
+            }
+            end = i;
+            break;
+        }
+        return_separator = callable && byte == b':' && depth == 0 && rest[..i].ends_with(')');
         match byte {
             b'<' | b'(' | b'{' | b'[' => depth += 1,
             b'>' | b')' | b'}' | b']' => depth -= 1,
-            b' ' | b'\t' if depth <= 0 => {
-                end = i;
-                break;
-            }
             _ => {}
         }
     }
@@ -873,6 +900,37 @@ fn type_extent(rest: &str) -> (usize, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiline_return_types_keep_parameter_source_offsets() {
+        let doc = concat!(
+            "/**\r\n",
+            " * @phpstan-return static<\r\n",
+            " *     ($option is (array|string) ? int : string),\r\n",
+            " *     static<($option is false ? int : string)>\r\n",
+            " * > Description.\r\n",
+            " * @psalm-return array<\r\n",
+            " * @param bool $option\r\n",
+            " */",
+        );
+        let block = parse(doc);
+        assert_eq!(
+            block.phpstan_return.as_deref(),
+            Some(
+                "static< ($option is (array|string) ? int : string), static<($option is false ? int : string)> >"
+            )
+        );
+        assert!(block.psalm_return.is_none());
+        assert_eq!(block.params[0].name, "option");
+        let mut offsets = parameter_name_offsets(doc, "option");
+        offsets.sort_unstable();
+        assert_eq!(
+            offsets,
+            doc.match_indices("$option")
+                .map(|(offset, _)| offset + 1)
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn rename_offsets_follow_parameter_bindings_in_doc_tags() {

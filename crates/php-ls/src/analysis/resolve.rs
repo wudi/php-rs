@@ -16,6 +16,7 @@ use super::{CallArg, CallSite, CallTarget, FileAnalysis, Scope, VarOccurrence};
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct NsContext {
     pub namespace: String,
+    pub(crate) declaration: Option<php_ast::Span>,
     /// lowercase alias -> fully qualified name
     classes: HashMap<String, String>,
     functions: HashMap<String, String>,
@@ -56,6 +57,27 @@ impl NsContext {
         }
     }
 
+    pub(crate) fn remap_imports(
+        &mut self,
+        mut remap: impl FnMut(super::RefKind, &str) -> Option<String>,
+    ) -> bool {
+        use super::RefKind;
+        let mut changed = false;
+        for (kind, imports) in [
+            (RefKind::Class, &mut self.classes),
+            (RefKind::Function, &mut self.functions),
+            (RefKind::Const, &mut self.consts),
+        ] {
+            for fqn in imports.values_mut() {
+                if let Some(replacement) = remap(kind, fqn) {
+                    changed |= *fqn != replacement;
+                    *fqn = replacement;
+                }
+            }
+        }
+        changed
+    }
+
     fn qualify(&self, text: &str) -> String {
         if self.namespace.is_empty() {
             text.to_owned()
@@ -65,7 +87,7 @@ impl NsContext {
     }
 
     /// The single class name a written name denotes.
-    pub fn class_name(&self, name: &Name) -> String {
+    pub fn class_name(&self, name: &Name<impl AsRef<[u8]>>) -> String {
         let text = name_text(name);
         match name.kind {
             NameKind::FullyQualified => text.to_owned(),
@@ -89,26 +111,73 @@ impl NsContext {
     }
 
     /// Candidate names for a function reference, in lookup order.
-    pub fn function_candidates(&self, name: &Name) -> Vec<String> {
+    pub fn function_candidates(&self, name: &Name<impl AsRef<[u8]>>) -> Vec<String> {
         self.candidates(name, &self.functions, false)
     }
 
+    pub(super) fn possible_builtin_function(
+        &self,
+        name: &Name,
+        catalog: super::builtins::Catalog,
+    ) -> Option<&'static super::builtins::BuiltinFunction> {
+        let text = name_text(name);
+        match name.kind {
+            NameKind::FullyQualified => catalog.function(text),
+            NameKind::Relative => None,
+            NameKind::Unqualified => {
+                if !self.functions.is_empty()
+                    && !text.contains('\\')
+                    && let Some(import) = self.functions.get(&text.to_lowercase())
+                {
+                    return catalog.function(import);
+                }
+                catalog.function(text)
+            }
+        }
+    }
+
     fn may_call_extract(&self, name: &Name) -> bool {
-        (name_text(name).eq_ignore_ascii_case("extract") || !self.functions.is_empty())
+        self.may_call_global_function(name, "extract")
+    }
+
+    pub(super) fn may_call_global_function(&self, name: &Name, function: &str) -> bool {
+        (name_text(name).eq_ignore_ascii_case(function) || !self.functions.is_empty())
             && self
                 .function_candidates(name)
                 .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case("extract"))
+                .any(|candidate| candidate.eq_ignore_ascii_case(function))
+    }
+
+    pub(super) fn forwarding_candidates(&self, name: &Name) -> Option<super::index::Forwarding> {
+        use super::index::{Forwarding, ForwardingBuiltin};
+
+        let text = name_text(name);
+        let written = ForwardingBuiltin::from_name(text);
+        if written.is_none()
+            && (self.functions.is_empty()
+                || name.kind != NameKind::Unqualified
+                || !self
+                    .functions
+                    .get(&text.to_lowercase())
+                    .is_some_and(|target| ForwardingBuiltin::from_name(target).is_some()))
+        {
+            return None;
+        }
+        let candidates = self.function_candidates(name).into_boxed_slice();
+        let builtin = candidates
+            .iter()
+            .find_map(|name| ForwardingBuiltin::from_name(name))?;
+        Some(Forwarding::named(builtin, candidates))
     }
 
     /// Candidate names for a constant reference, in lookup order.
-    pub fn const_candidates(&self, name: &Name) -> Vec<String> {
+    pub fn const_candidates(&self, name: &Name<impl AsRef<[u8]>>) -> Vec<String> {
         self.candidates(name, &self.consts, true)
     }
 
     fn candidates(
         &self,
-        name: &Name,
+        name: &Name<impl AsRef<[u8]>>,
         aliases: &HashMap<String, String>,
         case_sensitive: bool,
     ) -> Vec<String> {
@@ -127,8 +196,7 @@ impl NsContext {
                 if let Some(i) = text.find('\\') {
                     // Qualified: imports or the current namespace, never global.
                     let (first, rest) = (&text[..i], &text[i + 1..]);
-                    return match aliases.get(&key(first)) {
-                        Some(fqn) if rest.is_empty() => vec![fqn.clone()],
+                    return match self.classes.get(&first.to_lowercase()) {
                         Some(fqn) => vec![format!("{fqn}\\{rest}")],
                         None => vec![self.qualify(text)],
                     };
@@ -290,7 +358,7 @@ pub(crate) fn first_variable_write<'a>(
         .or_insert(at);
 }
 
-fn is_superglobal(name: &str) -> bool {
+pub(super) fn is_superglobal(name: &str) -> bool {
     matches!(
         name,
         "this"
@@ -337,8 +405,8 @@ pub fn visible_vars(scopes: &[Scope], mut scope: usize) -> Vec<String> {
     }
 }
 
-pub fn name_text(name: &Name) -> &str {
-    std::str::from_utf8(&name.text).unwrap_or("")
+pub fn name_text(name: &Name<impl AsRef<[u8]>>) -> &str {
+    std::str::from_utf8(name.text.as_ref()).unwrap_or("")
 }
 
 /// Splits at the last `\` into (leading, last). No separator gives ("", text).
@@ -346,6 +414,17 @@ pub fn split_last(text: &str) -> (&str, &str) {
     match text.rfind('\\') {
         Some(i) => (&text[..i], &text[i + 1..]),
         None => ("", text),
+    }
+}
+
+/// PHP folds the namespace portion of a global constant name, and preserves
+/// the spelling of its final identifier.
+pub(crate) fn constant_key(name: &str) -> String {
+    let (namespace, short) = split_last(name);
+    if namespace.is_empty() {
+        short.to_owned()
+    } else {
+        format!("{}\\{short}", namespace.to_ascii_lowercase())
     }
 }
 

@@ -1,4 +1,4 @@
-//! Static contracts from PhpStorm metadata files.
+//! Static contracts from workspace metadata files.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -134,33 +134,57 @@ pub(crate) enum ArgumentValue {
     Set(Arc<str>),
 }
 
-pub(crate) type ArgumentStrings = Option<Arc<Vec<(usize, Arc<str>)>>>;
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+pub(crate) struct ArgumentString(
+    usize,
+    #[serde(with = "super::index::disk_cache::shared_arc")] Arc<str>,
+);
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+pub(crate) enum LiteralArguments {
+    Single(ArgumentString),
+    Multiple(Box<[ArgumentString]>),
+}
+
+impl LiteralArguments {
+    pub(super) fn at(&self, position: usize) -> Option<&Arc<str>> {
+        let values = match self {
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Multiple(values) => values,
+        };
+        values
+            .iter()
+            .find(|value| value.0 == position)
+            .map(|value| &value.1)
+    }
+}
+
+pub(crate) type ArgumentStrings = Option<Arc<LiteralArguments>>;
 
 pub(crate) fn argument_strings(
     strings: impl Iterator<Item = (usize, Arc<str>)>,
 ) -> ArgumentStrings {
-    let mut strings = strings.peekable();
-    strings.peek()?;
-    Some(Arc::new(strings.collect()))
+    let mut strings = strings.map(|(position, value)| ArgumentString(position, value));
+    let first = strings.next()?;
+    let values = match strings.next() {
+        Some(second) => {
+            LiteralArguments::Multiple([first, second].into_iter().chain(strings).collect())
+        }
+        None => LiteralArguments::Single(first),
+    };
+    Some(Arc::new(values))
 }
 
 pub(crate) fn literal_string(expr: &Expr) -> Option<Arc<str>> {
-    match &expr.kind {
-        ExprKind::Str(value) if value.len() <= 1024 => {
-            std::str::from_utf8(value).ok().map(Into::into)
-        }
-        ExprKind::Parenthesized(expr) => literal_string(expr),
-        _ => None,
-    }
+    literal_text(expr).map(Into::into)
 }
 
-pub(super) fn call_strings(args: &[Arg]) -> ArgumentStrings {
-    argument_strings(
-        args.iter()
-            .take_while(|arg| !arg.unpack)
-            .enumerate()
-            .filter_map(|(position, arg)| Some((position, literal_string(&arg.value)?))),
-    )
+pub(super) fn literal_text(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Str(value) if value.len() <= 1024 => std::str::from_utf8(value).ok(),
+        ExprKind::Parenthesized(expr) => literal_text(expr),
+        _ => None,
+    }
 }
 
 pub(super) fn collect(program: &[Stmt]) -> Metadata {

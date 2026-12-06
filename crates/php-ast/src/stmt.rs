@@ -16,9 +16,9 @@ pub enum NameKind {
 /// A possibly-qualified name; `parts` holds the text without a leading `\` or `namespace\`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, PartialEq, Debug)]
-pub struct Name {
+pub struct Name<Text = Bytes> {
     pub kind: NameKind,
-    pub text: Bytes,
+    pub text: Text,
     /// the name token as written (leading `\` / `namespace\` included)
     pub span: Span,
 }

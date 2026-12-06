@@ -218,6 +218,46 @@ fn emit_err_table(grm: &YaccGrammar<u32>, out_dir: &str) {
     std::fs::write(format!("{out_dir}/err_table.rs"), s).unwrap();
 }
 
+/// The editor can parse the PHP 7 brace-offset productions alongside modern
+/// syntax. Keep the Zend grammar and its error tables intact for the runtime.
+fn build_legacy_offset_grammar(modern: &lrpar::CTParser<u32>, out_dir: &str) {
+    println!("cargo:rerun-if-changed=src/zend.y");
+    let mut grammar = std::fs::read_to_string("src/zend.y").unwrap();
+    for (rule, production) in [
+        (
+            "callable_variable:\n   simple_variable",
+            "variable '{' expr '}'\n  | '(' expr ')' '{' expr '}'\n  | dereferenceable_scalar '{' expr '}'",
+        ),
+        (
+            "new_variable:\n   simple_variable",
+            "new_variable '{' expr '}'",
+        ),
+    ] {
+        assert_eq!(grammar.matches(rule).count(), 1, "cannot extend {rule}");
+        grammar = grammar.replacen(rule, &format!("{rule}\n  | {production}"), 1);
+    }
+    // At the seven brace lookaheads the editor prefers shifting an offset
+    // over reducing its receiver to a complete expression.
+    grammar.insert_str(0, "%expect 7\n");
+    let path = format!("{out_dir}/zend_legacy.y");
+    std::fs::write(&path, grammar).unwrap();
+    let parser = CTParserBuilder::<lrlex::DefaultLexerTypes<u32>>::new()
+        .yacckind(YaccKind::Original(YaccOriginalActionKind::GenericParseTree))
+        .recoverer(RecoveryKind::None)
+        .grammar_path(&path)
+        .output_path(format!("{path}.rs"))
+        .mod_name("zend_legacy_y")
+        .build()
+        .unwrap();
+    // Both parsers consume the same lexemes and share the AST builder.
+    assert_eq!(parser.token_map(), modern.token_map());
+    let legacy = parser.yacc_grammar();
+    let modern = modern.yacc_grammar();
+    for rule in modern.iter_rules() {
+        assert_eq!(legacy.rule_name_str(rule), modern.rule_name_str(rule));
+    }
+}
+
 fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let ctp = CTParserBuilder::<lrlex::DefaultLexerTypes<u32>>::new()
@@ -262,4 +302,5 @@ fn main() {
     std::fs::write(format!("{out_dir}/rule_map.rs"), s).unwrap();
 
     emit_err_table(ctp.yacc_grammar(), &out_dir);
+    build_legacy_offset_grammar(&ctp, &out_dir);
 }

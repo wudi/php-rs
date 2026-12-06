@@ -5,7 +5,7 @@ use php_ast::Span;
 use super::index::WorkspaceIndex;
 use super::methods::{self, MethodDeclaration, MethodLookup};
 use super::types::{self, CallbackResult, ConstantLiteral, TypeRef, declares_never};
-use super::{CallSite, CallTarget, FileAnalysis, builtins};
+use super::{CallSite, CallTarget, FileAnalysis};
 
 #[derive(Clone)]
 pub(crate) enum ExitCheck {
@@ -98,7 +98,7 @@ fn call_exits(index: &WorkspaceIndex, analysis: &FileAnalysis, call: &CallSite) 
         } => method_exits(index, &call.receiver_type, name, *is_static, call),
         CallTarget::Callable(target) => callable_exits(index, target, call),
         CallTarget::Constructor { class } => (!index.class_decls(class).is_empty()
-            || builtins::class(class).is_some())
+            || index.builtins.class(class).is_some())
         .then_some(false),
         CallTarget::AnonymousConstructor { .. } => Some(false),
     }
@@ -109,7 +109,8 @@ fn callable_exits(
     target: &CallbackResult,
     call: &CallSite,
 ) -> Option<bool> {
-    match target {
+    let target = target.resolve_call_target(index)?;
+    match target.as_ref() {
         CallbackResult::FunctionCallable { candidates, .. } => {
             function_exits(index, candidates, call)
         }
@@ -153,7 +154,7 @@ fn function_exits(index: &WorkspaceIndex, candidates: &[String], call: &CallSite
         if !declarations.is_empty() {
             return None;
         }
-        if let Some(function) = builtins::function(candidate) {
+        if let Some(function) = index.builtins.function(candidate) {
             return Some(
                 declares_never(function.return_type)
                     || matches_exit_point(index, candidate, call, |i| {
@@ -262,8 +263,9 @@ fn matches_exit_point<'a>(
                 let literal = call
                     .argument_strings
                     .as_ref()
-                    .and_then(|strings| strings.iter().find(|(i, _)| *i == written))
-                    .map(|(_, value)| ConstantLiteral::String(value.clone()));
+                    .and_then(|strings| strings.at(written))
+                    .cloned()
+                    .map(ConstantLiteral::String);
                 let actual = literal.or_else(|| {
                     Some(match &argument.ty {
                         TypeRef::IntegerArgument(value) => ConstantLiteral::Integer(*value),

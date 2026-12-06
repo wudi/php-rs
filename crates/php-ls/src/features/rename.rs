@@ -11,28 +11,35 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lsp_server::{ErrorCode, Request, Response};
 use lsp_types::request::Request as _;
 use lsp_types::{
-    PrepareRenameResponse, RenameParams, TextDocumentPositionParams, TextEdit, Uri, WorkspaceEdit,
-    request as r,
+    PrepareRenameResponse, Range, ReferenceParams, RenameParams, TextDocumentPositionParams,
+    TextEdit, Uri, WorkspaceEdit, request as r,
 };
 use php_ast::Span;
 
-use crate::analysis::builtins;
-use crate::analysis::index::{DeclLocation, NamedCallTarget, ReferenceKind, named_call_targets};
+use crate::analysis::index::{
+    ArrayArgument, ArrayCallInput, ArrayWrapper, ArrayWrapperTarget, CallReceiver, DeclLocation,
+    FileIndex, ForwarderResolution, ForwardingBuiltin, NamedCallTarget, ReferenceKind,
+    WorkspaceIndex, named_call_targets, resolve_forwarder,
+};
 use crate::analysis::resolve;
 use crate::analysis::types::{self, TypeRef, selected_function};
 use crate::analysis::{
-    AnonymousConstructor, DeclKind, FileAnalysis, HeritageKind, MemberKind, MemberRef, Receiver,
-    RefKind,
+    AnonymousConstructor, CallForm, DeclKind, FileAnalysis, HeritageKind, MemberKind, MemberRef,
+    NamedUnpack, Receiver, RefKind,
 };
 use crate::document::LineIndex;
 use crate::features::definition::{self, MethodDeclaration};
 use crate::features::references::{self, Target};
 use crate::features::{cancelled, null, ok, params, util};
 use crate::server::Server;
+
+mod factory;
+mod namespace;
 
 pub(crate) fn is_rename(request: &Request) -> bool {
     matches!(
@@ -41,7 +48,7 @@ pub(crate) fn is_rename(request: &Request) -> bool {
     )
 }
 
-pub(crate) struct ArgumentRename {
+pub(crate) struct ArgumentParameter {
     target: ParameterTarget,
     parameter: lsp_types::Range,
     name: String,
@@ -55,7 +62,7 @@ enum ParameterTarget {
     Closure { path: PathBuf, start: u32 },
 }
 
-impl ArgumentRename {
+impl ArgumentParameter {
     pub(crate) fn path(&self) -> &Path {
         match &self.target {
             ParameterTarget::Declaration(location) => &location.path,
@@ -65,6 +72,7 @@ impl ArgumentRename {
 
     pub(crate) fn resolve(
         server: &Server,
+        request: &Request,
         path: &Path,
         analysis: &FileAnalysis,
         offset: usize,
@@ -73,7 +81,39 @@ impl ArgumentRename {
         if analysis.parse_error.is_some() || server.index.file(path)?.vendor {
             return None;
         }
+        let find_references = request.method == r::References::METHOD;
+        if let Some((source, start, parameter, name, label)) =
+            forwarded_closure_argument(server, path, analysis, offset, false)
+            && (find_references || factory::contains(&server.index, &source, start))
+        {
+            return Some(Self {
+                target: ParameterTarget::Closure {
+                    path: source,
+                    start,
+                },
+                parameter,
+                name: name.to_owned(),
+                caller: path.to_owned(),
+                occurrence: label,
+                selection: range(label),
+            });
+        }
+        if let Some((target, parameter, name, label)) =
+            forwarded_argument_parameter(server, path, analysis, offset, find_references)
+        {
+            return Some(Self {
+                target: ParameterTarget::Declaration(target),
+                parameter,
+                name: name.to_owned(),
+                caller: path.to_owned(),
+                occurrence: label,
+                selection: range(label),
+            });
+        }
         let Some((call, name, label)) = util::named_argument_at(analysis, offset) else {
+            if find_references {
+                return None;
+            }
             let (property, span) = if let Some(index) = util::decl_at(analysis, offset) {
                 let property = analysis.decls.get(index)?;
                 if property.kind != DeclKind::Property {
@@ -109,19 +149,42 @@ impl ArgumentRename {
                 selection: range(span),
             });
         };
-        if call.args.iter().any(|arg| arg.unpack) {
-            return None;
+        if matches!(call.target, crate::analysis::CallTarget::Callable(_))
+            && let Some((source, start, parameter)) = closure_parameter_from_targets(
+                &server.index,
+                path,
+                &named_call_targets(&analysis.contexts, call),
+                name,
+                false,
+            )
+            && (find_references || factory::contains(&server.index, &source, start))
+        {
+            return Some(Self {
+                target: ParameterTarget::Closure {
+                    path: source,
+                    start,
+                },
+                parameter,
+                name: name.to_owned(),
+                caller: path.to_owned(),
+                occurrence: label,
+                selection: range(label),
+            });
         }
         if let crate::analysis::CallTarget::Callable(callable) = &call.target {
             let mut selected = None;
             let mut unique = true;
             callable.visit_call_targets(&mut |branch| {
                 let target = match branch {
-                    types::CallbackResult::ClosureCallable { signature, .. } => signature
-                        .params
-                        .iter()
-                        .find(|param| param.name == name && !param.variadic)
-                        .and_then(|param| Some((signature.start, param.name_range?))),
+                    types::CallbackResult::ClosureCallable { signature, .. }
+                        if signature.source_path(path) == path =>
+                    {
+                        signature
+                            .params
+                            .iter()
+                            .find(|param| param.name == name && !param.variadic)
+                            .and_then(|param| Some((signature.start, param.name_range?)))
+                    }
                     _ => None,
                 };
                 unique &=
@@ -144,26 +207,14 @@ impl ArgumentRename {
                 });
             }
         }
-        let destinations = parameter_destinations(
+        let (target, parameter) = argument_parameter_from_targets(
             server,
             path,
-            &analysis.member_refs,
+            analysis,
             &named_call_targets(&analysis.contexts, call),
-        );
-        let mut destinations = destinations.into_iter();
-        let ParameterDestination::Project(target) = destinations.next()? else {
-            return None;
-        };
-        let decl = server.index.decl(&target)?;
-        if server.index.file(&target.path)?.vendor
-            || !destinations.all(|candidate| {
-                matches!(candidate, ParameterDestination::Project(location)
-                    if location == target || decl.kind == DeclKind::Method)
-            })
-        {
-            return None;
-        }
-        let (target, parameter) = argument_parameter(server, target, decl, name)?;
+            name,
+            find_references,
+        )?;
         Some(Self {
             target: ParameterTarget::Declaration(target),
             parameter,
@@ -201,31 +252,65 @@ impl ArgumentRename {
             if span != self.parameter {
                 return Err("the named argument's parameter changed".into());
             }
-            let target = match &self.target {
+            let decl = match &self.target {
                 ParameterTarget::Closure { start, .. } => {
                     if local.analysis.scopes[local.scope].span.start != *start {
                         return Err("the named argument's closure changed".into());
                     }
-                    return closure_parameter_response(
-                        server,
-                        request,
-                        path,
-                        &local,
-                        external,
-                        source,
-                        (self.selection, Some(self.occurrence)),
+                    None
+                }
+                ParameterTarget::Declaration(target) => {
+                    let decl = declared_parameter(&local, span)?;
+                    if !server
+                        .index
+                        .decl(target)
+                        .is_some_and(|target| target.name_span == decl.name_span)
+                    {
+                        return Err("the named argument's callable declaration changed".into());
+                    }
+                    Some(decl)
+                }
+            };
+            if request.method == r::References::METHOD {
+                let include_declaration = params::<ReferenceParams>(request)
+                    .ok_or("invalid reference parameters")?
+                    .context
+                    .include_declaration;
+                let hits = references::local_references(
+                    server,
+                    path,
+                    &local,
+                    include_declaration,
+                    |span| {
+                        Range::new(
+                            lines.position(text, span.start as usize),
+                            lines.position(text, span.end as usize),
+                        )
+                    },
+                );
+                // A closed forwarding provider may have changed while the
+                // declaration's snapshot was being read.
+                if !hits
+                    .iter()
+                    .any(|hit| hit.path == self.caller && hit.span == self.occurrence)
+                {
+                    return Err(
+                        "the named argument is absent from the parameter's references".into(),
                     );
                 }
-                ParameterTarget::Declaration(target) => target,
-            };
-            let decl = declared_parameter(&local, span)?;
-            if !server
-                .index
-                .decl(target)
-                .is_some_and(|target| target.name_span == decl.name_span)
-            {
-                return Err("the named argument's callable declaration changed".into());
+                return Ok(ok(request, references::locations(server, &hits)));
             }
+            let Some(decl) = decl else {
+                return closure_parameter_response(
+                    server,
+                    request,
+                    path,
+                    &local,
+                    external,
+                    source,
+                    (self.selection, required_call),
+                );
+            };
             if request.method == r::PrepareRenameRequest::METHOD {
                 check_local_rename(&local, text, None, Some(external))?;
                 named_parameter_uses(server, path, decl, &self.name, None, required_call)?;
@@ -252,9 +337,405 @@ impl ArgumentRename {
         })();
         match result {
             Ok(response) => response,
-            Err(message) => argument_rename_failure(request, message),
+            Err(message) => argument_parameter_failure(request, message),
         }
     }
+}
+
+fn unique_closure_target(
+    index: &WorkspaceIndex,
+    origin: &Path,
+    targets: &[NamedCallTarget],
+) -> Option<Arc<types::ClosureSignature>> {
+    let mut selected: Option<Arc<types::ClosureSignature>> = None;
+    let mut consider = |target: &NamedCallTarget| {
+        let NamedCallTarget::Closure(signature) = target else {
+            return None;
+        };
+        if let Some(previous) = &selected {
+            if previous.start != signature.start
+                || previous.source_path(origin) != signature.source_path(origin)
+            {
+                return None;
+            }
+        } else {
+            selected = Some(Arc::clone(signature));
+        }
+        Some(())
+    };
+    for target in targets {
+        if let NamedCallTarget::DeferredCallable { target, scope, .. } = target {
+            let resolved =
+                NamedCallTarget::resolve_deferred_callable(index, target, scope.as_ref());
+            for candidate in &resolved {
+                consider(candidate)?;
+            }
+        } else {
+            consider(target)?;
+        }
+    }
+    selected
+}
+
+fn closure_parameter_from_targets(
+    index: &WorkspaceIndex,
+    origin: &Path,
+    targets: &[NamedCallTarget],
+    name: &str,
+    include_vendor: bool,
+) -> Option<(PathBuf, u32, Range)> {
+    let signature = unique_closure_target(index, origin, targets)?;
+    let file = index.file(signature.source_path(origin))?;
+    if (!include_vendor && file.vendor) || !file.is_current() {
+        return None;
+    }
+    let parameter = signature
+        .params
+        .iter()
+        .find(|parameter| parameter.name == name && !parameter.variadic)?;
+    Some((file.path.clone(), signature.start, parameter.name_range?))
+}
+
+pub(super) fn forwarded_closure_argument<'a>(
+    server: &Server,
+    path: &Path,
+    analysis: &'a FileAnalysis,
+    offset: usize,
+    include_vendor: bool,
+) -> Option<(PathBuf, u32, Range, &'a str, Span)> {
+    let (call, label) = util::forwarded_argument_at(server, analysis, offset)?;
+    let (source, start, range) = closure_parameter_from_targets(
+        &server.index,
+        path,
+        &call.targets,
+        &label.name,
+        include_vendor,
+    )?;
+    Some((source, start, range, &label.name, label.span))
+}
+
+pub(super) fn forwarded_argument_parameter<'a>(
+    server: &Server,
+    path: &Path,
+    analysis: &'a FileAnalysis,
+    offset: usize,
+    require_same_target: bool,
+) -> Option<(DeclLocation, Range, &'a str, Span)> {
+    if let Some((call, label)) = util::forwarded_argument_at(server, analysis, offset) {
+        let (target, parameter) = argument_parameter_from_targets(
+            server,
+            path,
+            analysis,
+            &call.targets,
+            &label.name,
+            label.shared || require_same_target,
+        )?;
+        return Some((target, parameter, &label.name, label.span));
+    }
+
+    let cursor = analysis.tokens.partition_point(|token| token.end <= offset);
+    if !analysis.tokens.get(cursor).is_some_and(|token| {
+        token.start <= offset && token.kind == php_lexer::TokenKind::ConstantEncapsedString
+    }) {
+        return None;
+    }
+    let (reference, argument, label) =
+        analysis
+            .array_call_inputs
+            .iter()
+            .find_map(|(ordinal, input)| {
+                let ArrayCallInput::Literal(argument) = input else {
+                    return None;
+                };
+                let label = argument.labels().iter().find(|label| {
+                    label.span.start as usize <= offset && offset <= label.span.end as usize
+                })?;
+                Some((analysis.name_refs.get(*ordinal as usize)?, argument, label))
+            })?;
+    let candidates = analysis
+        .contexts
+        .get(reference.ctx as usize)?
+        .function_candidates(&reference.name);
+    let target =
+        selected_array_wrapper_destination(&server.index, &candidates, argument.name.as_deref())?;
+    let file = server.index.file_for(&target)?;
+    if file.vendor || !file.is_current() {
+        return None;
+    }
+    let (target, parameter) = argument_parameter(
+        server,
+        target.clone(),
+        file.decls.get(target.index)?,
+        &label.name,
+    )?;
+    Some((target, parameter, &label.name, label.span))
+}
+
+fn current_array_wrapper<'a>(
+    index: &'a WorkspaceIndex,
+    location: &DeclLocation,
+) -> Option<&'a ArrayWrapper> {
+    let file = index.file_for(location)?;
+    let wrapper = file.array_wrapper(u32::try_from(location.index).ok()?)?;
+    if !file.is_current()
+        || matches!(&wrapper.target, ArrayWrapperTarget::Native { forwarding, .. }
+            if !forwarding.is_active(index))
+    {
+        return None;
+    }
+    Some(wrapper)
+}
+
+fn array_wrapper_destination<'a>(
+    index: &'a WorkspaceIndex,
+    mut location: DeclLocation,
+    mut wrapper: &'a ArrayWrapper,
+) -> Option<DeclLocation> {
+    let mut visited = HashSet::new();
+    loop {
+        if !visited.insert(location.clone()) {
+            return None;
+        }
+        match &wrapper.target {
+            ArrayWrapperTarget::Native { function, .. } => {
+                return selected_function(index, &[function]);
+            }
+            ArrayWrapperTarget::Function { argument_name } => {
+                let file = index.file_for(&location)?;
+                let reference = file.name_refs.get(wrapper.reference as usize)?;
+                let candidates = file
+                    .contexts
+                    .get(reference.ctx as usize)?
+                    .function_candidates(&reference.name);
+                location = selected_function(index, &candidates)?;
+                wrapper = current_array_wrapper(index, &location)
+                    .filter(|target| target.binds(argument_name.as_deref()))?;
+            }
+        }
+    }
+}
+
+fn selected_array_wrapper_destination(
+    index: &WorkspaceIndex,
+    candidates: &[String],
+    argument_name: Option<&str>,
+) -> Option<DeclLocation> {
+    let (location, wrapper) = selected_array_wrapper(index, candidates, argument_name)?;
+    let target = array_wrapper_destination(index, location, wrapper)?;
+    index.file_for(&target)?.is_current().then_some(target)
+}
+
+fn selected_array_wrapper<'a>(
+    index: &'a WorkspaceIndex,
+    candidates: &[String],
+    argument_name: Option<&str>,
+) -> Option<(DeclLocation, &'a ArrayWrapper)> {
+    let location = selected_function(index, candidates)?;
+    let wrapper = current_array_wrapper(index, &location)?;
+    wrapper.binds(argument_name).then_some((location, wrapper))
+}
+
+enum ArrayWrapperCaller<'a> {
+    Literal(&'a FileIndex, &'a ArrayArgument),
+    Wrapper(DeclLocation),
+}
+
+fn array_wrapper_callers<'a>(
+    index: &'a WorkspaceIndex,
+    location: &'a DeclLocation,
+    wrapper: &'a ArrayWrapper,
+    name: &'a str,
+) -> impl Iterator<Item = Result<ArrayWrapperCaller<'a>, &'static str>> + 'a {
+    index
+        .function_references(name)
+        .filter_map(move |(file, ordinal)| {
+            let reference = &file.name_refs[ordinal];
+            if reference.is_import || reference.call_form == CallForm::Empty {
+                return None;
+            }
+            let candidates = file
+                .contexts
+                .get(reference.ctx as usize)?
+                .function_candidates(&reference.name);
+            let selected = selected_function(index, &candidates);
+            if selected.as_ref() != Some(location) {
+                let current_alternative = selected
+                    .as_ref()
+                    .and_then(|other| index.file_for(other))
+                    .is_some_and(FileIndex::is_current)
+                    || types::selected_builtin_function(index, &candidates).is_some();
+                return (!current_alternative)
+                    .then_some(Err("a call to the array wrapper could not be resolved"));
+            }
+            if !file.is_current() {
+                return Some(Err("a caller of the array wrapper changed since indexing"));
+            }
+            let input = file.array_call_input(ordinal as u32);
+            if let Some(ArrayCallInput::Shared(argument_name)) = input
+                && wrapper.binds(argument_name.as_deref())
+            {
+                // The shared call is indexed with all consumers of its keys.
+                return None;
+            }
+            if let Some(ArrayCallInput::Literal(argument)) = input
+                && argument.binds(wrapper)
+            {
+                return Some(Ok(ArrayWrapperCaller::Literal(file, argument)));
+            }
+            if let Some(ArrayCallInput::Wrapper(declaration)) = input
+                && let Some(caller) = file.array_wrapper(*declaration)
+                && let ArrayWrapperTarget::Function { argument_name } = &caller.target
+                && wrapper.binds(argument_name.as_deref())
+                && let Some(decl) = file.decls.get(*declaration as usize)
+            {
+                let location = DeclLocation {
+                    path: file.path.clone(),
+                    index: *declaration as usize,
+                };
+                return Some(
+                    (selected_function(index, &[decl.fqn.as_str()]).as_ref() == Some(&location))
+                        .then_some(ArrayWrapperCaller::Wrapper(location))
+                        .ok_or("a caller of the array wrapper is ambiguous"),
+                );
+            }
+            Some(Err(
+                "the array wrapper also has an opaque call or callable reference",
+            ))
+        })
+}
+
+fn visit_array_wrapper_callers(
+    server: &Server,
+    root: DeclLocation,
+    mut check_wrapper: impl FnMut(&str) -> Result<(), &'static str>,
+    mut visit: impl FnMut(
+        Result<(&FileIndex, &ArrayArgument), &'static str>,
+    ) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let index = &server.index;
+    let mut pending = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(location) = pending.pop() {
+        if !visited.insert(location.clone()) {
+            continue;
+        }
+        server.check_cancelled();
+        if server.is_cancelled() {
+            return Err("array wrapper traversal cancelled");
+        }
+        let decl = index
+            .decl(&location)
+            .ok_or("the array wrapper is unavailable")?;
+        let wrapper = current_array_wrapper(index, &location)
+            .ok_or("the array wrapper changed since indexing")?;
+        check_wrapper(&decl.fqn)?;
+        for (ordinal, caller) in
+            array_wrapper_callers(index, &location, wrapper, &decl.fqn).enumerate()
+        {
+            if ordinal % 128 == 0 {
+                server.check_cancelled();
+                if server.is_cancelled() {
+                    return Err("array wrapper traversal cancelled");
+                }
+            }
+            match caller {
+                Ok(ArrayWrapperCaller::Wrapper(caller)) => pending.push(caller),
+                Ok(ArrayWrapperCaller::Literal(file, argument)) => visit(Ok((file, argument)))?,
+                Err(message) => visit(Err(message))?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_array_wrapper_edits(
+    server: &Server,
+    file: &FileIndex,
+    ordinal: u32,
+    names: &HashSet<&str>,
+    new: Option<&str>,
+    edits: &mut ParameterEdits,
+) -> Result<(), &'static str> {
+    let index = &server.index;
+    let decl = file
+        .decls
+        .get(ordinal as usize)
+        .ok_or("the array wrapper is unavailable")?;
+    let location = selected_function(index, &[decl.fqn.as_str()])
+        .filter(|location| location.path == file.path && location.index == ordinal as usize)
+        .ok_or("the array wrapper declaration is ambiguous")?;
+    if index.files().any(|file| file.opaque_array_invocation) {
+        return Err("the array wrapper may also be called indirectly");
+    }
+    if index.files().any(|file| !file.is_current()) {
+        return Err("workspace files changed before all array wrapper calls could be verified");
+    }
+    let check_wrapper = |name: &str| {
+        let hash = crate::analysis::symbols::callable_name_hash(name);
+        if index
+            .files()
+            .any(|file| file.callable_string_hashes.binary_search(&hash).is_ok())
+        {
+            return Err("the array wrapper may also be called indirectly");
+        }
+        Ok(())
+    };
+    visit_array_wrapper_callers(server, location, check_wrapper, |caller| {
+        let (file, argument) = caller?;
+        let relevant = |label: &str| names.contains(label) || new == Some(label);
+        let Some(keys) = &argument.keys else {
+            return Ok(());
+        };
+        if !keys.may_supply(index, relevant) {
+            return Ok(());
+        }
+        let NamedUnpack::Literal(labels) = keys else {
+            return Err("an argument array cannot be edited safely");
+        };
+        if labels
+            .iter()
+            .any(|label| new == Some(label.name.as_str()) && !names.contains(label.name.as_str()))
+        {
+            return Err("an argument array already uses the new parameter name");
+        }
+        if file.vendor {
+            return Err("a caller of the array wrapper is in a dependency");
+        }
+        edits.entry(file.path.clone()).or_default().extend(
+            labels
+                .iter()
+                .filter(|label| {
+                    names.contains(label.name.as_str()) && new != Some(label.name.as_str())
+                })
+                .map(|label| (label.span, label.written().to_owned())),
+        );
+        Ok(())
+    })
+}
+
+fn argument_parameter_from_targets(
+    server: &Server,
+    path: &Path,
+    analysis: &FileAnalysis,
+    targets: &[NamedCallTarget],
+    name: &str,
+    require_same_target: bool,
+) -> Option<(DeclLocation, Range)> {
+    let mut destinations =
+        parameter_destinations(server, path, &analysis.member_refs, targets).into_iter();
+    let ParameterDestination::Project(target) = destinations.next()? else {
+        return None;
+    };
+    let decl = server.index.decl(&target)?;
+    if server.index.file(&target.path)?.vendor
+        || !destinations.all(|candidate| {
+            matches!(candidate, ParameterDestination::Project(location)
+                if location == target || (!require_same_target && decl.kind == DeclKind::Method))
+        })
+    {
+        return None;
+    }
+    argument_parameter(server, target, decl, name)
 }
 
 fn argument_parameter(
@@ -275,7 +756,7 @@ fn argument_parameter(
         return Some((target, parameter(decl)?));
     }
     if decl.kind != DeclKind::Method
-        || is_magic_method_name(&decl.name)
+        || requires_special_parameter_dispatch(&decl.name)
         || !server.parameter_rename_index_ready()
     {
         return None;
@@ -293,8 +774,11 @@ fn argument_parameter(
     })
 }
 
-pub(crate) fn argument_rename_failure(request: &Request, message: String) -> Response {
-    if request.method == r::PrepareRenameRequest::METHOD {
+pub(crate) fn argument_parameter_failure(request: &Request, message: String) -> Response {
+    if matches!(
+        request.method.as_str(),
+        r::PrepareRenameRequest::METHOD | r::References::METHOD
+    ) {
         null(request)
     } else {
         error(request, message)
@@ -328,12 +812,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let edit = if let Some((path, offset)) = references::cursor(server, position) {
                 rename(server, &path, offset, &params.new_name)
             } else {
-                crate::uri::to_path(&position.text_document.uri)
-                    .and_then(|path| {
-                        references::indexed_target_at(server, &path, position.position)
-                    })
-                    .ok_or_else(|| "no renameable symbol at this position".to_owned())
-                    .and_then(|(target, _)| rename_target(server, target, &params.new_name))
+                rename_indexed(server, position, &params.new_name)
             };
             let result = match edit {
                 Ok(edit) => Some(ok(request, edit)),
@@ -370,7 +849,7 @@ pub(super) fn closed_local_response(
                 (snapshot.range(util::var_span(local.origin.span)), None),
             ) {
                 Ok(response) => response,
-                Err(message) => argument_rename_failure(request, message),
+                Err(message) => argument_parameter_failure(request, message),
             },
         );
     }
@@ -489,11 +968,10 @@ fn check_local_rename(
                     .contexts
                     .get(call.ctx as usize)
                     .is_some_and(|context| {
-                        context.function_candidates(name).iter().any(|name| {
-                            ["compact", "extract", "get_defined_vars"]
-                                .iter()
-                                .any(|builtin| name.eq_ignore_ascii_case(builtin))
-                        })
+                        context
+                            .function_candidates(name)
+                            .iter()
+                            .any(|name| crate::analysis::symbols::accesses_local_symbols(name))
                     })
         })
     {
@@ -541,12 +1019,15 @@ fn error(request: &Request, message: impl Into<String>) -> Response {
 
 fn prepare(server: &Server, path: &Path, offset: usize) -> Option<PrepareRenameResponse> {
     let analysis = server.analyses.get(path)?;
+    if let Some(selection) = namespace::at_offset(server, path, offset) {
+        return namespace::prepare(server, path, selection);
+    }
     let text = server.text(path)?;
     if let Some(local) = references::LocalBinding::at(analysis, offset)
         && let Some(external) = external_binding(&local)
     {
         if closure_scope(&local) {
-            closure_parameter_spans(&local, external, &text, None, None).ok()?;
+            closure_parameter_spans(server, path, &local, external, &text, None, None).ok()?;
         } else {
             let decl = declared_parameter(&local, server.range(path, external.start, external.end))
                 .ok()?;
@@ -570,8 +1051,12 @@ fn prepare_indexed(
     server: &Server,
     position: &TextDocumentPositionParams,
 ) -> Option<PrepareRenameResponse> {
-    let path = crate::uri::to_path(&position.text_document.uri)?;
-    let (target, span) = references::indexed_target_at(server, &path, position.position)?;
+    let path = server.path_for(&position.text_document.uri)?;
+    let Some((target, span)) = references::indexed_target_at(server, &path, position.position)
+    else {
+        let selection = namespace::at_position(server, &path, position.position)?;
+        return namespace::prepare(server, &path, selection);
+    };
     let (text, lines) = rename_text(server, &path)?;
     let span = identifier_span(&text, span);
     prepare_target(server, target, false, &text, span, |span| {
@@ -607,15 +1092,21 @@ fn prepare_target(
     if references::declaration_hits(server, &target).is_empty() {
         return None;
     }
-    override_group(server, &target).ok()?;
-    let placeholder = text.get(span.start as usize..span.end as usize)?.to_owned();
+    let overrides = override_group(server, &target).ok()?;
+    check_deferred_callable_name_rename(server, &target, &overrides).ok()?;
+    let written = text.get(span.start as usize..span.end as usize)?;
+    let mut span = span;
     if let Some(fqn) = target_fqn(&target) {
         let case_insensitive = !matches!(&target, Target::Const(_));
-        qualified_replacement(&placeholder, fqn, &placeholder, case_insensitive)?;
+        if let Some(suffix) = qualified_suffix(written) {
+            span.start += suffix as u32;
+        } else {
+            qualified_replacement(written, fqn, written, case_insensitive)?;
+        }
     }
     Some(PrepareRenameResponse::RangeWithPlaceholder {
         range: range(span),
-        placeholder,
+        placeholder: text[span.start as usize..span.end as usize].to_owned(),
     })
 }
 
@@ -666,6 +1157,9 @@ fn rename(
     offset: usize,
     new_name: &str,
 ) -> Result<WorkspaceEdit, String> {
+    if let Some(selection) = namespace::at_offset(server, path, offset) {
+        return namespace::rename(server, path, selection, new_name);
+    }
     let target = references::reference_target_at(server, path, offset)
         .ok_or_else(|| "no renameable symbol at this position".to_owned())?;
     if matches!(target, Target::Variable { .. }) {
@@ -707,6 +1201,22 @@ fn rename(
     rename_target(server, target, new_name)
 }
 
+fn rename_indexed(
+    server: &Server,
+    position: &TextDocumentPositionParams,
+    new_name: &str,
+) -> Result<WorkspaceEdit, String> {
+    let path = server
+        .path_for(&position.text_document.uri)
+        .ok_or("no renameable symbol at this position")?;
+    if let Some((target, _)) = references::indexed_target_at(server, &path, position.position) {
+        return rename_target(server, target, new_name);
+    }
+    let selection = namespace::at_position(server, &path, position.position)
+        .ok_or("no renameable symbol at this position")?;
+    namespace::rename(server, &path, selection, new_name)
+}
+
 fn external_binding(local: &references::LocalBinding<'_>) -> Option<Span> {
     local.occurrences().find_map(|(_, var)| {
         (var.origin == crate::analysis::VariableOrigin::ExternalName).then_some(var.span)
@@ -720,6 +1230,32 @@ fn closure_scope(local: &references::LocalBinding<'_>) -> bool {
     )
 }
 
+#[derive(Default)]
+struct ClosureDispatch {
+    includes_closure: bool,
+    includes_other: bool,
+    includes_unknown: bool,
+}
+
+impl ClosureDispatch {
+    fn of(target: &types::CallbackResult, path: &Path, start: u32) -> Self {
+        let mut dispatch = Self::default();
+        target.visit_call_targets(&mut |branch| match branch {
+            types::CallbackResult::ClosureCallable { signature, .. }
+                if signature.start == start && signature.source_path(path) == path =>
+            {
+                dispatch.includes_closure = true;
+            }
+            types::CallbackResult::Type(TypeRef::Unknown) => {
+                dispatch.includes_other = true;
+                dispatch.includes_unknown = true;
+            }
+            _ => dispatch.includes_other = true,
+        });
+        dispatch
+    }
+}
+
 fn closure_parameter_response(
     server: &Server,
     request: &Request,
@@ -727,10 +1263,10 @@ fn closure_parameter_response(
     local: &references::LocalBinding<'_>,
     external: Span,
     source: (&str, &LineIndex),
-    (selection, occurrence): (lsp_types::Range, Option<Span>),
+    (selection, occurrence): (lsp_types::Range, Option<(&Path, Span)>),
 ) -> Result<Response, String> {
     if request.method == r::PrepareRenameRequest::METHOD {
-        closure_parameter_spans(local, external, source.0, None, occurrence)?;
+        closure_parameter_spans(server, path, local, external, source.0, None, occurrence)?;
         return Ok(ok(
             request,
             PrepareRenameResponse::RangeWithPlaceholder {
@@ -753,12 +1289,14 @@ fn closure_parameter_response(
 }
 
 fn closure_parameter_spans(
+    server: &Server,
+    path: &Path,
     local: &references::LocalBinding<'_>,
     external: Span,
     text: &str,
     new: Option<&str>,
-    occurrence: Option<Span>,
-) -> Result<Vec<(Span, String)>, &'static str> {
+    occurrence: Option<(&Path, Span)>,
+) -> Result<ParameterEdits, &'static str> {
     let analysis = local.analysis;
     if analysis.parse_error.is_some() {
         return Err("fix syntax errors in the closure's file before renaming it");
@@ -768,69 +1306,85 @@ fn closure_parameter_spans(
         .iter()
         .find(|closure| closure.scope == local.scope && closure.params.contains(&(external, false)))
         .ok_or("the closure parameter is unavailable or variadic")?;
-    if closure.escapes {
+    let start = analysis.scopes[local.scope].span.start;
+    let factory = factory::contains(&server.index, path, start);
+    if closure.escapes && !factory {
         return Err("the closure can escape or have an ambiguous callable binding");
     }
     check_local_rename(local, text, new, Some(external))?;
 
-    let start = analysis.scopes[local.scope].span.start;
     let old = local.origin.name.as_str();
+    let mut edits = if factory {
+        factory::parameter_uses(server, path, start, old, new)?
+    } else {
+        let edits = local_closure_calls(analysis, path, start, old, new)?;
+        HashMap::from([(path.to_owned(), edits)])
+    };
+    if let Some((path, span)) = occurrence
+        && !edits
+            .get(path)
+            .is_some_and(|edits| edits.iter().any(|(candidate, _)| *candidate == span))
+    {
+        return Err("the named argument is absent from the closure's calls");
+    }
+    collect_parameter_spans(
+        local,
+        closure.doc_span,
+        text,
+        edits.entry(path.to_owned()).or_default(),
+    )?;
+    Ok(edits)
+}
+
+fn local_closure_calls(
+    analysis: &FileAnalysis,
+    path: &Path,
+    start: u32,
+    old: &str,
+    new: Option<&str>,
+) -> Result<Vec<(Span, String)>, &'static str> {
     let mut edits = Vec::new();
     for call in &analysis.calls {
         let crate::analysis::CallTarget::Callable(target) = &call.target else {
             continue;
         };
-        let unpacked = call.args.iter().any(|arg| arg.unpack);
-        let mut related = false;
-        let mut only_this = true;
-        let mut unknown = false;
-        target.visit_call_targets(&mut |branch| {
-            let matches = matches!(branch, types::CallbackResult::ClosureCallable { signature, .. } if signature.start == start);
-            related |= matches;
-            only_this &= matches;
-            unknown |= matches!(branch, types::CallbackResult::Type(TypeRef::Unknown));
-        });
-        if unknown && (unpacked || call.args.iter().any(|arg| arg.name.as_deref() == Some(old))) {
+        let unpacked = call.has_uneditable_named_unpack();
+        let dispatch = ClosureDispatch::of(target, path, start);
+        if dispatch.includes_unknown
+            && (unpacked
+                || call
+                    .named_labels()
+                    .any(|(name, _, _, _)| name == old || new == Some(name)))
+        {
             return Err("an unresolved callable could use the closure's named parameter");
         }
-        if !related {
+        if !dispatch.includes_closure {
             continue;
         }
         if unpacked {
             return Err("the closure is invoked with unpacked arguments");
         }
         if new.is_some_and(|name| {
-            name != old
-                && call
-                    .args
-                    .iter()
-                    .any(|arg| arg.name.as_deref() == Some(name))
+            name != old && call.named_labels().any(|(label, _, _, _)| label == name)
         }) {
             return Err("a call already uses the new parameter name");
         }
-        for arg in call
-            .args
-            .iter()
-            .filter(|arg| arg.name.as_deref() == Some(old))
+        if call
+            .named_labels()
+            .filter(|(name, _, _, repeated)| *name == old && !repeated)
+            .take(2)
+            .count()
+            > 1
         {
-            if !only_this {
+            return Err("a call supplies the same named argument more than once");
+        }
+        for (_, span, written, _) in call.named_labels().filter(|(name, _, _, _)| *name == old) {
+            if dispatch.includes_other {
                 return Err("the argument could invoke a different closure");
             }
-            edits.push((
-                Span {
-                    start: arg.span.start,
-                    end: arg.span.start + old.len() as u32,
-                },
-                old.to_owned(),
-            ));
+            edits.push((span, written.to_owned()));
         }
     }
-    if let Some(span) = occurrence
-        && !edits.iter().any(|(candidate, _)| *candidate == span)
-    {
-        return Err("the named argument is absent from the closure's calls");
-    }
-    collect_parameter_spans(local, closure.doc_span, text, &mut edits)?;
     Ok(edits)
 }
 
@@ -841,21 +1395,40 @@ fn rename_closure_parameter(
     external: Span,
     (text, lines): (&str, &LineIndex),
     new: &str,
-    occurrence: Option<Span>,
+    occurrence: Option<(&Path, Span)>,
 ) -> Result<WorkspaceEdit, String> {
-    let spans = closure_parameter_spans(local, external, text, Some(new), occurrence)?;
-    let uri = server.uri_for(path).ok_or("invalid closure URI")?;
-    let edits = parameter_text_edits(spans, text, lines, new)?;
-    if !server.documents.contains_key(path)
-        && !server
-            .index
-            .file(path)
-            .is_some_and(|file| file.matches_disk())
-    {
-        return Err("the closure's file changed while collecting edits".into());
+    let spans =
+        closure_parameter_spans(server, path, local, external, text, Some(new), occurrence)?;
+    let mut changes = HashMap::with_capacity(spans.len());
+    for (edit_path, spans) in spans {
+        let uri = server
+            .uri_for(&edit_path)
+            .ok_or("invalid closure or caller URI")?;
+        let loaded;
+        let (text, lines) = if edit_path == path {
+            (text, lines)
+        } else {
+            loaded =
+                rename_text(server, &edit_path).ok_or("a closure caller changed since indexing")?;
+            (loaded.0.as_str(), &loaded.1)
+        };
+        let edits = parameter_text_edits(spans, text, lines, new)?;
+        if !server.documents.contains_key(&edit_path)
+            && !server
+                .index
+                .file(&edit_path)
+                .is_some_and(FileIndex::matches_disk)
+        {
+            return Err("a closure or caller file changed while collecting edits".into());
+        }
+        changes.insert(uri, edits);
+    }
+    let start = local.analysis.scopes[local.scope].span.start;
+    if factory::contains(&server.index, path, start) {
+        factory::check_current_files(server)?;
     }
     Ok(WorkspaceEdit {
-        changes: Some(HashMap::from([(uri, edits)])),
+        changes: Some(changes),
         ..WorkspaceEdit::default()
     })
 }
@@ -1088,8 +1661,43 @@ fn parameter_destinations(
     for target in targets {
         match target {
             NamedCallTarget::Function(candidates) => {
-                destinations
-                    .push(selected_function(&server.index, candidates).map_or(Unknown, Project));
+                destinations.push(selected_function(&server.index, candidates).map_or_else(
+                    || {
+                        if types::selected_builtin_function(&server.index, candidates).is_some() {
+                            Other
+                        } else {
+                            Unknown
+                        }
+                    },
+                    Project,
+                ));
+            }
+            NamedCallTarget::ArrayWrapper(call) => {
+                destinations.push(
+                    selected_array_wrapper_destination(
+                        &server.index,
+                        &call.candidates,
+                        call.argument_name.as_deref(),
+                    )
+                    .map_or(Other, Project),
+                );
+            }
+            NamedCallTarget::SharedArraySafety(safety) => {
+                if safety
+                    .native
+                    .iter()
+                    .any(|hop| !hop.is_active(&server.index))
+                    || safety.wrappers.iter().any(|call| {
+                        selected_array_wrapper(
+                            &server.index,
+                            &call.candidates,
+                            call.argument_name.as_deref(),
+                        )
+                        .is_none()
+                    })
+                {
+                    destinations.push(Other);
+                }
             }
             NamedCallTarget::Member(index) => {
                 let Some(reference) = members.get(*index as usize) else {
@@ -1194,11 +1802,199 @@ fn parameter_destinations(
                 };
                 destinations.push(resolved);
             }
-            NamedCallTarget::Closure => destinations.push(Other),
-            NamedCallTarget::Unknown | NamedCallTarget::UnknownMember => destinations.push(Unknown),
+            NamedCallTarget::Closure(_) => destinations.push(Other),
+            NamedCallTarget::Unknown
+            | NamedCallTarget::UnknownMember
+            | NamedCallTarget::IndirectValue(_) => destinations.push(Unknown),
+            NamedCallTarget::DeferredForwarder(target) => {
+                destinations.push(match resolve_forwarder(&server.index, target) {
+                    ForwarderResolution::Ambiguous => Unknown,
+                    ForwarderResolution::Builtin(_) | ForwarderResolution::Ordinary => Other,
+                });
+            }
+            NamedCallTarget::DeferredCallable { target, scope, .. } => {
+                let resolved = NamedCallTarget::resolve_deferred_callable(
+                    &server.index,
+                    target,
+                    scope.as_ref(),
+                );
+                destinations.extend(parameter_destinations(server, path, members, &resolved));
+            }
         }
     }
     destinations
+}
+
+pub(super) fn parameter_call_references(
+    server: &Server,
+    path: &Path,
+    local: &references::LocalBinding<'_>,
+    include_vendor: bool,
+    range: impl Fn(Span) -> Range,
+) -> Vec<references::Hit> {
+    let mut hits = Vec::new();
+    let Some(span) = external_binding(local) else {
+        return hits;
+    };
+    if closure_scope(local) && local.analysis.parse_error.is_none() {
+        let start = local.analysis.scopes[local.scope].span.start;
+        for (ordinal, call) in local.analysis.calls.iter().enumerate() {
+            if ordinal % 64 == 0 {
+                server.check_cancelled();
+                if server.is_cancelled() {
+                    break;
+                }
+            }
+            let crate::analysis::CallTarget::Callable(target) = &call.target else {
+                continue;
+            };
+            let dispatch = ClosureDispatch::of(target, path, start);
+            if dispatch.includes_closure && !dispatch.includes_other {
+                hits.extend(
+                    call.named_labels()
+                        .filter(|(name, ..)| *name == local.origin.name)
+                        .map(|(_, span, ..)| references::Hit {
+                            path: path.to_owned(),
+                            span,
+                            range: Some(range(span)),
+                            write: false,
+                            declaration: false,
+                        }),
+                );
+            }
+        }
+        let name = local.origin.name.as_str();
+        for (ordinal, (file, call)) in server.index.named_deferred_callers().enumerate() {
+            if ordinal % 64 == 0 {
+                server.check_cancelled();
+                if server.is_cancelled() {
+                    break;
+                }
+            }
+            if (!include_vendor && file.vendor)
+                || !call.labels.iter().any(|label| label.name == name)
+                || !file.is_current()
+                || !call.forwards_at_runtime(&server.index)
+            {
+                continue;
+            }
+            if unique_closure_target(&server.index, &file.path, &call.targets).is_some_and(
+                |signature| signature.start == start && signature.source_path(&file.path) == path,
+            ) {
+                hits.extend(
+                    call.labels
+                        .iter()
+                        .filter(|label| label.name == name)
+                        .map(|label| references::Hit {
+                            path: file.path.clone(),
+                            span: label.span,
+                            range: None,
+                            write: false,
+                            declaration: false,
+                        }),
+                );
+            }
+        }
+        return hits;
+    }
+    let Ok(decl) = declared_parameter(local, range(span)) else {
+        return hits;
+    };
+    let (locations, callable_name) = match decl.container.as_deref() {
+        Some(owner) => (
+            server
+                .index
+                .member_decls(owner, MemberKind::Method, &decl.name),
+            &decl.name,
+        ),
+        None => (server.index.function_decls(&decl.fqn), &decl.fqn),
+    };
+    let [target] = locations.as_slice() else {
+        return hits;
+    };
+    let matches = |candidate: &ParameterDestination| matches!(candidate, ParameterDestination::Project(location) if location == target);
+    let name = local.origin.name.as_str();
+    for (ordinal, (file, call)) in server
+        .index
+        .named_callers(decl.kind, callable_name)
+        .chain(server.index.named_deferred_callers())
+        .enumerate()
+    {
+        if ordinal % 64 == 0 {
+            server.check_cancelled();
+            if server.is_cancelled() {
+                break;
+            }
+        }
+        if (!include_vendor && file.vendor)
+            || (call.wrapper_parameter().is_none()
+                && !call.labels.iter().any(|label| label.name == name))
+            || !call.forwards_at_runtime(&server.index)
+        {
+            continue;
+        }
+        let destinations =
+            parameter_destinations(server, &file.path, &file.member_refs, &call.targets);
+        if !destinations.iter().any(matches)
+            || (call.targets.iter().any(|target| {
+                matches!(
+                    target,
+                    NamedCallTarget::ArrayWrapper(_) | NamedCallTarget::SharedArraySafety(_)
+                )
+            }) && !destinations.iter().all(matches))
+        {
+            continue;
+        }
+        if !server.documents.contains_key(&file.path) && !file.matches_disk() {
+            continue;
+        }
+        if let Some(ordinal) = call.wrapper_parameter()
+            && let Some(decl) = file.decls.get(ordinal as usize)
+            && let Some(location) = selected_function(&server.index, &[decl.fqn.as_str()])
+            && location.path == file.path
+            && location.index == ordinal as usize
+        {
+            let _ = visit_array_wrapper_callers(
+                server,
+                location,
+                |_| Ok(()),
+                |caller| {
+                    if let Ok((file, argument)) = caller
+                        && (include_vendor || !file.vendor)
+                    {
+                        hits.extend(
+                            argument
+                                .labels()
+                                .iter()
+                                .filter(|label| label.name == name)
+                                .map(|label| references::Hit {
+                                    path: file.path.clone(),
+                                    span: label.span,
+                                    range: None,
+                                    write: false,
+                                    declaration: false,
+                                }),
+                        );
+                    }
+                    Ok(())
+                },
+            );
+            continue;
+        }
+        hits.extend(
+            call.labels
+                .iter()
+                .filter(|label| label.name == name)
+                .map(|label| references::Hit {
+                    path: file.path.clone(),
+                    span: label.span,
+                    range: None,
+                    write: false,
+                    declaration: false,
+                }),
+        );
+    }
+    hits
 }
 
 type ParameterEdits = HashMap<PathBuf, Vec<(Span, String)>>;
@@ -1257,7 +2053,7 @@ fn named_parameter_uses<'a>(
     let mut call_names = HashSet::from([name.to_ascii_lowercase()]);
     if decl.kind == DeclKind::Method {
         let constructor = name.eq_ignore_ascii_case("__construct");
-        if (is_magic_method_name(name) && !constructor)
+        if (requires_special_parameter_dispatch(name) && !constructor)
             || (util::is_private_method(decl) && constructor)
         {
             return Err("this method needs specialized dispatch analysis for parameter rename");
@@ -1268,7 +2064,7 @@ fn named_parameter_uses<'a>(
         }
         group = methods;
         for (name, owners) in exposures {
-            if is_magic_method_name(&name) && name != "__construct" {
+            if requires_special_parameter_dispatch(&name) && name != "__construct" {
                 return Err(
                     "a trait alias needs specialized dispatch analysis for parameter rename",
                 );
@@ -1338,38 +2134,86 @@ fn named_parameter_uses<'a>(
     }
 
     let mut edits = ParameterEdits::new();
-    for (index, (file, call)) in call_names
+    let renames_instance_invoke =
+        decl.kind == DeclKind::Method && call_names.len() == 1 && call_names.contains("__invoke");
+    let direct = call_names
         .iter()
         .flat_map(|name| server.index.named_callers(decl.kind, name))
-        .enumerate()
-    {
+        .map(|(file, call)| (file, call, false));
+    let deferred = server
+        .index
+        .named_deferred_callers()
+        .map(|(file, call)| (file, call, true));
+    for (index, (file, call, indirect)) in direct.chain(deferred).enumerate() {
         if index % 128 == 0 {
             server.check_cancelled();
             if server.is_cancelled() {
                 return Err("rename cancelled");
             }
         }
-        if !call.unpack
-            && !call
-                .labels
-                .iter()
-                .any(|(label, _)| names.contains(label.as_str()) || new == Some(label))
+        if decl.kind == DeclKind::Function
+            && matches!(call.targets.as_ref(), [NamedCallTarget::UnknownMember])
         {
+            continue;
+        }
+        let relevant = |label: &str| names.contains(label) || new == Some(label);
+        let unpack = call
+            .unpacks
+            .iter()
+            .any(|unpack| !file.is_current() || unpack.may_supply(&server.index, relevant));
+        if !unpack && !call.labels.iter().any(|label| relevant(&label.name)) {
+            continue;
+        }
+        if !call.forwarded_by.is_empty() {
+            if !file.is_current() {
+                return Err("a forwarded caller changed since indexing");
+            }
+            if call
+                .forwarded_by
+                .iter()
+                .any(|forwarding| forwarding.shadow_changed(&server.index))
+            {
+                return Err(
+                    "a declaration that can shadow the forwarding function changed since indexing",
+                );
+            }
+        }
+        let forwards = call.forwards_at_runtime(&server.index);
+        if !forwards && !call.labels.iter().any(|label| label.shared) {
             continue;
         }
         let destinations =
             parameter_destinations(server, &file.path, &file.member_refs, &call.targets);
         let affected = |destination: &ParameterDestination| matches!(destination, ParameterDestination::Project(location) if declarations.contains_key(location));
         if !destinations.iter().any(affected) {
-            if decl.kind == DeclKind::Method
-                && destinations.contains(&ParameterDestination::Unknown)
-            {
-                return Err("a named caller's method or constructor could not be resolved");
+            if destinations.contains(&ParameterDestination::Unknown) {
+                if indirect {
+                    // Dynamic string calls only select functions or static methods.
+                    if renames_instance_invoke
+                        && let [target] = call.targets.as_ref()
+                        && let Some(value) = target.indirect_value()
+                        && file.is_current()
+                        && value.is_string(&server.index)
+                    {
+                        continue;
+                    }
+                    return Err("a named argument can target an unresolved indirect callable");
+                }
+                if decl.kind == DeclKind::Method {
+                    return Err("a named caller's method or constructor could not be resolved");
+                }
             }
             continue;
         }
-        if call.unpack {
+        if unpack {
+            if let Some(ordinal) = call.wrapper_parameter() {
+                add_array_wrapper_edits(server, file, ordinal, &names, new, &mut edits)?;
+                continue;
+            }
             return Err("cannot safely rename arguments of an unpacked call");
+        }
+        if !forwards {
+            return Err("a shared argument array also has a call that no longer forwards");
         }
         // Calls through an interface can use the implementation's spelling.
         // Every old spelling has been checked against the same parameter slot.
@@ -1377,11 +2221,11 @@ fn named_parameter_uses<'a>(
         let count = call
             .labels
             .iter()
-            .filter(|(label, _)| renamed(label))
+            .filter(|label| !label.repeated && renamed(&label.name))
             .count();
         if count > 1
             || new.is_some_and(|name| {
-                call.labels.iter().any(|(label, _)| label == name)
+                call.labels.iter().any(|label| label.name == name)
                     && (count > 0 || !names.contains(name))
             })
         {
@@ -1389,6 +2233,14 @@ fn named_parameter_uses<'a>(
         }
         if count == 0 {
             continue;
+        }
+        if new == Some("callback")
+            && call
+                .forwarded_by
+                .last()
+                .is_some_and(|forwarding| forwarding.builtin == ForwardingBuiltin::CallUserFunc)
+        {
+            return Err("call_user_func reserves the named argument callback");
         }
         if !destinations.iter().all(affected) {
             return Err("a named argument can bind to different parameters at runtime");
@@ -1399,8 +2251,8 @@ fn named_parameter_uses<'a>(
         edits.entry(file.path.clone()).or_default().extend(
             call.labels
                 .iter()
-                .filter(|(label, _)| renamed(label))
-                .map(|(label, span)| (*span, label.clone())),
+                .filter(|label| renamed(&label.name))
+                .map(|label| (label.span, label.written().to_owned())),
         );
     }
     for (location, parameter) in &declarations {
@@ -1515,7 +2367,7 @@ fn promoted_property_uses(
                 };
                 let class = server.index.canonical_class(&class).to_ascii_lowercase();
                 related |= classes.contains(&class);
-                if reference.name == old && server.index.declared_member_hierarchy(&class).iter().find_map(|owner| {
+                if reference.name.as_ref() == old && server.index.declared_member_hierarchy(&class).iter().find_map(|owner| {
                     util::member_target_in(server, owner, MemberKind::Property, old)
                 }).is_some_and(|member| matches!(member, util::MemberTarget::Project(location) if location == *property)) {
                     matches += 1;
@@ -1531,7 +2383,7 @@ fn promoted_property_uses(
                 Ok(())
             };
         }
-        if reference.name != old {
+        if reference.name.as_ref() != old {
             return if related || unknown {
                 Err("an existing access could bind to the new property name")
             } else {
@@ -1567,7 +2419,7 @@ fn promoted_property_uses(
     for file in server.index.files().filter(|file| file.vendor) {
         for reference in &file.member_refs {
             if reference.kind == MemberKind::Property
-                && (reference.name == old
+                && (reference.name.as_ref() == old
                     || new == Some(&reference.name)
                     || reference.name.is_empty())
             {
@@ -1655,7 +2507,7 @@ fn parameter_method_group(
         exposures
             .entry(method.name.to_ascii_lowercase())
             .or_default()
-            .insert(owner.clone());
+            .insert(owner.to_string());
     }
     Ok((group, exposures))
 }
@@ -1789,9 +2641,15 @@ fn check_parameter_dispatch(
 ) -> Result<(), &'static str> {
     use crate::analysis::methods::{MethodDeclaration, MethodLookup, lookup};
 
+    let invokes_object = name.eq_ignore_ascii_case("__invoke");
     let mut inherited = HashSet::new();
     for &owner in owners {
         if let Some(private) = private_method_in_scope(server, owner, name) {
+            if invokes_object {
+                return Err(
+                    "a non-public __invoke has different dispatch for explicit and object calls",
+                );
+            }
             if !group.contains(&private) {
                 return Err("the method can dispatch outside the parameter rename group");
             }
@@ -1804,11 +2662,20 @@ fn check_parameter_dispatch(
             return Err("rename cancelled");
         }
         match lookup(&server.index, &class, name) {
-            MethodLookup::Found(_, MethodDeclaration::Project(file, index), _)
+            MethodLookup::Found(_, method @ MethodDeclaration::Project(file, index), binding)
                 if group.contains(&DeclLocation {
                     path: file.path.clone(),
                     index,
-                }) => {}
+                }) =>
+            {
+                if invokes_object
+                    && (method.is_static()
+                        || binding.visibility.unwrap_or_else(|| method.visibility())
+                            != crate::analysis::MemberVisibility::Public)
+                {
+                    return Err("a non-public or static __invoke has unsupported dispatch");
+                }
+            }
             MethodLookup::Missing => {}
             _ if private_method_in_scope(server, &class, name).is_some() => {}
             _ => return Err("the method can dispatch outside the parameter rename group"),
@@ -1990,7 +2857,7 @@ fn rename_parameter(
                 analyzed = crate::analysis::analyze_navigation_at(
                     &edit_path,
                     text.as_bytes(),
-                    server.config.short_open_tag,
+                    (&server.config).into(),
                 );
                 &analyzed
             };
@@ -2057,6 +2924,45 @@ fn rename_text(server: &Server, path: &Path) -> Option<(String, crate::document:
     (text.len() as u64 == file.len && file.matches_disk()).then_some((text, lines))
 }
 
+fn check_deferred_callable_name_rename(
+    server: &Server,
+    target: &Target,
+    overrides: &[DeclLocation],
+) -> Result<(), &'static str> {
+    let location = match target {
+        Target::Function(name) => selected_function(&server.index, &[name]),
+        Target::Member {
+            location,
+            kind: MemberKind::Method,
+        } => Some(location.clone()),
+        _ => None,
+    };
+    let Some(location) = location else {
+        return Ok(());
+    };
+    for (ordinal, (_, call)) in server.index.deferred_callers().enumerate() {
+        if ordinal % 64 == 0 {
+            server.check_cancelled();
+            if server.is_cancelled() {
+                return Err("rename cancelled");
+            }
+        }
+        let CallReceiver::DeferredCallable(callback) = call.receiver else {
+            continue;
+        };
+        if crate::analysis::callables::literal_name_targets(&server.index, callback)
+            .iter()
+            .flat_map(|branch| references::callable_declarations(server, branch))
+            .any(|target| target == location || overrides.contains(&target))
+        {
+            return Err(
+                "an indirect callable uses this name as a string; update the string with the declaration",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<WorkspaceEdit, String> {
     if !valid_identifier(new_name) {
         return Err(format!("`{new_name}` is not a valid PHP identifier"));
@@ -2102,6 +3008,7 @@ fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<Work
     // Renaming a method renames its whole override group; leaving overrides
     // behind would silently break the relationship.
     let overrides = override_group(server, &target)?;
+    check_deferred_callable_name_rename(server, &target, &overrides)?;
     if let Target::Member {
         location,
         kind: MemberKind::Method,
@@ -2124,7 +3031,7 @@ fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<Work
             let Some(written) = text.get(hit.span.start as usize..hit.span.end as usize) else {
                 continue;
             };
-            let span = identifier_span(&text, hit.span);
+            let mut span = identifier_span(&text, hit.span);
             let new_text = match &target {
                 Target::Variable { .. } | Target::Member { .. } | Target::TraitAlias(_) => {
                     new_name.to_owned()
@@ -2133,13 +3040,17 @@ fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<Work
                 Target::Class(fqn) | Target::Function(fqn) | Target::Const(fqn) => {
                     let written = written.strip_prefix('$').unwrap_or(written);
                     let case_insensitive = !matches!(&target, Target::Const(_));
-                    let Some(replacement) =
+                    if let Some(suffix) = qualified_suffix(written) {
+                        span.start += suffix as u32;
+                        new_name.to_owned()
+                    } else if let Some(replacement) =
                         qualified_replacement(written, fqn, new_name, case_insensitive)
-                    else {
+                    {
+                        replacement
+                    } else {
                         // An alias identifier keeps the name from its import.
                         continue;
-                    };
-                    replacement
+                    }
                 }
             };
             edits.push(TextEdit {
@@ -2159,10 +3070,22 @@ fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<Work
         edits.sort_by_key(|a| references::range_key(&a.range));
         edits.dedup_by(|a, b| a.range == b.range);
     }
-    if server.rename_file_support
+    let moves = if server.rename_file_support
         && let Target::Class(fqn) = &target
-        && let Some(moves) = psr4_move(server, fqn, new_name)?
     {
+        psr4_move(server, fqn, new_name)?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(workspace_edit(server, changes, moves))
+}
+
+fn workspace_edit(
+    server: &Server,
+    changes: HashMap<Uri, Vec<TextEdit>>,
+    moves: Vec<(Uri, Uri)>,
+) -> WorkspaceEdit {
+    if !moves.is_empty() {
         use lsp_types::{
             DocumentChangeOperation, DocumentChanges, OneOf,
             OptionalVersionedTextDocumentIdentifier, RenameFile, ResourceOp, TextDocumentEdit,
@@ -2190,15 +3113,15 @@ fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<Work
                 annotation_id: None,
             }))
         }));
-        return Ok(WorkspaceEdit {
+        return WorkspaceEdit {
             document_changes: Some(DocumentChanges::Operations(operations)),
             ..Default::default()
-        });
+        };
     }
-    Ok(WorkspaceEdit {
+    WorkspaceEdit {
         changes: Some(changes),
         ..Default::default()
-    })
+    }
 }
 
 fn check_trait_alias_rename(
@@ -2284,66 +3207,107 @@ fn psr4_move(
     {
         return Ok(None);
     }
+    let Some(actual) = path.canonicalize().ok() else {
+        return Ok(None);
+    };
+    if !psr4_mappings(server, path).iter().any(|mapping| {
+        mapping
+            .path(fqn)
+            .and_then(|path| path.canonicalize().ok())
+            .as_ref()
+            == Some(&actual)
+    }) {
+        return Ok(None);
+    }
+    let destination = path.with_file_name(format!("{new_name}.php"));
+    file_move(server, path, &destination).map(Some)
+}
+
+struct Psr4Mapping {
+    prefix: String,
+    directory: PathBuf,
+}
+
+impl Psr4Mapping {
+    fn path(&self, fqn: &str) -> Option<PathBuf> {
+        let name = fqn.strip_prefix(&self.prefix)?;
+        (!name.is_empty()).then(|| {
+            let mut path = self.directory.clone();
+            path.extend(name.split('\\'));
+            path.set_extension("php");
+            path
+        })
+    }
+}
+
+fn psr4_mappings(server: &Server, path: &Path) -> Vec<Psr4Mapping> {
     let Some(root) = server
         .roots
         .iter()
         .filter(|root| path.starts_with(root))
         .max_by_key(|root| root.components().count())
     else {
-        return Ok(None);
+        return Vec::new();
     };
     let Some(manifest) = path
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(root))
         .map(|dir| dir.join("composer.json"))
-        .find(|path| path.is_file())
+        .find(|path| path.is_file() || server.documents.contains_key(path))
     else {
-        return Ok(None);
+        return Vec::new();
     };
     let Some(json) = server
         .text(&manifest)
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
     else {
-        return Ok(None);
+        return Vec::new();
     };
-    let Some(base) = manifest.parent() else {
-        return Ok(None);
-    };
-    let matches = ["autoload", "autoload-dev"].into_iter().any(|section| {
-        json[section]["psr-4"].as_object().is_some_and(|mappings| {
-            mappings.iter().any(|(prefix, dirs)| {
-                let Some(suffix) = fqn.strip_prefix(prefix) else {
-                    return false;
-                };
-                if suffix.is_empty() || (!prefix.is_empty() && !prefix.ends_with('\\')) {
-                    return false;
+    let base = manifest
+        .parent()
+        .expect("Composer manifest has a directory");
+    let mut result = Vec::new();
+    for section in ["autoload", "autoload-dev"] {
+        if let Some(mappings) = json[section]["psr-4"].as_object() {
+            for (prefix, dirs) in mappings {
+                if !prefix.is_empty() && !prefix.ends_with('\\') {
+                    continue;
                 }
-                let relative = format!("{}.php", suffix.replace('\\', "/"));
                 let dirs = dirs
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or(std::slice::from_ref(dirs));
-                dirs.iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .any(|dir| {
-                        base.join(dir)
-                            .join(&relative)
-                            .canonicalize()
-                            .ok()
-                            .zip(path.canonicalize().ok())
-                            .is_some_and(|(mapped, actual)| mapped == actual)
-                    })
-            })
-        })
-    });
-    if !matches {
-        return Ok(None);
+                result.extend(
+                    dirs.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(|dir| Psr4Mapping {
+                            prefix: prefix.clone(),
+                            directory: crate::analysis::composer::normalize(base.join(dir)),
+                        }),
+                );
+            }
+        }
     }
-    let destination = path.with_file_name(format!("{new_name}.php"));
-    let case_only = short.eq_ignore_ascii_case(new_name);
+    result
+}
+
+fn file_move(server: &Server, path: &Path, destination: &Path) -> Result<Vec<(Uri, Uri)>, String> {
+    if path == destination {
+        return Ok(Vec::new());
+    }
     let directory = path.parent().ok_or("class file has no parent directory")?;
-    let occupied = match std::fs::symlink_metadata(&destination) {
+    let short = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .ok_or("invalid class filename")?;
+    let case_only = path.parent() == destination.parent()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .zip(destination.file_name().and_then(|name| name.to_str()))
+            .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new));
+    let occupied = match std::fs::symlink_metadata(destination) {
         Ok(_) if case_only => {
             // On a case-insensitive filesystem metadata may resolve the
             // destination to the source. An exact directory entry is a
@@ -2368,17 +3332,20 @@ fn psr4_move(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(err.to_string()),
     };
-    if occupied || server.documents.contains_key(&destination) {
+    if occupied || server.documents.contains_key(destination) {
         return Err(format!(
             "class file destination already exists: {}",
             destination.display()
         ));
     }
-    let Some((old, new)) = server.uri_for(path).zip(server.uri_for(&destination)) else {
-        return Ok(None);
+    let Some((old, new)) = server
+        .uri_for(path)
+        .zip(server.file_move_uri(path, destination))
+    else {
+        return Err("cannot encode class file URI".into());
     };
     if !case_only {
-        return Ok(Some(vec![(old, new)]));
+        return Ok(vec![(old, new)]);
     }
     for attempt in 0..100 {
         let intermediate = directory.join(format!(".php-ls-rename-{short}-{attempt}.tmp"));
@@ -2391,9 +3358,9 @@ fn psr4_move(
             Err(err) => return Err(err.to_string()),
         }
         let uri = server
-            .uri_for(&intermediate)
+            .file_move_uri(path, &intermediate)
             .ok_or("cannot encode intermediate file URI")?;
-        return Ok(Some(vec![(old, uri.clone()), (uri, new)]));
+        return Ok(vec![(old, uri.clone()), (uri, new)]);
     }
     Err("no available intermediate path for case-only rename".to_owned())
 }
@@ -2557,6 +3524,10 @@ fn is_magic_method_name(name: &str) -> bool {
         )
 }
 
+fn requires_special_parameter_dispatch(name: &str) -> bool {
+    is_magic_method_name(name) && !name.eq_ignore_ascii_case("__invoke")
+}
+
 fn check_method_rename_destination(
     server: &Server,
     original: &DeclLocation,
@@ -2635,7 +3606,10 @@ fn check_existing_method(
                 .decl(location)
                 .is_some_and(|decl| include_private || !util::is_private_method(decl))
         });
-    let builtin = crate::analysis::builtins::class(owner)
+    let builtin = server
+        .index
+        .builtins
+        .class(owner)
         .and_then(|class| {
             crate::analysis::builtins::member(
                 class,
@@ -2674,9 +3648,9 @@ fn check_named_rename_destination(
         return Ok(());
     }
     let builtin = match kind {
-        RefKind::Class => builtins::class(&destination).is_some(),
-        RefKind::Function => builtins::function(&destination).is_some(),
-        RefKind::Const => builtins::constant(&destination).is_some(),
+        RefKind::Class => server.index.builtins.class(&destination).is_some(),
+        RefKind::Function => server.index.builtins.function(&destination).is_some(),
+        RefKind::Const => server.index.builtins.constant(&destination).is_some(),
     };
     if builtin || server.index.has_named_declaration(kind, &destination) {
         return Err(format!(
@@ -2745,6 +3719,21 @@ fn valid_identifier(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii())
+}
+
+/// The final identifier of a legacy qualified name with internal trivia.
+fn qualified_suffix(written: &str) -> Option<usize> {
+    let bytes = written.as_bytes();
+    if !php_lexer::qualified_name_has_trivia(bytes) {
+        return None;
+    }
+    let mut separator = false;
+    let last = php_lexer::qualified_name_parts(bytes)
+        .filter(|token| !token.is_trivia())
+        .inspect(|token| separator |= token.kind == php_lexer::TokenKind::NsSeparator)
+        .last()?;
+    (separator && last.end == written.len() && valid_identifier(&written[last.start..]))
+        .then_some(last.start)
 }
 
 /// Rewrites a written name for a renamed declaration, preserving how it was

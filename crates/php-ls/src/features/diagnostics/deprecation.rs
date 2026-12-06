@@ -6,7 +6,7 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, R
 
 use crate::analysis::deprecation::{self, Notice};
 use crate::analysis::types::{TypeRef, class_of};
-use crate::analysis::{FileAnalysis, MemberRef, NameRef, RefKind, builtins, resolve::name_text};
+use crate::analysis::{FileAnalysis, MemberRef, NameRef, RefKind, resolve::name_text};
 use crate::features::{references, util};
 use crate::server::Server;
 
@@ -31,7 +31,7 @@ pub(super) fn check(
     let members = analysis.member_refs.iter().filter_map(|reference| {
         Some((
             reference.span,
-            reference.name.as_str(),
+            reference.name.as_ref(),
             member(server, reference)?,
         ))
     });
@@ -85,17 +85,21 @@ fn named<'a>(
         }
         match reference.kind {
             RefKind::Class => {
-                if let Some(class) = builtins::class(server.index.canonical_class(&name)) {
+                if let Some(class) = server
+                    .index
+                    .builtins
+                    .class(server.index.canonical_class(&name))
+                {
                     return deprecation::builtin(class.deprecated, None);
                 }
             }
             RefKind::Function => {
-                if let Some(function) = builtins::function(&name) {
+                if let Some(function) = server.index.builtins.function(&name) {
                     return deprecation::builtin(function.deprecated, function.doc);
                 }
             }
             RefKind::Const => {
-                if let Some(constant) = builtins::constant(&name) {
+                if let Some(constant) = server.index.builtins.constant(&name) {
                     return deprecation::builtin(constant.deprecated, constant.doc);
                 }
             }

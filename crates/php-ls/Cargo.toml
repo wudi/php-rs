@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 url = "2"
 ignore = "0.4"
+walkdir = "2.5"
 clap = { version = "4.6.7", features = ["derive"] }
 crossbeam-channel = "0.5"
 smallvec = { version = "1", features = ["serde"] }
@@ -37,3 +38,6 @@ similar = { version = "3.2.0", features = ["unicode"] }
 [build-dependencies]
 php-parser = { path = "../php-parser" }
 php-ast = { path = "../php-ast" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

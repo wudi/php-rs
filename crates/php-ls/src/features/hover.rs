@@ -23,7 +23,6 @@ use crate::features::references::{self, Target};
 use crate::features::util;
 use crate::features::{null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     if request.method != lsp_types::request::HoverRequest::METHOD {
@@ -32,7 +31,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     let Some(request_params) = params::<HoverParams>(request) else {
         return Some(null(request));
     };
-    let Some(path) = uri::to_path(
+    let Some(path) = server.path_for(
         &request_params
             .text_document_position_params
             .text_document
@@ -159,8 +158,8 @@ fn decl_entry(server: &Server, decl: &Decl) -> Entry {
     };
     Entry {
         name,
-        detail: decl.detail.clone(),
-        doc: decl.doc.clone(),
+        detail: decl.detail.to_string(),
+        doc: decl.doc.as_deref().map(str::to_owned),
         manual: None,
     }
 }
@@ -237,7 +236,7 @@ fn member_entry(server: &Server, target: Target) -> Option<Entry> {
                 MemberKind::Property => builtins::MemberKind::Property,
                 MemberKind::ClassConst => builtins::MemberKind::Const,
             };
-            let member = builtins::member(builtins::class(&class)?, kind, &name)?;
+            let member = builtins::member(server.index.builtins.class(&class)?, kind, &name)?;
             Some(builtin_member_entry(server, &class, member))
         }
         _ => None,
@@ -309,12 +308,12 @@ fn name_entry(
         RefKind::Function => context
             .function_candidates(&reference.name)
             .into_iter()
-            .find_map(|candidate| builtins::function(&candidate))
+            .find_map(|candidate| server.index.builtins.function(&candidate))
             .map(builtin_function_entry),
         RefKind::Const => context
             .const_candidates(&reference.name)
             .into_iter()
-            .find_map(|candidate| builtins::constant(&candidate))
+            .find_map(|candidate| server.index.builtins.constant(&candidate))
             .map(builtin_constant_entry),
     }
 }
@@ -325,7 +324,11 @@ fn builtin_or_project_class(server: &Server, fqn: &str) -> Option<Entry> {
     {
         return Some(decl_entry(server, decl));
     }
-    builtins::class(fqn).map(|class| builtin_class_entry(server, class))
+    server
+        .index
+        .builtins
+        .class(fqn)
+        .map(|class| builtin_class_entry(server, class))
 }
 
 fn builtin_class_entry(server: &Server, class: &BuiltinClass) -> Entry {
@@ -377,7 +380,7 @@ fn builtin_member_entry(server: &Server, class: &str, member: &BuiltinMember) ->
         .index
         .member_hierarchy(class)
         .into_iter()
-        .filter_map(|name| builtins::class(&name))
+        .filter_map(|name| server.index.builtins.class(&name))
         .find(|builtin| {
             builtin
                 .members
@@ -729,7 +732,7 @@ function inspect(Proxy $proxy) {
     #[test]
     fn builtin_member_manual_uses_the_declaring_class() {
         let server = test_server("<?php class Items extends ArrayIterator {}");
-        let builtin = builtins::class("ArrayIterator").unwrap();
+        let builtin = builtins::Catalog::default().class("ArrayIterator").unwrap();
         let member = builtins::member(builtin, builtins::MemberKind::Method, "current").unwrap();
         let hover = builtin_member_entry(&server, "Items", member).render();
         assert!(

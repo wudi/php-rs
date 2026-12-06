@@ -18,7 +18,6 @@ use crate::document::LineIndex;
 use crate::features::util;
 use crate::features::{cancelled, null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 type SymbolOffsets = ((usize, usize), (usize, usize));
 
@@ -31,7 +30,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let Some(params) = params::<DocumentSymbolParams>(request) else {
                 return Some(null(request));
             };
-            let Some(path) = uri::to_path(&params.text_document.uri) else {
+            let Some(path) = server.path_for(&params.text_document.uri) else {
                 return Some(null(request));
             };
             let Some(symbols) = outline(server, &path) else {
@@ -64,7 +63,7 @@ fn outline(server: &Server, path: &Path) -> Option<Vec<DocumentSymbol>> {
             ));
         }
         let analysis =
-            analysis::analyze_at(path, document.text.as_bytes(), server.config.short_open_tag);
+            analysis::analyze_at(path, document.text.as_bytes(), (&server.config).into());
         return Some(document_symbols(
             &analysis.decls,
             analysis.repaired_tail,
@@ -88,7 +87,7 @@ fn outline(server: &Server, path: &Path) -> Option<Vec<DocumentSymbol>> {
     {
         return Some(document_symbols(&file.decls, false, &lines, &text));
     }
-    let analysis = analysis::analyze_at(path, text.as_bytes(), server.config.short_open_tag);
+    let analysis = analysis::analyze_at(path, text.as_bytes(), (&server.config).into());
     Some(document_symbols(
         &analysis.decls,
         analysis.repaired_tail,
@@ -157,7 +156,11 @@ fn document_symbols(
             continue;
         }
         rendered.push(Some(ranges));
-        match decl.container.as_ref().and_then(|class| owners.get(class)) {
+        match decl
+            .container
+            .as_deref()
+            .and_then(|class| owners.get(class))
+        {
             Some(&parent) if decl.kind.is_member() && parent != index => {
                 children[parent].push(index);
             }
@@ -188,7 +191,7 @@ fn render(
         .collect();
     DocumentSymbol {
         name: decl.name.clone(),
-        detail: (!decl.detail.is_empty()).then(|| decl.detail.clone()),
+        detail: (!decl.detail.is_empty()).then(|| decl.detail.to_string()),
         kind: symbol_kind(decl.kind),
         tags: None,
         deprecated: None,
@@ -223,8 +226,6 @@ struct SymbolHit<'a> {
 
 #[allow(deprecated)]
 fn workspace_symbols<'a>(server: &'a Server, query: &str) -> Vec<SymbolInformation> {
-    use crate::analysis::builtins;
-
     let query = query.trim();
     if let Some((owner, member)) = query.split_once("::") {
         return workspace_members(server, owner, member);
@@ -283,10 +284,12 @@ fn workspace_symbols<'a>(server: &'a Server, query: &str) -> Vec<SymbolInformati
     }
 
     if server.config.builtins {
-        let classes = builtins::classes()
-            .iter()
+        let classes = server
+            .index
+            .builtins
+            .classes()
             .map(|class| (class.name, class.fqn, builtin_kind(class.kind), "class"));
-        let functions = builtins::functions().iter().map(|function| {
+        let functions = server.index.builtins.functions().map(|function| {
             (
                 function.name,
                 function.fqn,
@@ -294,8 +297,10 @@ fn workspace_symbols<'a>(server: &'a Server, query: &str) -> Vec<SymbolInformati
                 "function",
             )
         });
-        let constants = builtins::constants()
-            .iter()
+        let constants = server
+            .index
+            .builtins
+            .constants()
             .map(|constant| (constant.name, constant.fqn, SymbolKind::CONSTANT, "const"));
         for (name, fqn, kind, category) in classes.chain(functions).chain(constants) {
             add_hit(name, fqn, kind, SymbolSource::Builtin { category, fqn });
@@ -306,7 +311,7 @@ fn workspace_symbols<'a>(server: &'a Server, query: &str) -> Vec<SymbolInformati
 }
 
 fn workspace_members(server: &Server, owner: &str, member: &str) -> Vec<SymbolInformation> {
-    use crate::analysis::builtins::{self, MemberKind};
+    use crate::analysis::builtins::MemberKind;
 
     let owner = owner.trim_start_matches('\\');
     let key = owner.to_lowercase();
@@ -334,7 +339,7 @@ fn workspace_members(server: &Server, owner: &str, member: &str) -> Vec<SymbolIn
         }
     }
     if server.config.builtins
-        && let Some(class) = builtins::class(owner)
+        && let Some(class) = server.index.builtins.class(owner)
     {
         for member in class.members {
             if properties_only && member.kind != MemberKind::Property {
@@ -369,10 +374,9 @@ fn render_hits(
     server: &Server,
     mut hits: Vec<(u8, String, SymbolHit<'_>)>,
 ) -> Vec<SymbolInformation> {
-    use crate::analysis::builtins;
     let mut stub_uris = HashMap::new();
     let mut stub_location = |key: &str| {
-        let (file, line) = builtins::source_location(key)?;
+        let (file, line) = server.index.builtins.source_location(key)?;
         let uri = stub_uris
             .entry(file)
             .or_insert_with(|| {
@@ -580,7 +584,7 @@ mod tests {
             1,
             "<?php\nclass A { public function m() {} }\n".to_owned(),
         );
-        let uri = uri::from_path(&path).expect("uri");
+        let uri = crate::uri::from_path(&path).expect("uri");
         let request = request(
             r::DocumentSymbolRequest::METHOD,
             serde_json::json!({ "textDocument": { "uri": uri } }),

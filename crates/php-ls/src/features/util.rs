@@ -8,7 +8,7 @@ use php_ast::{Name, NameKind, Span, UseKind};
 use php_lexer::{Token, TokenKind as K};
 
 use crate::analysis::builtins::{self, BuiltinMember};
-use crate::analysis::index::DeclLocation;
+use crate::analysis::index::{DeclLocation, NamedCall};
 use crate::analysis::methods::{
     MethodDeclaration, MethodLookup, abstract_method, composed_trait_method,
 };
@@ -20,6 +20,44 @@ use crate::analysis::{
 };
 use crate::server::Server;
 
+pub(super) fn forwarded_argument_at<'a>(
+    server: &Server,
+    analysis: &'a FileAnalysis,
+    offset: usize,
+) -> Option<(&'a NamedCall, &'a crate::analysis::index::NamedLabel)> {
+    let tokens = &analysis.tokens;
+    let index = tokens.partition_point(|token| token.end <= offset);
+    let token = tokens.get(index).filter(|token| token.start <= offset)?;
+    let colon = K::Char(b':');
+    let position = if token.kind == colon {
+        tokens[..index]
+            .iter()
+            .rfind(|token| !token.is_trivia())?
+            .start
+    } else {
+        let next = tokens.get(next_significant(tokens, index + 1)?)?;
+        if next.kind != colon
+            && !(token.kind == K::ConstantEncapsedString && next.kind == K::DoubleArrow)
+        {
+            return None;
+        }
+        offset
+    };
+    analysis
+        .calls
+        .iter()
+        // The same spelling may pass through several native wrappers.
+        .flat_map(|call| call.forwarded.iter().rev())
+        .find_map(|forwarded| {
+            let label = forwarded.labels.iter().find(|label| {
+                label.span.start as usize <= position && position <= label.span.end as usize
+            })?;
+            forwarded
+                .forwards_at_runtime(&server.index)
+                .then_some((forwarded, label))
+        })
+}
+
 pub(super) fn named_argument_at(
     analysis: &FileAnalysis,
     offset: usize,
@@ -27,6 +65,18 @@ pub(super) fn named_argument_at(
     let tokens = &analysis.tokens;
     let index = tokens.partition_point(|token| token.end <= offset);
     let token = tokens.get(index).filter(|token| token.start <= offset)?;
+    if token.kind == K::ConstantEncapsedString {
+        return analysis.calls.iter().find_map(|call| {
+            let label = call
+                .args
+                .iter()
+                .flat_map(crate::analysis::CallArg::unpacked_labels)
+                .find(|label| {
+                    label.span.start as usize <= offset && offset <= label.span.end as usize
+                })?;
+            Some((call, label.name.as_str(), label.span))
+        });
+    }
     let colon = K::Char(b':');
     let label = if token.kind == colon {
         tokens[..index].iter().rfind(|token| !token.is_trivia())?
@@ -152,7 +202,7 @@ pub(super) fn is_named_instance_property(reference: &MemberRef, text: &str) -> b
     reference.kind == MemberKind::Property
         && !reference.name.is_empty()
         && text.get(reference.span.start as usize..reference.span.end as usize)
-            == Some(reference.name.as_str())
+            == Some(reference.name.as_ref())
 }
 
 /// A bare trailing member name can be a method whose opening parenthesis
@@ -246,7 +296,7 @@ pub(super) fn property_read_type(
     {
         return Some(types::chained_property_type(
             &server.index,
-            receiver,
+            &receiver.as_type(),
             &reference.name,
             access,
         ));
@@ -358,7 +408,7 @@ pub fn binding_for(analysis: &FileAnalysis, offset: usize, name: &str) -> Option
 pub fn class_target(
     server: &Server,
     analysis: &FileAnalysis,
-    reference: &Name,
+    reference: &Name<impl AsRef<[u8]>>,
     ctx: u32,
 ) -> Option<DeclLocation> {
     let context = analysis.contexts.get(ctx as usize)?;
@@ -369,7 +419,7 @@ pub fn class_target(
 pub fn function_target(
     server: &Server,
     analysis: &FileAnalysis,
-    reference: &Name,
+    reference: &Name<impl AsRef<[u8]>>,
     ctx: u32,
 ) -> Option<DeclLocation> {
     let context = analysis.contexts.get(ctx as usize)?;
@@ -384,7 +434,7 @@ pub fn function_target(
 pub fn const_target(
     server: &Server,
     analysis: &FileAnalysis,
-    reference: &Name,
+    reference: &Name<impl AsRef<[u8]>>,
     ctx: u32,
 ) -> Option<DeclLocation> {
     let context = analysis.contexts.get(ctx as usize)?;
@@ -536,7 +586,10 @@ pub(super) fn member_target_in(
         MemberKind::Property => builtins::MemberKind::Property,
         MemberKind::ClassConst => builtins::MemberKind::Const,
     };
-    let class = builtins::class(server.index.canonical_class(owner))?;
+    let class = server
+        .index
+        .builtins
+        .class(server.index.canonical_class(owner))?;
     let member = builtins::member(class, kind, name);
     let member = match (kind, member) {
         (builtins::MemberKind::Const, None) => {
@@ -625,12 +678,26 @@ pub(crate) fn token_text<'a>(token: &Token, text: &'a str) -> &'a str {
     std::str::from_utf8(token.text(text.as_bytes())).unwrap_or("")
 }
 
+pub(crate) fn written_name(text: &str) -> std::borrow::Cow<'_, str> {
+    match php_lexer::qualified_name_text(text.as_bytes()) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+        std::borrow::Cow::Owned(name) => {
+            std::borrow::Cow::Owned(String::from_utf8(name).expect("document name is valid UTF-8"))
+        }
+    }
+}
+
 pub fn name_of(written: &str) -> Name {
     let span = Span::default();
-    if let Some(rest) = written.strip_prefix("namespace\\") {
+    let written = written_name(written);
+    if written
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"namespace\\"))
+    {
         Name {
             kind: NameKind::Relative,
-            text: rest.as_bytes().to_vec(),
+            text: written.as_bytes()[10..].to_vec(),
             span,
         }
     } else if let Some(rest) = written.strip_prefix('\\') {
@@ -656,8 +723,8 @@ fn name_run(tokens: &[Token], text: &str, start: usize) -> (String, usize) {
     while let Some(i) = next_significant(tokens, index) {
         let token = &tokens[i];
         if is_name_token(token.kind) {
-            name.push_str(token_text(token, text));
-        } else if token.kind == K::Char(b'\\') {
+            name.push_str(&written_name(token_text(token, text)));
+        } else if matches!(token.kind, K::NsSeparator | K::Char(b'\\')) {
             name.push('\\');
         } else {
             return (name, i);
@@ -808,8 +875,10 @@ pub fn token_var_class(tokens: &[Token], text: &str, before: usize, var: &str) -
             });
         if boundary.is_some()
             && is_name_token(tokens[previous].kind)
-            && let Some(found) =
-                types::class_from_type_text(token_text(&tokens[previous], text), &context)
+            && let Some(found) = types::class_from_type_text(
+                &written_name(token_text(&tokens[previous], text)),
+                &context,
+            )
         {
             class = Some(found);
         }
@@ -1118,26 +1187,4 @@ pub(crate) fn initials_match(prefix: &str, label: &str) -> bool {
     false
 }
 
-pub(super) fn compatible_object(
-    index: &crate::analysis::index::WorkspaceIndex,
-    bound: &str,
-    target: &str,
-) -> bool {
-    let bound = index.canonical_class(bound).to_ascii_lowercase();
-    let target = index.canonical_class(target);
-    if bound.eq_ignore_ascii_case(target) {
-        return true;
-    }
-    let mut parent = index.class_parent(&bound);
-    let mut seen = HashSet::new();
-    while let Some(class) = parent {
-        if class.eq_ignore_ascii_case(target) {
-            return true;
-        }
-        if !seen.insert(class.clone()) {
-            break;
-        }
-        parent = index.class_parent(&class);
-    }
-    false
-}
+pub(super) use crate::analysis::callables::compatible_object;

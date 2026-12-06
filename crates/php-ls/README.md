@@ -13,11 +13,13 @@ cargo build --release --locked -p php-ls
 ```
 
 Run these commands from the workspace root. The build generates builtin
-functions, classes, constants and signatures from the pinned
-[JetBrains/phpstorm-stubs](https://github.com/JetBrains/phpstorm-stubs) submodule.
+functions, classes, constants and signatures from the pinned stubs submodule.
 The resulting `target/release/php-ls` embeds the stubs for definition lookup.
 
 ## Features
+
+See the [feature guide](../../docs/php-ls-features.md) for the complete
+feature list, examples and limits.
 
 - Lifecycle, incremental `didOpen`/`didChange`/`didClose`/`didSave`, including
   `untitled:` buffers.
@@ -51,7 +53,7 @@ Code Lens is available with a configured editor navigation command.
 
 ## Editor setup
 
-### Neovim
+### Lua LSP configuration
 
 ```lua
 vim.lsp.start({
@@ -78,7 +80,7 @@ require('lspconfig.configs').php_ls = {
 require('lspconfig').php_ls.setup({})
 ```
 
-### VS Code
+### VSIX extension clients
 
 The server is a plain stdio LSP server, so any generic LSP client can launch
 it. With `vscode-languageclient`, use a server command of
@@ -86,7 +88,7 @@ it. With `vscode-languageclient`, use a server command of
 selector for `php` files. The server advertises pull diagnostics, incremental
 sync, and UTF-16 positions.
 
-To enable Code Lens in a VS Code client extension, register a command adapter
+To enable Code Lens in an extension client, register a command adapter
 and pass its ID as `initializationOptions.codeLensCommand`:
 
 ```typescript
@@ -111,13 +113,15 @@ Use `phpLs.showLocations` as the configured command ID.
 ## Configuration
 
 Settings arrive through `initializationOptions` or
-`workspace/didChangeConfiguration` under the same names:
+`workspace/didChangeConfiguration`. See the
+[configuration reference](../../docs/php-ls.md#configuration) for all settings
+and defaults. Common settings include the following.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `indexVendor` | `true` | index `vendor/` as a declarations-only dependency root |
 | `exclude` | `[".git", "node_modules"]` | directory names skipped while walking |
-| `extensions` | `["php", "inc", "phtml"]` | indexed file extensions |
+| `extensions` | `["php", "inc", "phtml", "module", "install", "profile", "theme", "engine"]` | indexed file extensions |
 | `maxIndexFiles` | `20000` | cap on indexed files |
 | `maxFileSize` | `2097152` | larger files are open-document only |
 | `shortOpenTag` | `true` | treat `<?` as an open tag |
@@ -135,10 +139,10 @@ Settings arrive through `initializationOptions` or
 
 ## Limits
 
-- Name resolution follows Zend's namespace and `use` rules, but resolution is
-  per file and at query time. Static Composer maps guide the background
-  scan order, and symbol lookup uses the indexed declarations.
-- Type inference is best effort and per file. A variable's type at a use is
+- Name resolution follows Zend's namespace and `use` rules using both the
+  file's imports and the workspace index. Static Composer maps guide
+  background scan order.
+- Type inference is best effort. A variable's type at a use can depend on
   the nearest assignment written before it (literals, `new`, casts, `.`,
   operand-aware arithmetic, `??`, typed parameters, catch types, `static`
   initializers, return types of same-file and builtin functions and methods

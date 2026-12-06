@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 mod token;
 
 pub use token::{Token, TokenKind};
@@ -55,6 +57,8 @@ pub struct Lexer<'a> {
     at_eof_checked: bool,
     heredocs: Vec<HeredocLabel>,
     short_tags: bool,
+    separate_names: bool,
+    allow_removed_casts: bool,
     pub errors: Vec<LexError>,
     /// `E_COMPILE_WARNING`s raised while decoding string escapes. Kept apart
     /// from `errors` because those abort the parse (`T_ERROR`).
@@ -110,8 +114,55 @@ pub fn tokenize_and_errors(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<Lex
     (tokens, errors)
 }
 
-fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>, Vec<LexError>) {
+/// Preserve removed casts for editor analysis. When scanning PHP 7 names,
+/// return individual identifiers and namespace separators for the editor to
+/// join after adapting keywords.
+pub fn tokenize_for_editor(
+    src: &[u8],
+    short_tags: bool,
+    separate_names: bool,
+) -> (Vec<Token>, Vec<LexError>) {
     let mut lexer = Lexer::new(src).with_short_tags(short_tags);
+    lexer.separate_names = separate_names;
+    lexer.allow_removed_casts = true;
+    let (tokens, errors, _) = scan_tokens(lexer);
+    (tokens, errors)
+}
+
+/// The original tokens inside the byte range of a written qualified name.
+/// Positions are relative to the start of that name.
+pub fn qualified_name_parts(src: &[u8]) -> impl Iterator<Item = Token> + '_ {
+    let mut lexer = Lexer::new(src);
+    lexer.state = State::InScripting;
+    lexer.separate_names = true;
+    std::iter::from_fn(move || lexer.next_token())
+}
+
+/// Whether a qualified-name span can contain trivia between its components.
+pub fn qualified_name_has_trivia(src: &[u8]) -> bool {
+    src.iter()
+        .any(|&byte| is_ws(byte) || matches!(byte, b'/' | b'#'))
+}
+
+/// Reconstruct the PHP name from its written components.
+pub fn qualified_name_text(src: &[u8]) -> Cow<'_, [u8]> {
+    if !qualified_name_has_trivia(src) {
+        return Cow::Borrowed(src);
+    }
+    Cow::Owned(
+        qualified_name_parts(src)
+            .filter(|token| !token.is_trivia())
+            .flat_map(|token| token.text(src).iter().copied())
+            .collect(),
+    )
+}
+
+fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>, Vec<LexError>) {
+    scan_tokens(Lexer::new(src).with_short_tags(short_tags))
+}
+
+fn scan_tokens(mut lexer: Lexer<'_>) -> (Vec<Token>, Vec<LexError>, Vec<LexError>) {
+    let src = lexer.src;
     let mut tokens = Vec::new();
     let mut need_tokens: Option<u8> = None;
     // `zend_stop_lexing` runs only when `__HALT_COMPILER()` reduces as a
@@ -124,6 +175,18 @@ fn scan(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>, Vec<LexErro
     while let Some(tok) = lexer.next_token() {
         match tok.kind {
             T::Namespace => pending_ns = true,
+            T::NsSeparator if lexer.separate_names && pending_ns => {
+                // The separator inside a declaration also occurs after a
+                // label. Keep that namespace pending until its delimiter.
+                if tokens
+                    .iter()
+                    .rev()
+                    .find(|token: &&Token| !token.is_trivia())
+                    .is_some_and(|token| token.kind == T::Namespace)
+                {
+                    pending_ns = false;
+                }
+            }
             T::Char(b';') if pending_ns => pending_ns = false,
             T::Char(b'{') => {
                 braces.push(pending_ns);
@@ -182,6 +245,8 @@ impl<'a> Lexer<'a> {
             at_eof_checked: false,
             heredocs: Vec::new(),
             short_tags: false,
+            separate_names: false,
+            allow_removed_casts: false,
             errors: Vec::new(),
             warnings: Vec::new(),
         }
@@ -667,7 +732,7 @@ impl<'a> Lexer<'a> {
 
     fn name(&mut self, start: usize) -> (TokenKind, usize) {
         // leading backslash
-        if is_label_start(self.at(start + 1)) {
+        if !self.separate_names && is_label_start(self.at(start + 1)) {
             let mut p = self.scan_label(start + 1);
             while self.at(p) == b'\\' && is_label_start(self.at(p + 1)) {
                 p = self.scan_label(p + 1);
@@ -682,7 +747,7 @@ impl<'a> Lexer<'a> {
         let end = self.scan_label(start);
         let word = &self.src[start..end];
         // qualified names: Foo\Bar and namespace\Foo
-        if self.at(end) == b'\\' && is_label_start(self.at(end + 1)) {
+        if !self.separate_names && self.at(end) == b'\\' && is_label_start(self.at(end + 1)) {
             let mut p = end;
             while self.at(p) == b'\\' && is_label_start(self.at(p + 1)) {
                 p = self.scan_label(p + 1);
@@ -755,7 +820,7 @@ impl<'a> Lexer<'a> {
             b"void" => T::VoidCast,
             _ => return None,
         };
-        if word == b"real" {
+        if word == b"real" && !self.allow_removed_casts {
             // zend_language_scanner.l: PARSER_MODE raises a ParseError and
             // returns T_ERROR; the error list is only read by the parser and
             // by token_get_all(TOKEN_PARSE), which is the same condition

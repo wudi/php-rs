@@ -5,7 +5,12 @@
 //! call sites. Anything it cannot prove is [`TypeRef::Unknown`], which callers
 //! never report.
 
-use std::{borrow::Cow, cell::Cell, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 
 use php_ast::{Span, Type};
 
@@ -41,7 +46,7 @@ pub enum TypeRef {
     FunctionReturn(#[serde(with = "shared_arc")] Arc<FunctionResult>),
     CallableReturn(#[serde(with = "shared_arc")] Arc<CallableCall>),
     /// Known fields and whether additional keys are permitted.
-    ArrayShape(Vec<(String, Self)>, bool),
+    ArrayShape(Vec<ArrayShapeField>, bool),
     ArrayElement(Box<Self>, ArrayKey<Self>),
     KeyOf(Box<Self>),
     OffsetType(Box<Self>, Box<Self>),
@@ -63,6 +68,31 @@ pub enum TypeRef {
     Intersection(Vec<TypeRef>),
     LocalDocAlias(#[serde(with = "shared_arc")] Arc<LocalDocAlias>),
     ValueOf(Box<Self>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ArrayShapeField {
+    pub(crate) key: String,
+    pub(crate) ty: TypeRef,
+    pub(crate) optional: bool,
+}
+
+impl ArrayShapeField {
+    pub(crate) fn required(key: String, ty: TypeRef) -> Self {
+        Self {
+            key,
+            ty,
+            optional: false,
+        }
+    }
+
+    fn with_type(&self, ty: TypeRef) -> Self {
+        Self {
+            key: self.key.clone(),
+            ty,
+            optional: self.optional,
+        }
+    }
 }
 
 /// Resolve body annotations against the current workspace, including imports
@@ -115,19 +145,33 @@ impl LocalDocAlias {
                 .iter()
                 .map(|param| CallableDocParam {
                     name: param.name.unwrap_or_default().to_owned(),
-                    ty: annotation.parameter_type(
+                    slot: CallableSlot::plain(annotation.parameter_type(
                         index,
                         param.text,
                         scope.ctx,
                         None,
                         &[],
                         Some(&self.owner),
-                    ),
+                    )),
                     by_ref: param.by_ref,
                     variadic: param.variadic,
                     optional: param.optional,
                 })
                 .collect(),
+        )
+    }
+
+    pub(crate) fn callable_contract(&self, index: &WorkspaceIndex) -> Option<CallableContract> {
+        self.callable_annotation(index)?;
+        let aliases = ClassTypeAliases::new(index, &self.owner)?;
+        documented_callable_contract(
+            index,
+            &self.text,
+            Some(aliases),
+            aliases.ctx,
+            None,
+            &[],
+            Some(&self.owner),
         )
     }
 
@@ -264,12 +308,7 @@ pub enum ConstantReference {
 
 impl ConstantReference {
     pub(super) fn literal(&self, index: &WorkspaceIndex) -> Option<ConstantLiteral> {
-        match self {
-            Self::Global(candidates) => index.global_constant_literal(candidates),
-            Self::Class { class, name, scope } => {
-                class_constant(index, class, name, scope.as_deref())
-            }
-        }
+        super::constant_values::literal(super::constant_values::resolve(index, self)?)
     }
 }
 
@@ -279,10 +318,15 @@ fn class_constant(
     name: &str,
     scope: Option<&str>,
 ) -> Option<ConstantLiteral> {
-    index.constant_literal(&class_constant_location(index, class, name, scope)?)
+    ConstantReference::Class {
+        class: class.to_owned(),
+        name: name.to_owned(),
+        scope: scope.map(str::to_owned),
+    }
+    .literal(index)
 }
 
-fn class_constant_location(
+pub(super) fn class_constant_location(
     index: &WorkspaceIndex,
     class: &str,
     name: &str,
@@ -481,11 +525,21 @@ pub(crate) fn selected_function(
         if let [location] = declarations.as_slice() {
             return Some(location.clone());
         }
-        if !declarations.is_empty() || builtins::function(candidate).is_some() {
+        if !declarations.is_empty() || index.builtins.function(candidate).is_some() {
             break;
         }
     }
     None
+}
+
+pub(crate) fn selected_builtin_function(
+    index: &WorkspaceIndex,
+    candidates: &[String],
+) -> Option<&'static builtins::BuiltinFunction> {
+    candidates
+        .iter()
+        .take_while(|candidate| index.function_decls(candidate).is_empty())
+        .find_map(|candidate| index.builtins.function(candidate))
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -655,11 +709,13 @@ impl CallArguments {
                 if !written_named
                     && literal_unpack
                     && let TypeRef::ArrayShape(fields, false) = ty
+                    && fields.iter().all(|field| !field.optional)
                 {
-                    result.values.extend(fields.into_iter().map(|(key, value)| {
-                        let name = (!matches!(shape_key_type(&key), TypeRef::IntegerArgument(_)))
-                            .then_some(key);
-                        (name, value)
+                    result.values.extend(fields.into_iter().map(|field| {
+                        let name =
+                            (!matches!(shape_key_type(&field.key), TypeRef::IntegerArgument(_)))
+                                .then_some(field.key);
+                        (name, field.ty)
                     }));
                     continue;
                 }
@@ -681,6 +737,145 @@ pub struct CallbackReturn {
     #[serde(with = "shared_arc")]
     pub result: Arc<CallbackResult>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct CallableBodyReturn {
+    pub start: u32,
+    #[serde(with = "shared_arc")]
+    pub target: Arc<CallbackResult>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FactoryInvocation {
+    #[serde(with = "shared_arc")]
+    pub(crate) target: Arc<CallbackResult>,
+    #[serde(with = "shared_arc::optional")]
+    pub(crate) arguments: Option<Arc<[FactoryArgument]>>,
+    /// The scope executing the call can differ from the target's capture scope.
+    #[serde(with = "shared_arc::optional")]
+    pub(crate) invocation_scope: Option<Arc<str>>,
+    pub(crate) exact_receiver: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FactoryArgument {
+    Value {
+        name: Option<String>,
+        #[serde(with = "shared_arc::optional")]
+        callable: Option<Arc<CallbackResult>>,
+    },
+    Unpack(#[serde(with = "shared_arc")] Arc<super::constant_values::Value>),
+}
+
+impl FactoryInvocation {
+    pub(super) fn has_closure_conversion_target(&self) -> bool {
+        matches!(self.target.as_ref(),
+            CallbackResult::MethodCallable { name, method_static: true, .. }
+                if name.eq_ignore_ascii_case("fromCallable"))
+    }
+
+    pub(super) fn resolved_arguments<'a>(
+        &'a self,
+        index: &WorkspaceIndex,
+        verify_disk: bool,
+    ) -> Option<Cow<'a, [FactoryArgument]>> {
+        use super::constant_values::{
+            ResolvedValue, resolve_current_expression, resolve_expression, unpack_argument_name,
+        };
+
+        let arguments = self.arguments.as_deref().unwrap_or_default();
+        if !arguments
+            .iter()
+            .any(|arg| matches!(arg, FactoryArgument::Unpack(_)))
+        {
+            return Some(Cow::Borrowed(arguments));
+        }
+        let mut expanded = Vec::new();
+        let mut budget = 128usize;
+        let target = index.builtins.version().minor();
+        let resolve = if verify_disk {
+            resolve_current_expression
+        } else {
+            resolve_expression
+        };
+        for argument in arguments {
+            match argument {
+                FactoryArgument::Value { .. } => expanded.push(argument.clone()),
+                FactoryArgument::Unpack(expression) => {
+                    let ResolvedValue::Array(fields) = resolve(index, expression)? else {
+                        return None;
+                    };
+                    budget = budget.checked_sub(fields.len())?;
+                    for (key, value) in fields {
+                        expanded.push(FactoryArgument::Value {
+                            name: unpack_argument_name(key, target)?,
+                            callable: indexed_constant_callable(index, value).map(Arc::new),
+                        });
+                    }
+                }
+            }
+        }
+        Some(Cow::Owned(expanded))
+    }
+}
+
+fn indexed_constant_callable(
+    index: &WorkspaceIndex,
+    value: super::constant_values::ResolvedValue,
+) -> Option<CallbackResult> {
+    use super::{constant_values::ResolvedValue, methods, symbols};
+
+    let result = match value {
+        ResolvedValue::Callable(value) => {
+            let mut expression = value.expression.as_ref().clone();
+            if let CallbackResult::ClosureCallable { signature, .. } = &mut expression {
+                Arc::make_mut(signature).source = Some(Arc::clone(&value.source));
+            }
+            return Some(expression);
+        }
+        ResolvedValue::Known(TypeRef::StringLiteral(text)) => {
+            symbols::literal_named_callable(&text)?
+        }
+        ResolvedValue::Array(fields) => {
+            let [left, right] = fields.as_slice() else {
+                return None;
+            };
+            let (first, second) = match (left.0.as_str(), right.0.as_str()) {
+                ("0", "1") => (left, right),
+                ("1", "0") => (right, left),
+                _ => return None,
+            };
+            let class = match &first.1 {
+                ResolvedValue::Known(TypeRef::ClassString(class)) => class.as_str(),
+                ResolvedValue::Known(TypeRef::StringLiteral(class)) => class,
+                _ => return None,
+            };
+            let ResolvedValue::Known(TypeRef::StringLiteral(method)) = &second.1 else {
+                return None;
+            };
+            symbols::literal_static_callable(class, method)?
+        }
+        _ => return None,
+    };
+    // The use of the resulting callback can occur outside the constant's
+    // declaration and the factory's lexical scope.
+    if let CallbackResult::MethodCallable {
+        receiver: TypeRef::Class(class),
+        name,
+        ..
+    } = &result
+        && !methods::static_callable(index, class, name, None)
+    {
+        return None;
+    }
+    Some(result)
+}
+
+/// A callable read whose value is resolved against the current workspace.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ConstantCallback(
+    #[serde(with = "shared_arc")] pub(super) Arc<super::constant_values::Value>,
+);
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum CallbackResult {
@@ -730,6 +925,26 @@ pub enum CallbackResult {
     Array(Vec<(String, Self)>),
     Branches(#[serde(with = "shared_arc")] Arc<[Self]>),
     DocumentedCallable(#[serde(with = "shared_arc")] Arc<LocalDocAlias>),
+    FactoryCall(FactoryInvocation),
+    FactoryParameter {
+        body: u32,
+        position: usize,
+    },
+    ConstantCallable(ConstantCallback),
+    /// An array whose second entry names a known closure's `__invoke`.
+    ClosureInvokePair(#[serde(with = "shared_arc")] Arc<Self>),
+    /// First-class capture of a callable expression such as `$object(...)`.
+    CallableCapture {
+        #[serde(with = "shared_arc")]
+        target: Arc<Self>,
+        #[serde(with = "shared_arc::optional")]
+        scope: Option<Arc<str>>,
+    },
+    /// A typed receiver whose variable may have been passed by reference.
+    InvokableAfterCall(#[serde(with = "shared_arc")] Arc<TypeRef>),
+    /// A PHPDoc contract resolved at request time in the factory's context.
+    #[serde(skip)]
+    ResolvedCallable(Arc<CallableContract>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -742,6 +957,16 @@ pub struct ClosureSignature {
     pub(crate) return_type: Option<String>,
     pub(crate) arrow: bool,
     pub(crate) defaults: Box<[(usize, TypeRef)]>,
+    #[serde(with = "shared_arc::optional")]
+    pub(crate) source: Option<Arc<std::path::PathBuf>>,
+}
+
+impl ClosureSignature {
+    pub(crate) fn source_path<'a>(&'a self, origin: &'a std::path::Path) -> &'a std::path::Path {
+        self.source
+            .as_deref()
+            .map_or(origin, std::path::PathBuf::as_path)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -826,7 +1051,12 @@ impl CallbackResult {
             Self::FunctionCallable { .. }
             | Self::MethodCallable { .. }
             | Self::ClosureCallable { .. }
-            | Self::DocumentedCallable(..) => true,
+            | Self::ClosureInvokePair(_)
+            | Self::CallableCapture { .. }
+            | Self::InvokableAfterCall(_)
+            | Self::ConstantCallable(_)
+            | Self::DocumentedCallable(..)
+            | Self::ResolvedCallable(_) => true,
             Self::Branches(branches) => {
                 !branches.is_empty() && branches.iter().all(Self::is_call_target)
             }
@@ -836,25 +1066,48 @@ impl CallbackResult {
 
     pub(crate) fn has_closure_target(&self) -> bool {
         match self {
-            Self::ClosureCallable { .. } => true,
+            Self::ClosureCallable { .. }
+            | Self::ClosureInvokePair(_)
+            | Self::CallableCapture { .. }
+            | Self::ConstantCallable(_)
+            | Self::FactoryCall(_) => true,
             Self::Branches(branches) => branches.iter().any(Self::has_closure_target),
             _ => false,
         }
     }
 
-    pub(crate) fn combine_call_targets(
+    pub(crate) fn is_callable_value(&self) -> bool {
+        match self {
+            Self::FactoryCall(_) | Self::FactoryParameter { .. } => true,
+            Self::Branches(branches) => {
+                !branches.is_empty() && branches.iter().all(Self::is_callable_value)
+            }
+            other => other.is_call_target(),
+        }
+    }
+
+    pub(crate) fn combine_callable_values(
         targets: impl IntoIterator<Item = Option<Arc<Self>>>,
     ) -> Option<Arc<Self>> {
         // Flatten and deduplicate aliases before storing them. Repeated joins
         // must not double the number of retained call targets.
         const MAX_TARGETS: usize = 64;
+        let mut targets = targets.into_iter();
+        let first = targets.next()??;
+        let second = targets.next();
+        if second.is_none() && !matches!(first.as_ref(), Self::Branches(_)) {
+            return first.is_callable_value().then_some(first);
+        }
+        let targets = std::iter::once(Some(first)).chain(second).chain(targets);
         let mut branches = Vec::new();
         for target in targets {
-            target?.visit_call_targets(&mut |target| {
-                if branches.len() <= MAX_TARGETS && !branches.contains(target) {
-                    branches.push(target.clone());
-                }
-            });
+            target
+                .filter(|target| target.is_callable_value())?
+                .visit_call_targets(&mut |target| {
+                    if branches.len() <= MAX_TARGETS && !branches.contains(target) {
+                        branches.push(target.clone());
+                    }
+                });
             if branches.len() > MAX_TARGETS {
                 return None;
             }
@@ -876,11 +1129,115 @@ impl CallbackResult {
         }
     }
 
-    fn is_first_class_callable(&self) -> bool {
+    pub(super) fn contains_constant_callable(&self) -> bool {
+        match self {
+            Self::ConstantCallable(_) => true,
+            Self::Branches(branches) => branches.iter().any(Self::contains_constant_callable),
+            _ => false,
+        }
+    }
+
+    pub(super) fn may_be_callable_array(&self) -> bool {
+        match self {
+            Self::ClosureInvokePair(_) | Self::ConstantCallable(_) | Self::FactoryCall(_) => true,
+            Self::Branches(branches) => branches.iter().any(Self::may_be_callable_array),
+            _ => false,
+        }
+    }
+
+    pub(super) fn contains_deferred_result(&self) -> bool {
+        match self {
+            Self::FactoryCall(_)
+            | Self::ClosureInvokePair(_)
+            | Self::CallableCapture { .. }
+            | Self::InvokableAfterCall(_) => true,
+            Self::Branches(branches) => branches.iter().any(Self::contains_deferred_result),
+            _ => false,
+        }
+    }
+
+    pub(super) fn needs_call_resolution(&self) -> bool {
+        match self {
+            Self::ConstantCallable(_)
+            | Self::FactoryCall(_)
+            | Self::ClosureInvokePair(_)
+            | Self::CallableCapture { .. }
+            | Self::InvokableAfterCall(_) => true,
+            Self::Branches(branches) => branches.iter().any(Self::needs_call_resolution),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn has_literal_callable_name(&self) -> bool {
+        matches!(
+            self,
+            Self::FunctionCallable {
+                first_class: false,
+                ..
+            } | Self::MethodCallable {
+                first_class: false,
+                ..
+            }
+        )
+    }
+
+    /// A branch that cannot be resolved makes the merged target unknown.
+    pub(crate) fn resolve_call_target(&self, index: &WorkspaceIndex) -> Option<Cow<'_, Self>> {
+        if self.contains_deferred_result() {
+            return super::callables::resolve_factory_result(index, self, false).map(Cow::Owned);
+        }
+        self.resolve_constant_target(index)
+    }
+
+    pub(super) fn resolve_constant_target(&self, index: &WorkspaceIndex) -> Option<Cow<'_, Self>> {
+        self.resolve_constant_target_with_disk_check(index, false)
+    }
+
+    pub(crate) fn resolve_current_call_target(
+        &self,
+        index: &WorkspaceIndex,
+    ) -> Option<Cow<'_, Self>> {
+        if self.contains_deferred_result() {
+            return super::callables::resolve_factory_result(index, self, true).map(Cow::Owned);
+        }
+        self.resolve_constant_target_with_disk_check(index, true)
+    }
+
+    pub(super) fn resolve_constant_target_with_disk_check(
+        &self,
+        index: &WorkspaceIndex,
+        verify_disk: bool,
+    ) -> Option<Cow<'_, Self>> {
+        match self {
+            Self::ConstantCallable(ConstantCallback(expression)) => {
+                let resolve = if verify_disk {
+                    super::constant_values::resolve_current_expression
+                } else {
+                    super::constant_values::resolve_expression
+                };
+                let value = resolve(index, expression)?;
+                indexed_constant_callable(index, value).map(Cow::Owned)
+            }
+            Self::Branches(branches) if self.contains_constant_callable() => {
+                let resolved = branches
+                    .iter()
+                    .map(|branch| {
+                        branch
+                            .resolve_constant_target_with_disk_check(index, verify_disk)
+                            .map(Cow::into_owned)
+                    })
+                    .collect::<Option<Arc<[_]>>>()?;
+                Some(Cow::Owned(Self::Branches(resolved)))
+            }
+            _ => Some(Cow::Borrowed(self)),
+        }
+    }
+
+    pub(super) fn is_first_class_callable(&self) -> bool {
         match self {
             Self::FunctionCallable { first_class, .. }
             | Self::MethodCallable { first_class, .. } => *first_class,
-            Self::CapturedMethodCallable { .. } => true,
+            Self::CapturedMethodCallable { .. } | Self::CallableCapture { .. } => true,
             Self::Bound { result, .. } => result.is_first_class_callable(),
             _ => false,
         }
@@ -1114,7 +1471,7 @@ impl CallbackResult {
                 fields
                     .iter()
                     .map(|(key, value)| {
-                        (
+                        ArrayShapeField::required(
                             key.clone(),
                             value.resolve_with_budget(index, inputs, remaining),
                         )
@@ -1128,6 +1485,16 @@ impl CallbackResult {
                 .filter(|ty| *ty != TypeRef::Scalar("never"))
                 .reduce(super::symbols::union)
                 .unwrap_or(TypeRef::Scalar("never")),
+            Self::FactoryParameter { .. } | Self::ClosureInvokePair(_) => TypeRef::Unknown,
+            Self::ResolvedCallable(contract) => returned_value(contract.output.ty.clone()),
+            Self::ConstantCallable(_)
+            | Self::FactoryCall(_)
+            | Self::CallableCapture { .. }
+            | Self::InvokableAfterCall(_) => self
+                .resolve_call_target(index)
+                .map_or(TypeRef::Unknown, |target| {
+                    callable_return(index, &target, &callback_arguments(&inputs.params), None)
+                }),
         }
     }
 }
@@ -1161,6 +1528,23 @@ fn callable_return_with_flow(
     preserve_never: bool,
 ) -> TypeRef {
     match target {
+        CallbackResult::ConstantCallable(_)
+        | CallbackResult::FactoryCall(_)
+        | CallbackResult::ClosureInvokePair(_)
+        | CallbackResult::CallableCapture { .. }
+        | CallbackResult::InvokableAfterCall(_) => {
+            target
+                .resolve_call_target(index)
+                .map_or(TypeRef::Unknown, |target| {
+                    callable_return_with_flow(
+                        index,
+                        &target,
+                        arguments,
+                        closure_arguments,
+                        preserve_never,
+                    )
+                })
+        }
         CallbackResult::FunctionCallable { candidates, .. } => {
             function_call_return(index, candidates, arguments, preserve_never)
         }
@@ -1194,6 +1578,14 @@ fn callable_return_with_flow(
         }
         CallbackResult::DocumentedCallable(alias) => {
             let ty = alias.callable_return(index);
+            if preserve_never && ty == TypeRef::Scalar("never") {
+                ty
+            } else {
+                returned_value(ty)
+            }
+        }
+        CallbackResult::ResolvedCallable(contract) => {
+            let ty = contract.output.ty.clone();
             if preserve_never && ty == TypeRef::Scalar("never") {
                 ty
             } else {
@@ -1296,10 +1688,13 @@ fn bind_closure_arguments(
                 variadic_position += 1;
                 key
             });
-            if rest.iter().any(|(prior, _)| *prior == key) {
+            if rest.iter().any(|field: &ArrayShapeField| field.key == key) {
                 return None;
             }
-            rest.push((key, resolve_literal_value(index, argument)));
+            rest.push(ArrayShapeField::required(
+                key,
+                resolve_literal_value(index, argument),
+            ));
         } else if named {
             return None;
         }
@@ -1358,14 +1753,33 @@ pub fn describe(ty: &TypeRef) -> String {
         | TypeRef::Iteration(..) => "mixed".to_owned(),
         TypeRef::Class(class) => super::display_type_name(class).to_owned(),
         TypeRef::ClassString(class) => format!("class-string<{}>", super::display_type_name(class)),
-        TypeRef::ArrayShape(fields, _) => format!(
-            "array{{{}}}",
-            fields
+        TypeRef::ArrayShape(fields, open) => {
+            let mut fields = fields
                 .iter()
-                .map(|(key, ty)| { format!("{key}: {}", describe(ty)) })
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+                .map(|field| {
+                    let marker = if field.optional { "?" } else { "" };
+                    let key = if !field.key.is_empty()
+                        && field
+                            .key
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        || matches!(shape_key_type(&field.key), TypeRef::IntegerArgument(_))
+                    {
+                        Cow::Borrowed(field.key.as_str())
+                    } else {
+                        Cow::Owned(format!(
+                            "'{}'",
+                            field.key.replace('\\', "\\\\").replace('\'', "\\'")
+                        ))
+                    };
+                    format!("{key}{marker}: {}", describe(&field.ty))
+                })
+                .collect::<Vec<_>>();
+            if *open {
+                fields.push("...".into());
+            }
+            format!("array{{{}}}", fields.join(", "))
+        }
         TypeRef::Generic(base, args) => format!(
             "{}<{}>",
             describe(base),
@@ -1570,25 +1984,31 @@ impl<F: FnMut(&str) -> Option<TypeRef>> TypeText<'_, F> {
                     open = true;
                     break;
                 }
-                let (key, field) = match split_top(field, ':').as_deref() {
+                let (key, field, optional) = match split_top(field, ':').as_deref() {
                     Some([key, ty]) => {
-                        let key = key.trim().trim_end_matches('?');
+                        let key = key.trim();
+                        let optional = key.ends_with('?');
+                        let key = key.strip_suffix('?').map_or(key, str::trim_end);
                         let key = quoted_doc_string(key).map_or(Cow::Borrowed(key), Cow::Owned);
                         if let Ok(number) = key.parse::<i64>()
                             && number.to_string() == key.as_ref()
                         {
                             next = next.max(number.saturating_add(1));
                         }
-                        (key.into_owned(), *ty)
+                        (key.into_owned(), *ty, optional)
                     }
                     Some(_) => return TypeRef::Unknown,
                     None => {
                         let key = next.to_string();
                         next = next.saturating_add(1);
-                        (key, field)
+                        (key, field, false)
                     }
                 };
-                shape.push((key, self.union(field)));
+                shape.push(ArrayShapeField {
+                    key,
+                    ty: self.union(field),
+                    optional,
+                });
             }
             return TypeRef::ArrayShape(shape, open);
         }
@@ -1961,10 +2381,10 @@ fn metadata_result(
         ReturnRule::Type => resolve_value(index, value),
         ReturnRule::ElementType => match resolve_value(index, value) {
             TypeRef::ArrayShape(mut fields, _) => {
-                let (_, element) = fields.pop()?;
+                let element = fields.pop()?.ty;
                 fields
                     .iter()
-                    .all(|(_, ty)| *ty == element)
+                    .all(|field| field.ty == element)
                     .then_some(element)?
             }
             array => array_element(array, None),
@@ -1977,8 +2397,8 @@ fn metadata_result(
             let literal = args
                 .strings
                 .as_ref()
-                .and_then(|strings| strings.iter().find(|(i, _)| *i == position))
-                .map(|(_, value)| Cow::Borrowed(value.as_ref()))
+                .and_then(|strings| strings.at(position))
+                .map(|value| Cow::Borrowed(value.as_ref()))
                 .or_else(|| match value {
                     TypeRef::IntegerArgument(n) => Some(Cow::Owned(n.to_string())),
                     TypeRef::Constant(_) => constant.as_ref().map(ConstantLiteral::map_key),
@@ -2079,7 +2499,7 @@ fn function_return_with_arguments(
         if !locations.is_empty() {
             return Some(TypeRef::Unknown);
         }
-        if let Some(function) = builtins::function(candidate) {
+        if let Some(function) = index.builtins.function(candidate) {
             if preserve_never && declares_never(function.return_type) {
                 return Some(TypeRef::Scalar("never"));
             }
@@ -2463,18 +2883,47 @@ impl DocumentedCall<'_> {
         let actual = resolve_value(self.index, actual);
         if within_bound(self.index, &actual, &expected) {
             Some(true)
-        } else if matches!(
-            (&actual, &expected),
-            (TypeRef::Scalar(_), TypeRef::Scalar(_))
-        ) || (matches!(expected, TypeRef::Scalar("array" | "string"))
-            && class_of(&actual).is_some())
-            || (expected == TypeRef::Scalar("string")
-                && within_bound(self.index, &actual, &TypeRef::Scalar("array")))
-        {
+        } else if conditional_domains_disjoint(self.index, &actual, &expected) {
             Some(false)
         } else {
             None
         }
+    }
+}
+
+fn conditional_domains_disjoint(
+    index: &WorkspaceIndex,
+    actual: &TypeRef,
+    expected: &TypeRef,
+) -> bool {
+    match (actual, expected) {
+        (TypeRef::Generic(base, _), _) => conditional_domains_disjoint(index, base, expected),
+        (_, TypeRef::Generic(base, _)) => conditional_domains_disjoint(index, actual, base),
+        (TypeRef::ArrayShape(..), _) => {
+            conditional_domains_disjoint(index, &TypeRef::Scalar("array"), expected)
+        }
+        (_, TypeRef::ArrayShape(..)) => {
+            conditional_domains_disjoint(index, actual, &TypeRef::Scalar("array"))
+        }
+        (_, TypeRef::Union(parts)) => {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|part| conditional_domains_disjoint(index, actual, part))
+        }
+        (TypeRef::Scalar("iterable"), _) => [
+            TypeRef::Scalar("array"),
+            TypeRef::Class("Traversable".into()),
+        ]
+        .iter()
+        .all(|part| conditional_domains_disjoint(index, part, expected)),
+        (_, TypeRef::Scalar("iterable")) => [
+            TypeRef::Scalar("array"),
+            TypeRef::Class("Traversable".into()),
+        ]
+        .iter()
+        .all(|part| conditional_domains_disjoint(index, actual, part)),
+        _ => contract_slot_mismatch(index, actual, expected, 0),
     }
 }
 
@@ -2553,7 +3002,7 @@ pub fn argument_bound_violation(
 pub(crate) fn known(index: &WorkspaceIndex, ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Class(name) => {
-            builtins::class(name).is_some() || !index.class_decls(name).is_empty()
+            index.builtins.class(name).is_some() || !index.class_decls(name).is_empty()
         }
         TypeRef::Scalar(name) => *name != "mixed",
         TypeRef::Union(parts) | TypeRef::Intersection(parts) => {
@@ -2562,7 +3011,7 @@ pub(crate) fn known(index: &WorkspaceIndex, ty: &TypeRef) -> bool {
         TypeRef::Generic(base, args) => {
             known(index, base) && args.iter().all(|ty| known(index, ty))
         }
-        TypeRef::ArrayShape(fields, _) => fields.iter().all(|(_, ty)| known(index, ty)),
+        TypeRef::ArrayShape(fields, _) => fields.iter().all(|field| known(index, &field.ty)),
         TypeRef::ClassString(_) | TypeRef::StringLiteral(_) | TypeRef::IntegerArgument(_) => true,
         _ => false,
     }
@@ -2635,7 +3084,9 @@ pub(crate) fn resolved_return_value(index: &WorkspaceIndex, value: &super::Retur
         super::ReturnValue::LiteralArray(fields) => TypeRef::ArrayShape(
             fields
                 .iter()
-                .map(|(key, value)| (key.clone(), resolved_return_value(index, value)))
+                .map(|(key, value)| {
+                    ArrayShapeField::required(key.clone(), resolved_return_value(index, value))
+                })
                 .collect(),
             false,
         ),
@@ -2675,21 +3126,19 @@ fn return_value_mismatch(
     {
         let mut entries = literal.iter().zip(fields);
         if let Some((_, key, expected_value)) = container_slots(expected) {
-            return entries.any(|((name, value), (_, given))| {
+            return entries.any(|((name, value), given)| {
                 key.is_some_and(|key| {
                     contract_slot_mismatch(index, &shape_key_type(name), key, depth + 1)
-                }) || return_value_mismatch(index, value, given, expected_value, depth + 1)
+                }) || return_value_mismatch(index, value, &given.ty, expected_value, depth + 1)
             });
         }
         if let TypeRef::ArrayShape(expected_fields, _) = expected {
-            // Literal fields are present. The parsed annotation also contains
-            // optional keys, so absence alone cannot establish a mismatch.
-            return entries.any(|((name, value), (_, given))| {
+            return entries.any(|((name, value), given)| {
                 expected_fields
                     .iter()
-                    .find(|(field, _)| field == name)
-                    .is_some_and(|(_, expected)| {
-                        return_value_mismatch(index, value, given, expected, depth + 1)
+                    .find(|field| &field.key == name)
+                    .is_some_and(|expected| {
+                        return_value_mismatch(index, value, &given.ty, &expected.ty, depth + 1)
                     })
             });
         }
@@ -2723,26 +3172,14 @@ fn generic_mismatch(
         return false;
     };
     if let Some((base, key, value)) = container_slots(expected) {
-        return container_mismatch(index, actual, base, key, value, depth);
+        return container_mismatch(index, actual, base, key, value, |actual, expected| {
+            contract_slot_mismatch(index, actual, expected, depth + 1)
+        });
     }
     let TypeRef::Class(expected_class) = base.as_ref() else {
         return false;
     };
     if !matches!(actual, TypeRef::Class(_) | TypeRef::Generic(..)) {
-        return false;
-    }
-    let locations = index.class_decls(expected_class);
-    let [location] = locations.as_slice() else {
-        return false;
-    };
-    let Some(doc) = index.decl(location).and_then(|decl| decl.doc.as_deref()) else {
-        return false;
-    };
-    let declaration = docblock::parse(doc);
-    let actual_args = template_bindings(index, actual, expected_class);
-    if declaration.template_variance.len() != actual_args.len()
-        || actual_args.len() != expected_args.len()
-    {
         return false;
     }
     let incompatible = |actual: &TypeRef, expected: &TypeRef| {
@@ -2768,6 +3205,30 @@ fn generic_mismatch(
             _ => !within_bound(index, actual, expected),
         }
     };
+    class_template_mismatch(index, actual, expected_class, expected_args, incompatible)
+}
+
+fn class_template_mismatch(
+    index: &WorkspaceIndex,
+    actual: &TypeRef,
+    expected_class: &str,
+    expected_args: &[TypeRef],
+    mut incompatible: impl FnMut(&TypeRef, &TypeRef) -> bool,
+) -> bool {
+    let locations = index.class_decls(expected_class);
+    let [location] = locations.as_slice() else {
+        return false;
+    };
+    let Some(doc) = index.decl(location).and_then(|decl| decl.doc.as_deref()) else {
+        return false;
+    };
+    let declaration = docblock::parse(doc);
+    let actual_args = template_bindings(index, actual, expected_class);
+    if declaration.template_variance.len() != actual_args.len()
+        || actual_args.len() != expected_args.len()
+    {
+        return false;
+    }
     actual_args
         .iter()
         .zip(expected_args)
@@ -2801,11 +3262,8 @@ fn container_mismatch(
     base: &str,
     expected_key: Option<&TypeRef>,
     expected_value: &TypeRef,
-    depth: usize,
+    mut compare: impl FnMut(&TypeRef, &TypeRef) -> bool,
 ) -> bool {
-    let compare = |actual: &TypeRef, expected: &TypeRef| {
-        contract_slot_mismatch(index, actual, expected, depth + 1)
-    };
     if let Some((actual_base, actual_key, actual_value)) = container_slots(actual) {
         return (actual_base == base || base == "iterable")
             && (compare(actual_value, expected_value)
@@ -2880,6 +3338,320 @@ pub(crate) fn documented_callable_argument_mismatch(
     contract_slot_mismatch(index, &resolve_literal_value(index, given), expected, 0)
 }
 
+/// A statically promised type can admit values outside a receiver's domain
+/// even when the two domains overlap. Ordinary argument checks use the
+/// disjointness predicate separately.
+pub(crate) fn callable_type_coverage_gap(
+    index: &WorkspaceIndex,
+    given: &TypeRef,
+    expected: &TypeRef,
+) -> bool {
+    callable_coverage_gap(index, given, expected, 0)
+}
+
+pub(crate) fn callable_contract_type_mismatch(
+    index: &WorkspaceIndex,
+    given: &TypeRef,
+    expected: &TypeRef,
+) -> bool {
+    given.alternatives().iter().any(|given| {
+        resolve_literal_value(index, given)
+            .alternatives()
+            .iter()
+            .any(|given| {
+                contract_slot_mismatch(index, given, expected, 0)
+                    || callable_type_coverage_gap(index, given, expected)
+            })
+    })
+}
+
+fn callable_coverage_gap(
+    index: &WorkspaceIndex,
+    given: &TypeRef,
+    expected: &TypeRef,
+    depth: usize,
+) -> bool {
+    use TypeRef::{ArrayShape, Class, ClassString, Generic, Intersection, Scalar, Union};
+    if depth >= 24 || given == expected {
+        return false;
+    }
+    let mismatch = |given: &TypeRef, expected: &TypeRef| {
+        contract_slot_mismatch(index, given, expected, depth + 1)
+            || callable_coverage_gap(index, given, expected, depth + 1)
+    };
+    match (given, expected) {
+        (Union(parts), _) => return parts.iter().any(|part| mismatch(part, expected)),
+        (Scalar("bool"), _) => {
+            return [Scalar("true"), Scalar("false")]
+                .iter()
+                .any(|part| mismatch(part, expected));
+        }
+        (Scalar("iterable"), _) => {
+            return [Scalar("array"), Class("Traversable".into())]
+                .iter()
+                .any(|part| mismatch(part, expected));
+        }
+        (Intersection(_), _) | (_, Intersection(_)) if within_bound(index, given, expected) => {
+            return false;
+        }
+        (Class(_) | Intersection(_), Union(parts))
+            if parts.iter().any(|part| matches!(part, Intersection(_))) =>
+        {
+            return nominal_intersection_gap(index, given, expected);
+        }
+        (Intersection(_), _) => return nominal_intersection_gap(index, given, expected),
+        (_, Intersection(parts)) => {
+            return parts.iter().any(|part| mismatch(given, part))
+                || nominal_intersection_gap(index, given, expected);
+        }
+        (Scalar("array"), Union(parts))
+            if parts.iter().any(|part| matches!(part, ArrayShape(..))) =>
+        {
+            return mismatch(&ArrayShape(Vec::new(), false), expected);
+        }
+        (ArrayShape(given, _), Union(parts)) => {
+            // Omitting every optional field gives one array to check against
+            // all of the alternatives.
+            return !parts.is_empty()
+                && parts.iter().all(|part| match part {
+                    ArrayShape(fields, _) => fields.iter().any(|field| {
+                        !field.optional
+                            && !given
+                                .iter()
+                                .any(|given| !given.optional && given.key == field.key)
+                    }),
+                    _ => contract_slot_mismatch(index, &Scalar("array"), part, depth + 1),
+                });
+        }
+        // A finite list of narrower nominal types or literals cannot exhaust
+        // these domains. Ignore generic constraints while choosing a witness
+        // outside all the listed alternatives.
+        (Class(_) | ClassString(_) | Scalar("object" | "string" | "int"), Union(parts)) => {
+            return !parts.is_empty()
+                && parts.iter().all(|part| {
+                    let base = match part {
+                        Generic(base, _) => base.as_ref(),
+                        _ => part,
+                    };
+                    mismatch(given, base)
+                });
+        }
+        (_, Union(_)) => return false,
+        _ => {}
+    }
+    if let ArrayShape(fields, _) = expected {
+        return match given {
+            ArrayShape(given, _) => fields.iter().any(|expected| {
+                given.iter().find(|given| given.key == expected.key).map_or(
+                    !expected.optional,
+                    |given| {
+                        (!expected.optional && given.optional) || mismatch(&given.ty, &expected.ty)
+                    },
+                )
+            }),
+            Scalar("array") => fields.iter().any(|field| !field.optional),
+            // list<T> and non-empty-list<T> currently share the array<T>
+            // representation. A single element at index zero fits all of them.
+            Generic(base, args) if **base == Scalar("array") && args.len() == 1 => fields
+                .iter()
+                .any(|field| !field.optional && field.key != "0"),
+            Generic(base, args) if **base == Scalar("array") => {
+                matches!(args.as_slice(), [key, _] if fields.iter().any(|field| {
+                    !field.optional && contract_slot_mismatch(
+                        index, key, &shape_key_type(&field.key), depth + 1,
+                    )
+                }))
+            }
+            _ => contract_slot_mismatch(index, given, &Scalar("array"), depth + 1),
+        };
+    }
+    if let Some((base, key, value)) = container_slots(expected) {
+        if let Some((given_base, given_key, _)) = container_slots(given) {
+            if given_base == "iterable" && base == "array" {
+                return true;
+            }
+            if given_base == "array"
+                && given_key.is_none()
+                && key.is_some_and(|expected| mismatch(&array_key_type(), expected))
+            {
+                return true;
+            }
+        }
+        return match given {
+            Scalar("array") => {
+                key.is_some_and(|expected| mismatch(&array_key_type(), expected))
+                    || ["null", "int", "string", "false", "array", "object"]
+                        .into_iter()
+                        .any(|candidate| mismatch(&Scalar(candidate), value))
+            }
+            ArrayShape(fields, _) => fields.iter().any(|field| {
+                mismatch(&field.ty, value)
+                    || key.is_some_and(|expected| mismatch(&shape_key_type(&field.key), expected))
+            }),
+            _ => container_mismatch(index, given, base, key, value, mismatch),
+        };
+    }
+    match (given, expected) {
+        (Generic(base, _), Scalar("array")) => **base == Scalar("iterable"),
+        (Class(given), Class(expected)) | (ClassString(given), ClassString(expected)) => {
+            strict_nominal_subtype(index, expected, given)
+        }
+        (Generic(base, _), Class(expected)) => {
+            matches!(&**base, Class(given) if strict_nominal_subtype(index, expected, given))
+        }
+        (Class(actual), Generic(base, args)) => {
+            matches!(&**base, Class(expected) if
+                strict_nominal_subtype(index, expected, actual)
+                || class_is_a(index, actual, expected)
+                    && class_template_mismatch(index, given, expected, args, mismatch))
+        }
+        (Generic(given_base, _), Generic(expected_base, args)) => {
+            matches!((&**given_base, &**expected_base), (Class(actual), Class(expected)) if
+                strict_nominal_subtype(index, expected, actual)
+                || class_is_a(index, actual, expected)
+                    && class_template_mismatch(index, given, expected, args, mismatch))
+        }
+        (Scalar("object"), Class(class)) => unique_nominal(index, class),
+        (Scalar("string"), ClassString(_)) => true,
+        (Scalar(scalar), literal) => literal.literal_scalar() == Some(*scalar),
+        _ => false,
+    }
+}
+
+/// Look for one concrete class admitted by the given contract that fails
+/// every alternative in the expected contract.
+fn nominal_intersection_gap(index: &WorkspaceIndex, given: &TypeRef, expected: &TypeRef) -> bool {
+    let bounds = match given {
+        TypeRef::Class(_) => std::slice::from_ref(given),
+        TypeRef::Intersection(parts) => parts.as_slice(),
+        _ => return false,
+    };
+    let Some(bounds): Option<Vec<_>> = bounds
+        .iter()
+        .map(|bound| match bound {
+            TypeRef::Class(name) if unique_nominal(index, name) => {
+                Some(index.canonical_class(name).to_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
+    else {
+        return false;
+    };
+    let Some(root) = bounds.first() else {
+        return false;
+    };
+    const SEARCH_LIMIT: usize = 64;
+    let mut pending = VecDeque::from([root.clone()]);
+    let mut seen = HashSet::from([root.clone()]);
+    while let Some(candidate) = pending.pop_front() {
+        let mut entries = index.class_entries(&candidate);
+        if let Some((file, ordinal)) = entries.next()
+            && entries.next().is_none()
+        {
+            let decl = &file.decls[ordinal];
+            if decl.kind == DeclKind::Class
+                && !decl
+                    .detail
+                    .split_whitespace()
+                    .take_while(|word| *word != "class")
+                    .any(|word| word == "abstract")
+            {
+                let ancestors = index.ancestors(&candidate);
+                let accepts = |bound: &str| {
+                    candidate.eq_ignore_ascii_case(bound)
+                        || ancestors
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(bound))
+                };
+                if bounds.iter().all(|bound| accepts(bound))
+                    && ancestors.iter().all(|name| unique_nominal(index, name))
+                    && nominal_witness_excluded(index, &candidate, &accepts, expected)
+                {
+                    return true;
+                }
+            }
+        }
+        if seen.len() < SEARCH_LIMIT {
+            for child in index
+                .subclass_locations(&candidate)
+                .iter()
+                .filter_map(|location| index.heritage_at(location))
+                .filter(|edge| {
+                    matches!(
+                        edge.kind,
+                        super::HeritageKind::Extends | super::HeritageKind::Implements
+                    )
+                })
+            {
+                if seen.insert(child.child.clone()) {
+                    pending.push_back(child.child.clone());
+                    if seen.len() == SEARCH_LIMIT {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn nominal_witness_excluded(
+    index: &WorkspaceIndex,
+    candidate: &str,
+    accepts: &impl Fn(&str) -> bool,
+    expected: &TypeRef,
+) -> bool {
+    match expected {
+        TypeRef::Class(name) => {
+            let name = index.canonical_class(name);
+            // PHP can implement Stringable implicitly via __toString().
+            !name.eq_ignore_ascii_case("Stringable")
+                && unique_nominal(index, name)
+                && !accepts(name)
+        }
+        TypeRef::Generic(base, _) => nominal_witness_excluded(index, candidate, accepts, base),
+        TypeRef::Union(parts) => {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|part| nominal_witness_excluded(index, candidate, accepts, part))
+        }
+        TypeRef::Intersection(parts) => parts
+            .iter()
+            .any(|part| nominal_witness_excluded(index, candidate, accepts, part)),
+        TypeRef::Scalar("iterable") => !accepts("Traversable"),
+        TypeRef::ArrayShape(..) => true,
+        _ => contract_slot_mismatch(index, &TypeRef::Class(candidate.into()), expected, 0),
+    }
+}
+
+fn unique_nominal(index: &WorkspaceIndex, name: &str) -> bool {
+    // Both endpoints must resolve. A missing class, a duplicate declaration
+    // or a class alias alone supplies no evidence of a proper specialization.
+    let name = index.canonical_class(name);
+    match index.class_decls(name).as_slice() {
+        [location] => index.decl(location).is_some_and(|decl| {
+            matches!(
+                decl.kind,
+                DeclKind::Class | DeclKind::Interface | DeclKind::Enum
+            )
+        }),
+        [] => index
+            .builtins
+            .class(name)
+            .is_some_and(|class| class.kind != "trait"),
+        _ => false,
+    }
+}
+
+fn strict_nominal_subtype(index: &WorkspaceIndex, narrower: &str, broader: &str) -> bool {
+    unique_nominal(index, narrower)
+        && unique_nominal(index, broader)
+        && class_is_a(index, narrower, broader)
+        && !class_is_a(index, broader, narrower)
+}
+
 fn nominal_domains_disjoint(index: &WorkspaceIndex, first: &str, second: &str) -> bool {
     let concrete = |name: &str| {
         let locations = index.class_decls(name);
@@ -2889,7 +3661,10 @@ fn nominal_domains_disjoint(index: &WorkspaceIndex, first: &str, second: &str) -
                 .is_some_and(|decl| matches!(decl.kind, DeclKind::Class | DeclKind::Enum));
         }
         locations.is_empty()
-            && builtins::class(name).is_some_and(|class| matches!(class.kind, "class" | "enum"))
+            && index
+                .builtins
+                .class(name)
+                .is_some_and(|class| matches!(class.kind, "class" | "enum"))
     };
     concrete(first)
         && concrete(second)
@@ -2919,6 +3694,9 @@ fn within_bound(index: &WorkspaceIndex, actual: &TypeRef, expected: &TypeRef) ->
         (actual, TypeRef::Intersection(parts)) => {
             parts.iter().all(|part| within_bound(index, actual, part))
         }
+        (TypeRef::Intersection(parts), expected) => {
+            parts.iter().any(|part| within_bound(index, part, expected))
+        }
         (TypeRef::Generic(base, _), TypeRef::Scalar(_) | TypeRef::Class(_)) => {
             within_bound(index, base, expected)
         }
@@ -2938,9 +3716,9 @@ fn within_bound(index: &WorkspaceIndex, actual: &TypeRef, expected: &TypeRef) ->
             (!open
                 || (*value == TypeRef::Scalar("mixed")
                     && within_bound(index, &array_key_type(), key)))
-                && fields.iter().all(|(field, ty)| {
-                    within_bound(index, &shape_key_type(field), key)
-                        && within_bound(index, ty, value)
+                && fields.iter().all(|field| {
+                    within_bound(index, &shape_key_type(&field.key), key)
+                        && within_bound(index, &field.ty, value)
                 })
         }
         (TypeRef::Scalar("array"), TypeRef::Scalar("iterable")) => true,
@@ -3152,11 +3930,11 @@ fn bind_argument(
             true
         }
         (TypeRef::ArrayShape(fields, _), TypeRef::ArrayShape(actual, _)) => {
-            fields.iter().all(|(name, pattern)| {
+            fields.iter().all(|field| {
                 actual
                     .iter()
-                    .find(|(key, _)| key == name)
-                    .is_none_or(|(_, actual)| bind_argument(pattern, actual, ctx, bindings))
+                    .find(|actual| actual.key == field.key)
+                    .is_none_or(|actual| bind_argument(&field.ty, &actual.ty, ctx, bindings))
             })
         }
         _ => true,
@@ -3225,18 +4003,16 @@ fn bind_pattern(
             }
             let keys = fields
                 .iter()
-                .map(|(key, _)| {
-                    if key.parse::<i64>().is_ok_and(|int| int.to_string() == *key) {
-                        TypeRef::Scalar("int")
-                    } else {
-                        TypeRef::Scalar("string")
-                    }
+                .map(|field| {
+                    shape_key_type(&field.key)
+                        .literal_scalar()
+                        .map_or(TypeRef::Unknown, TypeRef::Scalar)
                 })
                 .reduce(super::symbols::union)
                 .unwrap_or_default();
             let values = fields
                 .iter()
-                .map(|(_, value)| value.clone())
+                .map(|field| field.ty.clone())
                 .reduce(super::symbols::union)
                 .unwrap_or_default();
             match args.as_slice() {
@@ -3274,6 +4050,7 @@ pub(super) fn array_offset(base: TypeRef, key: ArrayKey<TypeRef>) -> TypeRef {
     match base {
         TypeRef::ArrayShape(fields, _) if !key.has_value() => shape_offset(&fields, &key),
         TypeRef::ArrayShape(..)
+        | TypeRef::Constant(..)
         | TypeRef::FunctionReturn(..)
         | TypeRef::MethodReturn(..)
         | TypeRef::CallableReturn(..)
@@ -3307,12 +4084,12 @@ pub(super) fn array_offset(base: TypeRef, key: ArrayKey<TypeRef>) -> TypeRef {
     }
 }
 
-fn shape_offset(fields: &[(String, TypeRef)], key: &ArrayKey<TypeRef>) -> TypeRef {
+fn shape_offset(fields: &[ArrayShapeField], key: &ArrayKey<TypeRef>) -> TypeRef {
     match key {
         ArrayKey::Literal(key) => fields
             .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, ty)| ty.clone())
+            .find(|field| field.key == *key)
+            .map(|field| field.ty.clone())
             .unwrap_or_default(),
         ArrayKey::Choices(keys) => keys
             .iter()
@@ -3347,14 +4124,14 @@ fn resolve_array_key(index: &WorkspaceIndex, ty: &TypeRef) -> ArrayKey<TypeRef> 
 
 fn resolve_literal_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
     match ty {
-        TypeRef::Constant(reference) => reference
-            .literal(index)
-            .map_or(TypeRef::Unknown, ConstantLiteral::into_type),
+        TypeRef::Constant(reference) => {
+            super::constant_values::resolve(index, reference).unwrap_or_default()
+        }
         ty if ty.literal_scalar().is_some() => ty.clone(),
         TypeRef::ArrayShape(fields, open) => TypeRef::ArrayShape(
             fields
                 .iter()
-                .map(|(key, ty)| (key.clone(), resolve_literal_value(index, ty)))
+                .map(|field| field.with_type(resolve_literal_value(index, &field.ty)))
                 .collect(),
             *open,
         ),
@@ -3403,7 +4180,7 @@ fn keys_of(source: &TypeRef) -> TypeRef {
     match source {
         TypeRef::ArrayShape(fields, false) => fields
             .iter()
-            .map(|(field, _)| shape_key_type(field))
+            .map(|field| shape_key_type(&field.key))
             .reduce(super::symbols::union)
             .unwrap_or(TypeRef::Scalar("never")),
         TypeRef::ArrayShape(_, true) | TypeRef::Scalar("array") => array_key_type(),
@@ -3428,7 +4205,7 @@ fn values_of(source: TypeRef, index: Option<&WorkspaceIndex>) -> TypeRef {
     match source {
         TypeRef::ArrayShape(fields, false) => fields
             .into_iter()
-            .map(|(_, ty)| ty)
+            .map(|field| field.ty)
             .filter(|ty| *ty != TypeRef::Scalar("never"))
             .reduce(super::symbols::union)
             .unwrap_or(TypeRef::Scalar("never")),
@@ -3461,22 +4238,8 @@ fn values_of(source: TypeRef, index: Option<&WorkspaceIndex>) -> TypeRef {
             let Some(index) = index else {
                 return TypeRef::ValueOf(Box::new(TypeRef::Constant(reference)));
             };
-            let ConstantReference::Class { class, name, scope } = reference.as_ref() else {
-                return TypeRef::Unknown;
-            };
-            class_constant_location(index, class, name, scope.as_deref())
-                .and_then(|location| {
-                    let file = index.file_for(&location)?;
-                    let position = file
-                        .literal_arrays
-                        .binary_search_by_key(&location.index, |(decl, _)| *decl)
-                        .ok()?;
-                    Some(values_of(
-                        file.literal_arrays[position].1.clone(),
-                        Some(index),
-                    ))
-                })
-                .unwrap_or_default()
+            let value = super::constant_values::resolve(index, &reference).unwrap_or_default();
+            values_of(value, Some(index))
         }
         _ => TypeRef::Unknown,
     }
@@ -3571,18 +4334,13 @@ pub fn iteration_type(base: TypeRef, key: bool) -> TypeRef {
         }
         TypeRef::ArrayShape(fields, _) => fields
             .into_iter()
-            .map(|(name, ty)| {
+            .map(|field| {
                 if !key {
-                    return ty;
+                    return field.ty;
                 }
-                if name
-                    .parse::<i64>()
-                    .is_ok_and(|number| number.to_string() == name)
-                {
-                    TypeRef::Scalar("int")
-                } else {
-                    TypeRef::Scalar("string")
-                }
+                shape_key_type(&field.key)
+                    .literal_scalar()
+                    .map_or(TypeRef::Unknown, TypeRef::Scalar)
             })
             .reduce(super::symbols::union)
             .unwrap_or_default(),
@@ -3845,14 +4603,14 @@ fn resolve_isset_access(index: &WorkspaceIndex, access: &IssetAccess) -> Option<
         }
         let read = match (&access.step, part) {
             (AccessStep::Offset(key), TypeRef::ArrayShape(fields, _)) => {
-                let Some((_, value)) = fields.iter().find(|(name, _)| name == key) else {
+                let Some(field) = fields.iter().find(|field| field.key == *key) else {
                     continue;
                 };
-                value.clone()
+                field.ty.clone()
             }
             (AccessStep::VariableOffset(_), TypeRef::ArrayShape(fields, _)) => fields
                 .iter()
-                .map(|(_, value)| value.clone())
+                .map(|field| field.ty.clone())
                 .reduce(super::symbols::union)
                 .unwrap_or(TypeRef::Scalar("never")),
             (AccessStep::Offset(_) | AccessStep::VariableOffset(_), TypeRef::Generic(base, _))
@@ -3955,7 +4713,10 @@ fn narrow_instanceof(
             [location] => index
                 .decl(location)
                 .is_some_and(|decl| decl.kind == super::DeclKind::Class),
-            [] => builtins::class(name).is_some_and(|class| class.kind == "class"),
+            [] => index
+                .builtins
+                .class(name)
+                .is_some_and(|class| class.kind == "class"),
             _ => false,
         }
     };
@@ -4205,9 +4966,8 @@ pub fn resolve_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
     match ty {
         ty if let Some(scalar) = ty.literal_scalar() => TypeRef::Scalar(scalar),
         TypeRef::Constant(reference) => {
-            reference.literal(index).map_or(TypeRef::Unknown, |value| {
-                resolve_value(index, &value.into_type())
-            })
+            let value = super::constant_values::resolve(index, reference).unwrap_or_default();
+            value.literal_scalar().map_or(value, TypeRef::Scalar)
         }
         TypeRef::FunctionReturn(call) => function_return(index, &call.candidates, &call.args),
         TypeRef::NullsafeChain(chain) => resolve_chain(index, chain).finish(),
@@ -4247,7 +5007,7 @@ pub fn resolve_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
         TypeRef::ArrayShape(fields, open) => TypeRef::ArrayShape(
             fields
                 .iter()
-                .map(|(key, value)| (key.clone(), resolve_value(index, value)))
+                .map(|field| field.with_type(resolve_value(index, &field.ty)))
                 .collect(),
             *open,
         ),
@@ -4481,7 +5241,10 @@ fn substitute_type_names(
         TypeRef::ArrayShape(fields, open) => TypeRef::ArrayShape(
             fields
                 .into_iter()
-                .map(|(key, ty)| (key, substitute_type_names(ty, names, index)))
+                .map(|mut field| {
+                    field.ty = substitute_type_names(field.ty, names, index);
+                    field
+                })
                 .collect(),
             open,
         ),
@@ -5116,7 +5879,9 @@ pub(crate) fn documented_method<'a>(
         !index
             .member_decls(owner, MemberKind::Method, name)
             .is_empty()
-            || builtins::class(owner)
+            || index
+                .builtins
+                .class(owner)
                 .and_then(|class| builtins::member(class, builtins::MemberKind::Method, name))
                 .is_some()
     }) {
@@ -5432,7 +6197,7 @@ fn magic_member_return(
                     .iter()
                     .enumerate()
                     .map(|(i, (name, value))| {
-                        (
+                        ArrayShapeField::required(
                             name.clone().unwrap_or_else(|| i.to_string()),
                             resolve_value(index, value),
                         )
@@ -5830,6 +6595,152 @@ fn call_parameter<'a>(
             .get(argument)
             .or_else(|| decl.params.last().filter(|param| param.variadic)),
     }
+}
+
+pub(super) fn has_object_before_call(ty: &TypeRef) -> bool {
+    if !matches!(ty, TypeRef::CallOutput(..)) {
+        return false;
+    }
+    let mut previous = ty;
+    while let TypeRef::CallOutput(output, position, _) = previous {
+        let Some(prior) = output.previous(*position) else {
+            return false;
+        };
+        previous = prior;
+    }
+    previous
+        .alternatives()
+        .iter()
+        .any(|receiver| class_of(receiver).is_some())
+}
+
+/// Type inference can keep the previous type when a call has no output
+/// annotation. Retaining a callable identity requires proof of pass-by-value.
+pub(super) fn receiver_after_calls(
+    index: &WorkspaceIndex,
+    receiver: &TypeRef,
+    verify_disk: bool,
+) -> Option<TypeRef> {
+    Some(resolve_value(
+        index,
+        value_before_calls(index, receiver, verify_disk)?,
+    ))
+}
+
+/// Evidence recorded before evaluating the arguments of a dynamic call.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub(crate) enum IndirectCallee {
+    NativeStringParameter(TypeRef),
+    DirectFunction(Box<[String]>),
+    InferredValue(TypeRef),
+}
+
+impl IndirectCallee {
+    pub(crate) fn is_string(&self, index: &WorkspaceIndex) -> bool {
+        match self {
+            Self::NativeStringParameter(value) => matches!(
+                value_before_calls(index, value, true),
+                Some(TypeRef::Scalar("string"))
+            ),
+            Self::DirectFunction(candidates) => native_string_return(index, candidates),
+            Self::InferredValue(value) => matches!(
+                value_before_calls(index, value, true),
+                Some(TypeRef::FunctionReturn(result))
+                    if native_string_return(index, &result.candidates)
+            ),
+        }
+    }
+}
+
+fn native_string_return(index: &WorkspaceIndex, candidates: &[String]) -> bool {
+    if let Some(location) = selected_function(index, candidates) {
+        return index.file_for(&location).is_some_and(|file| {
+            file.is_current()
+                && file.decls[location.index]
+                    .return_type
+                    .as_deref()
+                    .is_some_and(|ty| ty.eq_ignore_ascii_case("string"))
+        });
+    }
+    selected_builtin_function(index, candidates)
+        .is_some_and(|builtin| builtin.return_type == Some("string"))
+}
+
+fn value_before_calls<'a>(
+    index: &WorkspaceIndex,
+    mut receiver: &'a TypeRef,
+    verify_disk: bool,
+) -> Option<&'a TypeRef> {
+    use super::methods::{MethodDeclaration, MethodLookup};
+
+    let current_parameter = |location: &DeclLocation, name, position| {
+        let file = index.file_for(location)?;
+        if verify_disk && !file.is_current() {
+            return None;
+        }
+        let decl = file.decls.get(location.index)?;
+        call_parameter(decl, name, position).map(|param| param.by_ref)
+    };
+    while let TypeRef::CallOutput(output, position, _) = receiver {
+        if matches!(&output.args, OutputArguments::Multiple(args) if args.has_unpack) {
+            return None;
+        }
+        let name = output.argument_name(*position);
+        let builtin_by_value = |params: &[builtins::BuiltinParam]| {
+            let param = match name {
+                Some(name) => params.iter().find(|param| param.name == name),
+                None => params
+                    .get(*position)
+                    .or_else(|| params.last().filter(|param| param.variadic)),
+            };
+            param.is_some_and(|param| !param.by_ref)
+        };
+        let by_value = match &output.callee {
+            CallbackCallee::Function { candidates } => {
+                if let Some(location) = selected_function(index, candidates.as_ref()) {
+                    current_parameter(&location, name, *position) == Some(false)
+                } else {
+                    let function = selected_builtin_function(index, candidates)?;
+                    // These can populate the local symbol table independently
+                    // of the argument's pass mode.
+                    !matches!(function.name, "extract" | "parse_str")
+                        && builtin_by_value(function.params)
+                }
+            }
+            CallbackCallee::Method {
+                receiver,
+                name: method,
+            } => {
+                let receiver = resolve_value(index, receiver);
+                receiver.alternatives().iter().all(|candidate| {
+                    let sources = member_sources(index, candidate);
+                    match method_from_sources(index, &sources, method).0 {
+                        MethodLookup::Found(_, MethodDeclaration::Builtin(member), _) => {
+                            builtin_by_value(member.params)
+                        }
+                        MethodLookup::Found(_, MethodDeclaration::Project(file, ordinal), _)
+                            if name.is_none() =>
+                        {
+                            current_parameter(
+                                &DeclLocation {
+                                    path: file.path.clone(),
+                                    index: ordinal,
+                                },
+                                None,
+                                *position,
+                            ) == Some(false)
+                        }
+                        _ => false,
+                    }
+                })
+            }
+        };
+        if !by_value {
+            return None;
+        }
+        receiver = output.previous(*position)?;
+    }
+    Some(receiver)
 }
 
 fn documented_call_output<'a>(
@@ -6282,18 +7193,423 @@ struct CallableParameter<'a> {
     optional: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CallableDocParam {
     pub name: String,
-    pub ty: TypeRef,
+    pub slot: CallableSlot,
     pub by_ref: bool,
     pub variadic: bool,
     pub optional: bool,
 }
 
-pub(crate) struct CallableContract {
-    pub params: Vec<CallableDocParam>,
-    pub output: TypeRef,
-    pub closure_only: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallableContract {
+    pub(crate) params: Vec<CallableDocParam>,
+    pub(crate) output: CallableSlot,
+    pub(crate) closure_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallableSlot {
+    pub ty: TypeRef,
+    shape: CallableShape,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CallableShape {
+    Unspecified,
+    Signature(Box<CallableContract>),
+    Union(Vec<CallableSlot>),
+}
+
+impl CallableSlot {
+    pub(super) fn closure_contract(mut contract: CallableContract) -> Self {
+        contract.closure_only = true;
+        Self {
+            ty: TypeRef::Class("Closure".into()),
+            shape: CallableShape::Signature(Box::new(contract)),
+        }
+    }
+
+    pub(super) fn into_contract(self) -> Option<CallableContract> {
+        match self.shape {
+            CallableShape::Signature(contract) => Some(*contract),
+            _ => None,
+        }
+    }
+
+    fn plain(ty: TypeRef) -> Self {
+        Self {
+            ty,
+            shape: CallableShape::Unspecified,
+        }
+    }
+
+    pub(crate) fn has_signature(&self) -> bool {
+        !matches!(self.shape, CallableShape::Unspecified)
+    }
+
+    pub(crate) fn refines_native(&self, index: &WorkspaceIndex, native: Option<&TypeRef>) -> bool {
+        self.ty != TypeRef::Unknown
+            && native.is_none_or(|native| {
+                self.ty.alternatives().iter().all(|part| {
+                    within_bound(index, part, native)
+                        || (*native == TypeRef::Scalar("iterable")
+                            && class_of(part)
+                                .is_some_and(|class| class_is_a(index, &class, "Traversable")))
+                })
+            })
+    }
+
+    pub(crate) fn with_native_closure(mut self, native: Option<&TypeRef>) -> Self {
+        if native.is_some_and(|ty| {
+            let parts = ty.alternatives();
+            parts.iter().any(is_closure)
+                && parts
+                    .iter()
+                    .all(|part| is_closure(part) || *part == TypeRef::Scalar("null"))
+        }) {
+            self.restrict_to_closure();
+        }
+        self
+    }
+
+    fn restrict_to_closure(&mut self) {
+        match &mut self.shape {
+            CallableShape::Signature(contract) => {
+                contract.closure_only = true;
+                self.ty = TypeRef::Class("Closure".into());
+            }
+            CallableShape::Union(parts) => {
+                for part in parts.iter_mut() {
+                    part.restrict_to_closure();
+                }
+                self.ty = parts
+                    .iter()
+                    .map(|part| part.ty.clone())
+                    .reduce(super::symbols::union)
+                    .unwrap_or_default();
+            }
+            CallableShape::Unspecified => {}
+        }
+    }
+
+    pub(crate) fn rejects_callable(
+        &self,
+        index: &WorkspaceIndex,
+        ty: &TypeRef,
+        compare: &mut impl FnMut(&CallableContract) -> bool,
+    ) -> bool {
+        match &self.shape {
+            CallableShape::Unspecified => contract_slot_mismatch(index, ty, &self.ty, 0),
+            CallableShape::Signature(contract) => compare(contract),
+            CallableShape::Union(parts) => parts
+                .iter()
+                .all(|part| part.rejects_callable(index, ty, compare)),
+        }
+    }
+
+    pub(crate) fn can_refine(ty: &TypeRef) -> bool {
+        ty.alternatives().iter().any(|part| {
+            matches!(
+                part,
+                TypeRef::Unknown | TypeRef::Scalar("callable" | "mixed" | "object")
+            ) || is_closure(part)
+        })
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match &self.shape {
+            CallableShape::Unspecified => describe(&self.ty),
+            CallableShape::Signature(contract) => {
+                let params = contract
+                    .params
+                    .iter()
+                    .map(|param| {
+                        let reference = if param.by_ref { "&" } else { "" };
+                        let rest = if param.variadic { "..." } else { "" };
+                        let optional = if param.optional { "=" } else { "" };
+                        format!("{reference}{rest}{}{optional}", param.slot.describe())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let kind = if contract.closure_only {
+                    "Closure"
+                } else {
+                    "callable"
+                };
+                format!("{kind}({params}): {}", contract.output.describe())
+            }
+            CallableShape::Union(parts) => parts
+                .iter()
+                .map(|part| {
+                    let label = part.describe();
+                    if matches!(part.shape, CallableShape::Signature(_)) {
+                        format!("({label})")
+                    } else {
+                        label
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("|"),
+        }
+    }
+}
+
+impl CallableContract {
+    pub(crate) fn required(&self) -> usize {
+        self.params
+            .iter()
+            .rposition(|param| !param.optional && !param.variadic)
+            .map_or(0, |position| position + 1)
+    }
+
+    pub(crate) fn parameter(&self, position: usize) -> Option<&CallableDocParam> {
+        self.params
+            .get(position)
+            .or_else(|| self.params.last().filter(|param| param.variadic))
+    }
+}
+
+/// Check the promised capabilities of a statically known callable type. Each
+/// supplied alternative needs an accepting branch; a parameter reverses that
+/// direction because its caller supplies the arguments.
+pub(crate) fn nested_callable_mismatch(
+    index: &WorkspaceIndex,
+    given: &CallableSlot,
+    expected: &CallableSlot,
+) -> bool {
+    if !given.has_signature() || !expected.has_signature() {
+        return false;
+    }
+    let mut remaining = 512;
+    callable_slot_mismatch(index, given, expected, &mut remaining)
+}
+
+fn callable_slot_mismatch(
+    index: &WorkspaceIndex,
+    given: &CallableSlot,
+    expected: &CallableSlot,
+    remaining: &mut usize,
+) -> bool {
+    let Some(next) = remaining.checked_sub(1) else {
+        return false;
+    };
+    *remaining = next;
+    match (&given.shape, &expected.shape) {
+        (CallableShape::Union(parts), _) => parts
+            .iter()
+            .any(|part| callable_slot_mismatch(index, part, expected, remaining)),
+        (_, CallableShape::Union(parts)) => parts
+            .iter()
+            .all(|part| callable_slot_mismatch(index, given, part, remaining)),
+        (CallableShape::Signature(given), CallableShape::Signature(expected)) => {
+            (expected.closure_only && !given.closure_only)
+                || given.required() > expected.required()
+                || (0..given.params.len().max(expected.params.len())).any(|position| {
+                    given
+                        .parameter(position)
+                        .zip(expected.parameter(position))
+                        .is_some_and(|(param, input)| {
+                            (param.by_ref && !input.by_ref)
+                                || callable_slot_mismatch(
+                                    index,
+                                    &input.slot,
+                                    &param.slot,
+                                    remaining,
+                                )
+                        })
+                })
+                || (!matches!(expected.output.ty, TypeRef::Scalar("void"))
+                    && callable_slot_mismatch(index, &given.output, &expected.output, remaining))
+        }
+        _ => given.ty.alternatives().iter().any(|part| {
+            contract_slot_mismatch(index, part, &expected.ty, 0)
+                || callable_type_coverage_gap(index, part, &expected.ty)
+        }),
+    }
+}
+
+struct CallableContractScope<'a> {
+    index: &'a WorkspaceIndex,
+    ctx: &'a NsContext,
+    receiver: Option<&'a TypeRef>,
+    bindings: &'a [(String, TypeRef)],
+    owner: Option<&'a str>,
+}
+
+fn normalize_callable_class_strings(ty: &mut TypeRef) {
+    match ty {
+        TypeRef::Generic(base, args) => {
+            // The general PHPDoc parser retains generic class-string
+            // arguments for template binding. A concrete signature compares
+            // them as constrained strings, not as generic object types.
+            if matches!(base.as_ref(), TypeRef::Class(name) if name == "class-string")
+                && let [TypeRef::Class(class)] = args.as_slice()
+            {
+                *ty = TypeRef::ClassString(class.clone());
+            } else {
+                for arg in args {
+                    normalize_callable_class_strings(arg);
+                }
+            }
+        }
+        TypeRef::Union(parts) | TypeRef::Intersection(parts) => {
+            for part in parts {
+                normalize_callable_class_strings(part);
+            }
+        }
+        TypeRef::ArrayShape(fields, _) => {
+            for field in fields {
+                normalize_callable_class_strings(&mut field.ty);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl CallableContractScope<'_> {
+    fn contract(
+        &self,
+        annotation: &CallableAnnotation<'_>,
+        signature: CallableSignature<'_>,
+        remaining: &mut usize,
+    ) -> CallableContract {
+        CallableContract {
+            params: signature
+                .parameters
+                .iter()
+                .map(|param| CallableDocParam {
+                    name: param.name.unwrap_or_default().to_owned(),
+                    slot: self.slot(annotation, param.text, remaining),
+                    by_ref: param.by_ref,
+                    variadic: param.variadic,
+                    optional: param.optional,
+                })
+                .collect(),
+            output: signature.output.map_or_else(
+                || CallableSlot::plain(TypeRef::Unknown),
+                |text| self.slot(annotation, text, remaining),
+            ),
+            closure_only: signature.closure_only,
+        }
+    }
+
+    fn slot(
+        &self,
+        annotation: &CallableAnnotation<'_>,
+        text: &str,
+        remaining: &mut usize,
+    ) -> CallableSlot {
+        let text = text.trim();
+        let plain = || {
+            let mut ty = annotation.parameter_type(
+                self.index,
+                text,
+                self.ctx,
+                self.receiver,
+                self.bindings,
+                self.owner,
+            );
+            normalize_callable_class_strings(&mut ty);
+            ty
+        };
+        let Some(next) = remaining.checked_sub(1) else {
+            return CallableSlot::plain(plain());
+        };
+        *remaining = next;
+        if let Some(signature) = callable_signature(text) {
+            return self.signature_slot(annotation, signature, remaining);
+        }
+        if text.starts_with('(')
+            && docblock::top_level(text)
+                .find(|&(_, byte)| byte == b')')
+                .is_some_and(|(offset, _)| offset + 1 == text.len())
+        {
+            return self.slot(annotation, &text[1..text.len() - 1], remaining);
+        }
+        if let Some(alias) = annotation
+            .aliases
+            .and_then(|aliases| aliases.callable_alias(text))
+            && let Some(signature) = callable_signature(&alias.text)
+        {
+            return self.signature_slot(&alias, signature, remaining);
+        }
+        let parts = if let Some(inner) = text.strip_prefix('?') {
+            Some(vec![inner, "null"])
+        } else {
+            split_top(text, '|')
+        };
+        if let Some(parts) = parts {
+            let slots: Vec<_> = parts
+                .into_iter()
+                .map(|part| self.slot(annotation, part, remaining))
+                .collect();
+            if slots.iter().any(CallableSlot::has_signature) {
+                return CallableSlot {
+                    ty: plain(),
+                    shape: CallableShape::Union(slots),
+                };
+            }
+        }
+        CallableSlot::plain(plain())
+    }
+
+    fn signature_slot(
+        &self,
+        annotation: &CallableAnnotation<'_>,
+        signature: CallableSignature<'_>,
+        remaining: &mut usize,
+    ) -> CallableSlot {
+        let ty = if signature.closure_only {
+            TypeRef::Class("Closure".into())
+        } else {
+            TypeRef::Scalar("callable")
+        };
+        CallableSlot {
+            ty,
+            shape: CallableShape::Signature(Box::new(
+                self.contract(annotation, signature, remaining),
+            )),
+        }
+    }
+}
+
+pub(crate) fn documented_callable_slot<'a>(
+    index: &'a WorkspaceIndex,
+    text: &'a str,
+    aliases: Option<ClassTypeAliases<'a>>,
+    ctx: &NsContext,
+    receiver: Option<&TypeRef>,
+    bindings: &[(String, TypeRef)],
+    owner: Option<&str>,
+) -> Option<CallableSlot> {
+    let slot = callable_doc_slot(index, text, aliases, ctx, receiver, bindings, owner);
+    slot.has_signature().then_some(slot)
+}
+
+pub(crate) fn callable_doc_slot<'a>(
+    index: &'a WorkspaceIndex,
+    text: &'a str,
+    aliases: Option<ClassTypeAliases<'a>>,
+    ctx: &NsContext,
+    receiver: Option<&TypeRef>,
+    bindings: &[(String, TypeRef)],
+    owner: Option<&str>,
+) -> CallableSlot {
+    let annotation = CallableAnnotation {
+        text: Cow::Borrowed(text),
+        aliases,
+        aliased: false,
+    };
+    let scope = CallableContractScope {
+        index,
+        ctx,
+        receiver,
+        bindings,
+        owner,
+    };
+    scope.slot(&annotation, text, &mut 64)
 }
 
 pub(crate) fn documented_callable_contract<'a>(
@@ -6318,22 +7634,14 @@ pub(crate) fn documented_callable_contract<'a>(
     }
     let annotation = CallableAnnotation::new(text, aliases)?;
     let signature = callable_parts(&annotation.text)?;
-    let resolve = |text| annotation.parameter_type(index, text, ctx, receiver, bindings, owner);
-    Some(CallableContract {
-        params: signature
-            .parameters
-            .iter()
-            .map(|param| CallableDocParam {
-                name: param.name.unwrap_or_default().to_owned(),
-                ty: resolve(param.text),
-                by_ref: param.by_ref,
-                variadic: param.variadic,
-                optional: param.optional,
-            })
-            .collect(),
-        output: signature.output.map_or(TypeRef::Unknown, resolve),
-        closure_only: signature.closure_only,
-    })
+    let scope = CallableContractScope {
+        index,
+        ctx,
+        receiver,
+        bindings,
+        owner,
+    };
+    Some(scope.contract(&annotation, signature, &mut 64))
 }
 
 fn callable_parameter(text: &str) -> CallableParameter<'_> {
@@ -6556,8 +7864,8 @@ pub fn receiver_class(
                 .find(|edge| edge.child == child && edge.kind == super::HeritageKind::Extends)
                 .map(|edge| edge.parent.clone())
         }
-        super::Receiver::Class(class) | super::Receiver::New(class) => Some(class.clone()),
-        super::Receiver::Value(ty) => class_of(ty),
+        super::Receiver::Class(class) | super::Receiver::New(class) => Some(class.to_string()),
+        super::Receiver::Value(ty) => class_of(&ty.as_type()),
         super::Receiver::Unknown => None,
     }
 }
@@ -6575,6 +7883,22 @@ pub fn class_text(analysis: &FileAnalysis, name: &php_ast::Name, ctx: u32) -> St
 mod tests {
     use super::*;
     use crate::analysis::analyze;
+
+    #[test]
+    fn conditional_domains_distinguish_disjoint_types_from_overlapping_types() {
+        let index = WorkspaceIndex::new();
+        let ctx = NsContext::new(String::new());
+        let disjoint = |actual, expected| {
+            let actual = parse_type_text(actual, &ctx, None, None);
+            let expected = parse_type_text(expected, &ctx, None, None);
+            conditional_domains_disjoint(&index, &actual, &expected)
+        };
+        assert!(disjoint("\\Closure", "(array|string)"));
+        assert!(disjoint("int", "\\UnitEnum"));
+        assert!(disjoint("array{label: int}", "object"));
+        assert!(!disjoint("iterable", "\\Traversable"));
+        assert!(!disjoint("array<int>", "array<string>"));
+    }
 
     #[test]
     fn type_text_shapes() {

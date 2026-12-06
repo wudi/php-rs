@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use php_ast::{Arg, BinOp, Expr, ExprKind, IfBranch, MemberName, Span, Stmt, StmtKind, UnaryOp};
 
-use super::{CallableAssign, Walker, bytes_str, constant_literal, docblock};
+use super::{Walker, bytes_str, constant_literal, docblock};
 use crate::analysis::types::{
     self, AccessStep, BuiltinGuard, BuiltinPredicate, ConstantLiteral, IssetAccess, TypeGuard,
     TypeRef,
@@ -128,7 +128,7 @@ impl Walker<'_> {
         // state. Return values depending on mutable bindings can therefore
         // differ from the type seen on this pass.
         for site in &mut self.return_sites[start..] {
-            site.unstable |= self.doc_returns[site.doc].0 == self.function.unwrap_or(usize::MAX)
+            site.unstable |= site.scope == self.scope
                 && self.vars[site.reads.clone()]
                     .iter()
                     .any(|var| var.scope == self.scope && !var.write && writes.contains(&var.name));
@@ -301,8 +301,17 @@ impl Walker<'_> {
         let mut affected = BTreeSet::new();
         let mut restore = BTreeSet::new();
         let mut all_paths_continue = true;
+        let mut remaining_arrays = self
+            .tracks_factory_arrays()
+            .then(|| std::mem::take(&mut self.factory_arrays));
+        let mut joined_arrays = None;
 
         for branch in branches {
+            if let Some(arrays) = &mut remaining_arrays
+                && !super::factory_read_only(&branch.cond, 0)
+            {
+                arrays.clear();
+            }
             self.flow_facts[self.scope] = remaining.facts.clone();
             self.restore_branch(&remaining.state, &restore, entry, branch.cond.span.start);
             let condition = self.condition(&branch.cond, remaining, entry);
@@ -312,7 +321,13 @@ impl Walker<'_> {
             self.flow_facts[self.scope] = condition.yes.facts.clone();
 
             let checkpoint = (self.assignments.len(), self.vars.len());
-            self.stmts(&branch.body);
+            let terminates = condition.yes.reachable && exits_block(&branch.body);
+            self.if_branch_stmts(
+                &branch.body,
+                remaining_arrays.as_ref(),
+                condition.yes.reachable && !terminates,
+                &mut joined_arrays,
+            );
             let end = branch
                 .body
                 .last()
@@ -321,7 +336,7 @@ impl Walker<'_> {
             affected.extend(writes.keys().cloned());
             restore.extend(writes.keys().cloned());
             all_paths_continue &= !condition.may_exit;
-            if condition.yes.reachable && exits_block(&branch.body) {
+            if terminates {
                 all_paths_continue = false;
             } else if condition.yes.reachable {
                 let mut outcome = condition.yes;
@@ -337,18 +352,30 @@ impl Walker<'_> {
             self.restore_branch(&remaining.state, &restore, entry, at);
             self.flow_facts[self.scope] = remaining.facts.clone();
             let checkpoint = (self.assignments.len(), self.vars.len());
-            self.stmts(body);
+            let terminates = remaining.reachable && exits_block(body);
+            self.if_branch_stmts(
+                body,
+                remaining_arrays.as_ref(),
+                remaining.reachable && !terminates,
+                &mut joined_arrays,
+            );
             let writes = self.flow_writes(checkpoint, stmt.span.end);
             affected.extend(writes.keys().cloned());
             remaining.state.extend(writes);
-            if remaining.reachable && exits_block(body) {
+            if terminates {
                 all_paths_continue = false;
             } else if remaining.reachable {
                 remaining.facts = self.flow_facts[self.scope].clone();
                 exits.push(remaining);
             }
         } else if remaining.reachable {
+            if let Some(arrays) = remaining_arrays.take() {
+                join_factory_arrays(&mut joined_arrays, arrays);
+            }
             exits.push(remaining);
+        }
+        if self.tracks_factory_arrays() {
+            self.factory_arrays = joined_arrays.unwrap_or_default();
         }
 
         self.flow_facts[self.scope] = exits
@@ -370,6 +397,25 @@ impl Walker<'_> {
                     .unwrap_or(before)
             };
             self.apply_flow(&name, value, stmt.span.end);
+        }
+    }
+
+    fn if_branch_stmts(
+        &mut self,
+        body: &[Stmt],
+        incoming: Option<&super::FactoryArrays>,
+        continues: bool,
+        joined: &mut Option<super::FactoryArrays>,
+    ) {
+        if let Some(arrays) = incoming {
+            self.factory_arrays = arrays.clone();
+            self.factory_stmts(body);
+            let arrays = std::mem::take(&mut self.factory_arrays);
+            if continues {
+                join_factory_arrays(joined, arrays);
+            }
+        } else {
+            self.stmts(body);
         }
     }
 
@@ -672,7 +718,7 @@ impl Walker<'_> {
     fn flow_value(&self, name: &str, at: u32) -> FlowValue {
         FlowValue {
             ty: self.var_type(name.as_bytes(), at),
-            callback: self.callable_at(name.as_bytes(), at),
+            callback: self.callable_at(name, at),
         }
     }
 
@@ -711,21 +757,8 @@ impl Walker<'_> {
     }
 
     fn apply_flow(&mut self, name: &str, value: FlowValue, at: u32) {
-        // Restore a callable only if this binding had a callable assignment.
         // A None entry masks a callable from a different branch.
-        if value.callback.is_some()
-            || self
-                .callable_returns
-                .iter()
-                .any(|assign| assign.name == name)
-        {
-            self.callable_returns.push(CallableAssign {
-                name: name.to_owned(),
-                scope: self.scope,
-                at,
-                callback: value.callback,
-            });
-        }
+        self.record_callable(name, at, value.callback);
         self.push_assignment(name.as_bytes(), value.ty, at, true);
     }
 
@@ -1175,10 +1208,7 @@ fn merge_callables(
         return left;
     }
     let (left, right) = (left?, right?);
-    if !left.is_call_target() || !right.is_call_target() {
-        return None;
-    }
-    types::CallbackResult::combine_call_targets([Some(left), Some(right)])
+    types::CallbackResult::combine_callable_values([Some(left), Some(right)])
 }
 
 fn guarded_var(expr: &Expr) -> Option<String> {
@@ -1206,6 +1236,15 @@ fn exits_block(body: &[Stmt]) -> bool {
         }
         _ => false,
     })
+}
+
+fn join_factory_arrays(joined: &mut Option<super::FactoryArrays>, path: super::FactoryArrays) {
+    if let Some(joined) = joined {
+        // Parameter binding depends on the order, names and callable values.
+        joined.retain(|name, value| path.get(name) == Some(value));
+    } else {
+        *joined = Some(path);
+    }
 }
 
 #[derive(Clone, Copy, Default)]

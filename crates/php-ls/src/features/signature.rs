@@ -14,7 +14,7 @@ use lsp_types::{
 };
 use php_lexer::{Token, TokenKind as K};
 
-use crate::analysis::builtins::{self, BuiltinFunction, BuiltinMember};
+use crate::analysis::builtins::{BuiltinFunction, BuiltinMember};
 use crate::analysis::docblock::{self, param_info_text};
 use crate::analysis::types::{self, TypeRef};
 use crate::analysis::{AnonymousConstructor, CallSite, CallTarget, Decl, FileAnalysis};
@@ -22,7 +22,6 @@ use crate::features::hover::{self, builtin_param_text};
 use crate::features::util;
 use crate::features::{null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     if request.method != lsp_types::request::SignatureHelpRequest::METHOD {
@@ -31,7 +30,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     let Some(request_params) = params::<SignatureHelpParams>(request) else {
         return Some(null(request));
     };
-    let Some(path) = uri::to_path(
+    let Some(path) = server.path_for(
         &request_params
             .text_document_position_params
             .text_document
@@ -347,10 +346,10 @@ impl Signature {
             .collect();
         Self {
             metadata_targets: Vec::new(),
-            label: decl.detail.clone(),
+            label: decl.detail.to_string(),
             parameters,
             names: decl.params.iter().map(|param| param.name.clone()).collect(),
-            doc: decl.doc.clone(),
+            doc: decl.doc.as_deref().map(str::to_owned),
         }
     }
 
@@ -434,6 +433,51 @@ impl Signature {
             active_parameter: None,
         }
     }
+
+    fn from_callable_contract(params: &[types::CallableDocParam], output: &types::TypeRef) -> Self {
+        let labels: Vec<_> = params
+            .iter()
+            .map(|param| {
+                let mut label = types::describe(&param.slot.ty);
+                if param.by_ref || param.variadic || !param.name.is_empty() {
+                    label.push(' ');
+                }
+                if param.by_ref {
+                    label.push('&');
+                }
+                if param.variadic {
+                    label.push_str("...");
+                }
+                if !param.name.is_empty() {
+                    label.push('$');
+                    label.push_str(&param.name);
+                }
+                if param.optional {
+                    label.push('=');
+                }
+                (label, None)
+            })
+            .collect();
+        let mut label = format!(
+            "callable({})",
+            labels
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if *output != types::TypeRef::Unknown {
+            label.push_str(": ");
+            label.push_str(&types::describe(output));
+        }
+        Self {
+            label,
+            parameters: labels,
+            names: params.iter().map(|param| param.name.clone()).collect(),
+            metadata_targets: Vec::new(),
+            doc: None,
+        }
+    }
 }
 
 fn signatures_for_call(
@@ -449,56 +493,24 @@ fn signatures_for_call(
         }
         CallTarget::Callable(target) => {
             let mut signatures = Vec::new();
+            let target = target.resolve_call_target(&server.index)?;
             target.visit_call_targets(&mut |target| match target {
                 types::CallbackResult::ClosureCallable { signature, .. } => {
                     signatures.push(Signature::from_closure(signature));
                 }
                 types::CallbackResult::DocumentedCallable(alias) => {
                     if let Some(params) = alias.callable_parameters(&server.index) {
-                        let labels: Vec<_> = params
-                            .iter()
-                            .map(|param| {
-                                let mut label = types::describe(&param.ty);
-                                if param.by_ref || param.variadic || !param.name.is_empty() {
-                                    label.push(' ');
-                                }
-                                if param.by_ref {
-                                    label.push('&');
-                                }
-                                if param.variadic {
-                                    label.push_str("...");
-                                }
-                                if !param.name.is_empty() {
-                                    label.push('$');
-                                    label.push_str(&param.name);
-                                }
-                                if param.optional {
-                                    label.push('=');
-                                }
-                                (label, None)
-                            })
-                            .collect();
-                        let mut label = format!(
-                            "callable({})",
-                            labels
-                                .iter()
-                                .map(|(label, _)| label.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
-                        let output = alias.callable_return(&server.index);
-                        if output != types::TypeRef::Unknown {
-                            label.push_str(": ");
-                            label.push_str(&types::describe(&output));
-                        }
-                        signatures.push(Signature {
-                            label,
-                            parameters: labels,
-                            names: params.into_iter().map(|param| param.name).collect(),
-                            metadata_targets: Vec::new(),
-                            doc: None,
-                        });
+                        signatures.push(Signature::from_callable_contract(
+                            &params,
+                            &alias.callable_return(&server.index),
+                        ));
                     }
+                }
+                types::CallbackResult::ResolvedCallable(contract) => {
+                    signatures.push(Signature::from_callable_contract(
+                        &contract.params,
+                        &contract.output.ty,
+                    ));
                 }
                 types::CallbackResult::FunctionCallable { candidates, .. } => {
                     signatures.extend(function_signature(server, candidates.clone()));
@@ -579,7 +591,7 @@ fn function_signature(server: &Server, candidates: Vec<String>) -> Option<Signat
                     .metadata_target(server, || declaration.fqn.clone()),
             );
         }
-        if let Some(function) = builtins::function(&candidate) {
+        if let Some(function) = server.index.builtins.function(&candidate) {
             return Some(
                 Signature::from_builtin_function(function)
                     .metadata_target(server, || function.fqn.to_owned()),

@@ -5,9 +5,10 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use hashbrown::HashTable;
@@ -21,7 +22,7 @@ use super::types::{self, TypeRef};
 use super::{
     AnonymousConstructor, CallSite, CallTarget, Decl, DeclKind, DocumentedMembers,
     DocumentedMethod, DocumentedProperty, FileAnalysis, Heritage, HeritageKind, IndexedRecords,
-    MemberKind, MemberRef, NameRef, NsContext, Receiver, RefKind,
+    MemberKind, MemberRef, NameRef, NsContext, Receiver, RefKind, VersionDiagnostic,
 };
 use crate::config::Config;
 use crate::document::LineIndex;
@@ -40,15 +41,17 @@ pub struct FileIndex {
     pub vendor: bool,
     pub len: u64,
     pub modified: Option<SystemTime>,
+    pub(crate) complete_syntax: bool,
     records: Arc<IndexedRecords>,
     workspace_symbols: Box<[u32]>,
     declaration_ranges: DeclarationRanges,
     pub(crate) alias_ranges: Box<[(Span, Range)]>,
-    pub(crate) syntax_diagnostic: Option<Box<(Range, String)>>,
+    pub(crate) syntax_diagnostics: Box<[(Range, String)]>,
+    pub(crate) version_diagnostics: Box<[VersionDiagnostic]>,
     pub(crate) variable_diagnostics: IndexedVariableDiagnostics,
     pub(crate) reference_ranges: ReferenceRanges,
     #[serde(skip)]
-    cursor: Option<Box<IndexedCursor>>,
+    cursor: OnceLock<Box<IndexedCursor>>,
     calls: Box<[CallRecord]>,
     call_details: Option<Box<CallDetails>>,
     named_calls: Box<[NamedCall]>,
@@ -99,14 +102,16 @@ impl FileIndex {
             vendor,
             len,
             modified,
+            complete_syntax: analysis.borrow().parse_error.is_none(),
             records,
             workspace_symbols,
             declaration_ranges: DeclarationRanges::default(),
             alias_ranges: Box::default(),
-            syntax_diagnostic: None,
+            syntax_diagnostics: Box::default(),
+            version_diagnostics: Box::default(),
             variable_diagnostics: IndexedVariableDiagnostics::Unavailable,
             reference_ranges: ReferenceRanges::default(),
-            cursor: None,
+            cursor: OnceLock::new(),
             calls: Box::default(),
             call_details: None,
             named_calls: Box::default(),
@@ -116,7 +121,7 @@ impl FileIndex {
     pub(crate) fn declaration_at(&self, position: Position) -> Option<usize> {
         let len = self.declaration_ranges.rows.len();
         let range = |index| self.decl_range(index).expect("indexed declaration range");
-        match &self.cursor {
+        match self.cursor() {
             Some(cursor) => cursor.decls.containing(len, position, range),
             None => (0..len).find(|&index| {
                 let r = range(index);
@@ -140,7 +145,7 @@ impl FileIndex {
                 .get(base + index)
                 .expect("indexed range")
         };
-        match &self.cursor {
+        match self.cursor() {
             Some(cursor) => {
                 let group = if member {
                     &cursor.members
@@ -166,27 +171,33 @@ impl FileIndex {
         }
     }
 
-    fn index_cursor(&mut self) {
+    fn cursor(&self) -> Option<&IndexedCursor> {
         let (name_base, names) = self.reference_range_group(false);
         let (member_base, members) = self.reference_range_group(true);
         if self.declaration_ranges.rows.len().max(names).max(members) < RangeIndex::MIN_SIZE {
-            return;
+            return None;
         }
-        self.cursor = Some(Box::new(IndexedCursor {
-            decls: RangeIndex::new(self.declaration_ranges.rows.len(), |index| {
-                self.decl_range(index).expect("indexed declaration range")
-            }),
-            names: RangeIndex::new(names, |index| {
-                self.reference_ranges
-                    .get(name_base + index)
-                    .expect("name range")
-            }),
-            members: RangeIndex::new(members, |index| {
-                self.reference_ranges
-                    .get(member_base + index)
-                    .expect("member range")
-            }),
-        }));
+        Some(
+            self.cursor
+                .get_or_init(|| {
+                    Box::new(IndexedCursor {
+                        decls: RangeIndex::new(self.declaration_ranges.rows.len(), |index| {
+                            self.decl_range(index).expect("indexed declaration range")
+                        }),
+                        names: RangeIndex::new(names, |index| {
+                            self.reference_ranges
+                                .get(name_base + index)
+                                .expect("name range")
+                        }),
+                        members: RangeIndex::new(members, |index| {
+                            self.reference_ranges
+                                .get(member_base + index)
+                                .expect("member range")
+                        }),
+                    })
+                })
+                .as_ref(),
+        )
     }
 
     pub(crate) fn workspace_symbols(&self) -> impl Iterator<Item = (usize, &Decl)> {
@@ -210,6 +221,10 @@ impl FileIndex {
         self.modified.is_some()
             && std::fs::metadata(&self.path)
                 .is_ok_and(|metadata| !self.is_stale(metadata.len(), metadata.modified().ok()))
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.modified.is_none() || self.matches_disk()
     }
 
     pub fn is_stale(&self, len: u64, modified: Option<SystemTime>) -> bool {
@@ -437,16 +452,293 @@ struct CallDetails {
     ranges: ReferenceRanges,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NamedCall {
     pub(crate) targets: Box<[NamedCallTarget]>,
-    pub(crate) labels: Box<[(String, Span)]>,
-    pub(crate) unpack: bool,
+    pub(crate) labels: Box<[NamedLabel]>,
+    pub(crate) unpacks: Box<[super::NamedUnpack]>,
+    pub(crate) forwarded_by: Box<[Forwarding]>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FactoryRecords {
+    /// Start of the returned closure and ordinal of the enclosing function.
+    pub(crate) declarations: Box<[(u32, u32)]>,
+    /// Ordinals of function references whose result goes straight to an invocation.
+    pub(crate) calls: Box<[(u32, FactoryInvocation)]>,
+    pub(crate) includes: Box<[PathBuf]>,
+    pub(crate) indirect: bool,
+}
+
+impl FactoryRecords {
+    pub(crate) fn factory(&self, start: u32) -> Option<usize> {
+        let entry = self
+            .declarations
+            .binary_search_by_key(&start, |entry| entry.0)
+            .ok()?;
+        Some(self.declarations[entry].1 as usize)
+    }
+
+    pub(crate) fn invocation(&self, reference: usize) -> Option<&FactoryInvocation> {
+        let entry = self
+            .calls
+            .binary_search_by_key(&reference, |entry| entry.0 as usize)
+            .ok()?;
+        Some(&self.calls[entry].1)
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FactoryInvocation {
+    pub(crate) labels: Box<[NamedLabel]>,
+    pub(crate) opaque_unpack: bool,
+    pub(crate) forwarded_by: Box<[Forwarding]>,
+}
+
+impl From<&CallSite> for FactoryInvocation {
+    fn from(call: &CallSite) -> Self {
+        Self {
+            labels: call
+                .named_labels()
+                .map(|(name, span, written, repeated)| NamedLabel {
+                    name: name.to_owned(),
+                    span,
+                    raw: (name != written).then(|| written.into()),
+                    repeated,
+                    shared: false,
+                })
+                .collect(),
+            opaque_unpack: call.has_uneditable_named_unpack(),
+            forwarded_by: Box::default(),
+        }
+    }
+}
+
+/// A function that only passes its sole array parameter to another call.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ArrayWrapper {
+    pub(crate) parameter: Box<str>,
+    pub(crate) reference: u32,
+    pub(crate) target: ArrayWrapperTarget,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ArrayWrapperTarget {
+    Native {
+        function: Box<str>,
+        forwarding: Forwarding,
+    },
+    Function {
+        argument_name: Option<Box<str>>,
+    },
+}
+
+impl ArrayWrapper {
+    pub(crate) fn binds(&self, name: Option<&str>) -> bool {
+        name.is_none_or(|name| name == self.parameter.as_ref())
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ArrayCallInput {
+    Literal(ArrayArgument),
+    Wrapper(u32),
+    /// The written keys and every consumer are in a shared NamedCall.
+    Shared(Option<Box<str>>),
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ArrayArgument {
+    pub(crate) name: Option<Box<str>>,
+    pub(crate) keys: Option<super::NamedUnpack>,
+}
+
+impl ArrayArgument {
+    pub(crate) fn binds(&self, wrapper: &ArrayWrapper) -> bool {
+        wrapper.binds(self.name.as_deref())
+    }
+
+    pub(crate) fn labels(&self) -> &[NamedLabel] {
+        match &self.keys {
+            Some(super::NamedUnpack::Literal(labels)) => labels,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NamedLabel {
+    pub(crate) name: String,
+    pub(crate) span: Span,
+    /// Another written key of this name in the same unpacked array.
+    pub(crate) repeated: bool,
+    /// This key supplies every destination of a group of forwarded calls.
+    pub(crate) shared: bool,
+    /// Source spelling of an escaped string key, inside its quotes.
+    pub(crate) raw: Option<Box<str>>,
+}
+
+impl NamedLabel {
+    pub(crate) fn written(&self) -> &str {
+        self.raw.as_deref().unwrap_or(&self.name)
+    }
+}
+
+impl NamedCall {
+    pub(crate) fn forwards_at_runtime(&self, index: &WorkspaceIndex) -> bool {
+        self.forwarded_by.iter().all(|hop| hop.is_active(index))
+    }
+
+    pub(crate) fn wrapper_parameter(&self) -> Option<u32> {
+        match self.unpacks.as_ref() {
+            [super::NamedUnpack::WrapperParameter(ordinal)] => Some(*ordinal),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Forwarding {
+    pub(crate) builtin: ForwardingBuiltin,
+    binding: ForwardingBinding,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum ForwardingBinding {
+    Named(Box<[String]>),
+    Indexed(#[serde(with = "disk_cache::shared_arc")] Arc<types::CallbackResult>),
+}
+
+impl Forwarding {
+    pub(super) fn named(builtin: ForwardingBuiltin, candidates: Box<[String]>) -> Self {
+        Self {
+            builtin,
+            binding: ForwardingBinding::Named(candidates),
+        }
+    }
+
+    pub(super) fn indexed(builtin: ForwardingBuiltin, target: &Arc<types::CallbackResult>) -> Self {
+        Self {
+            builtin,
+            binding: ForwardingBinding::Indexed(Arc::clone(target)),
+        }
+    }
+
+    pub(crate) fn is_active(&self, index: &WorkspaceIndex) -> bool {
+        match &self.binding {
+            ForwardingBinding::Named(candidates) => {
+                types::selected_builtin_function(index, candidates).is_some_and(|function| {
+                    ForwardingBuiltin::from_name(function.name) == Some(self.builtin)
+                })
+            }
+            ForwardingBinding::Indexed(target) => {
+                resolve_forwarder(index, target) == ForwarderResolution::Builtin(self.builtin)
+            }
+        }
+    }
+
+    pub(crate) fn shadow_changed(&self, index: &WorkspaceIndex) -> bool {
+        let ForwardingBinding::Named(candidates) = &self.binding else {
+            return false;
+        };
+        types::selected_function(index, candidates)
+            .and_then(|location| index.file_for(&location))
+            .is_some_and(|file| !file.is_current())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForwarderResolution {
+    Builtin(ForwardingBuiltin),
+    Ordinary,
+    Ambiguous,
+}
+
+pub(crate) fn resolve_forwarder(
+    index: &WorkspaceIndex,
+    target: &types::CallbackResult,
+) -> ForwarderResolution {
+    use ForwarderResolution::{Ambiguous, Builtin, Ordinary};
+
+    let Some(target) = target.resolve_current_call_target(index) else {
+        return Ambiguous;
+    };
+    let mut identity = None;
+    target.visit_call_targets(&mut |branch| {
+        let candidate = match branch {
+            types::CallbackResult::FunctionCallable { candidates, .. } => {
+                if let Some(function) = types::selected_builtin_function(index, candidates) {
+                    ForwardingBuiltin::from_name(function.name).map_or(Ordinary, Builtin)
+                } else if types::selected_function(index, candidates)
+                    .and_then(|location| index.file_for(&location))
+                    .is_some_and(|file| file.is_current())
+                {
+                    Ordinary
+                } else {
+                    Ambiguous
+                }
+            }
+            types::CallbackResult::MethodCallable { name, receiver, .. }
+                if name.eq_ignore_ascii_case("__invoke")
+                    && receiver.alternatives().iter().any(|part| {
+                        types::class_of(part)
+                            .is_some_and(|class| class.eq_ignore_ascii_case("Closure"))
+                    }) =>
+            {
+                Ambiguous
+            }
+            types::CallbackResult::MethodCallable { .. }
+            | types::CallbackResult::ClosureCallable { .. } => Ordinary,
+            _ => Ambiguous,
+        };
+        identity = Some(match identity {
+            Some(previous) if previous != candidate => Ambiguous,
+            _ => candidate,
+        });
+    });
+    identity.unwrap_or(Ambiguous)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ForwardingBuiltin {
+    CallUserFunc,
+    CallUserFuncArray,
+}
+
+impl ForwardingBuiltin {
+    pub(super) const ALL: [Self; 2] = [Self::CallUserFunc, Self::CallUserFuncArray];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|builtin| name.eq_ignore_ascii_case(builtin.name()))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::CallUserFunc => "call_user_func",
+            Self::CallUserFuncArray => "call_user_func_array",
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ArrayWrapperCall {
+    pub(crate) candidates: Box<[String]>,
+    pub(crate) argument_name: Option<Box<str>>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SharedArraySafety {
+    pub(crate) wrappers: Vec<ArrayWrapperCall>,
+    pub(crate) native: Vec<Forwarding>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum NamedCallTarget {
     Function(Box<[String]>),
+    ArrayWrapper(ArrayWrapperCall),
+    SharedArraySafety(#[serde(with = "disk_cache::shared_arc")] Arc<SharedArraySafety>),
     Member(u32),
     MethodCallable {
         name: String,
@@ -458,9 +750,71 @@ pub(crate) enum NamedCallTarget {
     },
     Constructor(String),
     AnonymousConstructor(Box<AnonymousConstructor>),
-    Closure,
+    Closure(#[serde(with = "disk_cache::shared_arc")] Arc<types::ClosureSignature>),
     UnknownMember,
     Unknown,
+    IndirectValue(Box<types::IndirectCallee>),
+    DeferredForwarder(#[serde(with = "disk_cache::shared_arc")] Arc<types::CallbackResult>),
+    DeferredCallable {
+        #[serde(with = "disk_cache::shared_arc")]
+        target: Arc<types::CallbackResult>,
+        #[serde(with = "disk_cache::shared_arc::optional")]
+        scope: Option<Arc<str>>,
+        value: Option<Box<types::IndirectCallee>>,
+    },
+}
+
+impl NamedCallTarget {
+    pub(crate) fn indirect_value(&self) -> Option<&types::IndirectCallee> {
+        match self {
+            Self::IndirectValue(value) => Some(value),
+            Self::DeferredCallable { value, .. } => value.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn callable(target: &types::CallbackResult, scope: Option<&Arc<str>>) -> Self {
+        match target {
+            types::CallbackResult::FunctionCallable { candidates, .. } => {
+                Self::Function(candidates.clone().into_boxed_slice())
+            }
+            types::CallbackResult::MethodCallable {
+                receiver,
+                name,
+                method_scope,
+                method_static,
+                late_static,
+                first_class,
+            } => Self::MethodCallable {
+                name: name.clone(),
+                receiver: Box::new(receiver.clone()),
+                scope: if *first_class {
+                    method_scope.clone()
+                } else {
+                    scope.cloned()
+                },
+                method_static: *method_static,
+                late_static: *late_static,
+            },
+            types::CallbackResult::ClosureCallable { signature, .. } => {
+                Self::Closure(Arc::clone(signature))
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn resolve_deferred_callable(
+        index: &WorkspaceIndex,
+        target: &types::CallbackResult,
+        scope: Option<&Arc<str>>,
+    ) -> SmallVec<[Self; 1]> {
+        let Some(resolved) = target.resolve_current_call_target(index) else {
+            return SmallVec::from_buf([Self::Unknown]);
+        };
+        let mut targets = SmallVec::new();
+        resolved.visit_call_targets(&mut |target| targets.push(Self::callable(target, scope)));
+        targets
+    }
 }
 
 pub(crate) fn named_call_targets(
@@ -490,33 +844,35 @@ pub(crate) fn named_call_targets(
             )));
         }
         CallTarget::Method { .. } => targets.push(NamedCallTarget::UnknownMember),
-        CallTarget::Callable(target) => target.visit_call_targets(&mut |branch| {
-            targets.push(match branch {
-                types::CallbackResult::FunctionCallable { candidates, .. } => {
-                    NamedCallTarget::Function(candidates.clone().into_boxed_slice())
-                }
-                types::CallbackResult::MethodCallable {
-                    receiver,
-                    name,
-                    method_scope,
-                    method_static,
-                    late_static,
-                    first_class,
-                } => NamedCallTarget::MethodCallable {
-                    name: name.clone(),
-                    receiver: Box::new(receiver.clone()),
-                    scope: if *first_class {
-                        method_scope.clone()
-                    } else {
-                        call.enclosing_class.clone()
-                    },
-                    method_static: *method_static,
-                    late_static: *late_static,
-                },
-                types::CallbackResult::ClosureCallable { .. } => NamedCallTarget::Closure,
-                _ => NamedCallTarget::Unknown,
-            });
-        }),
+        CallTarget::Callable(target) => {
+            return named_callable_targets(
+                target,
+                call.enclosing_class.as_ref(),
+                call.indirect_callee.as_deref(),
+            );
+        }
+    }
+    targets
+}
+
+pub(super) fn named_callable_targets(
+    target: &Arc<types::CallbackResult>,
+    scope: Option<&Arc<str>>,
+    value: Option<&types::IndirectCallee>,
+) -> SmallVec<[NamedCallTarget; 1]> {
+    if target.needs_call_resolution() {
+        return SmallVec::from_buf([NamedCallTarget::DeferredCallable {
+            target: Arc::clone(target),
+            scope: scope.cloned(),
+            value: value.cloned().map(Box::new),
+        }]);
+    }
+    let mut targets = SmallVec::new();
+    target.visit_call_targets(&mut |branch| targets.push(NamedCallTarget::callable(branch, scope)));
+    if let [target @ NamedCallTarget::Unknown] = targets.as_mut_slice()
+        && let Some(value) = value
+    {
+        *target = NamedCallTarget::IndirectValue(Box::new(value.clone()));
     }
     targets
 }
@@ -528,7 +884,17 @@ fn project_named_calls(
 ) -> Box<[NamedCall]> {
     let mut result = Vec::new();
     for call in calls {
-        if !call.args.iter().any(|arg| arg.name.is_some() || arg.unpack) {
+        for forwarded in &call.forwarded {
+            add(Key::NamedDeferredCaller, result.len());
+            result.push(forwarded.clone());
+        }
+        let unpacks: Box<[_]> = call
+            .args
+            .iter()
+            .filter(|arg| arg.unpacked_labels().is_empty())
+            .filter_map(|arg| arg.named_unpack.clone())
+            .collect();
+        if unpacks.is_empty() && call.named_labels().next().is_none() {
             continue;
         }
         let targets = named_call_targets(&file.contexts, call);
@@ -542,31 +908,47 @@ fn project_named_calls(
             match target {
                 NamedCallTarget::Function(names) => {
                     for name in names {
-                        remember(Key::NamedFunctionCaller(name.to_ascii_lowercase()));
+                        remember(Key::NamedFunctionCaller(name.to_ascii_lowercase().into()));
                     }
                 }
                 NamedCallTarget::Member(index) => {
                     if let Some(member) = file.member_refs.get(*index as usize) {
-                        remember(Key::NamedMethodCaller(member.name.to_ascii_lowercase()));
+                        remember(Key::NamedMethodCaller(
+                            member.name.to_ascii_lowercase().into(),
+                        ));
                     }
                 }
                 NamedCallTarget::MethodCallable { name, .. } => {
-                    remember(Key::NamedMethodCaller(name.to_ascii_lowercase()));
+                    remember(Key::NamedMethodCaller(name.to_ascii_lowercase().into()));
                 }
                 NamedCallTarget::Constructor(_) | NamedCallTarget::AnonymousConstructor(_) => {
-                    remember(Key::NamedMethodCaller("__construct".to_owned()));
+                    remember(Key::NamedMethodCaller("__construct".into()));
                 }
                 NamedCallTarget::Unknown | NamedCallTarget::UnknownMember => {
-                    for name in call.args.iter().filter_map(|arg| arg.name.as_ref()) {
+                    if !unpacks.is_empty() {
+                        remember(Key::NamedDeferredCaller);
+                    }
+                    for (name, _, _, repeated) in call.named_labels() {
+                        if repeated {
+                            continue;
+                        }
                         let key = if matches!(target, NamedCallTarget::UnknownMember) {
-                            Key::UnresolvedMethodArgument(name.clone())
+                            Key::UnresolvedMethodArgument(name.into())
                         } else {
-                            Key::UnresolvedArgument(name.clone())
+                            Key::UnresolvedArgument(name.into())
                         };
                         add(key, 0);
                     }
                 }
-                NamedCallTarget::Closure => {}
+                NamedCallTarget::Closure(_) => {}
+                NamedCallTarget::DeferredCallable { .. } | NamedCallTarget::IndirectValue(_) => {
+                    remember(Key::NamedDeferredCaller);
+                }
+                NamedCallTarget::DeferredForwarder(_)
+                | NamedCallTarget::ArrayWrapper(_)
+                | NamedCallTarget::SharedArraySafety(_) => {
+                    remember(Key::NamedDeferredCaller);
+                }
             }
         }
         if keys.is_empty() {
@@ -578,21 +960,17 @@ fn project_named_calls(
         result.push(NamedCall {
             targets: targets.into_vec().into_boxed_slice(),
             labels: call
-                .args
-                .iter()
-                .filter_map(|arg| {
-                    let name = arg.name.as_ref()?;
-                    let end = arg.span.start.checked_add(name.len().try_into().ok()?)?;
-                    Some((
-                        name.clone(),
-                        Span {
-                            start: arg.span.start,
-                            end,
-                        },
-                    ))
+                .named_labels()
+                .map(|(name, span, written, repeated)| NamedLabel {
+                    name: name.to_owned(),
+                    span,
+                    repeated,
+                    shared: false,
+                    raw: (written != name).then(|| written.into()),
                 })
                 .collect(),
-            unpack: call.args.iter().any(|arg| arg.unpack),
+            unpacks,
+            forwarded_by: Box::default(),
         });
     }
     result.into_boxed_slice()
@@ -610,6 +988,7 @@ enum CallDetailTarget {
     Method { name: u32, receiver: Box<TypeRef> },
     Constructor(u32),
     AnonymousConstructor(Box<AnonymousConstructor>),
+    DeferredCallable(#[serde(with = "disk_cache::shared_arc")] Arc<types::CallbackResult>),
 }
 
 pub(crate) struct IndexedCall<'a> {
@@ -625,6 +1004,7 @@ pub(crate) enum CallReceiver<'a> {
     FunctionCallable(&'a str),
     FunctionFallback(&'a str, &'a str),
     MethodCallable(&'a TypeRef, &'a str),
+    DeferredCallable(&'a types::CallbackResult),
     Member(&'a super::MemberRef),
     Constructor(&'a str),
     AnonymousConstructor(&'a AnonymousConstructor),
@@ -680,6 +1060,9 @@ impl CallRecord {
                     CallDetailTarget::AnonymousConstructor(target) => {
                         CallReceiver::AnonymousConstructor(target)
                     }
+                    CallDetailTarget::DeferredCallable(target) => {
+                        CallReceiver::DeferredCallable(target)
+                    }
                 };
                 (site.span, receiver, details.ranges.get(index as usize))
             }
@@ -699,14 +1082,18 @@ fn project_calls(
     with_postings: bool,
     add: impl FnMut(Key, usize),
 ) -> (Box<[CallRecord]>, Option<Box<CallDetails>>) {
-    let calls = calls.iter().filter(|call| call.enclosing.is_some());
-    if calls.clone().map(|call| call.enclosing).is_sorted() {
+    let calls = calls.iter().filter(|call| {
+        call.enclosing.is_some()
+            || matches!(&call.target, CallTarget::Callable(target) if target.needs_call_resolution())
+    });
+    let owner = |call: &CallSite| call.enclosing.unwrap_or(usize::MAX);
+    if calls.clone().map(owner).is_sorted() {
         return project_ordered_calls(records, calls, with_postings, add);
     }
     // Group nested declarations before assigning posting ordinals. Keep the
     // original traversal order within each owner.
     let mut sorted: Vec<_> = calls.collect();
-    sorted.sort_by_key(|call| call.enclosing);
+    sorted.sort_by_key(|call| owner(call));
     project_ordered_calls(records, sorted.into_iter(), with_postings, add)
 }
 
@@ -720,6 +1107,24 @@ fn project_ordered_calls<'a>(
     let mut names = HashMap::<Box<str>, u32>::new();
     let mut sites = Vec::new();
     for call in input {
+        if let CallTarget::Callable(target) = &call.target
+            && target.needs_call_resolution()
+        {
+            if with_postings {
+                add(Key::DeferredCaller, calls.len());
+            }
+            let index = sites.len() as u32;
+            sites.push(CallDetail {
+                span: call.span,
+                target: CallDetailTarget::DeferredCallable(Arc::clone(target)),
+            });
+            calls.push(CallRecord {
+                // Top-level uses appear in references, outside hierarchy groups.
+                enclosing: call.enclosing.map_or(u32::MAX, |owner| owner as u32),
+                target: CallRecordTarget::Detailed(index),
+            });
+            continue;
+        }
         let Some(enclosing) = call.enclosing else {
             continue;
         };
@@ -753,7 +1158,10 @@ fn project_ordered_calls<'a>(
                         };
                         if with_postings {
                             for candidate in candidates {
-                                add(Key::FunctionCaller(candidate.to_ascii_lowercase()), ordinal);
+                                add(
+                                    Key::FunctionCaller(candidate.to_ascii_lowercase().into()),
+                                    ordinal,
+                                );
                             }
                         }
                         let preferred = match candidates.as_slice() {
@@ -767,7 +1175,7 @@ fn project_ordered_calls<'a>(
                     }
                     types::CallbackResult::MethodCallable { receiver, name, .. } => {
                         if with_postings {
-                            add(Key::MethodCaller(name.to_ascii_lowercase()), ordinal);
+                            add(Key::MethodCaller(name.to_ascii_lowercase().into()), ordinal);
                         }
                         CallDetailTarget::Method {
                             name: intern(name),
@@ -785,7 +1193,10 @@ fn project_ordered_calls<'a>(
         }
         let mut add_method = |name: &str| {
             if with_postings {
-                add(Key::MethodCaller(name.to_ascii_lowercase()), calls.len());
+                add(
+                    Key::MethodCaller(name.to_ascii_lowercase().into()),
+                    calls.len(),
+                );
             }
         };
         let target = match &call.target {
@@ -807,7 +1218,7 @@ fn project_ordered_calls<'a>(
                 }
                 candidates.dedup();
                 for name in candidates {
-                    add(Key::FunctionCaller(name), calls.len());
+                    add(Key::FunctionCaller(name.into()), calls.len());
                 }
                 target
             }
@@ -862,30 +1273,32 @@ pub struct DeclLocation {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
-    Class(String),
-    ClassAlias(String),
-    ClassAliasTarget(String),
-    ReturnOverride(String),
-    ExpectedArguments(String, usize),
-    ExpectedReturnValues(String),
-    ExitPoint(String),
-    ArgumentSet(String),
+    Class(Box<str>),
+    ClassAlias(Box<str>),
+    ClassAliasTarget(Box<str>),
+    ReturnOverride(Box<str>),
+    ExpectedArguments(Box<(String, usize)>),
+    ExpectedReturnValues(Box<str>),
+    ExitPoint(Box<str>),
+    ArgumentSet(Box<str>),
     /// heritage edges of a child class
-    Parent(String),
-    Function(String),
-    Constant(String),
-    DefinedConstant(String),
-    Member(String),
-    Ref(RefKind, String),
-    MemberRef(MemberKind, String),
-    FunctionCaller(String),
-    NamedFunctionCaller(String),
-    NamedMethodCaller(String),
-    UnresolvedArgument(String),
-    UnresolvedMethodArgument(String),
-    MethodCaller(String),
-    TraitAliasSource(String),
-    Subclass(String),
+    Parent(Box<str>),
+    Function(Box<str>),
+    Constant(Box<str>),
+    DefinedConstant(Box<str>),
+    Member(Box<str>),
+    Ref(RefKind, Box<str>),
+    MemberRef(MemberKind, Box<str>),
+    FunctionCaller(Box<str>),
+    NamedFunctionCaller(Box<str>),
+    NamedMethodCaller(Box<str>),
+    UnresolvedArgument(Box<str>),
+    UnresolvedMethodArgument(Box<str>),
+    MethodCaller(Box<str>),
+    TraitAliasSource(Box<str>),
+    Subclass(Box<str>),
+    DeferredCaller,
+    NamedDeferredCaller,
 }
 
 fn member_key(class: &str, kind: MemberKind, name: &str) -> Key {
@@ -894,7 +1307,7 @@ fn member_key(class: &str, kind: MemberKind, name: &str) -> Key {
         MemberKind::Property => ("property", std::borrow::Cow::Borrowed(name)),
         MemberKind::ClassConst => ("const", std::borrow::Cow::Borrowed(name)),
     };
-    Key::Member(format!("{prefix}:{}::{name}", class.to_lowercase()))
+    Key::Member(format!("{prefix}:{}::{name}", class.to_lowercase()).into())
 }
 
 pub(crate) enum ReferenceKind {
@@ -905,34 +1318,120 @@ pub(crate) enum ReferenceKind {
 // Workers prepare keys before knowing which live index epoch will use them.
 static POSTING_HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
+#[derive(serde::Deserialize)]
+#[serde(from = "(Key, SmallVec<[u32; 1]>)")]
 struct PreparedPosting {
-    key: Arc<PostingKey>,
+    key: PostingKey,
     indices: SmallVec<[u32; 1]>,
 }
 
-type FilePostings = HashTable<PreparedPosting>;
+impl From<(Key, SmallVec<[u32; 1]>)> for PreparedPosting {
+    fn from((value, indices): (Key, SmallVec<[u32; 1]>)) -> Self {
+        let hash = POSTING_HASHER.hash_one(&value);
+        Self {
+            key: PostingKey { value, hash },
+            indices,
+        }
+    }
+}
 
-pub(crate) struct PreparedFile {
-    pub file: FileIndex,
-    entries: FilePostings,
+// Group postings while analyzing source. Cached postings are already grouped.
+#[derive(Default)]
+struct PostingBuilder {
+    entries: Vec<PreparedPosting>,
+    ordinals: HashTable<usize>,
     posting_count: usize,
 }
 
-fn add_prepared_posting(entries: &mut FilePostings, count: &mut usize, key: Key, index: usize) {
-    use hashbrown::hash_table::Entry;
-    let hash = POSTING_HASHER.hash_one(&key);
-    let entry = match entries.entry(hash, |entry| entry.key.value == key, |entry| entry.key.hash) {
-        Entry::Occupied(entry) => entry,
-        Entry::Vacant(entry) => entry.insert(PreparedPosting {
-            key: Arc::new(PostingKey { value: key, hash }),
-            indices: SmallVec::new(),
-        }),
-    };
-    entry
-        .into_mut()
-        .indices
-        .push(u32::try_from(index).expect("file has too many index entries"));
-    *count += 1;
+pub(crate) struct PreparedFile {
+    pub file: FileIndex,
+    entries: Vec<PreparedPosting>,
+    posting_count: usize,
+}
+
+/// Cache hits bypass parsing. The scan limits concurrent misses and runs
+/// at most one large source analysis at a time.
+pub(crate) struct ScanParseBudget {
+    state: Mutex<ParseBudgetState>,
+    ready: Condvar,
+}
+
+pub(crate) const LARGE_SOURCE_BYTES: u64 = 512 * 1024;
+
+struct ParseBudgetState {
+    available: usize,
+    large_active: bool,
+}
+
+struct ParsePermit<'a> {
+    budget: &'a ScanParseBudget,
+    large: bool,
+}
+
+impl ScanParseBudget {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(ParseBudgetState {
+                available: capacity,
+                large_active: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, bytes: u64) -> ParsePermit<'_> {
+        let large = bytes >= LARGE_SOURCE_BYTES;
+        let state = self.state.lock().expect("scan parse budget");
+        let mut state = self
+            .ready
+            .wait_while(state, |state| {
+                state.available == 0 || (large && state.large_active)
+            })
+            .expect("scan parse budget");
+        state.large_active |= large;
+        state.available -= 1;
+        ParsePermit {
+            budget: self,
+            large,
+        }
+    }
+}
+
+impl Drop for ParsePermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.budget.state.lock().expect("scan parse budget");
+        state.available += 1;
+        state.large_active &= !self.large;
+        drop(state);
+        self.budget.ready.notify_all();
+    }
+}
+
+impl PostingBuilder {
+    fn add(&mut self, key: Key, index: usize) {
+        use hashbrown::hash_table::Entry;
+        let hash = POSTING_HASHER.hash_one(&key);
+        let ordinal = match self.ordinals.entry(
+            hash,
+            |&ordinal| self.entries[ordinal].key.value == key,
+            |&ordinal| self.entries[ordinal].key.hash,
+        ) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let ordinal = self.entries.len();
+                self.entries.push(PreparedPosting {
+                    key: PostingKey { value: key, hash },
+                    indices: SmallVec::new(),
+                });
+                entry.insert(ordinal);
+                ordinal
+            }
+        };
+        self.entries[ordinal]
+            .indices
+            .push(u32::try_from(index).expect("file has too many index entries"));
+        self.posting_count += 1;
+    }
 }
 
 impl PreparedFile {
@@ -945,59 +1444,67 @@ impl PreparedFile {
     ) -> Self {
         let analysis = analysis.borrow();
         let file = FileIndex::new(path, vendor, len, modified, analysis);
-        Self::with_calls(file, &analysis.calls).with_symbol_postings()
+        let (file, postings) = Self::project(file, &analysis.calls);
+        Self::finish(file, postings)
     }
 
-    fn with_calls(mut file: FileIndex, calls: &[CallSite]) -> Self {
-        let mut entries = FilePostings::new();
-        let mut posting_count = 0;
+    fn project(mut file: FileIndex, calls: &[CallSite]) -> (FileIndex, PostingBuilder) {
+        let mut postings = PostingBuilder::default();
         let (projected_calls, call_details) =
             project_calls(&file, calls, !file.vendor, |key, index| {
-                add_prepared_posting(&mut entries, &mut posting_count, key, index);
+                postings.add(key, index);
             });
         file.calls = projected_calls;
         file.call_details = call_details;
         file.named_calls = project_named_calls(&file, calls, |key, index| {
-            add_prepared_posting(&mut entries, &mut posting_count, key, index);
+            postings.add(key, index);
         });
+        (file, postings)
+    }
+
+    fn finish(file: FileIndex, mut postings: PostingBuilder) -> Self {
+        Self::add_symbol_postings(&file, &mut postings);
         Self {
             file,
-            entries,
-            posting_count,
+            entries: postings.entries,
+            posting_count: postings.posting_count,
         }
     }
 
-    fn with_symbol_postings(mut self) -> Self {
-        let file = &self.file;
-        let mut add = |key, index| {
-            add_prepared_posting(&mut self.entries, &mut self.posting_count, key, index);
-        };
+    fn add_symbol_postings(file: &FileIndex, postings: &mut PostingBuilder) {
+        let mut add = |key, index| postings.add(key, index);
         if let Some(metadata) = &file.metadata {
             for (index, rule) in metadata.return_overrides.iter().enumerate() {
-                add(Key::ReturnOverride(rule.target.clone()), index);
+                add(Key::ReturnOverride(rule.target.clone().into()), index);
             }
             for (index, rule) in metadata.expected_arguments.iter().enumerate() {
                 add(
-                    Key::ExpectedArguments(rule.target.clone(), rule.position),
+                    Key::ExpectedArguments(Box::new((rule.target.clone(), rule.position))),
                     index,
                 );
             }
             for (index, rule) in metadata.expected_return_values.iter().enumerate() {
-                add(Key::ExpectedReturnValues(rule.target.clone()), index);
+                add(Key::ExpectedReturnValues(rule.target.clone().into()), index);
             }
             for (index, exit) in metadata.exit_points.iter().enumerate() {
-                add(Key::ExitPoint(exit.target.clone()), index);
+                add(Key::ExitPoint(exit.target.clone().into()), index);
             }
             for (index, set) in metadata.argument_sets.iter().enumerate() {
-                add(Key::ArgumentSet(set.name.to_string()), index);
+                add(Key::ArgumentSet(set.name.as_ref().into()), index);
             }
         }
         for (index, constant) in file.defined_constants.iter().enumerate() {
-            add(Key::DefinedConstant(constant.name.clone()), index);
+            add(
+                Key::DefinedConstant(super::resolve::constant_key(&constant.name).into()),
+                index,
+            );
         }
         for (index, alias) in file.class_aliases.iter().enumerate() {
-            add(Key::ClassAlias(alias.name.clone()), index);
-            add(Key::ClassAliasTarget(alias.target.to_lowercase()), index);
+            add(Key::ClassAlias(alias.name.clone().into()), index);
+            add(
+                Key::ClassAliasTarget(alias.target.to_lowercase().into()),
+                index,
+            );
         }
         for (index, decl) in file.decls.iter().enumerate() {
             if decl.kind == DeclKind::Method && decl.container.is_none() {
@@ -1024,7 +1531,7 @@ impl PreparedFile {
                     {
                         sources.push(&alias.method);
                         add(
-                            Key::TraitAliasSource(alias.method.to_ascii_lowercase()),
+                            Key::TraitAliasSource(alias.method.to_ascii_lowercase().into()),
                             index,
                         );
                     }
@@ -1043,7 +1550,7 @@ impl PreparedFile {
                 };
                 for name in names {
                     add(
-                        Key::Ref(reference.kind, ref_name_key(reference.kind, &name)),
+                        Key::Ref(reference.kind, ref_name_key(reference.kind, &name).into()),
                         index,
                     );
                 }
@@ -1053,7 +1560,7 @@ impl PreparedFile {
                     add(
                         Key::MemberRef(
                             reference.kind,
-                            member_ref_name(reference.kind, &reference.name),
+                            member_ref_name(reference.kind, &reference.name).into(),
                         ),
                         index,
                     );
@@ -1061,11 +1568,9 @@ impl PreparedFile {
             }
         }
         for (index, heritage) in file.heritage.iter().enumerate() {
-            add(Key::Subclass(heritage.parent.clone()), index);
-            add(Key::Parent(heritage.child.clone()), index);
+            add(Key::Subclass(heritage.parent.clone().into()), index);
+            add(Key::Parent(heritage.child.clone().into()), index);
         }
-
-        self
     }
 
     pub(crate) fn posting_count(&self) -> usize {
@@ -1073,7 +1578,7 @@ impl PreparedFile {
     }
 
     pub fn read(path: PathBuf, vendor: bool, config: &Config) -> Option<Self> {
-        Self::read_cached(path, vendor, config, None)
+        Self::read_cached(path, vendor, config, None, None)
     }
 
     pub(crate) fn read_cached(
@@ -1081,13 +1586,25 @@ impl PreparedFile {
         vendor: bool,
         config: &Config,
         cache: Option<&disk_cache::DiskCache>,
+        parse_budget: Option<&ScanParseBudget>,
     ) -> Option<Self> {
-        let metadata = std::fs::metadata(&path).ok()?;
+        let restoring =
+            parse_budget.is_some() && cache.is_some_and(disk_cache::DiskCache::has_snapshots);
+        let (input, metadata) = open_index_source(&path, config.max_file_size, restoring)?;
         let len = metadata.len();
-        if !metadata.is_file() || len > config.max_file_size {
+        // Bound the read also when an editor grows the already opened file.
+        let mut source = Vec::with_capacity(usize::try_from(len).ok()?.checked_add(1)?);
+        input
+            .take(config.max_file_size.saturating_add(1))
+            .read_to_end(&mut source)
+            .ok()?;
+        let len = source.len() as u64;
+        if len > config.max_file_size {
             return None;
         }
-        let source = std::fs::read(&path).ok()?;
+        if is_drupal_source(&path) && !contains_php_tag(&source, config.short_open_tag) {
+            return None;
+        }
         let modified = metadata.modified().ok();
         let entry = cache.map(|cache| {
             let entry = cache.entry(&path, vendor, config, &source);
@@ -1102,7 +1619,10 @@ impl PreparedFile {
             prepared.file.len = len;
             return Some(prepared);
         }
-        let prepared = Self::from_source(path, vendor, len, modified, source, config);
+        let prepared = {
+            let _permit = parse_budget.map(|budget| budget.acquire(len));
+            Self::from_source(path, vendor, len, modified, source, config)
+        };
         if let (Some(cache), Some((entry, None))) = (cache, entry) {
             cache.save(entry, &prepared);
         }
@@ -1117,7 +1637,7 @@ impl PreparedFile {
         source: Vec<u8>,
         config: &Config,
     ) -> Self {
-        let mut analysis = super::analyze_at(&path, &source, config.short_open_tag);
+        let mut analysis = super::analyze_at(&path, &source, config.into());
         let mut file = FileIndex::new(path, vendor, len, modified, &analysis);
         let positions = std::str::from_utf8(&source)
             .ok()
@@ -1130,14 +1650,16 @@ impl PreparedFile {
                 )
             }
         });
-        if let Some(range) = range {
-            file.syntax_diagnostic = analysis.parse_error.as_ref().map(|error| {
-                let span = Span {
-                    start: error.offset,
-                    end: error.offset.saturating_add(1),
-                };
-                Box::new((range(span), error.message.clone()))
-            });
+        if let (Some((text, _)), Some(range)) = (&positions, range) {
+            file.syntax_diagnostics = analysis
+                .syntax_errors()
+                .map(|error| (range(error.span(text)), error.message.clone()))
+                .collect();
+            file.version_diagnostics = analysis
+                .versioned_syntax
+                .iter()
+                .map(|syntax| analysis.version_diagnostic(range(syntax.span), syntax))
+                .collect();
             if !vendor && config.diagnostics.undefined_variable && analysis.parse_error.is_none() {
                 file.variable_diagnostics =
                     IndexedVariableDiagnostics::collect(&analysis, source.len(), range);
@@ -1147,9 +1669,8 @@ impl PreparedFile {
         // calls. Release request-only facts before allocating postings.
         let calls = std::mem::take(&mut analysis.calls);
         drop(analysis);
-        let mut prepared = Self::with_calls(file, &calls);
+        let (mut file, postings) = Self::project(file, &calls);
         drop(calls);
-        let file = &mut prepared.file;
         if let Some(range) = range {
             file.declaration_ranges = DeclarationRanges::new(file.decls.iter().map(|decl| {
                 let body = decl.kind.is_class_like()
@@ -1177,18 +1698,48 @@ impl PreparedFile {
                 details.ranges =
                     ReferenceRanges::new(details.sites.iter().map(|site| range(site.span)));
             }
-            file.index_cursor();
         }
         drop(positions);
         drop(source);
-        prepared.with_symbol_postings()
+        Self::finish(file, postings)
     }
+}
+
+fn open_index_source(
+    path: &Path,
+    limit: u64,
+    discovered: bool,
+) -> Option<(std::fs::File, std::fs::Metadata)> {
+    // The scan has already checked the directory entry's kind. Recheck on
+    // the open descriptor so length and timestamps describe the bytes read.
+    #[cfg(unix)]
+    if discovered {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok((input, metadata)) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .and_then(|input| input.metadata().map(|metadata| (input, metadata)))
+        {
+            return (metadata.is_file() && metadata.len() <= limit).then_some((input, metadata));
+        }
+        // Retry with the ordinary file check when the fast open fails,
+        // including when a discovered file has become a symlink.
+    }
+    #[cfg(not(unix))]
+    let _ = discovered;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    Some((std::fs::File::open(path).ok()?, metadata))
 }
 
 struct IndexedFile {
     data: FileIndex,
     keys: Box<[Arc<PostingKey>]>,
     posting_count: usize,
+    path_hash: u64,
 }
 
 struct PostingKey {
@@ -1201,6 +1752,9 @@ struct Posting {
     file: u32,
     index: u32,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedCallId(Posting);
 
 struct PostingList {
     key: Arc<PostingKey>,
@@ -1245,7 +1799,7 @@ impl PostingIndex {
             .map(|entry| entry.postings.as_slice())
     }
 
-    fn append(&mut self, key: Arc<PostingKey>) -> &mut PostingList {
+    fn append(&mut self, key: PostingKey) -> &mut PostingList {
         self.may_have_aliases |= matches!(key.value, Key::ClassAlias(_));
         self.may_have_return_overrides |= matches!(key.value, Key::ReturnOverride(_));
         self.may_have_expected_arguments |= matches!(key.value, Key::ExpectedArguments(..));
@@ -1260,7 +1814,7 @@ impl PostingIndex {
                 .insert_unique(
                     hash,
                     PostingList {
-                        key,
+                        key: Arc::new(key),
                         postings: SmallVec::new(),
                     },
                     // Growing a shard does not hash its existing strings again.
@@ -1301,7 +1855,7 @@ struct StagedFile {
     id: u32,
     discarding: bool,
     file: FileIndex,
-    entries: hashbrown::hash_table::IntoIter<PreparedPosting>,
+    entries: std::vec::IntoIter<PreparedPosting>,
     keys: Vec<Arc<PostingKey>>,
     remaining_indices: Option<smallvec::IntoIter<[u32; 1]>>,
     posting_count: usize,
@@ -1320,8 +1874,10 @@ struct PostingCleanup {
 }
 
 pub struct WorkspaceIndex {
+    pub(crate) builtins: super::builtins::Catalog,
     pub root: Option<PathBuf>,
-    file_ids: HashMap<PathBuf, u32>,
+    // The path itself lives in the indexed file. Reuse its hash on table growth.
+    file_ids: HashTable<u32>,
     files: HashMap<u32, IndexedFile>,
     next_file_id: u32,
     keys: PostingIndex,
@@ -1335,6 +1891,36 @@ pub struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
+    pub(crate) fn function_references<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = (&'a FileIndex, usize)> + 'a {
+        // Vendor files keep their reference rows, without reference postings.
+        let vendor =
+            self.files()
+                .filter(|file| file.vendor)
+                .flat_map(move |file| {
+                    file.name_refs
+                        .iter()
+                        .enumerate()
+                        .filter_map(move |(ordinal, reference)| {
+                            (reference.kind == RefKind::Function
+                                && !reference.is_import
+                                && file.contexts.get(reference.ctx as usize).is_some_and(
+                                    |context| {
+                                        context
+                                            .function_candidates(&reference.name)
+                                            .iter()
+                                            .any(|candidate| candidate.eq_ignore_ascii_case(name))
+                                    },
+                                ))
+                            .then_some((file, ordinal))
+                        })
+                });
+        self.reference_entries(ReferenceKind::Named(RefKind::Function), name)
+            .chain(vendor)
+    }
+
     pub(crate) fn named_callers(
         &self,
         kind: DeclKind,
@@ -1342,29 +1928,35 @@ impl WorkspaceIndex {
     ) -> impl Iterator<Item = (&FileIndex, &NamedCall)> {
         let name = name.to_ascii_lowercase();
         let key = if kind == DeclKind::Function {
-            Key::NamedFunctionCaller(name)
+            Key::NamedFunctionCaller(name.into())
         } else {
-            Key::NamedMethodCaller(name)
+            Key::NamedMethodCaller(name.into())
         };
         self.entries(&key)
             .map(|(file, index)| (file, &file.named_calls[index]))
     }
 
+    pub(crate) fn named_deferred_callers(&self) -> impl Iterator<Item = (&FileIndex, &NamedCall)> {
+        self.entries(&Key::NamedDeferredCaller)
+            .map(|(file, index)| (file, &file.named_calls[index]))
+    }
+
     pub(crate) fn has_unresolved_argument(&self, kind: DeclKind, name: &str) -> bool {
-        self.postings(&Key::UnresolvedArgument(name.to_owned()))
+        self.postings(&Key::UnresolvedArgument(name.into()))
             .next()
             .is_some()
             || (kind == DeclKind::Method
                 && self
-                    .postings(&Key::UnresolvedMethodArgument(name.to_owned()))
+                    .postings(&Key::UnresolvedMethodArgument(name.into()))
                     .next()
                     .is_some())
     }
 
     pub fn new() -> Self {
         Self {
+            builtins: Default::default(),
             root: None,
-            file_ids: HashMap::new(),
+            file_ids: HashTable::new(),
             files: HashMap::new(),
             next_file_id: 0,
             keys: PostingIndex::new(),
@@ -1387,6 +1979,7 @@ impl WorkspaceIndex {
     }
 
     pub fn set_root(&mut self, root: PathBuf, config: &Config) {
+        self.builtins = super::builtins::Catalog::new(config.php_version);
         self.clear();
         self.root = Some(root.clone());
         self.add_root(&root, config);
@@ -1424,8 +2017,8 @@ impl WorkspaceIndex {
     /// Drops every file and queued path under `root`.
     pub fn remove_root(&mut self, root: &Path) {
         let paths: Vec<PathBuf> = self
-            .file_ids
-            .keys()
+            .files()
+            .map(|file| &file.path)
             .filter(|path| path.starts_with(root))
             .cloned()
             .collect();
@@ -1448,7 +2041,11 @@ impl WorkspaceIndex {
     }
 
     pub(crate) fn file_id(&self, path: &Path) -> Option<u32> {
-        self.file_ids.get(path).copied()
+        self.file_ids
+            .find(POSTING_HASHER.hash_one(path), |id| {
+                self.files[id].data.path == path
+            })
+            .copied()
     }
 
     /// Republishing a shared declaration can change the order of its
@@ -1532,13 +2129,11 @@ impl WorkspaceIndex {
     }
 
     pub fn file(&self, path: &Path) -> Option<&FileIndex> {
-        self.files
-            .get(self.file_ids.get(path)?)
-            .map(|file| &file.data)
+        self.file_by_id(self.file_id(path)?)
     }
 
     pub fn is_indexed(&self, path: &Path) -> bool {
-        self.file_ids.contains_key(path)
+        self.file_id(path).is_some()
     }
 
     pub fn pending_count(&self) -> usize {
@@ -1559,15 +2154,19 @@ impl WorkspaceIndex {
     pub(crate) fn insert_prepared(&mut self, prepared: PreparedFile) {
         let PreparedFile {
             file,
-            mut entries,
+            entries,
             posting_count,
         } = prepared;
-        let (id, mut keys) = if let Some(&id) = self.file_ids.get(&file.path) {
-            let prior = self.files.remove(&id).expect("indexed file ID");
+        let (id, keys) = if let Some((id, prior)) = self.take_indexed_file(&file.path) {
             let mut keys = prior.keys.into_vec();
+            // Only replacement needs to match old keys with new entries.
+            let mut remaining = HashTable::with_capacity(entries.len());
+            for entry in entries {
+                remaining.insert_unique(entry.key.hash, entry, |entry| entry.key.hash);
+            }
             keys.retain(|key| {
                 if let Ok(entry) =
-                    entries.find_entry(key.hash, |entry| entry.key.value == key.value)
+                    remaining.find_entry(key.hash, |entry| entry.key.value == key.value)
                 {
                     self.replace_postings(id, key, entry.remove().0.indices);
                     true
@@ -1576,15 +2175,22 @@ impl WorkspaceIndex {
                     false
                 }
             });
+            keys.extend(
+                remaining
+                    .into_iter()
+                    .map(|entry| self.add_postings(id, entry)),
+            );
             (id, keys)
         } else {
-            (self.allocate_file_id(), Vec::new())
+            let id = self.allocate_file_id();
+            (
+                id,
+                entries
+                    .into_iter()
+                    .map(|posting| self.add_postings(id, posting))
+                    .collect(),
+            )
         };
-        keys.extend(
-            entries
-                .into_iter()
-                .map(|posting| self.add_postings(id, posting)),
-        );
         self.publish_file(id, file, keys.into_boxed_slice(), posting_count);
     }
 
@@ -1620,10 +2226,10 @@ impl WorkspaceIndex {
         let Some(mut remaining) = budget.checked_sub(new_postings) else {
             return true;
         };
-        let Some(id) = self.file_ids.get(path) else {
+        let Some(id) = self.file_id(path) else {
             return false;
         };
-        let old = &self.files[id];
+        let old = &self.files[&id];
         if old.posting_count > remaining {
             return true;
         }
@@ -1645,8 +2251,7 @@ impl WorkspaceIndex {
     }
 
     fn retire_file(&mut self, path: &Path) {
-        if let Some(id) = self.file_ids.remove(path) {
-            let old = self.files.remove(&id).expect("indexed file ID");
+        if let Some((id, old)) = self.take_indexed_file(path) {
             self.retired.push_back(RetiredFile {
                 id,
                 keys: old.keys.into_vec().into_iter(),
@@ -1799,7 +2404,7 @@ impl WorkspaceIndex {
     fn add_postings_for_key(
         &mut self,
         id: u32,
-        key: Arc<PostingKey>,
+        key: PostingKey,
         indices: impl IntoIterator<Item = u32>,
     ) -> Arc<PostingKey> {
         let entry = self.keys.append(key);
@@ -1846,15 +2451,18 @@ impl WorkspaceIndex {
         keys: Box<[Arc<PostingKey>]>,
         posting_count: usize,
     ) {
-        self.file_ids.insert(file.path.clone(), id);
+        let path_hash = POSTING_HASHER.hash_one(&file.path);
         self.files.insert(
             id,
             IndexedFile {
                 data: file,
                 keys,
                 posting_count,
+                path_hash,
             },
         );
+        self.file_ids
+            .insert_unique(path_hash, id, |id| self.files[id].path_hash);
         self.epoch += 1;
     }
 
@@ -1864,12 +2472,22 @@ impl WorkspaceIndex {
     }
 
     fn remove_file(&mut self, path: &Path) {
-        if let Some(id) = self.file_ids.remove(path) {
-            let file = self.files.remove(&id).expect("indexed file ID");
+        if let Some((id, file)) = self.take_indexed_file(path) {
             for key in file.keys {
                 self.remove_postings(id, &key);
             }
         }
+    }
+
+    fn take_indexed_file(&mut self, path: &Path) -> Option<(u32, IndexedFile)> {
+        let entry = self
+            .file_ids
+            .find_entry(POSTING_HASHER.hash_one(path), |id| {
+                self.files[id].data.path == path
+            })
+            .ok()?;
+        let (id, _) = entry.remove();
+        Some((id, self.files.remove(&id).expect("indexed file ID")))
     }
 
     fn remove_postings(&mut self, id: u32, key: &PostingKey) {
@@ -1974,7 +2592,7 @@ impl WorkspaceIndex {
             || name.to_lowercase(),
             |owner| format!("{owner}::{name}").to_lowercase(),
         );
-        let key = Key::ReturnOverride(target);
+        let key = Key::ReturnOverride(target.into());
         let mut rules = self.entries(&key).map(|(file, index)| {
             &file
                 .metadata
@@ -1992,7 +2610,7 @@ impl WorkspaceIndex {
     ) -> impl Iterator<Item = &super::metadata::ExitPoint> {
         self.keys
             .may_have_exit_points
-            .then(|| Key::ExitPoint(target.to_lowercase()))
+            .then(|| Key::ExitPoint(target.to_lowercase().into()))
             .into_iter()
             .flat_map(|key| self.entries(&key))
             .map(|(file, ordinal)| {
@@ -2017,23 +2635,26 @@ impl WorkspaceIndex {
         target: &str,
         position: usize,
     ) -> impl Iterator<Item = &super::metadata::ArgumentValue> {
-        self.entries(&Key::ExpectedArguments(target.to_lowercase(), position))
-            .flat_map(|(file, index)| {
-                &file
-                    .metadata
-                    .as_ref()
-                    .expect("metadata posting")
-                    .expected_arguments[index]
-                    .values
-            })
-            .flat_map(|value| self.expand_argument_set(value))
+        self.entries(&Key::ExpectedArguments(Box::new((
+            target.to_lowercase(),
+            position,
+        ))))
+        .flat_map(|(file, index)| {
+            &file
+                .metadata
+                .as_ref()
+                .expect("metadata posting")
+                .expected_arguments[index]
+                .values
+        })
+        .flat_map(|value| self.expand_argument_set(value))
     }
 
     pub(crate) fn expected_return_values(
         &self,
         target: &str,
     ) -> impl Iterator<Item = &super::metadata::ArgumentValue> {
-        self.entries(&Key::ExpectedReturnValues(target.to_lowercase()))
+        self.entries(&Key::ExpectedReturnValues(target.to_lowercase().into()))
             .flat_map(|(file, index)| {
                 &file
                     .metadata
@@ -2060,7 +2681,7 @@ impl WorkspaceIndex {
     }
 
     fn argument_set(&self, name: &str) -> impl Iterator<Item = &super::metadata::ArgumentValue> {
-        self.entries(&Key::ArgumentSet(name.to_owned()))
+        self.entries(&Key::ArgumentSet(name.into()))
             .flat_map(|(file, index)| {
                 &file
                     .metadata
@@ -2140,19 +2761,19 @@ impl WorkspaceIndex {
         let mut name = written;
         for _ in 0..32 {
             let key = name.to_lowercase();
-            let mut aliases = self.entries(&Key::ClassAlias(key.clone()));
+            let mut aliases = self.entries(&Key::ClassAlias(key.clone().into()));
             let Some((file, ordinal)) = aliases.next() else {
                 if name != written
-                    && (super::builtins::class(name).is_some()
-                        || self.postings(&Key::Class(key)).next().is_some())
+                    && (self.builtins.class(name).is_some()
+                        || self.postings(&Key::Class(key.into())).next().is_some())
                 {
                     return name;
                 }
                 return written;
             };
             // A named declaration already occupies the alias name.
-            if super::builtins::class(name).is_some()
-                || self.postings(&Key::Class(key)).next().is_some()
+            if self.builtins.class(name).is_some()
+                || self.postings(&Key::Class(key.into())).next().is_some()
             {
                 return name;
             }
@@ -2171,14 +2792,14 @@ impl WorkspaceIndex {
     }
 
     pub fn class_decls(&self, fqn: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Class(self.canonical_class(fqn).to_lowercase()))
+        self.locations(&Key::Class(self.canonical_class(fqn).to_lowercase().into()))
     }
 
     pub(crate) fn class_entries<'a>(
         &'a self,
         fqn: &str,
     ) -> impl Iterator<Item = (&'a FileIndex, usize)> + use<'a> {
-        self.entries(&Key::Class(self.canonical_class(fqn).to_lowercase()))
+        self.entries(&Key::Class(self.canonical_class(fqn).to_lowercase().into()))
     }
 
     /// Enumerates an owner's members from the files declaring it. Several
@@ -2188,7 +2809,7 @@ impl WorkspaceIndex {
         owner: &'a str,
     ) -> impl Iterator<Item = (&'a Path, usize, &'a Decl)> {
         let owner = self.canonical_class(owner).to_lowercase();
-        self.postings(&Key::Class(owner.clone()))
+        self.postings(&Key::Class(owner.clone().into()))
             .map(|posting| posting.file)
             .scan(None, |previous, file| {
                 let duplicate = previous.replace(file) == Some(file);
@@ -2206,24 +2827,24 @@ impl WorkspaceIndex {
     }
 
     pub fn function_decls(&self, fqn: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Function(fqn.to_lowercase()))
+        self.locations(&Key::Function(fqn.to_lowercase().into()))
     }
 
     pub fn constant_decls(&self, fqn: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Constant(fqn.to_owned()))
+        self.locations(&Key::Constant(super::resolve::constant_key(fqn).into()))
     }
 
     pub(crate) fn has_named_declaration(&self, kind: RefKind, fqn: &str) -> bool {
         let key = match kind {
             RefKind::Class => {
                 let canonical = self.canonical_class(fqn);
-                if canonical != fqn && super::builtins::class(canonical).is_some() {
+                if canonical != fqn && self.builtins.class(canonical).is_some() {
                     return true;
                 }
-                Key::Class(canonical.to_lowercase())
+                Key::Class(canonical.to_lowercase().into())
             }
-            RefKind::Function => Key::Function(fqn.to_lowercase()),
-            RefKind::Const => Key::Constant(fqn.to_owned()),
+            RefKind::Function => Key::Function(fqn.to_lowercase().into()),
+            RefKind::Const => Key::Constant(super::resolve::constant_key(fqn).into()),
         };
         self.postings(&key).next().is_some()
     }
@@ -2242,24 +2863,33 @@ impl WorkspaceIndex {
         self.entries(&member_key(self.canonical_class(class), kind, name))
     }
 
-    pub(crate) fn global_constant_literal(
+    pub(super) fn global_constant(
         &self,
         candidates: &[String],
-    ) -> Option<types::ConstantLiteral> {
+    ) -> Option<super::constant_values::Binding<'_>> {
+        use super::constant_values::Binding;
         for candidate in candidates {
             let declared = self.constant_decls(candidate);
-            let mut defined =
-                self.entries(&Key::DefinedConstant(candidate.clone()))
-                    .map(|(file, index)| &file.defined_constants[index])
-                    .filter(|constant| {
-                        constant.shadow.as_deref().is_none_or(|shadow| {
-                            !self.has_named_declaration(RefKind::Function, shadow)
-                        })
-                    });
+            let mut defined = self
+                .entries(&Key::DefinedConstant(
+                    super::resolve::constant_key(candidate).into(),
+                ))
+                .map(|(file, index)| (file, &file.defined_constants[index]))
+                .filter(|(_, constant)| {
+                    constant
+                        .shadow
+                        .as_deref()
+                        .is_none_or(|shadow| !self.has_named_declaration(RefKind::Function, shadow))
+                });
             match (declared.as_slice(), defined.next()) {
-                ([location], None) => return self.constant_literal(location),
-                ([], Some(constant)) if defined.next().is_none() => return constant.value.clone(),
-                ([], None) if super::builtins::constant(candidate).is_none() => {}
+                ([location], None) => return Some(Binding::Declaration(location.clone())),
+                ([], Some((file, constant))) if defined.next().is_none() => {
+                    return constant
+                        .value
+                        .clone()
+                        .map(|value| Binding::Literal(value, file));
+                }
+                ([], None) if self.builtins.constant(candidate).is_none() => {}
                 _ => return None,
             }
         }
@@ -2280,7 +2910,7 @@ impl WorkspaceIndex {
 
     /// References whose namespace resolution can produce this FQN.
     pub fn reference_locations(&self, kind: RefKind, name: &str) -> Vec<DeclLocation> {
-        self.locations(&Key::Ref(kind, ref_name_key(kind, name)))
+        self.locations(&Key::Ref(kind, ref_name_key(kind, name).into()))
     }
 
     /// Borrow the indexed files so a search only copies paths for actual hits.
@@ -2290,8 +2920,8 @@ impl WorkspaceIndex {
         name: &str,
     ) -> impl Iterator<Item = (&FileIndex, usize)> {
         let key = match kind {
-            ReferenceKind::Named(kind) => Key::Ref(kind, ref_name_key(kind, name)),
-            ReferenceKind::Member(kind) => Key::MemberRef(kind, member_ref_name(kind, name)),
+            ReferenceKind::Named(kind) => Key::Ref(kind, ref_name_key(kind, name).into()),
+            ReferenceKind::Member(kind) => Key::MemberRef(kind, member_ref_name(kind, name).into()),
         };
         self.postings(&key)
             .map(|posting| (&self.files[&posting.file].data, posting.index as usize))
@@ -2303,8 +2933,8 @@ impl WorkspaceIndex {
         name: &str,
     ) -> impl Iterator<Item = (&FileIndex, IndexedCall<'_>)> {
         let key = match kind {
-            DeclKind::Function => Some(Key::FunctionCaller(name.to_ascii_lowercase())),
-            DeclKind::Method => Some(Key::MethodCaller(name.to_ascii_lowercase())),
+            DeclKind::Function => Some(Key::FunctionCaller(name.to_ascii_lowercase().into())),
+            DeclKind::Method => Some(Key::MethodCaller(name.to_ascii_lowercase().into())),
             _ => None,
         };
         key.into_iter()
@@ -2315,13 +2945,30 @@ impl WorkspaceIndex {
             })
     }
 
+    pub(crate) fn deferred_callers(&self) -> impl Iterator<Item = (&FileIndex, IndexedCall<'_>)> {
+        self.deferred_call_ids()
+            .filter_map(|id| self.call_by_id(id))
+    }
+
+    pub(crate) fn deferred_call_ids(&self) -> impl Iterator<Item = IndexedCallId> + use<'_> {
+        self.postings(&Key::DeferredCaller)
+            .copied()
+            .map(IndexedCallId)
+    }
+
+    pub(crate) fn call_by_id(&self, id: IndexedCallId) -> Option<(&FileIndex, IndexedCall<'_>)> {
+        let file = &self.files.get(&id.0.file)?.data;
+        let call = file.calls.get(id.0.index as usize)?;
+        Some((file, call.resolve(file)))
+    }
+
     pub(crate) fn aliases_of_method_name<'a>(
         &'a self,
         name: &'a str,
     ) -> impl Iterator<Item = &'a str> {
         // These are candidates only. A caller still needs to resolve to the
         // requested declaration after trait composition and inheritance.
-        let key = Key::TraitAliasSource(name.to_ascii_lowercase());
+        let key = Key::TraitAliasSource(name.to_ascii_lowercase().into());
         self.entries(&key).flat_map(move |(file, ordinal)| {
             let owner = file.decls[ordinal].fqn.to_lowercase();
             file.trait_method_rules
@@ -2341,17 +2988,17 @@ impl WorkspaceIndex {
 
     pub fn subclass_locations(&self, parent: &str) -> Vec<DeclLocation> {
         let parent = self.canonical_class(parent).to_lowercase();
-        let mut locations = self.locations(&Key::Subclass(parent.clone()));
+        let mut locations = self.locations(&Key::Subclass(parent.clone().into()));
         if self.keys.may_have_aliases {
             let mut seen = HashSet::from([parent.clone()]);
             let mut pending = VecDeque::from([parent.clone()]);
             while let Some(name) = pending.pop_front() {
-                for (file, ordinal) in self.entries(&Key::ClassAliasTarget(name)) {
+                for (file, ordinal) in self.entries(&Key::ClassAliasTarget(name.into())) {
                     let alias = &file.class_aliases[ordinal].name;
                     if self.canonical_class(alias).eq_ignore_ascii_case(&parent)
                         && seen.insert(alias.clone())
                     {
-                        locations.extend(self.locations(&Key::Subclass(alias.clone())));
+                        locations.extend(self.locations(&Key::Subclass(alias.clone().into())));
                         pending.push_back(alias.clone());
                     }
                 }
@@ -2367,7 +3014,7 @@ impl WorkspaceIndex {
             .filter(|edge| matches!(edge.kind, HeritageKind::Extends | HeritageKind::Implements))
             .map(|edge| self.canonical_class(&edge.parent).to_lowercase())
             .collect();
-        if let Some(builtin) = super::builtins::class(self.canonical_class(class_lower)) {
+        if let Some(builtin) = self.builtins.class(self.canonical_class(class_lower)) {
             for parent in builtin.extends.iter().chain(builtin.implements.iter()) {
                 parents.push((*parent).to_owned());
             }
@@ -2413,7 +3060,8 @@ impl WorkspaceIndex {
             .find(|edge| edge.kind == HeritageKind::Extends)
             .map(|edge| self.canonical_class(&edge.parent).to_lowercase())
             .or_else(|| {
-                super::builtins::class(self.canonical_class(class))?
+                self.builtins
+                    .class(self.canonical_class(class))?
                     .extends
                     .first()
                     .map(|parent| (*parent).to_owned())
@@ -2421,8 +3069,10 @@ impl WorkspaceIndex {
     }
 
     fn direct_heritage(&self, class: &str) -> impl Iterator<Item = &Heritage> {
-        self.entries(&Key::Parent(self.canonical_class(class).to_lowercase()))
-            .map(|(file, index)| &file.heritage[index])
+        self.entries(&Key::Parent(
+            self.canonical_class(class).to_lowercase().into(),
+        ))
+        .map(|(file, index)| &file.heritage[index])
     }
 
     /// Real members take precedence over PHPDoc delegation. Mixins expand
@@ -2478,7 +3128,9 @@ impl WorkspaceIndex {
         {
             return Some(decl.fqn.clone());
         }
-        super::builtins::class(self.canonical_class(class_lower)).map(|class| class.fqn.to_owned())
+        self.builtins
+            .class(self.canonical_class(class_lower))
+            .map(|class| class.fqn.to_owned())
     }
 }
 
@@ -2491,31 +3143,40 @@ impl Default for WorkspaceIndex {
 fn decl_key(decl: &Decl) -> Key {
     match decl.kind {
         DeclKind::Class | DeclKind::Interface | DeclKind::Trait | DeclKind::Enum => {
-            Key::Class(decl.fqn.to_lowercase())
+            Key::Class(decl.fqn.to_lowercase().into())
         }
-        DeclKind::Function => Key::Function(decl.fqn.to_lowercase()),
-        DeclKind::Constant => Key::Constant(decl.fqn.clone()),
-        DeclKind::Method => Key::Member(format!(
-            "method:{}::{}",
-            decl.container.clone().unwrap_or_default(),
-            decl.name.to_lowercase()
-        )),
-        DeclKind::Property => Key::Member(format!(
-            "property:{}::{}",
-            decl.container.clone().unwrap_or_default(),
-            decl.name
-        )),
-        DeclKind::ClassConst | DeclKind::EnumCase => Key::Member(format!(
-            "const:{}::{}",
-            decl.container.clone().unwrap_or_default(),
-            decl.name
-        )),
+        DeclKind::Function => Key::Function(decl.fqn.to_lowercase().into()),
+        DeclKind::Constant => Key::Constant(super::resolve::constant_key(&decl.fqn).into()),
+        DeclKind::Method => Key::Member(
+            format!(
+                "method:{}::{}",
+                decl.container.clone().unwrap_or_default(),
+                decl.name.to_lowercase()
+            )
+            .into(),
+        ),
+        DeclKind::Property => Key::Member(
+            format!(
+                "property:{}::{}",
+                decl.container.clone().unwrap_or_default(),
+                decl.name
+            )
+            .into(),
+        ),
+        DeclKind::ClassConst | DeclKind::EnumCase => Key::Member(
+            format!(
+                "const:{}::{}",
+                decl.container.clone().unwrap_or_default(),
+                decl.name
+            )
+            .into(),
+        ),
     }
 }
 
 fn ref_name_key(kind: RefKind, name: &str) -> String {
     if kind == RefKind::Const {
-        name.to_owned()
+        super::resolve::constant_key(name)
     } else {
         name.to_ascii_lowercase()
     }
@@ -2533,6 +3194,28 @@ pub fn is_php_file(path: &Path, extensions: &[String]) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extensions.iter().any(|known| known == extension))
+}
+
+fn is_drupal_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| crate::config::DRUPAL_EXTENSIONS.contains(&extension))
+}
+
+fn contains_php_tag(source: &[u8], short_open_tag: bool) -> bool {
+    // These suffixes also occur in other ecosystems. A short tag is meaningful
+    // at the start of a script, while long and echo tags can appear in templates.
+    let header = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+    let header = header.trim_ascii_start();
+    let allow_short = short_open_tag && header.starts_with(b"<?") && !header.starts_with(b"<?xml");
+    php_lexer::Lexer::new(source)
+        .with_short_tags(allow_short)
+        .any(|token| {
+            matches!(
+                token.kind,
+                php_lexer::TokenKind::OpenTag | php_lexer::TokenKind::OpenTagWithEcho
+            )
+        })
 }
 
 /// Walks `root` honouring `.gitignore` and the configured exclusions.
@@ -2561,21 +3244,49 @@ pub(crate) fn collect_files_with_workers(
         walk_files(&mut walker, config, config.max_index_files, workers);
     let vendor = root.join("vendor");
     if config.index_vendor && !truncated && vendor.is_dir() {
-        let mut walker = ignore::WalkBuilder::new(vendor);
-        walker
-            .standard_filters(false)
-            .hidden(false)
-            .follow_links(false);
-        let (dependencies, overflowed) = walk_files(
-            &mut walker,
+        let (dependencies, overflowed) = walk_vendor(
+            &vendor,
             config,
             config.max_index_files - files.len(),
-            workers,
+            workers > 1,
         );
         files.extend(dependencies);
         truncated = overflowed;
     }
     (files, truncated)
+}
+
+fn walk_vendor(
+    vendor: &Path,
+    config: &Config,
+    limit: usize,
+    sort: bool,
+) -> (Vec<(PathBuf, bool)>, bool) {
+    // Vendor has no ignore rules. Use the underlying walker directly so
+    // directories do not require ignore state and open handles stay bounded.
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(vendor).into_iter().flatten() {
+        if files.len() >= limit {
+            return (
+                files.into_iter().map(|(_, path)| (path, true)).collect(),
+                true,
+            );
+        }
+        if entry.file_type().is_file() && is_php_file(entry.path(), &config.extensions) {
+            files.push((entry.depth(), entry.into_path()));
+        }
+    }
+    if sort && files.len() < limit {
+        files.sort_unstable_by(|(left_depth, left), (right_depth, right)| {
+            left_depth
+                .cmp(right_depth)
+                .then_with(|| left.as_os_str().cmp(right.as_os_str()))
+        });
+    }
+    (
+        files.into_iter().map(|(_, path)| (path, true)).collect(),
+        false,
+    )
 }
 
 // A worker contributes its discovered paths once, after visiting its
@@ -2665,6 +3376,31 @@ fn walk_files(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_scan_open_checks_the_resolved_file_and_its_size() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("target.php");
+        let linked = directory.path().join("entry.php");
+        let text = b"<?php class Source {}";
+        std::fs::write(&source, text).unwrap();
+        std::os::unix::fs::symlink(&source, &linked).unwrap();
+        let limit = text.len() as u64;
+        for path in [&source, &linked] {
+            let (mut file, metadata) = open_index_source(path, limit, true).unwrap();
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual).unwrap();
+            assert_eq!(actual, text);
+            assert_eq!(metadata.len(), limit);
+            assert!(open_index_source(path, limit - 1, true).is_none());
+        }
+        std::fs::remove_file(&source).unwrap();
+        assert!(open_index_source(&linked, limit, true).is_none());
+        std::fs::create_dir(&source).unwrap();
+        assert!(open_index_source(&source, limit, true).is_none());
+        assert!(open_index_source(&linked, limit, true).is_none());
+    }
 
     #[test]
     fn declaration_ranges_round_trip_relative_and_full_positions() {
@@ -2975,7 +3711,11 @@ function outer() {
         let mut classes = Vec::new();
         let paths = [Path::new("/virtual/A.php"), Path::new("/virtual/a.php")];
         for path in paths {
-            let analysis = super::super::analyze_at(path, source, true);
+            let analysis = super::super::analyze_at(
+                path,
+                source,
+                super::super::AnalysisOptions::default_version(true),
+            );
             let declaration = analysis
                 .decls
                 .iter()
@@ -3011,7 +3751,7 @@ function outer() {
         let source = "<?php class Shared {} function unchanged() { probe(); probe(); }";
         index_source(&mut index, "a.php", source);
         index_source(&mut index, "b.php", "<?php class Shared {} probe();");
-        let id = index.file_ids[path];
+        let id = index.file_id(path).unwrap();
         let key = Key::Function("unchanged".into());
         let shared = Arc::clone(
             index.files[&id]
@@ -3028,7 +3768,7 @@ function outer() {
             "<?php class First {} class Shared {} function unchanged() { probe(); }",
         );
 
-        assert_eq!(index.file_ids[path], id);
+        assert_eq!(index.file_id(path), Some(id));
         assert_eq!(index.epoch(), epoch + 1);
         assert!(
             index.files[&id]
@@ -3117,6 +3857,11 @@ function outer() {
         std::fs::write(root.join("src/b.txt"), "x").unwrap();
         std::fs::write(root.join(".git/c.php"), "<?php").unwrap();
         std::fs::write(root.join("vendor/pkg/d.php"), "<?php").unwrap();
+        std::fs::write(root.join("vendor/pkg/.gitignore"), ".*.php\n").unwrap();
+        std::fs::write(root.join("vendor/pkg/.hidden.php"), "<?php").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("src/a.php"), root.join("vendor/pkg/link.php"))
+            .unwrap();
         std::fs::write(root.join("vend/x/e.php"), "<?php").unwrap();
         let (files, truncated) = collect_files(&root, &Config::default());
         let paths: Vec<String> = files
@@ -3132,6 +3877,8 @@ function outer() {
         assert!(!paths.contains(&"src/b.txt".to_owned()));
         assert!(!paths.contains(&"src/ignored.php".to_owned()));
         assert!(!paths.iter().any(|path| path.starts_with(".git")));
+        assert!(paths.contains(&"vendor/pkg/.hidden.php".to_owned()));
+        assert!(!paths.contains(&"vendor/pkg/link.php".to_owned()));
         assert!(
             files
                 .iter()
@@ -3146,7 +3893,7 @@ function outer() {
             files.into_iter().collect::<BTreeSet<_>>(),
             parallel.into_iter().collect()
         );
-        for max_index_files in 0..=4 {
+        for max_index_files in 0..=5 {
             let limited = Config {
                 max_index_files,
                 ..config.clone()
@@ -3160,5 +3907,42 @@ function outer() {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drupal_extensions_index_php_without_claiming_unrelated_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let module = directory.path().join("catalog.module");
+        let install = directory.path().join("catalog.install");
+        let profile = directory.path().join("catalog.profile");
+        let theme = directory.path().join("catalog.theme");
+        let engine = directory.path().join("catalog.engine");
+        for (path, source) in [
+            (&module, "<?php\nfunction catalog_region_info() {}"),
+            (
+                &install,
+                "\u{feff}<?PHP\nfunction catalog_update_10001() {}",
+            ),
+            (
+                &profile,
+                "#!/usr/bin/env php\n<?php function catalog_install() {}",
+            ),
+            (&theme, "[Desktop Entry]\nName=Catalog\n"),
+            (&engine, "<?xml version=\"1.0\"?><engine />"),
+        ] {
+            std::fs::write(path, source).unwrap();
+            assert!(is_php_file(path, &config.extensions));
+        }
+        for (path, name) in [
+            (module, "catalog_region_info"),
+            (install, "catalog_update_10001"),
+            (profile, "catalog_install"),
+        ] {
+            let prepared = PreparedFile::read(path, false, &config).unwrap();
+            assert_eq!(prepared.file.decls[0].name, name);
+        }
+        assert!(PreparedFile::read(theme, false, &config).is_none());
+        assert!(PreparedFile::read(engine, false, &config).is_none());
     }
 }

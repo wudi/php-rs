@@ -34,7 +34,7 @@ for the VM.
 | `php-ast` | AST node types |
 | `php-engine` | compiler, VM, and builtin functions/classes/extensions |
 | `php-cli` | the `php-rs` and `php-fpm` binaries |
-| `php-ls` | the PHP language server |
+| `php-ls` | the PHP language server ([feature guide](docs/php-ls-features.md), [setup and configuration](docs/php-ls.md)) |
 | `php-runtime` | the standalone [bundle](docs/bundle.md) runtime |
 
 See the [architecture notes](AGENTS.md#architecture) for more detail.

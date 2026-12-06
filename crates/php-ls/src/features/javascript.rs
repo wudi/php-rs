@@ -1,9 +1,10 @@
-//! Completion for static JavaScript regions of PHP templates.
+//! Completion and DOM navigation in JavaScript regions of PHP templates.
 
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionTextEdit, Range, TextEdit};
-use php_lexer::TokenKind;
 
 use crate::{analysis::FileAnalysis, document::Document};
+
+use super::links::{EmbeddedPrefix, embedded_prefix};
 
 pub(super) fn complete(
     document: &Document,
@@ -11,49 +12,56 @@ pub(super) fn complete(
     start: usize,
     offset: usize,
 ) -> Vec<CompletionItem> {
-    let Some(region) = analysis.tokens.iter().find(|token| {
-        token.kind == TokenKind::InlineHtml && token.start <= start && offset <= token.end
-    }) else {
+    let text = &document.text;
+    let Some(source) = embedded_prefix(text, analysis, start..offset) else {
         return Vec::new();
     };
-    let text = &document.text;
-    let source = &text[start..offset];
-    match context(source.as_bytes()) {
+    match context(source.text.as_bytes()) {
         Context::Code => {}
         Context::String {
             start: quote,
             delimiter,
         } => {
-            return dom_items(
-                document,
-                analysis,
-                start..offset,
-                region.end,
-                quote,
-                delimiter,
-            );
+            return dom_items(document, analysis, &source, quote, delimiter);
         }
         Context::Comment => return Vec::new(),
     }
     let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$');
     let length = source
+        .text
         .bytes()
         .rev()
         .take_while(|byte| is_identifier(*byte))
         .count();
-    let prefix = &source[source.len() - length..];
-    let before = source[..source.len() - length].trim_end();
+    let (left, prefix) = source.text.split_at(source.text.len() - length);
+    if left.ends_with('\0') {
+        return Vec::new();
+    }
+    let before = left.trim_end();
     let receiver = before.strip_suffix('.').map(|left| {
-        left.rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
+        let name = left
+            .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
             .next()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if left[..left.len() - name.len()].ends_with('\0') {
+            ""
+        } else {
+            name
+        }
     });
     let end = offset
-        + text.as_bytes()[offset..region.end]
+        + text.as_bytes()[offset..source.fragment.end]
             .iter()
             .take_while(|byte| is_identifier(**byte))
             .count();
-    let range = Range::new(document.position(offset - length), document.position(end));
+    if end == source.fragment.end && end < text.len() {
+        return Vec::new();
+    }
+    let fixed = source.fixed_len(prefix);
+    let range = Range::new(
+        document.position(offset - (length - fixed)),
+        document.position(end),
+    );
     let candidates: &[(&[&str], CompletionItemKind)] = match receiver {
         Some("document") => &[(DOCUMENT, CompletionItemKind::METHOD)],
         Some("console") => &[(CONSOLE, CompletionItemKind::METHOD)],
@@ -74,9 +82,10 @@ pub(super) fn complete(
                 .map(move |name| CompletionItem {
                     label: name.to_owned(),
                     kind: Some(*kind),
+                    filter_text: (fixed != 0).then(|| name[fixed..].to_owned()),
                     text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                         range,
-                        new_text: name.to_owned(),
+                        new_text: name[fixed..].to_owned(),
                     })),
                     ..CompletionItem::default()
                 })
@@ -87,17 +96,17 @@ pub(super) fn complete(
 fn dom_items(
     document: &Document,
     analysis: &FileAnalysis,
-    script: std::ops::Range<usize>,
-    region_end: usize,
+    source: &EmbeddedPrefix<'_>,
     quote: usize,
     delimiter: u8,
 ) -> Vec<CompletionItem> {
-    let offset = script.end;
-    let source = &document.text[script];
-    let Some(selector) = dom_call(source, quote, delimiter) else {
+    let Some(selector) = dom_call(&source.text, quote, delimiter) else {
         return Vec::new();
     };
-    let value = &source[quote + 1..];
+    let value = &source.text[quote + 1..];
+    if value.contains('\0') {
+        return Vec::new();
+    }
     let identifier = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
     let (marker, prefix) = if selector {
         let length = value
@@ -116,6 +125,8 @@ fn dom_items(
     } else {
         (b'#', value)
     };
+    let offset = source.offset;
+    let region_end = source.fragment.end;
     let suffix = &document.text.as_bytes()[offset..region_end];
     let length = suffix
         .iter()
@@ -128,8 +139,9 @@ fn dom_items(
     {
         return Vec::new();
     }
+    let fixed = source.fixed_len(prefix);
     let range = Range::new(
-        document.position(offset - prefix.len()),
+        document.position(offset - (prefix.len() - fixed)),
         document.position(
             offset
                 + if selector {
@@ -146,11 +158,12 @@ fn dom_items(
         .into_iter()
         .filter(|name| name.starts_with(prefix))
         .map(|name| CompletionItem {
-            label: name.clone(),
+            label: name.to_owned(),
             kind: Some(CompletionItemKind::REFERENCE),
+            filter_text: (fixed != 0).then(|| name[fixed..].to_owned()),
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                 range,
-                new_text: name,
+                new_text: name[fixed..].to_owned(),
             })),
             ..CompletionItem::default()
         })
@@ -173,7 +186,7 @@ fn dom_call(source: &str, quote: usize, delimiter: u8) -> Option<bool> {
     .into_iter()
     .find_map(|(method, selector)| call.strip_suffix(method).map(|prefix| (prefix, selector)))?;
     if receiver.trim_end().ends_with('.')
-        || receiver.ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+        || receiver.ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '\0'))
     {
         return None;
     }
@@ -187,64 +200,55 @@ pub(super) fn definition(
     offset: usize,
 ) -> Vec<Range> {
     let text = &document.text;
-    let Some(region) = analysis.tokens.iter().find(|token| {
-        token.kind == TokenKind::InlineHtml && token.start <= start && offset < token.end
-    }) else {
+    let Some(source) = embedded_prefix(text, analysis, start..offset) else {
         return Vec::new();
     };
-    let source = &text[start..offset];
     let Context::String {
         start: quote,
         delimiter,
-    } = context(source.as_bytes())
+    } = context(source.text.as_bytes())
     else {
         return Vec::new();
     };
-    let Some(selector) = dom_call(source, quote, delimiter) else {
+    let Some(selector) = dom_call(&source.text, quote, delimiter) else {
         return Vec::new();
     };
-    let value_start = start + quote + 1;
-    let suffix = &text.as_bytes()[offset..region.end];
-    let Some(end) = suffix.iter().position(|byte| *byte == delimiter) else {
+    let Some((right, ending)) = source.selector_suffix(text, analysis, |byte| {
+        byte == delimiter || matches!(byte, b'\\' | b'\r' | b'\n' | b'<')
+    }) else {
         return Vec::new();
     };
-    let value_end = offset + end;
-    let value = &text[value_start..value_end];
-    if value.contains(['\\', '\r', '\n', '<']) {
+    if ending != delimiter {
         return Vec::new();
     }
-    let (marker, name) = if selector {
-        if value.contains(['[', ']', '(', ')', '\'', '"']) {
+    let right = right.as_ref();
+    let left = &source.text[quote + 1..];
+    let invalid = |part: &str| part.contains(['\0', '\\', '\r', '\n', '<']);
+    if invalid(left) || invalid(right) {
+        return Vec::new();
+    }
+    let (marker, prefix, suffix) = if selector {
+        let complex = |part: &str| part.contains(['[', ']', '(', ')', '\'', '"']);
+        if complex(left) || complex(right) {
             return Vec::new();
         }
-        let identifier = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
-        let left = text.as_bytes()[value_start..offset]
-            .iter()
-            .rev()
-            .take_while(|byte| identifier(**byte))
-            .count();
-        let right = text.as_bytes()[offset..value_end]
-            .iter()
-            .take_while(|byte| identifier(**byte))
-            .count();
-        let name_start = offset - left;
-        if name_start == value_start {
+        let identifier = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-');
+        let len = left.chars().rev().take_while(|ch| identifier(*ch)).count();
+        let (before, prefix) = left.split_at(left.len() - len);
+        let Some(marker @ (b'.' | b'#')) = before.as_bytes().last().copied() else {
             return Vec::new();
-        }
-        let marker = text.as_bytes()[name_start - 1];
-        if !matches!(marker, b'.' | b'#') {
-            return Vec::new();
-        }
-        (marker, &text[name_start..offset + right])
+        };
+        let end = right.find(|ch| !identifier(ch)).unwrap_or(right.len());
+        (marker, prefix, &right[..end])
     } else {
-        (b'#', value)
+        (b'#', left, right)
     };
-    if name.is_empty() {
+    if prefix.is_empty() && suffix.is_empty() {
         return Vec::new();
     }
     super::links::html_selector_spans(text, analysis, marker)
-        .into_iter()
-        .filter(|(candidate, _)| candidate == name)
+        .iter()
+        .filter(|(candidate, _)| candidate.strip_prefix(prefix) == Some(suffix))
         .map(|(_, span)| {
             Range::new(
                 document.position(span.start as usize),

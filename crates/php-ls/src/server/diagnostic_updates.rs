@@ -10,8 +10,8 @@ use lsp_types::request::{Request as _, WorkspaceDiagnosticRefresh};
 use lsp_types::{Diagnostic, PublishDiagnosticsParams};
 
 use super::Server;
+use crate::features::diagnostics;
 use crate::features::diagnostics::workspace::{Job, ParsedFile};
-use crate::{features::diagnostics, uri};
 
 const DEBOUNCE: Duration = Duration::from_millis(40);
 
@@ -42,12 +42,13 @@ pub(super) fn declarations_changed(
         || previous.class_aliases != current.class_aliases
         || previous.defined_constants != current.defined_constants
         || previous.literal_constants != current.literal_constants
-        || previous.literal_arrays != current.literal_arrays
+        || previous.constant_values != current.constant_values
         || previous.deprecations != current.deprecations
         || previous.trait_method_rules != current.trait_method_rules
         || previous.hooked_properties != current.hooked_properties
         || previous.dynamic_classes != current.dynamic_classes
         || previous.body_returns != current.body_returns
+        || previous.callable_body_returns != current.callable_body_returns
         || previous.decls.len() != current.decls.len()
         || previous.decls.iter().zip(&current.decls).any(|(old, new)| {
             old.kind != new.kind
@@ -169,7 +170,7 @@ impl Server {
     }
 
     pub(crate) fn publish_diagnostics(&mut self, path: &Path) {
-        let Some(uri) = uri::from_path(path) else {
+        let Some(uri) = self.uri_for(path) else {
             return;
         };
         let Some(document) = self.documents.get(path) else {
@@ -196,6 +197,18 @@ impl Server {
         self.diagnostic_updates
             .published
             .insert(path.to_owned(), (version, items));
+    }
+
+    pub(super) fn forget_published_diagnostics(&mut self, path: &Path) {
+        self.diagnostic_updates.published.remove(path);
+    }
+
+    pub(crate) fn clear_diagnostics(&mut self, uri: lsp_types::Uri) {
+        self.send_notification::<PublishDiagnostics>(PublishDiagnosticsParams::new(
+            uri,
+            Vec::new(),
+            None,
+        ));
     }
 
     pub(crate) fn queue_diagnostic_refresh(&mut self) {

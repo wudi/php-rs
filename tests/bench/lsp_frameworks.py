@@ -1,5 +1,6 @@
 """Framework probes for the stdio LSP benchmark."""
 from dataclasses import dataclass
+import json
 import re
 from typing import Callable
 
@@ -236,7 +237,7 @@ class ProfileGroups {
     ]
 
 
-def symfony(root, workspace):
+def symfony(root, workspace, *, type_info=None):
     path = workspace / "editor.php"
     callback = r"""<?php
 namespace Bench;
@@ -269,9 +270,15 @@ function update(\Symfony\Component\PropertyAccess\PropertyAccessor $accessor, Us
     $user->label();
 }
 """
+    payload_type = "array"
+    if type_info is not None:
+        # The installed PropertyAccessorInterface declares a mixed[] output.
+        # A different input member type also distinguishes it from stale flow.
+        source = source.replace("['label' => 'before']", "['label' => 3]")
+        payload_type = "array<mixed>"
     closed = workspace / "closed.php"
     closed.write_text(callback.replace("function probe(", "function closedProbe("), encoding="utf-8")
-    external = root / "src/Symfony/Component/TypeInfo/Type.php"
+    external = (type_info or root / "src/Symfony/Component/TypeInfo") / "Type.php"
     method = "isNullable"
     definition_target = location(external, external.read_text(encoding="utf-8"), "function isNullable(", method)
     callback_params = request(path, source, "->isNullable()", 2)
@@ -286,7 +293,7 @@ function update(\Symfony\Component\PropertyAccess\PropertyAccessor $accessor, Us
         Probe("container_default_constant", "textDocument/hover", request(path, source, "echo $found", 6),
               lambda result: hover_type_matches(result, "found", r"Bench\User|object")),
         Probe("property_accessor_array_out", "textDocument/hover", request(path, source, "echo $payload", 6),
-              lambda result: hover_type_matches(result, "payload", "array")),
+              lambda result: hover_type_matches(result, "payload", payload_type)),
         definition("property_accessor_object_out", request(path, source, "$user->label()", len("$user->")),
                    location(path, source, "function label(", "label"), single=True),
     ]
@@ -334,8 +341,87 @@ function wipe(string $secret) {
     ]
 
 
+def function_probes(path, source, root, cases):
+    probes = []
+    for name, needle, symbol, filename in cases:
+        target = root / filename
+        target_source = source if target == path else target.read_text(encoding="utf-8")
+        probes.append(definition(
+            name, request(path, source, needle, needle.index(symbol)),
+            location(target, target_source, f"function {symbol}(", symbol), single=True,
+        ))
+    return probes
+
+
+def codeigniter(root, workspace):
+    path = workspace / "editor.php"
+    source = r"""<?php
+namespace Bench;
+use CodeIgniter\Config\Services;
+use CodeIgniter\Database\BaseConnection;
+use CodeIgniter\HTTP\Response;
+use CodeIgniter\Model;
+class Users extends Model {
+    public function activeNames(): array { return []; }
+}
+function inspect(Response $reply, BaseConnection $db): void {
+    \helper('form');
+    \response()->getStatusCode();
+    Services::response()->getReasonPhrase();
+    $reply->setStatusCode(201)->setBody('ok');
+    $db->table('users')->where('active', 1)->orderBy('name');
+    \model(Users::class)->activeNames();
+    \model(Users::class)->findAll();
+}
+"""
+    return path, source, function_probes(path, source, root, [
+        ("global_helper", "helper('form')", "helper", "system/Common.php"),
+        ("global_response_type", "->getStatusCode()", "getStatusCode", "system/HTTP/ResponseInterface.php"),
+        ("service_return_doc", "->getReasonPhrase()", "getReasonPhrase", "system/HTTP/ResponseInterface.php"),
+        ("response_trait_method", "->setStatusCode(201)", "setStatusCode", "system/HTTP/ResponseTrait.php"),
+        ("response_trait_fluent", "->setBody('ok')", "setBody", "system/HTTP/MessageTrait.php"),
+        ("query_builder_fluent", "->orderBy('name')", "orderBy", "system/Database/BaseBuilder.php"),
+        ("class_string_model_factory", "->activeNames()", "activeNames", path),
+        ("class_string_model_inherited", "->findAll()", "findAll", "system/BaseModel.php"),
+    ])
+
+
+def drupal(root, workspace):
+    path = workspace / "editor.php"
+    source = r"""<?php
+namespace Bench;
+use Drupal\Core\Url;
+use Drupal\Component\Utility\NestedArray;
+use Drupal\Core\Field\BaseFieldDefinition;
+function inspect(array $defaults): void {
+    Url::fromRoute('system.admin')->getRouteName();
+    NestedArray::mergeDeep($defaults, []);
+    $field = BaseFieldDefinition::create('string')->setLabel('Name');
+    $field->setDefaultValue('');
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+    $storage->loadMultiple();
+    \drupal_install_profile_distribution_name();
+    \system_region_list('stark');
+    \system_update_last_removed();
+}
+"""
+    return path, source, function_probes(path, source, root, [
+        ("fluent_route", "->getRouteName()", "getRouteName", "core/lib/Drupal/Core/Url.php"),
+        ("imported_utility", "::mergeDeep($defaults", "mergeDeep", "core/lib/Drupal/Component/Utility/NestedArray.php"),
+        ("field_factory_fluent", "->setDefaultValue('')", "setDefaultValue", "core/lib/Drupal/Core/Field/BaseFieldDefinition.php"),
+        ("entity_manager_service", "->getStorage('node')", "getStorage", "core/lib/Drupal/Core/Entity/EntityTypeManagerInterface.php"),
+        ("entity_storage_interface", "->loadMultiple()", "loadMultiple", "core/lib/Drupal/Core/Entity/EntityStorageInterface.php"),
+        ("install_include", "drupal_install_profile_distribution_name();", "drupal_install_profile_distribution_name", "core/includes/install.inc"),
+        ("module_function", "system_region_list('stark')", "system_region_list", "core/modules/system/system.module"),
+        ("module_update_hook", "system_update_last_removed();", "system_update_last_removed", "core/modules/system/system.install"),
+    ])
+
+
 def recovery(root, workspace, kind, middle=False):
     cases = {
+        "codeigniter": (r"CodeIgniter\HTTP\Response", "setStatusCode",
+                        "system/HTTP/ResponseTrait.php", ""),
+        "drupal": (r"Drupal\Core\Url", "getRouteName", "core/lib/Drupal/Core/Url.php", ""),
         "laravel": (r"Illuminate\Support\Collection", "chunkWhile",
                     "src/Illuminate/Collections/Collection.php", ""),
         "symfony": (r"Symfony\Component\HttpFoundation\Request", "getContent",
@@ -445,4 +531,32 @@ function check(
     return path, source, probes
 
 
-WORKLOADS = {"laravel": laravel, "symfony": symfony, "wordpress": wordpress}
+WORKLOADS = {"codeigniter": codeigniter, "drupal": drupal, "laravel": laravel,
+             "symfony": symfony, "wordpress": wordpress}
+
+
+def installed_packages(root):
+    registry = root / "vendor/composer/installed.json"
+    return json.loads(registry.read_text(encoding="utf-8"))["packages"]
+
+
+def composer_framework(kind, root, workspace):
+    registry = root / "vendor/composer"
+    packages = {entry["name"]: entry for entry in installed_packages(root)}
+
+    def package(name):
+        path = packages.get(name, {}).get("install-path")
+        if not path or not (directory := (registry / path).resolve()).is_dir():
+            raise ValueError(f"Composer package {name} has no installed source under {root}")
+        return directory
+
+    if kind == "symfony":
+        return symfony(root, workspace, type_info=package("symfony/type-info"))
+    if kind == "drupal":
+        return drupal(package("drupal/core").parent, workspace)
+    if kind == "wordpress":
+        name = next((name for name in ("roots/wordpress-no-content", "johnpbloch/wordpress-core")
+                     if name in packages), "roots/wordpress-no-content")
+        return wordpress(package(name), workspace)
+    name = {"codeigniter": "codeigniter4/framework", "laravel": "laravel/framework"}[kind]
+    return WORKLOADS[kind](package(name), workspace)

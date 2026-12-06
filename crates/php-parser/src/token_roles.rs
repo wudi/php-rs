@@ -30,6 +30,8 @@ pub enum TokenRole {
     CompactDeclare,
     ImportGroupOpen,
     ImportGroupClose,
+    BraceOffsetOpen,
+    BraceOffsetClose,
     Modifier,
     HeaderKeyword,
 }
@@ -136,6 +138,8 @@ pub(crate) fn formatting_syntax(
             let role = match (rule, token) {
                 (_, b"(") if declare => CompactDeclare,
                 (_, b"=" | b",") if inside_directives => CompactDeclare,
+                (R_CALLABLE_VARIABLE | R_NEW_VARIABLE, b"{") => BraceOffsetOpen,
+                (R_CALLABLE_VARIABLE | R_NEW_VARIABLE, b"}") => BraceOffsetClose,
                 (R_GROUP_USE_DECLARATION | R_MIXED_GROUP_USE_DECLARATION, b"{") => ImportGroupOpen,
                 (R_GROUP_USE_DECLARATION | R_MIXED_GROUP_USE_DECLARATION, b"}") => ImportGroupClose,
                 (R_CLASS_MODIFIER | R_MEMBER_MODIFIER, _) => Modifier,

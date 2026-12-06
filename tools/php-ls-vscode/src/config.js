@@ -1,7 +1,7 @@
 const path = require("node:path");
 
 const CODE_LENS_COMMAND = "phpLs.showLocations";
-const DOWNLOAD_URL = "https://github.com/wudi/php-rs";
+const DOWNLOAD_URL = "https://github.com/wudi/php-rs/releases";
 
 const DIAGNOSTIC_KEYS = [
   "undefinedClass",
@@ -21,9 +21,10 @@ const DIAGNOSTIC_KEYS = [
 const DEFAULTS = {
   indexVendor: true,
   exclude: [".git", "node_modules"],
-  extensions: ["php", "inc", "phtml"],
+  extensions: ["php", "inc", "phtml", "module", "install", "profile", "theme", "engine"],
   maxIndexFiles: 20000,
   maxFileSize: 2097152,
+  phpVersion: "8.5",
   shortOpenTag: true,
   formattingLayout: false,
   formattingEmbedded: false,
@@ -79,6 +80,9 @@ function serverSettings(values, codeLensEnabled) {
     extensions: stringList(values.extensions, DEFAULTS.extensions),
     maxIndexFiles: positiveInteger(values.maxIndexFiles, DEFAULTS.maxIndexFiles),
     maxFileSize: positiveInteger(values.maxFileSize, DEFAULTS.maxFileSize),
+    phpVersion: typeof values.phpVersion === "string"
+      ? values.phpVersion.trim() || DEFAULTS.phpVersion
+      : DEFAULTS.phpVersion,
     shortOpenTag: values.shortOpenTag !== false,
     formattingLayout: values.formattingLayout === true,
     formattingEmbedded: values.formattingEmbedded === true,
@@ -98,6 +102,7 @@ function serverSettings(values, codeLensEnabled) {
 function resolveExecutable({
   explicitPath,
   legacyPath,
+  bundledPath,
   workspaceFolders,
   pathEntries,
   home,
@@ -116,6 +121,10 @@ function resolveExecutable({
     return exists(legacy)
       ? { command: legacy }
       : { error: `php-rs: language server not found at ${legacy}` };
+  }
+
+  if (bundledPath && exists(bundledPath)) {
+    return { command: bundledPath };
   }
 
   for (const root of workspaceFolders) {

@@ -1,9 +1,11 @@
 //! Walks the AST and collects declarations, references and local value types.
 
 mod flow;
+mod forwarding;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use php_ast::{
@@ -12,8 +14,12 @@ use php_ast::{
     StmtKind, SwitchCase, TraitAdaptation, Type, UseKind,
 };
 use php_lexer::{Token, TokenKind};
+use smallvec::SmallVec;
 
 use super::builtins;
+use super::constant_values::{
+    self, LiteralArrayKeys, Value as ConstantValue, unpack_argument_name,
+};
 use super::docblock;
 use super::metadata;
 use super::reachability::{ExitCheck, ExitRegion};
@@ -22,9 +28,10 @@ use super::types::{self, PropertyAccess, TypeRef, type_ref_from_ast};
 use super::{
     CallArg, CallForm, CallSite, CallTarget, Decl, DeclKind, DocumentedMembers, DocumentedMethod,
     DocumentedProperty, Heritage, HeritageKind, MemberCallForm, MemberCallSyntax, MemberKind,
-    MemberRef, NameRef, ObjectBinding, ParamInfo, Receiver, RefKind, Scope, ScopeKind, ValueAssign,
-    VarOccurrence, VariableOrigin,
+    MemberRef, NameRef, NamedUnpack, ObjectBinding, ParamInfo, Receiver, RefKind, ReferenceText,
+    Scope, ScopeKind, ValueAssign, VarOccurrence, VariableOrigin,
 };
+use crate::php_version::Minor;
 
 pub struct Symbols {
     pub contexts: Vec<NsContext>,
@@ -46,7 +53,7 @@ pub struct Symbols {
     pub(crate) trait_method_rules: HashMap<String, Vec<super::TraitMethodRule>>,
     pub(crate) deprecations: Vec<(usize, super::deprecation::Deprecation)>,
     pub(crate) literal_constants: Vec<(usize, types::ConstantLiteral)>,
-    pub(crate) literal_arrays: Vec<(usize, TypeRef)>,
+    pub(crate) constant_values: Vec<(usize, ConstantValue)>,
     pub(crate) defined_constants: Vec<super::DefinedConstant>,
     pub strict_types: bool,
     pub(crate) doc_returns: Vec<(usize, types::TypeRef)>,
@@ -55,6 +62,12 @@ pub struct Symbols {
     pub(crate) throw_sites: Vec<super::ThrowSite>,
     pub(crate) try_handlers: Vec<super::TryHandler>,
     pub body_returns: Box<[(usize, types::TypeRef)]>,
+    pub(crate) callable_body_returns: Box<[types::CallableBodyReturn]>,
+    pub(crate) array_wrappers: Box<[(u32, super::index::ArrayWrapper)]>,
+    pub(crate) array_call_inputs: Box<[(u32, super::index::ArrayCallInput)]>,
+    pub(crate) callable_string_hashes: Box<[u64]>,
+    pub(crate) opaque_array_invocation: bool,
+    pub(crate) factories: super::index::FactoryRecords,
 }
 
 // Conditions are evaluated without applying writes to callback locals.
@@ -126,17 +139,36 @@ pub fn build(
     program: &[Stmt],
     tokens: &[Token],
     path: Option<&std::path::Path>,
+    catalog: builtins::Catalog,
     collect_body_diagnostics: bool,
     collect_parameter_doc_spans: bool,
 ) -> Symbols {
+    // A variable spread uses the same token sequence as a variadic
+    // declaration. Both are cheap to recognize before walking bodies.
+    let track_factory_arrays = src.contains("...")
+        && tokens
+            .iter()
+            .filter(|token| !token.is_trivia())
+            .map(|token| token.kind)
+            .scan(false, |ellipsis, kind| {
+                let spread =
+                    *ellipsis && matches!(kind, TokenKind::Variable | TokenKind::Char(b'('));
+                *ellipsis = kind == TokenKind::Ellipsis;
+                Some(spread)
+            })
+            .any(std::convert::identity);
     let mut walker = Walker {
+        catalog,
         path,
+        closure_source: OnceCell::new(),
         src,
         tokens,
         lines: line_starts(src),
         ctx: 0,
         contexts: vec![NsContext::new(String::new())],
         decls: Vec::new(),
+        member_containers: RefCell::new(HashMap::new()),
+        shared_strings: RefCell::default(),
         name_refs: Vec::new(),
         member_refs: Vec::new(),
         calls: Vec::new(),
@@ -169,13 +201,20 @@ pub fn build(
         trait_method_rules: HashMap::new(),
         deprecations: Vec::new(),
         literal_constants: Vec::new(),
-        literal_arrays: Vec::new(),
+        constant_values: Vec::new(),
         defined_constants: Vec::new(),
         strict_types: false,
-        callable_returns: Vec::new(),
+        callable_returns: HashMap::new(),
+        track_factory_arrays,
+        factory_arrays: HashMap::new(),
+        factory_local_call: None,
+        callable_updates: 0,
+        last_write_at: 0,
         value_cache: RefCell::default(),
         flow_facts: vec![flow::FlowFacts::default()],
         scopes_with_references: HashSet::new(),
+        scopes_with_untracked_call_writes: HashSet::new(),
+        native_string_parameters: HashSet::new(),
         asserted_reads: HashMap::new(),
         hooked_properties: Vec::new(),
         binding_changes: 0,
@@ -186,6 +225,15 @@ pub fn build(
         retained_closure_reads: HashSet::new(),
         return_sites: Vec::new(),
         body_returns: Vec::new(),
+        callable_body_returns: Vec::new(),
+        array_wrappers: Vec::new(),
+        array_call_inputs: Vec::new(),
+        callable_string_hashes: HashSet::new(),
+        opaque_array_invocation: false,
+        closure_factories: Vec::new(),
+        factory_invocations: Vec::new(),
+        factory_includes: BTreeSet::new(),
+        indirect_factory_invocation: false,
         generators: HashSet::new(),
         throw_sites: Vec::new(),
         try_handlers: Vec::new(),
@@ -204,7 +252,24 @@ pub fn build(
     walker
         .body_returns
         .sort_unstable_by_key(|(index, _)| *index);
+    walker
+        .callable_body_returns
+        .sort_unstable_by_key(|body| body.start);
+    walker
+        .array_wrappers
+        .sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    walker
+        .array_call_inputs
+        .sort_unstable_by_key(|(reference, _)| *reference);
+    let mut callable_string_hashes: Vec<_> = walker.callable_string_hashes.into_iter().collect();
+    callable_string_hashes.sort_unstable();
     let mut asserted_reads: Vec<_> = walker.asserted_reads.into_iter().collect();
+    walker
+        .closure_factories
+        .sort_unstable_by_key(|entry| entry.0);
+    walker
+        .factory_invocations
+        .sort_unstable_by_key(|entry| entry.0);
     asserted_reads.sort_unstable_by_key(|(end, _)| *end);
     Symbols {
         contexts: walker.contexts,
@@ -236,7 +301,7 @@ pub fn build(
         trait_method_rules: walker.trait_method_rules,
         deprecations: walker.deprecations,
         literal_constants: walker.literal_constants,
-        literal_arrays: walker.literal_arrays,
+        constant_values: walker.constant_values,
         defined_constants: walker.defined_constants,
         strict_types: walker.strict_types,
         doc_returns: walker.doc_returns,
@@ -245,15 +310,29 @@ pub fn build(
         throw_sites: walker.throw_sites,
         try_handlers: walker.try_handlers,
         body_returns: walker.body_returns.into_boxed_slice(),
+        callable_body_returns: walker.callable_body_returns.into_boxed_slice(),
+        array_wrappers: walker.array_wrappers.into_boxed_slice(),
+        array_call_inputs: walker.array_call_inputs.into_boxed_slice(),
+        callable_string_hashes: callable_string_hashes.into_boxed_slice(),
+        opaque_array_invocation: walker.opaque_array_invocation,
+        factories: super::index::FactoryRecords {
+            declarations: walker.closure_factories.into_boxed_slice(),
+            calls: walker.factory_invocations.into_boxed_slice(),
+            includes: walker.factory_includes.into_iter().collect(),
+            indirect: walker.indirect_factory_invocation,
+        },
     }
 }
 
 struct CallableAssign {
-    name: String,
     scope: usize,
     at: u32,
+    writes_from: usize,
+    calls_from: usize,
     callback: Option<Arc<types::CallbackResult>>,
 }
+
+type FactoryArrays = HashMap<String, Arc<[types::FactoryArgument]>>;
 
 #[derive(Default)]
 struct ValueCache {
@@ -263,7 +342,9 @@ struct ValueCache {
 
 struct ReturnSite {
     start: u32,
-    doc: usize,
+    scope: usize,
+    doc: Option<usize>,
+    callable: Option<Arc<types::CallbackResult>>,
     reads: std::ops::Range<usize>,
     unstable: bool,
 }
@@ -330,13 +411,17 @@ struct CallbackBody<'a, 'ast> {
 }
 
 struct Walker<'a> {
+    catalog: builtins::Catalog,
     path: Option<&'a std::path::Path>,
+    closure_source: OnceCell<Arc<std::path::PathBuf>>,
     src: &'a str,
     tokens: &'a [Token],
     lines: Vec<u32>,
     ctx: usize,
     contexts: Vec<NsContext>,
     decls: Vec<Decl>,
+    member_containers: RefCell<HashMap<String, Arc<str>>>,
+    shared_strings: RefCell<hashbrown::HashSet<Arc<str>>>,
     name_refs: Vec<NameRef>,
     member_refs: Vec<MemberRef>,
     calls: Vec<CallSite>,
@@ -359,13 +444,20 @@ struct Walker<'a> {
     trait_method_rules: HashMap<String, Vec<super::TraitMethodRule>>,
     deprecations: Vec<(usize, super::deprecation::Deprecation)>,
     literal_constants: Vec<(usize, types::ConstantLiteral)>,
-    literal_arrays: Vec<(usize, TypeRef)>,
+    constant_values: Vec<(usize, ConstantValue)>,
     defined_constants: Vec<super::DefinedConstant>,
     strict_types: bool,
-    callable_returns: Vec<CallableAssign>,
+    callable_returns: HashMap<String, SmallVec<[CallableAssign; 1]>>,
+    track_factory_arrays: bool,
+    factory_arrays: FactoryArrays,
+    factory_local_call: Option<(usize, Span)>,
+    callable_updates: usize,
+    last_write_at: u32,
     value_cache: RefCell<ValueCache>,
     flow_facts: Vec<flow::FlowFacts>,
     scopes_with_references: HashSet<usize>,
+    scopes_with_untracked_call_writes: HashSet<usize>,
+    native_string_parameters: HashSet<u32>,
     asserted_reads: HashMap<u32, TypeRef>,
     hooked_properties: Vec<usize>,
     binding_changes: usize,
@@ -376,6 +468,15 @@ struct Walker<'a> {
     retained_closure_reads: HashSet<u32>,
     return_sites: Vec<ReturnSite>,
     body_returns: Vec<(usize, TypeRef)>,
+    callable_body_returns: Vec<types::CallableBodyReturn>,
+    array_wrappers: Vec<(u32, super::index::ArrayWrapper)>,
+    array_call_inputs: Vec<(u32, super::index::ArrayCallInput)>,
+    callable_string_hashes: HashSet<u64>,
+    opaque_array_invocation: bool,
+    closure_factories: Vec<(u32, u32)>,
+    factory_invocations: Vec<(u32, super::index::FactoryInvocation)>,
+    factory_includes: BTreeSet<PathBuf>,
+    indirect_factory_invocation: bool,
     generators: HashSet<usize>,
     throw_sites: Vec<super::ThrowSite>,
     try_handlers: Vec<super::TryHandler>,
@@ -435,7 +536,10 @@ impl Walker<'_> {
     /// Records an occurrence; a write takes effect at `at`, the end of the
     /// expression that produces the value, so an earlier read is still a read.
     fn var_at(&mut self, name: &[u8], span: Span, write: bool, at: u32) {
-        self.binding_changes += usize::from(write);
+        if write {
+            self.binding_changes += 1;
+            self.last_write_at = self.last_write_at.max(at);
+        }
         self.vars.push(VarOccurrence {
             name: bytes_str(name),
             span,
@@ -585,7 +689,7 @@ impl Walker<'_> {
         for stmt in stmts {
             match &stmt.kind {
                 StmtKind::Namespace { name, body: None } => {
-                    namespace_ctx = self.push_context(namespace_name(name.as_ref()));
+                    namespace_ctx = self.push_context(name.as_ref());
                     self.ctx = namespace_ctx;
                 }
                 StmtKind::Namespace {
@@ -593,7 +697,7 @@ impl Walker<'_> {
                     body: Some(body),
                 } => {
                     let saved = self.ctx;
-                    self.ctx = self.push_context(namespace_name(name.as_ref()));
+                    self.ctx = self.push_context(name.as_ref());
                     self.prescan_uses(body);
                     for stmt in body {
                         self.file_statement(stmt, &mut reachable);
@@ -791,9 +895,9 @@ impl Walker<'_> {
                 self.name_refs.push(NameRef {
                     kind: RefKind::Class,
                     is_import: false,
-                    call_form: CallForm::Other,
+                    call_form: CallForm::ClassString,
                     name: Name {
-                        text: target.as_bytes().to_vec(),
+                        text: self.reference_text(target.as_bytes()),
                         kind: NameKind::FullyQualified,
                         span: Span {
                             start: end - suffix.len() as u32,
@@ -818,8 +922,10 @@ impl Walker<'_> {
         });
     }
 
-    fn push_context(&mut self, namespace: String) -> usize {
-        self.contexts.push(NsContext::new(namespace));
+    fn push_context(&mut self, name: Option<&Name>) -> usize {
+        let mut context = NsContext::new(namespace_name(name));
+        context.declaration = name.map(|name| name.span);
+        self.contexts.push(context);
         self.contexts.len() - 1
     }
 
@@ -872,11 +978,128 @@ impl Walker<'_> {
 
     // ---- statements ----
 
+    fn tracks_factory_arrays(&self) -> bool {
+        self.track_factory_arrays && self.scope != 0
+    }
+
     fn stmts(&mut self, stmts: &[Stmt]) {
+        if self.tracks_factory_arrays() {
+            let saved = std::mem::take(&mut self.factory_arrays);
+            let previous_call = self.factory_local_call.take();
+            self.factory_stmts(stmts);
+            self.factory_arrays = saved;
+            self.factory_local_call = previous_call;
+        } else {
+            for stmt in stmts {
+                self.stmt(stmt);
+            }
+            self.record_exit_regions(stmts);
+        }
+    }
+
+    fn factory_stmts(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
-            self.stmt(stmt);
+            self.walk_factory_statement(stmt);
         }
         self.record_exit_regions(stmts);
+    }
+
+    fn walk_factory_statement(&mut self, stmt: &Stmt) {
+        // Loops and statements that can call user code discard the array facts.
+        // If-statements join the surviving facts at their continuation.
+        match &stmt.kind {
+            StmtKind::Nop | StmtKind::If { .. } => {}
+            StmtKind::Block(body) => {
+                self.factory_stmts(body);
+                return;
+            }
+            StmtKind::Expr(expr)
+                if let ExprKind::Assign(left, right) = &unwrapped_expression(expr).kind
+                    && let ExprKind::Var(name) = &left.kind =>
+            {
+                if !self.factory_arrays.is_empty() {
+                    self.factory_local_call =
+                        local_factory_call(right).map(|span| (self.scope, span));
+                }
+                self.stmt(stmt);
+                self.factory_local_call = None;
+                let value = self.factory_array_assignment(right, &mut 128);
+                if factory_read_only(right, 0) {
+                    self.factory_arrays
+                        .remove(String::from_utf8_lossy(name).as_ref());
+                } else {
+                    self.factory_arrays.clear();
+                }
+                if let Some(value) = value {
+                    self.factory_arrays.insert(bytes_str(name), value);
+                }
+                return;
+            }
+            StmtKind::Return(Some(expr)) | StmtKind::Expr(expr) => {
+                if !self.factory_arrays.is_empty() {
+                    self.factory_local_call =
+                        local_factory_call(expr).map(|span| (self.scope, span));
+                }
+                self.stmt(stmt);
+                self.factory_local_call = None;
+                self.factory_arrays.clear();
+                return;
+            }
+            _ => self.factory_arrays.clear(),
+        }
+        self.stmt(stmt);
+    }
+
+    fn factory_array_assignment(
+        &self,
+        expr: &Expr,
+        budget: &mut usize,
+    ) -> Option<Arc<[types::FactoryArgument]>> {
+        let expr = unwrapped_expression(expr);
+        if let ExprKind::Var(name) = &expr.kind {
+            return self
+                .factory_arrays
+                .get(String::from_utf8_lossy(name).as_ref())
+                .cloned();
+        }
+        if let ExprKind::Conditional(condition, yes, no) = &expr.kind {
+            *budget = budget.checked_sub(1)?;
+            if let Some(truthy) = flow::literal_truthiness(condition) {
+                let selected = if truthy {
+                    yes.as_deref().unwrap_or(condition)
+                } else {
+                    no
+                };
+                return self.factory_array_assignment(selected, budget);
+            }
+            if factory_read_only(condition, 0) {
+                let yes = self.factory_array_assignment(yes.as_deref()?, budget)?;
+                let no = self.factory_array_assignment(no, budget)?;
+                return (yes == no).then_some(yes);
+            }
+            return None;
+        }
+        let target = self.catalog.version().minor();
+        if let Some(fields) = literal_unpack_fields(expr, target, budget) {
+            return fields
+                .into_iter()
+                .map(|(key, value)| {
+                    Some(types::FactoryArgument::Value {
+                        name: unpack_argument_name(key, target)?,
+                        callable: self.factory_argument_callable(value),
+                    })
+                })
+                .collect();
+        }
+        let expression = self.constant_expression(expr, budget, false)?;
+        matches!(
+            expression,
+            ConstantValue::Reference(_)
+                | ConstantValue::Array(_)
+                | ConstantValue::Offset(_)
+                | ConstantValue::Binary(constant_values::Operation::Add, _)
+        )
+        .then(|| Arc::from([types::FactoryArgument::Unpack(Arc::new(expression))]))
     }
 
     fn record_exit_regions(&mut self, body: &[Stmt]) {
@@ -1217,16 +1440,22 @@ impl Walker<'_> {
 
     fn stmt(&mut self, stmt: &Stmt) {
         self.has_labels |= matches!(stmt.kind, StmtKind::Goto(_) | StmtKind::Label(_));
-        let branching = matches!(
+        let repeats = matches!(
             stmt.kind,
             StmtKind::For { .. }
                 | StmtKind::Foreach { .. }
                 | StmtKind::While(..)
                 | StmtKind::DoWhile(..)
-                | StmtKind::Switch(..)
-                | StmtKind::Try { .. }
-                | StmtKind::Label(_)
         );
+        if repeats || matches!(stmt.kind, StmtKind::Label(_)) {
+            // A later write can reach an earlier call over a back edge.
+            self.scopes_with_untracked_call_writes.insert(self.scope);
+        }
+        let branching = repeats
+            || matches!(
+                stmt.kind,
+                StmtKind::Switch(..) | StmtKind::Try { .. } | StmtKind::Label(_)
+            );
         if branching {
             self.flow_facts[self.scope] = flow::FlowFacts::default();
         }
@@ -1320,17 +1549,24 @@ impl Walker<'_> {
                     self.expr(expr);
                 }
                 self.record_return_check(stmt.span, expr.as_ref(), false);
-                if let Some(function) = self.function {
-                    let ty = expr
-                        .as_ref()
-                        .map_or(TypeRef::Scalar("void"), |expr| self.value_type(expr));
+                if self.function.is_some() || self.scopes[self.scope].kind == ScopeKind::Closure {
+                    let doc = self.function.map(|function| {
+                        let ty = expr
+                            .as_ref()
+                            .map_or(TypeRef::Scalar("void"), |expr| self.value_type(expr));
+                        let index = self.doc_returns.len();
+                        self.doc_returns.push((function, ty));
+                        index
+                    });
+                    let callable = expr.as_ref().and_then(|expr| self.returned_callable(expr));
                     self.return_sites.push(ReturnSite {
                         start: stmt.span.start,
-                        doc: self.doc_returns.len(),
+                        scope: self.scope,
+                        doc,
+                        callable,
                         reads: start..self.vars.len(),
                         unstable: false,
                     });
-                    self.doc_returns.push((function, ty));
                 }
             }
             StmtKind::Break(expr) | StmtKind::Continue(expr) => {
@@ -1368,13 +1604,23 @@ impl Walker<'_> {
                 for expr in exprs {
                     if let ExprKind::Var(name) = &expr.kind {
                         self.push_value(name, TypeRef::Unknown, expr.span.end);
-                        if self.callable_at(name, expr.span.start).is_some() {
-                            self.callable_returns.push(CallableAssign {
-                                name: bytes_str(name),
-                                scope: self.scope,
-                                at: expr.span.end,
-                                callback: None,
-                            });
+                        let name = String::from_utf8_lossy(name);
+                        if self.callable_at(&name, expr.span.start).is_some() {
+                            self.record_callable(&name, expr.span.end, None);
+                        }
+                    } else {
+                        let mut base = unwrapped_expression(expr);
+                        while let ExprKind::Dim(inner, _) = &base.kind {
+                            base = unwrapped_expression(inner);
+                        }
+                        if let ExprKind::Var(name) = &base.kind {
+                            let name = String::from_utf8_lossy(name);
+                            if self
+                                .callable_at(&name, expr.span.start)
+                                .is_some_and(|target| target.may_be_callable_array())
+                            {
+                                self.record_callable(&name, expr.span.end, None);
+                            }
                         }
                     }
                 }
@@ -1425,9 +1671,7 @@ impl Walker<'_> {
                     self.attrs(&item.attrs);
                     self.expr(&item.value);
                     let name = bytes_str(&item.name);
-                    if let Some(value) = indexed_constant_literal(&item.value) {
-                        self.literal_constants.push((self.decls.len(), value));
-                    }
+                    self.record_constant(&item.value);
                     self.record_deprecation(self.decls.len(), &item.attrs);
                     self.decls.push(Decl {
                         kind: DeclKind::Constant,
@@ -1437,9 +1681,9 @@ impl Walker<'_> {
                         name_span: item.name_span,
                         span: item.span,
                         line: self.line(item.name_span.start),
-                        detail: format!("const {name} = {}", self.slice(item.value.span)),
+                        detail: format!("const {name} = {}", self.slice(item.value.span)).into(),
                         doc: None,
-                        params: Vec::new(),
+                        params: Box::default(),
                         return_type: None,
                         type_text: None,
                         ctx: self.ctx as u32,
@@ -1455,9 +1699,9 @@ impl Walker<'_> {
                 for item in items {
                     // Walk order matters only in that every reference is
                     // resolved after its imports have been registered.
-                    let fqn = name_text(&item.name).trim_start_matches('\\').to_owned();
+                    let fqn = name_text(&item.name).trim_start_matches('\\');
                     let alias = item.alias.as_ref().map(|a| bytes_str(a));
-                    self.contexts[self.ctx].add_import(item.kind, fqn, alias.as_deref());
+                    self.contexts[self.ctx].add_import(item.kind, fqn.to_owned(), alias.as_deref());
                     self.binding_changes += 1;
 
                     let kind = match item.kind {
@@ -1465,14 +1709,13 @@ impl Walker<'_> {
                         UseKind::Function => RefKind::Function,
                         UseKind::Const => RefKind::Const,
                     };
-                    let fqn = name_text(&item.name).trim_start_matches('\\').to_owned();
                     self.name_refs.push(NameRef {
                         kind,
                         is_import: true,
                         call_form: CallForm::Other,
                         name: Name {
                             kind: php_ast::NameKind::FullyQualified,
-                            text: fqn.into_bytes(),
+                            text: self.reference_text(fqn.as_bytes()),
                             span: item.name_span,
                         },
                         ctx: self.ctx as u32,
@@ -1532,6 +1775,23 @@ impl Walker<'_> {
         let saved_alias_class = self.doc_alias_class.take();
         self.function = Some(index);
         self.params(&decl.params);
+        let mut statements = decl
+            .body
+            .iter()
+            .filter(|stmt| !matches!(stmt.kind, StmtKind::Nop));
+        if !decl.by_ref
+            && let Some(Stmt {
+                kind: StmtKind::Return(Some(value)),
+                ..
+            }) = statements.next()
+            && statements.next().is_none()
+        {
+            let value = unwrapped_expression(value);
+            if matches!(value.kind, ExprKind::Closure(_) | ExprKind::ArrowFn(_)) {
+                self.closure_factories
+                    .push((value.span.start, index as u32));
+            }
+        }
         self.function_body(index, &decl.body, decl.return_type.as_ref());
         self.function = saved_function;
         self.class = saved_class;
@@ -1544,20 +1804,88 @@ impl Walker<'_> {
         let contract = self.return_contract(native, self.decls[index].doc.as_deref());
         let saved = std::mem::replace(&mut self.return_contract, contract);
         let first_call = self.calls.len();
+        let shared_forwarding = self.shared_forwarding_calls(body);
+        let array_wrapper = self.array_wrapper_body(index, body);
         self.stmts(body);
+        if let Some((span, parameter, target)) = array_wrapper
+            && let Some(call) = self.calls[first_call..]
+                .iter_mut()
+                .find(|call| call.span == span && call.enclosing == Some(index))
+            && let Some(reference) = call.reference
+        {
+            if let super::index::ArrayWrapperTarget::Native {
+                function,
+                forwarding,
+            } = &target
+            {
+                call.forwarded = Box::new([super::index::NamedCall {
+                    targets: Box::new([super::index::NamedCallTarget::Function(Box::new([
+                        function.to_string(),
+                    ]))]),
+                    labels: Box::default(),
+                    unpacks: Box::new([NamedUnpack::WrapperParameter(index as u32)]),
+                    forwarded_by: Box::new([forwarding.clone()]),
+                }]);
+            } else {
+                self.array_call_inputs.push((
+                    reference.get() - 1,
+                    super::index::ArrayCallInput::Wrapper(index as u32),
+                ));
+            }
+            self.array_wrappers.push((
+                index as u32,
+                super::index::ArrayWrapper {
+                    parameter,
+                    reference: reference.get() - 1,
+                    target,
+                },
+            ));
+        }
+        if let Some(mut shared) = shared_forwarding {
+            let calls = &mut self.calls[first_call..];
+            if calls
+                .iter()
+                .filter(|call| shared.contains_key(&call.span.start))
+                .count()
+                == shared.len()
+            {
+                for call in calls {
+                    if let Some(projected) = shared.remove(&call.span.start) {
+                        call.forwarded = projected.forwarded.into_boxed_slice();
+                        if projected.project_wrapper
+                            && let Some(reference) = call.reference
+                            && let [arg] = call.args.as_slice()
+                        {
+                            self.array_call_inputs.push((
+                                reference.get() - 1,
+                                super::index::ArrayCallInput::Shared(
+                                    arg.name.as_deref().map(Box::from),
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         self.record_missing_return(body, first_call);
         self.return_contract = saved;
         let decl = &self.decls[index];
-        if decl.return_type.is_some()
-            || self.generators.contains(&index)
-            || !self.return_sites[first_return..]
+        let start = decl.span.start;
+        let returns = &self.return_sites[first_return..];
+        if self.generators.contains(&index) {
+            return;
+        }
+        let infer_value = decl.return_type.is_none()
+            && returns
                 .iter()
-                .any(|site| self.doc_returns[site.doc].0 == index)
-            || decl
+                .any(|site| site.scope == self.scope && site.doc.is_some())
+            && !decl
                 .doc
                 .as_deref()
-                .is_some_and(|doc| docblock::parse(doc).return_annotations().next().is_some())
-        {
+                .is_some_and(|doc| docblock::parse(doc).return_annotations().next().is_some());
+        let infer_callable =
+            self.has_callable_return(first_return) && self.callable_body_possible(native);
+        if !infer_value && !infer_callable {
             return;
         }
         let mut reachable = Vec::new();
@@ -1565,10 +1893,19 @@ impl Walker<'_> {
             return;
         };
         reachable.sort_unstable();
+        if infer_callable && !falls_through {
+            self.record_callable_body(start, first_return, &reachable);
+        }
+        if !infer_value {
+            return;
+        }
         let returns = &self.return_sites[first_return..];
         let mut summary = falls_through.then_some(TypeRef::Scalar("null"));
         for site in returns {
-            let (owner, ty) = &self.doc_returns[site.doc];
+            let Some(doc) = site.doc else {
+                continue;
+            };
+            let (owner, ty) = &self.doc_returns[doc];
             if *owner != index || reachable.binary_search(&site.start).is_err() {
                 continue;
             }
@@ -1589,13 +1926,234 @@ impl Walker<'_> {
         }
     }
 
+    fn has_callable_return(&self, first_return: usize) -> bool {
+        !self.generator_scopes.contains(&self.scope)
+            && !self.scopes[self.scope].dynamic_locals
+            && !self.scopes_with_references.contains(&self.scope)
+            && self.return_sites[first_return..]
+                .iter()
+                .any(|site| site.scope == self.scope && !site.unstable && site.callable.is_some())
+    }
+
+    fn callable_body_possible(&self, native: Option<&Type>) -> bool {
+        native.is_none_or(|native| types::CallableSlot::can_refine(&self.param_type(native)))
+    }
+
+    fn record_callable_body(&mut self, start: u32, first_return: usize, reachable: &[u32]) {
+        let targets = self.return_sites[first_return..]
+            .iter()
+            .filter(|site| site.scope == self.scope && reachable.binary_search(&site.start).is_ok())
+            .map(|site| {
+                if site.unstable {
+                    None
+                } else {
+                    site.callable.clone()
+                }
+            });
+        if let Some(target) = types::CallbackResult::combine_callable_values(targets) {
+            self.callable_body_returns
+                .push(types::CallableBodyReturn { start, target });
+        }
+    }
+
+    fn returned_callable(&self, expr: &Expr) -> Option<Arc<types::CallbackResult>> {
+        use types::{CallbackResult, FactoryInvocation};
+        let mut expr = expr;
+        while let ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) = &expr.kind {
+            expr = inner;
+        }
+        if matches!(
+            &expr.kind,
+            ExprKind::Call(_, Some(_))
+                | ExprKind::MethodCall(_, _, Some(_))
+                | ExprKind::StaticCall(_, _, Some(_))
+        ) && self.value_type(expr).alternatives().iter().all(|ty| {
+            matches!(
+                ty,
+                TypeRef::IntegerArgument(_)
+                    | TypeRef::Scalar(
+                        "int"
+                            | "float"
+                            | "bool"
+                            | "true"
+                            | "false"
+                            | "null"
+                            | "void"
+                            | "never"
+                            | "resource"
+                    )
+            )
+        }) {
+            return None;
+        }
+        let (target, args, exact_receiver) = match &expr.kind {
+            ExprKind::Call(callee, Some(args)) => {
+                let target = if let ExprKind::Name(name) = &callee.kind {
+                    Arc::new(CallbackResult::FunctionCallable {
+                        candidates: self.contexts[self.ctx].function_candidates(name),
+                        first_class: false,
+                    })
+                } else {
+                    let target = self.returned_callable(callee)?;
+                    if !target.is_call_target()
+                        && !matches!(
+                            target.as_ref(),
+                            CallbackResult::FactoryParameter { .. } | CallbackResult::Branches(_)
+                        )
+                    {
+                        return None;
+                    }
+                    target
+                };
+                (target, args, false)
+            }
+            ExprKind::MethodCall(receiver, MemberName::Ident(name), Some(args))
+            | ExprKind::StaticCall(receiver, MemberName::Ident(name), Some(args)) => {
+                let method_static = matches!(expr.kind, ExprKind::StaticCall(..));
+                let mut receiver = receiver.as_ref();
+                while let ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) = &receiver.kind
+                {
+                    receiver = inner;
+                }
+                if method_static
+                    && (!matches!(receiver.kind, ExprKind::Name(_))
+                        || late_static_receiver(receiver))
+                {
+                    return None;
+                }
+                let receiver_type = if method_static {
+                    self.static_receiver_type(receiver)
+                } else {
+                    self.value_type(receiver)
+                };
+                if matches!(receiver_type, TypeRef::Unknown | TypeRef::NullsafeChain(_)) {
+                    return None;
+                }
+                let target = Arc::new(CallbackResult::MethodCallable {
+                    receiver: receiver_type,
+                    name: bytes_str(name),
+                    method_static,
+                    first_class: false,
+                    method_scope: self.class.clone(),
+                    late_static: false,
+                });
+                let exact_receiver = method_static
+                    || matches!(
+                        &receiver.kind, ExprKind::New(class, _) if matches!(class.kind, ExprKind::Name(_)) && !late_static_receiver(class)
+                    );
+                (target, args, exact_receiver)
+            }
+            ExprKind::Var(name) => {
+                return self.callable_at(&String::from_utf8_lossy(name), expr.span.start);
+            }
+            _ => {
+                return self
+                    .callback_value_for(expr, true)
+                    .filter(|value| value.is_callable_value());
+            }
+        };
+        let local = self.factory_local_call == Some((self.scope, expr.span));
+        let arguments = self.factory_arguments(args, local)?;
+        Some(Arc::new(CallbackResult::FactoryCall(FactoryInvocation {
+            target,
+            arguments: (!arguments.is_empty()).then(|| arguments.into()),
+            invocation_scope: self.class.clone(),
+            exact_receiver,
+        })))
+    }
+
+    fn factory_arguments(
+        &self,
+        args: &[Arg],
+        mut local: bool,
+    ) -> Option<Vec<types::FactoryArgument>> {
+        let mut arguments = Vec::with_capacity(args.len());
+        let mut written_named = false;
+        let mut unpacked = false;
+        let target = self.catalog.version().minor();
+        let mut budget = 128;
+        for arg in args {
+            if arg.unpack {
+                if written_named || target < (5, 6) {
+                    return None;
+                }
+                unpacked = true;
+                if let Some(fields) = literal_unpack_fields(&arg.value, target, &mut budget) {
+                    for (key, value) in fields {
+                        arguments.push(types::FactoryArgument::Value {
+                            name: unpack_argument_name(key, target)?,
+                            callable: self.factory_argument_callable(value),
+                        });
+                    }
+                } else if local && let ExprKind::Var(name) = &unwrapped_expression(&arg.value).kind
+                {
+                    let fields = self
+                        .factory_arrays
+                        .get(String::from_utf8_lossy(name).as_ref())?;
+                    budget = budget.checked_sub(fields.len())?;
+                    arguments.extend(fields.iter().cloned());
+                } else {
+                    let expression = self.constant_expression(&arg.value, &mut budget, false)?;
+                    arguments.push(types::FactoryArgument::Unpack(Arc::new(expression)));
+                }
+            } else {
+                if unpacked && (arg.name.is_none() || target < (8, 1)) {
+                    return None;
+                }
+                written_named |= arg.name.is_some();
+                arguments.push(types::FactoryArgument::Value {
+                    name: arg.name.as_deref().map(bytes_str),
+                    callable: self.factory_argument_callable(&arg.value),
+                });
+            }
+            local &= factory_read_only(&arg.value, 0);
+        }
+        Some(arguments)
+    }
+
+    fn factory_argument_callable(&self, expr: &Expr) -> Option<Arc<types::CallbackResult>> {
+        use types::CallbackResult;
+        let expr = unwrapped_expression(expr);
+        self.returned_callable(expr).or_else(|| {
+            if !matches!(
+                expr.kind,
+                ExprKind::Var(_) | ExprKind::New(..) | ExprKind::NewAnon(..)
+            ) {
+                return None;
+            }
+            let receiver = self.value_type(expr);
+            types::CallbackResult::combine_callable_values(receiver.alternatives().iter().map(
+                |alternative| {
+                    match alternative {
+                        TypeRef::LocalDocAlias(alias) => {
+                            Some(CallbackResult::DocumentedCallable(Arc::clone(alias)))
+                        }
+                        TypeRef::StringLiteral(name) => literal_named_callable(name),
+                        _ => super::callables::invokable_target(alternative),
+                    }
+                    .map(Arc::new)
+                },
+            ))
+        })
+    }
+
+    fn member_container(&self, class: &str) -> Arc<str> {
+        let mut containers = self.member_containers.borrow_mut();
+        if let Some(container) = containers.get(class) {
+            return Arc::clone(container);
+        }
+        let container = super::index_strings::intern(&class.to_lowercase());
+        containers.insert(class.to_owned(), Arc::clone(&container));
+        container
+    }
+
     #[allow(clippy::too_many_arguments)] // mirrors the declaration fields one to one
     fn push_function_decl(
         &mut self,
         kind: DeclKind,
         name: &str,
         fqn: String,
-        container: Option<String>,
+        container: Option<&str>,
         name_span: Span,
         span: Span,
         params: &[Param],
@@ -1613,14 +2171,17 @@ impl Walker<'_> {
             kind,
             name: name.to_owned(),
             fqn,
-            container,
+            container: container.map(|class| self.member_container(class)),
             name_span,
             span,
             line: self.line(name_span.start),
-            detail: format!("{modifiers}function {name}{rendered_params}{ret}"),
-            doc: clean_doc(doc),
+            detail: format!("{modifiers}function {name}{rendered_params}{ret}").into(),
+            doc: clean_doc(doc).map(String::into_boxed_str),
             params: params.iter().map(|param| self.param_info(param)).collect(),
-            return_type: return_type.as_ref().map(render_type),
+            return_type: return_type
+                .as_ref()
+                .map(render_type)
+                .map(String::into_boxed_str),
             type_text: None,
             ctx: self.ctx as u32,
         });
@@ -1752,11 +2313,15 @@ impl Walker<'_> {
             name_span,
             span: decl.span,
             line: decl.line,
-            detail: header,
-            doc: clean_doc(decl.doc.as_deref()),
-            params: Vec::new(),
+            detail: header.into(),
+            doc: clean_doc(decl.doc.as_deref()).map(String::into_boxed_str),
+            params: Box::default(),
             return_type: None,
-            type_text: decl.backing_type.as_ref().map(render_type),
+            type_text: decl
+                .backing_type
+                .as_ref()
+                .map(render_type)
+                .map(String::into_boxed_str),
             ctx: self.ctx as u32,
         });
 
@@ -1825,19 +2390,13 @@ impl Walker<'_> {
                     self.expr(&constant.value);
                     let Some(class) = class else { break };
                     let name = bytes_str(&constant.name);
-                    if let Some(value) = indexed_constant_literal(&constant.value) {
-                        self.literal_constants.push((self.decls.len(), value));
-                    } else if let ExprKind::Array(_, items) = &constant.value.kind
-                        && let Some(array) = indexed_array_type(items, &Cell::new(256), 0)
-                    {
-                        self.literal_arrays.push((self.decls.len(), array));
-                    }
+                    self.record_constant(&constant.value);
                     self.record_deprecation(self.decls.len(), attrs);
                     self.decls.push(Decl {
                         kind: DeclKind::ClassConst,
                         fqn: member_fqn(class, &name),
                         name: name.clone(),
-                        container: Some(class.to_lowercase()),
+                        container: Some(self.member_container(class)),
                         name_span: constant.name_span,
                         span: constant.span,
                         line: self.line(constant.name_span.start),
@@ -1848,11 +2407,12 @@ impl Walker<'_> {
                                 .map(|ty| format!("{} ", render_type(ty)))
                                 .unwrap_or_default(),
                             name,
-                        ),
-                        doc: clean_doc(constant.doc.as_deref()),
-                        params: Vec::new(),
+                        )
+                        .into(),
+                        doc: clean_doc(constant.doc.as_deref()).map(String::into_boxed_str),
+                        params: Box::default(),
                         return_type: None,
-                        type_text: ty.as_ref().map(render_type),
+                        type_text: ty.as_ref().map(render_type).map(String::into_boxed_str),
                         ctx: self.ctx as u32,
                     });
                 }
@@ -1932,13 +2492,13 @@ impl Walker<'_> {
                         kind: DeclKind::EnumCase,
                         fqn: member_fqn(class, &name),
                         name: name.clone(),
-                        container: Some(class.to_lowercase()),
+                        container: Some(self.member_container(class)),
                         name_span: *name_span,
                         span: *span,
                         line: self.line(name_span.start),
-                        detail: format!("case {name}"),
-                        doc: clean_doc(doc.as_deref()),
-                        params: Vec::new(),
+                        detail: format!("case {name}").into(),
+                        doc: clean_doc(doc.as_deref()).map(String::into_boxed_str),
+                        params: Box::default(),
                         return_type: None,
                         type_text: None,
                         ctx: self.ctx as u32,
@@ -1971,7 +2531,7 @@ impl Walker<'_> {
             kind: DeclKind::Property,
             fqn: member_fqn(class, &name),
             name: name.clone(),
-            container: Some(class.to_lowercase()),
+            container: Some(self.member_container(class)),
             name_span: prop.name_span,
             span: prop.span,
             line: prop.line,
@@ -1982,11 +2542,12 @@ impl Walker<'_> {
                     .as_ref()
                     .map(|ty| format!("{ty} "))
                     .unwrap_or_default()
-            ),
-            doc: clean_doc(prop.doc.as_deref()),
-            params: Vec::new(),
+            )
+            .into(),
+            doc: clean_doc(prop.doc.as_deref()).map(String::into_boxed_str),
+            params: Box::default(),
             return_type: None,
-            type_text,
+            type_text: type_text.map(String::into_boxed_str),
             ctx: self.ctx as u32,
         });
     }
@@ -1994,12 +2555,9 @@ impl Walker<'_> {
     fn declare_method(&mut self, method: &Method, class: Option<&str>) -> usize {
         self.attrs(&method.attrs);
         let name = bytes_str(&method.name);
-        let (fqn, container) = match class {
-            Some(class) => (
-                member_fqn(class, &name.to_lowercase()),
-                Some(class.to_lowercase()),
-            ),
-            None => (name.clone(), None),
+        let fqn = match class {
+            Some(class) => member_fqn(class, &name.to_lowercase()),
+            None => name.clone(),
         };
         let mut modifiers = modifier_text(&method.modifiers, "");
         if method.body.is_none() && !method.modifiers.is_abstract {
@@ -2014,7 +2572,7 @@ impl Walker<'_> {
             DeclKind::Method,
             &name,
             fqn,
-            container,
+            class,
             method.name_span,
             method.span,
             &method.params,
@@ -2029,10 +2587,10 @@ impl Walker<'_> {
         }
         self.record_deprecation(index, &method.attrs);
         if method.by_ref {
-            self.decls[index].detail =
-                self.decls[index]
-                    .detail
-                    .replacen("function ", "function &", 1);
+            self.decls[index].detail = self.decls[index]
+                .detail
+                .replacen("function ", "function &", 1)
+                .into();
         }
         if let Some(ty) = &method.return_type {
             self.ty(ty);
@@ -2131,7 +2689,7 @@ impl Walker<'_> {
                 kind: DeclKind::Property,
                 fqn: member_fqn(class, &name),
                 name: name.clone(),
-                container: Some(class.to_lowercase()),
+                container: Some(self.member_container(class)),
                 name_span: param.name_span,
                 span: param.span,
                 line: param.line,
@@ -2142,11 +2700,12 @@ impl Walker<'_> {
                         .as_ref()
                         .map(|ty| format!("{ty} "))
                         .unwrap_or_default()
-                ),
-                doc: clean_doc(param.doc.as_deref()),
-                params: Vec::new(),
+                )
+                .into(),
+                doc: clean_doc(param.doc.as_deref()).map(String::into_boxed_str),
+                params: Box::default(),
                 return_type: None,
-                type_text,
+                type_text: type_text.map(String::into_boxed_str),
                 ctx: self.ctx as u32,
             });
         }
@@ -2180,6 +2739,25 @@ impl Walker<'_> {
                 self.ty(ty);
                 self.param_type(ty)
             });
+            if !param.variadic && !param.by_ref && native == Some(TypeRef::Scalar("string")) {
+                self.native_string_parameters.insert(param.name_span.start);
+            }
+            let scope = &self.scopes[self.scope];
+            if !param.variadic
+                && !param.by_ref
+                && scope.kind != ScopeKind::PropertyHook
+                && native.as_ref().is_none_or(types::CallableSlot::can_refine)
+            {
+                let callback = types::CallbackResult::FactoryParameter {
+                    body: scope.span.start,
+                    position: parameter,
+                };
+                self.record_callable(
+                    &String::from_utf8_lossy(&param.name),
+                    param.name_span.start,
+                    Some(Arc::new(callback)),
+                );
+            }
             if let Some(ty) =
                 self.doc_param_type(&bytes_str(&param.name), native.as_ref(), param.variadic)
             {
@@ -2360,7 +2938,7 @@ impl Walker<'_> {
                     kind: MemberKind::Method,
                     is_static: false,
                     object_binding: ObjectBinding::Unbound,
-                    name: bytes_str(method),
+                    name: self.shared_string(&String::from_utf8_lossy(method)),
                     span: *name_span,
                     receiver,
                     enclosing_class: self.class.clone(),
@@ -2383,8 +2961,8 @@ impl Walker<'_> {
                     }
                     None => self
                         .class
-                        .as_deref()
-                        .map(|class| Receiver::Class(class.to_owned()))
+                        .as_ref()
+                        .map(|class| Receiver::Class(Arc::clone(class)))
                         .unwrap_or(Receiver::Unknown),
                 };
                 self.member_refs.push(MemberRef {
@@ -2392,7 +2970,7 @@ impl Walker<'_> {
                     kind: MemberKind::Method,
                     is_static: false,
                     object_binding: ObjectBinding::Unbound,
-                    name: bytes_str(method),
+                    name: self.shared_string(&String::from_utf8_lossy(method)),
                     span: *name_span,
                     receiver,
                     enclosing_class: self.class.clone(),
@@ -2437,13 +3015,16 @@ impl Walker<'_> {
         {
             self.generators.insert(function);
         }
-        if self.return_contract.is_some()
-            && matches!(expr.kind, ExprKind::Yield(..) | ExprKind::YieldFrom(..))
-        {
+        if matches!(expr.kind, ExprKind::Yield(..) | ExprKind::YieldFrom(..)) {
             self.generator_scopes.insert(self.scope);
         }
         match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Magic(_) => {}
+            ExprKind::Str(text) => {
+                if let Some(name) = std::str::from_utf8(text).ok().and_then(literal_symbol_name) {
+                    self.callable_string_hashes.insert(callable_name_hash(name));
+                }
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Magic(_) => {}
             ExprKind::Var(name) => self.var(name, expr.span, false),
             ExprKind::Encaps(parts) | ExprKind::ShellExec(parts) => {
                 for part in parts {
@@ -2465,7 +3046,7 @@ impl Walker<'_> {
                     kind: RefKind::Const,
                     is_import: false,
                     call_form: CallForm::Other,
-                    name: name.clone(),
+                    name: self.reference_name(name),
                     ctx: self.ctx as u32,
                 });
             }
@@ -2548,6 +3129,7 @@ impl Walker<'_> {
                 if let ExprKind::Name(name) = &callee.kind {
                     // Arguments first: their assignment targets must be
                     // visible to the argument types recorded below.
+                    let first_argument_call = self.calls.len();
                     self.args_with_context(args, false, |walker| {
                         let candidates = walker.contexts[walker.ctx].function_candidates(name);
                         types::CallbackCallee::Function {
@@ -2562,28 +3144,62 @@ impl Walker<'_> {
                             Some(_) => CallForm::Arguments,
                             None => CallForm::Other,
                         },
-                        name: name.clone(),
+                        name: self.reference_name(name),
                         ctx: self.ctx as u32,
                     });
                     if args.is_some() {
+                        let context = &self.contexts[self.ctx];
+                        if context.may_call_global_function(name, "extract")
+                            || context.may_call_global_function(name, "parse_str")
+                            || has_untracked_call_arguments(args)
+                        {
+                            self.scopes_with_untracked_call_writes.insert(self.scope);
+                        }
                         self.record_function_call(
                             CallTarget::Function(name.clone()),
                             name.span,
                             args,
                             std::num::NonZeroU32::new(self.name_refs.len() as u32),
+                            None,
+                            first_argument_call,
                         );
                         self.record_call_outputs(expr.span.end);
                     }
                 } else {
-                    self.expr_with_closure_use(callee, true);
+                    self.expr_with_closure_use(callee, args.is_some());
+                    let factory = args
+                        .as_ref()
+                        .and_then(|_| self.immediate_factory_reference(callee));
                     // The callable is evaluated before its arguments, which
                     // may themselves reassign the same local variable.
                     let target = args.as_ref().and_then(|_| self.call_target(callee));
+                    if let Some(args) = args {
+                        let may_pass_array = args
+                            .iter()
+                            .any(|arg| arg.unpack || may_carry_array(&arg.value));
+                        if (may_pass_array
+                            || (factory.is_none() && !self.indirect_factory_invocation))
+                            && !target
+                                .as_deref()
+                                .is_some_and(|target| self.record_callable_use(target))
+                        {
+                            self.opaque_array_invocation |= may_pass_array;
+                            self.indirect_factory_invocation |= factory.is_none();
+                        }
+                    }
+                    let has_named_arguments = args
+                        .iter()
+                        .flatten()
+                        .any(|arg| arg.name.is_some() || arg.unpack);
+                    let indirect_callee = has_named_arguments
+                        .then(|| self.indirect_callee(callee))
+                        .flatten();
+                    let first_argument_call = self.calls.len();
                     self.args(args);
+                    self.record_untracked_call_writes(args);
+                    let before = self.calls.len();
                     if let Some(target) = target.or_else(|| {
-                        args.iter()
-                            .flatten()
-                            .any(|arg| arg.name.is_some() || arg.unpack)
+                        has_named_arguments
                             .then(|| Arc::new(types::CallbackResult::Type(TypeRef::Unknown)))
                     }) {
                         self.record_function_call(
@@ -2591,7 +3207,16 @@ impl Walker<'_> {
                             callee.span,
                             args,
                             None,
+                            indirect_callee,
+                            first_argument_call,
                         );
+                    }
+                    if let Some(reference) = factory {
+                        let invocation = self
+                            .calls
+                            .get(before)
+                            .map_or_else(Default::default, Into::into);
+                        self.factory_invocations.push((reference, invocation));
                     }
                 }
             }
@@ -2605,6 +3230,13 @@ impl Walker<'_> {
                     PropertyAccess::Instance
                 };
                 let receiver_type = self.value_type(receiver);
+                if access == PropertyAccess::Nullsafe
+                    || !matches!(member, MemberName::Ident(_))
+                    || receiver_type == TypeRef::Unknown
+                    || has_untracked_call_arguments(args)
+                {
+                    self.record_untracked_call_writes(args);
+                }
                 self.record_member_access(
                     receiver,
                     member,
@@ -2642,6 +3274,12 @@ impl Walker<'_> {
                 self.expr(class);
                 self.method_args(class, member, args, true);
                 let receiver_type = self.static_receiver_type(class);
+                if !matches!(member, MemberName::Ident(_))
+                    || receiver_type == TypeRef::Unknown
+                    || has_untracked_call_arguments(args)
+                {
+                    self.record_untracked_call_writes(args);
+                }
                 self.record_member_access(
                     class,
                     member,
@@ -2657,11 +3295,13 @@ impl Walker<'_> {
             ExprKind::New(class, args) => {
                 self.expr(class);
                 self.args(args);
+                self.record_untracked_call_writes(args);
                 self.constructor_call(class, args);
             }
             ExprKind::NewAnon(decl, args) => {
                 self.attrs(&decl.attrs);
                 self.args(args);
+                self.record_untracked_call_writes(args);
                 let constructor = self.anonymous_members(decl);
                 self.anonymous_constructor_call(expr.span.start, decl, args, constructor);
             }
@@ -2689,13 +3329,12 @@ impl Walker<'_> {
                     });
                     let ty = documented.unwrap_or_else(|| self.value_type(right));
                     self.push_value(var, ty, right.span.end);
-                    if let Some(callback) = self.callback_value(right) {
-                        self.callable_returns.push(CallableAssign {
-                            name: bytes_str(var),
-                            callback: Some(callback),
-                            scope: self.scope,
-                            at: right.span.end,
-                        });
+                    if let Some(callback) = self.assigned_callable(right) {
+                        self.record_callable(
+                            &String::from_utf8_lossy(var),
+                            right.span.end,
+                            Some(callback),
+                        );
                     }
                 } else if matches!(left.kind, ExprKind::Array(..)) {
                     self.bind_pattern(left, self.value_type(right), right.span.end);
@@ -2754,9 +3393,19 @@ impl Walker<'_> {
             | ExprKind::Print(inner)
             | ExprKind::YieldFrom(inner) => self.expr(inner),
             ExprKind::Parenthesized(inner) => self.expr_with_closure_use(inner, retained),
-            ExprKind::Include(_, inner) => {
+            ExprKind::Include(kind, inner) => {
                 // Include, require and eval execute with the caller's locals.
                 self.scopes[self.scope].dynamic_locals = true;
+                if *kind != php_ast::IncludeKind::Eval
+                    && let Some(path) = self
+                        .path
+                        .and_then(|source| static_include_path(inner, source, 0))
+                    && path.is_absolute()
+                {
+                    self.factory_includes.insert(path);
+                } else {
+                    self.indirect_factory_invocation = true;
+                }
                 self.expr(inner);
             }
             ExprKind::Throw(inner) => {
@@ -2884,6 +3533,17 @@ impl Walker<'_> {
             self.inline_return_contract(arrow.return_type.as_ref(), arrow.doc.as_deref());
         let saved = std::mem::replace(&mut self.return_contract, contract);
         self.expr(&arrow.body);
+        if !self.generator_scopes.contains(&self.scope)
+            && !self.scopes[self.scope].dynamic_locals
+            && !self.scopes_with_references.contains(&self.scope)
+            && self.callable_body_possible(arrow.return_type.as_ref())
+            && let Some(target) = self.returned_callable(&arrow.body)
+        {
+            self.callable_body_returns.push(types::CallableBodyReturn {
+                start: span.start,
+                target,
+            });
+        }
         self.record_return_check(arrow.body.span, Some(&arrow.body), true);
         self.return_contract = saved;
         self.pop_scope(saved_scope);
@@ -2916,32 +3576,34 @@ impl Walker<'_> {
         }
         let mut aliases = HashMap::<(usize, &str), Alias>::new();
         let mut names = HashSet::new();
-        for assignment in &self.callable_returns {
-            let Some(callback) = &assignment.callback else {
-                continue;
-            };
-            let mut closures = HashSet::new();
-            let mut alternatives = false;
-            callback.visit_call_targets(&mut |branch| {
-                if let types::CallbackResult::ClosureCallable { signature, .. } = branch {
-                    closures.insert(signature.start);
-                } else {
-                    alternatives = true;
+        for (name, assignments) in &self.callable_returns {
+            for assignment in assignments {
+                let Some(callback) = &assignment.callback else {
+                    continue;
+                };
+                let mut closures = HashSet::new();
+                let mut alternatives = false;
+                callback.visit_call_targets(&mut |branch| {
+                    if let types::CallbackResult::ClosureCallable { signature, .. } = branch {
+                        closures.insert(signature.start);
+                    } else {
+                        alternatives = true;
+                    }
+                });
+                if closures.is_empty() {
+                    continue;
                 }
-            });
-            if closures.is_empty() {
-                continue;
+                let scope = binding_scope(&self.scopes, assignment.scope, name);
+                let alias = aliases.entry((scope, name)).or_default();
+                alias.closures.extend(closures);
+                alias.writes.insert(assignment.at);
+                alias.unsafe_use |= alternatives
+                    || scope == 0
+                    || scope != assignment.scope
+                    || self.scopes[scope].dynamic_locals
+                    || self.scopes_with_references.contains(&scope);
+                names.insert(name.as_str());
             }
-            let scope = binding_scope(&self.scopes, assignment.scope, &assignment.name);
-            let alias = aliases.entry((scope, &assignment.name)).or_default();
-            alias.closures.extend(closures);
-            alias.writes.insert(assignment.at);
-            alias.unsafe_use |= alternatives
-                || scope == 0
-                || scope != assignment.scope
-                || self.scopes[scope].dynamic_locals
-                || self.scopes_with_references.contains(&scope);
-            names.insert(assignment.name.as_str());
         }
         for var in &self.vars {
             if !names.contains(var.name.as_str()) {
@@ -2970,11 +3632,7 @@ impl Walker<'_> {
                         .get(call.ctx as usize)?
                         .function_candidates(name)
                         .iter()
-                        .any(|name| {
-                            ["compact", "extract", "get_defined_vars"]
-                                .iter()
-                                .any(|builtin| name.eq_ignore_ascii_case(builtin))
-                        })
+                        .any(|name| accesses_local_symbols(name))
                         .then_some(call.scope)
                 })
                 .collect()
@@ -3052,14 +3710,27 @@ impl Walker<'_> {
             self.inline_return_contract(closure.return_type.as_ref(), closure.doc.as_deref());
         let saved = std::mem::replace(&mut self.return_contract, contract);
         let first_call = self.calls.len();
+        let first_return = self.return_sites.len();
         self.stmts(&closure.body);
         self.record_missing_return(&closure.body, first_call);
+        if self.has_callable_return(first_return)
+            && self.callable_body_possible(closure.return_type.as_ref())
+        {
+            let mut reachable = Vec::new();
+            if flow::body_return_paths(&closure.body, &mut reachable) == Some(false) {
+                reachable.sort_unstable();
+                self.record_callable_body(span.start, first_return, &reachable);
+            }
+        }
         self.return_contract = saved;
         self.function = saved_function;
         self.pop_scope(saved_scope);
     }
 
     fn array_item(&mut self, item: &ArrayItem) {
+        if item.by_ref {
+            self.scopes_with_references.insert(self.scope);
+        }
         if let Some(key) = &item.key {
             self.expr(key);
         }
@@ -3069,6 +3740,63 @@ impl Walker<'_> {
     fn args(&mut self, args: &Option<Vec<Arg>>) {
         for arg in args.iter().flatten() {
             self.expr(&arg.value);
+        }
+    }
+
+    fn record_untracked_call_writes(&mut self, args: &Option<Vec<Arg>>) {
+        if args.iter().flatten().any(|arg| {
+            arg.unpack || matches!(unwrapped_expression(&arg.value).kind, ExprKind::Var(_))
+        }) {
+            self.scopes_with_untracked_call_writes.insert(self.scope);
+        }
+    }
+
+    fn indirect_callee(&self, callee: &Expr) -> Option<Box<types::IndirectCallee>> {
+        use types::IndirectCallee;
+
+        match &unwrapped_expression(callee).kind {
+            ExprKind::Var(name) => {
+                let name = String::from_utf8_lossy(name);
+                let binding = binding_scope(&self.scopes, self.scope, &name);
+                let mut scope = self.scope;
+                loop {
+                    if scope == 0
+                        || self.scopes[scope].dynamic_locals
+                        || self.scopes_with_references.contains(&scope)
+                        || self.scopes_with_untracked_call_writes.contains(&scope)
+                    {
+                        return None;
+                    }
+                    if scope == binding {
+                        break;
+                    }
+                    scope = self.scopes[scope].parent?;
+                }
+                let value = self.value_type(callee);
+                if self
+                    .vars
+                    .iter()
+                    .rev()
+                    .find(|var| {
+                        var.write
+                            && var.at <= callee.span.start
+                            && var.name == name
+                            && binding_scope(&self.scopes, var.scope, &name) == binding
+                    })
+                    .is_some_and(|write| self.native_string_parameters.contains(&write.span.start))
+                {
+                    return Some(Box::new(IndirectCallee::NativeStringParameter(value)));
+                }
+                matches!(value, TypeRef::FunctionReturn(_) | TypeRef::CallOutput(..))
+                    .then(|| Box::new(IndirectCallee::InferredValue(value)))
+            }
+            ExprKind::Call(name, Some(_)) if let ExprKind::Name(name) = &name.kind => {
+                let candidates = self.contexts[self.ctx].function_candidates(name);
+                Some(Box::new(IndirectCallee::DirectFunction(
+                    candidates.into_boxed_slice(),
+                )))
+            }
+            _ => None,
         }
     }
 
@@ -3152,17 +3880,83 @@ impl Walker<'_> {
     }
 
     fn callback_value(&self, expr: &Expr) -> Option<Arc<types::CallbackResult>> {
+        self.callback_value_for(expr, false)
+    }
+
+    fn constant_callback(&self, expr: &Expr) -> Option<Arc<types::CallbackResult>> {
+        use types::{CallbackResult, ConstantCallback};
+
+        let value = match &expr.kind {
+            ExprKind::Const(_) | ExprKind::ClassConst(..) => {
+                let expression = self.constant_expression(expr, &mut 16, false)?;
+                if !matches!(expression, ConstantValue::Reference(_)) {
+                    return None;
+                }
+                expression
+            }
+            ExprKind::Dim(base, Some(key)) => {
+                let target = self.callback_value(base)?;
+                let CallbackResult::ConstantCallable(ConstantCallback(base)) = target.as_ref()
+                else {
+                    return None;
+                };
+                let key = self.constant_expression(key, &mut 16, false).or_else(|| {
+                    let key = self.value_type(key);
+                    constant_values::literal(key.clone())?;
+                    Some(ConstantValue::Known(key))
+                })?;
+                ConstantValue::Offset(Box::new([base.as_ref().clone(), key]))
+            }
+            _ => return None,
+        };
+        Some(Arc::new(CallbackResult::ConstantCallable(
+            ConstantCallback(Arc::new(value)),
+        )))
+    }
+
+    fn assigned_callable(&self, expr: &Expr) -> Option<Arc<types::CallbackResult>> {
         let mut expr = expr;
         while let ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) = &expr.kind {
             expr = inner;
         }
+        match expr.kind {
+            ExprKind::Var(_)
+            | ExprKind::Call(_, Some(_))
+            | ExprKind::MethodCall(_, _, Some(_))
+            | ExprKind::StaticCall(_, _, Some(_)) => self.returned_callable(expr),
+            ExprKind::Conditional(..) | ExprKind::Match(..) => self
+                .callback_value(expr)
+                .or_else(|| self.returned_callable(expr)),
+            _ => self.callback_value(expr),
+        }
+    }
+
+    fn callback_value_for(
+        &self,
+        expr: &Expr,
+        from_return: bool,
+    ) -> Option<Arc<types::CallbackResult>> {
+        let mut expr = expr;
+        while let ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) = &expr.kind {
+            expr = inner;
+        }
+        let resolve = |branch| {
+            if from_return {
+                self.returned_callable(branch)
+                    .or_else(|| self.call_target(branch))
+            } else {
+                self.call_target(branch)
+            }
+        };
         match &expr.kind {
             ExprKind::Conditional(condition, then, otherwise) => {
                 let then = then.as_deref().unwrap_or(condition);
                 if let Some(outcome) = flow::literal_truthiness(condition) {
-                    return self.call_target(if outcome { then } else { otherwise });
+                    return resolve(if outcome { then } else { otherwise });
                 }
-                return self.callable_choices([then, otherwise]);
+                return types::CallbackResult::combine_callable_values(
+                    [then, otherwise].into_iter().map(resolve),
+                );
             }
             ExprKind::Match(subject, arms) => {
                 if let Some(subject) = constant_literal(subject)
@@ -3184,17 +3978,35 @@ impl Walker<'_> {
                             })
                         })
                         .or_else(|| arms.iter().find(|arm| arm.conds.is_none()))?;
-                    return self.call_target(&selected.body);
+                    return resolve(&selected.body);
                 }
-                return self.callable_choices(arms.iter().map(|arm| &arm.body));
+                return types::CallbackResult::combine_callable_values(
+                    arms.iter().map(|arm| resolve(&arm.body)),
+                );
             }
             _ => {}
         }
         let (params, return_type, doc, arrow) = match &expr.kind {
+            ExprKind::Array(_, items)
+                if let Some((receiver, method)) = callable_array_items(items)
+                    && matches!(&unwrapped_expression(method).kind, ExprKind::Str(method)
+                        if method.eq_ignore_ascii_case(b"__invoke"))
+                    && let Some(closure) = self.known_closure_value(receiver) =>
+            {
+                return Some(Arc::new(types::CallbackResult::ClosureInvokePair(closure)));
+            }
+            ExprKind::StaticCall(_, MemberName::Ident(name), Some(_))
+                if name.eq_ignore_ascii_case(b"fromCallable") =>
+            {
+                return self.returned_callable(expr);
+            }
             ExprKind::Closure(closure) => {
                 (&closure.params, &closure.return_type, &closure.doc, false)
             }
             ExprKind::ArrowFn(arrow) => (&arrow.params, &arrow.return_type, &arrow.doc, true),
+            ExprKind::Const(_) | ExprKind::ClassConst(..) | ExprKind::Dim(..) => {
+                return self.constant_callback(expr);
+            }
             _ => return self.callback_value_in(expr, &[], &[]),
         };
         let result = self.direct_closure_result(expr, params);
@@ -3207,6 +4019,12 @@ impl Walker<'_> {
                 doc: clean_doc(doc.as_deref()),
                 return_type: return_type.as_ref().map(render_type),
                 arrow,
+                source: self.path.map(|path| {
+                    Arc::clone(
+                        self.closure_source
+                            .get_or_init(|| Arc::new(path.to_owned())),
+                    )
+                }),
                 defaults: params
                     .iter()
                     .enumerate()
@@ -3217,6 +4035,25 @@ impl Walker<'_> {
             }),
             result,
         }))
+    }
+
+    fn known_closure_value(&self, receiver: &Expr) -> Option<Arc<types::CallbackResult>> {
+        use types::CallbackResult;
+
+        let receiver = unwrapped_expression(receiver);
+        if matches!(receiver.kind, ExprKind::Array(..)) {
+            return None;
+        }
+        let value = self.returned_callable(receiver)?;
+        let mut all_closures = true;
+        value.visit_call_targets(&mut |branch| {
+            all_closures &= branch.is_first_class_callable()
+                || matches!(branch, CallbackResult::ClosureCallable { .. });
+        });
+        (all_closures
+            || types::class_of(&self.value_type(receiver))
+                .is_some_and(|class| class.eq_ignore_ascii_case("Closure")))
+        .then_some(value)
     }
 
     fn direct_closure_result(
@@ -3291,28 +4128,28 @@ impl Walker<'_> {
         Some(Arc::new(result))
     }
 
-    fn callable_choices<'b>(
-        &self,
-        branches: impl IntoIterator<Item = &'b Expr>,
-    ) -> Option<Arc<types::CallbackResult>> {
-        types::CallbackResult::combine_call_targets(
-            branches.into_iter().map(|branch| self.call_target(branch)),
-        )
-    }
-
     fn call_target(&self, callee: &Expr) -> Option<Arc<types::CallbackResult>> {
         use types::CallbackResult;
 
-        if let Some(callback) = self.callback_value(callee)
-            && callback.is_call_target()
+        let expression = unwrapped_expression(callee);
+        let callback = match &expression.kind {
+            ExprKind::Var(name) => self.callable_at(
+                String::from_utf8_lossy(name).as_ref(),
+                expression.span.start,
+            ),
+            _ => self.callback_value(callee),
+        };
+        if callback
+            .as_ref()
+            .is_some_and(|target| target.is_call_target())
         {
-            return Some(callback);
+            return callback;
         }
         // Resolve literal names and object receivers at the call, before
         // evaluating its arguments. Whether an object actually defines
         // __invoke is checked against the workspace by the consumers.
         let ty = self.value_type(callee);
-        let mut targets = ty
+        let targets = ty
             .alternatives()
             .iter()
             .map(|alternative| {
@@ -3320,35 +4157,35 @@ impl Walker<'_> {
                     return Some(CallbackResult::DocumentedCallable(Arc::clone(alias)));
                 }
                 if let TypeRef::StringLiteral(name) = alternative {
-                    if let Some((class, method)) = name.split_once("::") {
-                        return Some(CallbackResult::MethodCallable {
-                            receiver: TypeRef::Class(literal_symbol_name(class)?.to_owned()),
-                            name: literal_identifier(method).then(|| method.to_owned())?,
-                            method_static: true,
-                            first_class: false,
-                            method_scope: None,
-                            late_static: false,
-                        });
-                    }
-                    return Some(CallbackResult::FunctionCallable {
-                        candidates: vec![literal_symbol_name(name)?.to_owned()],
-                        first_class: false,
-                    });
+                    return literal_named_callable(name);
                 }
-                let class = types::class_of(alternative)?;
-                if class.eq_ignore_ascii_case("Closure") {
-                    return None;
-                }
-                Some(CallbackResult::MethodCallable {
-                    receiver: alternative.clone(),
-                    name: "__invoke".to_owned(),
-                    method_static: false,
-                    first_class: false,
-                    method_scope: None,
-                    late_static: false,
-                })
+                super::callables::invokable_target(alternative)
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>();
+        let Some(mut targets) = targets else {
+            let candidate = callback.or_else(|| match &expression.kind {
+                ExprKind::Call(inner, Some(_))
+                    if matches!(
+                        unwrapped_expression(inner).kind,
+                        ExprKind::Name(_) | ExprKind::Var(_)
+                    ) =>
+                {
+                    self.returned_callable(expression)
+                }
+                ExprKind::MethodCall(_, _, Some(_)) | ExprKind::StaticCall(_, _, Some(_)) => {
+                    self.returned_callable(expression)
+                }
+                _ => None,
+            });
+            return candidate
+                .filter(|target| target.contains_deferred_result())
+                .or_else(|| {
+                    ty.alternatives()
+                        .iter()
+                        .any(types::has_object_before_call)
+                        .then(|| Arc::new(CallbackResult::InvokableAfterCall(Arc::new(ty))))
+                });
+        };
         let target = if targets.len() == 1 {
             targets.pop()?
         } else {
@@ -3426,15 +4263,16 @@ impl Walker<'_> {
                         _ => CallbackResult::Branches(returns.into()),
                     }
                 }
-                ExprKind::Call(callee, None) => {
-                    let ExprKind::Name(name) = &callee.kind else {
-                        return None;
-                    };
-                    CallbackResult::FunctionCallable {
+                ExprKind::Call(callee, None) => match &callee.kind {
+                    ExprKind::Name(name) => CallbackResult::FunctionCallable {
                         candidates: self.contexts[self.ctx].function_candidates(name),
                         first_class: true,
-                    }
-                }
+                    },
+                    _ => CallbackResult::CallableCapture {
+                        target: self.call_target(callee)?,
+                        scope: self.class.clone(),
+                    },
+                },
                 ExprKind::MethodCall(receiver, MemberName::Ident(name), None) => {
                     if !(outer_params.is_empty() && outer_locals.is_empty())
                         && let Some(receiver) =
@@ -3465,55 +4303,25 @@ impl Walker<'_> {
                         late_static: late_static_receiver(receiver),
                     }
                 }
-                ExprKind::Str(bytes) => {
-                    let name = std::str::from_utf8(bytes).ok()?;
-                    if let Some((class, method)) = name.split_once("::") {
-                        CallbackResult::MethodCallable {
-                            receiver: TypeRef::Class(literal_symbol_name(class)?.to_owned()),
-                            name: literal_identifier(method).then(|| method.to_owned())?,
-                            method_static: true,
-                            first_class: false,
-                            method_scope: None,
-                            late_static: false,
-                        }
-                    } else {
-                        CallbackResult::FunctionCallable {
-                            candidates: vec![literal_symbol_name(name)?.to_owned()],
-                            first_class: false,
-                        }
-                    }
-                }
+                ExprKind::Str(bytes) => literal_named_callable(std::str::from_utf8(bytes).ok()?)?,
                 ExprKind::Array(_, items) => {
-                    let [Some(receiver), Some(method)] = items.as_slice() else {
-                        return None;
-                    };
-                    if [receiver, method]
-                        .into_iter()
-                        .enumerate()
-                        .any(|(index, item)| {
-                            item.by_ref || item.unpack || item.key.as_ref().is_some_and(|key| {
-                            !matches!(key.kind, ExprKind::Int(value) if value == index as i64)
-                        })
-                        })
-                    {
-                        return None;
-                    }
-                    let ExprKind::Str(method) = &method.value.kind else {
+                    let (receiver, method) = callable_array_items(items)?;
+                    let ExprKind::Str(method) = &method.kind else {
                         return None;
                     };
                     let method = std::str::from_utf8(method).ok()?;
                     if !literal_identifier(method) {
                         return None;
                     }
-                    let (receiver, is_static) = match &receiver.value.kind {
+                    let (receiver, is_static) = match &receiver.kind {
                         ExprKind::Str(class) => {
                             let class = literal_symbol_name(std::str::from_utf8(class).ok()?)?;
                             (TypeRef::Class(class.to_owned()), true)
                         }
                         _ => {
                             let is_static =
-                                matches!(self.value_type(&receiver.value), TypeRef::ClassString(_));
-                            (self.static_receiver_type(&receiver.value), is_static)
+                                matches!(self.value_type(receiver), TypeRef::ClassString(_));
+                            (self.static_receiver_type(receiver), is_static)
                         }
                     };
                     CallbackResult::MethodCallable {
@@ -3525,7 +4333,14 @@ impl Walker<'_> {
                         late_static: false,
                     }
                 }
-                ExprKind::Var(name) => return self.callable_at(name, expr.span.start),
+                ExprKind::Var(name) => {
+                    return self
+                        .callable_at(&String::from_utf8_lossy(name), expr.span.start)
+                        .filter(|value| {
+                            value.is_call_target() || matches!(value.as_ref(),
+                                CallbackResult::FactoryCall(call) if call.has_closure_conversion_target())
+                        });
+                }
                 ExprKind::Parenthesized(inner) => {
                     return self.callback_value_in(inner, outer_params, outer_locals);
                 }
@@ -4459,10 +5274,11 @@ impl Walker<'_> {
         params: &[Param],
         locals: &[(&[u8], types::CallbackResult)],
     ) -> types::CallbackArguments {
+        let unpack = args.iter().position(|arg| arg.unpack);
+        let prefix = &args[..unpack.unwrap_or(args.len())];
         types::CallbackArguments {
-            values: args
+            values: prefix
                 .iter()
-                .take_while(|arg| !arg.unpack)
                 .map(|arg| {
                     let value = self
                         .callback_expression(&arg.value, params, locals)
@@ -4470,19 +5286,38 @@ impl Walker<'_> {
                     (arg.name.as_deref().map(bytes_str), value)
                 })
                 .collect(),
-            callbacks: args
+            callbacks: prefix
                 .iter()
-                .take_while(|arg| !arg.unpack)
                 .enumerate()
                 .filter_map(|(position, arg)| {
                     let result = self.callback_value_in(&arg.value, params, locals)?;
                     Some(types::CallbackReturn { position, result })
                 })
                 .collect(),
-            strings: metadata::call_strings(args),
-            has_unpack: args.iter().any(|arg| arg.unpack),
+            strings: self.call_strings(args),
+            has_unpack: unpack.is_some(),
             method_static: false,
         }
+    }
+
+    fn shared_string(&self, text: &str) -> Arc<str> {
+        Arc::clone(
+            self.shared_strings
+                .borrow_mut()
+                .get_or_insert_with(text, super::index_strings::intern),
+        )
+    }
+
+    fn call_strings(&self, args: &[Arg]) -> metadata::ArgumentStrings {
+        metadata::argument_strings(
+            args.iter()
+                .take_while(|arg| !arg.unpack)
+                .enumerate()
+                .filter_map(|(position, arg)| {
+                    let text = metadata::literal_text(&arg.value)?;
+                    Some((position, self.shared_string(text)))
+                }),
+        )
     }
 
     fn call_args(&self, args: &[Arg]) -> Vec<CallArg> {
@@ -4494,6 +5329,11 @@ impl Walker<'_> {
                 span: arg.span,
                 unpack: arg.unpack,
                 literal_unpack: arg.unpack && matches!(arg.value.kind, ExprKind::Array(..)),
+                named_unpack: if arg.unpack {
+                    self.named_unpack(&arg.value)
+                } else {
+                    None
+                },
                 var: match &arg.value.kind {
                     ExprKind::Var(name) => Some(bytes_str(name)),
                     _ => None,
@@ -4502,6 +5342,87 @@ impl Walker<'_> {
                 numeric_string: numeric_string_literal(&arg.value),
             })
             .collect()
+    }
+
+    fn named_unpack(&self, operand: &Expr) -> Option<NamedUnpack> {
+        let operand = unwrapped_expression(operand);
+        if let ExprKind::Call(callee, Some(args)) = &operand.kind
+            && args.is_empty()
+            && let ExprKind::Name(name) = &callee.kind
+            && name.kind == php_ast::NameKind::FullyQualified
+            && name.text.eq_ignore_ascii_case(b"func_get_args")
+        {
+            // This native function packs values even when the original call
+            // supplied them by name.
+            return None;
+        }
+        if let Some(fields) =
+            literal_unpack_fields(operand, self.catalog.version().minor(), &mut 128)
+        {
+            let named_order = fields
+                .iter()
+                .skip_while(|(key, _)| constant_values::integer_key(key).is_some())
+                .all(|(key, _)| constant_values::integer_key(key).is_none());
+            let keys: Box<[_]> = fields
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| constant_values::integer_key(key).is_none())
+                .collect();
+            if !keys.is_empty() && named_order && self.catalog.version().minor() >= (8, 0) {
+                let mut labels = Vec::new();
+                if self
+                    .collect_unpack_labels(operand, &mut labels, &mut 128)
+                    .is_some()
+                    && labels
+                        .iter()
+                        .filter(|label| !label.repeated)
+                        .map(|label| &label.name)
+                        .eq(keys.iter())
+                {
+                    return Some(NamedUnpack::Literal(labels.into_boxed_slice()));
+                }
+            }
+            return (!keys.is_empty()).then_some(NamedUnpack::Keys(keys));
+        }
+        Some(
+            self.constant_expression(operand, &mut 128, false)
+                .map_or(NamedUnpack::Unknown, |expression| {
+                    NamedUnpack::Constant(Arc::new(expression))
+                }),
+        )
+    }
+
+    fn collect_unpack_labels(
+        &self,
+        operand: &Expr,
+        labels: &mut Vec<super::index::NamedLabel>,
+        budget: &mut usize,
+    ) -> Option<()> {
+        let ExprKind::Array(_, items) = &unwrapped_expression(operand).kind else {
+            // Editing a shared array (including one assigned inside the
+            // unpack expression) can affect more than this invocation.
+            return None;
+        };
+        *budget = budget.checked_sub(items.len() + 1)?;
+        for item in items {
+            let item = item.as_ref()?;
+            if item.unpack {
+                self.collect_unpack_labels(&item.value, labels, budget)?;
+            } else if let Some(key) = item.key.as_ref().map(unwrapped_expression)
+                && let ExprKind::Str(bytes) = &key.kind
+            {
+                let name = std::str::from_utf8(bytes).ok()?;
+                if constant_values::integer_key(name).is_some() {
+                    continue;
+                }
+                // Renaming just the winning key would expose an overwritten
+                // key as another named argument.
+                let mut label = self.quoted_argument_label(key.span, name)?;
+                label.repeated = labels.iter().any(|label| label.name == name);
+                labels.push(label);
+            }
+        }
+        Some(())
     }
 
     /// Preserve the incoming argument until the live index can confirm that
@@ -4516,10 +5437,14 @@ impl Walker<'_> {
             CallTarget::Function(name) => {
                 let candidates = self.contexts[call.ctx as usize].function_candidates(name);
                 if let [candidate] = candidates.as_slice()
-                    && (builtins::function(candidate).is_some()
+                    && (self
+                        .catalog
+                        .function(candidate)
+                        .is_some_and(|function| !function.params.iter().any(|param| param.by_ref))
                         || self.decls.iter().any(|decl| {
                             decl.kind == DeclKind::Function
                                 && decl.fqn.eq_ignore_ascii_case(candidate)
+                                && !decl.params.iter().any(|param| param.by_ref)
                                 && !decl
                                     .doc
                                     .as_deref()
@@ -4573,13 +5498,66 @@ impl Walker<'_> {
         }
     }
 
+    fn immediate_factory_reference(&self, callee: &Expr) -> Option<u32> {
+        self.factory_reference(callee, self.calls.last().map_or(&[], std::slice::from_ref))
+    }
+
+    fn factory_reference(&self, callee: &Expr, calls: &[CallSite]) -> Option<u32> {
+        let ExprKind::Call(name, Some(_)) = &unwrapped_expression(callee).kind else {
+            return None;
+        };
+        let ExprKind::Name(name) = &name.kind else {
+            return None;
+        };
+        let call = calls.iter().rev().find(|call| {
+            call.span == name.span && matches!(call.target, CallTarget::Function(_))
+        })?;
+        Some(call.reference?.get() - 1)
+    }
+
     fn record_function_call(
         &mut self,
         target: CallTarget,
         span: Span,
         args: &Option<Vec<Arg>>,
         reference: Option<std::num::NonZeroU32>,
+        indirect_callee: Option<Box<types::IndirectCallee>>,
+        first_argument_call: usize,
     ) {
+        let written_args = args.as_deref().unwrap_or_default();
+        let forwarded =
+            self.forwarded_named_calls(&target, written_args, Some(first_argument_call));
+        if let CallTarget::Function(name) = &target {
+            if let (Some(reference), [argument]) = (reference, written_args)
+                && !argument.unpack
+                && matches!(
+                    unwrapped_expression(&argument.value).kind,
+                    ExprKind::Array(..)
+                )
+            {
+                self.array_call_inputs.push((
+                    reference.get() - 1,
+                    super::index::ArrayCallInput::Literal(super::index::ArrayArgument {
+                        name: argument
+                            .name
+                            .as_deref()
+                            .map(bytes_str)
+                            .map(String::into_boxed_str),
+                        keys: self.named_unpack(&argument.value),
+                    }),
+                ));
+            }
+            let may_pass_array =
+                written_args.len() >= 2 || written_args.iter().any(|argument| argument.unpack);
+            if (!self.opaque_array_invocation && may_pass_array
+                || !self.indirect_factory_invocation && !written_args.is_empty())
+                && self.has_unknown_builtin_callback(name, written_args)
+            {
+                self.opaque_array_invocation |= may_pass_array;
+                self.indirect_factory_invocation |= forwarded.factory.is_none();
+            }
+        }
+        self.factory_invocations.extend(forwarded.factory);
         self.calls.push(CallSite {
             reference,
             continues_nullsafe: false,
@@ -4588,8 +5566,10 @@ impl Walker<'_> {
             enclosing: self.function,
             scope: self.scope,
             args: self.call_args(args.as_deref().unwrap_or_default()),
-            argument_strings: args.as_deref().and_then(metadata::call_strings),
+            argument_strings: self.call_strings(args.as_deref().unwrap_or_default()),
             receiver_type: TypeRef::Unknown,
+            indirect_callee,
+            forwarded: forwarded.calls,
             is_nullsafe: false,
             callback_returns: args
                 .as_deref()
@@ -4597,6 +5577,68 @@ impl Walker<'_> {
             enclosing_class: self.class.clone(),
             ctx: self.ctx as u32,
         });
+    }
+
+    fn record_callable_use(&mut self, target: &types::CallbackResult) -> bool {
+        use types::CallbackResult;
+        let mut known = true;
+        target.visit_call_targets(&mut |branch| match branch {
+            CallbackResult::FunctionCallable { candidates, .. } => self
+                .callable_string_hashes
+                .extend(candidates.iter().map(|name| callable_name_hash(name))),
+            CallbackResult::MethodCallable { name, .. } => {
+                self.indirect_factory_invocation |= reflection_invocation(name);
+            }
+            CallbackResult::ClosureCallable { .. } => {}
+            _ => known = false,
+        });
+        known
+    }
+
+    fn has_unknown_builtin_callback(&mut self, name: &Name, arguments: &[Arg]) -> bool {
+        let Some(builtin) = self.contexts[self.ctx].possible_builtin_function(name, self.catalog)
+        else {
+            return false;
+        };
+        if builtin
+            .name
+            .eq_ignore_ascii_case("preg_replace_callback_array")
+        {
+            return true;
+        }
+        for (slot, parameter) in builtin.params.iter().enumerate() {
+            if !parameter
+                .ty
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .any(|ty| ty == "callable")
+            {
+                continue;
+            }
+            // Builtins such as array_map can invoke a wrapper without
+            // any syntactic reference to the function they select.
+            let callback = arguments
+                .iter()
+                .find(|argument| argument.name.as_deref() == Some(parameter.name.as_bytes()))
+                .or_else(|| {
+                    arguments
+                        .get(slot)
+                        .filter(|argument| argument.name.is_none())
+                });
+            if arguments.iter().any(|argument| argument.unpack)
+                || callback.is_some_and(|callback| {
+                    !matches!(
+                        constant_literal(&callback.value),
+                        Some(types::ConstantLiteral::Null)
+                    ) && !self
+                        .call_target(&callback.value)
+                        .as_deref()
+                        .is_some_and(|target| self.record_callable_use(target))
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn record_member_access(
@@ -4612,11 +5654,11 @@ impl Walker<'_> {
         let continues_nullsafe = continues_nullsafe_chain(receiver_expr, &receiver_type);
         let (name, span) = match member {
             MemberName::Ident(name) => (
-                bytes_str(name),
+                String::from_utf8_lossy(name),
                 self.member_span(receiver_expr.span.end, name),
             ),
             MemberName::Expr(expr) => {
-                let mut name = String::new();
+                let mut name = "";
                 let mut span = expr.span;
                 if kind == MemberKind::Property
                     && !is_static
@@ -4629,12 +5671,12 @@ impl Walker<'_> {
                         && raw.as_bytes().first() == raw.as_bytes().last()
                         && raw.get(1..raw.len().saturating_sub(1)) == Some(value)
                     {
-                        name = value.to_owned();
+                        name = value;
                         span.start += 1;
                         span.end -= 1;
                     }
                 }
-                (name, span)
+                (std::borrow::Cow::Borrowed(name), span)
             }
         };
         if let MemberName::Expr(expr) = member {
@@ -4642,7 +5684,7 @@ impl Walker<'_> {
         }
         let receiver =
             if kind == MemberKind::Property && is_static && receiver_type != TypeRef::Unknown {
-                Receiver::Value(Arc::new(receiver_type.clone()))
+                Receiver::value(receiver_type.clone())
             } else {
                 let known = (matches!(kind, MemberKind::Method | MemberKind::Property)
                     || is_static)
@@ -4674,27 +5716,58 @@ impl Walker<'_> {
             } else {
                 self.scopes[self.scope].object_binding
             },
-            name: name.clone(),
+            name: self.shared_string(&name),
             span,
             receiver: receiver.clone(),
             enclosing_class: self.class.clone(),
             ctx: self.ctx as u32,
         });
         if kind == MemberKind::Method && args.is_some() {
+            let reflection = reflection_invocation(&name);
+            let indirect_method =
+                !is_static && (reflection || name.eq_ignore_ascii_case("__invoke"));
+            // ReflectionFunction::invoke can also run through parent::invoke
+            // in a subclass with a bound instance.
+            self.indirect_factory_invocation |= name.is_empty() || indirect_method || reflection;
+            let target = if !is_static
+                && name.eq_ignore_ascii_case("__invoke")
+                && let Some(closure) = self.known_closure_value(receiver_expr)
+            {
+                CallTarget::Callable(Arc::new(types::CallbackResult::ClosureInvokePair(closure)))
+            } else {
+                CallTarget::Method {
+                    receiver,
+                    name: name.into_owned(),
+                    is_static,
+                }
+            };
+            if !self.opaque_array_invocation
+                && indirect_method
+                && args
+                    .iter()
+                    .flatten()
+                    .any(|arg| arg.unpack || may_carry_array(&arg.value))
+                && !matches!(&target, CallTarget::Callable(target) if self.record_callable_use(target))
+            {
+                // Reflection and callable objects may invoke a function
+                // without an ordinary function reference at the call site.
+                self.opaque_array_invocation = true;
+            }
+            let forwarded = self
+                .forwarded_named_calls(&target, args.as_deref().unwrap_or_default(), None)
+                .calls;
             self.calls.push(CallSite {
                 reference: std::num::NonZeroU32::new(self.member_refs.len() as u32),
                 continues_nullsafe,
-                target: CallTarget::Method {
-                    receiver,
-                    name,
-                    is_static,
-                },
+                target,
                 span,
                 enclosing: self.function,
                 scope: self.scope,
                 args: self.call_args(args.as_deref().unwrap_or_default()),
-                argument_strings: args.as_deref().and_then(metadata::call_strings),
+                argument_strings: self.call_strings(args.as_deref().unwrap_or_default()),
                 receiver_type,
+                indirect_callee: None,
+                forwarded,
                 is_nullsafe: access == PropertyAccess::Nullsafe,
                 callback_returns: args
                     .as_deref()
@@ -4803,7 +5876,7 @@ impl Walker<'_> {
             self.decls.len(),
             self.heritage.len(),
             self.assignments.len(),
-            self.callable_returns.len(),
+            self.callable_updates,
             self.binding_changes,
             self.asserted_reads.len(),
         ];
@@ -4835,8 +5908,10 @@ impl Walker<'_> {
         match &expr.kind {
             ExprKind::Int(value) => TypeRef::IntegerArgument(*value),
             ExprKind::Float(_) => scalar("float"),
-            ExprKind::Str(_) => metadata::literal_string(expr)
-                .map_or_else(|| scalar("string"), TypeRef::StringLiteral),
+            ExprKind::Str(_) => metadata::literal_text(expr).map_or_else(
+                || scalar("string"),
+                |text| TypeRef::StringLiteral(self.shared_string(text)),
+            ),
             ExprKind::Encaps(_) | ExprKind::ShellExec(_) => scalar("string"),
             ExprKind::Magic(php_ast::MagicConst::Line) => scalar("int"),
             ExprKind::Magic(_) => scalar("string"),
@@ -4855,7 +5930,15 @@ impl Walker<'_> {
             ExprKind::Array(_, items) => array_fields(items, |item| self.value_type(item))
                 .map_or_else(
                     || scalar("array"),
-                    |fields| TypeRef::ArrayShape(fields, false),
+                    |fields| {
+                        TypeRef::ArrayShape(
+                            fields
+                                .into_iter()
+                                .map(|(key, ty)| types::ArrayShapeField::required(key, ty))
+                                .collect(),
+                            false,
+                        )
+                    },
                 ),
             ExprKind::Const(name) => match name_text(name).to_ascii_lowercase().as_str() {
                 "true" => scalar("true"),
@@ -4935,6 +6018,11 @@ impl Walker<'_> {
                             }
                         }
                         types::CallbackResult::Branches(_)
+                        | types::CallbackResult::FactoryCall(_)
+                        | types::CallbackResult::ClosureInvokePair(_)
+                        | types::CallbackResult::CallableCapture { .. }
+                        | types::CallbackResult::InvokableAfterCall(_)
+                        | types::CallbackResult::ConstantCallable(_)
                         | types::CallbackResult::DocumentedCallable(_) => {
                             let arguments = self.deferred_arguments(args, false);
                             let closure_arguments = (arguments.has_unpack
@@ -5214,10 +6302,10 @@ impl Walker<'_> {
                 })
             }));
         }
+        let unpack = args.iter().position(|arg| arg.unpack);
         Arc::new(types::CallArguments {
-            values: args
+            values: args[..unpack.unwrap_or(args.len())]
                 .iter()
-                .take_while(|arg| !arg.unpack)
                 .map(|arg| {
                     (
                         arg.name.as_deref().map(bytes_str),
@@ -5226,8 +6314,8 @@ impl Walker<'_> {
                 })
                 .collect(),
             callbacks: self.callback_returns(args),
-            strings: metadata::call_strings(args),
-            has_unpack: args.iter().any(|arg| arg.unpack),
+            strings: self.call_strings(args),
+            has_unpack: unpack.is_some(),
             method_static,
         })
     }
@@ -5249,7 +6337,7 @@ impl Walker<'_> {
                         return declared;
                     }
                 }
-            } else if let Some(function) = builtins::function(candidate) {
+            } else if let Some(function) = self.catalog.function(candidate) {
                 let declared = function.return_type.map_or(TypeRef::Unknown, |text| {
                     call_return_type(text, &NsContext::new(String::new()), None, None)
                 });
@@ -5264,35 +6352,118 @@ impl Walker<'_> {
         }))
     }
 
+    fn record_callable(
+        &mut self,
+        name: &str,
+        at: u32,
+        callback: Option<Arc<types::CallbackResult>>,
+    ) {
+        // The walker can record a write at the end of an enclosing
+        // assignment before it visits and records the inner assignment.
+        let writes_from = if self.last_write_at <= at {
+            self.vars.len()
+        } else {
+            0
+        };
+        let assignment = CallableAssign {
+            scope: self.scope,
+            at,
+            writes_from,
+            calls_from: self.calls.len(),
+            callback,
+        };
+        if let Some(history) = self.callable_returns.get_mut(name) {
+            history.push(assignment);
+        } else if assignment.callback.is_some() {
+            self.callable_returns
+                .insert(name.to_owned(), SmallVec::from_buf([assignment]));
+        } else {
+            return;
+        }
+        self.callable_updates += 1;
+    }
+
     /// The callable captured by the last local assignment, provided no
     /// subsequent write replaced its value before this read.
-    fn callable_at(&self, name: &[u8], at: u32) -> Option<Arc<types::CallbackResult>> {
-        let name = bytes_str(name);
-        let binding = binding_scope(&self.scopes, self.scope, &name);
-        let assignment = self.callable_returns.iter().rev().find(|assign| {
-            assign.name == name
-                && assign.at <= at
-                && binding_scope(&self.scopes, assign.scope, &name) == binding
+    fn callable_at(&self, name: &str, at: u32) -> Option<Arc<types::CallbackResult>> {
+        let history = self.callable_returns.get(name)?;
+        let binding = binding_scope(&self.scopes, self.scope, name);
+        let assignment = history.iter().rev().find(|assign| {
+            assign.at <= at && binding_scope(&self.scopes, assign.scope, name) == binding
         })?;
-        if self.vars.iter().rev().any(|var| {
+        let callback = assignment.callback.as_ref()?;
+        let overwritten = self.vars[assignment.writes_from..].iter().rev().any(|var| {
             var.write
-                && var.name == name
                 && var.at > assignment.at
                 && var.at <= at
-                && binding_scope(&self.scopes, var.scope, &name) == binding
-        }) {
-            return None;
+                && var.name == name
+                && binding_scope(&self.scopes, var.scope, name) == binding
+        });
+        let verify_identity =
+            callback.needs_call_resolution() || forwarding::may_capture_forwarder(callback);
+        if overwritten || (verify_identity && self.callback_may_have_changed(assignment, name, at))
+        {
+            let mut was_pair = false;
+            callback.visit_call_targets(&mut |branch| {
+                was_pair |= matches!(branch, types::CallbackResult::ClosureInvokePair(_));
+            });
+            // A write can retarget an array callable without changing its shape.
+            // Keep the unresolved pair in forwarded-argument safety checks.
+            return was_pair.then(|| {
+                Arc::new(types::CallbackResult::ClosureInvokePair(Arc::new(
+                    types::CallbackResult::Type(TypeRef::Unknown),
+                )))
+            });
         }
-        assignment.callback.clone()
+        Some(Arc::clone(callback))
+    }
+
+    fn callback_may_have_changed(&self, assignment: &CallableAssign, name: &str, at: u32) -> bool {
+        if self.scopes[self.scope].dynamic_locals
+            || self.scopes_with_references.contains(&self.scope)
+        {
+            return true;
+        }
+        let reads: SmallVec<[Span; 4]> = self.vars[assignment.writes_from..]
+            .iter()
+            .filter(|var| {
+                !var.write && var.span.start < at && var.scope == self.scope && var.name == name
+            })
+            .map(|var| var.span)
+            .collect();
+        let parse_str_can_write = self.catalog.version().minor() < (8, 0);
+        self.calls[assignment.calls_from..]
+            .iter()
+            .filter(|call| call.scope == self.scope && call.span.start < at)
+            .any(|call| {
+                if let CallTarget::Function(function) = &call.target {
+                    let context = &self.contexts[call.ctx as usize];
+                    if context.may_call_global_function(function, "extract")
+                        || (parse_str_can_write
+                            && context.may_call_global_function(function, "parse_str"))
+                    {
+                        return true;
+                    }
+                }
+                // A call can bind an argument by reference, including a
+                // dimension of a local array.
+                !reads.is_empty()
+                    && call.args.iter().any(|arg| {
+                        arg.span.start < at
+                            && reads.iter().any(|span| {
+                                arg.span.start <= span.start && span.end <= arg.span.end
+                            })
+                    })
+            })
     }
 
     /// The type of `$name` as visible at `at`: the last assignment written
     /// before it in the variable's binding scope.
     fn var_type(&self, name: &[u8], at: u32) -> TypeRef {
-        let name = bytes_str(name);
+        let name = String::from_utf8_lossy(name);
         let binding = binding_scope(&self.scopes, self.scope, &name);
         let visible = |assign: &&ValueAssign| {
-            assign.var == name
+            assign.var == name.as_ref()
                 && assign.at <= at
                 && binding_scope(&self.scopes, assign.scope, &name) == binding
         };
@@ -5405,6 +6576,8 @@ impl Walker<'_> {
             args: call_args,
             argument_strings: None,
             receiver_type: TypeRef::Unknown,
+            indirect_callee: None,
+            forwarded: Box::default(),
             is_nullsafe: false,
             callback_returns: self.callback_returns(args),
             enclosing_class: self.class.clone(),
@@ -5465,7 +6638,9 @@ impl Walker<'_> {
                 // receiver, including a subclass that inherits the method.
                 return call_return_type(text, ctx, Some(class), parent.as_deref());
             }
-            if let Some(text) = builtins::class(&container)
+            if let Some(text) = self
+                .catalog
+                .class(&container)
                 .and_then(|builtin| builtins::member(builtin, builtins::MemberKind::Method, &name))
                 .and_then(|member| member.return_type)
             {
@@ -5549,7 +6724,7 @@ impl Walker<'_> {
                     result.push(edge.parent.clone());
                 }
             }
-            if let Some(builtin) = builtins::class(&current) {
+            if let Some(builtin) = self.catalog.class(&current) {
                 for parent in builtin.extends.iter().chain(builtin.implements.iter()) {
                     let parent = (*parent).to_owned();
                     if !result.contains(&parent) {
@@ -5568,8 +6743,8 @@ impl Walker<'_> {
         match receiver {
             Receiver::This | Receiver::SelfType => self.class.as_deref().map(str::to_owned),
             Receiver::Parent => self.parent_of(self.class.as_deref()?),
-            Receiver::Class(class) | Receiver::New(class) => Some(class.clone()),
-            Receiver::Value(ty) => types::class_of(ty),
+            Receiver::Class(class) | Receiver::New(class) => Some(class.to_string()),
+            Receiver::Value(ty) => types::class_of(&ty.as_type()),
             Receiver::Unknown => None,
         }
     }
@@ -5590,7 +6765,8 @@ impl Walker<'_> {
             .find(|edge| edge.child == child && edge.kind == HeritageKind::Extends)
             .map(|edge| edge.parent.clone())
             .or_else(|| {
-                builtins::class(class)
+                self.catalog
+                    .class(class)
                     .and_then(|builtin| builtin.extends.first().map(|parent| (*parent).to_owned()))
             })
     }
@@ -5611,20 +6787,18 @@ impl Walker<'_> {
             | ExprKind::NullsafeProp(..)
             | ExprKind::StaticProp(..) => {
                 match known.cloned().unwrap_or_else(|| self.value_type(expr)) {
-                    TypeRef::Class(class) => Receiver::Class(class),
+                    TypeRef::Class(class) => Receiver::Class(self.shared_string(&class)),
                     TypeRef::Unknown | TypeRef::Scalar(_) => Receiver::Unknown,
-                    ty => Receiver::Value(Arc::new(ty)),
+                    ty => Receiver::value(ty),
                 }
             }
-            ExprKind::Name(name) => match name_text(name).to_lowercase().as_str() {
-                "self" | "static" => Receiver::SelfType,
-                "parent" => Receiver::Parent,
-                _ => Receiver::Class(self.contexts[self.ctx].class_name(name)),
-            },
+            ExprKind::Name(name) => self.class_receiver(name),
             ExprKind::New(class, _) => match &class.kind {
                 ExprKind::Name(name) => self
                     .local_receiver_class(&self.class_receiver(name))
-                    .map_or(Receiver::Unknown, Receiver::New),
+                    .map_or(Receiver::Unknown, |name| {
+                        Receiver::New(self.shared_string(&name))
+                    }),
                 _ => {
                     let ty = known
                         .cloned()
@@ -5632,13 +6806,15 @@ impl Walker<'_> {
                     if ty == TypeRef::Unknown {
                         Receiver::Unknown
                     } else {
-                        Receiver::Value(Arc::new(ty))
+                        Receiver::value(ty)
                     }
                 }
             },
             ExprKind::NewAnon(decl, _) => self
                 .anonymous_class_id(decl)
-                .map_or(Receiver::Unknown, Receiver::New),
+                .map_or(Receiver::Unknown, |name| {
+                    Receiver::New(self.shared_string(&name))
+                }),
             _ => Receiver::Unknown,
         }
     }
@@ -5647,7 +6823,7 @@ impl Walker<'_> {
         match name_text(name).to_lowercase().as_str() {
             "self" | "static" => Receiver::SelfType,
             "parent" => Receiver::Parent,
-            _ => Receiver::Class(self.contexts[self.ctx].class_name(name)),
+            _ => Receiver::Class(self.shared_string(&self.contexts[self.ctx].class_name(name))),
         }
     }
 
@@ -5656,9 +6832,129 @@ impl Walker<'_> {
             kind: RefKind::Class,
             is_import: false,
             call_form: CallForm::Other,
-            name: name.clone(),
+            name: self.reference_name(name),
             ctx: self.ctx as u32,
         });
+    }
+
+    fn reference_name(&self, name: &Name) -> Name<ReferenceText> {
+        Name {
+            kind: name.kind,
+            text: self.reference_text(&name.text),
+            span: name.span,
+        }
+    }
+
+    fn reference_text(&self, bytes: &[u8]) -> ReferenceText {
+        ReferenceText::new(bytes, |text| self.shared_string(text))
+    }
+
+    fn record_constant(&mut self, expression: &Expr) {
+        let ordinal = self.decls.len();
+        if let Some(literal) = indexed_constant_literal(expression) {
+            self.literal_constants.push((ordinal, literal));
+        } else if let Some(value) = self.constant_expression(expression, &mut 256, true) {
+            self.constant_values.push((ordinal, value));
+        }
+    }
+
+    fn constant_expression(
+        &self,
+        expression: &Expr,
+        budget: &mut usize,
+        declaration: bool,
+    ) -> Option<ConstantValue> {
+        indexed_constant_expression(expression, budget, 0, &|leaf| {
+            if matches!(
+                leaf.kind,
+                ExprKind::Call(_, None) | ExprKind::StaticCall(_, _, None) | ExprKind::Closure(_)
+            ) {
+                return self.indexed_callable(leaf, declaration);
+            }
+            Some(match self.constant_leaf_type(leaf) {
+                TypeRef::Constant(reference) => ConstantValue::Reference((*reference).clone()),
+                ty => ConstantValue::Known(ty),
+            })
+        })
+        .filter(|value| *value != ConstantValue::Known(TypeRef::Unknown))
+    }
+
+    fn in_trait(&self) -> bool {
+        self.class.as_deref().is_some_and(|class| {
+            self.decls
+                .iter()
+                .rev()
+                .any(|decl| decl.kind == DeclKind::Trait && decl.fqn == class)
+        })
+    }
+
+    fn constant_leaf_type(&self, leaf: &Expr) -> TypeRef {
+        if matches!(leaf.kind, ExprKind::Magic(php_ast::MagicConst::Namespace)) {
+            return TypeRef::StringLiteral(Arc::from(self.contexts[self.ctx].namespace.as_str()));
+        }
+        if let ExprKind::ClassConst(class, member) = &leaf.kind {
+            let ExprKind::Name(name) = &class.kind else {
+                return TypeRef::Unknown;
+            };
+            let name = name_text(name).to_ascii_lowercase();
+            if name == "static" || matches!(name.as_str(), "self" | "parent") && self.in_trait() {
+                return TypeRef::Unknown;
+            }
+            // Heritage stores case-folded names. Keep the class
+            // bound without inventing the case-sensitive string.
+            if name == "parent"
+                && member_name(member).eq_ignore_ascii_case(b"class")
+                && let TypeRef::ClassString(class) = self.infer_value_type(leaf)
+            {
+                return TypeRef::Generic(
+                    Box::new(TypeRef::Class("class-string".to_owned())),
+                    vec![TypeRef::Class(class)],
+                );
+            }
+        }
+        self.infer_value_type(leaf)
+    }
+
+    fn indexed_callable(&self, leaf: &Expr, declaration: bool) -> Option<ConstantValue> {
+        use constant_values::{IndexedCallable, TraitReceiver};
+
+        let target = self.catalog.version().minor();
+        if declaration && target < (8, 5) {
+            return None;
+        }
+        let trait_receiver = match &leaf.kind {
+            ExprKind::Closure(closure) if closure.is_static && closure.uses.is_empty() => {
+                if self.in_trait() {
+                    return Some(ConstantValue::Known(TypeRef::Class("Closure".into())));
+                }
+                None
+            }
+            ExprKind::Call(callee, None)
+                if target >= (8, 1) && matches!(callee.kind, ExprKind::Name(_)) =>
+            {
+                None
+            }
+            ExprKind::StaticCall(receiver, MemberName::Ident(_), None) if target >= (8, 1) => {
+                let ExprKind::Name(name) = &receiver.kind else {
+                    return None;
+                };
+                let name = name_text(name).to_ascii_lowercase();
+                if name == "static" {
+                    return None;
+                }
+                self.in_trait().then_some(match name.as_str() {
+                    "self" => TraitReceiver::SelfType,
+                    "parent" => TraitReceiver::Parent,
+                    _ => TraitReceiver::Named,
+                })
+            }
+            _ => return None,
+        };
+        Some(ConstantValue::Callable(Arc::new(IndexedCallable {
+            source: Arc::new(self.path?.to_owned()),
+            expression: self.callback_value(leaf)?,
+            trait_receiver,
+        })))
     }
 
     fn record_deprecation(&mut self, ordinal: usize, attrs: &[Attribute]) {
@@ -5768,8 +7064,150 @@ fn namespace_name(name: Option<&Name>) -> String {
         .unwrap_or_default()
 }
 
+fn unwrapped_expression(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
+
+fn reflection_invocation(name: &str) -> bool {
+    name.eq_ignore_ascii_case("invoke") || name.eq_ignore_ascii_case("invokeArgs")
+}
+
+fn static_include_path(expr: &Expr, source: &Path, depth: u8) -> Option<PathBuf> {
+    if depth == 32 {
+        return None;
+    }
+    match &unwrapped_expression(expr).kind {
+        ExprKind::Str(bytes) => {
+            let path = std::str::from_utf8(bytes).ok()?;
+            (!path.contains('\0') && !path.contains("://")).then(|| PathBuf::from(path))
+        }
+        ExprKind::Magic(php_ast::MagicConst::Dir) => Some(source.parent()?.to_owned()),
+        ExprKind::Magic(php_ast::MagicConst::File) => Some(source.to_owned()),
+        ExprKind::Binary(BinOp::Concat, left, right) => {
+            let mut path = static_include_path(left, source, depth + 1)?.into_os_string();
+            path.push(static_include_path(right, source, depth + 1)?);
+            Some(path.into())
+        }
+        _ => None,
+    }
+}
+
+fn has_untracked_call_arguments(args: &Option<Vec<Arg>>) -> bool {
+    let args = args.as_deref().unwrap_or_default();
+    args.iter().enumerate().any(|(position, arg)| {
+        if arg.unpack {
+            return true;
+        }
+        let ExprKind::Var(name) = &unwrapped_expression(&arg.value).kind else {
+            return false;
+        };
+        // CallOutput covers plain, uniquely supplied variables.
+        !matches!(arg.value.kind, ExprKind::Var(_))
+            || args[..position]
+                .iter()
+                .any(|earlier| matches!(&earlier.value.kind, ExprKind::Var(other) if other == name))
+    })
+}
+
+fn direct_factory_call(expr: &Expr) -> Option<Span> {
+    let expr = unwrapped_expression(expr);
+    let callee = match &expr.kind {
+        ExprKind::Call(callee, Some(_))
+        | ExprKind::MethodCall(callee, MemberName::Ident(_), Some(_))
+        | ExprKind::StaticCall(callee, MemberName::Ident(_), Some(_)) => callee,
+        _ => return None,
+    };
+    matches!(
+        unwrapped_expression(callee).kind,
+        ExprKind::Name(_) | ExprKind::Var(_)
+    )
+    .then_some(expr.span)
+}
+
+fn local_factory_call(mut expr: &Expr) -> Option<Span> {
+    let mut selected = None;
+    loop {
+        expr = unwrapped_expression(expr);
+        selected = direct_factory_call(expr).or(selected);
+        // Only carry the incoming array to the first evaluated call. Later
+        // links in the chain may see a write made by that call or its arguments.
+        expr = match &expr.kind {
+            ExprKind::Call(receiver, Some(_))
+            | ExprKind::MethodCall(receiver, _, Some(_))
+            | ExprKind::NullsafeMethodCall(receiver, _, Some(_))
+            | ExprKind::StaticCall(receiver, _, Some(_))
+            | ExprKind::Prop(receiver, _)
+            | ExprKind::NullsafeProp(receiver, _)
+            | ExprKind::Dim(receiver, _) => receiver,
+            _ => return selected,
+        };
+    }
+}
+
+fn factory_read_only(expr: &Expr, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let expr = unwrapped_expression(expr);
+    match &expr.kind {
+        ExprKind::Var(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) => true,
+        ExprKind::Unary(php_ast::UnaryOp::BoolNot, value) => factory_read_only(value, depth + 1),
+        ExprKind::And(left, right)
+        | ExprKind::Or(left, right)
+        | ExprKind::Binary(BinOp::Identical | BinOp::NotIdentical, left, right) => {
+            factory_read_only(left, depth + 1) && factory_read_only(right, depth + 1)
+        }
+        ExprKind::Conditional(condition, yes, no) => {
+            factory_read_only(condition, depth + 1)
+                && yes
+                    .as_deref()
+                    .is_none_or(|yes| factory_read_only(yes, depth + 1))
+                && factory_read_only(no, depth + 1)
+        }
+        ExprKind::Call(callee, None) => matches!(callee.kind, ExprKind::Name(_)),
+        ExprKind::Array(_, items) if items.len() <= 64 => items.iter().all(|item| {
+            item.as_ref().is_some_and(|item| {
+                !item.by_ref
+                    && (!item.unpack || matches!(item.value.kind, ExprKind::Array(..)))
+                    && item
+                        .key
+                        .as_ref()
+                        .is_none_or(|key| factory_read_only(key, depth + 1))
+                    && factory_read_only(&item.value, depth + 1)
+            })
+        }),
+        _ => constant_literal(expr).is_some(),
+    }
+}
+
 fn bytes_str(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub(crate) fn accesses_local_symbols(name: &str) -> bool {
+    ["compact", "extract", "get_defined_vars"]
+        .iter()
+        .any(|builtin| name.eq_ignore_ascii_case(builtin))
+}
+
+pub(crate) fn callable_name_hash(name: &str) -> u64 {
+    use std::borrow::Cow;
+    let name = name.trim_start_matches('\\');
+    let name = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    };
+    xxhash_rust::xxh3::xxh3_64(name.as_bytes())
+}
+
+fn may_carry_array(expression: &Expr) -> bool {
+    let expression = unwrapped_expression(expression);
+    !matches!(expression.kind, ExprKind::Str(_) | ExprKind::Float(_))
+        && constant_literal(expression).is_none()
 }
 
 fn is_array_value(ty: &TypeRef) -> bool {
@@ -5796,23 +7234,78 @@ fn indexed_constant_literal(expr: &Expr) -> Option<types::ConstantLiteral> {
         .or_else(|| constant_literal(expr))
 }
 
-fn indexed_array_type(
-    items: &[Option<ArrayItem>],
-    remaining: &Cell<usize>,
+fn indexed_constant_expression(
+    expression: &Expr,
+    remaining: &mut usize,
     depth: usize,
-) -> Option<TypeRef> {
-    if depth == 16 || items.len() > remaining.get() {
+    leaf: &impl Fn(&Expr) -> Option<ConstantValue>,
+) -> Option<ConstantValue> {
+    use constant_values::{Entry, Operation, Value};
+    if depth >= 16 {
         return None;
     }
-    remaining.set(remaining.get() - items.len());
-    let fields = array_fields(items, |value| match &value.kind {
+    *remaining = remaining.checked_sub(1)?;
+    if let Some(literal) = indexed_constant_literal(expression) {
+        return Some(Value::Known(literal.into_type()));
+    }
+    let mut project =
+        |expression| indexed_constant_expression(expression, remaining, depth + 1, leaf);
+    Some(match &expression.kind {
         ExprKind::Array(_, items) => {
-            indexed_array_type(items, remaining, depth + 1).unwrap_or_default()
+            let entries = items
+                .iter()
+                .map(|item| {
+                    let item = item.as_ref()?;
+                    if item.by_ref {
+                        return None;
+                    }
+                    let value = project(&item.value)?;
+                    if item.unpack {
+                        return Some(Entry::Spread(value));
+                    }
+                    let key = match &item.key {
+                        Some(Expr {
+                            kind: ExprKind::Float(value),
+                            ..
+                        }) if *value >= i64::MIN as f64 && *value < -(i64::MIN as f64) => {
+                            Some(Value::Known(TypeRef::IntegerArgument(*value as i64)))
+                        }
+                        Some(key) => Some(project(key)?),
+                        None => None,
+                    };
+                    Some(Entry::Element { key, value })
+                })
+                .collect::<Option<Box<[_]>>>()?;
+            Value::Array(entries)
         }
-        _ => indexed_constant_literal(value)
-            .map_or(TypeRef::Unknown, types::ConstantLiteral::into_type),
-    })?;
-    Some(TypeRef::ArrayShape(fields, false))
+        ExprKind::Dim(base, Some(key)) => Value::Offset(Box::new([project(base)?, project(key)?])),
+        ExprKind::Binary(operation, left, right) => {
+            let op = match operation {
+                BinOp::Add => Operation::Add,
+                BinOp::Sub => Operation::Subtract,
+                BinOp::Mul => Operation::Multiply,
+                BinOp::Mod => Operation::Modulo,
+                BinOp::Concat => Operation::Concatenate,
+                _ => return Some(Value::Known(TypeRef::Unknown)),
+            };
+            Value::Binary(op, Box::new([project(left)?, project(right)?]))
+        }
+        ExprKind::Parenthesized(inner) => return project(inner),
+        ExprKind::Unary(operator @ (php_ast::UnaryOp::Plus | php_ast::UnaryOp::Minus), inner) => {
+            Value::IntegerSign(
+                Box::new(project(inner)?),
+                *operator == php_ast::UnaryOp::Minus,
+            )
+        }
+        ExprKind::Const(_)
+        | ExprKind::ClassConst(..)
+        | ExprKind::Magic(php_ast::MagicConst::Namespace)
+        | ExprKind::Call(_, None)
+        | ExprKind::StaticCall(_, _, None)
+        | ExprKind::Closure(_) => return leaf(expression),
+        ExprKind::Float(_) => Value::Known(TypeRef::Scalar("float")),
+        _ => Value::Known(TypeRef::Unknown),
+    })
 }
 
 fn array_key<T>(expr: &Expr, value: &mut impl FnMut(&Expr) -> T) -> types::ArrayKey<T> {
@@ -5900,6 +7393,27 @@ fn call_return_type(
 
 // Strings used as callables carry runtime names, without namespace imports
 // or the current namespace's fallback rules.
+pub(super) fn literal_named_callable(name: &str) -> Option<types::CallbackResult> {
+    if let Some((class, method)) = name.split_once("::") {
+        return literal_static_callable(class, method);
+    }
+    Some(types::CallbackResult::FunctionCallable {
+        candidates: vec![literal_symbol_name(name)?.to_owned()],
+        first_class: false,
+    })
+}
+
+pub(super) fn literal_static_callable(class: &str, method: &str) -> Option<types::CallbackResult> {
+    Some(types::CallbackResult::MethodCallable {
+        receiver: TypeRef::Class(literal_symbol_name(class)?.to_owned()),
+        name: literal_identifier(method).then(|| method.to_owned())?,
+        method_static: true,
+        first_class: false,
+        method_scope: None,
+        late_static: false,
+    })
+}
+
 fn literal_symbol_name(name: &str) -> Option<&str> {
     let name = name.strip_prefix('\\').unwrap_or(name);
     if matches!(
@@ -5915,6 +7429,31 @@ fn literal_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     let start = |byte: u8| byte == b'_' || byte.is_ascii_alphabetic() || byte >= 0x80;
     bytes.next().is_some_and(start) && bytes.all(|byte| start(byte) || byte.is_ascii_digit())
+}
+
+fn callable_array_items(items: &[Option<ArrayItem>]) -> Option<(&Expr, &Expr)> {
+    let [Some(left), Some(right)] = items else {
+        return None;
+    };
+    let key = |item: &ArrayItem, implicit| {
+        if item.by_ref || item.unpack {
+            return None;
+        }
+        match item.key.as_ref().map(|key| &key.kind) {
+            None => Some(implicit),
+            Some(ExprKind::Int(value)) => Some(*value),
+            Some(ExprKind::Str(value)) if value == b"0" => Some(0),
+            Some(ExprKind::Str(value)) if value == b"1" => Some(1),
+            _ => None,
+        }
+    };
+    let left_key = key(left, 0)?;
+    let next_key = left_key.checked_add(1)?.max(1);
+    match (left_key, key(right, next_key)?) {
+        (0, 1) => Some((&left.value, &right.value)),
+        (1, 0) => Some((&right.value, &left.value)),
+        _ => None,
+    }
 }
 
 fn array_fields<T>(
@@ -5953,6 +7492,87 @@ fn array_fields<T>(
         fields.push((key, value_type(&item.value)));
     }
     Some(fields)
+}
+
+/// Evaluate the key layout of a fixed unpack operand while preserving each
+/// surviving value expression for callable inference in its original scope.
+fn literal_unpack_fields<'a>(
+    expr: &'a Expr,
+    target: Minor,
+    budget: &mut usize,
+) -> Option<Vec<(String, &'a Expr)>> {
+    *budget = budget.checked_sub(1)?;
+    let items = match &expr.kind {
+        ExprKind::Array(_, items) => items,
+        ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) => {
+            return literal_unpack_fields(inner, target, budget);
+        }
+        ExprKind::Assign(left, right) if matches!(left.kind, ExprKind::Var(_)) => {
+            return literal_unpack_fields(right, target, budget);
+        }
+        ExprKind::Conditional(condition, yes, no) => {
+            let chosen = if flow::literal_truthiness(condition)? {
+                yes.as_deref().unwrap_or(condition)
+            } else {
+                no
+            };
+            return literal_unpack_fields(chosen, target, budget);
+        }
+        ExprKind::Binary(BinOp::Add, left, right) => {
+            let mut fields = literal_unpack_fields(left, target, budget)?;
+            for (key, value) in literal_unpack_fields(right, target, budget)? {
+                if !fields.iter().any(|(existing, _)| existing == &key) {
+                    fields.push((key, value));
+                }
+            }
+            return Some(fields);
+        }
+        _ => return None,
+    };
+    *budget = budget.checked_sub(items.len())?;
+    let mut fields = Vec::with_capacity(items.len());
+    let mut keys = LiteralArrayKeys::new(target);
+    for item in items {
+        let item = item.as_ref()?;
+        if item.by_ref {
+            return None;
+        }
+        if item.unpack {
+            if target < (7, 4) {
+                return None;
+            }
+            let spread = literal_unpack_fields(&item.value, target, budget)?;
+            *budget = budget.checked_sub(spread.len())?;
+            for (key, value) in spread {
+                set_unpack_field(&mut fields, keys.spread(key)?, value);
+            }
+        } else {
+            let key = match &item.key {
+                None => None,
+                Some(key) => {
+                    let mut key = key;
+                    while let ExprKind::Parenthesized(inner) | ExprKind::Silence(inner) = &key.kind
+                    {
+                        key = inner;
+                    }
+                    Some(match &key.kind {
+                        ExprKind::Str(bytes) => std::str::from_utf8(bytes).ok()?.to_owned(),
+                        _ => constant_literal(key)?.map_key().into_owned(),
+                    })
+                }
+            };
+            set_unpack_field(&mut fields, keys.element(key)?, &item.value);
+        }
+    }
+    Some(fields)
+}
+
+fn set_unpack_field<'a>(fields: &mut Vec<(String, &'a Expr)>, key: String, value: &'a Expr) {
+    if let Some((_, existing)) = fields.iter_mut().find(|(existing, _)| existing == &key) {
+        *existing = value;
+    } else {
+        fields.push((key, value));
+    }
 }
 
 /// Joins two known types; an unknown side keeps the whole union unknown so a

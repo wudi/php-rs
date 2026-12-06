@@ -19,13 +19,23 @@ import time
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
-from lsp_frameworks import locations_match, position_at
+from lsp_frameworks import installed_packages, locations_match, position_at
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "crates/php-ls/tests/fixtures/project"
 DEFAULT_COMMAND = shlex.join([str(ROOT / "target/release/php-ls"), "--stdio"])
 
 CORPORA = {
+    "codeigniter": ("system", "CodeIgniter", [
+        ("HTTP/Response.php", "HTTP\\Response"),
+        ("Router/RouteCollection.php", "Router\\RouteCollection"),
+        ("Database/BaseBuilder.php", "Database\\BaseBuilder"),
+    ]),
+    "drupal": ("core/lib/Drupal", "Drupal", [
+        ("Core/Url.php", "Core\\Url"),
+        ("Core/Field/BaseFieldDefinition.php", "Core\\Field\\BaseFieldDefinition"),
+        ("Component/Utility/NestedArray.php", "Component\\Utility\\NestedArray"),
+    ]),
     "laravel": ("src/Illuminate", "Illuminate", [
         ("Collections/Collection.php", "Support\\Collection"),
         ("Routing/Router.php", "Routing\\Router"),
@@ -48,6 +58,17 @@ CORPORA = {
 
 
 CALL_PROBES = {
+    "codeigniter": [
+        ("CodeIgniter\\HTTP\\Response", "setStatusCode", "system/HTTP/ResponseTrait.php"),
+        ("CodeIgniter\\Model", "findAll", "system/BaseModel.php"),
+        (None, "response", "system/Common.php"),
+    ],
+    "drupal": [
+        ("Drupal\\Core\\Url", "getRouteName", "core/lib/Drupal/Core/Url.php"),
+        ("Drupal\\Core\\Field\\BaseFieldDefinition", "setDefaultValue",
+         "core/lib/Drupal/Core/Field/BaseFieldDefinition.php"),
+        (None, "drupal_install_profile_distribution_name", "core/includes/install.inc"),
+    ],
     "laravel": [
         ("Illuminate\\Support\\Collection", "map", "src/Illuminate/Collections/Collection.php"),
         ("Illuminate\\Database\\Eloquent\\Collection", "first", "src/Illuminate/Collections/Collection.php"),
@@ -67,6 +88,18 @@ CALL_PROBES = {
 
 
 CHAIN_PROBES = {
+    "codeigniter": [
+        (
+            r"function build(\CodeIgniter\Database\BaseConnection $db) { $db->table('users')->where('active', 1)->orderBy('name'); }",
+            "orderBy", "system/Database/BaseBuilder.php",
+        ),
+    ],
+    "drupal": [
+        (
+            r"\Drupal\Core\Url::fromRoute('system.admin')->getRouteName();",
+            "getRouteName", "core/lib/Drupal/Core/Url.php",
+        ),
+    ],
     "laravel": [
         (
             r"\Illuminate\Support\Facades\Route::get('/probe')->name('probe');",
@@ -419,7 +452,7 @@ async def probe_result(session, probe):
 
 
 def framework_fixture(root, kind, args, workspace):
-    from lsp_frameworks import WORKLOADS, composer, recovery
+    from lsp_frameworks import WORKLOADS, composer, composer_framework, recovery
     from lsp_edits import fixture as edit_fixture
 
     edits = None
@@ -433,7 +466,8 @@ def framework_fixture(root, kind, args, workspace):
             edits = edit_fixture(workspace, args.edit_cycles, framework_class, root / directory / file)
             capabilities = {"workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True}}}
     elif args.workload == "composer":
-        path, text, probes = composer(root, workspace)
+        path, text, probes = (composer(root, workspace) if kind == "composer"
+                              else composer_framework(kind, root, workspace))
     else:
         path, text, probes = recovery(root, workspace, kind, middle=args.workload == "middle-recovery")
     return path, text, probes, edits, capabilities
@@ -599,7 +633,8 @@ def framework_comparison(command, root, kind, revision, runs, workload):
         ]),
         "index_done_ms": summary([run["index_done_ms"] for run in runs]),
         "server_reported_index_counts": [run["index_counts"] for run in runs],
-        "peak_rss_mib": {**summary(rss), "max": round(max(rss), 3)},
+        "peak_rss_mib": {**summary(rss), "max": round(max(rss), 3),
+                         "runs": [round(peak, 3) for peak in rss]},
         **startup_report(startup),
     }
 
@@ -647,6 +682,32 @@ def common_warm_samples(command_runs):
         name: min(len(run["warm"].get(name, ())) for run in runs) for name in names
     }
     return samples_per_run
+
+
+def performance_gate(baseline, candidate, percent):
+    metrics = {}
+    checks = (
+        ("index_p50_ms", baseline["index_done_ms"].get("p50"), candidate["index_done_ms"].get("p50"), 25),
+        ("matched_warm_p95_ms", baseline["common_warm"]["ms"].get("p95"),
+         candidate["common_warm"]["ms"].get("p95"), 0.1),
+        ("peak_rss_mib", baseline["peak_rss_mib"]["max"], candidate["peak_rss_mib"]["max"], 8),
+    )
+    for name, before, after, tolerance in checks:
+        limit = before + max(tolerance, before * percent / 100) if before is not None else None
+        metrics[name] = {
+            "baseline": before, "candidate": after, "limit": limit,
+            "passed": limit is not None and after is not None and after <= limit,
+        }
+    lost = {
+        name: {"baseline": probe["hits"], "candidate": candidate["probes"][name]["hits"]}
+        for name, probe in baseline["probes"].items()
+        if candidate["probes"][name]["hits"] < probe["hits"]
+    }
+    return {
+        "baseline_sha256": baseline["command_identity"]["sha256"],
+        "max_regression_percent": percent, "coverage_losses": lost, "metrics": metrics,
+        "passed": not lost and all(metric["passed"] for metric in metrics.values()),
+    }
 
 
 def common_edit_samples(command_runs):
@@ -717,10 +778,12 @@ async def main():
                         help="convergence polling deadline in seconds per edit")
     parser.add_argument("--require-coverage", action="store_true",
                         help="exit with status 1 if any measured probe misses")
+    parser.add_argument("--max-regression-percent", type=float,
+                        help="gate a framework or Composer candidate against the first command on the same machine")
     parser.add_argument("--all-startup-probes", action="store_true",
                         help="poll each probe during startup until it resolves or indexing completes")
     parser.add_argument("--corpus", nargs=2, action="append", metavar=("NAME", "ROOT"),
-                        help="framework checkout (laravel, symfony or wordpress); repeatable")
+                        help=f"checkout of {', '.join((*CORPORA, 'composer'))}. Repeatable.")
     parser.add_argument("--restart", action="store_true",
                         help="pair each framework or Composer run with a restart using the same workspace and storage")
     args = parser.parse_args()
@@ -729,6 +792,12 @@ async def main():
     if min(args.runs, args.queries, args.timeout, args.edit_cycles, args.edit_timeout) <= 0:
         parser.error("runs, queries, edits and timeouts must be positive")
     commands = args.command or [DEFAULT_COMMAND]
+    if args.max_regression_percent is not None and (
+        args.workload not in ("framework", "composer") or len(commands) != 2
+        or not math.isfinite(args.max_regression_percent) or args.max_regression_percent < 0
+    ):
+        parser.error("--max-regression-percent requires a finite nonnegative percentage, "
+                     "--workload framework or composer, and two commands ordered baseline then candidate")
     versions = args.command_version or [None] * len(commands)
     if len(versions) != len(commands):
         parser.error("supply one --command-version per command")
@@ -745,18 +814,29 @@ async def main():
         "all_startup_probes": args.all_startup_probes,
     }
     passed = True
+    budget_passed = True
     for kind, path in args.corpus or [(None, FIXTURE)]:
         if args.workload == "composer":
-            if kind != "composer":
-                parser.error("--workload composer requires --corpus composer ROOT")
+            if kind not in (*CORPORA, "composer"):
+                parser.error("--workload composer requires --corpus NAME ROOT for an installed framework or composer")
         elif kind is not None and kind not in CORPORA:
             parser.error(f"unknown corpus: {kind}")
         root = Path(path).resolve()
         if kind is None and args.workload != "classes":
             parser.error(f"--workload {args.workload} requires at least one --corpus")
-        if kind == "composer":
-            revision = "composer.lock:" + hashlib.sha256((root / "composer.lock").read_bytes()).hexdigest()
+        if args.workload == "composer":
+            try:
+                packages = installed_packages(root)
+                revision = "composer.lock:" + file_digest(root / "composer.lock")
+                composer_install = {
+                    "manifest_sha256": file_digest(root / "composer.json"),
+                    "packages": len(packages),
+                    "registry_sha256": file_digest(root / "vendor/composer/installed.json"),
+                }
+            except (OSError, ValueError, KeyError) as error:
+                parser.error(f"invalid Composer install under {root}: {error}")
         else:
+            composer_install = None
             revision = subprocess.run(
                 ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True
             ).stdout.strip() or None
@@ -764,10 +844,13 @@ async def main():
             for phase, runs in (await framework_runs(commands, root, kind, args)).items():
                 common = common_warm_samples(runs) if len(commands) > 1 else None
                 common_edits = common_edit_samples(runs) if args.workload == "edits" and len(commands) > 1 else None
+                baseline = None
                 for index, (command, samples) in enumerate(zip(commands, runs)):
                     result = framework_comparison(command, root, kind, revision, samples, args.workload)
                     result["command_identity"] = identities[index]
                     result["environment"] = environment
+                    if composer_install is not None:
+                        result["composer_install"] = composer_install
                     if args.restart:
                         result["storage_phase"] = phase
                         result["environment"] = {
@@ -794,6 +877,13 @@ async def main():
                             for key in ("coverage", "control_coverage")
                         )
                         passed = passed and all(item["hits"] == item["total"] for item in coverage)
+                    if args.max_regression_percent is not None:
+                        if baseline is None:
+                            baseline = result
+                        else:
+                            gate = performance_gate(baseline, result, args.max_regression_percent)
+                            result["performance_gate"] = gate
+                            budget_passed = budget_passed and gate["passed"]
                     print(json.dumps(result), flush=True)
                     passed = passed and result["coverage"]["hits"] == result["coverage"]["total"]
             continue
@@ -848,10 +938,11 @@ async def main():
                 ],
                 "index_done_ms": summary(indexed), "server_reported_index_counts": counts,
                 "startup_definition_ms": summary(during), "warm_definition_ms": summary(warm),
-                "peak_rss_mib": {**summary(peaks), "max": round(max(peaks), 3)},
+                "peak_rss_mib": {**summary(peaks), "max": round(max(peaks), 3),
+                                 "runs": [round(peak, 3) for peak in peaks]},
                 **startup_report(startup),
             }), flush=True)
-    return 0 if passed or not args.require_coverage else 1
+    return 0 if budget_passed and (passed or not args.require_coverage) else 1
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionItemTag, CompletionList, CompletionParams,
     CompletionTextEdit, Documentation, Position, Range, TextEdit, request as r,
 };
-use php_ast::{Name, NameKind, Span};
+use php_ast::{Name, Span};
 use php_lexer::{Token, TokenKind as K};
 
 use crate::analysis::methods::{self, MethodDeclaration, MethodLookup};
@@ -29,7 +29,6 @@ use crate::features::signature::{argument_segments, call_signatures, innermost_o
 use crate::features::util;
 use crate::features::{null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 /// Names without the leading `$`.
 pub(crate) const SUPERGLOBALS: &[&str] = &[
@@ -55,7 +54,8 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             let Some(request_params) = params::<CompletionParams>(request) else {
                 return Some(null(request));
             };
-            let Some(path) = uri::to_path(&request_params.text_document_position.text_document.uri)
+            let Some(path) =
+                server.path_for(&request_params.text_document_position.text_document.uri)
             else {
                 return Some(null(request));
             };
@@ -115,6 +115,11 @@ fn completions(server: &Server, path: &Path, position: Position) -> Option<Vec<C
                 attribute,
                 quote,
             } => {
+                if attribute == "style" {
+                    return Some(super::css::complete(
+                        document, analysis, start, offset, true,
+                    ));
+                }
                 let token = util::tokens_at(&analysis.tokens, offset, true)
                     .find(|token| token.kind == K::InlineHtml)?;
                 let suffix = &text.as_bytes()[offset..token.end];
@@ -131,11 +136,6 @@ fn completions(server: &Server, path: &Path, position: Position) -> Option<Vec<C
                 // up to the cursor is static.
                 if end == token.end && end < text.len() {
                     return Some(Vec::new());
-                }
-                if attribute == "style" {
-                    return Some(super::css::complete(
-                        document, analysis, start, offset, true,
-                    ));
                 }
                 let prefix = text[start..offset].to_ascii_lowercase();
                 let range = replacement(document, start, end);
@@ -307,6 +307,11 @@ fn completions(server: &Server, path: &Path, position: Position) -> Option<Vec<C
         }
         _ => Mode::General,
     };
+    if matches!(mode, Mode::Class | Mode::Use)
+        && let Some(items) = legacy_qualified_classes(server, document, analysis, offset, mode)
+    {
+        return Some(items);
+    }
 
     let mut items = match mode {
         Mode::Member => {
@@ -430,6 +435,66 @@ fn completions(server: &Server, path: &Path, position: Position) -> Option<Vec<C
         items = expected;
     }
     items.truncate(MAX_ITEMS);
+    Some(items)
+}
+
+fn legacy_qualified_classes(
+    server: &Server,
+    document: &Document,
+    analysis: &FileAnalysis,
+    offset: usize,
+    mode: Mode,
+) -> Option<Vec<CompletionItem>> {
+    let text = &document.text;
+    let token = util::tokens_at(&analysis.tokens, offset, true)
+        .find(|token| util::is_name_token(token.kind))?;
+    let written = token.text(text.as_bytes());
+    if !php_lexer::qualified_name_has_trivia(written) {
+        return None;
+    }
+    let segment = php_lexer::qualified_name_parts(written)
+        .filter(|part| !part.is_trivia())
+        .last()?;
+    let start = token.start + segment.start;
+    if offset < start {
+        return None;
+    }
+    let prefix = &text[token.start..offset];
+    let resolved = if mode == Mode::Use {
+        util::written_name(prefix)
+            .trim_start_matches('\\')
+            .to_owned()
+    } else {
+        analysis
+            .contexts
+            .get(context_at(analysis, offset))?
+            .class_name(&util::name_of(prefix))
+    };
+    let (qualifier, _) = resolved.rsplit_once('\\')?;
+    let qualifier_len = qualifier.len() + 1;
+    let filter = resolved.to_lowercase();
+    let mut items = class_items(
+        server,
+        document,
+        None,
+        &filter,
+        mode == Mode::Use,
+        replacement(document, start, token.end),
+    );
+    items.retain_mut(|item| {
+        if !item.label.to_lowercase().starts_with(&filter) {
+            return false;
+        }
+        let Some(suffix) = item.label.get(qualifier_len..) else {
+            return false;
+        };
+        let suffix = suffix.to_owned();
+        item.insert_text = Some(suffix.clone());
+        if let Some(CompletionTextEdit::Edit(edit)) = &mut item.text_edit {
+            edit.new_text = suffix;
+        }
+        true
+    });
     Some(items)
 }
 
@@ -765,7 +830,7 @@ fn expected_value_items<'a>(
         let mut completion = item(
             label,
             kind,
-            Some("PhpStorm metadata".to_owned()),
+            Some("Workspace metadata".to_owned()),
             None,
             insert,
             range,
@@ -1228,17 +1293,17 @@ fn general_items(
         .take(limit - items.len())
     {
         let (kind, detail) = match decl.kind {
-            DeclKind::Function => (CompletionItemKind::FUNCTION, &decl.detail),
-            DeclKind::Constant => (CompletionItemKind::CONSTANT, &decl.detail),
-            kind if kind.is_class_like() => (class_kind(kind), &decl.fqn),
+            DeclKind::Function => (CompletionItemKind::FUNCTION, decl.detail.as_ref()),
+            DeclKind::Constant => (CompletionItemKind::CONSTANT, decl.detail.as_ref()),
+            kind if kind.is_class_like() => (class_kind(kind), decl.fqn.as_str()),
             _ => continue,
         };
         items.push(deprecated_item(
             item(
                 decl.name.clone(),
                 kind,
-                Some(detail.clone()),
-                decl.doc.clone(),
+                Some(detail.to_owned()),
+                decl.doc.as_deref().map(str::to_owned),
                 decl.name.clone(),
                 replace,
             ),
@@ -1247,7 +1312,7 @@ fn general_items(
     }
     // Classes go before the large function/constant tables so the item cap
     // never cuts them off.
-    for class in builtins::completion_classes() {
+    for class in server.index.builtins.classes() {
         if items.len() == limit {
             return items;
         }
@@ -1274,7 +1339,7 @@ fn general_items(
             deprecation::builtin(class.deprecated, None),
         ));
     }
-    for function in builtins::completion_functions() {
+    for function in server.index.builtins.functions() {
         if items.len() == limit {
             return items;
         }
@@ -1301,7 +1366,7 @@ fn general_items(
             deprecation::builtin(function.deprecated, function.doc),
         ));
     }
-    for constant in builtins::completion_constants() {
+    for constant in server.index.builtins.constants() {
         if items.len() == limit {
             return items;
         }
@@ -1447,7 +1512,7 @@ fn class_items(
                 &decl.name,
                 &decl.fqn,
                 class_kind(decl.kind),
-                decl.doc.clone(),
+                decl.doc.as_deref().map(str::to_owned),
                 replace,
                 qualified,
                 namespaces,
@@ -1455,7 +1520,7 @@ fn class_items(
             file.deprecation(ordinal),
         ));
     }
-    for class in builtins::completion_classes() {
+    for class in server.index.builtins.classes() {
         if items.len() == MAX_ITEMS {
             return items;
         }
@@ -1495,7 +1560,7 @@ fn class_items(
                 collect_namespaces(&decl.fqn, &mut prefixes);
             }
         }
-        for class in builtins::classes() {
+        for class in server.index.builtins.classes() {
             collect_namespaces(class.fqn, &mut prefixes);
         }
         let mut sorted: Vec<&str> = prefixes.into_iter().collect();
@@ -1770,10 +1835,8 @@ pub(super) fn call_return_type(
     let (return_type, ctx) = match &call.target {
         CallTarget::Callable(target) => {
             let args = call.return_arguments();
-            let closure_arguments = (args.has_unpack
-                && matches!(target.as_ref(), types::CallbackResult::Branches(_))
-                && target.has_closure_target())
-            .then(|| call.closure_return_arguments());
+            let closure_arguments = (args.has_unpack && target.has_closure_target())
+                .then(|| call.closure_return_arguments());
             return Some(types::callable_return(
                 &server.index,
                 target,
@@ -1837,29 +1900,12 @@ pub(super) fn call_return_type(
 }
 
 fn name_from_token(written: &str, token: &Token) -> Name {
-    let span = Span {
+    let mut name = util::name_of(written);
+    name.span = Span {
         start: token.start as u32,
         end: token.end as u32,
     };
-    if let Some(rest) = written.strip_prefix("namespace\\") {
-        Name {
-            kind: NameKind::Relative,
-            text: rest.as_bytes().to_vec(),
-            span,
-        }
-    } else if let Some(rest) = written.strip_prefix('\\') {
-        Name {
-            kind: NameKind::FullyQualified,
-            text: rest.as_bytes().to_vec(),
-            span,
-        }
-    } else {
-        Name {
-            kind: NameKind::Unqualified,
-            text: written.as_bytes().to_vec(),
-            span,
-        }
-    }
+    name
 }
 
 /// Namespace context of the nearest declaration or reference before `offset`.
@@ -1932,7 +1978,7 @@ fn member_items(
                             label.clone(),
                             CompletionItemKind::METHOD,
                             Some(methods::method_detail(decl, label, binding.visibility)),
-                            decl.doc.clone(),
+                            decl.doc.as_deref().map(str::to_owned),
                             label.clone(),
                             replace,
                         ),
@@ -1995,8 +2041,8 @@ fn member_items(
                     item(
                         decl.name.clone(),
                         completion_kind(kind),
-                        Some(decl.detail.clone()),
-                        decl.doc.clone(),
+                        Some(decl.detail.to_string()),
+                        decl.doc.as_deref().map(str::to_owned),
                         decl.name.clone(),
                         replace,
                     ),
@@ -2007,7 +2053,7 @@ fn member_items(
                 ));
             }
         }
-        if let Some(builtin) = builtins::class(current) {
+        if let Some(builtin) = server.index.builtins.class(current) {
             for member in builtin.members {
                 let Some(kind) = builtin_member_kind(member.kind, static_context) else {
                     continue;
@@ -2997,11 +3043,16 @@ const s = "document.getElementById('ma";</script>"#;
             "<script>/* fet",
             "<script>const value = 'fet",
             "<script type='application/json'>fet",
-            "<script>const value = <?= $value ?>; fet",
+            "<script type='<?= $type ?>'>fet",
+            "<script>// <?= $value ?> fet",
+            "<script><?= $prefix ?>fet",
+            "<script><?= $prefix ?>document.querySel",
         ] {
             let server = test_server(source);
             assert!(complete(&server, source, source, 0).is_empty(), "{source}");
         }
+        let source = "<script>const x = fetold<?= $suffix ?>";
+        assert!(complete(&test_server(source), source, "fet", 0).is_empty());
     }
 
     #[test]
@@ -3013,7 +3064,7 @@ const s = "document.getElementById('ma";</script>"#;
         let server = test_server(source);
         assert_eq!(
             labels(&complete(&server, source, ".ca", 0)),
-            [".card", ".card-grid"]
+            [".card", ".card-grid", ".card_title"]
         );
         assert_eq!(labels(&complete(&server, source, "#ma", 0)), ["#main"]);
     }
@@ -3027,12 +3078,104 @@ const s = "document.getElementById('ma";</script>"#;
         for source in [
             "<style>/* .card { dis",
             "<style>.card { content: 'dis",
-            "<style>.card { color: <?= $color ?>; dis",
+            "<style>.card { display: <?= $display ?>gr",
+            "<style type='<?= $type ?>'>.card { dis",
             "<script>let a = 'dis",
         ] {
             let server = test_server(source);
             assert!(complete(&server, source, source, 0).is_empty(), "{source}");
         }
+    }
+
+    #[test]
+    fn embedded_completion_uses_written_fragments_around_php() {
+        let source = r#"<main id="panel" class="card <?= $extra ?> item-<?= $id ?>"></main>
+<style>
+.card { wid-old: 1px; color: <?= $color ?? '}); /*' ?>; dis-old: grid; }
+.ca-old {}
+</style>
+<div style="color: <?= $color ?>; display: gr-old"></div>
+<script>
+window.fetOld; const value = <?= $value ?? "')/*" ?>;
+document.querySelOld('');
+document.querySelector('.caOld');
+document.getElementById('paOld');
+document.querySelector('.<?= $selector ?>ca');
+</script>"#;
+        let server = test_server(source);
+        let doc = Document::new("/example.php".into(), 1, source.into());
+        for (needle, expected, replaced) in [
+            (".card { wid", "width", "wid-old"),
+            ("; dis", "display", "dis-old"),
+            ("}\n.ca", ".card", "ca-old"),
+            ("display: gr", "grid", "gr-old"),
+            ("window.fet", "fetch", "fetOld"),
+            ("document.querySel", "querySelector", "querySelOld"),
+            ("querySelector('.ca", "card", "caOld"),
+            ("getElementById('pa", "panel", "paOld"),
+        ] {
+            let results = complete(&server, source, needle, 0);
+            let item = results
+                .iter()
+                .find(|item| item.label == expected)
+                .unwrap_or_else(|| panic!("{needle}: {results:?}"));
+            let Some(lsp_types::CompletionTextEdit::Edit(edit)) = &item.text_edit else {
+                panic!("missing edit for {needle}");
+            };
+            let start = doc.offset(edit.range.start);
+            let end = doc.offset(edit.range.end);
+            assert_eq!(&source[start..end], replaced, "{needle}");
+            assert!(!edit.new_text.contains("<?"));
+        }
+        assert!(complete(&server, source, "?>ca", 0).is_empty());
+    }
+
+    #[test]
+    fn embedded_completion_preserves_known_echo_prefixes() {
+        let text = r#"<main id="panel" class="card">🚀</main>
+<style>.<?= 'c' ?>a-old { display: <?= 'gr' ?>i-old; }</style>
+<div style="display: <?= ("g" . "r") ?>i-inline"></div>
+<script>
+const banner = '🚀'; <?= 'document' ?>.querySelOld('');
+document.<?= 'query' ?>SelOld('');
+document.getElementById('<?= 'pa' ?>nOld');
+document.querySelector('.c<?= 'a' ?>rOld');
+document.getElementById('pa<?= $unknown ?>nOld');
+document.querySelector('.<?= 'ca' ?>r"#;
+        let text = text.replace('\n', "\r\n");
+        let server = test_server(&text);
+        let doc = Document::new("/example.php".into(), 1, text.clone());
+        for (needle, label, replaced, replacement) in [
+            ("?>a", ".card", "a-old", "ard"),
+            ("'gr' ?>i", "grid", "i-old", "id"),
+            ("\"r\") ?>i", "grid", "i-inline", "id"),
+            (
+                "?>.querySel",
+                "querySelector",
+                "querySelOld",
+                "querySelector",
+            ),
+            ("?>Sel", "querySelector", "SelOld", "Selector"),
+            ("'pa' ?>n", "panel", "nOld", "nel"),
+            ("'a' ?>r", "card", "rOld", "rd"),
+            ("'ca' ?>r", "card", "r", "rd"),
+        ] {
+            let items = complete(&server, &text, needle, 0);
+            let Some(lsp_types::CompletionTextEdit::Edit(edit)) = items
+                .iter()
+                .find(|item| item.label == label)
+                .and_then(|item| item.text_edit.as_ref())
+            else {
+                panic!("{needle}: {items:?}");
+            };
+            assert_eq!(
+                &text[doc.offset(edit.range.start)..doc.offset(edit.range.end)],
+                replaced,
+                "{needle}"
+            );
+            assert_eq!(edit.new_text, replacement, "{needle}");
+        }
+        assert!(complete(&server, &text, "$unknown ?>n", 0).is_empty());
     }
 
     #[test]

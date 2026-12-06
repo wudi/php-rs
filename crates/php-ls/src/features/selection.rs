@@ -12,7 +12,6 @@ use crate::document::LineIndex;
 use crate::features::folding::pairs;
 use crate::features::{null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     if request.method != r::SelectionRangeRequest::METHOD {
@@ -21,7 +20,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     let Some(params) = params::<SelectionRangeParams>(request) else {
         return Some(null(request));
     };
-    let Some(path) = uri::to_path(&params.text_document.uri) else {
+    let Some(path) = server.path_for(&params.text_document.uri) else {
         return Some(null(request));
     };
     let Some((text, lines)) = server.line_index(&path) else {
@@ -223,7 +222,7 @@ mod tests {
         let mut server = Server::new(connection, crate::config::Config::default());
         let path = std::path::PathBuf::from("/tmp/php-ls-selection.php");
         server.open_document(path.clone(), 1, "<?php\n$x = 1;\n".to_owned());
-        let uri = uri::from_path(&path).expect("uri");
+        let uri = crate::uri::from_path(&path).expect("uri");
         let request = Request {
             id: lsp_server::RequestId::from(1),
             method: r::SelectionRangeRequest::METHOD.to_owned(),

@@ -29,6 +29,10 @@ struct Record {
 }
 
 impl Pack {
+    pub(super) fn has_snapshots(&self) -> bool {
+        !self.catalog.is_empty()
+    }
+
     pub(super) fn open(directory: &Path) -> Option<Self> {
         let mut file = File::open(directory.join("snapshots.pack")).ok()?;
         let catalog = read_catalog(&mut file).ok()?;

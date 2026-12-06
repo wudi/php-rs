@@ -2,10 +2,13 @@
 //! sites and heritage edges extracted from the parsed AST.
 
 pub mod builtins;
+pub(crate) mod callables;
 pub(crate) mod composer;
+mod constant_values;
 pub(crate) mod deprecation;
 pub mod docblock;
 pub mod index;
+pub(crate) mod index_strings;
 pub(crate) mod metadata;
 pub(crate) mod methods;
 pub(crate) mod positions;
@@ -15,11 +18,11 @@ pub mod symbols;
 pub mod types;
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use php_ast::Span;
 use php_lexer::{Token, TokenKind as K};
-use php_parser::FormattingSyntax;
+use php_parser::{FormattingSyntax, SyntaxChange, VersionedSyntax};
 use resolve::NsContext;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,12 +79,51 @@ pub enum Receiver {
     /// `parent`
     Parent,
     /// a written class name, resolved against the reference's context
-    Class(String),
+    Class(#[serde(with = "index::disk_cache::shared_arc::string")] Arc<str>),
     /// `new X`
-    New(String),
+    New(#[serde(with = "index::disk_cache::shared_arc::string")] Arc<str>),
     /// Type at the member access, with deferred calls resolved against the live index.
-    Value(#[serde(with = "index::disk_cache::shared_arc")] Arc<types::TypeRef>),
+    Value(ReceiverValue),
     Unknown,
+}
+
+/// A call or property result already has a shared payload. Keep that payload
+/// directly instead of putting its type tag in a second heap allocation.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug)]
+pub enum ReceiverValue {
+    Method(#[serde(with = "index::disk_cache::shared_arc")] Arc<types::MethodResult>),
+    Function(#[serde(with = "index::disk_cache::shared_arc")] Arc<types::FunctionResult>),
+    Callable(#[serde(with = "index::disk_cache::shared_arc")] Arc<types::CallableCall>),
+    Property(#[serde(with = "index::disk_cache::shared_arc")] Arc<types::PropertyResult>),
+    Other(#[serde(with = "index::disk_cache::shared_arc")] Arc<types::TypeRef>),
+}
+
+impl ReceiverValue {
+    pub(crate) fn as_type(&self) -> Cow<'_, types::TypeRef> {
+        use types::TypeRef;
+
+        Cow::Owned(match self {
+            Self::Method(value) => TypeRef::MethodReturn(value.clone()),
+            Self::Function(value) => TypeRef::FunctionReturn(value.clone()),
+            Self::Callable(value) => TypeRef::CallableReturn(value.clone()),
+            Self::Property(value) => TypeRef::PropertyRead(value.clone()),
+            Self::Other(ty) => return Cow::Borrowed(ty),
+        })
+    }
+}
+
+impl Receiver {
+    pub(super) fn value(ty: types::TypeRef) -> Self {
+        use types::TypeRef;
+
+        Self::Value(match ty {
+            TypeRef::MethodReturn(value) => ReceiverValue::Method(value),
+            TypeRef::FunctionReturn(value) => ReceiverValue::Function(value),
+            TypeRef::CallableReturn(value) => ReceiverValue::Callable(value),
+            TypeRef::PropertyRead(value) => ReceiverValue::Property(value),
+            other => ReceiverValue::Other(Arc::new(other)),
+        })
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -102,16 +144,17 @@ pub struct Decl {
     /// fully qualified for classes/functions/constants; `class::member` for members
     pub fqn: String,
     /// lowercase class FQN for members
-    pub container: Option<String>,
+    #[serde(with = "index::disk_cache::shared_arc::optional")]
+    pub container: Option<Arc<str>>,
     pub name_span: Span,
     pub span: Span,
     pub line: u32,
     /// rendered declaration line for hover/completion
-    pub detail: String,
-    pub doc: Option<String>,
-    pub params: Vec<ParamInfo>,
-    pub return_type: Option<String>,
-    pub type_text: Option<String>,
+    pub detail: Box<str>,
+    pub doc: Option<Box<str>>,
+    pub params: Box<[ParamInfo]>,
+    pub return_type: Option<Box<str>>,
+    pub type_text: Option<Box<str>>,
     /// namespace context the declaration was written in
     pub ctx: u32,
 }
@@ -121,8 +164,50 @@ pub struct NameRef {
     pub kind: RefKind,
     pub(crate) is_import: bool,
     pub(crate) call_form: CallForm,
-    pub name: php_ast::Name,
+    pub name: php_ast::Name<ReferenceText>,
     pub ctx: u32,
+}
+
+/// The written bytes of a reference, shared by open and indexed files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReferenceText(Arc<[u8]>);
+
+impl ReferenceText {
+    pub(super) fn new(bytes: &[u8], intern: impl FnOnce(&str) -> Arc<str>) -> Self {
+        Self(match std::str::from_utf8(bytes) {
+            Ok(text) => intern(text).into(),
+            Err(_) => bytes.into(),
+        })
+    }
+}
+
+impl AsRef<[u8]> for ReferenceText {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for ReferenceText {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+impl serde::Serialize for ReferenceText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.as_ref())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ReferenceText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Bytes<'a>(#[serde(borrow)] Cow<'a, [u8]>);
+
+        Bytes::deserialize(deserializer).map(|bytes| Self::new(&bytes.0, index_strings::intern))
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +215,7 @@ pub(crate) enum CallForm {
     Other,
     Empty,
     Arguments,
+    ClassString,
 }
 
 /// Records which member references are real calls and need argument facts.
@@ -192,7 +278,8 @@ pub struct MemberRef {
     pub kind: MemberKind,
     pub is_static: bool,
     pub(crate) object_binding: ObjectBinding,
-    pub name: String,
+    #[serde(with = "index::disk_cache::shared_arc::string")]
+    pub name: Arc<str>,
     pub span: Span,
     pub receiver: Receiver,
     #[serde(with = "index::disk_cache::shared_arc::optional")]
@@ -378,12 +465,57 @@ pub struct CallArg {
     /// `...$args`
     pub unpack: bool,
     pub(crate) literal_unpack: bool,
+    /// Possible named arguments contributed by this unpack. Positional
+    /// arguments and proven positional-only unpacks have no entry here.
+    pub(crate) named_unpack: Option<NamedUnpack>,
     /// the argument name when it is a plain `$variable`
     pub var: Option<String>,
     /// inferred type of the argument expression
     pub ty: types::TypeRef,
     /// a string literal PHP accepts as a number in coercive mode
     pub numeric_string: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub(crate) enum NamedUnpack {
+    Unknown,
+    WrapperParameter(u32),
+    Keys(Box<[String]>),
+    Literal(Box<[index::NamedLabel]>),
+    Constant(#[serde(with = "index::disk_cache::shared_arc")] Arc<constant_values::Value>),
+}
+
+impl NamedUnpack {
+    pub(crate) fn may_supply(
+        &self,
+        index: &index::WorkspaceIndex,
+        mut relevant: impl FnMut(&str) -> bool,
+    ) -> bool {
+        match self {
+            Self::Unknown | Self::WrapperParameter(_) => true,
+            Self::Keys(keys) => keys.iter().any(|key| relevant(key)),
+            Self::Literal(labels) => labels.iter().any(|label| relevant(&label.name)),
+            Self::Constant(expression) => {
+                let Some(constant_values::ResolvedValue::Array(fields)) =
+                    constant_values::resolve_current_expression(index, expression)
+                else {
+                    return true;
+                };
+                fields
+                    .iter()
+                    .any(|(key, _)| constant_values::integer_key(key).is_none() && relevant(key))
+            }
+        }
+    }
+}
+
+impl CallArg {
+    pub(crate) fn unpacked_labels(&self) -> &[index::NamedLabel] {
+        match &self.named_unpack {
+            Some(NamedUnpack::Literal(labels)) => labels,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
@@ -402,6 +534,9 @@ pub struct CallSite {
     #[serde(with = "index::disk_cache::shared_arc::optional")]
     pub(crate) argument_strings: metadata::ArgumentStrings,
     pub receiver_type: types::TypeRef,
+    /// Value of a dynamic callee before evaluation of its arguments.
+    pub(crate) indirect_callee: Option<Box<types::IndirectCallee>>,
+    pub(crate) forwarded: Box<[index::NamedCall]>,
     pub(crate) is_nullsafe: bool,
     pub callback_returns: Vec<types::CallbackReturn>,
     /// enclosing class, for resolving `self` in the callee's signature
@@ -411,6 +546,41 @@ pub struct CallSite {
 }
 
 impl CallSite {
+    pub(crate) fn named_labels(&self) -> impl Iterator<Item = (&str, Span, &str, bool)> {
+        self.args.iter().flat_map(|arg| {
+            let written = arg.name.as_deref().and_then(|name| {
+                let end = arg.span.start.checked_add(name.len().try_into().ok()?)?;
+                Some((
+                    name,
+                    Span {
+                        start: arg.span.start,
+                        end,
+                    },
+                    name,
+                    false,
+                ))
+            });
+            written
+                .into_iter()
+                .chain(arg.unpacked_labels().iter().map(|label| {
+                    (
+                        label.name.as_str(),
+                        label.span,
+                        label.written(),
+                        label.repeated,
+                    )
+                }))
+        })
+    }
+
+    pub(crate) fn has_uneditable_named_unpack(&self) -> bool {
+        self.args.iter().any(|arg| {
+            arg.named_unpack
+                .as_ref()
+                .is_some_and(|unpack| !matches!(unpack, NamedUnpack::Literal(_)))
+        })
+    }
+
     pub(crate) fn closure_return_arguments(&self) -> types::CallArguments {
         types::CallArguments::for_closure(self.args.iter().map(|arg| {
             (
@@ -428,16 +598,15 @@ impl CallSite {
         {
             return self.closure_return_arguments();
         }
+        let unpack = self.args.iter().position(|arg| arg.unpack);
         types::CallArguments {
-            values: self
-                .args
+            values: self.args[..unpack.unwrap_or(self.args.len())]
                 .iter()
-                .take_while(|arg| !arg.unpack)
                 .map(|arg| (arg.name.clone(), arg.ty.clone()))
                 .collect(),
             strings: self.argument_strings.clone(),
             callbacks: self.callback_returns.clone(),
-            has_unpack: self.args.iter().any(|arg| arg.unpack),
+            has_unpack: unpack.is_some(),
             method_static: matches!(
                 &self.target,
                 CallTarget::Method {
@@ -517,12 +686,15 @@ pub(crate) struct ThrowSite {
 #[derive(Clone)]
 pub struct FileAnalysis {
     pub(crate) records: Arc<IndexedRecords>,
-    pub(crate) short_tags: bool,
+    pub(crate) options: AnalysisOptions,
     pub tokens: Vec<Token>,
     pub(crate) positions: positions::SourcePositions,
     pub(crate) formatting_syntax: Option<Arc<FormattingSyntax>>,
+    pub(crate) template_selectors: OnceLock<Arc<TemplateSelectors>>,
     pub(crate) repaired_tail: bool,
     pub parse_error: Option<SyntaxError>,
+    additional_parse_errors: Vec<SyntaxError>,
+    pub(crate) versioned_syntax: Vec<VersionedSyntax>,
     pub calls: Vec<CallSite>,
     pub(crate) exit_regions: Vec<reachability::ExitRegion>,
     pub(crate) return_checks: Vec<ReturnCheck>,
@@ -536,6 +708,12 @@ pub struct FileAnalysis {
     /// Function and method name spans paired with the parser-attached PHPDoc span.
     pub(crate) parameter_doc_spans: Vec<(Span, Span)>,
     pub(crate) closure_renames: Vec<ClosureRename>,
+}
+
+#[derive(Default)]
+pub(crate) struct TemplateSelectors {
+    pub(crate) ids: Vec<(String, Span)>,
+    pub(crate) classes: Vec<(String, Span)>,
 }
 
 #[derive(Clone)]
@@ -562,12 +740,44 @@ pub struct IndexedRecords {
     pub(crate) documented_members: Box<[(usize, DocumentedMembers)]>,
     pub(crate) trait_method_rules: std::collections::HashMap<String, Vec<TraitMethodRule>>,
     pub(crate) literal_constants: Box<[(usize, types::ConstantLiteral)]>,
-    pub(crate) literal_arrays: Box<[(usize, types::TypeRef)]>,
+    pub(crate) constant_values: Box<[(usize, constant_values::Value)]>,
     pub(crate) defined_constants: Box<[DefinedConstant]>,
     pub(crate) body_returns: Box<[(usize, types::TypeRef)]>,
+    pub(crate) callable_body_returns: Box<[types::CallableBodyReturn]>,
+    pub(crate) array_wrappers: Box<[(u32, index::ArrayWrapper)]>,
+    pub(crate) array_call_inputs: Box<[(u32, index::ArrayCallInput)]>,
+    pub(crate) callable_string_hashes: Box<[u64]>,
+    pub(crate) opaque_array_invocation: bool,
+    pub(crate) factories: index::FactoryRecords,
     pub(crate) throw_sites: Box<[ThrowSite]>,
     pub(crate) try_handlers: Box<[TryHandler]>,
     pub(crate) deprecations: Box<[(usize, deprecation::Deprecation)]>,
+}
+
+impl IndexedRecords {
+    pub(crate) fn array_wrapper(&self, ordinal: u32) -> Option<&index::ArrayWrapper> {
+        let slot = self
+            .array_wrappers
+            .binary_search_by_key(&ordinal, |(id, _)| *id)
+            .ok()?;
+        Some(&self.array_wrappers[slot].1)
+    }
+
+    pub(crate) fn array_call_input(&self, reference: u32) -> Option<&index::ArrayCallInput> {
+        let slot = self
+            .array_call_inputs
+            .binary_search_by_key(&reference, |(id, _)| *id)
+            .ok()?;
+        Some(&self.array_call_inputs[slot].1)
+    }
+
+    pub(crate) fn returned_callable(&self, start: u32) -> Option<&types::CallbackResult> {
+        let index = self
+            .callable_body_returns
+            .binary_search_by_key(&start, |body| body.start)
+            .ok()?;
+        Some(&self.callable_body_returns[index].target)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -618,43 +828,150 @@ pub struct SyntaxError {
     pub message: String,
 }
 
+impl SyntaxError {
+    pub(crate) fn span(&self, text: &str) -> Span {
+        let width = text
+            .get(self.offset as usize..)
+            .and_then(|tail| tail.chars().next())
+            .map_or(0, |character| character.len_utf8() as u32);
+        Span {
+            start: self.offset,
+            end: self.offset.saturating_add(width),
+        }
+    }
+}
+
+impl From<php_parser::ParseError> for SyntaxError {
+    fn from(error: php_parser::ParseError) -> Self {
+        Self {
+            line: error.line,
+            offset: error.offset as u32,
+            message: error.message,
+        }
+    }
+}
+
+impl FileAnalysis {
+    pub(crate) fn syntax_errors(&self) -> impl Iterator<Item = &SyntaxError> {
+        self.parse_error.iter().chain(&self.additional_parse_errors)
+    }
+
+    pub(crate) fn version_diagnostic(
+        &self,
+        range: lsp_types::Range,
+        syntax: &VersionedSyntax,
+    ) -> VersionDiagnostic {
+        let (major, minor) = syntax.version;
+        let (target_major, target_minor) = self.options.builtins.version().minor();
+        let change = match syntax.change {
+            SyntaxChange::Requires => "requires",
+            SyntaxChange::Deprecated => "deprecated in",
+            SyntaxChange::Removed => "removed in",
+        };
+        let mut message = format!(
+            "{} ({change} PHP {major}.{minor}, target PHP {target_major}.{target_minor})",
+            syntax.feature,
+        );
+        if let Some(replacement) = syntax.replacement {
+            message.push_str(". Use ");
+            message.push_str(replacement);
+            message.push_str(" instead");
+        }
+        VersionDiagnostic {
+            range,
+            message,
+            deprecated: syntax.change == SyntaxChange::Deprecated,
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VersionDiagnostic {
+    pub(crate) range: lsp_types::Range,
+    pub(crate) message: String,
+    pub(crate) deprecated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnalysisOptions {
+    pub short_tags: bool,
+    pub builtins: builtins::Catalog,
+}
+
+impl From<&crate::config::Config> for AnalysisOptions {
+    fn from(config: &crate::config::Config) -> Self {
+        Self {
+            short_tags: config.short_open_tag,
+            builtins: builtins::Catalog::new(config.php_version),
+        }
+    }
+}
+
+impl AnalysisOptions {
+    pub(crate) fn grammar_target(self) -> Option<crate::php_version::Minor> {
+        let target = self.builtins.version();
+        (target != crate::php_version::PhpVersion::default()).then(|| target.minor())
+    }
+
+    pub(crate) fn default_version(short_tags: bool) -> Self {
+        Self {
+            short_tags,
+            builtins: builtins::Catalog::default(),
+        }
+    }
+}
+
 /// Tokenizes and analyses one file. `src` must be the exact bytes the
 /// client's text represents.
 pub fn analyze(src: &[u8], short_tags: bool) -> FileAnalysis {
-    analyze_file(src, short_tags, AnalysisMode::Index, None)
+    analyze_file(
+        src,
+        AnalysisOptions::default_version(short_tags),
+        AnalysisMode::Index,
+        None,
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn analyze_open(src: &[u8], short_tags: bool) -> FileAnalysis {
-    analyze_file(src, short_tags, AnalysisMode::Open, None)
+    analyze_file(
+        src,
+        AnalysisOptions::default_version(short_tags),
+        AnalysisMode::Open,
+        None,
+    )
 }
 
-pub(crate) fn analyze_at(path: &std::path::Path, src: &[u8], short_tags: bool) -> FileAnalysis {
-    analyze_file(src, short_tags, AnalysisMode::Index, Some(path))
+pub(crate) fn analyze_at(
+    path: &std::path::Path,
+    src: &[u8],
+    options: AnalysisOptions,
+) -> FileAnalysis {
+    analyze_file(src, options, AnalysisMode::Index, Some(path))
 }
 
 pub(crate) fn analyze_diagnostics_at(
     path: &std::path::Path,
     src: &[u8],
-    short_tags: bool,
+    options: AnalysisOptions,
 ) -> FileAnalysis {
-    analyze_file(src, short_tags, AnalysisMode::Diagnostics, Some(path))
+    analyze_file(src, options, AnalysisMode::Diagnostics, Some(path))
 }
 
 pub(crate) fn analyze_navigation_at(
     path: &std::path::Path,
     src: &[u8],
-    short_tags: bool,
+    options: AnalysisOptions,
 ) -> FileAnalysis {
-    analyze_file(src, short_tags, AnalysisMode::Navigation, Some(path))
+    analyze_file(src, options, AnalysisMode::Navigation, Some(path))
 }
 
 pub(crate) fn analyze_open_at(
     path: &std::path::Path,
     src: &[u8],
-    short_tags: bool,
+    options: AnalysisOptions,
 ) -> FileAnalysis {
-    analyze_file(src, short_tags, AnalysisMode::Open, Some(path))
+    analyze_file(src, options, AnalysisMode::Open, Some(path))
 }
 
 const ANONYMOUS_CLASS_PREFIX: &str = "\0anonymous:";
@@ -671,6 +988,7 @@ pub(crate) fn display_type_name(class: &str) -> &str {
     }
 }
 
+#[derive(Clone, Copy)]
 enum AnalysisMode {
     Index,
     Navigation,
@@ -680,23 +998,28 @@ enum AnalysisMode {
 
 fn analyze_file(
     src: &[u8],
-    short_tags: bool,
+    options: AnalysisOptions,
     mode: AnalysisMode,
     path: Option<&std::path::Path>,
 ) -> FileAnalysis {
+    let short_tags = options.short_tags;
     let collect_formatting_syntax = matches!(mode, AnalysisMode::Open);
-    let (tokens, lex_errors) = php_lexer::tokenize_and_errors(src, short_tags);
+    let version_check = options.grammar_target();
+    let (tokens, lex_errors) = php_parser::tokenize_for_editor(src, short_tags, version_check);
     let mut analysis = FileAnalysis {
         records: Arc::new(IndexedRecords {
             contexts: Box::new([NsContext::new(String::new())]),
             ..IndexedRecords::default()
         }),
-        short_tags,
+        options,
         tokens,
         positions: positions::SourcePositions::default(),
         formatting_syntax: None,
+        template_selectors: OnceLock::new(),
         repaired_tail: false,
         parse_error: None,
+        additional_parse_errors: Vec::new(),
+        versioned_syntax: Vec::new(),
         calls: Vec::new(),
         exit_regions: Vec::new(),
         return_checks: Vec::new(),
@@ -732,19 +1055,20 @@ fn analyze_file(
         }
     };
 
-    let parsed = if collect_formatting_syntax {
-        php_parser::parse_tokens_for_formatting(src, &analysis.tokens, lex_errors).map(
-            |(program, syntax)| {
-                analysis.formatting_syntax = Some(Arc::new(syntax));
-                program
-            },
-        )
-    } else {
-        php_parser::parse_tokens(src, &analysis.tokens, lex_errors)
-    };
+    let parsed = php_parser::parse_tokens_for_editor(
+        src,
+        &analysis.tokens,
+        lex_errors,
+        collect_formatting_syntax,
+        version_check,
+    );
     let mut symbol_text = Cow::Borrowed(text);
     let program = match parsed {
-        Ok(program) => Some(program),
+        Ok(parsed) => {
+            analysis.formatting_syntax = parsed.formatting.map(Arc::new);
+            analysis.versioned_syntax = parsed.versioned_syntax;
+            Some(parsed.program)
+        }
         Err(err) => {
             // The parser can report the start of the final token for EOF.
             let unexpected_eof = err
@@ -755,22 +1079,46 @@ fn analyze_file(
             } else {
                 err.offset
             };
-            let repaired = collect_formatting_syntax
-                .then(|| repair_open_buffer(text, short_tags, &analysis.tokens, &err))
-                .flatten();
-            analysis.parse_error = Some(SyntaxError {
-                line: err.line,
-                offset: err.offset as u32,
-                message: err.message,
+            let repaired = repair_buffer(
+                text,
+                short_tags,
+                &analysis.tokens,
+                &err,
+                collect_formatting_syntax,
+                version_check,
+                &mut analysis.additional_parse_errors,
+            );
+            let scanner_failed = err.scanner && err.offset < src.len();
+            analysis.parse_error = Some(err.into());
+            let repaired = repaired.map(|(parsed, source, repaired_tail)| {
+                analysis.versioned_syntax = parsed.versioned_syntax;
+                analysis
+                    .versioned_syntax
+                    .retain(|syntax| syntax.span.end as usize <= src.len());
+                (parsed.program, source, repaired_tail)
             });
-            if let Some((program, repaired, repaired_tail)) = repaired {
+            if let Some((program, repaired, repaired_tail)) = repaired
+                && collect_formatting_syntax
+            {
                 analysis.repaired_tail = repaired_tail;
                 symbol_text = Cow::Owned(repaired);
                 Some(program)
-            } else if err.scanner && err.offset < src.len() {
+            } else if scanner_failed {
                 None
             } else {
-                recover_program(src, short_tags, &analysis.tokens, recovery_offset)
+                recover_program(
+                    src,
+                    short_tags,
+                    &analysis.tokens,
+                    recovery_offset,
+                    version_check,
+                )
+                .map(|parsed| {
+                    if analysis.versioned_syntax.is_empty() {
+                        analysis.versioned_syntax = parsed.versioned_syntax;
+                    }
+                    parsed.program
+                })
             }
         }
     };
@@ -790,22 +1138,30 @@ fn analyze_file(
             &program,
             &analysis.tokens,
             path,
+            options.builtins,
             matches!(mode, AnalysisMode::Open | AnalysisMode::Diagnostics),
             matches!(mode, AnalysisMode::Open | AnalysisMode::Navigation),
         );
+        drop(program);
         *Arc::get_mut(&mut analysis.records).expect("analysis under construction") =
             IndexedRecords {
                 contexts: symbols.contexts.into_boxed_slice(),
-                decls: symbols.decls.into_boxed_slice(),
+                decls: freeze_records(symbols.decls, mode),
                 literal_constants: symbols.literal_constants.into_boxed_slice(),
-                literal_arrays: symbols.literal_arrays.into_boxed_slice(),
+                constant_values: symbols.constant_values.into_boxed_slice(),
                 defined_constants: symbols.defined_constants.into_boxed_slice(),
                 body_returns: symbols.body_returns,
+                callable_body_returns: symbols.callable_body_returns,
+                array_wrappers: symbols.array_wrappers,
+                array_call_inputs: symbols.array_call_inputs,
+                callable_string_hashes: symbols.callable_string_hashes,
+                opaque_array_invocation: symbols.opaque_array_invocation,
+                factories: symbols.factories,
                 throw_sites: symbols.throw_sites.into_boxed_slice(),
                 try_handlers: symbols.try_handlers.into_boxed_slice(),
                 deprecations: symbols.deprecations.into_boxed_slice(),
-                name_refs: symbols.name_refs.into_boxed_slice(),
-                member_refs: symbols.member_refs.into_boxed_slice(),
+                name_refs: freeze_records(symbols.name_refs, mode),
+                member_refs: freeze_records(symbols.member_refs, mode),
                 hooked_properties: symbols.hooked_properties,
                 heritage: symbols.heritage.into_boxed_slice(),
                 class_aliases: symbols.class_aliases.into_boxed_slice(),
@@ -832,12 +1188,32 @@ fn analyze_file(
     analysis
 }
 
-fn repair_open_buffer(
+fn freeze_records<T>(mut records: Vec<T>, mode: AnalysisMode) -> Box<[T]> {
+    // The allocator can keep the original size class when shrinking a Vec.
+    // Move substantially oversized buffers before retaining them in the index.
+    let excess = records.capacity() - records.len();
+    if matches!(mode, AnalysisMode::Index)
+        && excess >= records.len() / 8
+        && excess.saturating_mul(size_of::<T>()) >= 512
+    {
+        let mut packed = Vec::with_capacity(records.len());
+        packed.append(&mut records);
+        return packed.into_boxed_slice();
+    }
+    records.into_boxed_slice()
+}
+
+/// Discover subsequent syntax errors by repairing one statement at a time.
+/// Open documents also use the repaired AST for editor features.
+fn repair_buffer(
     text: &str,
     short_tags: bool,
     tokens: &[Token],
     original: &php_parser::ParseError,
-) -> Option<(php_ast::Program, String, bool)> {
+    open: bool,
+    target: Option<crate::php_version::Minor>,
+    errors: &mut Vec<SyntaxError>,
+) -> Option<(php_parser::EditorParse, String, bool)> {
     let mut source = Cow::Borrowed(text);
     let mut tokens = Cow::Borrowed(tokens);
     let mut error = Cow::Borrowed(original);
@@ -849,7 +1225,9 @@ fn repair_open_buffer(
                 && error.offset == source.len()
                 && error.message.starts_with("Unclosed '"))
         {
-            return repair_incomplete_tail(&source, short_tags, &tokens)
+            return open
+                .then(|| repair_incomplete_tail(&source, short_tags, &tokens, target))
+                .flatten()
                 .map(|(program, repaired)| (program, repaired, true));
         }
 
@@ -858,10 +1236,11 @@ fn repair_open_buffer(
             .into_iter()
             .flatten()
         {
+            let end = patch.end();
             let candidate = patch.apply(&source)?;
-            match php_parser::parse_with(candidate.as_bytes(), short_tags) {
+            match parse_repaired(candidate.as_bytes(), short_tags, target) {
                 Ok(program) => return Some((program, candidate, false)),
-                Err(later) if later.offset > error.offset => {
+                Err(later) if later.offset > error.offset && later.offset >= end => {
                     next = Some((candidate, later));
                     break;
                 }
@@ -869,11 +1248,22 @@ fn repair_open_buffer(
             }
         }
         let (candidate, later) = next?;
-        tokens = Cow::Owned(php_lexer::tokenize_with(candidate.as_bytes(), short_tags));
+        errors.push(later.clone().into());
+        tokens =
+            Cow::Owned(php_parser::tokenize_for_editor(candidate.as_bytes(), short_tags, target).0);
         source = Cow::Owned(candidate);
         error = Cow::Owned(later);
     }
     None
+}
+
+fn parse_repaired(
+    source: &[u8],
+    short_tags: bool,
+    target: Option<crate::php_version::Minor>,
+) -> Result<php_parser::EditorParse, php_parser::ParseError> {
+    let (tokens, errors) = php_parser::tokenize_for_editor(source, short_tags, target);
+    php_parser::parse_tokens_for_editor(source, &tokens, errors, false, target)
 }
 
 enum StatementRepair {
@@ -882,6 +1272,13 @@ enum StatementRepair {
 }
 
 impl StatementRepair {
+    fn end(&self) -> usize {
+        match *self {
+            Self::Semicolon(offset) => offset + 1,
+            Self::Mask(_, end) => end,
+        }
+    }
+
     fn apply(self, text: &str) -> Option<String> {
         let mut text = text.to_owned();
         match self {
@@ -1126,7 +1523,8 @@ fn repair_incomplete_tail(
     text: &str,
     short_tags: bool,
     tokens: &[Token],
-) -> Option<(php_ast::Program, String)> {
+    target: Option<crate::php_version::Minor>,
+) -> Option<(php_parser::EditorParse, String)> {
     let tail = tokens.iter().rfind(|token| !token.is_trivia())?;
     if matches!(tail.kind, K::InlineHtml | K::CloseTag) {
         return None;
@@ -1180,7 +1578,7 @@ fn repair_incomplete_tail(
             previous = Some(close);
         }
         repaired.push(';');
-        if let Ok(program) = php_parser::parse_with(repaired.as_bytes(), short_tags) {
+        if let Ok(program) = parse_repaired(repaired.as_bytes(), short_tags, target) {
             return Some((program, repaired));
         }
     }
@@ -1194,7 +1592,8 @@ fn recover_program(
     short_tags: bool,
     tokens: &[Token],
     error: usize,
-) -> Option<php_ast::Program> {
+    target: Option<crate::php_version::Minor>,
+) -> Option<php_parser::EditorParse> {
     let mut before = tokens
         .iter()
         .filter(|token| !token.is_trivia() && token.end <= error);
@@ -1207,7 +1606,7 @@ fn recover_program(
         if error >= src.len() || src[error] == b'}' {
             repaired[operator.start] = b';';
         }
-        return php_parser::parse_with(&repaired, short_tags).ok();
+        return parse_repaired(&repaired, short_tags, target).ok();
     }
     if error < src.len() {
         return None;
@@ -1215,7 +1614,7 @@ fn recover_program(
     let boundary = tokens
         .iter()
         .rfind(|token| matches!(token.kind, K::Char(b';' | b'}') | K::CloseTag))?;
-    php_parser::parse_with(&src[..boundary.end], short_tags).ok()
+    parse_repaired(&src[..boundary.end], short_tags, target).ok()
 }
 
 #[cfg(test)]
@@ -1223,19 +1622,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reference_text_reuses_scanned_names_and_preserves_raw_bytes_in_snapshots() {
+        let strings = Arc::new(index_strings::ScanStrings::default());
+        let _active = strings.install();
+        let analysis = analyze(b"<?php scan_name(); scan_name();", true);
+        let mut names = analysis.name_refs.to_vec();
+        assert_eq!(names.len(), 2);
+        assert!(Arc::ptr_eq(&names[0].name.text.0, &names[1].name.text.0));
+        let mut raw = names[0].clone();
+        raw.name.text = ReferenceText::new(b"raw_\xff", index_strings::intern);
+        names.push(raw);
+
+        let config = bincode::config::standard();
+        let bytes = bincode::serde::encode_to_vec(&names, config).unwrap();
+        let (restored, consumed): (Box<[NameRef]>, _) =
+            bincode::serde::borrow_decode_from_slice(&bytes, config).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(restored[2].name.text.as_ref(), b"raw_\xff");
+        assert!(Arc::ptr_eq(&names[0].name.text.0, &restored[0].name.text.0));
+    }
+
+    #[test]
     fn shares_deferred_prefixes_between_chained_references() {
         let source = b"<?php function probe(Builder $b) { $b->first()->second()->third(); }";
         let analysis = analyze(source, true);
-        let receiver = |name| {
+        let receiver = |name: &str| {
             let reference = analysis
                 .member_refs
                 .iter()
-                .find(|reference| reference.name == name)
+                .find(|reference| reference.name.as_ref() == name)
                 .unwrap();
             let Receiver::Value(ty) = &reference.receiver else {
                 panic!("expected deferred receiver for {name}")
             };
-            ty.as_ref()
+            ty.as_type().into_owned()
         };
         let types::TypeRef::MethodReturn(first) = receiver("second") else {
             panic!("expected first call result");
@@ -1246,7 +1666,7 @@ mod tests {
         let types::TypeRef::MethodReturn(prefix) = &second.receiver else {
             panic!("expected shared first call result");
         };
-        assert!(Arc::ptr_eq(first, prefix));
+        assert!(Arc::ptr_eq(&first, prefix));
         assert!(Arc::ptr_eq(&first.args, &second.args));
     }
 
@@ -1299,7 +1719,7 @@ mod tests {
         let call = analysis
             .member_refs
             .iter()
-            .find(|reference| reference.name == "run")
+            .find(|reference| reference.name.as_ref() == "run")
             .unwrap();
         assert_eq!(call.kind, MemberKind::Method);
         assert_eq!(call.span.start as usize, source.find("run").unwrap());
@@ -1335,11 +1755,11 @@ namespace Second {
             let member = analysis
                 .member_refs
                 .iter()
-                .find(|member| member.name == name)
+                .find(|member| member.name.as_ref() == name)
                 .unwrap();
             assert_eq!(member.span.start as usize, source.find(name).unwrap());
             assert!(
-                matches!(&member.receiver, Receiver::Class(class) if class == r"Library\Service")
+                matches!(&member.receiver, Receiver::Class(class) if class.as_ref() == r"Library\Service")
             );
         }
         assert!(
@@ -1349,6 +1769,18 @@ namespace Second {
                 .any(|decl| decl.fqn == r"Second\after")
         );
         assert!(!analysis.vars.iter().any(|var| var.name == "bad"));
+    }
+
+    #[test]
+    fn syntax_diagnostics_stop_at_the_repair_budget() {
+        let source = format!("<?php\n{}", "$bad = ;\n".repeat(8));
+        for analysis in [
+            analyze(source.as_bytes(), true),
+            analyze_open(source.as_bytes(), true),
+        ] {
+            let lines: Vec<_> = analysis.syntax_errors().map(|error| error.line).collect();
+            assert_eq!(lines, [2, 3, 4, 5, 6]);
+        }
     }
 
     #[test]
@@ -1427,7 +1859,7 @@ final class After {}
             analysis
                 .member_refs
                 .iter()
-                .any(|member| member.name == "run")
+                .any(|member| member.name.as_ref() == "run")
         );
 
         let source = b"<?php function edit(Service $value) { broken([); $value->run(); }";
@@ -1478,7 +1910,7 @@ $s->run("a");
         assert_eq!(decl(&analysis, "helper").fqn, "App\\helper");
         assert_eq!(decl(&analysis, "helper").kind, DeclKind::Function);
         assert_eq!(
-            decl(&analysis, "helper").detail,
+            decl(&analysis, "helper").detail.as_ref(),
             "function helper(int $a): string"
         );
 
@@ -1490,6 +1922,10 @@ $s->run("a");
             Some("app\\service")
         );
         assert_eq!(decl(&analysis, "count").kind, DeclKind::Property);
+        assert!(Arc::ptr_eq(
+            decl(&analysis, "run").container.as_ref().unwrap(),
+            decl(&analysis, "count").container.as_ref().unwrap(),
+        ));
         assert_eq!(decl(&analysis, "KIND").kind, DeclKind::ClassConst);
         assert_eq!(decl(&analysis, "run").return_type.as_deref(), Some("int"));
     }
@@ -1513,7 +1949,7 @@ $s->run("a");
         let count = analysis
             .member_refs
             .iter()
-            .find(|member| member.name == "count")
+            .find(|member| member.name.as_ref() == "count")
             .expect("$this->count");
         assert_eq!(count.kind, MemberKind::Property);
         assert_eq!(count.receiver, Receiver::This);
@@ -1526,7 +1962,7 @@ $s->run("a");
         let run = analysis
             .member_refs
             .iter()
-            .find(|member| member.name == "run")
+            .find(|member| member.name.as_ref() == "run")
             .expect("$s->run");
         assert_eq!(run.kind, MemberKind::Method);
         assert_eq!(run.receiver, Receiver::Class("App\\Service".into()));

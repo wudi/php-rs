@@ -6,10 +6,11 @@ use lsp_types::{
     DocumentFormattingParams, DocumentRangeFormattingParams, FormattingOptions, Range, TextEdit,
     request as r,
 };
-use php_lexer::{Token, TokenKind as K, tokenize_with};
+use php_lexer::{Token, TokenKind as K};
 use php_parser::{FormattingSyntax, TokenRole};
 
 use crate::{
+    analysis::AnalysisOptions,
     document::Document,
     features::{null, ok, params},
     server::Server,
@@ -41,7 +42,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
             syntax,
             &options,
             range,
-            server.config.short_open_tag,
+            analysis.options,
             server.config.formatting_layout,
         );
         if server.config.formatting_embedded {
@@ -61,7 +62,7 @@ fn format(
     syntax: &FormattingSyntax,
     options: &FormattingOptions,
     range: Option<Range>,
-    short_tags: bool,
+    analysis: AnalysisOptions,
     layout: bool,
 ) -> Vec<TextEdit> {
     let text = &document.text;
@@ -115,6 +116,8 @@ fn format(
         }
         let left_role = right_role;
         right_role = role_at(right.start);
+        let left = spacing_token(left, left_role);
+        let right = spacing_token(right, right_role);
         match left.kind {
             K::OpenTag | K::OpenTagWithEcho => php = true,
             K::CloseTag => php = false,
@@ -244,8 +247,8 @@ fn format(
         if layout
             && left.end >= start
             && let Some(replacement) = layout_gap(
-                left,
-                right,
+                &left,
+                &right,
                 left_role,
                 right_role,
                 statement_start,
@@ -331,7 +334,11 @@ fn format(
         cursor = *end;
     }
     preview.push_str(&text[cursor..]);
-    let preview_tokens = tokenize_with(preview.as_bytes(), short_tags);
+    let (preview_tokens, _) = php_parser::tokenize_for_editor(
+        preview.as_bytes(),
+        analysis.short_tags,
+        analysis.grammar_target(),
+    );
     let line = |token: &Token| if layout { 0 } else { token.line };
     let same_tokens = significant
         .iter()
@@ -371,6 +378,15 @@ fn significant_text<'a>(token: &Token, bytes: &'a [u8], layout: bool) -> &'a [u8
     } else {
         text
     }
+}
+
+fn spacing_token(token: &Token, role: Option<TokenRole>) -> Token {
+    let kind = match role {
+        Some(TokenRole::BraceOffsetOpen) => K::Char(b'['),
+        Some(TokenRole::BraceOffsetClose) => K::Char(b']'),
+        _ => token.kind,
+    };
+    Token { kind, ..*token }
 }
 
 enum LayoutGap {
@@ -507,7 +523,7 @@ fn spacing(
     if matches!(left_role, Some(CompactDeclare | ImportGroupOpen))
         || matches!(
             right_role,
-            Some(CompactDeclare | ImportGroupOpen | ImportGroupClose)
+            Some(CompactDeclare | ImportGroupOpen | ImportGroupClose | BraceOffsetOpen)
         )
     {
         return Some("");
@@ -654,7 +670,7 @@ mod tests {
             analysis.formatting_syntax.as_deref().unwrap(),
             options,
             range,
-            true,
+            analysis.options,
             layout,
         )
     }

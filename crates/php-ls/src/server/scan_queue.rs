@@ -19,7 +19,7 @@ type Slot = (Rank, i64, usize);
 struct File {
     path: PathBuf,
     vendor: bool,
-    slot: Slot,
+    slot: Option<Slot>,
 }
 
 enum StemFiles {
@@ -58,6 +58,7 @@ impl StemFiles {
 
 pub(super) struct ScanQueue {
     pending: BTreeSet<Slot>,
+    next_normal: usize,
     files: Vec<Option<File>>,
     by_stem: HashMap<Box<str>, StemFiles>,
     first_order: i64,
@@ -67,7 +68,6 @@ pub(super) struct ScanQueue {
 impl FromIterator<(PathBuf, bool)> for ScanQueue {
     fn from_iter<T: IntoIterator<Item = (PathBuf, bool)>>(files: T) -> Self {
         let mut by_stem: HashMap<Box<str>, StemFiles> = HashMap::new();
-        let mut pending = BTreeSet::new();
         let files: Vec<_> = files
             .into_iter()
             .enumerate()
@@ -86,13 +86,16 @@ impl FromIterator<(PathBuf, bool)> for ScanQueue {
                     }
                     add(stem);
                 }
-                let slot = (Rank::Normal, id as i64, id);
-                pending.insert(slot);
-                Some(File { path, vendor, slot })
+                Some(File {
+                    path,
+                    vendor,
+                    slot: None,
+                })
             })
             .collect();
         Self {
-            pending,
+            pending: BTreeSet::new(),
+            next_normal: 0,
             first_order: 0,
             last_order: files.len() as i64,
             files,
@@ -103,7 +106,12 @@ impl FromIterator<(PathBuf, bool)> for ScanQueue {
 
 impl ScanQueue {
     pub(super) fn pop_front(&mut self) -> Option<(PathBuf, bool)> {
-        let (_, _, id) = self.pending.pop_first()?;
+        // Every rearranged candidate either has a higher rank or was
+        // moved back to the front of the normal rank.
+        let id = match self.pending.pop_first() {
+            Some((_, _, id)) => id,
+            None => self.pop_normal()?,
+        };
         let file = self.files[id].take().expect("queued scan file");
         if let Some(stem) = normalized_stem(&file.path) {
             self.remove_stem(&stem);
@@ -115,6 +123,18 @@ impl ScanQueue {
             }
         }
         Some((file.path, file.vendor))
+    }
+
+    fn pop_normal(&mut self) -> Option<usize> {
+        while let Some(file) = self.files.get(self.next_normal) {
+            let id = self.next_normal;
+            self.next_normal += 1;
+            if let Some(file) = file {
+                debug_assert!(file.slot.is_none());
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn remove_stem(&mut self, stem: &str) {
@@ -158,7 +178,9 @@ impl ScanQueue {
     }
 
     pub(super) fn reprioritize_all(&mut self, rank: impl Fn(&Path) -> Rank) {
-        let changes = self.rank_changes(self.pending.iter().map(|&(_, _, id)| id), rank);
+        // The cursor advances only when there are no rearranged candidates,
+        // so no live slot can precede it.
+        let changes = self.rank_changes(self.next_normal..self.files.len(), rank);
         self.apply_changes(changes);
     }
 
@@ -172,7 +194,8 @@ impl ScanQueue {
             .filter_map(|id| {
                 let file = self.files[id].as_ref()?;
                 let new_rank = rank(&file.path);
-                (new_rank != file.slot.0).then_some((file.slot, new_rank))
+                let previous = file.slot.unwrap_or((Rank::Normal, id as i64, id));
+                (new_rank != previous.0).then_some((previous, new_rank))
             })
             .collect()
     }
@@ -194,7 +217,7 @@ impl ScanQueue {
     fn move_file(&mut self, previous: Slot, next: Slot) {
         self.pending.remove(&previous);
         self.pending.insert(next);
-        self.files[next.2].as_mut().expect("queued scan file").slot = next;
+        self.files[next.2].as_mut().expect("queued scan file").slot = Some(next);
     }
 }
 
@@ -285,5 +308,24 @@ mod tests {
             remaining,
             [paths[3], paths[0], paths[4], paths[2]].map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn demotion_keeps_previously_prioritized_files_before_unmoved_files() {
+        let paths = ["first.php", "second.php", "third.php", "fourth.php"];
+        let mut queue: ScanQueue = paths.into_iter().map(|path| (path.into(), false)).collect();
+        queue.reprioritize_stems(["third", "fourth"], |_| Rank::Classmap);
+        queue.reprioritize_all(|path| {
+            if path == Path::new("fourth.php") {
+                Rank::Classmap
+            } else {
+                Rank::Normal
+            }
+        });
+        assert_eq!(queue.pop_front().unwrap().0, Path::new(paths[3]));
+        assert_eq!(queue.pop_front().unwrap().0, Path::new(paths[2]));
+        assert_eq!(queue.pop_front().unwrap().0, Path::new(paths[0]));
+        assert_eq!(queue.pop_front().unwrap().0, Path::new(paths[1]));
+        assert!(queue.pop_front().is_none());
     }
 }

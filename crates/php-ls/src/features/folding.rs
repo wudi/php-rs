@@ -13,7 +13,6 @@ use crate::analysis::{self, DeclKind, FileAnalysis};
 use crate::document::LineIndex;
 use crate::features::{null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 /// Upper bound for one document's folding ranges.
 const RANGE_LIMIT: usize = 5000;
@@ -32,7 +31,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     let Some(params) = params::<FoldingRangeParams>(request) else {
         return Some(null(request));
     };
-    let Some(path) = uri::to_path(&params.text_document.uri) else {
+    let Some(path) = server.path_for(&params.text_document.uri) else {
         return Some(null(request));
     };
     let Some((text, lines)) = server.line_index(&path) else {
@@ -401,7 +400,7 @@ mod tests {
         let mut server = Server::new(connection, crate::config::Config::default());
         let path = std::path::PathBuf::from("/tmp/php-ls-folding.php");
         server.open_document(path.clone(), 1, "<?php\nfunction f()\n{\n}\n".to_owned());
-        let uri = uri::from_path(&path).expect("uri");
+        let uri = crate::uri::from_path(&path).expect("uri");
         let request = Request {
             id: lsp_server::RequestId::from(1),
             method: r::FoldingRangeRequest::METHOD.to_owned(),

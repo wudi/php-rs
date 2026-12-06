@@ -8,8 +8,22 @@ const {
   serverSettings,
 } = require("../src/config");
 
+test("forwards the project PHP release", () => {
+  assert.equal(serverSettings({ phpVersion: " 7.4.33 " }).phpVersion, "7.4.33");
+  assert.equal(serverSettings({}).phpVersion, "8.5");
+});
+
+test("uses the Drupal index defaults and honors a workspace override", () => {
+  const { contributes } = require("../package.json");
+  const settings = contributes.configuration.properties["phpLs.extensions"];
+  assert.deepEqual(serverSettings({}).extensions, settings.default);
+  assert.ok(settings.default.includes("module"));
+  assert.ok(settings.default.includes("install"));
+  assert.deepEqual(serverSettings({ extensions: ["php"] }).extensions, ["php"]);
+});
+
 test("uses the public php-rs download page", () => {
-  assert.equal(DOWNLOAD_URL, "https://github.com/wudi/php-rs");
+  assert.equal(DOWNLOAD_URL, "https://github.com/wudi/php-rs/releases");
 });
 
 test("expands a portable server path and removes a trailing transport flag", () => {
@@ -85,4 +99,18 @@ test("resolution falls back from the workspace binary to PATH", () => {
   });
 
   assert.deepEqual(result, { command: "/opt/bin/php-ls" });
+});
+
+test("a packaged binary takes precedence over workspace and PATH discovery", () => {
+  const options = {
+    bundledPath: "/extensions/php-rs/bin/php-ls",
+    workspaceFolders: ["/work/framework"],
+    pathEntries: ["/opt/bin"],
+    home: "/home/dev",
+    exists: () => true,
+  };
+  assert.deepEqual(resolveExecutable(options), { command: options.bundledPath });
+  assert.deepEqual(resolveExecutable({ ...options, explicitPath: "/custom/php-ls" }), {
+    command: "/custom/php-ls",
+  });
 });

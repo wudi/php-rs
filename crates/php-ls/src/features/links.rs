@@ -1,7 +1,9 @@
 //! Document links for static include paths and local PHPDoc references.
 
+use std::borrow::Cow;
 use std::ops::Range as Bytes;
 use std::path::Path;
+use std::sync::Arc;
 
 use lsp_server::{Request, Response};
 use lsp_types::request::Request as _;
@@ -10,10 +12,11 @@ use php_ast::Span;
 use php_lexer::{Token, TokenKind as K};
 use php_parser::lit;
 
-use crate::analysis::FileAnalysis;
+use crate::analysis::{FileAnalysis, TemplateSelectors};
 use crate::features::{null, ok, params};
 use crate::server::Server;
-use crate::uri;
+
+use super::embedded_echo::{ProjectedEcho, echo_close, projected_echo};
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     if request.method != r::DocumentLinkRequest::METHOD {
@@ -79,7 +82,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
         if !target.is_file() {
             continue;
         }
-        let Some(target) = uri::from_path(&target) else {
+        let Some(target) = server.uri_for(&server.workspace_path(target)) else {
             continue;
         };
         links.push(DocumentLink {
@@ -132,31 +135,251 @@ pub(super) fn html_completion(
     context
 }
 
-pub(super) fn html_selectors(text: &str, analysis: &FileAnalysis, marker: u8) -> Vec<String> {
+pub(super) struct EmbeddedPrefix<'a> {
+    pub text: Cow<'a, str>,
+    pub fragment: &'a Token,
+    pub offset: usize,
+}
+
+impl<'a> EmbeddedPrefix<'a> {
+    /// The part of an identifier or value supplied before the written fragment.
+    pub fn fixed_len(&self, prefix: &str) -> usize {
+        prefix
+            .len()
+            .saturating_sub(self.offset - self.fragment.start)
+    }
+
+    /// Read the rest of a selector through known echoes up to its delimiter.
+    pub fn selector_suffix(
+        &self,
+        text: &'a str,
+        analysis: &FileAnalysis,
+        stop: impl Fn(u8) -> bool,
+    ) -> Option<(Cow<'a, str>, u8)> {
+        let written = &text[self.offset..self.fragment.end];
+        if let Some(end) = written.bytes().position(&stop) {
+            return Some((Cow::Borrowed(&written[..end]), written.as_bytes()[end]));
+        }
+        let tokens = &analysis.tokens;
+        let mut index = tokens.partition_point(|token| token.end <= self.fragment.end);
+        let mut projected = written.to_owned();
+        while let Some(token) = tokens.get(index) {
+            let part = match token.kind {
+                K::InlineHtml => Cow::Borrowed(&text[token.start..token.end]),
+                K::OpenTagWithEcho => {
+                    let close = echo_close(tokens, index + 1, text.len())?;
+                    let rendered = static_echo_at(text, tokens, index, close)?;
+                    index = close;
+                    rendered
+                }
+                _ => return None,
+            };
+            if let Some(end) = part.bytes().position(&stop) {
+                projected.push_str(&part[..end]);
+                return Some((Cow::Owned(projected), part.as_bytes()[end]));
+            }
+            projected.push_str(&part);
+            index += 1;
+        }
+        None
+    }
+}
+
+fn static_echo_at<'a>(
+    text: &'a str,
+    tokens: &[Token],
+    open: usize,
+    close: usize,
+) -> Option<Cow<'a, str>> {
+    let body = &tokens[open + 1..close];
+    if body.iter().any(|token| {
+        !token.is_trivia()
+            && !matches!(
+                token.kind,
+                K::LNumber
+                    | K::ConstantEncapsedString
+                    | K::Char(b'(' | b')' | b'+' | b'-' | b'*' | b'%' | b'.' | b';')
+            )
+    }) {
+        return None;
+    }
+    let ProjectedEcho::Static(value) =
+        projected_echo(text, tokens[open].start..tokens[close].end, body, |_| false)?
+    else {
+        return None;
+    };
+    Some(value)
+}
+
+/// Render known short echoes for language queries and mark unknown PHP output.
+/// Only the final, written fragment can receive completion edits.
+pub(super) fn embedded_prefix<'a>(
+    text: &'a str,
+    analysis: &'a FileAnalysis,
+    range: Bytes<usize>,
+) -> Option<EmbeddedPrefix<'a>> {
+    let offset = range.end;
+    let fragment = super::util::tokens_at(&analysis.tokens, range.end, true)
+        .find(|token| token.kind == K::InlineHtml)?;
+    let source = if fragment.start <= range.start {
+        Cow::Borrowed(&text[range])
+    } else {
+        let tokens = &analysis.tokens;
+        let mut index = tokens.partition_point(|token| token.end <= range.start);
+        let mut cursor = range.start;
+        let mut projected = String::new();
+        while let Some(token) = tokens.get(index).filter(|token| token.start < offset) {
+            if token.kind == K::InlineHtml {
+                let start = token.start.max(range.start);
+                if cursor < start {
+                    projected.push('\0');
+                }
+                cursor = token.end.min(offset);
+                projected.push_str(&text[start..cursor]);
+            } else if token.kind == K::OpenTagWithEcho
+                && token.start >= range.start
+                && let Some(close) = echo_close(tokens, index + 1, offset)
+            {
+                let end = tokens[close].end;
+                if let Some(value) = static_echo_at(text, tokens, index, close) {
+                    if cursor < token.start {
+                        projected.push('\0');
+                    }
+                    projected.push_str(&value);
+                    cursor = end;
+                }
+                index = close;
+            }
+            index += 1;
+        }
+        if cursor < offset {
+            projected.push('\0');
+        }
+        Cow::Owned(projected)
+    };
+    Some(EmbeddedPrefix {
+        text: source,
+        fragment,
+        offset,
+    })
+}
+
+fn project_html(text: &str, tokens: &[Token], range: Bytes<usize>) -> Vec<u8> {
+    let mut projection = vec![0; range.len()];
+    let first = tokens.partition_point(|token| token.end <= range.start);
+    for token in tokens[first..]
+        .iter()
+        .take_while(|token| token.start < range.end)
+    {
+        if token.kind == K::InlineHtml {
+            let start = token.start.max(range.start);
+            let end = token.end.min(range.end);
+            projection[start - range.start..end - range.start]
+                .copy_from_slice(&text.as_bytes()[start..end]);
+        }
+    }
+    projection
+}
+
+struct HtmlEcho {
+    rendered: Bytes<usize>,
+    source: Bytes<usize>,
+    literal_start: Option<usize>,
+}
+
+/// Render only known echoes in the HTML used for selector lookup. Keep the
+/// surrounding source coordinates for definition ranges. The editor's HTML
+/// contexts and format ranges continue to use byte-preserving masks.
+fn project_selector_html(text: &str, tokens: &[Token]) -> (Vec<u8>, Vec<HtmlEcho>) {
+    let mut output = Vec::with_capacity(text.len());
+    let mut echoes = Vec::new();
+    let mut cursor = 0;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        if token.kind == K::InlineHtml {
+            output.resize(output.len() + token.start - cursor, 0);
+            output.extend_from_slice(&text.as_bytes()[token.start..token.end]);
+            cursor = token.end;
+        } else if token.kind == K::OpenTagWithEcho
+            && let Some(close) = echo_close(tokens, index + 1, text.len())
+        {
+            if let Some(rendered) = static_echo_at(text, tokens, index, close) {
+                output.resize(output.len() + token.start - cursor, 0);
+                let start = output.len();
+                output.extend_from_slice(rendered.as_bytes());
+                let literal_start = match rendered {
+                    Cow::Borrowed(literal) => {
+                        Some(literal.as_ptr() as usize - text.as_ptr() as usize)
+                    }
+                    Cow::Owned(_) => None,
+                };
+                cursor = tokens[close].end;
+                echoes.push(HtmlEcho {
+                    rendered: start..output.len(),
+                    source: token.start..cursor,
+                    literal_start,
+                });
+            }
+            index = close;
+        }
+        index += 1;
+    }
+    output.resize(output.len() + text.len() - cursor, 0);
+    (output, echoes)
+}
+
+fn selector_source_edge(echoes: &[HtmlEcho], byte: usize, after: bool) -> u32 {
+    let i = echoes.partition_point(|echo| echo.rendered.end <= byte);
+    if let Some(echo) = echoes.get(i).filter(|echo| echo.rendered.start <= byte) {
+        if let Some(start) = echo.literal_start {
+            return (start + byte - echo.rendered.start + usize::from(after)) as u32;
+        }
+        // An evaluated expression has no byte-for-byte source spelling.
+        return (if after {
+            echo.source.end
+        } else {
+            echo.source.start
+        }) as u32;
+    }
+    let source = if i == 0 {
+        byte
+    } else {
+        let previous = &echoes[i - 1];
+        previous.source.end + byte - previous.rendered.end
+    };
+    (source + usize::from(after)) as u32
+}
+
+pub(super) fn html_selectors<'a>(
+    text: &str,
+    analysis: &'a FileAnalysis,
+    marker: u8,
+) -> Vec<&'a str> {
     let mut names: Vec<_> = html_selector_spans(text, analysis, marker)
-        .into_iter()
-        .map(|(name, _)| name)
+        .iter()
+        .map(|(name, _)| name.as_str())
         .collect();
     names.sort_unstable();
     names.dedup();
     names
 }
 
-pub(super) fn html_selector_spans(
+pub(super) fn html_selector_spans<'a>(
     text: &str,
-    analysis: &FileAnalysis,
+    analysis: &'a FileAnalysis,
     marker: u8,
-) -> Vec<(String, Span)> {
-    let mut names = Vec::new();
-    scan_html(
-        text,
-        analysis,
-        text.len(),
-        None,
-        Some((marker, &mut names)),
-        None,
-    );
-    names
+) -> &'a [(String, Span)] {
+    // CSS and DOM requests share this index until a new file analysis replaces it.
+    let targets = analysis.template_selectors.get_or_init(|| {
+        let mut targets = TemplateSelectors::default();
+        scan_html(text, analysis, text.len(), None, Some(&mut targets), None);
+        Arc::new(targets)
+    });
+    if marker == b'.' {
+        &targets.classes
+    } else {
+        &targets.ids
+    }
 }
 
 pub(super) enum EmbeddedRegion {
@@ -226,25 +449,22 @@ fn scan_html(
     analysis: &FileAnalysis,
     end: usize,
     mut prefix: Option<&mut Option<HtmlCompletion>>,
-    mut selectors: Option<(u8, &mut Vec<(String, Span)>)>,
+    mut selectors: Option<&mut TemplateSelectors>,
     mut embedded: Option<&mut Vec<EmbeddedRegion>>,
 ) -> Vec<(Span, String)> {
-    let regions: Vec<_> = analysis
+    if !analysis
         .tokens
         .iter()
-        .filter(|token| token.kind == K::InlineHtml)
-        .collect();
-    if regions.is_empty() {
+        .any(|token| token.kind == K::InlineHtml)
+    {
         return Vec::new();
     }
-    let mut projection = vec![0; end];
-    for token in &regions {
-        if token.start >= end {
-            break;
-        }
-        let stop = token.end.min(end);
-        projection[token.start..stop].copy_from_slice(&text.as_bytes()[token.start..stop]);
-    }
+    let (projection, echoes) = if selectors.is_some() {
+        project_selector_html(text, &analysis.tokens)
+    } else {
+        (project_html(text, &analysis.tokens, 0..end), Vec::new())
+    };
+    let end = projection.len();
     let mut cursor = 0;
     let mut raw_tag: Option<RawTag<'_>> = None;
     let mut paths = Vec::new();
@@ -383,9 +603,11 @@ fn scan_html(
             continue;
         }
         let mut tag_paths = Vec::new();
-        let mut tag_selectors = Vec::new();
+        let mut tag_selectors = TemplateSelectors::default();
         let mut javascript = true;
         let mut raw_type_seen = false;
+        let mut id_seen = false;
+        let mut class_seen = false;
         let mut tag_regions = Vec::new();
         let mut previous_end = cursor;
         let mut seen = Vec::new();
@@ -394,11 +616,19 @@ fn scan_html(
             let byte = projection[cursor];
             attribute_start = None;
             if byte == b'>' {
-                if let Some(regions) = &mut embedded
-                    && !projection[start..cursor].contains(&0)
-                {
-                    tag_gap(&projection, &mut tag_regions, previous_end..cursor, "");
-                    regions.append(&mut tag_regions);
+                if let Some(regions) = &mut embedded {
+                    let tag_bytes = &projection[start..cursor];
+                    if let Some(first) = tag_bytes.iter().position(|byte| *byte == 0) {
+                        let last = tag_bytes.iter().rposition(|byte| *byte == 0).unwrap();
+                        // A projected style value requires a written tag boundary.
+                        regions.extend(tag_regions.into_iter().filter(|region| {
+                            matches!(region, EmbeddedRegion::StyleAttribute(value, Some(_))
+                                if value.start <= start + first && start + last < value.end)
+                        }));
+                    } else {
+                        tag_gap(&projection, &mut tag_regions, previous_end..cursor, "");
+                        regions.append(&mut tag_regions);
+                    }
                 }
                 cursor += 1;
                 if prefix.is_some() {
@@ -408,8 +638,9 @@ fn scan_html(
                     }
                 }
                 paths.append(&mut tag_paths);
-                if let Some((_, names)) = &mut selectors {
-                    names.append(&mut tag_selectors);
+                if let Some(targets) = &mut selectors {
+                    targets.ids.append(&mut tag_selectors.ids);
+                    targets.classes.append(&mut tag_selectors.classes);
                 }
                 if tag.eq_ignore_ascii_case(b"plaintext") {
                     return paths;
@@ -476,6 +707,17 @@ fn scan_html(
             let style = tag.eq_ignore_ascii_case(b"style");
             let raw_type = (script || style) && key.eq_ignore_ascii_case(b"type") && !raw_type_seen;
             raw_type_seen |= raw_type;
+            let selector = if selectors.is_none() {
+                None
+            } else if key.eq_ignore_ascii_case(b"class")
+                && !std::mem::replace(&mut class_seen, true)
+            {
+                Some((&mut tag_selectors.classes, true))
+            } else if key.eq_ignore_ascii_case(b"id") && !std::mem::replace(&mut id_seen, true) {
+                Some((&mut tag_selectors.ids, false))
+            } else {
+                None
+            };
             if projection.get(cursor) != Some(&b'=') {
                 continue;
             }
@@ -504,8 +746,7 @@ fn scan_html(
             }
             let value_end = cursor;
             if raw_type {
-                let value = text
-                    .get(value_start..value_end)
+                let value = std::str::from_utf8(&projection[value_start..value_end])
                     .unwrap_or_default()
                     .trim_ascii();
                 javascript = !projection[value_start..value_end].contains(&0)
@@ -515,7 +756,8 @@ fn scan_html(
             }
 
             if cursor == end
-                && !projection[value_start..value_end].contains(&0)
+                && (key.eq_ignore_ascii_case(b"style")
+                    || !projection[value_start..value_end].contains(&0))
                 && let Some(prefix) = prefix.as_deref_mut()
                 && let (Ok(tag), Ok(attribute)) =
                     (std::str::from_utf8(tag), std::str::from_utf8(key))
@@ -530,7 +772,7 @@ fn scan_html(
             if embedded.is_some()
                 && key.eq_ignore_ascii_case(b"style")
                 && quote.is_none_or(|quote| projection.get(value_end) == Some(&quote))
-                && !projection[value_start..value_end].contains(&0)
+                && (quote.is_some() || !projection[value_start..value_end].contains(&0))
             {
                 tag_regions.push(EmbeddedRegion::StyleAttribute(
                     value_start..value_end,
@@ -539,10 +781,8 @@ fn scan_html(
             }
             cursor += usize::from(quote.is_some() && cursor < projection.len());
             previous_end = cursor;
-            if let Some((marker, _)) = &selectors
-                && key.eq_ignore_ascii_case(if *marker == b'.' { b"class" } else { b"id" })
-                && !projection[value_start..value_end].contains(&0)
-                && let Some(value) = text.get(value_start..value_end)
+            if let Some((targets, is_class)) = selector
+                && let Ok(value) = std::str::from_utf8(&projection[value_start..value_end])
             {
                 for name in value.split_ascii_whitespace() {
                     if name
@@ -552,20 +792,21 @@ fn scan_html(
                         && name
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                        && (*marker == b'.' || name == value)
+                        && (is_class || name == value)
                     {
                         let start = value_start + name.as_ptr() as usize - value.as_ptr() as usize;
-                        tag_selectors.push((
+                        targets.push((
                             name.to_owned(),
                             Span {
-                                start: start as u32,
-                                end: (start + name.len()) as u32,
+                                start: selector_source_edge(&echoes, start, false),
+                                end: selector_source_edge(&echoes, start + name.len() - 1, true),
                             },
                         ));
                     }
                 }
             }
-            if (key.eq_ignore_ascii_case(b"href") || key.eq_ignore_ascii_case(b"src"))
+            if selectors.is_none()
+                && (key.eq_ignore_ascii_case(b"href") || key.eq_ignore_ascii_case(b"src"))
                 && value_start < value_end
                 && !projection[value_start..value_end].contains(&0)
                 && let Some(value) = text.get(value_start..value_end)
@@ -594,7 +835,7 @@ fn scan_html(
     if let Some(raw_tag) = raw_tag
         && let Some(prefix) = prefix
     {
-        if raw_tag.name.eq_ignore_ascii_case(b"style") {
+        if raw_tag.format_body && raw_tag.name.eq_ignore_ascii_case(b"style") {
             *prefix = Some(HtmlCompletion::Style(raw_tag.body_start));
         } else if raw_tag.format_body && raw_tag.name.eq_ignore_ascii_case(b"script") {
             *prefix = Some(HtmlCompletion::Script(raw_tag.body_start));

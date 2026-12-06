@@ -10,6 +10,7 @@ pub mod analysis;
 pub mod config;
 pub mod document;
 pub mod features;
+pub mod php_version;
 pub mod protocol;
 pub mod server;
 pub mod uri;
@@ -129,11 +130,18 @@ pub fn server_capabilities() -> ServerCapabilities {
 /// Runs the initialize handshake and then the message loop.
 pub fn run(connection: Connection) -> Result<()> {
     let (id, params) = connection.initialize_start()?;
+    // LSP 3.17 uses "diagnostics" here. lsp-types 0.97 only reads "diagnostic".
+    let diagnostic_refresh = params
+        .pointer("/capabilities/workspace/diagnostics/refreshSupport")
+        .and_then(serde_json::Value::as_bool);
     let params: InitializeParams = serde_json::from_value(params)?;
 
     let mut server = Server::new(connection, Config::default());
     server.enable_background_indexing();
     protocol::apply_initialize(&mut server, &params);
+    if let Some(refresh) = diagnostic_refresh {
+        server.diagnostic_refresh_support = refresh;
+    }
 
     server
         .connection

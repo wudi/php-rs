@@ -12,17 +12,15 @@ use std::collections::{HashMap, HashSet};
 use lsp_server::{Request, Response};
 use lsp_types::request::Request as _;
 use lsp_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, TextEdit,
-    WorkspaceEdit, request as r,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, NumberOrString,
+    TextEdit, Uri, WorkspaceEdit, request as r,
 };
 use php_lexer::{Token, TokenKind};
 
-use crate::analysis::builtins;
 use crate::analysis::resolve::{name_text, split_last};
 use crate::analysis::{DeclKind, FileAnalysis, RefKind};
-use crate::features::{null, ok, params};
+use crate::features::{null, ok, params, util};
 use crate::server::Server;
-use crate::uri;
 
 mod phpdoc_throws;
 
@@ -45,7 +43,7 @@ pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
 }
 
 fn code_actions(server: &Server, params: &CodeActionParams) -> Vec<CodeActionOrCommand> {
-    let Some(path) = uri::to_path(&params.text_document.uri) else {
+    let Some(path) = server.path_for(&params.text_document.uri) else {
         return Vec::new();
     };
     let Some(text) = server.text(&path) else {
@@ -53,13 +51,23 @@ fn code_actions(server: &Server, params: &CodeActionParams) -> Vec<CodeActionOrC
     };
     let analysis = match server.analyses.get(&path) {
         Some(analysis) => analysis.clone(),
-        None => crate::analysis::analyze(text.as_bytes(), server.config.short_open_tag),
+        None => crate::analysis::analyze_at(&path, text.as_bytes(), (&server.config).into()),
     };
 
     let mut actions = Vec::new();
     if wanted(&params.context.only, &CodeActionKind::QUICKFIX) {
         for diagnostic in &params.context.diagnostics {
-            import_fixes(server, &analysis, &path, diagnostic, &mut actions);
+            if matches!(&diagnostic.code, Some(NumberOrString::String(code)) if code == "php-version-syntax")
+            {
+                actions.extend(syntax_fix(
+                    &analysis,
+                    &text,
+                    &params.text_document.uri,
+                    diagnostic,
+                ));
+            } else {
+                import_fixes(server, &analysis, &path, diagnostic, &mut actions);
+            }
         }
     }
     if wanted(&params.context.only, &CodeActionKind::REFACTOR_REWRITE)
@@ -107,6 +115,34 @@ fn code_actions(server: &Server, params: &CodeActionParams) -> Vec<CodeActionOrC
         }));
     }
     actions
+}
+
+fn syntax_fix(
+    analysis: &FileAnalysis,
+    text: &str,
+    uri: &Uri,
+    diagnostic: &Diagnostic,
+) -> Option<CodeActionOrCommand> {
+    let lines = crate::document::LineIndex::new(text);
+    let start = lines.offset(text, diagnostic.range.start);
+    let end = lines.offset(text, diagnostic.range.end);
+    let syntax = analysis
+        .versioned_syntax
+        .iter()
+        .find(|syntax| syntax.span.start as usize == start && syntax.span.end as usize == end)?;
+    let replacement = syntax.replacement?;
+    let range = lsp_types::Range::new(lines.position(text, start), lines.position(text, end));
+    Some(CodeActionOrCommand::CodeAction(CodeAction {
+        title: format!("Replace with {replacement}"),
+        kind: Some(CodeActionKind::QUICKFIX),
+        diagnostics: Some(vec![diagnostic.clone()]),
+        edit: Some(WorkspaceEdit::new(HashMap::from([(
+            uri.clone(),
+            vec![TextEdit::new(range, replacement.to_owned())],
+        )]))),
+        is_preferred: Some(true),
+        ..CodeAction::default()
+    }))
 }
 
 fn phpdoc_edit(
@@ -363,9 +399,21 @@ fn import_candidates(server: &Server, kind: RefKind, short: &str) -> Vec<String>
         }
     }
     match kind {
-        RefKind::Class => builtins::classes().iter().for_each(|item| push(item.fqn)),
-        RefKind::Function => builtins::functions().iter().for_each(|item| push(item.fqn)),
-        RefKind::Const => builtins::constants().iter().for_each(|item| push(item.fqn)),
+        RefKind::Class => server
+            .index
+            .builtins
+            .classes()
+            .for_each(|item| push(item.fqn)),
+        RefKind::Function => server
+            .index
+            .builtins
+            .functions()
+            .for_each(|item| push(item.fqn)),
+        RefKind::Const => server
+            .index
+            .builtins
+            .constants()
+            .for_each(|item| push(item.fqn)),
     }
     candidates.sort();
     candidates
@@ -540,18 +588,15 @@ pub(crate) fn import_aliases(
         if !same_scope(analysis, statement.start, scope.as_ref()) {
             continue;
         }
-        let Some(raw) = text.get(statement.start..statement.end) else {
-            continue;
-        };
-        if !raw
-            .get(..3)
-            .is_some_and(|head| head.eq_ignore_ascii_case("use"))
-        {
-            continue;
-        }
-        let body = raw[3..].trim().trim_end_matches(';').trim();
-        // `use A\B\nas C;` is legal; collapse the whitespace so `as` is found.
-        let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tokens = &analysis.tokens;
+        let start = tokens.partition_point(|token| token.start <= statement.start);
+        let end = tokens.partition_point(|token| token.end < statement.end);
+        let body = tokens[start..end]
+            .iter()
+            .filter(|token| !token.is_trivia())
+            .map(|token| util::written_name(util::token_text(token, text)))
+            .collect::<Vec<_>>()
+            .join(" ");
         if starts_with_keyword(&body, "function") || starts_with_keyword(&body, "const") {
             continue;
         }
@@ -560,10 +605,14 @@ pub(crate) fn import_aliases(
                 let Some(close) = body.rfind('}') else {
                     continue;
                 };
-                let prefix = body[..open].trim().trim_end_matches('\\');
+                let prefix = body[..open].trim().trim_matches('\\').trim();
                 for item in body[open + 1..close].split(',') {
-                    let (name, alias) = split_alias(item.trim());
-                    if name.is_empty() {
+                    let item = item.trim();
+                    let (name, alias) = split_alias(item);
+                    if name.is_empty()
+                        || starts_with_keyword(item, "function")
+                        || starts_with_keyword(item, "const")
+                    {
                         continue;
                     }
                     let fqn = if prefix.is_empty() {
@@ -576,12 +625,17 @@ pub(crate) fn import_aliases(
                 }
             }
             None => {
-                let (name, alias) = split_alias(&body);
-                if name.is_empty() {
-                    continue;
+                for item in body.split(',') {
+                    let (name, alias) = split_alias(item);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let alias = alias.unwrap_or_else(|| split_last(name).1);
+                    aliases.push((
+                        alias.to_lowercase(),
+                        name.trim_start_matches('\\').to_owned(),
+                    ));
                 }
-                let alias = alias.unwrap_or_else(|| split_last(name).1);
-                aliases.push((alias.to_lowercase(), name.to_owned()));
             }
         }
     }
@@ -964,7 +1018,11 @@ class Worker extends BaseWorker {
             ),
         ] {
             let path = std::path::PathBuf::from(path);
-            let analysis = crate::analysis::analyze_at(&path, source.as_bytes(), true);
+            let analysis = crate::analysis::analyze_at(
+                &path,
+                source.as_bytes(),
+                crate::analysis::AnalysisOptions::default_version(true),
+            );
             let vendor = path.starts_with("/virtual/vendor");
             server
                 .index
@@ -1028,7 +1086,11 @@ function dispatch(bool $flag, int $mode, Handler $handler) {
     if ($flag) { $joined = second(...); } else { $joined = third(...); }
     $joined();
 }";
-        let analysis = crate::analysis::analyze_at(&path, source.as_bytes(), true);
+        let analysis = crate::analysis::analyze_at(
+            &path,
+            source.as_bytes(),
+            crate::analysis::AnalysisOptions::default_version(true),
+        );
         server
             .index
             .index_file(path, true, source.len() as u64, None, analysis);

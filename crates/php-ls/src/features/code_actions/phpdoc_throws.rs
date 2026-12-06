@@ -7,7 +7,7 @@ use crate::analysis::index::{CallReceiver, FileIndex, IndexedCall};
 use crate::analysis::methods::{MethodDeclaration, MethodLookup};
 use crate::analysis::resolve::NsContext;
 use crate::analysis::types::{self, CallbackResult, TypeRef};
-use crate::analysis::{AnonymousConstructor, CallSite, CallTarget, builtins, docblock};
+use crate::analysis::{AnonymousConstructor, CallSite, CallTarget, docblock};
 use crate::features::{references, util};
 use crate::server::Server;
 
@@ -258,6 +258,7 @@ impl<'a> Exceptions<'a> {
             CallReceiver::MethodCallable(ty, name) => {
                 self.method(&types::resolve_value(&self.server.index, ty), name, offset)
             }
+            CallReceiver::DeferredCallable(target) => self.callable(target, offset),
             CallReceiver::Constructor(class) => {
                 self.constructor(util::constructor_target(self.server, class), offset)
             }
@@ -309,7 +310,10 @@ impl<'a> Exceptions<'a> {
     }
 
     fn callable(&mut self, target: &CallbackResult, offset: u32) {
-        match target {
+        let Some(target) = target.resolve_current_call_target(&self.server.index) else {
+            return;
+        };
+        match target.as_ref() {
             CallbackResult::FunctionCallable { candidates, .. } => {
                 self.function(candidates.iter().map(String::as_str), offset)
             }
@@ -340,7 +344,7 @@ impl<'a> Exceptions<'a> {
                 }
                 return;
             }
-            if let Some(function) = builtins::function(candidate) {
+            if let Some(function) = self.server.index.builtins.function(candidate) {
                 self.contract(function.doc, &NsContext::default(), None, Some(offset));
                 return;
             }

@@ -89,6 +89,24 @@ COMPUTED_ECHO_TEMPLATE = (
     '<style>\r\n.sample {\r\n    color:<?= (\'r\' . "\\x65d") ?>;\r\n'
     "    margin:0;\r\n}\r\n</style>\r\n"
 )
+INTERPOLATED_TEMPLATE = (
+    '<main id="panel" class="card">🚀</main>\r\n'
+    "<style>#pa<?= 'n' ?>el { display: <?= 'gr' ?>iOld; }</style>\r\n"
+    '''<p style="color:<?= ('r' . 'ed') ?>;width:1px;">🙂</p>\r\n'''
+    "<script>const banner = '🚀'; document.<?= 'query' ?>SelOld('');\r\n"
+    "document.getElementById('pa<?= 'n' ?>el');\r\n"
+    "document.querySelector('.c<?= 'a' ?>rOld');\r\n</script>\r\n"
+)
+RENDERED_ATTRIBUTES_TEMPLATE = (
+    "<?php $unknown = 'dynamic'; ?>\r\n"
+    '''<main id="vi<?= 's' ?>ible" class="ca<?= 'r' ?>d <?= 'first second' ?> <?= $unknown ?>">🚀</main>\r\n'''
+    "<style>#visible .card, #hidden .archived, .second, .dynamic { color: blue; }\r\n"
+    "#viOld, #hiOld { color: red; }</style>\r\n"
+    "<script>document.getElementById('visible'); document.getElementById('hidden');\r\n"
+    "document.querySelector('.card'); document.querySelector('.archived');\r\n"
+    "document.querySelector('.second'); document.querySelector('.dynamic');\r\n"
+    "document.querySelector('.caOld'); document.querySelector('.arOld');</script>\r\n"
+)
 BOOLEAN_LAYOUT = """<?php
 
 if (
@@ -117,6 +135,8 @@ SOURCES = {
     "src/StructuredPhp.php": STRUCTURED_PHP,
     "src/RangeControl.php": RANGE_CONTROL,
     "src/ComputedEcho.php": COMPUTED_ECHO_TEMPLATE,
+    "src/InterpolatedTemplate.php": INTERPOLATED_TEMPLATE,
+    "src/RenderedAttributes.php": RENDERED_ATTRIBUTES_TEMPLATE,
     "src/BooleanLayout.php": BOOLEAN_LAYOUT,
     "src/BooleanRange.php": BOOLEAN_RANGE,
     "src/Parameters.php": """<?php
@@ -502,6 +522,130 @@ function dispatchTransfer(RenameContract $contract): int {
 echo dispatchTransfer(new RenameImplementation());
 echo (new RenameOverride())->transfer(units: 4);
 """,
+    "src/UnpackProvider.php": """<?php
+namespace App;
+function unpackScale(int $base, int $precision): int { return $base * $precision; }
+function duplicateUnpackKey(int $units): int { return $units; }
+function sharedUnpackKey(int $width): int { return $width; }
+""",
+    "src/UnpackCalls.php": r"""<?php
+namespace App;
+const UNPACK_BASE = ['base' => 9];
+echo unpackScale(...['0' => 2, 'precision' => 3]);
+echo unpackScale(...[4, ...(/* 🧪 */ ["pre\x63ision" => 5])]);
+echo unpackScale(...UNPACK_BASE, ...['precision' => 11]);
+echo duplicateUnpackKey(...['units' => 6, 'units' => 7]);
+function unpackSharedArray(): array {
+    return [sharedUnpackKey(...($saved = ['width' => 6])), $saved];
+}
+function unpackLocalClosure(): int {
+    $callback = fn (int $item): int => $item;
+    return $callback(...['item' => 17]);
+}
+echo unpackLocalClosure();
+""",
+    "src/SharedForwardingProvider.php": """<?php
+namespace App;
+function sharedForwardingTarget(int $width): int { return $width; }
+function competingForwardingTarget(int $other): int { return $other; }
+function unrelatedForwardingTarget(int $height): int { return $height; }
+""",
+    "src/SharedForwardingCalls.php": r"""<?php
+namespace App;
+function runSharedForwarding(): int {
+    $args = [/* 🧪 */ "wi\x64th" => 17];
+    $copy = $args;
+    call_user_func_array('App\\sharedForwardingTarget', $args);
+    return \call_user_func('call_user_func_array', 'App\\sharedForwardingTarget', $copy);
+}
+function competingSharedForwarding(): int {
+    $args = ['other' => 29];
+    \call_user_func_array('App\\competingForwardingTarget', $args);
+    return \call_user_func_array('App\\competingForwardingTargetAgain', $args);
+}
+function competingForwardingTargetAgain(int $other): int { return $other; }
+function observeSharedForwarding(): array {
+    $args = ['height' => 41];
+    return [\call_user_func_array('App\\unrelatedForwardingTarget', $args), $args];
+}
+echo runSharedForwarding(), competingSharedForwarding(), json_encode(observeSharedForwarding());
+""",
+    "src/ForwardingOverride.php": "<?php namespace App;\n",
+    "src/BranchForwardingProvider.php": """<?php
+namespace App;
+function branchForwardingTarget(int $branchWidth): int { return $branchWidth; }
+function maybeSizeTarget(int $maybeSize): int { return $maybeSize; }
+function mutatedLengthTarget(int $mutatedLength): int { return $mutatedLength; }
+function observedCodeTarget(int $observedCode): int { return $observedCode; }
+function observedSymbolTarget(int $observedSymbol): int { return $observedSymbol; }
+function mutatedSymbolTarget(int $mutatedSymbol): int { return $mutatedSymbol; }
+function branchCompetitorA(int $branchUnits): int { return $branchUnits; }
+function branchCompetitorB(int $branchUnits): int { return $branchUnits; }
+""",
+    "src/BranchForwardingCalls.php": r"""<?php
+namespace App;
+function chooseBranchWidth(bool $branch, bool $alternate): int {
+    $base = [/* 🧪 */ "bran\x63hWidth" => 17];
+    if ($branch === true) {
+        $args = $base;
+    } elseif (!$alternate) {
+        $args = ['branchWidth' => 29];
+    } else {
+        $terminal = ['branchWidth' => 13];
+        return \call_user_func_array('App\\branchForwardingTarget', $terminal);
+    }
+    return \call_user_func('call_user_func_array', 'App\\branchForwardingTarget', $args);
+}
+function continueAfterReturn(bool $skip): int {
+    if ($skip) {
+        return 0;
+    }
+    $args = ['branchWidth' => 23];
+    return \call_user_func_array('App\\branchForwardingTarget', $args);
+}
+function missingBranchOrigin(bool $flag): int {
+    if ($flag) {
+        $args = ['maybeSize' => 1];
+    }
+    return \call_user_func_array('App\\maybeSizeTarget', $args);
+}
+function mutateBranchOrigin(bool $flag): int {
+    $args = ['mutatedLength' => 2];
+    if ($flag) {
+        $args['mutatedLength'] = 3;
+    }
+    return \call_user_func_array('App\\mutatedLengthTarget', $args);
+}
+function compareBranchOrigin(): int {
+    $args = ['observedCode' => 4];
+    if ($args === ['observedCode' => 4]) {
+        return \call_user_func_array('App\\observedCodeTarget', $args);
+    }
+    return 0;
+}
+function readAnotherArray(): array {
+    $args = ['observedSymbol' => 5];
+    $names = ['var_name' => 'args'];
+    \call_user_func_array('App\\observedSymbolTarget', $args);
+    return \call_user_func_array('compact', $names);
+}
+function overwriteAnotherArray(): int {
+    $args = ['mutatedSymbol' => 6];
+    $variables = ['array' => ['args' => ['mutatedSymbol' => 7]]];
+    \call_user_func_array('extract', $variables);
+    return \call_user_func_array('App\\mutatedSymbolTarget', $args);
+}
+function chooseCompetingTarget(bool $flag): int {
+    $args = ['branchUnits' => 8];
+    if ($flag) {
+        return \call_user_func_array('App\\branchCompetitorA', $args);
+    }
+    return \call_user_func_array('App\\branchCompetitorB', $args);
+}
+echo json_encode([chooseBranchWidth(true, true), chooseBranchWidth(false, false),
+    chooseBranchWidth(false, true), continueAfterReturn(true), continueAfterReturn(false),
+    readAnotherArray(), overwriteAnotherArray(), chooseCompetingTarget(true), chooseCompetingTarget(false)]);
+""",
     "src/AmbiguousContract.php": """<?php
 namespace App;
 interface AmbiguousContract {
@@ -684,7 +828,7 @@ async def measure(command, root, license_mode, command_version=None):
             })
             sources[uri] = text
 
-        for name in ("Consumer", "Original", "Worker", "Missing", "Create", "Describe", "Parameters"):
+        for name in ("Consumer", "Worker", "Missing", "Create", "Describe", "Parameters"):
             await open_file(name)
 
         async def probe(name, capability, method, params, verify):
@@ -712,8 +856,30 @@ async def measure(command, root, license_mode, command_version=None):
             return changed, expected
 
         original_uri = paths["src/Original.php"].as_uri()
-        renamed_uri = (source_dir / "Renamed.php").as_uri()
         describe = paths["src/Describe.php"].as_uri()
+        namespace_cursor = at("Original", "namespace App", len("namespace "))
+        namespace_range = {"start": namespace_cursor["position"],
+                           "end": {**namespace_cursor["position"],
+                                   "character": namespace_cursor["position"]["character"] + 3}}
+        moved_uri = (source_dir / "Moved" / "Original.php").as_uri()
+        moved_namespace = {
+            original_uri: None,
+            moved_uri: sources[original_uri].replace("namespace App;", "namespace App\\Moved;"),
+            consumer: OPEN_CONSUMER.replace("use App\\Original;", "use App\\Moved\\Original;"),
+            describe: sources[describe].replace("new Original()", "new \\App\\Moved\\Original()"),
+        }
+        namespace_move = {**namespace_cursor, "newName": "App\\Moved"}
+        await probe("psr4_namespace_move_from_closed_file", "renameProvider", "textDocument/rename",
+                    namespace_move, lambda edit: edit_result(edit, moved_namespace))
+
+        await open_file("Original")
+        await probe("prepare_namespace_rename", "renameProvider", "textDocument/prepareRename",
+                    namespace_cursor,
+                    lambda answer: (answer, {"range": namespace_range, "placeholder": "App"}))
+        await probe("psr4_namespace_move_with_open_consumer", "renameProvider", "textDocument/rename",
+                    namespace_move, lambda edit: edit_result(edit, moved_namespace))
+
+        renamed_uri = (source_dir / "Renamed.php").as_uri()
         await probe("psr4_rename_with_open_consumer", "renameProvider", "textDocument/rename",
                     {**at("Original", "class Original", len("class ")), "newName": "Renamed"},
                     lambda edit: edit_result(edit, {
@@ -1029,6 +1195,127 @@ async def measure(command, root, license_mode, command_version=None):
         await probe("open_interface_typed_implementation_label_rename", "renameProvider", "textDocument/rename",
                     {**label_cursor, "newName": "quantity"}, lambda edit: edit_result(edit, group_edits))
 
+        unpack_calls = paths["src/UnpackCalls.php"].as_uri()
+        unpack_provider = paths["src/UnpackProvider.php"].as_uri()
+        escaped_key = r"pre\x63ision"
+        unpack_cursor = at("UnpackCalls", escaped_key, 3)
+        original_key = position(sources[unpack_calls], escaped_key)
+        key_range = {"start": original_key, "end": {
+            **original_key, "character": original_key["character"] + len(escaped_key),
+        }}
+        provider_label = "$precision"
+        provider_start = sources[unpack_provider].index(provider_label)
+        provider_range = {
+            "start": position_at(sources[unpack_provider], provider_start),
+            "end": position_at(sources[unpack_provider], provider_start + len(provider_label)),
+        }
+        await probe("closed_unpacked_key_definition", "definitionProvider", "textDocument/definition", unpack_cursor,
+                    lambda result: (locations(result), [location_key(unpack_provider, provider_range)]))
+        await probe("closed_escaped_unpacked_key_prepare_range", "renameProvider", "textDocument/prepareRename",
+                    unpack_cursor, lambda result: (result, {"range": key_range, "placeholder": "precision"}))
+        unpack_edits = {
+            unpack_provider: sources[unpack_provider].replace("$precision", "$factor"),
+            unpack_calls: sources[unpack_calls].replace("'precision'", "'factor'").replace(escaped_key, "factor"),
+        }
+        rename_unpack = {**unpack_cursor, "newName": "factor"}
+        await probe("closed_unpacked_key_rename", "renameProvider", "textDocument/rename",
+                    rename_unpack, lambda edit: edit_result(edit, unpack_edits))
+        await probe("mixed_unpacked_key_rename", "renameProvider", "textDocument/rename",
+                    {**at("UnpackCalls", "'precision' => 11", 1), "newName": "factor"},
+                    lambda edit: edit_result(edit, unpack_edits))
+        await open_file("UnpackCalls")
+        await probe("open_unpacked_key_rename", "renameProvider", "textDocument/rename",
+                    rename_unpack, lambda edit: edit_result(edit, unpack_edits))
+        await probe("unpacked_closure_key_rename", "renameProvider", "textDocument/rename",
+                    {**at("UnpackCalls", "'item'", 1), "newName": "element"},
+                    lambda edit: edit_result(edit, {unpack_calls: sources[unpack_calls].replace("$item", "$element")
+                                                    .replace("'item'", "'element'")}))
+        await probe("duplicate_unpacked_keys_rename_together", "renameProvider", "textDocument/rename",
+                    {**at("UnpackCalls", "'units' => 7", 1), "newName": "quantity"},
+                    lambda edit: edit_result(edit, {
+                        unpack_provider: sources[unpack_provider].replace("$units", "$quantity"),
+                        unpack_calls: sources[unpack_calls].replace("'units'", "'quantity'"),
+                    }))
+        await open_file("UnpackProvider")
+        await probe("shared_unpacked_key_cannot_prepare", "renameProvider", "textDocument/prepareRename",
+                    at("UnpackProvider", "int $width", len("int $")), lambda result: (result, None))
+
+        shared_provider = paths["src/SharedForwardingProvider.php"].as_uri()
+        shared_caller = paths["src/SharedForwardingCalls.php"].as_uri()
+        shared_key = r"wi\x64th"
+        shared_cursor = at("SharedForwardingCalls", shared_key, 3)
+        shared_target = target("SharedForwardingProvider", "int $width", "$width")
+        shared_reference = target("SharedForwardingCalls", shared_key, shared_key)
+        shared_rename = {**shared_cursor, "newName": "breadth"}
+        shared_edits = {
+            shared_provider: sources[shared_provider].replace("$width", "$breadth"),
+            shared_caller: sources[shared_caller].replace(shared_key, "breadth"),
+        }
+        await probe("closed_shared_forwarding_definition", "definitionProvider", "textDocument/definition",
+                    shared_cursor, lambda result: (locations(result), [shared_target]))
+        await probe("shared_forwarding_reference_once", "referencesProvider", "textDocument/references",
+                    {**at("SharedForwardingProvider", "int $width", len("int $")),
+                     "context": {"includeDeclaration": False}},
+                    lambda result: (sorted(locations(result)), sorted([
+                        shared_reference,
+                        target("SharedForwardingProvider", "return $width", "$width"),
+                    ])))
+        await probe("closed_shared_forwarding_rename", "renameProvider", "textDocument/rename",
+                    shared_rename, lambda edit: edit_result(edit, shared_edits))
+        await open_file("SharedForwardingCalls")
+        await probe("open_shared_forwarding_rename", "renameProvider", "textDocument/rename",
+                    shared_rename, lambda edit: edit_result(edit, shared_edits))
+        await probe("competing_shared_forwarding_has_no_unique_definition", "definitionProvider",
+                    "textDocument/definition", at("SharedForwardingCalls", "'other'", 1),
+                    lambda result: (locations(result), []))
+        for test, spelling in (("competing_shared_array_blocks_rename", "other"),
+                               ("observed_shared_array_blocks_rename", "height")):
+            await probe(test, "renameProvider", "textDocument/prepareRename",
+                        at("SharedForwardingProvider", f"int ${spelling}", len("int $")),
+                        lambda result: (result, None))
+        await open_file("ForwardingOverride")
+        await update_text("ForwardingOverride",
+                          "<?php namespace App; function call_user_func_array($callback, $args) {}\n", 2)
+        await probe("shadowed_shared_forwarding_blocks_rename", "renameProvider", "textDocument/prepareRename",
+                    at("SharedForwardingProvider", "int $width", len("int $")),
+                    lambda result: (result, None))
+
+        branch_provider = paths["src/BranchForwardingProvider.php"].as_uri()
+        branch_caller = paths["src/BranchForwardingCalls.php"].as_uri()
+        branch_spelling = r"bran\x63hWidth"
+        branch_target = target("BranchForwardingProvider", "int $branchWidth", "$branchWidth")
+        for name, marker in (("branch_copy", branch_spelling), ("branch_local", "branchWidth' => 29"),
+                             ("terminal_arm", "branchWidth' => 13"), ("continuation", "branchWidth' => 23")):
+            await probe(f"{name}_shared_array_definition", "definitionProvider", "textDocument/definition",
+                        at("BranchForwardingCalls", marker, 2),
+                        lambda result: (locations(result), [branch_target]))
+        await probe("branch_array_origins_references", "referencesProvider", "textDocument/references",
+                    {**at("BranchForwardingProvider", "int $branchWidth", len("int $")),
+                     "context": {"includeDeclaration": False}},
+                    lambda result: (sorted(locations(result)), sorted([
+                        target("BranchForwardingCalls", branch_spelling, branch_spelling),
+                        *[target("BranchForwardingCalls", f"branchWidth' => {value}", "branchWidth")
+                          for value in (29, 13, 23)],
+                        target("BranchForwardingProvider", "return $branchWidth", "$branchWidth"),
+                    ])))
+        branch_rename = {**at("BranchForwardingCalls", branch_spelling, 2), "newName": "breadth"}
+        branch_edits = {
+            branch_provider: sources[branch_provider].replace("$branchWidth", "$breadth"),
+            branch_caller: sources[branch_caller].replace(branch_spelling, "breadth")
+            .replace("'branchWidth'", "'breadth'"),
+        }
+        await probe("joined_array_origins_rename", "renameProvider", "textDocument/rename",
+                    branch_rename, lambda edit: edit_result(edit, branch_edits))
+        await open_file("BranchForwardingCalls")
+        await probe("open_joined_array_origins_rename", "renameProvider", "textDocument/rename",
+                    branch_rename, lambda edit: edit_result(edit, branch_edits))
+        for case, parameter in (("missing_array_origin", "maybeSize"), ("branch_array_mutation", "mutatedLength"),
+                                ("observed_branch_array", "observedCode"), ("forwarded_compact", "observedSymbol"),
+                                ("forwarded_extract", "mutatedSymbol"), ("competing_branch_targets", "branchUnits")):
+            await probe(f"{case}_blocks_rename", "renameProvider", "textDocument/prepareRename",
+                        at("BranchForwardingProvider", f"int ${parameter}", len("int $")),
+                        lambda result: (result, None))
+
         await probe("contract_method_implementations", "implementationProvider", "textDocument/implementation",
                     at("Contract", "function run", len("function ")),
                     lambda result: (sorted(locations(result)), sorted([
@@ -1182,6 +1469,105 @@ async def measure(command, root, license_mode, command_version=None):
             await formatting(f"{language}_constant_echo_range_idempotence", "ComputedEcho", expected,
                              (start, start + len(after)))
             current = expected
+
+        await open_file("InterpolatedTemplate")
+        interpolated = paths["src/InterpolatedTemplate.php"].as_uri()
+
+        async def interpolated_completion(name, needle, item, before, after):
+            def verify(response):
+                matches = response.get("items", []) if isinstance(response, dict) else response or []
+                match = next((entry for entry in matches if entry["label"] == item), None)
+                source = sources[interpolated]
+                if before is None:
+                    return match is None, True
+                actual = (apply_workspace_edit({"changes": {interpolated: [match["textEdit"]]}},
+                                               sources)[interpolated] if match else source)
+                return actual, source.replace(before, after, 1)
+
+            await probe(name, "completionProvider", "textDocument/completion",
+                        at("InterpolatedTemplate", needle, len(needle)), verify)
+
+        for query, needle, label, word, replacement in (
+            ("css_value", "'gr' ?>i", "grid", "iOld", "id"),
+            ("javascript_member", "?>Sel", "querySelector", "SelOld", "Selector"),
+            ("dom_selector", "'a' ?>r", "card", "rOld", "rd"),
+        ):
+            await interpolated_completion("constant_echo_" + query, needle, label, word, replacement)
+
+        panel = target("InterpolatedTemplate", 'id="panel"', "panel")
+        for context, needle, cursor in (
+            ("css_before", "#pa<?=", 2),
+            ("css_after", "'n' ?>el {", 7),
+            ("dom_before", "'pa<?=", 2),
+            ("dom_after", "'n' ?>el');", 7),
+        ):
+            await probe("constant_echo_definition_" + context, "definitionProvider", "textDocument/definition",
+                        at("InterpolatedTemplate", needle, cursor),
+                        lambda result: (locations(result), [panel]))
+
+        before = "color:<?= ('r' . 'ed') ?>"
+        after = "color: <?= ('r' . 'ed') ?>"
+        start = INTERPOLATED_TEMPLATE.index(before)
+        updated = INTERPOLATED_TEMPLATE.replace(before, after, 1)
+        await formatting("constant_echo_inline_style_range", "InterpolatedTemplate", updated,
+                         (start, start + len(before)))
+        await update_text("InterpolatedTemplate", updated, 2)
+        await formatting("constant_echo_inline_style_range_idempotence", "InterpolatedTemplate", updated,
+                         (start, start + len(after)))
+        incomplete = updated.replace("<?= 'query' ?>", "<?= $method ?>").replace("rOld');\r\n</script>\r\n", "r")
+        await update_text("InterpolatedTemplate", incomplete, 3)
+        await interpolated_completion("constant_echo_dynamic_member", "?>Sel", "querySelector", None, None)
+        await interpolated_completion("constant_echo_incomplete_selector", "'a' ?>r", "card", "?>r", "?>rd")
+
+        await open_file("RenderedAttributes")
+        attributes = paths["src/RenderedAttributes.php"].as_uri()
+
+        async def projected_attribute_targets(phase, identifier, css_class, markup_id, markup_class):
+            expected = (target("RenderedAttributes", 'id="' + markup_id, markup_id),
+                        target("RenderedAttributes", 'class="' + markup_class, markup_class))
+            for kind, css, js, location in (
+                ("id", f"#{identifier}", f"getElementById('{identifier}')", expected[0]),
+                ("class", f".{css_class}", f"querySelector('.{css_class}')", expected[1]),
+            ):
+                for syntax, needle, within in (("css", css, 2), ("js", js, js.index("'") + 2)):
+                    await probe(f"projected_attribute_{phase}_{syntax}_{kind}", "definitionProvider",
+                                "textDocument/definition", at("RenderedAttributes", needle, within),
+                                lambda result: (locations(result), [location]))
+
+        async def projected_attribute_completion(phase, needle, within, label, rewritten):
+            def verify(result):
+                items = result.get("items", []) if isinstance(result, dict) else result or []
+                match = next((item for item in items if item["label"] == label), None)
+                actual = (apply_workspace_edit({"changes": {attributes: [match["textEdit"]]}}, sources)
+                          if match else sources)
+                return actual[attributes], sources[attributes].replace(needle, rewritten, 1)
+
+            await probe("projected_attribute_completion_" + phase, "completionProvider", "textDocument/completion",
+                        at("RenderedAttributes", needle, within), verify)
+
+        visible, card = "vi<?= 's' ?>ible", "ca<?= 'r' ?>d"
+        hidden, archived = "hi<?= 'dd' ?>en", "ar<?= 'chi' ?>ved"
+        await projected_attribute_targets("saved", "visible", "card", visible, card)
+        for syntax, needle, within in (("css", ".second", 2), ("js", "querySelector('.second')", 18)):
+            second = target("RenderedAttributes", "'first second'", "second")
+            await probe("projected_attribute_class_list_" + syntax, "definitionProvider", "textDocument/definition",
+                        at("RenderedAttributes", needle, within), lambda result: (locations(result), [second]))
+        await projected_attribute_completion("saved_css", "#viOld", 3, "#visible", "#visible")
+        await projected_attribute_completion("saved_js", "'.caOld'", 4, "card", "'.card'")
+
+        await update_text("RenderedAttributes", sources[attributes].replace(visible, hidden).replace(card, archived), 2)
+        await projected_attribute_targets("unsaved", "hidden", "archived", hidden, archived)
+        for label, needle, within in (
+            ("old_css", "#visible", 2),
+            ("old_js", "querySelector('.card')", 18),
+            ("dynamic_css", ".dynamic", 2),
+            ("dynamic_js", "querySelector('.dynamic')", 18),
+        ):
+            await probe("projected_attribute_absent_" + label, "definitionProvider", "textDocument/definition",
+                        at("RenderedAttributes", needle, within), lambda result: (locations(result), []))
+        await projected_attribute_completion("unsaved_css", "#hiOld", 3, "#hidden", "#hidden")
+        await projected_attribute_completion("unsaved_js", "'.arOld'", 4, "archived", "'.archived'")
+        assert paths["src/RenderedAttributes.php"].read_bytes() == RENDERED_ATTRIBUTES_TEMPLATE.encode()
 
         await session.notify("workspace/didChangeConfiguration", {
             "settings": {**options, "formattingLayout": True},

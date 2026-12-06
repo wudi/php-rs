@@ -2,9 +2,13 @@
   "name": "php-rs-language-server",
   "displayName": "php-rs Language Server",
   "description": "PHP language support using the php-rs language server",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "php-rs-local",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wudi/php-rs.git"
+  },
   "engines": {
     "vscode": "^1.91.0"
   },
@@ -27,8 +31,10 @@
       {
         "id": "php",
         "extensions": [
+          ".inc",
           ".phtml"
-        ]
+        ],
+        "firstLine": "^\\s*<\\?(?:[pP][hH][pP](?:\\s|$)|=)"
       }
     ],
     "commands": [
@@ -72,7 +78,7 @@
         "phpLs.serverPath": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Absolute path, `~/` path, or `${workspaceFolder}` path to `php-ls`. Leave empty to use `target/release/php-ls` in the workspace or `php-ls` on `PATH`."
+          "markdownDescription": "Absolute path, `~/` path, or `${workspaceFolder}` path to `php-ls`. Leave empty to use the bundled server, `target/release/php-ls` in the workspace, or `php-ls` on `PATH`."
         },
         "phpLs.indexVendor": {
           "type": "boolean",
@@ -98,7 +104,12 @@
           "default": [
             "php",
             "inc",
-            "phtml"
+            "phtml",
+            "module",
+            "install",
+            "profile",
+            "theme",
+            "engine"
           ],
           "description": "File extensions included in the workspace index."
         },
@@ -113,6 +124,12 @@
           "default": 2097152,
           "minimum": 1,
           "description": "Files larger than this many bytes are analyzed only while open."
+        },
+        "phpLs.phpVersion": {
+          "type": "string",
+          "default": "8.5",
+          "scope": "window",
+          "description": "Target PHP release for syntax diagnostics and built-in symbols, such as 7.4 or 8.4. Supported releases range from PHP 5.3 through PHP 8.5."
         },
         "phpLs.shortOpenTag": {
           "type": "boolean",
@@ -233,6 +250,7 @@
     }
   },
   "devDependencies": {
+    "@vscode/vsce": "4.1.1",
     "esbuild": "^0.25.0"
   },
   "dependencies": {

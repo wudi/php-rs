@@ -18,11 +18,11 @@ use lsp_types::request::Request as _;
 use lsp_types::{GotoDefinitionParams, GotoDefinitionResponse, Location, request as r};
 
 use crate::analysis::index::{DeclLocation, FileIndex};
+use crate::analysis::types;
 use crate::analysis::{
     AnonymousConstructor, CallForm, CallTarget, DeclKind, FileAnalysis, MemberCallForm, MemberKind,
     Receiver,
 };
-use crate::analysis::{builtins, types};
 use crate::features::references::{self, Hit, IndexedSymbol, Target};
 use crate::features::{null, ok, params, util};
 use crate::server::Server;
@@ -224,16 +224,14 @@ fn indexed_call_type(
                 method_static: reference.is_static,
                 ..Default::default()
             };
-            let contextual_receiver;
             let receiver = if let Receiver::Value(receiver) = &reference.receiver {
-                receiver
+                receiver.as_type()
             } else {
-                contextual_receiver = references::method_receiver_for_ref(server, reference)?;
-                &contextual_receiver
+                std::borrow::Cow::Owned(references::method_receiver_for_ref(server, reference)?)
             };
             Some(types::chained_method_return(
                 &server.index,
-                receiver,
+                &receiver,
                 &reference.name,
                 &args,
                 form == MemberCallForm::Nullsafe,
@@ -350,6 +348,16 @@ pub(crate) fn named_argument_definition(
     analysis: &FileAnalysis,
     offset: usize,
 ) -> Option<Vec<Location>> {
+    if let Some((target, range, _, _)) =
+        super::rename::forwarded_argument_parameter(server, path, analysis, offset, false)
+    {
+        return Some(vec![Location::new(server.uri_for(&target.path)?, range)]);
+    }
+    if let Some((source, _, range, _, _)) =
+        super::rename::forwarded_closure_argument(server, path, analysis, offset, true)
+    {
+        return Some(vec![Location::new(server.uri_for(&source)?, range)]);
+    }
     let (call, name, _) = util::named_argument_at(analysis, offset)?;
     let mut locations = Vec::new();
     let project_param = |location: DeclLocation| {
@@ -374,7 +382,7 @@ pub(crate) fn named_argument_definition(
                 locations.extend(declarations.into_iter().filter_map(project_param));
                 break;
             }
-            if let Some(builtin) = builtins::function(candidate) {
+            if let Some(builtin) = server.index.builtins.function(candidate) {
                 locations.extend(builtin_parameter_location(
                     server,
                     &format!("function:{}", builtin.fqn.to_lowercase()),
@@ -436,9 +444,11 @@ pub(crate) fn named_argument_definition(
             method_params(&ty, method, &mut locations);
         }
         CallTarget::Callable(target) => {
+            let target = target.resolve_current_call_target(&server.index)?;
             target.visit_call_targets(&mut |target| match target {
                 types::CallbackResult::ClosureCallable { signature, .. } => {
-                    locations.extend(parameter_location(server, path, &signature.params, name));
+                    let source = signature.source_path(path);
+                    locations.extend(parameter_location(server, source, &signature.params, name));
                 }
                 types::CallbackResult::FunctionCallable { candidates, .. } => {
                     function_params(candidates, &mut locations);
@@ -474,7 +484,7 @@ fn parameter_location(
 }
 
 fn builtin_parameter_location(server: &Server, key: &str, name: &str) -> Option<Location> {
-    let (stub, range) = builtins::parameter_source_location(key, name)?;
+    let (stub, range) = server.index.builtins.parameter_source_location(key, name)?;
     let path = server.stub_files.source(stub)?;
     Some(Location::new(server.uri_for(&path)?, range))
 }
@@ -496,11 +506,11 @@ fn target_locations(server: &Server, target: &Target) -> Option<Vec<Location>> {
             server.index.canonical_class(name).to_lowercase()
         ),
         Target::Function(name) => {
-            let builtin = crate::analysis::builtins::function(name)?;
+            let builtin = server.index.builtins.function(name)?;
             format!("function:{}", builtin.fqn.to_lowercase())
         }
         Target::Const(name) => {
-            let builtin = crate::analysis::builtins::constant(name)?;
+            let builtin = server.index.builtins.constant(name)?;
             format!("const:{}", builtin.fqn)
         }
         Target::BuiltinMember { class, name, kind } => match kind {
@@ -573,7 +583,7 @@ fn constructor_location(
 }
 
 fn builtin_location(server: &Server, key: &str) -> Option<Location> {
-    let (path, line) = crate::analysis::builtins::source_location(key)?;
+    let (path, line) = server.index.builtins.source_location(key)?;
     let path = server.stub_files.source(path)?;
     let position = lsp_types::Position::new(line, 0);
     Some(Location::new(
@@ -651,7 +661,7 @@ fn property_annotation_locations(
         let uri = server.uri_for(&file.path)?;
         let locations: Vec<_> = properties
             .iter()
-            .filter(|property| property.param.name == reference.name)
+            .filter(|property| property.param.name.as_str() == reference.name.as_ref())
             .map(|property| Location::new(uri.clone(), property.range))
             .collect();
         if !locations.is_empty() {
@@ -781,7 +791,7 @@ pub(super) fn method_declarations(
         })
         .map(MethodDeclaration::Project)
         .collect();
-    if let Some(class) = builtins::class(owner)
+    if let Some(class) = server.index.builtins.class(owner)
         && let Some(member) = builtins::member(class, builtins::MemberKind::Method, name)
         && !util::has_private_modifier(member.detail)
     {
@@ -923,8 +933,10 @@ fn class_locations(server: &Server, fqn: &str) -> Option<Vec<Location>> {
     if !locations.is_empty() {
         return Some(locations);
     }
-    let (file, line) =
-        crate::analysis::builtins::source_location(&format!("class:{}", fqn.to_lowercase()))?;
+    let (file, line) = server
+        .index
+        .builtins
+        .source_location(&format!("class:{}", fqn.to_lowercase()))?;
     let path = server.stub_files.source(file)?;
     let position = lsp_types::Position::new(line, 0);
     Some(vec![Location::new(
@@ -992,18 +1004,23 @@ function work(/* 😀 */ $payload) {}
 class A { function run($task) {} }
 class B { function run($task) {} }
 class C { function __construct($item) {} }";
-        let caller = r"<?php
+        let caller = r#"<?php
 use Api\{A, B, C};
 use function Api\work as execute;
 function test(A|B $receiver) {
     execute(payload: 42);
     execute(Payload: 42);
+    execute(...[...(["pa\x79load" => 42])]);
+    execute(...['payload' => 4, 'payload' => 2]);
     $receiver->run(task: 42);
+    $receiver->run(...['task' => 42]);
     new C(item: 42);
+    new C(...['item' => 42]);
     $closure = function ($callbackArg) {};
     $alias = $closure;
     $alias(callbackArg: 42);
-}";
+    $alias(...['callbackArg' => 42]);
+}"#;
         let server = test_server(&[("/provider.php", provider), ("/caller.php", caller)]);
         let caller_path = Path::new("/caller.php");
         let provider_path = Path::new("/provider.php");
@@ -1021,18 +1038,37 @@ function test(A|B $receiver) {
                 })
                 .collect::<Vec<_>>()
         };
-        for (label, mut expected) in [
-            ("payload:", expected(provider_path, provider, "$payload")),
-            ("Payload:", Vec::new()),
-            ("task:", expected(provider_path, provider, "$task")),
-            ("item:", expected(provider_path, provider, "$item")),
+        for (label, within, mut expected) in [
+            ("payload:", 0, expected(provider_path, provider, "$payload")),
+            ("Payload:", 0, Vec::new()),
+            (
+                r#""pa\x79load""#,
+                4,
+                expected(provider_path, provider, "$payload"),
+            ),
+            (
+                "'payload' => 4",
+                1,
+                expected(provider_path, provider, "$payload"),
+            ),
+            ("task:", 0, expected(provider_path, provider, "$task")),
+            ("'task'", 1, expected(provider_path, provider, "$task")),
+            ("item:", 0, expected(provider_path, provider, "$item")),
+            ("'item'", 1, expected(provider_path, provider, "$item")),
             (
                 "callbackArg:",
+                0,
+                expected(caller_path, caller, "$callbackArg"),
+            ),
+            (
+                "'callbackArg'",
+                1,
                 expected(caller_path, caller, "$callbackArg"),
             ),
         ] {
             let mut locations =
-                definition(&server, caller_path, caller.find(label).unwrap()).unwrap_or_default();
+                definition(&server, caller_path, caller.find(label).unwrap() + within)
+                    .unwrap_or_default();
             locations.sort_by_key(|location| references::range_key(&location.range));
             expected.sort_by_key(|location| references::range_key(&location.range));
             assert_eq!(locations, expected, "{label}");
@@ -1763,9 +1799,12 @@ class Bag implements \Countable { public function count(): int { return 0; } }
 
     #[test]
     fn css_definition_links_selectors_but_not_hex_colors() {
-        let source = r#"<div id="panel" class="card"></div>
+        let source = r#"<div id="panel" class="card <?= $extra ?> card-<?= $suffix ?>"></div>
 <div class="card"></div><i id="face"></i>
-<style>@media screen { #panel .card { color: #face; } }</style>"#;
+<style>@media screen {
+  .before { color: <?= $color ?? '}); /*' ?>; }
+  #panel .card { color: #face; }
+}</style>"#;
         let server = test_server(&[("/template.php", source)]);
         let path = Path::new("/template.php");
         let doc = &server.documents[path];
@@ -1788,14 +1827,16 @@ class Bag implements \Countable { public function count(): int { return 0; } }
 <?php echo 1; ?>
 <div class="card"></div><div class="card <?= $dynamic ?>"></div>
 <script>
+const data = <?= $data ?? "'/*" ?>;
 document.getElementById('panel');
 document.querySelectorAll('div.card');
+document.querySelectorAll('div.<?= $dynamic ?>card');
 const ignored = "document.getElementById('panel')";
 </script>"#;
         let server = test_server(&[("/template.php", source)]);
         let path = Path::new("/template.php");
         let doc = &server.documents[path];
-        for (needle, expected, count) in [("'panel'", "panel", 1), ("div.card", "card", 2)] {
+        for (needle, expected, count) in [("'panel'", "panel", 1), ("div.card", "card", 3)] {
             let offset = source.find(needle).unwrap() + 5;
             let targets = definition(&server, path, offset).unwrap();
             assert_eq!(targets.len(), count);
@@ -1806,7 +1847,89 @@ const ignored = "document.getElementById('panel')";
                 );
             }
         }
+        assert!(definition(&server, path, source.find("?>card").unwrap() + 3).is_none());
         assert!(definition(&server, path, source.rfind("'panel'").unwrap() + 2).is_none());
+    }
+
+    #[test]
+    fn embedded_selector_definition_follows_known_echoes_on_either_side() {
+        let source = r#"<div id="panel" class="card">🚀</div>
+<style>#pa<?= 'n' ?>el .c<?= 'a' ?>rd { color: #fa<?= 'ce' ?>; }</style>
+<script>
+document.getElementById('pa<?= 'n' ?>el');
+document.querySelector('div.ca<?= 'r' ?>d');
+document.getElementById('pa<?= $part ?>el');
+</script>"#;
+        let server = test_server(&[("/template.php", source)]);
+        let path = Path::new("/template.php");
+        let doc = &server.documents[path];
+        for (needle, delta, expected) in [
+            ("#pa<?=", 2, "panel"),
+            ("'n' ?>el .", 7, "panel"),
+            (".c<?=", 1, "card"),
+            ("'a' ?>rd {", 7, "card"),
+            ("getElementById('pa<?= 'n' ?>el", 17, "panel"),
+            ("'n' ?>el');", 7, "panel"),
+            ("div.ca<?=", 5, "card"),
+            ("'r' ?>d');", 6, "card"),
+        ] {
+            let locations = definition(&server, path, source.find(needle).unwrap() + delta)
+                .unwrap_or_else(|| panic!("no selector definition for {needle}"));
+            assert_eq!(locations.len(), 1, "{needle}");
+            let range = locations[0].range;
+            assert_eq!(
+                &source[doc.offset(range.start)..doc.offset(range.end)],
+                expected,
+                "{needle}"
+            );
+        }
+        for needle in ["#fa<?=", "pa<?= $part", "$part ?>el"] {
+            let cursor = source.find(needle).unwrap() + if needle.starts_with('$') { 9 } else { 2 };
+            assert!(definition(&server, path, cursor).is_none(), "{needle}");
+        }
+    }
+
+    #[test]
+    fn embedded_selector_definitions_map_rendered_html_attribute_names() {
+        let source = r#"<div>🚀</div><div id="pa<?= 'n' ?>el" class="ca<?= 'r' ?>d <?= 'alpha beta' ?> s<?= '' ?>olo blind-<?= $part ?> keep"></div>
+<div id=un<?= 'quoted ' ?>class="avatar"></div>
+<div id="<?= ('accent' . (1 + 2)) ?>" ID="ignored"></div>
+<style>#panel .card, #unquoted .beta, .solo .keep { color: blue; } #ignored, .blind-guess { color: red; }</style>
+<script>
+document.getElementById('accent3');
+document.querySelector('.alpha');
+document.querySelector('.avatar');
+document.querySelector('.ca<?= 'r' ?>d');
+</script>"#;
+        let server = test_server(&[("/template.php", source)]);
+        let path = Path::new("/template.php");
+        let document = &server.documents[path];
+        for (query, within, expected) in [
+            ("#panel", 2, "pa<?= 'n' ?>el"),
+            (".card", 2, "ca<?= 'r' ?>d"),
+            ("#unquoted", 2, "un<?= 'quoted"),
+            (".beta", 2, "beta"),
+            (".solo", 2, "s<?= '' ?>olo"),
+            (".keep", 2, "keep"),
+            ("'accent3'", 2, "<?= ('accent' . (1 + 2)) ?>"),
+            (".alpha", 2, "alpha"),
+            (".avatar", 2, "avatar"),
+            ("'.ca<?=", 3, "ca<?= 'r' ?>d"),
+        ] {
+            let locations = definition(&server, path, source.find(query).unwrap() + within)
+                .unwrap_or_else(|| panic!("no selector definition for {query}"));
+            assert_eq!(locations.len(), 1, "{query}: {locations:?}");
+            let range = locations[0].range;
+            assert_eq!(
+                &source[document.offset(range.start)..document.offset(range.end)],
+                expected,
+                "{query}"
+            );
+        }
+        for query in ["#ignored", ".blind-guess"] {
+            let offset = source.find(query).unwrap() + 2;
+            assert!(definition(&server, path, offset).is_none(), "{query}");
+        }
     }
 
     #[test]

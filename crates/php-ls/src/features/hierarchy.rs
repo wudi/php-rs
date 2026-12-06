@@ -21,14 +21,12 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::index::{CallReceiver, DeclLocation, FileIndex, IndexedCall};
 use crate::analysis::types;
 use crate::analysis::{
-    CallSite, CallTarget, Decl, DeclKind, FileAnalysis, HeritageKind, MemberKind, Receiver,
-    RefKind, builtins,
+    CallSite, CallTarget, Decl, DeclKind, FileAnalysis, HeritageKind, MemberKind, Receiver, RefKind,
 };
 use crate::features::references::{self, Target};
 use crate::features::util::{self, MemberTarget};
 use crate::features::{cancelled, null, ok, params};
 use crate::server::Server;
-use crate::uri;
 
 pub fn handle(server: &mut Server, request: &Request) -> Option<Response> {
     match request.method.as_str() {
@@ -105,7 +103,7 @@ fn analysis_for(server: &Server, path: &Path) -> Option<FileAnalysis> {
     Some(crate::analysis::analyze_at(
         path,
         text.as_bytes(),
-        server.config.short_open_tag,
+        (&server.config).into(),
     ))
 }
 
@@ -169,7 +167,7 @@ fn call_item_with_range(
     let kind = call_kind(decl)?;
     let data = CallData {
         fqn: decl.fqn.clone(),
-        class: decl.container.clone(),
+        class: decl.container.as_deref().map(str::to_owned),
         name: decl.name.clone(),
     };
     Some(CallHierarchyItem {
@@ -213,7 +211,7 @@ fn type_item(
         name: decl.name.clone(),
         kind: type_kind(decl),
         tags: None,
-        detail: Some(decl.detail.clone()),
+        detail: Some(decl.detail.to_string()),
         uri: server.uri_for(path)?,
         range,
         selection_range,
@@ -264,7 +262,7 @@ impl<'a> TypeItems<'a> {
     fn named(&mut self, server: &'a Server, fqn: &str) -> Option<TypeHierarchyItem> {
         let locations = server.index.class_decls(fqn);
         if locations.is_empty() {
-            return builtins::class(fqn).and_then(builtin_type_item);
+            return server.index.builtins.class(fqn).and_then(builtin_type_item);
         }
         locations
             .iter()
@@ -292,7 +290,7 @@ fn item_location(
     uri: &lsp_types::Uri,
     selection: Range,
 ) -> Option<(PathBuf, usize, Decl)> {
-    let path = uri::to_path(uri)?;
+    let path = server.path_for(uri)?;
     let offset = offset_at(server, &path, selection.start)?;
     let analysis = analysis_for(server, &path)?;
     let index = util::decl_at(&analysis, offset)?;
@@ -327,7 +325,8 @@ fn call_item_decl(server: &Server, item: &CallHierarchyItem) -> Option<(PathBuf,
 }
 
 fn prepare_call(server: &Server, params: &CallHierarchyPrepareParams) -> Vec<CallHierarchyItem> {
-    let Some(path) = uri::to_path(&params.text_document_position_params.text_document.uri) else {
+    let Some(path) = server.path_for(&params.text_document_position_params.text_document.uri)
+    else {
         return Vec::new();
     };
     if !server.documents.contains_key(&path)
@@ -400,27 +399,7 @@ fn resolve_call_target(
                 .into_iter()
                 .collect()
         }
-        CallTarget::Callable(target) => {
-            let mut locations = Vec::new();
-            target.visit_call_targets(&mut |target| {
-                let location = match target {
-                    types::CallbackResult::FunctionCallable { candidates, .. } => {
-                        types::selected_function(&server.index, candidates)
-                    }
-                    types::CallbackResult::MethodCallable { receiver, name, .. } => {
-                        let receiver = types::resolve_value(&server.index, receiver);
-                        method_call_location(server, &receiver, name)
-                    }
-                    _ => None,
-                };
-                if let Some(location) = location
-                    && !locations.contains(&location)
-                {
-                    locations.push(location);
-                }
-            });
-            locations
-        }
+        CallTarget::Callable(target) => references::callable_declarations(server, target),
         CallTarget::Method { receiver, name, .. } => {
             let enclosing_class = call
                 .enclosing
@@ -517,7 +496,7 @@ fn incoming_calls(server: &Server, item: &CallHierarchyItem) -> Vec<CallHierarch
                 || (!server
                     .index
                     .has_named_declaration(RefKind::Function, preferred)
-                    && builtins::function(preferred).is_none())
+                    && server.index.builtins.function(preferred).is_none())
         };
         let method_matches = |receiver| {
             method_call_location(server, &receiver, &name)
@@ -546,7 +525,7 @@ fn incoming_calls(server: &Server, item: &CallHierarchyItem) -> Vec<CallHierarch
                 CallReceiver::Member(member) => {
                     let receiver = &member.receiver;
                     let class = match receiver {
-                        Receiver::Class(class) | Receiver::New(class) => Some(class.as_str()),
+                        Receiver::Class(class) | Receiver::New(class) => Some(class.as_ref()),
                         Receiver::This | Receiver::SelfType => decl.container.as_deref(),
                         Receiver::Parent | Receiver::Value(_) | Receiver::Unknown => None,
                     };
@@ -575,10 +554,20 @@ fn incoming_calls(server: &Server, item: &CallHierarchyItem) -> Vec<CallHierarch
                 CallReceiver::MethodCallable(ty, _) => {
                     method_matches(types::resolve_value(&server.index, ty))
                 }
+                CallReceiver::DeferredCallable(_) => false,
             };
             if matches_receiver {
                 matches.push((file, call));
             }
+        }
+    }
+    let location = DeclLocation {
+        path: target_path,
+        index: target_index,
+    };
+    for (file, call) in references::deferred_calls_to(server, &location) {
+        if file.decls.get(call.enclosing as usize).is_some() {
+            matches.push((file, call));
         }
     }
     // Group by file so calls without stored ranges share one source read.
@@ -671,6 +660,7 @@ fn indexed_outgoing_target(
         CallReceiver::MethodCallable(receiver, name) => {
             method_call_location(server, &types::resolve_value(&server.index, receiver), name)
         }
+        CallReceiver::DeferredCallable(_) => None,
         CallReceiver::Constructor(class) => match util::constructor_target(server, class) {
             Some((_, MemberTarget::Project(location))) => Some(location),
             _ => None,
@@ -747,13 +737,20 @@ fn outgoing_calls(server: &Server, item: &CallHierarchyItem) -> Vec<CallHierarch
                 }
                 let span = call.span;
                 let call_range = call.range;
-                if span_contains(decl.span, span.start)
-                    && let Some(location) = indexed_outgoing_target(server, file, call, &decl)
-                {
-                    let range = call_range
+                if !span_contains(decl.span, span.start) {
+                    continue;
+                }
+                let range = || {
+                    call_range
                         .or_else(|| source.as_ref().map(|source| source_range(source, span)))
-                        .expect("call range or source");
-                    add(location, range);
+                        .expect("call range or source")
+                };
+                if let CallReceiver::DeferredCallable(target) = call.receiver {
+                    for location in references::callable_declarations(server, target) {
+                        add(location, range());
+                    }
+                } else if let Some(location) = indexed_outgoing_target(server, file, call, &decl) {
+                    add(location, range());
                 }
             }
         } else {
@@ -761,7 +758,7 @@ fn outgoing_calls(server: &Server, item: &CallHierarchyItem) -> Vec<CallHierarch
                 return Vec::new();
             };
             let analysis =
-                crate::analysis::analyze_at(&path, text.as_bytes(), server.config.short_open_tag);
+                crate::analysis::analyze_at(&path, text.as_bytes(), (&server.config).into());
             collect(&analysis, &|offset| lines.position(&text, offset), &mut add);
         }
     }
@@ -834,7 +831,7 @@ fn prepare_type_at(server: &Server, path: &Path, position: Position) -> Option<T
     }
     // Unindexed documents and vendor references have no stored cursor ranges.
     let (text, lines) = server.line_index(path)?;
-    let analysis = crate::analysis::analyze_at(path, text.as_bytes(), server.config.short_open_tag);
+    let analysis = crate::analysis::analyze_at(path, text.as_bytes(), (&server.config).into());
     type_item_in_analysis(
         server,
         path,
@@ -873,7 +870,7 @@ fn type_fqn(server: &Server, item: &TypeHierarchyItem) -> Option<String> {
         // Keep the symbol's identity after an edit. A stale range may now
         // contain an unrelated declaration.
         return (!server.index.class_decls(&data.fqn).is_empty()
-            || builtins::class(&data.fqn).is_some())
+            || server.index.builtins.class(&data.fqn).is_some())
         .then_some(data.fqn);
     }
     let path = server.path_for(&item.uri)?;

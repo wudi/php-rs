@@ -12,11 +12,8 @@ use lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, Range
 use php_ast::Span;
 use php_lexer::{Token, TokenKind};
 
+use crate::analysis::types::{self, TypeRef};
 use crate::analysis::{CallSite, CallTarget, Decl, FileAnalysis, MemberKind};
-use crate::analysis::{
-    builtins,
-    types::{self, TypeRef},
-};
 use crate::document::Document;
 use crate::features::util::{self, MemberTarget};
 use crate::features::{null, ok, params};
@@ -365,14 +362,14 @@ impl Signature {
                 .doc
                 .as_deref()
                 .is_some_and(|doc| doc.contains("@template")),
-            return_type: decl.return_type.clone(),
+            return_type: decl.return_type.as_deref().map(str::to_owned),
         }
     }
 }
 
 fn resolve(server: &Server, analysis: &FileAnalysis, call: &CallSite) -> Option<Signature> {
     match &call.target {
-        CallTarget::Callable(target) => match target.as_ref() {
+        CallTarget::Callable(target) => match target.resolve_call_target(&server.index)?.as_ref() {
             types::CallbackResult::FunctionCallable { candidates, .. } => {
                 function_signature(server, candidates)
             }
@@ -424,7 +421,7 @@ fn function_signature(
         if let Some(location) = server.index.function_decls(name).into_iter().next() {
             return server.index.decl(&location).map(Signature::from_decl);
         }
-        if let Some(function) = builtins::function(name) {
+        if let Some(function) = server.index.builtins.function(name) {
             return Some(Signature {
                 generic_return: false,
                 params: function
@@ -818,7 +815,7 @@ function check(Reader $reader) {
     $inherited = $reader->get($mode);
     $default = $reader->get();
     $shadowed = $reader->get(Shadow::MODE);
-    $dynamic = $reader->get(DynamicMode::MODE);
+    $computed = $reader->get(ComputedMode::MODE);
 }
 "
             .to_owned(),
@@ -830,7 +827,7 @@ class Item {{}}
 class Modes {{ public const MODE = {value}; }}
 class Derived extends Modes {{}}
 class Shadow extends Modes {{ public const MODE = 2; }}
-class DynamicMode extends Modes {{ public const MODE = 1 + 1; }}
+class ComputedMode extends Modes {{ public const MODE = 1 + 1; }}
 class Reader {{
     private const DEFAULT_MODE = {value};
     /** @return ($mode is 1 ? Item : null) */
@@ -843,7 +840,7 @@ class Reader {{
                 ("inherited", expected),
                 ("default", expected),
                 ("shadowed", "null"),
-                ("dynamic", "?Item"),
+                ("computed", "null"),
             ] {
                 let assignment = server.analyses[path]
                     .assignments

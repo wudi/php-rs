@@ -55,14 +55,13 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             let Some(params) = parse::<DidOpenTextDocumentParams>(&notification) else {
                 return;
             };
-            let Some(path) = uri::to_path(&params.text_document.uri) else {
-                return;
-            };
-            server.open_document(
-                path.clone(),
+            let Some(path) = server.open_client_document(
+                params.text_document.uri,
                 params.text_document.version,
                 params.text_document.text,
-            );
+            ) else {
+                return;
+            };
             if !server.pull_diagnostics {
                 server.publish_diagnostics(&path);
             }
@@ -71,7 +70,7 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             let Some(params) = parse::<DidChangeTextDocumentParams>(&notification) else {
                 return;
             };
-            let Some(path) = uri::to_path(&params.text_document.uri) else {
+            let Some(path) = server.opened_client_path(&params.text_document.uri) else {
                 return;
             };
             let Some(document) = server.documents.get_mut(&path) else {
@@ -91,26 +90,26 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             let Some(params) = parse::<DidCloseTextDocumentParams>(&notification) else {
                 return;
             };
-            let Some(path) = uri::to_path(&params.text_document.uri) else {
+            let Some(path) = server.opened_client_path(&params.text_document.uri) else {
                 return;
             };
+            let uri = (!server.pull_diagnostics)
+                .then(|| server.uri_for(&path).unwrap_or(params.text_document.uri));
             server.close_document(&path);
-            if !server.pull_diagnostics {
-                server.publish_diagnostics(&path);
+            if let Some(uri) = uri {
+                server.clear_diagnostics(uri);
             }
         }
         n::DidSaveTextDocument::METHOD => {
             let Some(params) = parse::<DidSaveTextDocumentParams>(&notification) else {
                 return;
             };
-            let Some(path) = uri::to_path(&params.text_document.uri) else {
+            let Some(path) = server.opened_client_path(&params.text_document.uri) else {
                 return;
             };
-            if server.documents.contains_key(&path) {
-                server.analyze_path(&path);
-                if !server.pull_diagnostics {
-                    server.publish_diagnostics(&path);
-                }
+            server.analyze_path(&path);
+            if !server.pull_diagnostics {
+                server.publish_diagnostics(&path);
             }
         }
         n::DidChangeConfiguration::METHOD => {
@@ -121,7 +120,8 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
             if let Some(params) = parse::<Params>(&notification) {
                 let config = crate::config::Config::from_value(&params.settings);
                 let rescan = index_settings_changed(&server.config, &config);
-                let refresh_diagnostics = server.config.diagnostics != config.diagnostics;
+                let refresh_diagnostics = server.config.diagnostics != config.diagnostics
+                    || server.config.php_version != config.php_version;
                 server.config = config;
                 if refresh_diagnostics {
                     server.queue_diagnostic_refresh();
@@ -140,6 +140,7 @@ pub fn handle_notification(server: &mut Server, notification: lsp_server::Notifi
                 let Some(path) = uri::to_path(&change.uri) else {
                     continue;
                 };
+                let path = server.workspace_path(path);
                 if change.typ == FileChangeType::DELETED {
                     if is_php_file(&path, &server.config.extensions)
                         && !server.documents.contains_key(&path)
@@ -194,6 +195,7 @@ fn index_settings_changed(old: &crate::config::Config, new: &crate::config::Conf
         || old.max_index_files != new.max_index_files
         || old.max_file_size != new.max_file_size
         || old.short_open_tag != new.short_open_tag
+        || old.php_version != new.php_version
 }
 
 /// Re-indexes a closed PHP file after a disk change.
@@ -209,6 +211,7 @@ pub fn index_path(server: &mut Server, path: &std::path::Path) {
 pub fn apply_initialize(server: &mut Server, params: &InitializeParams) {
     if let Some(options) = &params.initialization_options {
         server.config = crate::config::Config::from_value(options);
+        server.index.builtins = crate::analysis::builtins::Catalog::new(server.config.php_version);
         server.storage_path = options
             .get("storagePath")
             .and_then(serde_json::Value::as_str)
@@ -221,7 +224,9 @@ pub fn apply_initialize(server: &mut Server, params: &InitializeParams) {
         .as_ref()
         .and_then(|workspace| workspace.workspace_edit.as_ref())
         .is_some_and(|edit| {
-            edit.document_changes == Some(true)
+            // Some clients advertise rename operations without repeating
+            // the implicit support for documentChanges that carries them.
+            edit.document_changes != Some(false)
                 && edit
                     .resource_operations
                     .as_ref()
@@ -294,6 +299,27 @@ pub(crate) fn initialized(server: &mut Server) {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn advertised_rename_operations_can_imply_document_changes() {
+        let (server, _) = lsp_server::Connection::memory();
+        let mut server = Server::new(server, Config::default());
+        for (workspace_edit, expected) in [
+            (serde_json::json!({"resourceOperations": ["rename"]}), true),
+            (
+                serde_json::json!({"documentChanges": false, "resourceOperations": ["rename"]}),
+                false,
+            ),
+            (serde_json::json!({"documentChanges": true}), false),
+        ] {
+            let params = serde_json::from_value(serde_json::json!({
+                "capabilities": {"workspace": {"workspaceEdit": workspace_edit}}
+            }))
+            .unwrap();
+            apply_initialize(&mut server, &params);
+            assert_eq!(server.rename_file_support, expected);
+        }
+    }
 
     #[test]
     fn detects_index_affecting_settings() {

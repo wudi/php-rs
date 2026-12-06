@@ -8,13 +8,15 @@ use dprint_plugin_typescript::{
 };
 use lsp_types::{FormattingOptions, Range, TextEdit};
 use malva::config::{FormatOptions as CssOptions, LineBreak};
-use php_ast::{BinOp, Expr, ExprKind, StmtKind, UnaryOp};
-use php_lexer::{Token, TokenKind as K};
+use php_lexer::TokenKind as K;
 use similar::{DiffTag, TextDiff, utils::TextDiffRemapper};
 
 use crate::{analysis::FileAnalysis, document::Document};
 
+use super::embedded_echo::{ProjectedEcho, echo_close, projected_echo};
 use super::links::{EmbeddedRegion, embedded_regions};
+
+mod json;
 
 pub(super) fn format(
     document: &Document,
@@ -69,7 +71,10 @@ pub(super) fn format(
             };
             let mut edit = span.clone();
             if span.start < start || span.end > end {
-                if !matches!(region, EmbeddedRegion::Style(_) | EmbeddedRegion::Script(_)) {
+                if matches!(
+                    region,
+                    EmbeddedRegion::TagGap(..) | EmbeddedRegion::StyleAttribute(_, None)
+                ) {
                     return None;
                 }
                 edit.start = edit.start.max(start);
@@ -85,15 +90,21 @@ pub(super) fn format(
             {
                 return None;
             }
-            let replacement = match &region {
-                EmbeddedRegion::TagGap(_, spacing) => (*spacing).to_owned(),
+            let edits = match &region {
+                EmbeddedRegion::TagGap(_, spacing) => {
+                    if *spacing == &text[edit.clone()] {
+                        return None;
+                    }
+                    vec![(edit, (*spacing).to_owned())]
+                }
                 EmbeddedRegion::StyleAttribute(_, quote) => {
-                    format_style_attribute(source, *quote, &css)?
+                    let body = BlockSource::new(text, analysis, span.clone(), edit, false)?;
+                    format_projected(body, |source| format_style_attribute(source, *quote, &css))?
                 }
                 EmbeddedRegion::Style(_) | EmbeddedRegion::Script(_) => {
                     let script = matches!(region, EmbeddedRegion::Script(_));
-                    let body = BlockSource::new(text, &analysis.tokens, span.clone(), edit)?;
-                    let edits = format_block(body, newline, script, |source| {
+                    let body = BlockSource::new(text, analysis, span.clone(), edit, script)?;
+                    format_block(body, newline, script, |source| {
                         if !script {
                             return malva::format_text(source, malva::Syntax::Css, &css).ok();
                         }
@@ -107,19 +118,14 @@ pub(super) fn format(
                         })
                         .ok()?;
                         Some(formatted.unwrap_or_else(|| source.to_owned()))
-                    })?;
-                    return Some(
-                        edits
-                            .into_iter()
-                            .map(|(span, replacement)| text_edit(document, span, replacement))
-                            .collect(),
-                    );
+                    })?
                 }
             };
-            if replacement == text[edit.clone()] || replacement.contains("<?") {
-                return None;
-            }
-            Some(vec![text_edit(document, edit, replacement)])
+            Some(
+                edits
+                    .into_iter()
+                    .map(|(span, text)| text_edit(document, span, text)),
+            )
         })
         .flatten()
         .collect()
@@ -141,15 +147,17 @@ struct Fragment {
 struct BlockSource<'a> {
     rendered: Cow<'a, str>,
     fragments: Vec<Fragment>,
+    json_markers: Vec<String>,
     whole_static_block: bool,
 }
 
 impl<'a> BlockSource<'a> {
     fn new(
         text: &'a str,
-        tokens: &[Token],
+        analysis: &FileAnalysis,
         body: ops::Range<usize>,
         selection: ops::Range<usize>,
+        script: bool,
     ) -> Option<Self> {
         let source = &text[body.clone()];
         if !source.contains("<?") {
@@ -160,11 +168,14 @@ impl<'a> BlockSource<'a> {
                     original: selection.clone(),
                     newline_sensitive_suffix: None,
                 }],
+                json_markers: Vec::new(),
                 whole_static_block: selection == body,
             });
         }
         let mut rendered = String::new();
         let mut fragments = Vec::new();
+        let mut json_markers = Vec::new();
+        let tokens = &analysis.tokens;
         let mut cursor = body.start;
         let mut close_can_consume_newline = false;
         let mut index = tokens.partition_point(|token| token.end <= body.start);
@@ -198,17 +209,25 @@ impl<'a> BlockSource<'a> {
                 }
                 K::OpenTagWithEcho if token.start == cursor => {
                     let after_open = index + 1;
-                    let close_offset = tokens[after_open..]
-                        .iter()
-                        .take_while(|token| token.end <= body.end)
-                        .position(|token| token.kind == K::CloseTag)?;
-                    index = after_open + close_offset;
+                    index = echo_close(tokens, after_open, body.end)?;
                     let close = &tokens[index];
-                    rendered.push_str(&static_echo(
-                        &text[token.start..close.end],
+                    let output = projected_echo(
                         text,
+                        token.start..close.end,
                         &tokens[after_open..index],
-                    )?);
+                        |expression| {
+                            script && json::is_json_value(expression, analysis, token.start as u32)
+                        },
+                    )?;
+                    match output {
+                        ProjectedEcho::Static(text) if !text.is_empty() => rendered.push_str(&text),
+                        ProjectedEcho::Static(_) => return None,
+                        ProjectedEcho::Json => {
+                            let marker = format!("{}{}__", json::MARKER_PREFIX, json_markers.len());
+                            rendered.push_str(&marker);
+                            json_markers.push(marker);
+                        }
+                    }
                     close_can_consume_newline =
                         close.end - close.start == 2 || text.as_bytes()[close.end - 1] == b'\r';
                     cursor = close.end;
@@ -220,138 +239,9 @@ impl<'a> BlockSource<'a> {
         Some(Self {
             rendered: Cow::Owned(rendered),
             fragments,
+            json_markers,
             whole_static_block: false,
         })
-    }
-}
-
-fn static_echo<'a>(tag: &str, source: &'a str, tokens: &[Token]) -> Option<Cow<'a, str>> {
-    if let Some(text) = literal_echo(source, tokens) {
-        return Some(Cow::Borrowed(text));
-    }
-    // Bound the extra parse and accept only string escape forms that cannot
-    // emit diagnostics while the PHP expression is evaluated.
-    if tag.len() > 512
-        || tokens.iter().any(|token| token.kind == K::StartHeredoc)
-        || tokens
-            .iter()
-            .filter(|token| token.kind == K::ConstantEncapsedString)
-            .any(|token| {
-                source.as_bytes()[token.start..token.end]
-                    .split(|&byte| byte == b'\\')
-                    .skip(1)
-                    .any(|escape| {
-                        !matches!(escape, [b'x', hi, lo, ..]
-                    if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit())
-                    })
-            })
-    {
-        return None;
-    }
-    let program = php_parser::parse_with(tag.as_bytes(), false).ok()?;
-    let [statement] = program.as_slice() else {
-        return None;
-    };
-    let StmtKind::Echo(expressions) = &statement.kind else {
-        return None;
-    };
-    let [expression] = expressions.as_slice() else {
-        return None;
-    };
-    let rendered = constant_echo_value(expression)?.into_text();
-    safe_echo_text(&rendered).then(|| Cow::Owned(rendered.into_owned()))
-}
-
-enum EchoValue<'a> {
-    Integer(i32),
-    Text(Cow<'a, str>),
-}
-
-impl<'a> EchoValue<'a> {
-    fn into_text(self) -> Cow<'a, str> {
-        match self {
-            Self::Integer(value) => Cow::Owned(value.to_string()),
-            Self::Text(value) => value,
-        }
-    }
-}
-
-fn constant_echo_value(expression: &Expr) -> Option<EchoValue<'_>> {
-    use EchoValue::{Integer, Text};
-    match &expression.kind {
-        // Keep each intermediate value representable on both PHP integer widths.
-        ExprKind::Int(value) => Some(Integer(i32::try_from(*value).ok()?)),
-        ExprKind::Str(value) => Some(Text(Cow::Borrowed(std::str::from_utf8(value).ok()?))),
-        ExprKind::Parenthesized(inner) => constant_echo_value(inner),
-        ExprKind::Unary(operator, inner) => {
-            let Integer(value) = constant_echo_value(inner)? else {
-                return None;
-            };
-            match operator {
-                UnaryOp::Plus => Some(Integer(value)),
-                UnaryOp::Minus => Some(Integer(value.checked_neg()?)),
-                _ => None,
-            }
-        }
-        ExprKind::Binary(operator, left, right) => {
-            let left = constant_echo_value(left)?;
-            let right = constant_echo_value(right)?;
-            if *operator == BinOp::Concat {
-                let mut text = left.into_text().into_owned();
-                text.push_str(&right.into_text());
-                return Some(Text(Cow::Owned(text)));
-            }
-            let (Integer(left), Integer(right)) = (left, right) else {
-                return None;
-            };
-            let result = match operator {
-                BinOp::Add => left.checked_add(right),
-                BinOp::Sub => left.checked_sub(right),
-                BinOp::Mul => left.checked_mul(right),
-                BinOp::Mod => left.checked_rem(right),
-                _ => None,
-            };
-            result.map(Integer)
-        }
-        _ => None,
-    }
-}
-
-fn safe_echo_text(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b" _-.#%".contains(&byte))
-}
-
-/// Accept outputs that can be rendered exactly without executing PHP or
-/// introducing HTML control characters.
-fn literal_echo<'a>(source: &'a str, tokens: &[Token]) -> Option<&'a str> {
-    let mut significant = tokens.iter().filter(|token| token.kind != K::Whitespace);
-    let literal = significant.next()?;
-    if let Some(token) = significant.next()
-        && (token.kind != K::Char(b';') || significant.next().is_some())
-    {
-        return None;
-    }
-    let text = &source[literal.start..literal.end];
-    match literal.kind {
-        K::LNumber
-            if text.len() <= 9
-                && (text == "0" || !text.starts_with('0'))
-                && text.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            Some(text)
-        }
-        K::ConstantEncapsedString => {
-            let quote = char::from(*text.as_bytes().first()?);
-            if !matches!(quote, '\'' | '"') {
-                return None;
-            }
-            let content = text.strip_prefix(quote)?.strip_suffix(quote)?;
-            safe_echo_text(content).then_some(content)
-        }
-        _ => None,
     }
 }
 
@@ -361,21 +251,32 @@ fn format_block(
     script: bool,
     format: impl Fn(&str) -> Option<String>,
 ) -> Option<Vec<(ops::Range<usize>, String)>> {
-    let source = body.rendered.as_ref();
     let closing = if script { "</script" } else { "</style" };
     let safe = |text: &str| {
         !text.contains("<?")
             && !text.to_ascii_lowercase().contains(closing)
             && !(script && text.contains("<!--"))
     };
-    let canonical = |source: &str| {
+    format_projected(body, |source| {
+        if !safe(source) {
+            return None;
+        }
         let formatted = format(source)?;
         let content = formatted.trim_matches(['\r', '\n']);
         (!content.is_empty() && safe(content)).then(|| format!("{newline}{content}{newline}"))
-    };
+    })
+}
+
+fn format_projected(
+    body: BlockSource<'_>,
+    canonical: impl Fn(&str) -> Option<String>,
+) -> Option<Vec<(ops::Range<usize>, String)>> {
+    let source = body.rendered.as_ref();
     // A projected request needs a diff and a second formatter pass.
     const PROJECTION_LIMIT: usize = 256 * 1024;
-    if !safe(source) || !body.whole_static_block && source.len() > PROJECTION_LIMIT {
+    if !body.whole_static_block && source.len() > PROJECTION_LIMIT
+        || !json::valid_positions(source, &body.json_markers)
+    {
         return None;
     }
     let formatted = canonical(source)?;
@@ -388,7 +289,8 @@ fn format_block(
             formatted,
         )]);
     }
-    if formatted.len() > PROJECTION_LIMIT {
+    if formatted.len() > PROJECTION_LIMIT || !json::valid_positions(&formatted, &body.json_markers)
+    {
         return None;
     }
     let projected = project_changes(source, &formatted, &body.fragments)?;
@@ -398,7 +300,9 @@ fn format_block(
     }
     // The projected edits must preserve the formatter result, including
     // tokenization and JavaScript automatic semicolon insertion.
-    if !safe(&candidate) || canonical(&candidate).as_deref() != Some(formatted.as_str()) {
+    if !json::valid_positions(&candidate, &body.json_markers)
+        || canonical(&candidate).as_deref() != Some(formatted.as_str())
+    {
         return None;
     }
     Some(
@@ -415,9 +319,13 @@ fn project_changes<'a>(
     fragments: &'a [Fragment],
 ) -> Option<Vec<(&'a Fragment, String)>> {
     // Graphemes keep CRLF and multi-codepoint characters together in a diff.
-    let diff = TextDiff::configure()
-        .timeout(Duration::from_millis(25))
-        .diff_graphemes(source, formatted);
+    // Small inputs bound the work without letting scheduling change the edits.
+    const SMALL_DIFF_BYTES: usize = 2048;
+    let mut options = TextDiff::configure();
+    if source.len() + formatted.len() > SMALL_DIFF_BYTES {
+        options.timeout(Duration::from_millis(25));
+    }
+    let diff = options.diff_graphemes(source, formatted);
     let slices = TextDiffRemapper::from_text_diff(&diff, source, formatted);
     let mut cursor = 0;
     let mut hunks = Vec::new();
@@ -472,7 +380,7 @@ fn project_changes<'a>(
 fn format_style_attribute(source: &str, quote: Option<u8>, options: &CssOptions) -> Option<String> {
     // HTML character references would need decoding and re-encoding. Restrict
     // this synthetic rule to a single, directly representable declaration list.
-    if source.contains(['&', '{', '}']) || source.trim().is_empty() {
+    if source.contains(['&', '{', '}']) || source.contains("<?") || source.trim().is_empty() {
         return None;
     }
     let formatted =
@@ -482,7 +390,10 @@ fn format_style_attribute(source: &str, quote: Option<u8>, options: &CssOptions)
         .strip_prefix("x {")?
         .strip_suffix('}')?
         .trim();
-    if body.as_bytes().contains(&quote.unwrap_or(b'"')) || body.contains(['&', '{', '}']) {
+    if body.as_bytes().contains(&quote.unwrap_or(b'"'))
+        || body.contains(['&', '{', '}'])
+        || body.contains("<?")
+    {
         return None;
     }
     Some(match quote {
@@ -541,6 +452,27 @@ mod tests {
         assert!(result.contains("console.log(value.x);"), "{result}");
         assert!(result.ends_with("<?php echo \"PHP\"; ?>\n"));
         assert_eq!(formatted(&result, None), result);
+    }
+
+    #[test]
+    fn formats_selected_quoted_style_around_a_known_echo() {
+        let source = r#"<p  id='keep' style="color:<?= 'r' . 'ed' ?>;width:1px;">🙂</p>
+<p style="color:<?= $color ?>;width:1px;">dynamic</p>"#;
+        let doc = Document::new("/template.php".into(), 1, source.into());
+        let before = "color:<?= 'r' . 'ed' ?>";
+        let after = "color: <?= 'r' . 'ed' ?>";
+        let start = source.find(before).unwrap();
+        let selection = Range::new(doc.position(start), doc.position(start + before.len()));
+        let result = formatted(source, Some(selection));
+        assert_eq!(result, source.replacen(before, after, 1));
+        let doc = Document::new("/template.php".into(), 1, result.clone());
+        let selection = Range::new(doc.position(start), doc.position(start + after.len()));
+        assert_eq!(formatted(&result, Some(selection)), result);
+        let whole = formatted(source, None);
+        assert!(whole.contains(after), "{whole}");
+        assert!(whole.contains("width: 1px;"), "{whole}");
+        assert!(whole.contains("color:<?= $color ?>;width:1px;"), "{whole}");
+        assert_eq!(formatted(&whole, None), whole);
     }
 
     #[test]
@@ -700,6 +632,84 @@ const result = <?= 42 ?> + 1;
             "<script>const  x='</scr<?= 'ipt' ?>>';</script>",
         ] {
             assert_eq!(formatted(source, None), source);
+        }
+    }
+
+    #[test]
+    fn formats_javascript_around_php_json_values() {
+        let source = r#"<script>const  bootstrap=<?= json_encode($state, JSON_HEX_TAG | JSON_THROW_ON_ERROR) ?>;
+mount(<?= \json_encode($props, flags: \JSON_HEX_TAG | \JSON_THROW_ON_ERROR) ?>, {items:[<?= \json_encode($item, 4194305) ?>]});
+function data(){return <?= \json_encode($value, 4194305) ?>;}</script>"#;
+        let result = formatted(source, None);
+        assert!(
+            result.contains("const bootstrap = <?= json_encode("),
+            "{result}"
+        );
+        assert!(result.contains("mount(<?= \\json_encode("), "{result}");
+        assert!(result.contains("items: [<?= \\json_encode("), "{result}");
+        assert!(result.contains("    return <?= \\json_encode("), "{result}");
+        assert_eq!(formatted(&result, None), result);
+        let php = |text: &str| {
+            text.split("<?=")
+                .skip(1)
+                .map(|piece| piece.split_once("?>").unwrap().0.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(php(source), php(&result));
+
+        let source = "<?php namespace Demo; use function json_encode as encode; use const JSON_HEX_TAG as TAG, JSON_THROW_ON_ERROR as FAIL; ?>"
+            .to_owned()
+            + "\r\n<script>\r\nconst  unchanged=\"🙂\";\r\n"
+            + "const  selected=<?= encode($state, TAG | FAIL) ?>;\r\n</script>";
+        let selection = |text: &str| {
+            let doc = Document::new("/template.php".into(), 1, text.into());
+            let start = text
+                .find("const  selected")
+                .or_else(|| text.find("const selected"))
+                .unwrap();
+            Range::new(
+                doc.position(start),
+                doc.position(start + text[start..].find('\r').unwrap()),
+            )
+        };
+        let result = formatted(&source, Some(selection(&source)));
+        assert_eq!(
+            result,
+            source.replace("const  selected=", "const selected = ")
+        );
+        assert_eq!(formatted(&result, Some(selection(&result))), result);
+    }
+
+    #[test]
+    fn leaves_unverified_json_projections_untouched() {
+        let json = r"<?= \json_encode($value, \JSON_HEX_TAG | \JSON_THROW_ON_ERROR) ?>";
+        for script in [
+            format!("const  text='{json}';"),
+            format!("const  regexp=/{json}/;"),
+            format!("// {json}\nconst  next=1;"),
+            format!("const  x=before{json};"),
+            format!("const  x={json}.member;"),
+            format!("const  x=2**{json};"),
+            format!("const  x=()=>{json};"),
+            format!("const  {json}=1;"),
+            format!("const  existing='__php_ls_json_value_0__'; const  x={json};"),
+            r"const  x=<?= \json_encode($value) ?>;".to_owned(),
+            r"const  x=<?= \json_encode($value, \JSON_HEX_TAG) ?>;".to_owned(),
+            r"const  x=<?= \json_encode($value, \JSON_THROW_ON_ERROR) ?>;".to_owned(),
+            r"const  x=<?= \json_encode($value, \JSON_HEX_TAG | \JSON_THROW_ON_ERROR | $flags) ?>;"
+                .to_owned(),
+            r"const  x=<?= \json_encode($value, 4194305, 0) ?>;".to_owned(),
+        ] {
+            let source = format!("<script>{script}</script>");
+            assert_eq!(formatted(&source, None), source);
+        }
+        for source in [
+            r"<?php namespace View; ?><script>const  x=<?= json_encode($value, \JSON_HEX_TAG | \JSON_THROW_ON_ERROR) ?>;</script>".to_owned(),
+            r"<?php namespace V; use const Other\JSON_HEX_TAG; ?><script>const  x=<?= \json_encode($value, JSON_HEX_TAG | \JSON_THROW_ON_ERROR) ?>;</script>".to_owned(),
+            format!("<script type=application/json>{{\"data\":{json}}}</script>"),
+            format!("<style>p{{color:{json}}}</style>"),
+        ] {
+            assert_eq!(formatted(&source, None), source);
         }
     }
 

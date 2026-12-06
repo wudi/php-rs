@@ -1,9 +1,10 @@
 //! Declaration completion for embedded CSS in PHP templates.
 
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionTextEdit, Range, TextEdit};
-use php_lexer::TokenKind;
 
 use crate::{analysis::FileAnalysis, document::Document};
+
+use super::links::{EmbeddedPrefix, embedded_prefix};
 
 pub(super) fn complete(
     document: &Document,
@@ -12,22 +13,14 @@ pub(super) fn complete(
     offset: usize,
     inline: bool,
 ) -> Vec<CompletionItem> {
-    let Some(region) = analysis.tokens.iter().find(|token| {
-        token.kind == TokenKind::InlineHtml && token.start <= offset && offset <= token.end
-    }) else {
-        return Vec::new();
-    };
     let text = &document.text;
-    // A split CSS declaration can be assembled dynamically at runtime.
-    if start < region.start {
-        return Vec::new();
-    }
-    let Some((depth, tail)) = declaration_tail(&text[start..offset], inline) else {
+    let Some(source) = embedded_prefix(text, analysis, start..offset) else {
         return Vec::new();
     };
-    if !inline
-        && let Some(items) = selector_items(document, analysis, tail, offset, region.end, depth)
-    {
+    let Some((depth, tail)) = declaration_tail(&source.text, inline) else {
+        return Vec::new();
+    };
+    if !inline && let Some(items) = selector_items(document, analysis, &source, tail, depth) {
         return items;
     }
     if depth == 0 {
@@ -37,12 +30,16 @@ pub(super) fn complete(
         return Vec::new();
     };
     let end = offset
-        + text.as_bytes()[offset..region.end]
+        + text.as_bytes()[offset..source.fragment.end]
             .iter()
             .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'-')
             .count();
+    if end == source.fragment.end && end < text.len() {
+        return Vec::new();
+    }
+    let fixed = source.fixed_len(prefix);
     let range = Range::new(
-        document.position(offset - prefix.len()),
+        document.position(offset - (prefix.len() - fixed)),
         document.position(end),
     );
     let (names, kind) = match name {
@@ -57,9 +54,10 @@ pub(super) fn complete(
         .map(|name| CompletionItem {
             label: name.to_owned(),
             kind: Some(kind),
+            filter_text: (fixed != 0).then(|| name[fixed..].to_owned()),
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                 range,
-                new_text: name.to_owned(),
+                new_text: name[fixed..].to_owned(),
             })),
             ..CompletionItem::default()
         })
@@ -110,7 +108,10 @@ fn declaration_tail(text: &str, inline: bool) -> Option<(usize, &str)> {
     if quote.is_some() || parentheses != 0 {
         return None;
     }
-    Some((depth, text[start..].trim_start()))
+    // A declaration or selector crossing PHP can contain generated text.
+    // A new written rule or declaration starts a fresh tail.
+    let tail = &text[start..];
+    (!tail.contains('\0')).then(|| (depth, tail.trim_start()))
 }
 
 fn declaration(tail: &str) -> Option<(Option<&str>, &str)> {
@@ -127,15 +128,20 @@ fn declaration(tail: &str) -> Option<(Option<&str>, &str)> {
 fn selector_items(
     document: &Document,
     analysis: &FileAnalysis,
+    source: &EmbeddedPrefix<'_>,
     tail: &str,
-    offset: usize,
-    region_end: usize,
     depth: usize,
 ) -> Option<Vec<CompletionItem>> {
-    let (marker, prefix, end) =
-        selector_at(tail, &document.text[offset..region_end], offset, depth)?;
+    let offset = source.offset;
+    let region_end = source.fragment.end;
+    let (marker, prefix) = selector_at(tail, depth)?;
+    let end = offset + selector_len(&document.text[offset..region_end]);
+    if end == region_end && end < document.text.len() {
+        return Some(Vec::new());
+    }
+    let fixed = source.fixed_len(prefix);
     let range = Range::new(
-        document.position(offset - prefix.len()),
+        document.position(offset - (prefix.len() - fixed)),
         document.position(end),
     );
     Some(
@@ -145,10 +151,10 @@ fn selector_items(
             .map(|name| CompletionItem {
                 label: format!("{}{name}", marker as char),
                 kind: Some(CompletionItemKind::REFERENCE),
-                filter_text: Some(name.clone()),
+                filter_text: Some(name[fixed..].to_owned()),
                 text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                     range,
-                    new_text: name,
+                    new_text: name[fixed..].to_owned(),
                 })),
                 ..CompletionItem::default()
             })
@@ -156,17 +162,22 @@ fn selector_items(
     )
 }
 
-fn selector_at<'a>(
-    tail: &'a str,
-    suffix: &str,
-    offset: usize,
-    depth: usize,
-) -> Option<(u8, &'a str, usize)> {
-    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+fn selector_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+fn selector_len(suffix: &str) -> usize {
+    suffix
+        .bytes()
+        .take_while(|byte| selector_char(*byte))
+        .count()
+}
+
+fn selector_at(tail: &str, depth: usize) -> Option<(u8, &str)> {
     let length = tail
         .bytes()
         .rev()
-        .take_while(|byte| identifier(*byte))
+        .take_while(|byte| selector_char(*byte))
         .count();
     let prefix = &tail[tail.len() - length..];
     let before = &tail[..tail.len() - length];
@@ -178,13 +189,7 @@ fn selector_at<'a>(
     {
         return None;
     }
-    let end = offset
-        + suffix
-            .as_bytes()
-            .iter()
-            .take_while(|byte| identifier(**byte))
-            .count();
-    Some((marker, prefix, end))
+    Some((marker, prefix))
 }
 
 pub(super) fn definition(
@@ -194,32 +199,26 @@ pub(super) fn definition(
     offset: usize,
 ) -> Vec<Range> {
     let text = &document.text;
-    let Some(region) = analysis.tokens.iter().find(|token| {
-        token.kind == TokenKind::InlineHtml && token.start <= start && offset < token.end
-    }) else {
+    let Some(source) = embedded_prefix(text, analysis, start..offset) else {
         return Vec::new();
     };
-    let Some((depth, tail)) = declaration_tail(&text[start..offset], false) else {
+    let Some((depth, tail)) = declaration_tail(&source.text, false) else {
         return Vec::new();
     };
-    let Some((marker, prefix, end)) = selector_at(tail, &text[offset..region.end], offset, depth)
-    else {
+    let Some((marker, prefix)) = selector_at(tail, depth) else {
         return Vec::new();
     };
     // A selector definition requires a rule prelude. Do not interpret a
     // declaration's hex color as an ID or a decimal as a class.
-    let rest = &text[end..region.end];
-    if rest
-        .bytes()
-        .find(|byte| matches!(byte, b'{' | b'}' | b';' | b'<'))
-        != Some(b'{')
-    {
+    let Some((rest, b'{')) = source.selector_suffix(text, analysis, |byte| {
+        matches!(byte, b'{' | b'}' | b';' | b'<')
+    }) else {
         return Vec::new();
-    }
-    let name = &text[offset - prefix.len()..end];
+    };
+    let suffix = &rest[..selector_len(&rest)];
     super::links::html_selector_spans(text, analysis, marker)
-        .into_iter()
-        .filter(|(candidate, _)| candidate == name)
+        .iter()
+        .filter(|(candidate, _)| candidate.strip_prefix(prefix) == Some(suffix))
         .map(|(_, span)| {
             Range::new(
                 document.position(span.start as usize),

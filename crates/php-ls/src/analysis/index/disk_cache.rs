@@ -1,17 +1,15 @@
 //! Reusable snapshots of prepared disk files. Discovery and Composer scheduling
 //! still use the current workspace, and workers validate the source before reuse.
 
-use std::hash::BuildHasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
+use serde::{Deserialize, Serialize, Serializer};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128, xxh3_128_with_seed};
 
-use super::{FileIndex, Key, POSTING_HASHER, PostingKey, PreparedFile, PreparedPosting};
+use super::{FileIndex, PreparedFile, PreparedPosting};
 use crate::config::Config;
 
 mod pack;
@@ -37,13 +35,25 @@ pub(super) struct Entry {
 #[derive(Serialize)]
 struct Snapshot<'a> {
     file: &'a FileIndex,
-    postings: Vec<(&'a Key, &'a [u32])>,
+    postings: SnapshotPostings<'a>,
 }
 
 #[derive(Deserialize)]
 struct StoredSnapshot {
     file: FileIndex,
-    postings: Vec<(Key, SmallVec<[u32; 1]>)>,
+    postings: Vec<PreparedPosting>,
+}
+
+struct SnapshotPostings<'a>(&'a [PreparedPosting]);
+
+impl Serialize for SnapshotPostings<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|entry| (&entry.key.value, entry.indices.as_slice())),
+        )
+    }
 }
 
 struct EntryBytes(Vec<u8>);
@@ -102,7 +112,8 @@ impl DiskCache {
         let path_key = xxh3_128(source_path.as_os_str().as_encoded_bytes());
         let flags = u64::from(vendor)
             | (u64::from(config.short_open_tag) << 1)
-            | (u64::from(config.diagnostics.undefined_variable) << 2);
+            | (u64::from(config.diagnostics.undefined_variable) << 2)
+            | ((config.php_version.index() as u64) << 3);
         let seed = xxh3_64(env!("PHP_LS_INDEX_BUILD").as_bytes()) ^ flags;
         Entry {
             key: path_key,
@@ -110,11 +121,17 @@ impl DiskCache {
         }
     }
     pub(super) fn load(&self, entry: &Entry, source_path: &Path) -> Option<PreparedFile> {
-        let pack = self
-            .pack
+        entry.decode(self.pack()?.read(entry.key)?, source_path)
+    }
+
+    fn pack(&self) -> Option<&pack::Pack> {
+        self.pack
             .get_or_init(|| pack::Pack::open(&self.directory))
-            .as_ref()?;
-        entry.decode(pack.read(entry.key)?, source_path)
+            .as_ref()
+    }
+
+    pub(crate) fn has_snapshots(&self) -> bool {
+        self.pack().is_some_and(pack::Pack::has_snapshots)
     }
 }
 
@@ -136,37 +153,21 @@ impl Entry {
         if consumed != bytes.len() || snapshot.file.path != source_path {
             return None;
         }
-        drop(record);
-        let mut prepared = PreparedFile {
+        Some(PreparedFile {
             file: snapshot.file,
-            entries: super::FilePostings::with_capacity(snapshot.postings.len()),
-            posting_count: 0,
-        };
-        prepared.file.index_cursor();
-        for (key, indices) in snapshot.postings {
-            prepared.posting_count += indices.len();
-            let posting = PreparedPosting {
-                key: Arc::new(PostingKey {
-                    hash: POSTING_HASHER.hash_one(&key),
-                    value: key,
-                }),
-                indices,
-            };
-            prepared
-                .entries
-                .insert_unique(posting.key.hash, posting, |entry| entry.key.hash);
-        }
-        Some(prepared)
+            posting_count: snapshot
+                .postings
+                .iter()
+                .map(|posting| posting.indices.len())
+                .sum(),
+            entries: snapshot.postings,
+        })
     }
 
     fn encode(&self, prepared: &PreparedFile) -> Option<Vec<u8>> {
         let snapshot = Snapshot {
             file: &prepared.file,
-            postings: prepared
-                .entries
-                .iter()
-                .map(|entry| (&entry.key.value, entry.indices.as_slice()))
-                .collect(),
+            postings: SnapshotPostings(&prepared.entries),
         };
         let mut bytes = EntryBytes(vec![0; HEADER_BYTES]);
         shared_arc::in_snapshot(|| {
@@ -188,7 +189,7 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::index::WorkspaceIndex;
+    use crate::analysis::index::{ScanParseBudget, WorkspaceIndex};
     use std::fs::{self, File};
 
     #[test]
@@ -196,14 +197,14 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let path = workspace.path().join("fixture.php");
-        let source = b"<?php class Original {} function example() { return new Original(); }";
+        let source = b"<?php class Original {} function example() { (new Original())->work(); (new Original())->work(); }";
         fs::write(&path, source).unwrap();
         let open = || DiskCache::new(storage.path(), None);
         let cache = open();
         let mut config = Config::default();
 
         let initial =
-            PreparedFile::read_cached(path.clone(), false, &config, Some(&cache)).unwrap();
+            PreparedFile::read_cached(path.clone(), false, &config, Some(&cache), None).unwrap();
         let entry = cache.entry(&path, false, &config, source);
         let restored = open().load(&entry, &path).expect("reusable snapshot");
         assert_eq!(restored.posting_count(), initial.posting_count());
@@ -216,6 +217,19 @@ mod tests {
             restored.file.calls_in(1).count(),
             initial.file.calls_in(1).count()
         );
+        for file in [&initial.file, &restored.file] {
+            let [left, right] = &*file.member_refs else {
+                panic!("expected two member references");
+            };
+            assert!(Arc::ptr_eq(&left.name, &right.name));
+            assert_ne!(left.span, right.span);
+            let (super::super::Receiver::New(left), super::super::Receiver::New(right)) =
+                (&left.receiver, &right.receiver)
+            else {
+                panic!("expected known receivers");
+            };
+            assert!(Arc::ptr_eq(left, right));
+        }
         let mut index = WorkspaceIndex::default();
         index.insert_prepared(restored);
         assert_eq!(index.class_decls("original").len(), 1);
@@ -228,7 +242,7 @@ mod tests {
         );
         config.diagnostics.undefined_variable = false;
 
-        let changed = b"<?php class Replaced {} function example() { return new Replaced(); }";
+        let changed = b"<?php class Replaced {} function example() { (new Replaced())->work(); (new Replaced())->work(); }";
         assert_eq!(source.len(), changed.len());
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, changed).unwrap();
@@ -243,8 +257,17 @@ mod tests {
                 .load(&cache.entry(&path, false, &config, changed), &path)
                 .is_none()
         );
-        let replacement =
-            PreparedFile::read_cached(path.clone(), false, &config, Some(&cache)).unwrap();
+        let budget = ScanParseBudget::new(1);
+        let cache_on_restart = open();
+        assert!(cache_on_restart.has_snapshots());
+        let replacement = PreparedFile::read_cached(
+            path.clone(),
+            false,
+            &config,
+            Some(&cache_on_restart),
+            Some(&budget),
+        )
+        .unwrap();
         index.insert_prepared(replacement);
         assert!(index.class_decls("original").is_empty());
         assert_eq!(index.class_decls("replaced").len(), 1);
@@ -257,11 +280,12 @@ mod tests {
         let damaged_cache = open();
         assert!(damaged_cache.load(&entry, &path).is_none());
         assert!(
-            PreparedFile::read_cached(path.clone(), false, &config, Some(&damaged_cache)).is_some()
+            PreparedFile::read_cached(path.clone(), false, &config, Some(&damaged_cache), None)
+                .is_some()
         );
         assert!(open().load(&entry, &path).is_some());
 
         fs::remove_file(&path).unwrap();
-        assert!(PreparedFile::read_cached(path, false, &config, Some(&cache)).is_none());
+        assert!(PreparedFile::read_cached(path, false, &config, Some(&cache), None).is_none());
     }
 }

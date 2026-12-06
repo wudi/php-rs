@@ -2247,6 +2247,7 @@ dependencies = [
  "dprint-plugin-typescript",
  "hashbrown 0.17.1",
  "ignore",
+ "libc",
  "lsp-server",
  "lsp-types",
  "malva",
@@ -2259,6 +2260,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "url",
+ "walkdir",
  "xxhash-rust",
 ]
 

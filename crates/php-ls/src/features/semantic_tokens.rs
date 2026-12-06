@@ -16,7 +16,6 @@ use lsp_types::{
 };
 use php_lexer::{Token, TokenKind};
 
-use crate::analysis::builtins;
 use crate::analysis::resolve::name_text;
 use crate::analysis::{CallTarget, DeclKind, FileAnalysis, MemberKind, RefKind};
 use crate::document::LineIndex;
@@ -231,6 +230,32 @@ fn raw_tokens(
     let map = token_map(server, analysis, &parameters);
     let mut raw = Vec::new();
     for token in &analysis.tokens {
+        if util::is_name_token(token.kind)
+            && php_lexer::qualified_name_has_trivia(token.text(text.as_bytes()))
+        {
+            let style = map
+                .get(&token.start)
+                .map(|&(_, ty, modifiers)| (ty, modifiers));
+            for part in php_lexer::qualified_name_parts(token.text(text.as_bytes())) {
+                let style = match part.kind {
+                    TokenKind::Whitespace => continue,
+                    TokenKind::Comment | TokenKind::DocComment => Some((TokenType::Comment, 0)),
+                    _ => style,
+                };
+                if let Some((ty, modifiers)) = style {
+                    push_span(
+                        &mut raw,
+                        lines,
+                        text,
+                        token.start + part.start,
+                        token.start + part.end,
+                        ty,
+                        modifiers,
+                    );
+                }
+            }
+            continue;
+        }
         let (token_type, modifiers, end) = match map.get(&token.start) {
             Some(&(end, token_type, modifiers)) => (token_type, modifiers, end),
             None => match classify(&token.kind) {
@@ -501,7 +526,7 @@ fn class_reference_type(
         return TokenType::Class;
     };
     let fqn = context.class_name(&reference.name);
-    match builtins::class(&fqn).map(|class| class.kind) {
+    match server.index.builtins.class(&fqn).map(|class| class.kind) {
         Some("interface") => TokenType::Interface,
         Some("enum") => TokenType::Enum,
         _ => TokenType::Class,

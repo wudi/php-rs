@@ -17,7 +17,6 @@ use serde::Serialize;
 use crate::config::Diagnostics;
 use crate::features::{cancelled, ok};
 use crate::server::Server;
-use crate::uri;
 
 use super::ClosedSnapshot;
 
@@ -67,7 +66,7 @@ fn progress(server: &Server, token: &ProgressToken, value: impl Serialize) {
         .send(progress_message(token, value));
 }
 
-type Generation = (u64, Diagnostics, bool);
+type Generation = (u64, Diagnostics, crate::analysis::AnalysisOptions);
 
 struct Scan {
     generation: Generation,
@@ -78,10 +77,10 @@ struct Scan {
 
 impl Scan {
     fn is_current(&self, server: &Server) -> bool {
-        let (epoch, options, short_tags) = &self.generation;
+        let (epoch, diagnostics, options) = &self.generation;
         *epoch == server.workspace_diagnostic_epoch()
-            && *options == server.config.diagnostics
-            && *short_tags == server.config.short_open_tag
+            && *diagnostics == server.config.diagnostics
+            && *options == (&server.config).into()
             && self
                 .open_epoch
                 .is_none_or(|epoch| epoch == server.index.epoch())
@@ -193,7 +192,7 @@ impl Job {
         let generation = (
             server.workspace_diagnostic_epoch(),
             server.config.diagnostics.clone(),
-            server.config.short_open_tag,
+            (&server.config).into(),
         );
         let cache = &mut server.workspace_diagnostic_cache;
         if cache.generation.as_ref() != Some(&generation) {
@@ -231,7 +230,7 @@ impl Job {
                 match start_parser(
                     pending,
                     server.config.max_file_size,
-                    server.config.short_open_tag,
+                    (&server.config).into(),
                     server.config.diagnostics.return_types
                         || server.config.diagnostics.unreachable_code,
                 ) {
@@ -305,7 +304,7 @@ impl Job {
             (path, None)
         };
         let item = if let Some(path) = path {
-            let uri = uri::from_path(&path)?;
+            let uri = server.uri_for(&path)?;
             let prior = self.previous.remove(&uri);
             report_for_file(server, path, uri, prior.as_deref(), diagnostics)
         } else if let Some((uri, _)) = self.previous.pop_first() {
@@ -359,7 +358,7 @@ pub(super) fn handle(server: &mut Server, request: &Request) -> Response {
 fn start_parser(
     paths: Vec<PathBuf>,
     max_file_size: u64,
-    short_open_tag: bool,
+    options: crate::analysis::AnalysisOptions,
     body_diagnostics: bool,
 ) -> std::io::Result<Parser> {
     let remaining = paths.len();
@@ -379,12 +378,8 @@ fn start_parser(
                 loop {
                     let path = work.lock().expect("diagnostic paths").next();
                     let Some(path) = path else { break };
-                    let snapshot = ClosedSnapshot::read(
-                        &path,
-                        max_file_size,
-                        short_open_tag,
-                        body_diagnostics,
-                    );
+                    let snapshot =
+                        ClosedSnapshot::read(&path, max_file_size, options, body_diagnostics);
                     if sender.send(ParsedFile { path, snapshot }).is_err() {
                         break;
                     }
@@ -503,7 +498,7 @@ mod tests {
         // A removed file still has to be cleared after the open report.
         let mut pending_clear = request.clone();
         pending_clear.params["previousResultIds"] = serde_json::json!([{
-            "uri": uri::from_path(&path.with_extension("removed.php")).unwrap(),
+            "uri": crate::uri::from_path(&path.with_extension("removed.php")).unwrap(),
             "value": "previous"
         }]);
         let mut job = Job::new(&mut server, pending_clear, true).unwrap();

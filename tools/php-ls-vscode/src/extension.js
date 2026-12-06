@@ -21,6 +21,7 @@ let client;
 let output;
 let status;
 let storagePath;
+let bundledPath;
 let queue = Promise.resolve();
 
 function enqueue(task) {
@@ -40,6 +41,7 @@ function configuredValues() {
     extensions: configuration.get("extensions"),
     maxIndexFiles: configuration.get("maxIndexFiles"),
     maxFileSize: configuration.get("maxFileSize"),
+    phpVersion: configuration.get("phpVersion"),
     shortOpenTag: configuration.get("shortOpenTag"),
     formattingLayout: configuration.get("formattingLayout"),
     formattingEmbedded: configuration.get("formattingEmbedded"),
@@ -60,6 +62,7 @@ function executable() {
   return resolveExecutable({
     explicitPath: values.serverPath,
     legacyPath: typeof legacy === "string" ? legacy : "",
+    bundledPath,
     workspaceFolders: (vscode.workspace.workspaceFolders ?? []).map(
       (folder) => folder.uri.fsPath,
     ),
@@ -198,6 +201,7 @@ function activate(context) {
   status.name = "php-rs Language Server";
   status.command = "phpLs.showOutput";
   storagePath = (context.storageUri ?? context.globalStorageUri).fsPath;
+  bundledPath = context.asAbsolutePath(path.join("bin", "php-ls"));
 
   context.subscriptions.push(
     output,

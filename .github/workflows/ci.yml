@@ -189,12 +189,22 @@ jobs:
           overwrite: true
 
   lsp:
-    name: Build and test php-ls
-    if: github.event_name != 'workflow_dispatch'
+    name: Build and test php-ls (${{ matrix.platform }})
+    if: ${{ !inputs.wasi_only }}
     needs: prepare
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     env:
       RUSTFLAGS: -Dwarnings
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: ubuntu-24.04
+            platform: linux-x64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -218,6 +228,23 @@ jobs:
       - run: cargo test -p php-ls --locked
       - run: python3 tests/bench/lsp_correctness.py --require-clean --command 'target/release/php-ls --stdio'
       - run: python3 tests/bench/lsp_edit_correctness.py --require-clean --command 'target/release/php-ls --stdio'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tools/php-ls-vscode/package-lock.json
+      - run: npm ci --prefix tools/php-ls-vscode
+      - name: Package and verify the editor extension
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: bash .github/scripts/package-php-ls.sh "$PLATFORM" target/release/php-ls
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        with:
+          name: php-rs-language-server-${{ matrix.platform }}
+          path: dist/*.vsix*
+          if-no-files-found: error
+          compression-level: 0
 
   wasi:
     name: Build and test Wasmtime and browser packages
@@ -303,7 +330,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, wasi]
+    needs: [build, wasi, lsp]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -324,11 +351,14 @@ jobs:
           for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu wasm32-wasip1 wasm32-wasip1-browser; do
             sha256sum --check "php-rs-$target.tar.gz.sha256"
           done
+          for platform in darwin-arm64 linux-arm64 linux-x64; do
+            sha256sum --check "php-rs-language-server-$platform.vsix.sha256"
+          done
           release_flags=(--verify-tag --generate-notes)
           if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
             release_flags+=(--prerelease --latest=false)
           fi
-          gh release create "$RELEASE_TAG" "${release_flags[@]}" -- *.tar.gz *.sha256
+          gh release create "$RELEASE_TAG" "${release_flags[@]}" -- *.tar.gz *.vsix *.sha256
 
   container:
     name: Publish container image to GHCR

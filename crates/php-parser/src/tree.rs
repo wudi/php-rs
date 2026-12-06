@@ -574,7 +574,7 @@ fn plain_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
     comma_list(ctx, n, |ctx, u| {
         // use_declaration: legacy_namespace_name | legacy_namespace_name T_AS T_STRING
         let uc = children(u);
-        let name = name_from_use(ctx, &uc[0]);
+        let name = name_from_tok(ctx, &uc[0]);
         let alias = uc.len().eq(&3).then(|| ctx.text(&uc[2]).to_vec());
         (None, name, alias, ctx.span(u))
     })
@@ -584,7 +584,7 @@ fn plain_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
 fn group_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
     // legacy_namespace_name T_NS_SEPARATOR '{' ... '}' — the prefix
     let c = children(n);
-    let prefix = name_from_use(ctx, &c[0]);
+    let prefix = name_from_tok(ctx, &c[0]);
     // find the inline/unprefixed declarations list
     let list = c.iter().find_map(|x| match ridx_if(x) {
         Some(r @ (zend_y::R_INLINE_USE_DECLARATIONS | zend_y::R_UNPREFIXED_USE_DECLARATIONS)) => {
@@ -649,30 +649,9 @@ fn use_type_kind(ctx: &Ctx, n: &PNode) -> UseKind {
 fn unprefixed_use(ctx: &Ctx, n: &PNode) -> RawUse {
     // unprefixed_use_declaration: namespace_name | namespace_name T_AS T_STRING
     let c = children(n);
-    let name = name_from_use(ctx, &c[0]);
+    let name = name_from_tok(ctx, &c[0]);
     let alias = (c.len() == 3).then(|| ctx.text(&c[2]).to_vec());
     (None, name, alias, ctx.span(n))
-}
-
-fn name_from_use(ctx: &Ctx, n: &PNode) -> Name {
-    // legacy_namespace_name: namespace_name | T_NAME_FULLY_QUALIFIED ; namespace_name: T_STRING | T_NAME_QUALIFIED
-    let t = ctx.text(n);
-    let span = ctx.span(n);
-    if t.starts_with(b"\\") {
-        // `RETURN_TOKEN_WITH_STR(T_NAME_FULLY_QUALIFIED, 1)`: the lexeme value
-        // drops the leading separator
-        Name {
-            kind: NameKind::FullyQualified,
-            text: t[1..].to_vec(),
-            span,
-        }
-    } else {
-        Name {
-            kind: NameKind::Unqualified,
-            text: t.to_vec(),
-            span,
-        }
-    }
 }
 
 type RawUse = (Option<UseKind>, Name, Option<Bytes>, Span);
@@ -852,7 +831,7 @@ fn name_from_class_name(ctx: &Ctx, n: &PNode) -> Name {
 
 fn name_from_tok(ctx: &Ctx, n: &PNode) -> Name {
     // name: T_STRING | T_NAME_QUALIFIED | T_NAME_FULLY_QUALIFIED | T_NAME_RELATIVE
-    let t = ctx.text(n);
+    let t = php_lexer::qualified_name_text(ctx.text(n));
     let span = ctx.span(n);
     if t.starts_with(b"\\") {
         Name {
@@ -860,7 +839,10 @@ fn name_from_tok(ctx: &Ctx, n: &PNode) -> Name {
             text: t[1..].to_vec(),
             span,
         }
-    } else if t.starts_with(b"namespace\\") {
+    } else if t
+        .get(..b"namespace\\".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"namespace\\"))
+    {
         Name {
             kind: NameKind::Relative,
             text: t["namespace\\".len()..].to_vec(),
@@ -869,7 +851,7 @@ fn name_from_tok(ctx: &Ctx, n: &PNode) -> Name {
     } else {
         Name {
             kind: NameKind::Unqualified,
-            text: t.to_vec(),
+            text: t.into_owned(),
             span,
         }
     }
@@ -1151,7 +1133,7 @@ fn statement(ctx: &Ctx, n: &PNode) -> Stmt {
 }
 
 fn is_void_cast_stmt(ctx: &Ctx, c: &[PNode]) -> bool {
-    ctx.text(c.first().unwrap()).eq_ignore_ascii_case(b"(void)")
+    crate::cast_spelling(ctx.text(&c[0])).is_some_and(|word| word.eq_ignore_ascii_case(b"void"))
 }
 
 /// Helper used to mark rule constants not generated (placeholder removed below).
@@ -2378,6 +2360,23 @@ fn return_type(ctx: &Ctx, n: &PNode) -> Option<Type> {
 // expressions
 // ---------------------------------------------------------------------------
 
+fn cast_kind(word: &[u8]) -> Option<CastKind> {
+    Some(match word {
+        b"int" => CastKind::Int,
+        b"integer" => CastKind::NonCanonical(CanonCast::Int),
+        b"float" => CastKind::Float,
+        b"double" | b"real" => CastKind::NonCanonical(CanonCast::Float),
+        b"string" => CastKind::String,
+        b"binary" => CastKind::NonCanonical(CanonCast::String),
+        b"array" => CastKind::Array,
+        b"object" => CastKind::Object,
+        b"bool" => CastKind::Bool,
+        b"boolean" => CastKind::NonCanonical(CanonCast::Bool),
+        b"unset" => CastKind::Null,
+        _ => return None,
+    })
+}
+
 fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
     let span = ctx.span(n);
     // expr: <all the alternatives>
@@ -2386,11 +2385,16 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
     let first = &c[0];
 
     // Cases by leading symbol:
-    if let Node::Term { lexeme } = first {
+    if let Node::Term { .. } = first {
         let t = ctx.kw(first);
-        let n_terms = c.len();
-        let _ = lexeme;
-        return match (t.as_ref(), n_terms) {
+        if let Some(kind) = crate::cast_spelling(&t).and_then(cast_kind) {
+            return expr(
+                ExprKind::Cast(kind, boxed(expr_node(ctx, &c[1]))),
+                line,
+                span,
+            );
+        }
+        return match (t.as_ref(), c.len()) {
             (b"list", _) => {
                 // T_LIST '(' array_pair_list ')' '=' expr
                 let items = array_pair_list(ctx, &c[2]);
@@ -2507,73 +2511,6 @@ fn expr_node(ctx: &Ctx, n: &PNode) -> Expr {
             ),
             (b"require_once", 2) => expr(
                 ExprKind::Include(IncludeKind::RequireOnce, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(int)", 2) => expr(
-                ExprKind::Cast(CastKind::Int, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(integer)", 2) => expr(
-                ExprKind::Cast(
-                    CastKind::NonCanonical(CanonCast::Int),
-                    boxed(expr_node(ctx, &c[1])),
-                ),
-                line,
-                span,
-            ),
-            (b"(float)", 2) => expr(
-                ExprKind::Cast(CastKind::Float, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(double)", 2) | (b"(real)", 2) => expr(
-                ExprKind::Cast(
-                    CastKind::NonCanonical(CanonCast::Float),
-                    boxed(expr_node(ctx, &c[1])),
-                ),
-                line,
-                span,
-            ),
-            (b"(string)", 2) => expr(
-                ExprKind::Cast(CastKind::String, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(binary)", 2) => expr(
-                ExprKind::Cast(
-                    CastKind::NonCanonical(CanonCast::String),
-                    boxed(expr_node(ctx, &c[1])),
-                ),
-                line,
-                span,
-            ),
-            (b"(array)", 2) => expr(
-                ExprKind::Cast(CastKind::Array, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(object)", 2) => expr(
-                ExprKind::Cast(CastKind::Object, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(bool)", 2) => expr(
-                ExprKind::Cast(CastKind::Bool, boxed(expr_node(ctx, &c[1]))),
-                line,
-                span,
-            ),
-            (b"(boolean)", 2) => expr(
-                ExprKind::Cast(
-                    CastKind::NonCanonical(CanonCast::Bool),
-                    boxed(expr_node(ctx, &c[1])),
-                ),
-                line,
-                span,
-            ),
-            (b"(unset)", 2) => expr(
-                ExprKind::Cast(CastKind::Null, boxed(expr_node(ctx, &c[1]))),
                 line,
                 span,
             ),
@@ -3532,9 +3469,30 @@ fn array_object_dereferenceable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
 fn callable_variable(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
     let span = ctx.span(n);
     let c = children(n);
+    if let [_, inner, _, brace, index, _] = c
+        && ctx.is_tok(brace, b'{')
+    {
+        let inner = expr_node(ctx, inner);
+        let base = expr(
+            ExprKind::Parenthesized(boxed(inner)),
+            ctx.line_of(&c[0]),
+            ctx.span_from(&c[0], &c[2]),
+        );
+        let index = expr_node(ctx, index);
+        return expr(ExprKind::Dim(boxed(base), Some(boxed(index))), line, span);
+    }
     match ridx(&c[0]) {
         zend_y::R_SIMPLE_VARIABLE => expr_from_simple_variable(ctx, &c[0]),
         zend_y::R_FUNCTION_CALL => function_call(ctx, &c[0], line),
+        _ if ctx.is_tok(&c[1], b'{') => {
+            let base = if ridx(&c[0]) == zend_y::R_VARIABLE {
+                expr_from_variable(ctx, &c[0])
+            } else {
+                dereferenceable_scalar(ctx, &c[0], line)
+            };
+            let index = expr_node(ctx, &c[2]);
+            expr(ExprKind::Dim(boxed(base), Some(boxed(index))), line, span)
+        }
         _ => {
             // array_object_dereferenceable '[' optional_expr ']'
             // array_object_dereferenceable (->|?->) property_name argument_list
@@ -3696,6 +3654,10 @@ fn new_variable_chain(ctx: &Ctx, n: &PNode) -> Expr {
     }
     // chains
     let base = new_variable_chain(ctx, &c[0]);
+    if ctx.is_tok(&c[1], b'{') {
+        let index = expr_node(ctx, &c[2]);
+        return expr(ExprKind::Dim(boxed(base), Some(boxed(index))), line, span);
+    }
     if ctx.is_tok(&c[1], b'[') {
         let idx = optional_expr(ctx, &c[2]);
         return expr(ExprKind::Dim(boxed(base), idx.map(boxed)), line, span);

@@ -2,7 +2,7 @@
 //! for all workspace files or blocking the server's message loop.
 
 use super::{Server, bounded};
-use crate::analysis::FileAnalysis;
+use crate::analysis::{AnalysisOptions, FileAnalysis};
 use crate::analysis::{CallForm, IndexedRecords, MemberCallForm, index::FileIndex};
 use crate::document::LineIndex;
 use crate::features::{definition, null, params, references, rename};
@@ -27,17 +27,17 @@ struct Key {
     path: PathBuf,
     len: u64,
     modified: SystemTime,
-    short_open_tag: bool,
+    options: AnalysisOptions,
     records: Weak<IndexedRecords>,
 }
 
 impl Key {
-    fn new(file: &FileIndex, short_open_tag: bool) -> Option<Self> {
+    fn new(file: &FileIndex, options: AnalysisOptions) -> Option<Self> {
         Some(Self {
             path: file.path.clone(),
             len: file.len,
             modified: file.modified?,
-            short_open_tag,
+            options,
             records: file.records_identity(),
         })
     }
@@ -46,13 +46,13 @@ impl Key {
         self.path == other.path
             && self.len == other.len
             && self.modified == other.modified
-            && self.short_open_tag == other.short_open_tag
+            && self.options == other.options
             && Weak::ptr_eq(&self.records, &other.records)
     }
 
     fn is_current(&self, server: &Server) -> bool {
         !server.documents.contains_key(&self.path)
-            && self.short_open_tag == server.config.short_open_tag
+            && self.options == AnalysisOptions::from(&server.config)
             && self.len <= server.config.max_file_size
             && server.index.file(&self.path).is_some_and(|file| {
                 file.has_records(&self.records)
@@ -98,7 +98,7 @@ impl Snapshot {
             return None;
         }
         let analysis =
-            crate::analysis::analyze_navigation_at(&key.path, text.as_bytes(), key.short_open_tag);
+            crate::analysis::analyze_navigation_at(&key.path, text.as_bytes(), key.options);
         let lines = LineIndex::new(&text);
         matches_disk().then_some(Self {
             key,
@@ -193,13 +193,17 @@ pub(super) struct ClosedNavigation {
 struct PendingNavigation {
     key: Key,
     request: Request,
-    argument: Option<DeferredArgumentRename>,
+    argument: Option<DeferredArgumentNavigation>,
 }
 
-struct DeferredArgumentRename {
-    rename: rename::ArgumentRename,
+struct DeferredArgumentNavigation {
+    parameter: rename::ArgumentParameter,
     caller: Option<Key>,
     index_epoch: u64,
+}
+
+fn argument_navigation(request: &Request) -> bool {
+    rename::is_rename(request) || request.method == r::References::METHOD
 }
 
 impl Default for ClosedNavigation {
@@ -261,20 +265,26 @@ impl ClosedNavigation {
 
 impl Server {
     pub(super) fn dispatch_navigation(&mut self, request: Request) -> crate::Result<()> {
-        if rename::is_rename(&request)
+        if argument_navigation(&request)
             && let Some(position) = position(&request)
             && let Some((path, offset)) = references::cursor(self, &position)
             && let (Some(analysis), Some(document)) =
                 (self.analyses.get(&path), self.documents.get(&path))
-            && let Some(rename) =
-                rename::ArgumentRename::resolve(self, &path, analysis, offset, |span| {
+            && let Some(parameter) = rename::ArgumentParameter::resolve(
+                self,
+                &request,
+                &path,
+                analysis,
+                offset,
+                |span| {
                     Range::new(
                         document.position(span.start as usize),
                         document.position(span.end as usize),
                     )
-                })
+                },
+            )
         {
-            return self.route_argument_rename(request, rename, None);
+            return self.route_argument_navigation(request, parameter, None);
         }
         if let Some(path) = origin(self, &request) {
             return self.enqueue_closed_navigation(path, request);
@@ -296,15 +306,15 @@ impl Server {
         &mut self,
         path: PathBuf,
         request: Request,
-        argument: Option<DeferredArgumentRename>,
+        argument: Option<DeferredArgumentNavigation>,
     ) -> crate::Result<()> {
         let key = self
             .index
             .file(&path)
-            .and_then(|file| Key::new(file, self.config.short_open_tag));
+            .and_then(|file| Key::new(file, (&self.config).into()));
         let Some(key) = key else {
             let response = if argument.is_some() {
-                rename::argument_rename_failure(
+                rename::argument_parameter_failure(
                     &request,
                     "the parameter's file is unavailable".into(),
                 )
@@ -393,7 +403,7 @@ impl Server {
             argument,
         } = pending;
         if let Some(argument) = argument {
-            return self.send_argument_rename(request, argument, Some(&key));
+            return self.send_argument_navigation(request, argument, Some(&key));
         }
         let response = if !key.is_current(self) {
             if self.documents.contains_key(&key.path) {
@@ -402,22 +412,23 @@ impl Server {
                 crate::features::null(&request)
             }
         } else {
-            if rename::is_rename(&request)
+            if argument_navigation(&request)
                 && let Some(pos) = position(&request)
                 && let Some(snapshot) = self
                     .closed_navigation
                     .cached
                     .iter()
                     .find(|snapshot| snapshot.key.matches(&key))
-                && let Some(rename) = rename::ArgumentRename::resolve(
+                && let Some(parameter) = rename::ArgumentParameter::resolve(
                     self,
+                    &request,
                     &key.path,
                     &snapshot.analysis,
                     snapshot.lines.offset(&snapshot.text, pos.position),
                     |span| snapshot.range(span),
                 )
             {
-                return self.route_argument_rename(request, rename, Some(key));
+                return self.route_argument_navigation(request, parameter, Some(key));
             }
             self.begin_request(&request.id);
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -444,29 +455,29 @@ impl Server {
         Ok(())
     }
 
-    fn route_argument_rename(
+    fn route_argument_navigation(
         &mut self,
         request: Request,
-        rename: rename::ArgumentRename,
+        parameter: rename::ArgumentParameter,
         caller: Option<Key>,
     ) -> crate::Result<()> {
-        let target = rename.path().to_owned();
-        let argument = DeferredArgumentRename {
-            rename,
+        let target = parameter.path().to_owned();
+        let argument = DeferredArgumentNavigation {
+            parameter,
             caller,
             index_epoch: self.index.epoch(),
         };
         if self.documents.contains_key(&target) {
-            self.send_argument_rename(request, argument, None)
+            self.send_argument_navigation(request, argument, None)
         } else {
             self.enqueue_navigation(target, request, Some(argument))
         }
     }
 
-    fn send_argument_rename(
+    fn send_argument_navigation(
         &mut self,
         request: Request,
-        argument: DeferredArgumentRename,
+        argument: DeferredArgumentNavigation,
         target: Option<&Key>,
     ) -> crate::Result<()> {
         self.begin_request(&request.id);
@@ -479,7 +490,7 @@ impl Server {
             {
                 return None;
             }
-            let rename = &argument.rename;
+            let parameter = &argument.parameter;
             let (analysis, source) = if let Some(key) = target {
                 let snapshot = self
                     .closed_navigation
@@ -491,15 +502,15 @@ impl Server {
                     (snapshot.text.as_str(), &snapshot.lines),
                 )
             } else {
-                let path = rename.path();
+                let path = parameter.path();
                 let document = self.documents.get(path)?;
                 (
                     self.analyses.get(path)?,
                     (document.text.as_str(), &document.lines),
                 )
             };
-            let answer = rename.respond(self, &request, analysis, source);
-            // Disk sources may change while the edits are collected.
+            let answer = parameter.respond(self, &request, analysis, source);
+            // Disk sources may change while the result is collected.
             (target.is_none_or(|key| key.is_current(self))
                 && argument
                     .caller
@@ -512,14 +523,14 @@ impl Server {
         let response = match answer {
             _ if cancelled => crate::features::cancelled(&request),
             Ok(Some(response)) => response,
-            Ok(None) => rename::argument_rename_failure(
+            Ok(None) => rename::argument_parameter_failure(
                 &request,
                 "the named argument or its declaration changed; retry rename".into(),
             ),
             Err(_) => Response::new_err(
                 request.id,
                 ErrorCode::InternalError as i32,
-                "internal error: argument rename panicked".into(),
+                "internal error: argument navigation panicked".into(),
             ),
         };
         self.connection.sender.send(response.into())?;
@@ -578,10 +589,14 @@ mod tests {
         let snapshot = |name: &str, len| {
             let text = "<?php".to_owned();
             let path = PathBuf::from(name);
-            let analysis = crate::analysis::analyze_at(&path, text.as_bytes(), false);
+            let analysis = crate::analysis::analyze_at(
+                &path,
+                text.as_bytes(),
+                AnalysisOptions::default_version(false),
+            );
             let file = FileIndex::new(path, false, len, Some(SystemTime::UNIX_EPOCH), &analysis);
             Snapshot {
-                key: Key::new(&file, false).unwrap(),
+                key: Key::new(&file, AnalysisOptions::default_version(false)).unwrap(),
                 lines: LineIndex::new(&text),
                 text,
                 analysis,
@@ -629,11 +644,7 @@ mod tests {
         std::fs::write(&path, source).unwrap();
         let prepared = || PreparedFile::read(path.clone(), false, &Default::default()).unwrap();
         server.index.insert_prepared(prepared());
-        let key = Key::new(
-            server.index.file(&path).unwrap(),
-            server.config.short_open_tag,
-        )
-        .unwrap();
+        let key = Key::new(server.index.file(&path).unwrap(), (&server.config).into()).unwrap();
         server
             .closed_navigation
             .cache_snapshot(Snapshot::read(key.clone()).unwrap());
@@ -667,11 +678,7 @@ mod tests {
         // Replacing the published analysis invalidates the old request even
         // when disk length and mtime happen to be unchanged.
         server.index.insert_prepared(prepared());
-        let current = Key::new(
-            server.index.file(&path).unwrap(),
-            server.config.short_open_tag,
-        )
-        .unwrap();
+        let current = Key::new(server.index.file(&path).unwrap(), (&server.config).into()).unwrap();
         assert!(!key.is_current(&server));
         assert!(current.is_current(&server));
         assert!(!server.closed_navigation.promote_snapshot(&current));
@@ -725,11 +732,7 @@ function probe(Factory $factory, ?Factory $nullable) {
         let at =
             |needle: &str, within| lines.position(source, source.find(needle).unwrap() + within);
         let snapshot = Snapshot::read(
-            Key::new(
-                server.index.file(&path).unwrap(),
-                server.config.short_open_tag,
-            )
-            .unwrap(),
+            Key::new(server.index.file(&path).unwrap(), (&server.config).into()).unwrap(),
         )
         .unwrap();
         for (needle, within, needs_snapshot, class) in [
@@ -956,11 +959,7 @@ function dynamic() { $key = 'other'; $item = 1; echo $$key; echo $item; }
                 .index
                 .insert_prepared(PreparedFile::read(path.clone(), false, &server.config).unwrap());
         }
-        let key = Key::new(
-            server.index.file(&caller).unwrap(),
-            server.config.short_open_tag,
-        )
-        .unwrap();
+        let key = Key::new(server.index.file(&caller).unwrap(), (&server.config).into()).unwrap();
         server
             .closed_navigation
             .cache_snapshot(Snapshot::read(key).unwrap());

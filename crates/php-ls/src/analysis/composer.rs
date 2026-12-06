@@ -175,7 +175,7 @@ impl ComposerPriority<'_> {
     }
 }
 
-fn normalize(path: PathBuf) -> PathBuf {
+pub(crate) fn normalize(path: PathBuf) -> PathBuf {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {

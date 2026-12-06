@@ -21,9 +21,10 @@ use serde::Serialize;
 
 use crate::analysis::composer::ComposerHints;
 use crate::analysis::index::disk_cache::{DiskCache, DiskWriter};
-use crate::analysis::index::{self, DeclLocation, PreparedFile, WorkspaceIndex};
+use crate::analysis::index::{self, DeclLocation, PreparedFile, ScanParseBudget, WorkspaceIndex};
+use crate::analysis::index_strings::ScanStrings;
 use crate::analysis::resolve::split_last;
-use crate::analysis::{FileAnalysis, RefKind, analyze_open_at};
+use crate::analysis::{AnalysisOptions, FileAnalysis, RefKind, analyze_open_at};
 use crate::config::Config;
 use crate::document::{Document, LineIndex};
 use crate::features::semantic_tokens::RawToken;
@@ -33,6 +34,7 @@ use crate::uri;
 pub(crate) mod closed_navigation;
 mod diagnostic_updates;
 mod scan_queue;
+mod workspace_paths;
 use scan_queue::{Rank, ScanQueue, class_filename_alias, file_stem};
 
 pub type SemanticCacheEntry = (i32, u64, Vec<RawToken>);
@@ -42,6 +44,7 @@ pub struct Server {
     pub connection: Connection,
     pub config: Config,
     pub roots: Vec<PathBuf>,
+    root_aliases: Vec<workspace_paths::RootAlias>,
     pub documents: HashMap<PathBuf, Document>,
     pub analyses: HashMap<PathBuf, FileAnalysis>,
     pub index: WorkspaceIndex,
@@ -51,6 +54,7 @@ pub struct Server {
     diagnostic_updates: diagnostic_updates::DiagnosticUpdates,
     closed_navigation: closed_navigation::ClosedNavigation,
     pub(crate) workspace_diagnostic_cache: crate::features::diagnostics::workspace::Cache,
+    pub(crate) deferred_call_index: RefCell<Option<crate::features::references::DeferredCallIndex>>,
     pub rename_file_support: bool,
     pub work_done_progress: bool,
     /// The client accepts `client/registerCapability` for file watching.
@@ -244,12 +248,17 @@ fn parse_index_files(
     config: &Config,
     events: &Sender<IndexEvent>,
     cache: Option<&DiskCache>,
+    parse_budget: &ScanParseBudget,
+    strings: &Arc<ScanStrings>,
 ) {
+    let _strings = strings.install();
     loop {
         let next = work.lock().expect("index work queue").next();
         let Some((path, vendor)) = next else { break };
-        let file = PreparedFile::read_cached(path, vendor, config, cache);
-        if let Some(file) = &file {
+        let file = PreparedFile::read_cached(path, vendor, config, cache, Some(parse_budget));
+        if let Some(file) = &file
+            && (!file.file.heritage.is_empty() || !file.file.class_aliases.is_empty())
+        {
             work.lock().expect("index work queue").follow_heritage(file);
         }
         if events.send(IndexEvent::File(file.map(Box::new))).is_err() {
@@ -260,7 +269,9 @@ fn parse_index_files(
 
 fn read_disk_update(path: PathBuf, config: &Config, cache: Option<&DiskCache>) -> DiskUpdate {
     let file = index::is_php_file(&path, &config.extensions)
-        .then(|| PreparedFile::read_cached(path.clone(), index::is_vendor(&path), config, cache))
+        .then(|| {
+            PreparedFile::read_cached(path.clone(), index::is_vendor(&path), config, cache, None)
+        })
         .flatten();
     DiskUpdate { path, file }
 }
@@ -274,20 +285,24 @@ enum ProgressKind {
 
 impl Server {
     pub fn new(connection: Connection, config: Config) -> Self {
+        let mut index = WorkspaceIndex::new();
+        index.builtins = AnalysisOptions::from(&config).builtins;
         Self {
             connection,
             stub_files: Default::default(),
             config,
             roots: Vec::new(),
+            root_aliases: Vec::new(),
             documents: HashMap::new(),
             analyses: HashMap::new(),
-            index: WorkspaceIndex::new(),
+            index,
             pull_diagnostics: false,
             diagnostic_refresh_support: false,
             diagnostic_version_support: false,
             diagnostic_updates: Default::default(),
             closed_navigation: Default::default(),
             workspace_diagnostic_cache: Default::default(),
+            deferred_call_index: RefCell::new(None),
             rename_file_support: false,
             work_done_progress: false,
             watcher_dynamic_registration: false,
@@ -347,9 +362,9 @@ impl Server {
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 drop(retired);
-                let workers =
-                    std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
-                let (mut files, truncated, composer) = std::thread::scope(|scope| {
+                let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+                let workers = available.min(4);
+                let (files, truncated, composer) = std::thread::scope(|scope| {
                     // A manifest-only workspace has no generated PHP maps
                     // to parse, so startup need not launch a second worker.
                     let parallel_metadata = workers > 1
@@ -364,7 +379,7 @@ impl Server {
                             .spawn_scoped(scope, || ComposerHints::load(&roots, &config))
                             .expect("start Composer metadata worker")
                     });
-                    let mut paths = HashSet::new();
+                    let mut paths = (roots.len() > 1).then(HashSet::new);
                     let mut files = Vec::new();
                     let mut truncated = false;
                     for root in &roots {
@@ -377,7 +392,10 @@ impl Server {
                                 // An open buffer already has a live entry. A
                                 // later close queues a fresh read of its file.
                                 .filter(|(path, _)| {
-                                    paths.insert(path.clone()) && !open_paths.contains(path)
+                                    paths
+                                        .as_mut()
+                                        .is_none_or(|paths| paths.insert(path.clone()))
+                                        && !open_paths.contains(path)
                                 }),
                         );
                     }
@@ -398,36 +416,79 @@ impl Server {
                 }
                 // Library declarations are generally more useful during
                 // startup than test fixtures.
-                files.sort_by_key(|(path, _)| {
-                    path.components().any(|component| {
-                        matches!(
-                            component.as_os_str().to_str(),
-                            Some("test" | "tests" | "Tests")
-                        )
-                    })
-                });
+                let (mut sources, fixtures): (Vec<_>, Vec<_>) =
+                    files.into_iter().partition(|(path, _)| {
+                        !path.components().any(|component| {
+                            matches!(
+                                component.as_os_str().to_str(),
+                                Some("test" | "tests" | "Tests")
+                            )
+                        })
+                    });
+                let restoring = cache.as_ref().is_some_and(DiskCache::has_snapshots);
+                let fixtures = if restoring {
+                    fixtures
+                } else {
+                    let (large, small): (Vec<_>, Vec<_>) =
+                        fixtures.into_iter().partition(|(path, _)| {
+                            std::fs::metadata(path).is_ok_and(|file| {
+                                (index::LARGE_SOURCE_BYTES..=config.max_file_size)
+                                    .contains(&file.len())
+                            })
+                        });
+                    if !large.is_empty() {
+                        // Let discovery and navigation lead with library
+                        // files, then parse the large fixtures while the
+                        // live index is still small.
+                        let initial_sources = sources.len().min(128);
+                        sources.splice(initial_sources..initial_sources, large);
+                    }
+                    small
+                };
                 let work = Mutex::new(ScanWork {
-                    files: files.into_iter().collect(),
+                    files: sources.into_iter().chain(fixtures).collect(),
                     priorities,
                     focused_classes: HashSet::new(),
                     composer,
                     prioritize_composer_files: false,
                     new_classes: Vec::new(),
                 });
+                let parse_budget = ScanParseBudget::new(workers);
+                let strings = Arc::new(ScanStrings::default());
+                // Restoring snapshots spends time opening and verifying
+                // source files. Overlap those reads without opening more
+                // parse slots when a snapshot is stale or missing.
+                let readers = if restoring { available.min(8) } else { workers };
                 std::thread::scope(|scope| {
-                    for _ in 1..workers {
+                    for _ in 1..readers {
                         let work = &work;
                         let config = &config;
                         let events = &events;
                         let cache = cache.as_ref();
+                        let parse_budget = &parse_budget;
+                        let strings = &strings;
                         std::thread::Builder::new()
                             .stack_size(64 * 1024 * 1024)
                             .spawn_scoped(scope, move || {
-                                parse_index_files(work, config, events, cache);
+                                parse_index_files(
+                                    work,
+                                    config,
+                                    events,
+                                    cache,
+                                    parse_budget,
+                                    strings,
+                                );
                             })
                             .expect("start index parser");
                     }
-                    parse_index_files(&work, &config, &events, cache.as_ref());
+                    parse_index_files(
+                        &work,
+                        &config,
+                        &events,
+                        cache.as_ref(),
+                        &parse_budget,
+                        &strings,
+                    );
                 });
                 let _ = events.send(IndexEvent::Finished {
                     cache_hits: cache.as_ref().map(DiskCache::hits),
@@ -551,12 +612,15 @@ impl Server {
             Some(self.index.replace_with_empty())
         } else {
             self.index.clear();
-            for root in &roots {
-                self.index.add_root(root, &self.config);
-            }
             None
         };
-        self.roots = roots;
+        self.update_workspace_roots(roots);
+        if !self.background {
+            for root in &self.roots {
+                self.index.add_root(root, &self.config);
+            }
+        }
+        self.index.builtins = AnalysisOptions::from(&self.config).builtins;
         self.refresh_open_documents();
         if self.background {
             self.start_scan(retired);
@@ -569,14 +633,14 @@ impl Server {
         if self.roots.contains(&root) {
             return;
         }
+        let mut roots = self.roots.clone();
+        roots.push(root.clone());
         if self.background {
-            let mut roots = self.roots.clone();
-            roots.push(root);
             self.set_roots(roots);
             return;
         }
+        self.update_workspace_roots(roots);
         self.index.add_root(&root, &self.config);
-        self.roots.push(root);
         self.refresh_open_documents();
         if self.initialized && self.progress.is_none() {
             self.announce_indexing();
@@ -584,22 +648,28 @@ impl Server {
     }
 
     pub fn remove_root(&mut self, root: &Path) {
-        self.roots.retain(|known| known != root);
+        let roots = self
+            .roots
+            .iter()
+            .filter(|known| *known != root)
+            .cloned()
+            .collect();
         if self.background {
-            self.set_roots(self.roots.clone());
+            self.set_roots(roots);
             return;
         }
         self.index.remove_root(root);
+        self.update_workspace_roots(roots);
         self.refresh_open_documents();
     }
 
     /// Restore the open buffers after a root or index settings change. Only a
-    /// change to the lexer mode invalidates the analysis of unchanged text.
+    /// change to the lexer mode or PHP target invalidates unchanged buffers.
     fn refresh_open_documents(&mut self) {
         let paths: Vec<PathBuf> = self.documents.keys().cloned().collect();
         for path in paths {
             match self.analyses.get(&path) {
-                Some(analysis) if analysis.short_tags == self.config.short_open_tag => {
+                Some(analysis) if analysis.options == AnalysisOptions::from(&self.config) => {
                     if !self.index.is_indexed(&path) {
                         let document = &self.documents[&path];
                         self.index.index_file(
@@ -991,7 +1061,7 @@ impl Server {
                             .function_candidates(&reference.name)
                             .iter()
                             .all(|candidate| {
-                                crate::analysis::builtins::function(candidate).is_none()
+                                self.index.builtins.function(candidate).is_none()
                                     && !self
                                         .index
                                         .has_named_declaration(RefKind::Function, candidate)
@@ -1007,7 +1077,7 @@ impl Server {
         let Some(document) = self.documents.get(path) else {
             return;
         };
-        let analysis = analyze_open_at(path, document.text.as_bytes(), self.config.short_open_tag);
+        let analysis = analyze_open_at(path, document.text.as_bytes(), (&self.config).into());
         let workspace_requested = self.diagnostic_updates.workspace_requested;
         let refresh_enabled = self.config.diagnostics.any_enabled()
             && (self.documents.len() > 1 || workspace_requested);
@@ -1051,6 +1121,11 @@ impl Server {
     }
 
     pub fn open_document(&mut self, path: PathBuf, version: i32, text: String) {
+        // A displayed catalog source can contain signatures for other PHP
+        // versions. It must not become a project declaration.
+        if self.stub_files.contains(&path) {
+            return;
+        }
         self.closed_navigation.discard_snapshot(&path);
         self.documents
             .insert(path.clone(), Document::new(path.clone(), version, text));
@@ -1061,9 +1136,11 @@ impl Server {
     }
 
     pub fn close_document(&mut self, path: &Path) {
+        if self.stub_files.contains(path) {
+            return;
+        }
         self.documents.remove(path);
-        self.analyses.remove(path);
-        self.semantic_cache.borrow_mut().remove(path);
+        self.forget_document_analysis(path);
         // The file is still part of the workspace: reload the last saved
         // contents so cross-file navigation keeps seeing it.
         if self.background
@@ -1075,13 +1152,24 @@ impl Server {
         } else {
             self.index.remove(path);
         }
-        self.index_from_disk(path);
+        if !self.restore_other_buffer(path) {
+            self.index_from_disk(path);
+        }
         self.semantic_index_changed();
+    }
+
+    fn forget_document_analysis(&mut self, path: &Path) {
+        self.analyses.remove(path);
+        self.semantic_cache.borrow_mut().remove(path);
+        self.forget_published_diagnostics(path);
     }
 
     /// Replaces the index entry for `path` with what is on disk now. A path
     /// that no longer exists (or is no longer indexable) is dropped instead.
     pub fn index_from_disk(&mut self, path: &Path) {
+        if self.stub_files.contains(path) {
+            return;
+        }
         self.closed_navigation.discard_snapshot(path);
         if self.scan_priorities.is_some() {
             self.scan_superseded.insert(path.to_owned());
@@ -1331,16 +1419,19 @@ impl Server {
     }
 
     pub fn location(&self, location: &DeclLocation) -> Option<Location> {
-        let uri = uri::from_path(&location.path)?;
+        let uri = self.uri_for(&location.path)?;
         Some(Location::new(uri, self.decl_range(location)?))
     }
 
     pub fn uri_for(&self, path: &Path) -> Option<Uri> {
-        uri::from_path(path)
+        self.documents
+            .get(path)
+            .and_then(|document| document.client_uri.clone())
+            .or_else(|| uri::from_path(path))
     }
 
     pub fn path_for(&self, uri: &Uri) -> Option<PathBuf> {
-        uri::to_path(uri)
+        self.client_path(uri)
     }
 
     pub fn position(&self, path: &Path, offset: u32) -> Option<Position> {

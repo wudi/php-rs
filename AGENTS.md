@@ -13,6 +13,9 @@ for build and usage commands.
   information, and project documentation. Use PHP and Zend names for
   compatibility references, existing PHP API identifiers, and upstream
   attribution.
+- Use neutral descriptions in first-party code comments, user-facing text,
+  and documentation. Keep exact names where dependencies, supported
+  platforms, compatibility identifiers, or license attribution require them.
 
 ## Clippy
 
