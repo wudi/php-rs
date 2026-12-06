@@ -253,6 +253,11 @@
     "@vscode/vsce": "4.1.1",
     "esbuild": "^0.25.0"
   },
+  "overrides": {
+    "@vscode/vsce@4.1.1": {
+      "minimatch": "^11.0.8"
+    }
+  },
   "dependencies": {
     "vscode-languageclient": "^12.0.0"
   }

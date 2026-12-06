@@ -157,7 +157,7 @@ redis = { version = "1.7", default-features = false, optional = true }
 lzf = { version = "1", optional = true }
 lz4 = { version = "1", optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
-tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "time", "rust_decimal"], optional = true }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "time", "rust_decimal"], optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["compat"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 rust_decimal = { version = "1", optional = true }

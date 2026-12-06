@@ -35,6 +35,7 @@ const manifest = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 delete manifest.scripts;
 delete manifest.devDependencies;
 delete manifest.dependencies;
+delete manifest.overrides;
 manifest.files = ["bin", "dist", "licenses", "LICENSE*", "THIRD-PARTY.md"];
 process.stdout.write(JSON.stringify(manifest, null, 2));
 JS
