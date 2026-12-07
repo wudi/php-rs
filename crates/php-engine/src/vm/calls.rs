@@ -63,16 +63,44 @@ fn pass_func() -> FuncRef {
 
 // Only accept types that can be resolved without coercion, class lookup, or
 // consulting the current scope. References use the full verification path.
+#[inline]
 fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
     match value {
         Zval::Obj(object) => {
-            ty.mask & crate::types::mask::OBJECT != 0
-                || matches!(ty.classes.as_slice(),
-                    [crate::types::TypeClass::Name(name)]
-                        if object.ce().lcname.eq_ignore_ascii_case(name)
-                            && !name.eq_ignore_ascii_case(b"self")
-                            && !name.eq_ignore_ascii_case(b"parent"))
+            if ty.mask & crate::types::mask::OBJECT != 0 {
+                return true;
+            }
+            let ce = object.ce();
+            if ty.mask & crate::types::mask::CALLABLE != 0 && ce.magic.invoke.is_some() {
+                return true;
+            }
+            for member in &ty.classes {
+                if let crate::types::TypeClass::Name(name) = member {
+                    if name.eq_ignore_ascii_case(b"self") || name.eq_ignore_ascii_case(b"parent") {
+                        continue;
+                    }
+                    if ce.lcname.eq_ignore_ascii_case(name) {
+                        return true;
+                    }
+                    let mut cur = ce.parent.as_deref();
+                    while let Some(p) = cur {
+                        if p.lcname.eq_ignore_ascii_case(name) {
+                            return true;
+                        }
+                        cur = p.parent.as_deref();
+                    }
+                    if ce
+                        .interfaces
+                        .iter()
+                        .any(|ic| ic.lcname.eq_ignore_ascii_case(name))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
         }
+        Zval::Arr(_) => ty.mask & crate::types::mask::ARRAY != 0,
         Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
             ty.accepts_scalar(value.ty())
         }
@@ -513,20 +541,29 @@ impl Vm<'_> {
             || crate::builtins::spl_directory::get_method_check(self, o)
     }
 
-    fn literal_method_call_for(&mut self, fi: usize, o: &ZObj, op: &Op) -> Option<Call> {
-        if self.invalid_method_receiver(o) {
+    fn literal_method_call_for(&mut self, fi: usize, o: ZObj, op: &Op) -> Option<Call> {
+        let ce = o.ce();
+        if ce.has_internal_handlers && self.invalid_method_receiver(&o) {
+            o.drop_borrow();
             return None;
         }
-        let ce = o.ce();
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let oa = self.frames[fi].oa.as_ref().unwrap();
         if let Some(index) = oa.method_cache.get(cache_slot, ce.id)
             && let Some((_, function)) = ce.methods.get_index(index)
         {
-            return Some(Self::instance_call(function.clone(), o, ce.clone(), true));
+            let mut c = Call::new(function.clone());
+            c.called_scope = Some(ce.clone());
+            c.this = Some(o);
+            return Some(c);
         }
-        let name = self.read_method_name(fi, op.op2)?;
-        self.resolve_instance_call(fi, o, &name, op.ext)
+        let Some(name) = self.read_method_name(fi, op.op2) else {
+            o.drop_borrow();
+            return None;
+        };
+        let call = self.resolve_instance_call(fi, &o, &name, op.ext);
+        o.drop_borrow();
+        call
     }
 
     fn instance_call(f: FuncRef, o: &ZObj, ce: Rc<ClassEntry>, wants_this: bool) -> Call {
@@ -807,15 +844,17 @@ impl Vm<'_> {
                 return;
             }
         };
-        let call = if op.ext != 0 {
-            self.literal_method_call_for(fi, &o, op)
-        } else {
-            let Some(name) = self.read_method_name(fi, op.op2) else {
-                return;
-            };
-            self.method_call_for(fi, &o, &name)
+        if op.ext != 0 {
+            if let Some(c) = self.literal_method_call_for(fi, o, op) {
+                self.frames[fi].calls.push(c);
+            }
+            return;
+        }
+        let Some(name) = self.read_method_name(fi, op.op2) else {
+            o.drop_borrow();
+            return;
         };
-        if let Some(c) = call {
+        if let Some(c) = self.method_call_for(fi, &o, &name) {
             self.frames[fi].calls.push(c);
         }
         // ZEND_INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
@@ -1043,7 +1082,7 @@ impl Vm<'_> {
     /// PHP. References, undefined CVs and temporary/path operands use op_send.
     #[inline(always)]
     pub(crate) fn try_send_value(&mut self, fi: usize, op: &Op) -> bool {
-        if op.op2 != Operand::Unused || op.ext & SEND_FROM_CALL != 0 || self.exception.is_some() {
+        if op.op2 != Operand::Unused || self.exception.is_some() {
             return false;
         }
         let frame = &mut self.frames[fi];
@@ -1058,6 +1097,10 @@ impl Vm<'_> {
             Operand::Cv(i) => match &frame.slots[i as usize] {
                 Zval::Undef | Zval::Ref(_) => return false,
                 v => v.clone(),
+            },
+            Operand::Tmp(i) => match &frame.slots[i as usize] {
+                Zval::Undef | Zval::Ref(_) => return false,
+                _ => std::mem::replace(&mut frame.slots[i as usize], Zval::Undef),
             },
             Operand::Const(i) => frame.oa.as_ref().unwrap().literals[i as usize].clone(),
             _ => return false,
@@ -1075,6 +1118,9 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_send(&mut self, fi: usize, op: &Op) {
+        if self.try_send_value(fi, op) {
+            return;
+        }
         let argno = (op.ext & SEND_ARGS) as usize;
         let named: Option<ZStr> = match op.op2 {
             Operand::Const(i) => match self.lit(fi, i) {
@@ -1218,7 +1264,16 @@ impl Vm<'_> {
     fn push_arg(&mut self, fi: usize, named: Option<ZStr>, pidx: Option<usize>, v: Zval) {
         let call = self.frames[fi].calls.last_mut().unwrap();
         match named {
-            None => call.args.push(v),
+            None => call
+                .args
+                .push_reusing_first_slots(v, || match &call.func.body {
+                    FuncBody::User(oa)
+                        if oa.auto_globals.is_empty() && !call.func.is_variadic() =>
+                    {
+                        Some(oa.num_slots)
+                    }
+                    _ => None,
+                }),
             Some(n) => {
                 call.has_named = true;
                 match pidx {
@@ -1572,6 +1627,7 @@ impl Vm<'_> {
 
     // ---- DO_FCALL -----------------------------------------------------------------------------------
 
+    #[inline(always)]
     pub(crate) fn op_do_fcall(&mut self, fi: usize, op: &Op) {
         let Some(call) = self.frames[fi].calls.pop() else {
             return;
@@ -1582,24 +1638,30 @@ impl Vm<'_> {
         // stack. An internal call checks after its handler instead, so its
         // output (e.g. a trigger_error warning) is still produced.
         if self.delayed_oom.is_some() && matches!(call.func.body, FuncBody::User(_)) {
-            let func = if let Some(name) = &call.magic_name {
-                let mut f = (*call.func).clone();
-                f.name = name.clone();
-                FuncRef::new(f)
-            } else {
-                call.func.clone()
-            };
-            let mut f = Frame::new(func, None);
-            f.args = call.args.clone().into();
-            f.num_args = f.args.len() as u32;
-            f.this = call.this.clone();
-            f.call_line = self.frames[fi].line();
-            self.frames.push(f);
-            self.handle_delayed_oom();
-            self.frames.pop();
+            self.op_do_fcall_delayed_oom(fi, call);
             return;
         }
         self.do_call(fi, call, op.result, unused, false);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn op_do_fcall_delayed_oom(&mut self, fi: usize, call: Call) {
+        let func = if let Some(name) = &call.magic_name {
+            let mut f = (*call.func).clone();
+            f.name = name.clone();
+            FuncRef::new(f)
+        } else {
+            call.func.clone()
+        };
+        let mut f = Frame::new(func, None);
+        f.args = call.args.clone().into();
+        f.num_args = f.args.len() as u32;
+        f.this = call.this.clone();
+        f.call_line = self.frames[fi].line();
+        self.frames.push(f);
+        self.handle_delayed_oom();
+        self.frames.pop();
     }
 
     /// Execute a prepared call. User functions push a frame (unless
@@ -1708,6 +1770,7 @@ impl Vm<'_> {
                 #[cfg(feature = "jit")]
                 if can_optimize
                     && self.jit_enabled
+                    && (!self.fpm_fast_cache || oa.has_integer_loops)
                     && let Some(outcome) =
                         self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
                 {
@@ -1716,6 +1779,19 @@ impl Vm<'_> {
                 let oa = oa.clone();
                 let nparams = func.num_params();
                 let n = call.args.len();
+                let called_scope = call.called_scope.take();
+                let scope = match func.scope {
+                    Some(sid) => {
+                        if let Some(cs) = &called_scope
+                            && cs.id == sid
+                        {
+                            Some(cs.clone())
+                        } else {
+                            Some(crate::class::class_by_id(sid))
+                        }
+                    }
+                    None => None,
+                };
                 // Positional/named parameter slots already have the compiler's
                 // CV order. Move their exclusively owned buffer into the frame
                 // instead of allocating a second vector and moving each zval.
@@ -1723,9 +1799,14 @@ impl Vm<'_> {
                 let mut f = if n <= nparams && oa.auto_globals.is_empty() {
                     let slots =
                         std::mem::take(&mut call.args).into_frame_slots(oa.num_slots as usize);
-                    Frame::with_slots(func.clone(), Some(oa.clone()), slots)
+                    Frame::with_slots_and_scope(func.clone(), Some(oa), slots, scope)
                 } else {
-                    let mut f = Frame::new(func.clone(), Some(oa.clone()));
+                    let mut f = Frame::with_slots_and_scope(
+                        func.clone(),
+                        Some(oa.clone()),
+                        crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize),
+                        scope,
+                    );
                     for &i in &oa.auto_globals {
                         let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
                         f.slots[i as usize] = Zval::Ref(r);
@@ -1742,7 +1823,7 @@ impl Vm<'_> {
                 f.num_args = n as u32;
                 f.named_extra = call.named.take();
                 f.this = call.this.take();
-                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
+                f.called_scope = called_scope.or_else(|| f.scope.clone());
                 if let Some(c) = call.closure.take() {
                     self.setup_closure_frame(&mut f, c);
                 }
@@ -2180,6 +2261,7 @@ impl Vm<'_> {
             || (lc == b"reflectionclass" && n.eq_ignore_ascii_case(b"newinstance"))
     }
 
+    #[inline]
     pub(crate) fn bundled_function_semantics(&self, func: &Func) -> bool {
         if matches!(func.body, FuncBody::Native(_)) {
             return false;
@@ -2523,14 +2605,15 @@ impl Vm<'_> {
 
     // ---- RECV / RETURN --------------------------------------------------------------------------------
 
+    #[inline]
     pub(crate) fn op_recv(&mut self, fi: usize, op: &Op) {
         let Operand::Const(li) = op.op1 else { return };
-        let argno = match self.lit(fi, li) {
+        let frame = &self.frames[fi];
+        let argno = match frame.oa.as_ref().unwrap().literals[li as usize] {
             Zval::Long(l) => l as usize,
             _ => return,
         };
         let i = argno - 1;
-        let frame = &self.frames[fi];
         let num_args = frame.num_args as usize;
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];

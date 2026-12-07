@@ -72,6 +72,31 @@ struct Builder {
     interfaces: Vec<Rc<ClassEntry>>,
 }
 
+/// True when `e` depends only on compile-time literals and pure operators
+/// (no runtime constants, class constants, `new`, or closures), so its
+/// evaluated value is identical across requests.
+fn is_pure_const_cexpr(e: &CExpr) -> bool {
+    match e {
+        CExpr::Lit(_) => true,
+        CExpr::Array(items, _) => items.iter().all(|it| {
+            it.key.as_ref().is_none_or(is_pure_const_cexpr) && is_pure_const_cexpr(&it.val)
+        }),
+        CExpr::Binary(_, a, b, _) | CExpr::And(a, b) | CExpr::Or(a, b) | CExpr::Coalesce(a, b) => {
+            is_pure_const_cexpr(a) && is_pure_const_cexpr(b)
+        }
+        CExpr::Not(a) | CExpr::BitNot(a) | CExpr::Neg(a) | CExpr::Plus(a) | CExpr::Cast(_, a) => {
+            is_pure_const_cexpr(a)
+        }
+        CExpr::Ternary(a, b, c) => {
+            is_pure_const_cexpr(a)
+                && b.as_ref().is_none_or(|x| is_pure_const_cexpr(x))
+                && is_pure_const_cexpr(c)
+        }
+        CExpr::Dim(a, b, _) => is_pure_const_cexpr(a) && is_pure_const_cexpr(b),
+        _ => false,
+    }
+}
+
 impl Vm<'_> {
     /// Report a link-time fatal error at the class declaration.
     fn link_error(&mut self, msg: String, decl: &ClassDecl) {
@@ -133,6 +158,23 @@ impl Vm<'_> {
 
     /// DECLARE_CLASS: link and register a class. Returns the entry.
     pub fn declare_class(&mut self, decl: &ClassDecl, early: bool) -> Option<Rc<ClassEntry>> {
+        self.declare_class_inner(decl, None, early)
+    }
+
+    pub(crate) fn declare_class_ref(
+        &mut self,
+        decl: &crate::compile::ClassDeclRef,
+        early: bool,
+    ) -> Option<Rc<ClassEntry>> {
+        self.declare_class_inner(decl, Some(decl), early)
+    }
+
+    fn declare_class_inner(
+        &mut self,
+        decl: &ClassDecl,
+        decl_ref: Option<&crate::compile::ClassDeclRef>,
+        early: bool,
+    ) -> Option<Rc<ClassEntry>> {
         let lc = decl.name.to_ascii_lowercase();
         let internal = decl.flags & cflags::INTERNAL != 0;
         if self.classes.contains_key(&lc)
@@ -199,7 +241,7 @@ impl Vm<'_> {
             self.link_error(msg, decl);
             return None;
         }
-        let ce = match self.link_class(decl, early) {
+        let ce = match self.link_class(decl, decl_ref, early) {
             Some(ce) => ce,
             None => {
                 // a failed link removes the class from the table
@@ -229,7 +271,12 @@ impl Vm<'_> {
         Some(ce)
     }
 
-    fn link_class(&mut self, decl: &ClassDecl, early: bool) -> Option<Rc<ClassEntry>> {
+    fn link_class(
+        &mut self,
+        decl: &ClassDecl,
+        decl_ref: Option<&crate::compile::ClassDeclRef>,
+        early: bool,
+    ) -> Option<Rc<ClassEntry>> {
         // taken first: linking may recursively load builtin parents
         let own_builtin = self.pending_builtin.take();
         let name = decl.name.clone();
@@ -571,6 +618,30 @@ impl Vm<'_> {
             && let Some(stringable) = self.find_class(b"Stringable")
         {
             ifaces.push(stringable);
+        }
+
+        if self.fpm_fast_cache
+            && decl_ref.is_some()
+            && decl.flags & (cflags::ANON | cflags::INTERNAL) == 0
+            && own_builtin.is_none()
+            && !self.unresolved_variance.contains(&id)
+            && !parent
+                .as_ref()
+                .is_some_and(|p| self.unresolved_variance.contains(&p.id))
+            && !ifaces
+                .iter()
+                .any(|ic| self.unresolved_variance.contains(&ic.id))
+            && let Some(ce) = crate::compiled_cache::lookup_linked_class(
+                decl,
+                id,
+                parent.as_ref(),
+                &ifaces,
+                &traits,
+            )
+        {
+            register_class(ce.clone());
+            self.linking.remove(&ce.lcname);
+            return Some(ce);
         }
 
         // the parent is known now: `unlinked_instanceof` follows it from here.
@@ -2209,6 +2280,28 @@ impl Vm<'_> {
         if decl.kind == php_ast::ClassKind::Enum && !self.verify_enum(&ce, decl) {
             return None;
         }
+        if self.fpm_fast_cache
+            && let Some(dref) = decl_ref
+            && decl.flags & (cflags::ANON | cflags::INTERNAL) == 0
+            && own_builtin.is_none()
+            && !builtin.is_some_and(|bc| bc.on_inherit.is_some())
+            && !self.unresolved_variance.contains(&id)
+            && !self.delayed_obligations.contains_key(&id)
+            && !(matches!(
+                decl.kind,
+                php_ast::ClassKind::Class | php_ast::ClassKind::Enum
+            ) && flags & cflags::ABSTRACT == 0
+                && (ce.magic.serialize.is_none() || ce.magic.unserialize.is_none())
+                && crate::builtins::serialize::is_serializable_impl(&ce))
+        {
+            crate::compiled_cache::store_linked_class(
+                dref,
+                &ce,
+                parent.as_ref(),
+                &ifaces,
+                &ce.traits,
+            );
+        }
         Some(ce)
     }
 
@@ -3025,7 +3118,7 @@ impl Vm<'_> {
             // replaced on success (`update_property`), so a re-entrant
             // instantiation from an autoloader evaluates it again (gh10709_2).
             let is_lit = matches!(&*info.default.borrow(), Some(CExpr::Lit(_)));
-            let default = if is_lit {
+            let default = if is_lit && !self.fpm_fast_cache {
                 info.default.borrow_mut().take()
             } else {
                 info.default.borrow().clone()
@@ -3045,7 +3138,7 @@ impl Vm<'_> {
                     let scope = class_by_id(info.ce);
                     match self.eval_const_expr(e, Some(&scope), Some(ce)) {
                         Some(v) => {
-                            if let Some(t) = &info.ty {
+                            let v = if let Some(t) = &info.ty {
                                 let ctx = super::typecheck::TypeCtx {
                                     scope: Some(scope.clone()),
                                     called: None,
@@ -3069,7 +3162,15 @@ impl Vm<'_> {
                                 }
                             } else {
                                 v
+                            };
+                            if self.fpm_fast_cache
+                                && is_pure_const_cexpr(e)
+                                && !matches!(v, Zval::Obj(_) | Zval::Resource(_) | Zval::Ref(_))
+                            {
+                                let _arena = crate::mem::pause();
+                                *info.default.borrow_mut() = Some(CExpr::Lit(v.clone()));
                             }
+                            v
                         }
                         None => {
                             return;
@@ -3106,7 +3207,8 @@ impl Vm<'_> {
             if !cell.borrow().is_undef() {
                 continue;
             }
-            let v = match &*info.default.borrow() {
+            let default_expr = info.default.borrow().clone();
+            let v = match &default_expr {
                 None => {
                     if info.ty.is_none() {
                         Zval::Null
@@ -3116,7 +3218,16 @@ impl Vm<'_> {
                 }
                 Some(CExpr::Lit(v)) => v.clone(),
                 Some(e) => match self.eval_const_expr(e, Some(ce), Some(ce)) {
-                    Some(v) => v,
+                    Some(v) => {
+                        if self.fpm_fast_cache
+                            && is_pure_const_cexpr(e)
+                            && !matches!(v, Zval::Obj(_) | Zval::Resource(_) | Zval::Ref(_))
+                        {
+                            let _arena = crate::mem::pause();
+                            *info.default.borrow_mut() = Some(CExpr::Lit(v.clone()));
+                        }
+                        v
+                    }
                     None => {
                         ce.statics_ready.set(false);
                         return false;

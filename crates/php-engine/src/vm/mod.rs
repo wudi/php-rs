@@ -31,7 +31,6 @@ use crate::array::{ArrayHandle, ArraySnapshot, BoxArray};
 #[cfg(not(target_os = "wasi"))]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::args::Arguments;
@@ -238,13 +237,24 @@ impl Frame {
     }
 
     /// Construct a frame around already initialized, exclusively owned slots.
+    #[inline]
     pub(crate) fn with_slots(
         func: FuncRef,
         oa: Option<OpArrayRef>,
         slots: crate::value_buffer::ValueBuffer,
     ) -> Frame {
-        debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         let scope = func.scope.map(crate::class::class_by_id);
+        Self::with_slots_and_scope(func, oa, slots, scope)
+    }
+
+    #[inline]
+    pub(crate) fn with_slots_and_scope(
+        func: FuncRef,
+        oa: Option<OpArrayRef>,
+        slots: crate::value_buffer::ValueBuffer,
+        scope: Option<Rc<ClassEntry>>,
+    ) -> Frame {
+        debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         Frame {
             func,
             oa,
@@ -414,22 +424,24 @@ pub struct VmState {
     pub classes: crate::array::FastHashMap<ZStr, Rc<ClassEntry>>,
     /// classes mid-link (name -> reserved id): only their parent and interfaces
     /// are known, but `instanceof` checks still need to find them
-    pub linking: HashMap<ZStr, crate::class::ClassId>,
+    pub linking: crate::array::FastHashMap<ZStr, crate::class::ClassId>,
     /// `CG(delayed_autoloads)`: classes a signature check could not load yet.
     /// Insertion order matters -- the first entry names the class in the
     /// "Could not check compatibility" error.
     pub delayed_autoloads: Vec<ZStr>,
     /// `CG(delayed_variance_obligations)`: per class id, the signature checks
     /// that wait for a delayed autoload.
-    pub delayed_obligations:
-        HashMap<crate::class::ClassId, Vec<crate::vm::classes::VarianceObligation>>,
+    pub delayed_obligations: crate::array::FastHashMap<
+        crate::class::ClassId,
+        Vec<crate::vm::classes::VarianceObligation>,
+    >,
     /// class ids with `ZEND_ACC_UNRESOLVED_VARIANCE`: linked, but their
     /// inherited signatures are still unchecked
-    pub unresolved_variance: std::collections::HashSet<crate::class::ClassId>,
+    pub unresolved_variance: crate::array::FastHashSet<crate::class::ClassId>,
     /// `CG(unlinked_uses)`: classes a variance check observed while they
     /// were still unlinked. A later load failure for one of these becomes a
     /// fatal (`During inheritance of %s with variance dependencies`).
-    pub unlinked_uses: std::collections::HashSet<crate::class::ClassId>,
+    pub unlinked_uses: crate::array::FastHashSet<crate::class::ClassId>,
     pub class_order: Vec<ZStr>,
     /// Shared immutable builtin constants (pure scalars/strings, O(1) Rc clone per request).
     pub builtin_constants: Rc<BuiltinConstants>,
@@ -525,6 +537,7 @@ pub struct VmState {
     pub sapi_name: &'static str,
     /// Host opt-in to bounded, process-wide, request-independent AST reuse.
     pub cache_source: bool,
+    pub fpm_fast_cache: bool,
     /// the SAPI keeps `header()` lines (cli-server) instead of dropping them
     pub sapi_header_keep: bool,
     /// `header()` used `SAPI_HEADER_REPLACE` (the default) rather than `$replace = false`
@@ -547,7 +560,7 @@ pub struct VmState {
     pub error_handler_call: bool,
     /// `EG(exception_string_param_max_len)`: trace arguments truncate here
     pub exception_param_max_len: i64,
-    pub included: HashSet<ZStr>,
+    pub included: crate::array::FastHashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: crate::array::FastHashMap<ZStr, ZStr>,
     /// `zend_ini_entry.modified` with PHP_INI_SYSTEM: names a
@@ -589,7 +602,7 @@ pub struct VmState {
     /// `spl_autoload_extensions`
     pub autoload_extensions: Option<ZStr>,
     /// classes currently being autoloaded (recursion guard)
-    pub autoloading: HashSet<ZStr>,
+    pub autoloading: crate::array::FastHashSet<ZStr>,
     /// Process-shared native binary symbol index (`.phprs-idx`).
     pub symbol_index: Option<std::sync::Arc<crate::symbol_index::SymbolIndex>>,
     /// Mounted `.prx` self-contained bundle (supplies `prx://` virtual FS and AOT entrypoint).
@@ -659,7 +672,7 @@ pub struct VmState {
     pub(crate) extension_lifecycle: crate::builtins::extensions::RequestLifecycle,
     extension_states: crate::extension::RequestStates,
     pub(crate) native_ini: crate::extension::declarations::IniState,
-    pub halt_offsets: HashMap<ZStr, usize>,
+    pub halt_offsets: crate::array::FastHashMap<ZStr, usize>,
     /// a fatal error stack trace collector (8.5 fatal_error_backtraces)
     pub in_shutdown: bool,
     pub strict_types_main: bool,
@@ -1011,11 +1024,11 @@ impl Vm<'_> {
             preload_request: None,
             user_function_order: Vec::new(),
             classes: Default::default(),
-            linking: HashMap::new(),
+            linking: Default::default(),
             delayed_autoloads: Vec::new(),
-            delayed_obligations: HashMap::new(),
-            unresolved_variance: std::collections::HashSet::new(),
-            unlinked_uses: std::collections::HashSet::new(),
+            delayed_obligations: Default::default(),
+            unresolved_variance: Default::default(),
+            unlinked_uses: Default::default(),
             class_order: Vec::new(),
             builtin_constants: Rc::new(BuiltinConstants::default()),
             constants: Default::default(),
@@ -1062,6 +1075,7 @@ impl Vm<'_> {
             request_method: Vec::new(),
             sapi_name: sapi,
             cache_source: false,
+            fpm_fast_cache: false,
             sapi_header_keep: false,
             sapi_header_replace: true,
             server_request: None,
@@ -1073,7 +1087,7 @@ impl Vm<'_> {
             exc_handler_call: false,
             error_handler_call: false,
             exception_param_max_len: 15,
-            included: HashSet::new(),
+            included: Default::default(),
             included_order: Vec::new(),
             ini: Default::default(),
             ini_system: Default::default(),
@@ -1093,7 +1107,7 @@ impl Vm<'_> {
             fiber_switch_blocking: 0,
             autoloaders: Vec::new(),
             autoload_extensions: None,
-            autoloading: HashSet::new(),
+            autoloading: Default::default(),
             symbol_index: None,
             prx_bundle: None,
             sandbox: None,
@@ -1133,7 +1147,7 @@ impl Vm<'_> {
             extension_lifecycle: Default::default(),
             extension_states: Default::default(),
             native_ini: Default::default(),
-            halt_offsets: HashMap::new(),
+            halt_offsets: Default::default(),
             in_shutdown: false,
             strict_types_main: false,
             main_finished: false,
@@ -2291,6 +2305,58 @@ impl Vm<'_> {
         if self.exception.is_some() && !self.bailout {
             self.uncaught_exception_with(E::PARSE);
         }
+        self.exit_status
+    }
+
+    pub fn has_class_loaded(&self, lcname: &[u8]) -> bool {
+        self.classes.contains_key(lcname)
+    }
+
+    pub fn boot_warm_script(&mut self, src: &[u8], filename: &[u8]) -> bool {
+        self.execute_source(src, filename, false, false);
+        self.exception.is_none()
+            && !self.bailout
+            && !self.exiting
+            && self.exit_status == 0
+            && !self.frames.is_empty()
+    }
+
+    pub fn exec_warm_dispatch(
+        &mut self,
+        oa: &crate::opcode::OpArrayRef,
+        server: ServerRequest,
+    ) -> i32 {
+        self.server_request = Some(server.clone());
+        let order = self
+            .ini
+            .get(b"variables_order".as_slice())
+            .map(|v| v.to_vec())
+            .unwrap_or_else(|| b"EGPCS".to_vec());
+        let has = |c: u8| order.iter().any(|x| x.to_ascii_uppercase() == c);
+        self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), server);
+        self.exception = None;
+        self.exiting = false;
+        self.bailout = false;
+        self.exit_status = 0;
+        self.main_finished = false;
+        self.in_shutdown = false;
+        self.exec_isolated_file(oa.clone());
+        if self.exception.is_some() && !self.exiting {
+            self.uncaught_exception();
+        }
+        self.main_finished = true;
+        self.run_dtors();
+        self.exit_status
+    }
+
+    pub fn exec_warm_followup(&mut self, oa: &crate::opcode::OpArrayRef) -> i32 {
+        self.main_finished = false;
+        self.exec_isolated_file(oa.clone());
+        if self.exception.is_some() && !self.exiting {
+            self.uncaught_exception();
+        }
+        self.main_finished = true;
+        self.run_dtors();
         self.exit_status
     }
 

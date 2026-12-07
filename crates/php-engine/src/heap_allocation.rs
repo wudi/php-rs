@@ -165,6 +165,12 @@ impl BufferAllocation {
             crate::mem::owned_allocation_kind_scope(self.state > 1, self.state & 255 == 3)
         }
     }
+    #[inline(always)]
+    pub(crate) fn is_untracked(&self) -> bool {
+        self.state <= 1
+    }
+
+    #[inline(always)]
     fn active(&self) -> bool {
         self.state > 1 && self.state >> 8 == epoch()
     }
@@ -178,8 +184,18 @@ impl BufferAllocation {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn changed(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
-        if !self.active() || old_size == new_size {
+        if self.state <= 1 || old_size == new_size {
+            return;
+        }
+        self.changed_slow(old, old_size, new, new_size);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn changed_slow(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
+        if self.state >> 8 != epoch() {
             return;
         }
         let kind = self.state & 7;
@@ -422,30 +438,44 @@ impl StringAllocation {
         let b = self.epoch;
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], 0])
     }
+    #[inline(always)]
     pub(crate) fn is_tracked(&self) -> bool {
         self.epoch != [0; 7]
     }
+    #[inline]
     pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
         crate::mem::owned_string_header_scope(self.is_tracked())
     }
+    #[inline(always)]
     pub(crate) fn arm(&mut self) {
         if self.is_tracked() {
             self.flags = StringFlags::from_bits(self.flags.bits() | ARMED);
         }
     }
+    #[inline(always)]
     pub(crate) fn disarm(&mut self) {
         self.flags = StringFlags::from_bits(self.flags.bits() & !ARMED);
     }
+    #[inline(always)]
     pub(crate) fn metadata(&self) -> u8 {
         self.flags.bits() & METADATA_MASK
     }
+    #[inline(always)]
     pub(crate) fn set_metadata(&mut self, bits: u8) {
         debug_assert_eq!(bits & !METADATA_MASK, 0);
         self.flags =
             StringFlags::from_bits((self.flags.bits() & !METADATA_MASK) | (bits & METADATA_MASK));
     }
+    #[cold]
+    #[inline(never)]
+    fn drop_slow(&self) {
+        if self.recorded_epoch() == epoch() {
+            crate::mem::release_header(STRING_HEADER_REQUEST, self.flags.bits() & RAW != 0);
+        }
+    }
 }
 impl Clone for StringAllocation {
+    #[inline(always)]
     fn clone(&self) -> Self {
         Self {
             epoch: self.epoch,
@@ -455,9 +485,10 @@ impl Clone for StringAllocation {
     }
 }
 impl Drop for StringAllocation {
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.flags.bits() & ARMED != 0 && self.recorded_epoch() == epoch() {
-            crate::mem::release_header(STRING_HEADER_REQUEST, self.flags.bits() & RAW != 0);
+        if self.flags.bits() & ARMED != 0 {
+            self.drop_slow();
         }
     }
 }

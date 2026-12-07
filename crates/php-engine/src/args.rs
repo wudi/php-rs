@@ -180,6 +180,7 @@ impl Arguments {
             .map(ValueSlot::value_type)
     }
 
+    #[inline]
     pub fn deref_value(&self, index: usize) -> Option<Zval> {
         let index = self.absolute_index(index)?;
         self.storage

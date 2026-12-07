@@ -56,9 +56,14 @@ pub use vm::{ServerRequest, Vm};
 ///
 /// Called on hot reload (`SIGHUP`) so newly deployed PHP files and preload
 /// scripts are parsed and compiled cleanly without restarting the process.
+pub fn code_cache_epoch() -> u64 {
+    compiled_cache::worker_epoch()
+}
+
 pub fn clear_code_caches() {
     source_cache::clear();
     compiled_cache::clear();
+    builtins::fs::clear_fast_realpath_cache();
 }
 
 /// Scope a request on a reusable thread. Declare this before the request's Vm
@@ -90,6 +95,7 @@ impl Drop for RequestGuard {
 /// (`mem::reset_request()` handles those at the request boundary) and the
 /// tokio runtime.
 pub fn reset_thread_state() {
+    compiled_cache::reset_worker_request();
     object::reset_store();
     builtins::pdo::close_request_connections();
     resource::reset_stream_dtors();

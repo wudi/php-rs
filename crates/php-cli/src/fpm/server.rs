@@ -567,6 +567,115 @@ fn write_fd(fd: libc::c_int, mut b: &[u8]) {
 }
 
 /// Per-worker request state; the dispatcher builds one per worker thread.
+struct WarmLaravel {
+    script_path: String,
+    cache_epoch: u64,
+    checked_at: std::time::Instant,
+    watched: Vec<(std::path::PathBuf, u64, std::time::SystemTime)>,
+    // Field drop order matters: `vm` must drop before `_guard` calls reset_thread_state.
+    vm: php_engine::Vm<'static>,
+    handle_oa: php_engine::opcode::OpArrayRef,
+    terminate_oa: php_engine::opcode::OpArrayRef,
+    _guard: php_engine::RequestGuard,
+    request_count: u64,
+}
+
+const WARM_LARAVEL_HANDLE: &[u8] = b"<?php
+$__req = \\Illuminate\\Http\\Request::capture();
+$__resp = $GLOBALS['__phprs_laravel_kernel']->handle($__req);
+$__resp->send();
+$GLOBALS['__phprs_req'] = $__req;
+$GLOBALS['__phprs_resp'] = $__resp;
+";
+
+const WARM_LARAVEL_TERMINATE: &[u8] = b"<?php
+($GLOBALS['__phprs_terminate'])($GLOBALS['__phprs_req'], $GLOBALS['__phprs_resp']);
+$GLOBALS['__phprs_laravel_app']->forgetScopedInstances();
+unset($GLOBALS['__phprs_req'], $GLOBALS['__phprs_resp']);
+";
+
+fn laravel_boot_source(script_path: &str) -> Option<Vec<u8>> {
+    let raw = std::fs::read(script_path).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let needle = "$app->handleRequest(Request::capture());";
+    if !text.contains(needle) {
+        return None;
+    }
+    let boot_hook = concat!(
+        "$GLOBALS['__phprs_laravel_app'] = $app; ",
+        "$__k = $GLOBALS['__phprs_laravel_kernel'] = $app->make(\\Illuminate\\Contracts\\Http\\Kernel::class); ",
+        "$__std_term = (new \\ReflectionMethod($__k, 'terminate'))->class === \\Illuminate\\Foundation\\Http\\Kernel::class ",
+        "&& (new \\ReflectionMethod($__k, 'terminateMiddleware'))->class === \\Illuminate\\Foundation\\Http\\Kernel::class; ",
+        "$GLOBALS['__phprs_terminate'] = $__std_term ? \\Closure::bind(function ($req, $resp) { ",
+        "if (!empty($this->requestLifecycleDurationHandlers)) { $this->terminate($req, $resp); return; } ",
+        "if (!$this->app->shouldSkipMiddleware()) { ",
+        "$mws = $this->gatherRouteMiddleware($req); ",
+        "foreach ($this->middleware as $m) { $mws[] = $m; } ",
+        "foreach ($mws as $m) { ",
+        "if (!is_string($m)) { continue; } ",
+        "$p = strpos($m, ':'); $name = $p === false ? $m : substr($m, 0, $p); ",
+        "if (!class_exists($name, false) || method_exists($name, 'terminate') || $this->app->bound($name)) { ",
+        "$inst = $this->app->make($name); ",
+        "if (method_exists($inst, 'terminate')) { $inst->terminate($req, $resp); } ",
+        "} ",
+        "} ",
+        "} ",
+        "$this->app->terminate(); ",
+        "$this->requestStartedAt = null; ",
+        "}, $__k, \\Illuminate\\Foundation\\Http\\Kernel::class) ",
+        ": static function ($req, $resp) use ($__k) { $__k->terminate($req, $resp); };"
+    );
+    let replaced = text.replacen(needle, boot_hook, 1);
+    Some(replaced.into_bytes())
+}
+
+fn collect_watched_files(
+    script_path: &str,
+) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut push_path = |p: std::path::PathBuf| {
+        if let Ok(md) = std::fs::metadata(&p)
+            && let Ok(mt) = md.modified()
+        {
+            out.push((p, md.len(), mt));
+        }
+    };
+    let index = std::path::PathBuf::from(script_path);
+    push_path(index.clone());
+    if let Some(base) = index.parent().and_then(|p| p.parent()) {
+        push_path(base.join(".env"));
+        push_path(base.join("bootstrap/app.php"));
+        if let Ok(rd) = std::fs::read_dir(base.join("routes")) {
+            for ent in rd.flatten() {
+                push_path(ent.path());
+            }
+        }
+    }
+    out
+}
+
+impl WarmLaravel {
+    fn files_unchanged(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.checked_at) < std::time::Duration::from_secs(2) {
+            return true;
+        }
+        self.checked_at = now;
+        for (path, len, mt) in &self.watched {
+            let Ok(md) = std::fs::metadata(path) else {
+                return false;
+            };
+            let Ok(cur_mt) = md.modified() else {
+                return false;
+            };
+            if md.len() != *len || cur_mt != *mt {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub struct WorkerState {
     pub pipe: Option<php_engine::vm::FpmPipe>,
     pub reader: fcgi::Reader,
@@ -575,6 +684,8 @@ pub struct WorkerState {
     score: Arc<Mutex<WorkerScore>>,
     /// `-d` from the command line, applied once when the `Vm` is built
     pub ini: Vec<(String, String)>,
+    laravel_candidate: Option<String>,
+    warm_laravel: Option<WarmLaravel>,
 }
 
 impl WorkerState {
@@ -589,6 +700,8 @@ impl WorkerState {
                 ..WorkerScore::default()
             })),
             ini,
+            laravel_candidate: None,
+            warm_laravel: None,
         }
     }
 
@@ -875,12 +988,255 @@ pub fn serve_connection(
 }
 
 /// One request: request startup, the script, request shutdown, `END_REQUEST`.
+fn try_handle_warm_laravel(
+    pool: &Pool,
+    st: &mut WorkerState,
+    conn: &mut Conn,
+    req: &FpmRequest,
+) -> bool {
+    if st.warm_laravel.is_none() && st.laravel_candidate.is_none() {
+        return false;
+    }
+    let cfg = pool.cfg();
+    if is_special(&cfg, req)
+        || !has_script_name(req)
+        || req.param(b"PHP_VALUE").is_some()
+        || req.param(b"PHP_ADMIN_VALUE").is_some()
+    {
+        st.warm_laravel = None;
+        return false;
+    }
+    let resolved = init_request_info(pool, req);
+    let Script::Found(script_path) = resolve_script(pool, &cfg, &resolved) else {
+        st.warm_laravel = None;
+        return false;
+    };
+
+    // Validate existing warm worker or discard it.
+    let epoch = php_engine::code_cache_epoch();
+    let keep = match st.warm_laravel.as_mut() {
+        Some(w) => {
+            w.script_path == script_path
+                && w.cache_epoch == epoch
+                && w.request_count < 10_000
+                && w.files_unchanged()
+        }
+        None => false,
+    };
+    if !keep {
+        st.warm_laravel = None;
+    }
+
+    // Boot a fresh warm Laravel worker if this script was promoted on an earlier request.
+    if st.warm_laravel.is_none() {
+        if st.laravel_candidate.as_deref() != Some(script_path.as_str()) {
+            return false;
+        }
+        let Some(boot_src) = laravel_boot_source(&script_path) else {
+            st.laravel_candidate = None;
+            return false;
+        };
+        let guard = php_engine::RequestGuard::begin();
+        php_engine::mem::reset_request();
+        php_engine::mem::set_fast_fpm_accounting(true);
+        let mut vm = crate::worker::build_vm_for(
+            &crate::worker::Job {
+                path: String::new(),
+                argv: Vec::new(),
+                ini: st.ini.clone(),
+            },
+            "fpm-fcgi",
+        );
+        vm.cache_source = true;
+        vm.fpm_fast_cache = true;
+        vm.proto_num = 1000;
+        vm.sapi_header_keep = true;
+        super::apply_request_ini(&mut vm, &st.ini, &cfg);
+        if php_engine::mem::limit() < 64 * 1024 * 1024 {
+            php_engine::mem::set_fast_fpm_accounting(false);
+        }
+        let server_boot = request_info(pool, req, &resolved);
+        vm.server_request = Some(server_boot);
+        vm.capture_output();
+        php_engine::Vm::capture_stderr();
+        let canon = std::fs::canonicalize(&script_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&script_path));
+        use std::os::unix::ffi::OsStrExt;
+        if !vm.boot_warm_script(&boot_src, canon.as_os_str().as_bytes()) {
+            drop(vm);
+            drop(guard);
+            st.laravel_candidate = None;
+            return false;
+        }
+        let _ = vm.take_output();
+        let _ = php_engine::Vm::take_stderr();
+        let Some(handle_oa) =
+            vm.compile_source(WARM_LARAVEL_HANDLE, canon.as_os_str().as_bytes(), false)
+        else {
+            drop(vm);
+            drop(guard);
+            st.laravel_candidate = None;
+            return false;
+        };
+        let Some(terminate_oa) =
+            vm.compile_source(WARM_LARAVEL_TERMINATE, canon.as_os_str().as_bytes(), false)
+        else {
+            drop(vm);
+            drop(guard);
+            st.laravel_candidate = None;
+            return false;
+        };
+        st.warm_laravel = Some(WarmLaravel {
+            watched: collect_watched_files(&script_path),
+            script_path,
+            cache_epoch: epoch,
+            checked_at: std::time::Instant::now(),
+            vm,
+            handle_oa,
+            terminate_oa,
+            _guard: guard,
+            request_count: 0,
+        });
+    }
+
+    let started = super::now();
+    pool.counters.accepted.fetch_add(1, Ordering::Relaxed);
+    let server = request_info(pool, req, &resolved);
+    let uri = resolved
+        .params
+        .iter()
+        .rev()
+        .find(|(key, _)| key == b"SCRIPT_NAME")
+        .map(|(_, value)| value.as_slice());
+    let uri = if cfg_fix_pathinfo(pool) {
+        uri
+    } else {
+        req.param(b"PATH_INFO").or(uri)
+    };
+    let uri = uri
+        .or_else(|| req.param(b"SCRIPT_NAME"))
+        .unwrap_or_default();
+    st.start_score(req, &resolved, &server, uri);
+
+    let was_idle = pool.counters.idle.fetch_sub(1, Ordering::Relaxed) > 0;
+    if was_idle {
+        let active = pool.counters.active.fetch_add(1, Ordering::Relaxed) + 1;
+        let mx = pool.counters.max_active.load(Ordering::Relaxed);
+        if active > mx {
+            pool.counters.max_active.store(active, Ordering::Relaxed);
+        }
+    }
+
+    let pipe_stdout = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let pipe_stderr = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let pipe_external = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let pipe_flush = std::rc::Rc::new(std::cell::Cell::new(false));
+
+    let warm = st.warm_laravel.as_mut().unwrap();
+    let vm = &mut warm.vm;
+    vm.fpm_pipe = Some(php_engine::vm::FpmPipe {
+        fd: conn.fd(),
+        log_limit: pool.shared.log.limit().max(0) as usize,
+        stdout: pipe_stdout.clone(),
+        stderr: pipe_stderr.clone(),
+        external: pipe_external.clone(),
+        flush: pipe_flush.clone(),
+    });
+    vm.request_method = req.param(b"REQUEST_METHOD").unwrap_or_default().to_vec();
+    vm.response_code = 200;
+    vm.headers.clear();
+    vm.status_line = None;
+    vm.send_default_content_type = true;
+    vm.headers_sent = false;
+    vm.sapi_finished = false;
+    vm.sapi_finished_output = None;
+    if vm.ini_on(b"expose_php") {
+        vm.headers.push(
+            format!(
+                "X-Powered-By: PHP/{}",
+                php_engine::builtins::constants::PHP_VERSION
+            )
+            .into_bytes(),
+        );
+    }
+    vm.capture_output();
+    php_engine::Vm::capture_stderr();
+    vm.fpm_status = Some(status_fields(pool, &cfg));
+
+    let handle_oa = warm.handle_oa.clone();
+    let terminate_oa = warm.terminate_oa.clone();
+    let status = vm.exec_warm_dispatch(&handle_oa, server);
+    let mut unhealthy = vm.exception.is_some() || vm.bailout || vm.exiting || status != 0;
+
+    let mut resp = Response::new(conn, req.id);
+    if let Some(early) = vm.sapi_finished_output.take() {
+        vm.take_output();
+        build_headers(vm, &mut resp);
+        resp.send_headers();
+        resp.write(&early);
+    } else {
+        let body = vm.take_output();
+        build_headers(vm, &mut resp);
+        resp.send_headers();
+        resp.write(&body);
+    }
+    resp.end();
+    end_request(conn, req, status);
+
+    if !unhealthy {
+        let term_status = vm.exec_warm_followup(&terminate_oa);
+        let _ = vm.take_output();
+        if vm.exception.is_some() || vm.bailout || vm.exiting || term_status != 0 {
+            unhealthy = true;
+        }
+    }
+
+    let zlog_lines = php_engine::Vm::take_stderr();
+    let stdout_data = std::mem::take(&mut *pipe_stdout.borrow_mut());
+    let mut stderr_data = std::mem::take(&mut *pipe_stderr.borrow_mut());
+    stderr_data.extend_from_slice(&zlog_lines);
+    if cfg.catch_workers_output {
+        stderr_data.extend_from_slice(b"\0fscf\0");
+        if !stdout_data.is_empty() {
+            super::worker_log::emit(pool, &cfg, true, &stdout_data, stderr_data.is_empty());
+        }
+        if !stderr_data.is_empty() {
+            super::worker_log::emit(pool, &cfg, false, &stderr_data, true);
+        }
+    } else if !stdout_data.is_empty() || !stderr_data.is_empty() {
+        let mut both = stdout_data;
+        both.extend_from_slice(&stderr_data);
+        std::io::stderr().write_all(&both).ok();
+    }
+    let mut fcgi_err = std::mem::take(&mut *pipe_external.borrow_mut());
+    if let Ok(mut pending) = pool.counters.fpm_stderr.lock() {
+        fcgi_err.extend_from_slice(&pending);
+        pending.clear();
+    }
+    let _ = fcgi_err;
+
+    let response_code = vm.response_code;
+    vm.fpm_pipe = None;
+    warm.request_count += 1;
+    if unhealthy {
+        st.warm_laravel = None;
+    }
+    st.end_score(pool, php_engine::mem::peak_real_usage());
+    finish_request(pool, &cfg, req, response_code, started);
+    true
+}
+
 fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
+    if try_handle_warm_laravel(pool, st, conn, &req) {
+        return;
+    }
+    st.warm_laravel = None;
     // Heap counters are thread-local (mem.rs), so this resets only this
     // worker's request. Must run before build_vm applies the ini, since
     // lowering memory_limit compares it against the live figure.
     let _request = php_engine::RequestGuard::begin();
     php_engine::mem::reset_request();
+    php_engine::mem::set_fast_fpm_accounting(true);
     // A php-fpm child serves one request with one executor, then the next
     // request starts from a fresh one: reset_thread_state cleared the class
     // table, so a reused Vm would resolve stale ClassIds into an empty vec.
@@ -897,6 +1253,7 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
 
     let vm = &mut executor;
     vm.cache_source = true;
+    vm.fpm_fast_cache = true;
     let cfg = pool.cfg();
     // request startup installs the worker's stdout/stderr pipe (the master
     // reads it and logs what the child wrote)
@@ -956,6 +1313,9 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     // `init_request_info` applies PHP_VALUE before request startup, while the
     // previous request's shutdown flag is still set.
     apply_fastcgi_ini(vm, &req);
+    if php_engine::mem::limit() < 64 * 1024 * 1024 {
+        php_engine::mem::set_fast_fpm_accounting(false);
+    }
     vm.capture_output();
     php_engine::Vm::capture_stderr();
     // `php_request_startup`: this worker leaves the idle set (the reference's
@@ -1003,9 +1363,13 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     // Body for script-lookup failures must wait until after headers — writing
     // through `resp` here would put STDOUT body bytes ahead of the Status line.
     let mut early_body: Option<&'static [u8]> = None;
+    let mut found_script: Option<String> = None;
     let status = match path {
         Script::Special => unreachable!("handled above"),
-        Script::Found(p) => vm.run_main_in_request(&p),
+        Script::Found(p) => {
+            found_script = Some(p.clone());
+            vm.run_main_in_request(&p)
+        }
         Script::NoInput(p) => {
             pool.shared.log.error(&format!(
                 "Unable to open primary script: {} (No such file or directory)",
@@ -1104,6 +1468,31 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     if !fcgi_err.is_empty() && vm.ini_on(b"fastcgi.logging") {
         resp.write_record(fcgi::STDERR, &fcgi_err);
         resp.flush_record();
+    }
+    if status == 0
+        && !vm.bailout
+        && !vm.exiting
+        && vm.exception.is_none()
+        && req.param(b"PHP_VALUE").is_none()
+        && req.param(b"PHP_ADMIN_VALUE").is_none()
+        && vm
+            .ini
+            .get(b"open_basedir".as_slice())
+            .is_none_or(|v| v.is_empty())
+        && vm
+            .ini
+            .get(b"auto_prepend_file".as_slice())
+            .is_none_or(|v| v.is_empty())
+        && vm
+            .ini
+            .get(b"auto_append_file".as_slice())
+            .is_none_or(|v| v.is_empty())
+        && vm.has_class_loaded(b"illuminate\\foundation\\application")
+        && vm.has_class_loaded(b"illuminate\\contracts\\http\\kernel")
+        && let Some(p) = found_script
+        && laravel_boot_source(&p).is_some()
+    {
+        st.laravel_candidate = Some(p);
     }
     st.end_score(pool, php_engine::mem::peak_real_usage());
     finish_request(pool, &cfg, &req, vm.response_code, started);

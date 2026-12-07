@@ -153,7 +153,7 @@ unsafe extern "C" fn signal_handler(
 /// Check without consuming the signal. The interpreter delivers it after deopt.
 #[inline]
 pub(crate) fn interrupt_requested() -> bool {
-    INTERRUPT.load(Ordering::Acquire)
+    INTERRUPT.load(Ordering::Relaxed)
 }
 
 /// Batch execution is safe only while no signal handler can queue an interrupt.

@@ -512,6 +512,63 @@ fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
 }
 
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
+struct FastRealpathEntry {
+    resolved: Vec<u8>,
+    expires: std::time::Instant,
+}
+
+static FAST_REALPATH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static FAST_REALPATH_CACHE: std::cell::RefCell<(u64, crate::array::FastHashMap<Vec<u8>, FastRealpathEntry>)> =
+        std::cell::RefCell::new((0, crate::array::FastHashMap::default()));
+}
+
+pub(crate) fn clear_fast_realpath_cache() {
+    FAST_REALPATH_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    FAST_REALPATH_CACHE.with(|c| c.borrow_mut().1.clear());
+}
+
+/// Fast thread-local realpath cache for FPM/server include resolution.
+/// Caches only positive resolutions with a short TTL and invalidates on
+/// `clearstatcache(true)`, hot reload, and path-mutating filesystem calls.
+pub fn tsrm_realpath_cached(path: &[u8]) -> Option<Vec<u8>> {
+    let epoch = FAST_REALPATH_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let now = std::time::Instant::now();
+    let hit = FAST_REALPATH_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.0 != epoch {
+            guard.1.clear();
+            guard.0 = epoch;
+            return None;
+        }
+        guard
+            .1
+            .get(path)
+            .filter(|e| e.expires > now)
+            .map(|e| e.resolved.clone())
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let resolved = tsrm_realpath(path)?;
+    let _arena = crate::mem::pause();
+    FAST_REALPATH_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.1.len() >= 4096 {
+            guard.1.clear();
+        }
+        guard.1.insert(
+            path.to_vec(),
+            FastRealpathEntry {
+                resolved: resolved.clone(),
+                expires: now + std::time::Duration::from_secs(2),
+            },
+        );
+    });
+    Some(resolved)
+}
+
 pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
     tsrm_realpath_with_kind(path).map(|(resolved, _)| resolved)
 }
@@ -2013,6 +2070,7 @@ fn clearstatcache(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = arg(args, 1);
     vm.ext.stat_cache.clear();
     if clear_realpath {
+        clear_fast_realpath_cache();
         if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
             let path = path_bytes(vm, &path);
             // realpath_cache_del: only that one bucket

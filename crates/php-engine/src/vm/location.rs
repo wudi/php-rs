@@ -385,6 +385,7 @@ impl Slot {
 
     /// Cleanup of the returned value may reenter PHP: all slot borrows have
     /// ended before this returns.
+    #[inline]
     pub(crate) fn replace(&self, vm: &mut Vm, value: Zval) -> crate::slot::DisplacedValue {
         use crate::slot::DisplacedValue;
         match self {

@@ -546,6 +546,50 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     // Internal class entries are persistent in Zend (registered in MINIT), so
     // their lazy materialization here must not show up in memory_get_usage().
     let _persistent = crate::mem::pause();
+    if vm.fpm_fast_cache {
+        let next_id = crate::class::class_count() as crate::class::ClassId;
+        if let Some((name, parent_lc, iface_lcs)) =
+            crate::compiled_cache::lookup_builtin_class_deps(lc, next_id)
+        {
+            if parent_lc.is_none() && iface_lcs.is_empty() {
+                if let Some(ce) =
+                    crate::compiled_cache::lookup_builtin_class(lc, next_id, None, &vm.classes)
+                    && crate::class::register_next_class(ce.clone())
+                {
+                    vm.classes.insert(ce.lcname.clone(), ce.clone());
+                    return Some(ce);
+                }
+            } else {
+                let id = crate::class::reserve_class_id(&name);
+                let parent = match &parent_lc {
+                    Some(p) => vm.find_class(p),
+                    None => None,
+                };
+                let mut all_ok = parent_lc.is_none() || parent.is_some();
+                if all_ok {
+                    for ic_lc in &iface_lcs {
+                        if vm.find_class(ic_lc).is_none() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok
+                    && let Some(ce) = crate::compiled_cache::lookup_builtin_class(
+                        lc,
+                        id,
+                        parent.as_ref(),
+                        &vm.classes,
+                    )
+                {
+                    crate::class::register_class(ce.clone());
+                    vm.classes.insert(ce.lcname.clone(), ce.clone());
+                    return Some(ce);
+                }
+                crate::class::rollback_class_id(id);
+            }
+        }
+    }
     if let Some(definition) = vm.extension_registry().class_definition(lc) {
         let mut declaration = crate::extension::declarations::compile_class(definition)
             .expect("registry validated native class declaration");
@@ -573,6 +617,11 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         // Registry order exposes internal declarations before materialization.
         // User aliases still enter class_order through class_alias normally.
         vm.class_order.retain(|name| name.as_bytes() != lc);
+        if vm.fpm_fast_cache
+            && let Some(ref entry) = class
+        {
+            crate::compiled_cache::store_builtin_class(lc, entry);
+        }
         return class;
     }
     if !vm.extension_registry().symbol_available(lc) {
@@ -687,6 +736,11 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     vm.pending_builtin = builtin;
     let ce = vm.declare_class(&d, true);
     vm.pending_builtin = None;
+    if vm.fpm_fast_cache
+        && let Some(ref entry) = ce
+    {
+        crate::compiled_cache::store_builtin_class(lc, entry);
+    }
     ce
 }
 

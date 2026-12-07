@@ -72,8 +72,10 @@ impl<T> OwnedVec<T> {
         self.values.capacity() * size_of::<T>()
     }
 
+    #[inline(always)]
     fn mutate<R>(&mut self, additional: usize, operation: impl FnOnce(&mut Vec<T>) -> R) -> R {
         if additional <= self.capacity() - self.len()
+            || (self.allocation.is_untracked() && crate::mem::accounting_paused())
             || self
                 .len()
                 .checked_add(additional)
@@ -85,6 +87,8 @@ impl<T> OwnedVec<T> {
         self.track(operation)
     }
 
+    #[cold]
+    #[inline(never)]
     fn track<R>(&mut self, operation: impl FnOnce(&mut Vec<T>) -> R) -> R {
         if self.bytes() == 0 {
             self.allocation = BufferAllocation::new();
@@ -265,16 +269,24 @@ impl OwnedVec<crate::zval::Zval> {
         Self::from_legacy_vec(Vec::with_capacity(capacity))
     }
 
+    #[inline]
     pub(crate) fn activate_slots(&mut self) {
         debug_assert!(self.is_empty() && self.capacity() != 0);
+        if crate::mem::accounting_paused() {
+            return;
+        }
         self.allocation = BufferAllocation::new_reused();
         self.allocation
             .changed(0, 0, self.values.as_ptr() as usize, self.bytes());
     }
 
+    #[inline]
     pub(crate) fn retire_slots(&mut self) {
         // Release PHP values first. Cleanup can reenter and allocate slots.
         self.values.clear();
+        if self.allocation.is_untracked() {
+            return;
+        }
         self.allocation
             .changed(self.values.as_ptr() as usize, self.bytes(), 0, 0);
         self.allocation = BufferAllocation::legacy();

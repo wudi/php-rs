@@ -927,6 +927,12 @@ fn get_real_path(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         true => vm.cwd.as_bytes().to_vec(),
         false => fs::abs_path(vm, name.as_bytes()),
     };
+    if vm.fpm_fast_cache {
+        return match fs::tsrm_realpath_cached(&full) {
+            Some(p) => Zval::Str(ZStr::new(p)),
+            None => Zval::Bool(false),
+        };
+    }
     match std::fs::canonicalize(std::ffi::OsStr::from_bytes(&full)) {
         Ok(p) => Zval::Str(ZStr::new(p.as_os_str().as_encoded_bytes().to_vec())),
         Err(_) => Zval::Bool(false),

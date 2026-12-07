@@ -1136,6 +1136,7 @@ impl ExtensionRegistry {
         self.custom_classes.get(lowercase).map(|(_, _, kind)| *kind)
     }
 
+    #[inline]
     pub(crate) fn has_custom_classes(&self) -> bool {
         !self.custom_classes.is_empty()
     }
@@ -1268,6 +1269,7 @@ impl ExtensionRegistry {
             .get(*self.function_index.get(std::str::from_utf8(name).ok()?)?)
     }
 
+    #[inline]
     pub(crate) fn is_custom_function(&self, name: &[u8]) -> bool {
         if !self.has_custom_functions {
             return false;

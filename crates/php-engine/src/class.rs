@@ -434,11 +434,34 @@ pub fn reserve_class_id(name: &ZStr) -> ClassId {
     })
 }
 
+/// Roll back a reserved class id if no subsequent classes were registered.
+pub fn rollback_class_id(id: ClassId) {
+    CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() == id as usize + 1 {
+            c.pop();
+        }
+    })
+}
+
 /// Fill a reserved slot with the linked entry.
 pub fn register_class(ce: Rc<ClassEntry>) {
     CLASSES.with(|c| {
         let id = ce.id as usize;
         c.borrow_mut()[id] = ce;
+    })
+}
+
+/// Push a cached linked class entry directly at its exact `ClassId` slot.
+pub fn register_next_class(ce: Rc<ClassEntry>) -> bool {
+    CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() == ce.id as usize {
+            c.push(ce);
+            true
+        } else {
+            false
+        }
     })
 }
 
@@ -477,6 +500,7 @@ pub fn register_unlinked_pending(
     CLASSES.with(|c| c.borrow_mut()[id as usize] = ClassEntry::shared(ce));
 }
 
+#[inline]
 pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
     CLASSES.with(|c| c.borrow()[id as usize].clone())
 }

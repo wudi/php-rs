@@ -476,6 +476,12 @@ impl Vm<'_> {
         oa: &OpArrayRef,
         call: &mut Call,
     ) -> Option<Option<Zval>> {
+        {
+            let jit = oa.jit.borrow();
+            if jit.vm_id == self.jit_vm_id && matches!(jit.func, FuncJitState::Unsupported) {
+                return None;
+            }
+        }
         if call.is_ctor
             || call.closure.is_some()
             || call.named.is_some()

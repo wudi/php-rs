@@ -354,12 +354,15 @@ impl Vm<'_> {
         // These flags are set when this frame is installed. A stack change
         // exits this dispatch loop before continuing another frame.
         let is_main = self.frames[fi].flags & fflags::MAIN != 0;
-        #[cfg(feature = "jit")]
-        let is_attached = self.frames[fi].flags & fflags::ATTACHED != 0;
         #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
         let can_optimize = self.can_skip_dispatch_for_coverage();
         #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
         let can_optimize = true;
+        #[cfg(feature = "jit")]
+        let can_jit_loop = can_optimize
+            && self.jit_enabled
+            && (self.frames[fi].flags & fflags::ATTACHED == 0)
+            && (!self.fpm_fast_cache || oa.has_integer_loops);
         // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
         // down a local keeps the per-op cost to one predictable branch
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
@@ -368,16 +371,7 @@ impl Vm<'_> {
             let op = &ops[ip];
             #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
             self.coverage_opcode(oa, op);
-            // Usually the current location is just this op array and the
-            // previous ip. Save only exceptional overrides before dispatch;
-            // materialize the filename/line on the rare OOM path. Walking the
-            // frame stack and cloning a filename on every opcode is needless.
-            let mut location_override =
-                if self.const_expr_loc.is_some() || (is_main && self.main_finished) {
-                    Some(self.current_location())
-                } else {
-                    None
-                };
+            let has_loc_override = self.const_expr_loc.is_some() || (is_main && self.main_finished);
             self.frames[fi].ip = ip as u32 + 1;
             // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
             // call is the next safepoint for an OOM queued by an earlier op
@@ -386,7 +380,7 @@ impl Vm<'_> {
                 op,
                 ip,
                 timeout_countdown,
-                can_fuse: can_optimize && location_override.is_none(),
+                can_fuse: can_optimize && !has_loc_override,
             };
             self.dispatch(fi, &mut cursor);
             let DispatchCursor {
@@ -403,6 +397,11 @@ impl Vm<'_> {
             if (pending_heap_work | self.exception.is_some() | self.exiting | self.bailout)
                 || crate::builtins::pcntl::interrupt_requested()
             {
+                let mut location_override = if has_loc_override {
+                    Some(self.current_location())
+                } else {
+                    None
+                };
                 match self.service_opcode_events(depth, oa, ip, &mut location_override) {
                     OpcodeContinuation::RunTail => {}
                     OpcodeContinuation::NextCatch => continue,
@@ -431,7 +430,7 @@ impl Vm<'_> {
             } else {
                 // Tier-1 Cranelift OSR on taken loop back-edges.
                 #[cfg(feature = "jit")]
-                if can_optimize && self.jit_enabled && (target_ip as usize) <= ip && !is_attached {
+                if can_jit_loop && (target_ip as usize) <= ip {
                     let target_ip = target_ip as usize;
                     if self.try_jit_loop(fi, oa, target_ip, ip) {
                         if self.exception.is_some()
@@ -1093,16 +1092,44 @@ impl Vm<'_> {
                 }
                 // A strict comparison needs only the bytes of plain CVs and
                 // literals. Temporary operands still use rd() to consume them.
-                if matches!(op.code, IsIdentical | IsNotIdentical)
-                    && let (Some(x), Some(y)) = (
+                if matches!(op.code, IsIdentical | IsNotIdentical) {
+                    if let (Some(x), Some(y)) = (
                         self.borrowed_string(fi, op.op1),
                         self.borrowed_string(fi, op.op2),
-                    )
-                {
-                    let same = x == y;
-                    self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
-                    fuse(self);
-                    return;
+                    ) {
+                        let same = x == y;
+                        self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                        fuse(self);
+                        return;
+                    }
+                    // Borrowed null/bool strict comparison on plain CVs & literals
+                    // (avoids cloning/dropping ZObj/ZArray/ZStr for `$x === null`).
+                    let borrow_plain = |operand: Operand| -> Option<&Zval> {
+                        match operand {
+                            Operand::Const(i) => {
+                                Some(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
+                            }
+                            Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
+                                Zval::Undef | Zval::Ref(_) => None,
+                                v => Some(v),
+                            },
+                            _ => None,
+                        }
+                    };
+                    if let (Some(a), Some(b)) = (borrow_plain(op.op1), borrow_plain(op.op2)) {
+                        let same = match (a, b) {
+                            (Zval::Null, Zval::Null) => Some(true),
+                            (Zval::Null, _) | (_, Zval::Null) => Some(false),
+                            (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
+                            (Zval::Bool(_), _) | (_, Zval::Bool(_)) => Some(false),
+                            _ => None,
+                        };
+                        if let Some(same) = same {
+                            self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                            fuse(self);
+                            return;
+                        }
+                    }
                 }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
@@ -1140,13 +1167,47 @@ impl Vm<'_> {
                 self.set(fi, op.result, r);
             }
             BoolNot => {
-                let a = self.rd(fi, op.op1);
-                let r = !self.is_true(&a);
+                let r = match op.op1 {
+                    Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
+                        Zval::Bool(b) => Some(!*b),
+                        Zval::Null => Some(true),
+                        Zval::Long(l) => Some(*l == 0),
+                        Zval::Str(s) => Some(s.is_empty() || s.as_bytes() == b"0"),
+                        Zval::Arr(a) => Some(a.is_empty()),
+                        Zval::Obj(o) if !o.ce().has_internal_handlers => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let r = match r {
+                    Some(v) => v,
+                    None => {
+                        let a = self.rd(fi, op.op1);
+                        !self.is_true(&a)
+                    }
+                };
                 self.set(fi, op.result, Zval::Bool(r));
             }
             Bool => {
-                let a = self.rd(fi, op.op1);
-                let r = self.is_true(&a);
+                let r = match op.op1 {
+                    Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
+                        Zval::Bool(b) => Some(*b),
+                        Zval::Null => Some(false),
+                        Zval::Long(l) => Some(*l != 0),
+                        Zval::Str(s) => Some(!s.is_empty() && s.as_bytes() != b"0"),
+                        Zval::Arr(a) => Some(!a.is_empty()),
+                        Zval::Obj(o) if !o.ce().has_internal_handlers => Some(true),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let r = match r {
+                    Some(v) => v,
+                    None => {
+                        let a = self.rd(fi, op.op1);
+                        self.is_true(&a)
+                    }
+                };
                 self.set(fi, op.result, Zval::Bool(r));
             }
             Cast => {
@@ -1190,7 +1251,7 @@ impl Vm<'_> {
                             return;
                         }
                         let slot = &mut self.frames[fi].slots[i as usize];
-                        drop(std::mem::replace(slot, v.unref()));
+                        drop(std::mem::replace(slot, v));
                         return;
                     }
                 }
@@ -1298,12 +1359,22 @@ impl Vm<'_> {
             Jmp => self.frames[fi].ip = op.jmp,
             JmpZ | JmpNz => {
                 let nz = op.code == JmpNz;
-                // `JMPNZ` on a TMP is the loop back-edge; a bool/long needs no
-                // `is_true` (NaN warning) call and no Zval clone.
+                // Borrowed truthiness fast path for TMP and CV slots (avoids
+                // cloning/dropping ZStr/ZArray/ZObj just to test a branch).
                 let taken = match op.op1 {
                     Operand::Tmp(i) => match &self.frames[fi].slots[i as usize] {
                         Zval::Bool(b) => Some(*b == nz),
                         Zval::Long(l) => Some((*l != 0) == nz),
+                        Zval::Null => Some(!nz),
+                        _ => None,
+                    },
+                    Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
+                        Zval::Bool(b) => Some(*b == nz),
+                        Zval::Null => Some(!nz),
+                        Zval::Long(l) => Some((*l != 0) == nz),
+                        Zval::Str(s) => Some((!s.is_empty() && s.as_bytes() != b"0") == nz),
+                        Zval::Arr(a) => Some((!a.is_empty()) == nz),
+                        Zval::Obj(o) if !o.ce().has_internal_handlers => Some(nz),
                         _ => None,
                     },
                     _ => None,
@@ -1846,7 +1917,7 @@ impl Vm<'_> {
             DeclareClass => {
                 let oa = self.frames[fi].oa.clone().unwrap();
                 let decl = oa.classes[op.ext as usize].clone();
-                self.declare_class(&decl, false);
+                self.declare_class_ref(&decl, false);
             }
             DeclareAnonClass => {
                 let oa = self.frames[fi].oa.clone().unwrap();

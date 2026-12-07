@@ -212,6 +212,7 @@ pub struct CaseDecl {
 }
 
 /// Result of compiling a file.
+#[derive(Clone)]
 pub struct CompiledFile {
     pub main: OpArrayRef,
     /// top-level functions declared before execution (early binding)

@@ -10,14 +10,15 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use php_ast::retained::{Footprint, Measure, retained_bytes};
 use serde::{Deserialize, Serialize};
 
-use crate::compile::{CResult, CompileEnv, CompiledFile, template::Template};
-use crate::func::{Func, FuncRef, acc};
-use crate::opcode::{OpArray, Opcode, Operand};
+use crate::compile::{CResult, ClassDeclRef, CompileEnv, CompiledFile, template::Template};
+use crate::func::{Func, FuncBody, FuncRef, acc};
+use crate::opcode::{OpArray, OpArrayRef, Opcode, Operand};
 use crate::types::{TypeClass, TypeDecl};
 use crate::zval::{ZStr, Zval};
 
@@ -562,38 +563,45 @@ impl Measure for Entry {
 struct Cached {
     entry: Arc<Entry>,
     bytes: usize,
-    used: u64,
+    used: AtomicU64,
 }
 
 #[derive(Default)]
 struct Cache {
-    entries: HashMap<Vec<u8>, Cached>,
+    entries: crate::array::FastHashMap<Vec<u8>, Cached>,
     bytes: usize,
-    clock: u64,
 }
 
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2048;
-static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+static CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
+static WORKER_GEN: AtomicU64 = AtomicU64::new(0);
+static CACHE: LazyLock<RwLock<Cache>> = LazyLock::new(|| RwLock::new(Cache::default()));
+
+pub(crate) fn worker_epoch() -> u64 {
+    WORKER_GEN.load(Ordering::Acquire)
+}
 
 /// Drop all memoized compiled file templates (used on hot reload).
 pub(crate) fn clear() {
     let _arena = crate::mem::pause();
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    WORKER_GEN.fetch_add(1, Ordering::Release);
+    let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
     cache.entries.clear();
     cache.bytes = 0;
 }
 
 fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {
     let _arena = crate::mem::pause();
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.clock = cache.clock.saturating_add(1);
-    let clock = cache.clock;
-    let entry = cache.entries.get_mut(filename)?;
+    let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let entry = cache.entries.get(filename)?;
     if entry.entry.short_tags != short_tags || entry.entry.source != src {
         return None;
     }
-    entry.used = clock;
+    let clock = CACHE_CLOCK
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    entry.used.store(clock, Ordering::Relaxed);
     Some(entry.entry.clone())
 }
 
@@ -603,7 +611,7 @@ fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
         return;
     }
     let _arena = crate::mem::pause();
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = cache.entries.remove(filename) {
         cache.bytes -= old.bytes;
     }
@@ -611,17 +619,573 @@ fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
         let key = cache
             .entries
             .iter()
-            .min_by_key(|(_, e)| e.used)
+            .min_by_key(|(_, e)| e.used.load(Ordering::Relaxed))
             .map(|(k, _)| k.clone())
             .unwrap();
         cache.bytes -= cache.entries.remove(&key).unwrap().bytes;
     }
-    cache.clock = cache.clock.saturating_add(1);
-    let used = cache.clock;
+    let used = CACHE_CLOCK
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
     cache.bytes += bytes;
-    cache
-        .entries
-        .insert(filename.to_vec(), Cached { entry, bytes, used });
+    cache.entries.insert(
+        filename.to_vec(),
+        Cached {
+            entry,
+            bytes,
+            used: AtomicU64::new(used),
+        },
+    );
+}
+
+/// Stat fingerprint for fast FPM compiled-file validation without reading file contents.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct StatKey {
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub len: u64,
+    pub ino: u64,
+}
+
+impl StatKey {
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(md: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !md.is_file() {
+            return None;
+        }
+        Some(Self {
+            mtime_sec: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime_sec: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+            len: md.len(),
+            ino: md.ino(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn from_metadata(_md: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+const WORKER_REVALIDATE_FREQ: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct WorkerEntry {
+    stat: StatKey,
+    checked_at: std::time::Instant,
+    short_tags: bool,
+    relax_missing_class: bool,
+    reads: Vec<Read>,
+    bindings: Vec<(Vec<u8>, Vec<u8>)>,
+    globals: Vec<Vec<u8>>,
+    exec_mode: ExecMode,
+    file: CompiledFile,
+    op_arrays: Vec<OpArrayRef>,
+    funcs_with_statics: Vec<FuncRef>,
+    dirty: bool,
+}
+
+struct LinkedClassEntry {
+    _decl: ClassDeclRef,
+    ce: std::rc::Rc<crate::class::ClassEntry>,
+    parent_ptr: Option<*const crate::class::ClassEntry>,
+    direct_ifaces: Vec<*const crate::class::ClassEntry>,
+    traits: Vec<*const crate::class::ClassEntry>,
+    funcs_with_statics: Vec<FuncRef>,
+    dirty: bool,
+}
+
+struct BuiltinClassEntry {
+    ce: std::rc::Rc<crate::class::ClassEntry>,
+    parent_lc: Option<Vec<u8>>,
+    iface_lcs: Vec<Vec<u8>>,
+    dirty: bool,
+}
+
+#[derive(Default)]
+struct WorkerCache {
+    epoch: u64,
+    entries: crate::array::FastHashMap<Vec<u8>, WorkerEntry>,
+    dirty_keys: Vec<Vec<u8>>,
+    linked_classes: crate::array::FastHashMap<*const crate::compile::ClassDecl, LinkedClassEntry>,
+    dirty_classes: Vec<*const crate::compile::ClassDecl>,
+    builtin_classes: crate::array::FastHashMap<Vec<u8>, BuiltinClassEntry>,
+    dirty_builtins: Vec<Vec<u8>>,
+}
+
+thread_local! {
+    static WORKER_CACHE: RefCell<WorkerCache> = RefCell::new(WorkerCache::default());
+}
+
+fn collect_op_array_handles(
+    oa: &OpArrayRef,
+    op_arrays: &mut Vec<OpArrayRef>,
+    funcs_with_statics: &mut Vec<FuncRef>,
+) {
+    op_arrays.push(oa.clone());
+    for f in &oa.funcs {
+        collect_func_handles(f, op_arrays, funcs_with_statics);
+    }
+    for c in &oa.classes {
+        collect_class_handles(c, op_arrays, funcs_with_statics);
+    }
+}
+
+fn collect_func_handles(
+    f: &FuncRef,
+    op_arrays: &mut Vec<OpArrayRef>,
+    funcs_with_statics: &mut Vec<FuncRef>,
+) {
+    if let FuncBody::User(oa) = &f.body {
+        if !oa.statics.is_empty() {
+            funcs_with_statics.push(f.clone());
+        }
+        collect_op_array_handles(oa, op_arrays, funcs_with_statics);
+    }
+}
+
+fn collect_class_handles(
+    c: &ClassDeclRef,
+    op_arrays: &mut Vec<OpArrayRef>,
+    funcs_with_statics: &mut Vec<FuncRef>,
+) {
+    for m in &c.methods {
+        collect_func_handles(m, op_arrays, funcs_with_statics);
+    }
+    for p in &c.props {
+        for hook in p.hooks.iter().flatten() {
+            collect_func_handles(hook, op_arrays, funcs_with_statics);
+        }
+    }
+}
+
+fn collect_worker_handles(file: &CompiledFile) -> (Vec<OpArrayRef>, Vec<FuncRef>) {
+    let mut op_arrays = Vec::new();
+    let mut funcs_with_statics = Vec::new();
+    collect_op_array_handles(&file.main, &mut op_arrays, &mut funcs_with_statics);
+    for f in &file.functions {
+        collect_func_handles(f, &mut op_arrays, &mut funcs_with_statics);
+    }
+    for c in &file.classes {
+        collect_class_handles(c, &mut op_arrays, &mut funcs_with_statics);
+    }
+    (op_arrays, funcs_with_statics)
+}
+
+/// Fast thread-local lookup for FPM workers: reuses thread-local
+/// `OpArrayRef`/`FuncRef`/`ClassDeclRef` with zero file read, zero
+/// `script_encoding`, zero template thaw, and 2-second stat revalidation
+/// (matching PHP's default `opcache.revalidate_freq = 2`).
+pub(crate) fn lookup_worker_fast(
+    env: &dyn CompileEnv,
+    filename: &[u8],
+    path: &std::path::Path,
+    short_tags: bool,
+) -> Option<(CompiledFile, ExecMode)> {
+    let epoch = WORKER_GEN.load(Ordering::Acquire);
+    let now = std::time::Instant::now();
+    let result = WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+            cache.builtin_classes.clear();
+            cache.dirty_builtins.clear();
+            cache.epoch = epoch;
+            return None;
+        }
+        let entry = cache.entries.get_mut(filename)?;
+        if entry.short_tags != short_tags {
+            return None;
+        }
+        if now.duration_since(entry.checked_at) >= WORKER_REVALIDATE_FREQ {
+            let stat = std::fs::metadata(path)
+                .ok()
+                .and_then(|md| StatKey::from_metadata(&md))?;
+            if entry.stat != stat {
+                return None;
+            }
+            entry.checked_at = now;
+        }
+        if entry.dirty && !entry.funcs_with_statics.is_empty() {
+            return None;
+        }
+        let relax = entry.relax_missing_class;
+        if !entry.reads.iter().all(|read| {
+            if relax && matches!(read, Read::Class(_, false)) {
+                return true;
+            }
+            read.matches(env)
+        }) {
+            return None;
+        }
+        for (const_name, expected_bytes) in &entry.bindings {
+            match env.ct_eval_const(const_name) {
+                Some(Zval::Str(s)) if s.as_bytes() == expected_bytes.as_slice() => {}
+                _ => return None,
+            }
+        }
+        let already_dirty = entry.dirty;
+        entry.dirty = true;
+        let out = (entry.file.clone(), entry.exec_mode, entry.globals.clone());
+        if !already_dirty {
+            let _arena = crate::mem::pause();
+            cache.dirty_keys.push(filename.to_vec());
+        }
+        Some(out)
+    });
+    let (file, exec_mode, globals) = result?;
+    for name in &globals {
+        env.auto_global(name);
+    }
+    Some((file, exec_mode))
+}
+
+/// Populate the current FPM worker thread's cache from the shared `CACHE` entry.
+pub(crate) fn store_worker_from_cache(
+    env: &dyn CompileEnv,
+    filename: &[u8],
+    stat: StatKey,
+    short_tags: bool,
+    src: &[u8],
+) {
+    let Some(entry) = lookup(filename, src, short_tags) else {
+        return;
+    };
+    let Some(bound_strs) = bind_strings(&entry, env) else {
+        return;
+    };
+    let _arena = crate::mem::pause();
+    let bindings: Vec<(Vec<u8>, Vec<u8>)> = entry
+        .bindings
+        .iter()
+        .zip(&bound_strs)
+        .map(|(b, s)| (b.name.clone(), s.as_bytes().to_vec()))
+        .collect();
+    let file = entry.template.instantiate(&bound_strs);
+    let exec_mode = classify_exec_mode(&file.main);
+    let relax_missing_class = exec_mode == ExecMode::DeclOnly && !entry.template.has_hoisted();
+    let (op_arrays, funcs_with_statics) = collect_worker_handles(&file);
+    let epoch = WORKER_GEN.load(Ordering::Acquire);
+    let now = std::time::Instant::now();
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+            cache.epoch = epoch;
+        }
+        if cache.entries.len() >= MAX_ENTRIES && !cache.entries.contains_key(filename) {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+        }
+        cache.entries.insert(
+            filename.to_vec(),
+            WorkerEntry {
+                stat,
+                checked_at: now,
+                short_tags,
+                relax_missing_class,
+                reads: entry.reads.clone(),
+                bindings,
+                globals: entry.globals.clone(),
+                exec_mode,
+                file,
+                op_arrays,
+                funcs_with_statics,
+                dirty: false,
+            },
+        );
+    });
+}
+
+/// Look up a previously linked `ClassEntry` on this FPM worker thread whose
+/// declaration, `ClassId`, parent, direct interfaces, and traits all match.
+pub(crate) fn lookup_linked_class(
+    decl: &crate::compile::ClassDecl,
+    id: crate::class::ClassId,
+    parent: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+    direct_ifaces: &[std::rc::Rc<crate::class::ClassEntry>],
+    traits: &[std::rc::Rc<crate::class::ClassEntry>],
+) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
+    let key = std::ptr::from_ref(decl);
+    let parent_ptr = parent.map(std::rc::Rc::as_ptr);
+    let epoch = WORKER_GEN.load(Ordering::Acquire);
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+            cache.builtin_classes.clear();
+            cache.dirty_builtins.clear();
+            cache.epoch = epoch;
+            return None;
+        }
+        let entry = cache.linked_classes.get_mut(&key)?;
+        if entry.dirty
+            || entry.ce.id != id
+            || entry.parent_ptr != parent_ptr
+            || entry.direct_ifaces.len() != direct_ifaces.len()
+            || entry.traits.len() != traits.len()
+            || !entry
+                .direct_ifaces
+                .iter()
+                .zip(direct_ifaces)
+                .all(|(&a, b)| a == std::rc::Rc::as_ptr(b))
+            || !entry
+                .traits
+                .iter()
+                .zip(traits)
+                .all(|(&a, b)| a == std::rc::Rc::as_ptr(b))
+        {
+            return None;
+        }
+        entry.dirty = true;
+        let ce = entry.ce.clone();
+        let _arena = crate::mem::pause();
+        cache.dirty_classes.push(key);
+        Some(ce)
+    })
+}
+
+/// Save a freshly linked `ClassEntry` into this FPM worker thread's cache.
+pub(crate) fn store_linked_class(
+    decl: &ClassDeclRef,
+    ce: &std::rc::Rc<crate::class::ClassEntry>,
+    parent: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+    direct_ifaces: &[std::rc::Rc<crate::class::ClassEntry>],
+    traits: &[std::rc::Rc<crate::class::ClassEntry>],
+) {
+    let key = std::ptr::from_ref(&**decl);
+    let _arena = crate::mem::pause();
+    let mut funcs_with_statics = Vec::new();
+    for m in ce.methods.values() {
+        if let FuncBody::User(oa) = &m.body
+            && !oa.statics.is_empty()
+        {
+            funcs_with_statics.push(m.clone());
+        }
+    }
+    let epoch = WORKER_GEN.load(Ordering::Acquire);
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+            cache.epoch = epoch;
+        }
+        if cache.linked_classes.len() >= MAX_ENTRIES && !cache.linked_classes.contains_key(&key) {
+            return;
+        }
+        cache.linked_classes.insert(
+            key,
+            LinkedClassEntry {
+                _decl: decl.clone(),
+                ce: ce.clone(),
+                parent_ptr: parent.map(std::rc::Rc::as_ptr),
+                direct_ifaces: direct_ifaces.iter().map(std::rc::Rc::as_ptr).collect(),
+                traits: traits.iter().map(std::rc::Rc::as_ptr).collect(),
+                funcs_with_statics,
+                dirty: true,
+            },
+        );
+        cache.dirty_classes.push(key);
+    });
+}
+
+pub(crate) type BuiltinClassDeps = (ZStr, Option<Vec<u8>>, Vec<Vec<u8>>);
+
+/// Return the expected `ClassId`, name, parent, and interface lowercase names
+/// of a cached builtin class if its `ClassId` matches `next_id`.
+pub(crate) fn lookup_builtin_class_deps(
+    lc: &[u8],
+    next_id: crate::class::ClassId,
+) -> Option<BuiltinClassDeps> {
+    let epoch = WORKER_GEN.load(Ordering::Acquire);
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+            cache.builtin_classes.clear();
+            cache.dirty_builtins.clear();
+            cache.epoch = epoch;
+            return None;
+        }
+        let entry = cache.builtin_classes.get(lc)?;
+        if entry.dirty || entry.ce.id != next_id {
+            return None;
+        }
+        Some((
+            entry.ce.name.clone(),
+            entry.parent_lc.clone(),
+            entry.iface_lcs.clone(),
+        ))
+    })
+}
+
+/// Look up a previously linked builtin `ClassEntry` whose `ClassId`, parent,
+/// and interfaces match the current request's live entries.
+#[allow(
+    clippy::mutable_key_type,
+    reason = "ZStr hashes only its immutable byte content, not its cached hash cell"
+)]
+pub(crate) fn lookup_builtin_class(
+    lc: &[u8],
+    next_id: crate::class::ClassId,
+    parent: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+    live_classes: &crate::array::FastHashMap<ZStr, std::rc::Rc<crate::class::ClassEntry>>,
+) -> Option<std::rc::Rc<crate::class::ClassEntry>> {
+    let parent_ptr = parent.map(std::rc::Rc::as_ptr);
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let entry = cache.builtin_classes.get_mut(lc)?;
+        if entry.dirty
+            || entry.ce.id != next_id
+            || entry.ce.parent.as_ref().map(std::rc::Rc::as_ptr) != parent_ptr
+            || !entry.ce.interfaces.iter().all(|ic| {
+                live_classes
+                    .get(&ic.lcname)
+                    .is_some_and(|live| std::rc::Rc::ptr_eq(ic, live))
+            })
+        {
+            return None;
+        }
+        entry.dirty = true;
+        let ce = entry.ce.clone();
+        let _arena = crate::mem::pause();
+        cache.dirty_builtins.push(lc.to_vec());
+        Some(ce)
+    })
+}
+
+/// Save a freshly linked builtin `ClassEntry` into this FPM worker's cache.
+pub(crate) fn store_builtin_class(lc: &[u8], ce: &std::rc::Rc<crate::class::ClassEntry>) {
+    let _arena = crate::mem::pause();
+    let parent_lc = ce.parent.as_ref().map(|p| p.lcname.as_bytes().to_vec());
+    // Load interfaces in original ascending ClassId order (internal classes
+    // reverse `ce.interfaces` during inheritance, so iterating `ce.interfaces`
+    // directly would swap ClassIds on the next request).
+    let mut ifaces_by_id: Vec<(crate::class::ClassId, Vec<u8>)> = ce
+        .interfaces
+        .iter()
+        .map(|i| (i.id, i.lcname.as_bytes().to_vec()))
+        .collect();
+    ifaces_by_id.sort_by_key(|(id, _)| *id);
+    let iface_lcs: Vec<Vec<u8>> = ifaces_by_id.into_iter().map(|(_, n)| n).collect();
+    let epoch = WORKER_GEN.load(Ordering::Acquire);
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.epoch != epoch {
+            cache.entries.clear();
+            cache.dirty_keys.clear();
+            cache.linked_classes.clear();
+            cache.dirty_classes.clear();
+            cache.builtin_classes.clear();
+            cache.dirty_builtins.clear();
+            cache.epoch = epoch;
+        }
+        cache.builtin_classes.insert(
+            lc.to_vec(),
+            BuiltinClassEntry {
+                ce: ce.clone(),
+                parent_lc,
+                iface_lcs,
+                dirty: true,
+            },
+        );
+        cache.dirty_builtins.push(lc.to_vec());
+    });
+}
+
+/// Clear per-request runtime caches, linked class mutable state, and static
+/// variables on any worker-cached files/classes touched during the finished
+/// request. Called at request teardown before `object::reset_store()`.
+pub(crate) fn reset_worker_request() {
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.dirty_builtins.is_empty() {
+            let keys = std::mem::take(&mut cache.dirty_builtins);
+            for key in keys {
+                if let Some(entry) = cache.builtin_classes.get_mut(&key) {
+                    entry.dirty = false;
+                    let ce = &entry.ce;
+                    if ce.statics_ready.replace(false) {
+                        for cell in &ce.statics {
+                            *cell.borrow_mut() = Zval::Undef;
+                        }
+                    }
+                    if ce.defaults_ready.replace(false) {
+                        for slot in ce.defaults.borrow_mut().iter_mut() {
+                            *slot = Zval::Undef;
+                        }
+                    }
+                }
+            }
+        }
+        if !cache.dirty_classes.is_empty() {
+            let keys = std::mem::take(&mut cache.dirty_classes);
+            for key in keys {
+                if let Some(entry) = cache.linked_classes.get_mut(&key) {
+                    entry.dirty = false;
+                    let ce = &entry.ce;
+                    if ce.statics_ready.replace(false) {
+                        for cell in &ce.statics {
+                            *cell.borrow_mut() = Zval::Undef;
+                        }
+                    }
+                    if ce.defaults_ready.replace(false) {
+                        for slot in ce.defaults.borrow_mut().iter_mut() {
+                            *slot = Zval::Undef;
+                        }
+                    }
+                    for c in ce.consts.values() {
+                        if c.expr.is_some() {
+                            *c.value.borrow_mut() = Zval::Undef;
+                            c.evaluating.set(false);
+                        }
+                    }
+                    if ce.backed_ok.replace(false) || !ce.enum_cases.borrow().is_empty() {
+                        ce.enum_cases.borrow_mut().clear();
+                    }
+                    for f in &entry.funcs_with_statics {
+                        *f.statics.borrow_mut() = crate::value_buffer::ValueBuffer::new();
+                    }
+                }
+            }
+        }
+        if cache.dirty_keys.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut cache.dirty_keys);
+        for key in keys {
+            if let Some(entry) = cache.entries.get_mut(&key) {
+                entry.dirty = false;
+                for oa in &entry.op_arrays {
+                    oa.clear_runtime_caches();
+                }
+                for f in &entry.funcs_with_statics {
+                    *f.statics.borrow_mut() = crate::value_buffer::ValueBuffer::new();
+                }
+            }
+        }
+    });
 }
 
 /// Fast-path lookup in the shared compiled cache before parsing source into an AST.

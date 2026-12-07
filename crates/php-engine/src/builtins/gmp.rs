@@ -2282,7 +2282,7 @@ fn gmp_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn random_state<'a>(vm: &'a mut Vm<'_>) -> &'a mut RandState {
-    &mut vm.ext.gmp_rand
+    vm.ext.gmp_rand.get_or_insert_with(RandState::default)
 }
 
 fn gmp_random_seed(vm: &mut Vm, args: &mut CallArgs) -> Zval {

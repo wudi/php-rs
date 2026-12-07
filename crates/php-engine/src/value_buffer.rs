@@ -15,6 +15,7 @@ const MAX_CACHED_SLOTS: usize = 512;
 // Vec<Zval>'s first amortized push reserves four elements. Keep the same
 // capacity for the logical charge and subsequent growth.
 const FIRST_ARGUMENT_CAPACITY: usize = 4;
+const MAX_SLOTS_PER_BUCKET: usize = 16;
 thread_local! {
     // Every cached descriptor is empty: no PHP values, capacity or live lease.
     #[allow(clippy::vec_box, reason = "Cache the Box allocations for reuse by subsequent calls")]
@@ -22,8 +23,9 @@ thread_local! {
     static CACHE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     // Exact slots for small capacities, and a bounded direct-mapped cache
     // for larger ones. Each buffer is empty and has no active heap lease.
-    static SLOTS: RefCell<[Option<Box<ArgumentValues>>; EXACT_CAPACITIES + LARGE_CAPACITY_BUCKETS]> =
-        const { RefCell::new([const { None }; EXACT_CAPACITIES + LARGE_CAPACITY_BUCKETS]) };
+    #[allow(clippy::vec_box, reason = "Cache pooled ArgumentValues Box allocations across deep call stacks")]
+    static SLOTS: RefCell<[Vec<Box<ArgumentValues>>; EXACT_CAPACITIES + LARGE_CAPACITY_BUCKETS]> =
+        const { RefCell::new([const { Vec::new() }; EXACT_CAPACITIES + LARGE_CAPACITY_BUCKETS]) };
     static SLOTS_INITIALIZED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -175,9 +177,14 @@ impl ValueBuffer {
     ) {
         if self.values.is_none()
             && !crate::mem::next_is_raw()
-            && callee_slots().is_some_and(|count| count as usize <= FIRST_ARGUMENT_CAPACITY)
+            && let Some(count) = callee_slots()
         {
-            *self = acquire_slots(FIRST_ARGUMENT_CAPACITY);
+            let count = count as usize;
+            if count <= FIRST_ARGUMENT_CAPACITY {
+                *self = acquire_slots(FIRST_ARGUMENT_CAPACITY);
+            } else if crate::mem::accounting_paused() && count <= MAX_CACHED_SLOTS {
+                *self = acquire_slots(count);
+            }
         }
         self.push(value);
     }
@@ -232,19 +239,20 @@ fn slot_cache_index(capacity: usize) -> usize {
     }
 }
 
-#[inline(never)]
+#[inline]
 fn acquire_slots(capacity: usize) -> ValueBuffer {
     let initialization =
         SLOTS_INITIALIZED.with(|initialized| (!initialized.replace(true)).then(crate::mem::pause));
     let cached = SLOTS.try_with(|cache| {
         let mut cache = cache.borrow_mut();
-        let entry = &mut cache[slot_cache_index(capacity)];
-        if capacity <= EXACT_CAPACITIES
-            || entry.as_ref().is_some_and(|buf| buf.capacity() == capacity)
-        {
-            entry.take()
+        let bucket = &mut cache[slot_cache_index(capacity)];
+        if capacity <= EXACT_CAPACITIES {
+            bucket.pop()
         } else {
-            None
+            bucket
+                .iter()
+                .rposition(|buf| buf.capacity() == capacity)
+                .map(|pos| bucket.swap_remove(pos))
         }
     });
     drop(initialization);
@@ -263,8 +271,20 @@ fn acquire_slots(capacity: usize) -> ValueBuffer {
 fn release_slots(mut values: Box<ArgumentValues>) {
     values.retire_slots();
     let capacity = values.capacity();
-    let displaced =
-        SLOTS.try_with(|cache| cache.borrow_mut()[slot_cache_index(capacity)].replace(values));
+    let mut displaced = None;
+    let _ = SLOTS.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let bucket = &mut cache[slot_cache_index(capacity)];
+        if bucket.len() < MAX_SLOTS_PER_BUCKET {
+            if bucket.len() == bucket.capacity() {
+                let _metadata = crate::mem::pause();
+                bucket.reserve(4);
+            }
+            bucket.push(values);
+        } else {
+            displaced = Some(values);
+        }
+    });
     drop(displaced);
 }
 

@@ -20,6 +20,7 @@ fn uncached<T>() -> Box<OwnedVec<T>> {
     let _metadata = crate::mem::pause();
     Box::new(OwnedVec::new())
 }
+#[inline]
 fn cached<T: 'static>(
     cache: &'static LocalKey<Cache<T>>,
     initialized: &'static LocalKey<Cell<bool>>,
@@ -41,14 +42,23 @@ fn cached<T: 'static>(
         .ok()
         .flatten();
     drop(initialization);
-    descriptor.unwrap_or_else(uncached)
+    match descriptor {
+        Some(mut d) => {
+            if !crate::mem::accounting_paused() && d.capacity() != 0 {
+                *d = OwnedVec::new();
+            }
+            d
+        }
+        None => uncached(),
+    }
 }
+#[inline]
 fn recycle<T: 'static>(
     cache: &'static LocalKey<Cache<T>>,
     mut descriptor: Option<Box<OwnedVec<T>>>,
 ) {
     let values = descriptor.as_ref().unwrap();
-    assert!(values.is_empty() && values.capacity() == 0);
+    assert!(values.is_empty() && (values.capacity() == 0 || crate::mem::accounting_paused()));
     let _ = cache.try_with(|cache| {
         if let Ok(mut cache) = cache.try_borrow_mut()
             && cache.len() < CACHED_DESCRIPTORS
@@ -127,9 +137,11 @@ impl<T> FrameControlBuffer<T> {
     pub fn capacity(&self) -> usize {
         self.values.as_ref().map_or(0, |values| values.capacity())
     }
+    #[inline]
     pub fn push(&mut self, value: T) {
         self.values.get_or_insert_with(self.acquire).push(value);
     }
+    #[inline]
     pub fn pop(&mut self) -> Option<T> {
         self.values.as_mut().and_then(|values| values.pop())
     }
@@ -155,17 +167,29 @@ impl FrameControlBuffer<super::Call> {
         Self::with_policy(acquire_calls, release_calls)
     }
 }
+impl<T> FrameControlBuffer<T> {
+    #[inline(never)]
+    fn drop_non_empty(&mut self, mut descriptor: Box<OwnedVec<T>>) {
+        if crate::mem::accounting_paused() && descriptor.capacity() <= 8 {
+            descriptor.clear();
+            (self.release)(descriptor);
+            return;
+        }
+        let values = std::mem::take(descriptor.as_mut());
+        // Empty metadata is recycled only after payload cleanup, even if
+        // a child destructor unwinds. No pool borrow spans child drops.
+        let _return = Return {
+            values: Some(descriptor),
+            release: self.release,
+        };
+        drop(values);
+    }
+}
 impl<T> Drop for FrameControlBuffer<T> {
+    #[inline(always)]
     fn drop(&mut self) {
-        if let Some(mut descriptor) = self.values.take() {
-            let values = std::mem::take(descriptor.as_mut());
-            // Empty metadata is recycled only after payload cleanup, even if
-            // a child destructor unwinds. No pool borrow spans child drops.
-            let _return = Return {
-                values: Some(descriptor),
-                release: self.release,
-            };
-            drop(values);
+        if let Some(descriptor) = self.values.take() {
+            self.drop_non_empty(descriptor);
         }
     }
 }

@@ -24,7 +24,7 @@ const GUARD_UNSET: u8 = 8;
 const PROPERTY_CACHE_BLOCKED_FLAGS: u32 =
     oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
 
-#[inline]
+#[inline(always)]
 fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
     let props = o.props.borrow();
     match &props[slot] {
@@ -582,12 +582,17 @@ impl Vm<'_> {
             && let Operand::Tmp(dst) = op.result
             && matches!(
                 frame.slots[dst as usize],
-                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                Zval::Undef
+                    | Zval::Null
+                    | Zval::Bool(_)
+                    | Zval::Long(_)
+                    | Zval::Double(_)
+                    | Zval::Str(_)
             )
             && !value.is_ref()
         {
             if self.exception.is_none() {
-                self.set(fi, op.result, cached.unwrap());
+                self.frames[fi].slots[dst as usize] = cached.unwrap();
             }
             return true;
         }

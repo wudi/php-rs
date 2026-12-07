@@ -149,6 +149,7 @@ impl std::hash::Hasher for FastHasher {
 
 pub type FastIndexMap<K, V> = indexmap::IndexMap<K, V, FastBuildHasher>;
 pub type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+pub type FastHashSet<K> = std::collections::HashSet<K, FastBuildHasher>;
 
 #[inline]
 fn hash_key(k: &Key) -> u64 {
@@ -896,6 +897,7 @@ impl ArrayBody {
         self.find_str_pos_with(k, || hash_bytes(k))
     }
 
+    #[inline]
     pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
         self.find_str_pos_with(key, || key.array_hash())
     }

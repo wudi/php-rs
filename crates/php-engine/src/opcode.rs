@@ -466,8 +466,16 @@ struct ClassMemberCacheEntry {
 }
 
 #[derive(Debug, Default)]
+struct ClassMemberCacheSite {
+    e0: Cell<Option<ClassMemberCacheEntry>>,
+    e1: Cell<Option<ClassMemberCacheEntry>>,
+    e2: Cell<Option<ClassMemberCacheEntry>>,
+    e3: Cell<Option<ClassMemberCacheEntry>>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct ClassMemberCache {
-    slots: Box<[Cell<Option<ClassMemberCacheEntry>>]>,
+    slots: Box<[ClassMemberCacheSite]>,
     dirty: Cell<bool>,
 }
 
@@ -516,25 +524,67 @@ impl ClassMemberCache {
         }
         let _metadata = crate::mem::pause();
         Self {
-            slots: (0..count).map(|_| Cell::default()).collect(),
+            slots: (0..count)
+                .map(|_| ClassMemberCacheSite::default())
+                .collect(),
             dirty: Cell::new(false),
         }
     }
 
     #[inline]
     pub(crate) fn get(&self, slot: u32, class: ClassId) -> Option<usize> {
-        let (cached, index) = self.get_named(slot)?;
-        (cached == class).then_some(index)
+        let site = &self.slots[slot as usize - 1];
+        if let Some(entry) = site.e0.get() {
+            if entry.class == class {
+                return Some(entry.index);
+            }
+            if let Some(e1) = site.e1.get() {
+                if e1.class == class {
+                    return Some(e1.index);
+                }
+                if let Some(e2) = site.e2.get() {
+                    if e2.class == class {
+                        return Some(e2.index);
+                    }
+                    if let Some(e3) = site.e3.get()
+                        && e3.class == class
+                    {
+                        return Some(e3.index);
+                    }
+                }
+            }
+        }
+        None
     }
 
     #[inline]
     pub(crate) fn get_named(&self, slot: u32) -> Option<(ClassId, usize)> {
-        let entry = self.slots[slot as usize - 1].get()?;
+        let entry = self.slots[slot as usize - 1].e0.get()?;
         Some((entry.class, entry.index))
     }
 
     pub(crate) fn insert(&self, slot: u32, class: ClassId, index: usize) {
-        self.slots[slot as usize - 1].set(Some(ClassMemberCacheEntry { class, index }));
+        let site = &self.slots[slot as usize - 1];
+        let entry = ClassMemberCacheEntry { class, index };
+        let e0 = site.e0.get();
+        if let Some(prev0) = e0
+            && prev0.class != class
+        {
+            let e1 = site.e1.get();
+            if let Some(prev1) = e1
+                && prev1.class != class
+            {
+                let e2 = site.e2.get();
+                if let Some(prev2) = e2
+                    && prev2.class != class
+                {
+                    site.e3.set(Some(prev2));
+                }
+                site.e2.set(Some(prev1));
+            }
+            site.e1.set(Some(prev0));
+        }
+        site.e0.set(Some(entry));
         self.dirty.set(true);
     }
 
@@ -544,8 +594,11 @@ impl ClassMemberCache {
 
     fn clear_if_dirty(&self) {
         if self.dirty.replace(false) {
-            for slot in &self.slots {
-                slot.set(None);
+            for site in &self.slots {
+                site.e0.set(None);
+                site.e1.set(None);
+                site.e2.set(None);
+                site.e3.set(None);
             }
         }
     }

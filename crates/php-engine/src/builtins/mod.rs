@@ -442,7 +442,7 @@ pub struct ExtState {
     /// with the value it had before it
     pub ini_modified_runtime: Vec<(ZStr, ZStr)>,
     /// `GMPG(random_state)`: ext/gmp's own MT19937 stream
-    pub gmp_rand: gmp::RandState,
+    pub gmp_rand: Option<gmp::RandState>,
     /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
     /// from (php_openssl_store_errors, openssl.c:355)
     #[cfg(feature = "ext-openssl")]
@@ -583,7 +583,7 @@ impl Default for ExtState {
             session_scanner: url_scanner::Scanner::default(),
             session: session::SessionState::default(),
             ini_modified_runtime: Vec::new(),
-            gmp_rand: Default::default(),
+            gmp_rand: None,
             #[cfg(feature = "ext-openssl")]
             openssl_errors: std::collections::VecDeque::new(),
             #[cfg(feature = "ext-intl")]
@@ -618,14 +618,56 @@ pub fn register(vm: &mut Vm) -> Result<(), extensions::RegistryError> {
 /// signature. `strtr` is frameless (ext/standard/string.c:3457: the 2-arg form
 /// takes an array, the 3-arg form a string); `hash_equals` parses raw zvals
 /// ("zz") and does its own strict check (ext/hash/hash.c:1114).
+#[inline(always)]
 pub fn zpp_arg_override(
     func: &crate::func::Func,
     argno: usize,
     nargs: usize,
 ) -> Option<crate::types::TypeDecl> {
+    // runs for every argument of every builtin call: reject non-matching names
+    // in O(1) before scanning the 41 override arms.
+    let name = func.name.as_bytes();
+    if name.len() < 3 {
+        return None;
+    }
+    let b0 = name[0].to_ascii_lowercase();
+    let b1 = name[1].to_ascii_lowercase();
+    let candidate = match (b0, b1) {
+        (b'_', b'_') => name.len() == 11,              // __construct
+        (b'a', b'd') => name.len() == 3,               // add
+        (b'c', b'o') => name.len() == 5,               // count
+        (b'c', b'r') => name.len() == 14,              // createinstance
+        (b'f', b'e') => name.len() == 12,              // fetch_object
+        (b'f', b'p') => name.len() == 7,               // fputcsv
+        (b'f', b'r') => name.len() == 12,              // fromcallable
+        (b'g', b'e') => matches!(name.len(), 16 | 17), // get_parent_class / get_class_methods
+        (b'h', b'a') => name.len() == 11,              // hash_equals
+        (b'i', b'n') => matches!(name.len(), 7 | 9 | 21 | 23), // ini_set/ini_alter/intlcal_*
+        (b'm', b'y') => name.len() == 19,              // mysqli_fetch_object
+        (b'n', b'u') => name.len() == 13,              // number_format
+        (b'o', b'f') => matches!(name.len(), 9 | 11 | 12), // offsetget/set/unset/exists
+        (b'r', b'e') => name.len() == 6,               // remove
+        (b's', b'e') => name.len() == 11,              // settimezone
+        (b's', b'i') => name.len() == 6,               // sizeof
+        (b's', b'o') => name.len() >= 10,              // sodium_*
+        (b's', b't') => name.len() == 5,               // strtr
+        (b'x', b'm') => name.len() >= 23,              // xml_set_*_handler
+        _ => false,
+    };
+    if !candidate {
+        return None;
+    }
+    zpp_arg_override_slow(func, argno, nargs)
+}
+
+#[cold]
+#[inline(never)]
+fn zpp_arg_override_slow(
+    func: &crate::func::Func,
+    argno: usize,
+    nargs: usize,
+) -> Option<crate::types::TypeDecl> {
     use crate::types::{TypeDecl, mask};
-    // runs for every argument of every builtin call: compare without
-    // allocating a lowercased name
     let name = func.name.as_bytes();
     let eq = |s: &[u8]| name.eq_ignore_ascii_case(s);
     let m = match argno {
@@ -887,7 +929,21 @@ fn gmp_mpz_arg(name: &[u8], argno: usize) -> bool {
 
 /// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
 /// contains a NUL byte (ext/date's five).
+#[inline(always)]
 pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
+    if argno != 1 && argno != 2 {
+        return false;
+    }
+    let name = func.name.as_bytes();
+    if !matches!(name.len(), 4 | 8 | 9 | 11 | 13 | 14 | 16 | 22) {
+        return false;
+    }
+    zpp_path_arg_slow(func, argno)
+}
+
+#[cold]
+#[inline(never)]
+fn zpp_path_arg_slow(func: &crate::func::Func, argno: usize) -> bool {
     let name = func.name.as_bytes();
     let scoped = |lc: &[u8]| {
         func.scope
@@ -918,7 +974,18 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
 /// `mt_rand()`/`rand()` take no argument at all or otherwise exactly two
 /// (random.c:523 parses `ZEND_PARSE_PARAMETERS_START(2, 2)` after the argc==0
 /// shortcut).
+#[inline(always)]
 pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize)> {
+    let name = func.name.as_bytes();
+    if !matches!(name.len(), 4 | 7 | 11 | 27) {
+        return None;
+    }
+    zpp_arity_slow(func, nargs)
+}
+
+#[cold]
+#[inline(never)]
+fn zpp_arity_slow(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize)> {
     let name = func.name.as_bytes();
     if func.scope.is_none()
         && nargs > 0
@@ -941,11 +1008,15 @@ pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize
 
 /// Deprecations php-src raises *before* its own ZPP (`zend_error` calls placed
 /// above `ZEND_PARSE_PARAMETERS`), so the notice precedes any arity error.
+#[inline]
 pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num_args: usize) {
     if num_args <= 2 {
         return;
     }
     let name = func.name.as_bytes();
+    if !matches!(name.len(), 3 | 11) {
+        return;
+    }
     let in_class = |lc: &[u8]| {
         func.scope
             .is_some_and(|s| crate::class::class_by_id(s).lcname.as_bytes() == lc)
@@ -969,7 +1040,23 @@ pub fn zpp_unknown_default(param: &crate::func::ParamInfo) -> bool {
 
 /// `reflection_method_invoke` checks the abstract flag before its own ZPP.
 /// Preserve that order by deferring validation to the handler.
+#[inline(always)]
 pub fn zpp_skipped(func: &crate::func::Func) -> bool {
+    let name = func.name.as_bytes();
+    if name.len() < 6 {
+        return false;
+    }
+    let candidate = matches!(
+        (
+            name.len(),
+            name[0].to_ascii_lowercase(),
+            name[1].to_ascii_lowercase()
+        ),
+        (11 | 8, b'_', b'_') | (6 | 10, b'i', b'n') | (11, b'i', b'm') | (24, b's', b'e')
+    );
+    if !candidate {
+        return false;
+    }
     // DatePeriod::__construct tries three QUIET overloads, then throws its own
     // TypeError (php_date.c:5194)
     (func.name.as_bytes().eq_ignore_ascii_case(b"__construct")

@@ -123,6 +123,7 @@ impl StringHandle {
 }
 
 impl Drop for StringHandle {
+    #[inline(always)]
     fn drop(&mut self) {
         if self.allocation.is_tracked()
             && self
@@ -561,7 +562,7 @@ impl Zval {
     }
 
     /// Strip one `Ref` layer from an owned value.
-    #[inline]
+    #[inline(always)]
     pub fn unref(self) -> Zval {
         match self {
             Zval::Ref(r) => r.get(),
@@ -569,6 +570,7 @@ impl Zval {
         }
     }
 
+    #[inline(always)]
     pub fn ty(&self) -> Ty {
         match self {
             Zval::Undef => Ty::Undef,

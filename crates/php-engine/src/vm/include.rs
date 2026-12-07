@@ -203,21 +203,77 @@ fn detect_utf_encoding(src: &[u8]) -> &'static mb_tables::Info {
     mbstring::lookup(name.as_bytes()).unwrap()
 }
 
+/// Fast case-insensitive ASCII substring search.
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - n + 1;
+    let mut i = 0;
+    while i < end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi) && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Collect every `declare(encoding=...)` in the file, in source order.
 /// `zend_handle_encoding_declaration` runs per declaration in the grammar
 /// action, so each one reports its own warning before the compile stage runs.
 fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingDecl> {
-    // the second parse is only worth it when a directive is present at all
-    if !src.windows(7).any(|w| w.eq_ignore_ascii_case(b"declare")) {
+    // The second parse is only worth it when both `declare` and `encoding`
+    // appear in the source at all. Checking `encoding` first avoids lexing
+    // every `declare(strict_types=1)` file.
+    if !contains_ascii_ci(src, b"encoding") || !contains_ascii_ci(src, b"declare") {
         return Vec::new();
     }
-    // Documentation mentioning "declared" is common in large libraries.
-    // Only a real declare token can carry an encoding directive; avoid a
-    // second full parse for words in comments, strings, or inline HTML.
-    if !php_lexer::tokenize_with(src, true)
-        .iter()
-        .any(|t| t.kind == php_lexer::TokenKind::Declare)
-    {
+    // Documentation or variables mentioning "declare"/"encoding" are common in
+    // large libraries. Only a real `declare(... encoding = ...)` can carry an
+    // encoding directive; avoid a second full parse otherwise.
+    let toks = php_lexer::tokenize_with(src, short_tags);
+    let mut has_encoding_declare = false;
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].kind == php_lexer::TokenKind::Declare {
+            i += 1;
+            while i < toks.len() && toks[i].is_trivia() {
+                i += 1;
+            }
+            if toks.get(i).map(|t| t.kind) == Some(php_lexer::TokenKind::Char(b'(')) {
+                i += 1;
+                let mut depth = 1usize;
+                while i < toks.len() && depth > 0 {
+                    match toks[i].kind {
+                        php_lexer::TokenKind::Char(b'(') => depth += 1,
+                        php_lexer::TokenKind::Char(b')') => depth -= 1,
+                        _ if depth == 1 && toks[i].text(src).eq_ignore_ascii_case(b"encoding") => {
+                            has_encoding_declare = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if has_encoding_declare {
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if !has_encoding_declare {
         return Vec::new();
     }
     let Ok(prog) = php_parser::parse_with(src, true) else {
@@ -1098,7 +1154,7 @@ impl Vm<'_> {
                     }
                 }
                 for c in cf.classes {
-                    self.declare_class(&c, true);
+                    self.declare_class_ref(&c, true);
                     if self.bailout || self.exception.is_some() {
                         return Err(CompileFail::Fatal);
                     }
@@ -1126,8 +1182,13 @@ impl Vm<'_> {
         path: &[u8],
     ) -> Option<std::path::PathBuf> {
         use crate::platform::OsStrExt;
+        let fast = self.fpm_fast_cache;
         let realpath_buf = |p: &std::path::Path| -> Option<std::path::PathBuf> {
-            let bytes = crate::builtins::fs::tsrm_realpath(p.as_os_str().as_bytes())?;
+            let bytes = if fast {
+                crate::builtins::fs::tsrm_realpath_cached(p.as_os_str().as_bytes())?
+            } else {
+                crate::builtins::fs::tsrm_realpath(p.as_os_str().as_bytes())?
+            };
             Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
                 &bytes,
             )))
@@ -1339,15 +1400,12 @@ impl Vm<'_> {
                 }
             };
             // a wrapper URL names itself; only a plain path has a realpath
+            // (`resolve_include_path` already ran `tsrm_realpath` for plain paths).
             use crate::platform::OsStrExt;
             let path_bytes = path.as_os_str().as_bytes();
             let is_url = crate::builtins::streams::path_scheme(path_bytes)
                 .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
-            let canon = if is_url {
-                path.clone()
-            } else {
-                std::fs::canonicalize(&path).unwrap_or(path.clone())
-            };
+            let canon = path.clone();
             let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
             // include_once checks EG(included_files) before the opener, so a
             // file already run stays true even if basedir was tightened.
@@ -1361,6 +1419,89 @@ impl Vm<'_> {
                 && deny_include_basedir(self, kind, fname_str, &arg, path_bytes, path_bytes, fi, op)
             {
                 return;
+            }
+            // Fast FPM worker cache: validate file stat (with 2s revalidate window
+            // matching PHP's default opcache.revalidate_freq) + compile dependencies
+            // without opening, reading, scanning, or thawing the file.
+            let mut fpm_stat: Option<(crate::compiled_cache::StatKey, bool)> = None;
+            if self.fpm_fast_cache
+                && self.cache_source
+                && !is_url
+                && !self.ini_on(b"zend.multibyte")
+            {
+                let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
+                    !matches!(v.as_bytes(), b"" | b"0")
+                        && !v.as_bytes().eq_ignore_ascii_case(b"off")
+                });
+                let hit = {
+                    let env = super::Env { vm: self };
+                    let allocations = crate::mem::infallible();
+                    let res = crate::compiled_cache::lookup_worker_fast(
+                        &env,
+                        canon_z.as_bytes(),
+                        &canon,
+                        short_tags,
+                    );
+                    drop(allocations);
+                    res
+                };
+                if let Some((cf, exec_mode)) = hit {
+                    crate::resource::burn_resource_id(self);
+                    if !self.included.contains(&canon_z) {
+                        self.included.insert(canon_z.clone());
+                        self.included_order.push(canon_z.clone());
+                    }
+                    if !self.frames.is_empty() {
+                        self.create_jit_globals();
+                    }
+                    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+                    self.coverage_file(&cf, false);
+                    for f in cf.functions {
+                        self.declare_function(f);
+                        if self.bailout {
+                            return;
+                        }
+                    }
+                    for c in cf.classes {
+                        self.declare_class_ref(&c, true);
+                        if self.bailout || self.exception.is_some() {
+                            return;
+                        }
+                    }
+                    if let Some(off) = cf.main.halt_offset {
+                        self.halt_offsets.insert(canon_z.clone(), off);
+                    }
+                    let r = match exec_mode {
+                        crate::compiled_cache::ExecMode::PureHoisted => {
+                            Some(cf.main.constant_return().cloned().unwrap_or(Zval::Long(1)))
+                        }
+                        crate::compiled_cache::ExecMode::DeclOnly => {
+                            self.exec_decl_only(&cf.main);
+                            if self.exception.is_some() || self.exiting || self.bailout {
+                                None
+                            } else {
+                                Some(cf.main.constant_return().cloned().unwrap_or(Zval::Long(1)))
+                            }
+                        }
+                        crate::compiled_cache::ExecMode::NeedsFrame => {
+                            self.exec_compiled_include(fi, cf.main, false)
+                        }
+                    };
+                    match r {
+                        Some(val) => self.set(fi, op.result, val),
+                        None if self.exception.is_none() && !self.bailout => {
+                            self.set(fi, op.result, Zval::Bool(false));
+                        }
+                        None => {}
+                    }
+                    return;
+                }
+                if let Some(stat) = std::fs::metadata(&canon)
+                    .ok()
+                    .and_then(|md| crate::compiled_cache::StatKey::from_metadata(&md))
+                {
+                    fpm_stat = Some((stat, short_tags));
+                }
             }
             // plain_wrapper.c:1225: open, then reject !S_ISREG. The stream
             // ctor's isatty probe leaves ENOTTY on directories and /dev/null;
@@ -1379,6 +1520,7 @@ impl Vm<'_> {
                 include_failed_opening(self, kind, fname_str, &arg, f, l, fi, op);
                 return;
             }
+            let mut had_embedded_stub = false;
             let src = match if is_url {
                 // through the wrapper: phar:// hands back the entry. The
                 // include flags reach the wrapper, so a URL user wrapper
@@ -1394,6 +1536,9 @@ impl Vm<'_> {
                         canon_z.as_bytes(),
                         &bytes,
                     );
+                    if stub.is_some() {
+                        had_embedded_stub = true;
+                    }
                     StreamContents::Owned(stub.map(ByteBuffer::from).unwrap_or(bytes))
                 })
             } {
@@ -1427,6 +1572,28 @@ impl Vm<'_> {
             if !self.included.contains(&report) {
                 self.included.insert(report.clone());
                 self.included_order.push(report.clone());
+            }
+            if let Some((stat, short_tags)) = fpm_stat
+                && !had_embedded_stub
+                && !src.as_ref().starts_with(b"#!")
+                && encoding_decls(src.as_ref(), self.precision, short_tags).is_empty()
+            {
+                let Some(r) = self.exec_include(fi, src.as_ref(), &report, false) else {
+                    if self.exception.is_none() && !self.bailout {
+                        self.set(fi, op.result, Zval::Bool(false));
+                    }
+                    return;
+                };
+                let env = super::Env { vm: self };
+                crate::compiled_cache::store_worker_from_cache(
+                    &env,
+                    canon_z.as_bytes(),
+                    stat,
+                    short_tags,
+                    src.as_ref(),
+                );
+                self.set(fi, op.result, r);
+                return;
             }
             // expand_filepath: the reported name is the realpath of the found file
             (src, report, false)
@@ -1722,7 +1889,7 @@ impl Vm<'_> {
             match op.code {
                 Opcode::DeclareClass => {
                     let decl = oa.classes[op.ext as usize].clone();
-                    self.declare_class(&decl, false);
+                    self.declare_class_ref(&decl, false);
                 }
                 Opcode::DeclareFunction => {
                     let f = oa.funcs[op.ext as usize].clone();
@@ -1767,7 +1934,7 @@ impl Vm<'_> {
 
     /// Execute an indexed file with top-level statements in an isolated frame
     /// (without attaching/ref-wrapping the caller's local variables).
-    fn exec_isolated_file(&mut self, oa: OpArrayRef) {
+    pub(crate) fn exec_isolated_file(&mut self, oa: OpArrayRef) {
         let main = FuncRef::new(Func {
             name: ZStr::empty(),
             scope: None,
@@ -1820,6 +1987,10 @@ impl Vm<'_> {
         is_eval: bool,
     ) -> Option<Zval> {
         let oa = self.compile_source(src, fname, is_eval)?;
+        self.exec_compiled_include(fi, oa, is_eval)
+    }
+
+    fn exec_compiled_include(&mut self, fi: usize, oa: OpArrayRef, is_eval: bool) -> Option<Zval> {
         // run the included code sharing the includer's variables
         let main = FuncRef::new(Func {
             name: ZStr::empty(),

@@ -236,12 +236,16 @@ pub(crate) fn demand_string_bytes(length: usize) -> bool {
 }
 /// Lowering the limit below the live real heap fails.
 pub fn set_limit(value: usize) -> bool {
+    if value < 64 * 1024 * 1024 {
+        set_fast_fpm_accounting(false);
+    }
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.set_limit_model(value));
     with_model(|model| model.set_limit_model(value))
 }
 /// Start a fresh per-worker request heap and retire the previous owner epoch.
 pub fn reset_request() {
+    set_fast_fpm_accounting(false);
     crate::heap_allocation::reset_request();
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(Model::reset_request_model);
@@ -265,6 +269,7 @@ pub(crate) fn release_header(size: usize, raw: bool) {
     note_free_kind(size, raw, 0);
 }
 
+#[inline(always)]
 pub(crate) fn accounting_paused() -> bool {
     paused()
 }
@@ -444,6 +449,22 @@ thread_local! {
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
 }
 
+const FAST_FPM_BIT: u32 = 1 << 31;
+
+/// Enable or disable lightweight FPM accounting (skips per-object Zend heap
+/// bin simulation when `memory_limit` is large, automatically disabled if a
+/// script lowers `memory_limit` below 64 MiB).
+pub fn set_fast_fpm_accounting(enabled: bool) {
+    PAUSED.with(|depth| {
+        let cur = depth.get();
+        if enabled {
+            depth.set(cur | FAST_FPM_BIT);
+        } else {
+            depth.set(cur & !FAST_FPM_BIT);
+        }
+    });
+}
+
 /// Compiler arenas use emalloc rather than the fallible runtime helpers.
 /// Their soft OOM is deferred, but crossing the hard limit must abort.
 pub fn infallible() -> Infallible {
@@ -477,7 +498,7 @@ impl Drop for Pause {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn paused() -> bool {
     PAUSED.with(|p| p.get() != 0)
 }
