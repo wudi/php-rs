@@ -441,7 +441,7 @@ struct HelperTable {
     add_array_elem: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     fetch_list: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     fetch_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32) -> u64,
+    fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u64,
 }
 
 static HELPERS: HelperTable = HelperTable {
@@ -2310,7 +2310,13 @@ unsafe extern "C" fn helper_fast_builtin_raw(
 /// Fused pure builtin evaluator for `InitFcallByName + (Send* | PathBegin+PathObj+SendVarEx)*1..=5 + DoFcall`.
 /// Borrows property and slot arguments directly with zero `Call`/`ValueBuffer`/`Zval::clone()` overhead.
 /// Returns `0` on success, `1` on bailout (caller falls through to unfused JIT execution).
-unsafe extern "C" fn helper_fast_builtin_span(ctx: *mut JitCtx, init_ip: u32, end_ip: u32) -> u64 {
+unsafe extern "C" fn helper_fast_builtin_span(
+    ctx: *mut JitCtx,
+    init_ip: u32,
+    end_ip: u32,
+    expected_ce_id: u32,
+    packed_slots: u64,
+) -> u64 {
     unsafe {
         let c = &mut *ctx;
         let vm = &mut *c.vm;
@@ -2388,32 +2394,37 @@ unsafe extern "C" fn helper_fast_builtin_span(ctx: *mut JitCtx, init_ip: u32, en
                     if obj.flags() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
                         return 1;
                     }
-                    let Operand::Const(ci) = op_obj.op2 else {
-                        return 1;
-                    };
-                    let Zval::Str(prop_name) = &oa.literals[ci as usize] else {
-                        return 1;
-                    };
                     let ce = obj.ce();
-                    let Some(info) = ce.props.get(prop_name) else {
-                        return 1;
-                    };
-                    if info.flags & crate::func::acc::STATIC != 0 || info.hooks[0].is_some() {
-                        return 1;
-                    }
-                    if info.flags & crate::func::acc::PUBLIC == 0 {
-                        let Some(scope) = &frame.scope else {
+                    let pre_slot = ((packed_slots >> (nargs * 12)) & 0xFFF) as usize;
+                    let slot_idx = if pre_slot != 0xFFF && ce.id == expected_ce_id {
+                        pre_slot
+                    } else {
+                        let Operand::Const(ci) = op_obj.op2 else {
                             return 1;
                         };
-                        if info.flags & crate::func::acc::PRIVATE != 0 {
-                            if info.ce != scope.id {
-                                return 1;
-                            }
-                        } else if !ce.instance_of(scope) && !scope.instance_of(ce) {
+                        let Zval::Str(prop_name) = &oa.literals[ci as usize] else {
+                            return 1;
+                        };
+                        let Some(info) = ce.props.get(prop_name) else {
+                            return 1;
+                        };
+                        if info.flags & crate::func::acc::STATIC != 0 || info.hooks[0].is_some() {
                             return 1;
                         }
-                    }
-                    let slot_idx = info.slot as usize;
+                        if info.flags & crate::func::acc::PUBLIC == 0 {
+                            let Some(scope) = &frame.scope else {
+                                return 1;
+                            };
+                            if info.flags & crate::func::acc::PRIVATE != 0 {
+                                if info.ce != scope.id {
+                                    return 1;
+                                }
+                            } else if !ce.instance_of(scope) && !scope.instance_of(ce) {
+                                return 1;
+                            }
+                        }
+                        info.slot as usize
+                    };
                     {
                         let sf = obj.slot_flags.borrow();
                         if sf.get(slot_idx).copied().unwrap_or(1) != 0 {
@@ -3768,19 +3779,26 @@ pub(crate) fn compile_op_array(
                     a.cmp_w_imm(4, l.ref_tag as u32);
                     a.b_cond_local(COND_EQ, slow);
                     // All bailout checks on receiver & property have passed.
-                    // Now validate & prepare `dst` (scalar OR shared Zval::Str with strong > 1).
+                    // Now validate & prepare `dst` (scalar OR shared Str/Arr/Obj with strong > 1).
                     if tmp_recv != Some(dst) {
                         let dst_ok = a.new_local();
-                        let check_dst_str = a.new_local();
+                        let check_dst_rc = a.new_local();
+                        let dec_dst_rc = a.new_local();
                         a.ldrb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
                         a.sub_imm(5, 0, l.scalar_min as u32);
                         a.cmp_w_imm(5, (l.scalar_max - l.scalar_min) as u32);
-                        a.b_cond_local(COND_HI, check_dst_str);
+                        a.b_cond_local(COND_HI, check_dst_rc);
                         a.b_local(dst_ok);
-                        a.bind_local(check_dst_str);
+                        a.bind_local(check_dst_rc);
                         if l.inline_rc_ok {
                             a.cmp_w_imm(0, 0x0F);
-                            a.b_cond_local(COND_HI, slow);
+                            a.b_cond_local(COND_LO, dec_dst_rc);
+                            a.b_cond_local(COND_EQ, dec_dst_rc);
+                            a.cmp_w_imm(0, l.arr_tag as u32);
+                            a.b_cond_local(COND_EQ, dec_dst_rc);
+                            a.cmp_w_imm(0, l.obj_tag as u32);
+                            a.b_cond_local(COND_NE, slow);
+                            a.bind_local(dec_dst_rc);
                             a.ldr_x(5, X_SLOTS, dst as usize * 16 + 8);
                             a.ldr_x(6, 5, 0);
                             a.cmp_x_imm(6, 1);
@@ -5238,6 +5256,9 @@ pub(crate) fn compile_op_array(
                     let mut k = ip + 1;
                     let mut nargs = 0usize;
                     let mut span_ok = true;
+                    let mut packed_slots: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+                    let expected_ce_id = caller_scope.unwrap_or(0);
+                    let scope_ce = caller_scope.map(crate::class::class_by_id);
                     while k < nops && ops[k].code != Opcode::DoFcall {
                         if nargs >= 5 {
                             span_ok = false;
@@ -5267,6 +5288,21 @@ pub(crate) fn compile_op_array(
                                     && ops[k + 2].code == Opcode::SendVarEx
                                     && ops[k + 2].op1 == Operand::Path =>
                             {
+                                if ops[k].ext & 0xff == crate::opcode::path_base::THIS
+                                    && let Some(ref ce) = scope_ce
+                                    && let Operand::Const(ci) = ops[k + 1].op2
+                                    && let Zval::Str(prop_name) = &oa.literals[ci as usize]
+                                    && let Some(info) = ce.props.get(prop_name)
+                                    && info.flags & crate::func::acc::STATIC == 0
+                                    && info.hooks[0].is_none()
+                                    && (info.flags & crate::func::acc::PRIVATE == 0
+                                        || info.ce == expected_ce_id)
+                                    && info.slot < 0xFFF
+                                {
+                                    let shift = nargs * 12;
+                                    packed_slots = (packed_slots & !(0xFFFu64 << shift))
+                                        | ((info.slot as u64) << shift);
+                                }
                                 nargs += 1;
                                 k += 3;
                             }
@@ -5288,6 +5324,8 @@ pub(crate) fn compile_op_array(
                         a.mov_reg(0, X_CTX);
                         a.mov_u64(1, ip as u64);
                         a.mov_u64(2, k as u64);
+                        a.mov_u64(3, expected_ce_id as u64);
+                        a.mov_u64(4, packed_slots);
                         a.call_helper(std::mem::offset_of!(HelperTable, fast_builtin_span));
                         a.cbnz_x_local(0, slow_call);
                         a.b_op(k + 1);

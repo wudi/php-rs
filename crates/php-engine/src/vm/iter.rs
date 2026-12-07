@@ -788,11 +788,9 @@ impl Vm<'_> {
             && let FeIter::Arr { arr, pos: idx } = &mut cold.iters[pos].1
         {
             let key_unused = op.result.is_unused();
-            let p = arr.valid_pos(*idx);
-            let item = arr.entry_at(p).map(|(k, v)| {
-                *idx = p + 1;
-                let key = if key_unused { Zval::Undef } else { k.to_zval() };
-                (key, v.deref())
+            let item = arr.next_valid_entry(*idx, !key_unused).map(|(next, k, v)| {
+                *idx = next;
+                (k, v)
             });
             match item {
                 Some((k, v)) => {

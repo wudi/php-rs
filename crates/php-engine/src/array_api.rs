@@ -597,6 +597,25 @@ impl ZArray {
             .map(|entry| (entry.key, entry.value))
     }
 
+    /// Single-borrow iteration step for by-value `foreach` (`FeFetchR`).
+    #[inline]
+    pub(crate) fn next_valid_entry(
+        &self,
+        position: usize,
+        need_key: bool,
+    ) -> Option<(usize, Zval, Zval)> {
+        let body = self.body.borrow();
+        let p = body.valid_pos(position);
+        let bucket = body.data.get(p).filter(|b| !b.val.is_undef())?;
+        let key = if need_key {
+            bucket.key.to_zval()
+        } else {
+            Zval::Undef
+        };
+        let val = Zval::deref(&bucket.val);
+        Some((p + 1, key, val))
+    }
+
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (ArrayRead<'_, Key>, ArrayRead<'_>)> {
         (0..self.used()).filter_map(|position| self.entry_at(position))
     }

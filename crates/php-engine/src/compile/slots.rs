@@ -7,6 +7,7 @@ struct Temp {
     definition: Option<usize>,
     read: Option<usize>,
     dedicated: bool,
+    scalar_only: bool,
 }
 
 fn jump_target(op: &Op) -> bool {
@@ -92,10 +93,36 @@ fn produces_temporary(code: Opcode) -> bool {
     )
 }
 
+/// Opcodes whose result is always a plain scalar (`Bool`/`Long`/`Null`), never
+/// holding heap storage or invoking a destructor when overwritten or unwound.
+fn produces_scalar_temporary(code: Opcode) -> bool {
+    use Opcode::*;
+    matches!(
+        code,
+        IsIdentical
+            | IsNotIdentical
+            | IsEqual
+            | IsNotEqual
+            | IsSmaller
+            | IsSmallerOrEqual
+            | Spaceship
+            | BoolNot
+            | Bool
+            | BoolXor
+            | TypeCheck
+            | IssetIsEmptyCv
+            | IssetIsEmptyDimObj
+            | IssetIsEmptyPropObj
+            | InstanceOf
+            | Strlen
+            | Count
+    )
+}
+
 pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     let cvs = oa.vars.len() as u32;
     let temp_count = (oa.num_slots - cvs) as usize;
-    if temp_count < 24 || oa.is_generator || !oa.try_catch.is_empty() {
+    if temp_count < 8 || oa.is_generator || !oa.try_catch.is_empty() {
         return;
     }
 
@@ -134,28 +161,62 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         for (operand, value) in [op.op1, op.op2].into_iter().enumerate() {
             if let Operand::Tmp(slot) = value {
                 let temp = &mut temps[(slot - cvs) as usize];
-                temp.dedicated |= temp.read.replace(ip).is_some()
-                    || protected[ip]
-                    || !takes_operand(op.code, operand, previous);
+                let multi_read = temp.read.replace(ip).is_some();
+                if multi_read || protected[ip] {
+                    temp.dedicated = true;
+                    temp.scalar_only = false;
+                } else if !takes_operand(op.code, operand, previous) {
+                    temp.dedicated = true;
+                }
             }
         }
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
-            temp.dedicated |= temp.definition.replace(ip).is_some()
-                || protected[ip]
-                || !produces_temporary(op.code);
+            let multi_def = temp.definition.replace(ip).is_some();
+            if multi_def || protected[ip] {
+                temp.dedicated = true;
+                temp.scalar_only = false;
+            } else if produces_scalar_temporary(op.code) {
+                temp.scalar_only = true;
+            } else if !produces_temporary(op.code) {
+                temp.dedicated = true;
+            }
         }
         previous = Some(op.code);
     }
 
     let mut next = cvs;
     let mut mapping = vec![0; temp_count];
-    // Only coalesce adjacent logical slots and keep their original order.
+    // Pool of reusable scalar-only temp slots: `(slot, assigned_intervals)`.
+    // Because scalar values (`Bool`/`Long`/`Null`) have no destructors, any two
+    // non-overlapping single-block scalar temporaries can safely share a slot.
+    let mut scalar_pool: Vec<(u32, Vec<(usize, usize)>)> = Vec::new();
+    // Only coalesce adjacent logical slots and keep their original order for
+    // general (potentially heap-owning) temporaries.
     // An exception can leave a temporary live before its consuming opcode.
     // At most one owner in each group can be live, so frame drop order stays
     // the same even when no consuming opcode runs.
     let mut group: Option<(usize, usize)> = None;
     for (index, temp) in temps.into_iter().enumerate() {
+        if temp.scalar_only
+            && let (Some(start), Some(end)) = (temp.definition, temp.read)
+            && start < end
+            && blocks[start] == blocks[end]
+        {
+            if let Some((slot, intervals)) = scalar_pool
+                .iter_mut()
+                .find(|(_, ivs)| ivs.iter().all(|&(s, e)| end < s || start > e))
+            {
+                mapping[index] = *slot;
+                intervals.push((start, end));
+            } else {
+                mapping[index] = next;
+                scalar_pool.push((next, vec![(start, end)]));
+                next += 1;
+            }
+            group = None;
+            continue;
+        }
         let interval = if !temp.dedicated
             && let (Some(start), Some(end)) = (temp.definition, temp.read)
             && start < end
@@ -220,7 +281,7 @@ mod tests {
         let value = Operand::Cv(0);
         for slot in 1..41 {
             oa.ops
-                .push(op(Opcode::Strlen, value, ignored, Operand::Tmp(slot)));
+                .push(op(Opcode::Concat, value, value, Operand::Tmp(slot)));
             if slot == 20 {
                 let mut jump = op(Opcode::Jmp, ignored, ignored, ignored);
                 jump.jmp = oa.ops.len() as u32 + 1;
@@ -240,6 +301,36 @@ mod tests {
                 19 => 2,
                 _ => 3,
             };
+            assert_eq!(assign.op2, Operand::Tmp(expected));
+        }
+    }
+
+    #[test]
+    fn scalar_temporaries_reuse_slots_across_blocks() {
+        let mut oa = OpArray {
+            num_slots: 41,
+            vars: vec![crate::zval::ZStr::from("value")],
+            ..OpArray::default()
+        };
+        let ignored = Operand::Unused;
+        let value = Operand::Cv(0);
+        for slot in 1..41 {
+            oa.ops
+                .push(op(Opcode::Strlen, value, ignored, Operand::Tmp(slot)));
+            if slot == 20 {
+                let mut jump = op(Opcode::Jmp, ignored, ignored, ignored);
+                jump.jmp = oa.ops.len() as u32 + 1;
+                oa.ops.push(jump);
+            }
+            oa.ops
+                .push(op(Opcode::Assign, value, Operand::Tmp(slot), ignored));
+        }
+        oa.ops.push(op(Opcode::Echo, value, ignored, ignored));
+        reuse_temporaries(&mut oa);
+        assert_eq!(oa.num_slots, 3);
+        let mut reads = oa.ops.iter().filter(|op| op.code == Opcode::Assign);
+        for (index, assign) in reads.by_ref().enumerate() {
+            let expected = if index == 19 { 2 } else { 1 };
             assert_eq!(assign.op2, Operand::Tmp(expected));
         }
     }
