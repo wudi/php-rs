@@ -3067,11 +3067,16 @@ impl Vm<'_> {
 
     #[inline]
     pub(crate) fn pop_or_recycle_frame(&mut self, fi: usize) {
+        let used = self.frames[fi]
+            .oa
+            .as_ref()
+            .map_or(usize::MAX, |o| o.num_slots as usize);
+        self.pop_or_recycle_frame_used(fi, used);
+    }
+
+    #[inline]
+    pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
         if self.fpm_fast_cache {
-            let used = self.frames[fi]
-                .oa
-                .as_ref()
-                .map_or(usize::MAX, |o| o.num_slots as usize);
             let slots = std::mem::take(&mut self.frames[fi].slots);
             if self.call_buf_pool.len() < 32
                 && let Some(d) = self.frames[fi].calls.take_empty_descriptor()

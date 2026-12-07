@@ -4347,7 +4347,7 @@ impl Vm<'_> {
         }
     }
 
-    fn lexical_class_constant(&self, fi: usize, op: &Op) -> Option<Zval> {
+    pub(crate) fn lexical_class_constant(&self, fi: usize, op: &Op) -> Option<Zval> {
         let frame = &self.frames[fi];
         let scope = frame.scope.as_deref();
         let class = match op.ext & 0xff {
