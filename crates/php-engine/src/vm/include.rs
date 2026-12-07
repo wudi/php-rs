@@ -2093,7 +2093,7 @@ impl Vm<'_> {
             if slot.is_some() {
                 continue;
             }
-            let Some(sym) = self.frames[owner].sym.as_mut() else {
+            let Some(sym) = self.frames[owner].sym_mut() else {
                 continue;
             };
             let undef = sym
@@ -2194,7 +2194,7 @@ impl Vm<'_> {
         self.execute(base);
         // the snippet frame is gone; its variables must not stay references
         // in the shell scope (Zend's symbol table holds plain values)
-        if let Some(sym) = self.frames[0].sym.as_mut() {
+        if let Some(sym) = self.frames[0].sym_mut() {
             for position in 0..sym.used() {
                 let old = sym.update_entry_at(position, |_, v| {
                     if let Zval::Ref(r) = v

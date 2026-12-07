@@ -296,7 +296,7 @@ pub fn make_lazy(
         target.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
         return Some(target);
     }
-    target.set_flag(oflags::LAZY_UNINIT);
+    target.set_flag(oflags::LAZY_UNINIT | oflags::HAD_LAZY);
     if is_proxy {
         target.set_flag(oflags::LAZY_PROXY);
     }
@@ -517,7 +517,7 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     o.clear_flag(oflags::LAZY_UNINIT);
     // snapshot declared properties; initialize lazy ones to their defaults
     let snapshot: Vec<Zval> = o.props.borrow().clone();
-    let sflags_snapshot: Vec<u8> = o.slot_flags.borrow().clone();
+    let sflags_snapshot = o.slot_flags.borrow().clone();
     let dyn_snapshot = o.dyn_props.borrow().clone();
     let defaults = ce.defaults.borrow().clone();
     {
@@ -732,7 +732,7 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
             instance: Some(new_real),
         })),
     );
-    new_proxy.set_flag(oflags::LAZY_PROXY);
+    new_proxy.set_flag(oflags::LAZY_PROXY | oflags::HAD_LAZY);
     new_proxy.clear_flag(oflags::LAZY_UNINIT);
     Some(new_proxy)
 }

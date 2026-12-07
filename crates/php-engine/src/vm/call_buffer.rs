@@ -138,6 +138,23 @@ impl<T> FrameControlBuffer<T> {
         self.values.as_ref().map_or(0, |values| values.capacity())
     }
     #[inline]
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.values.is_some()
+    }
+    #[inline]
+    pub(crate) fn take_empty_descriptor(&mut self) -> Option<Box<OwnedVec<T>>> {
+        if self.values.as_ref().is_some_and(|v| v.is_empty()) {
+            self.values.take()
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub(crate) fn set_descriptor(&mut self, descriptor: Box<OwnedVec<T>>) {
+        debug_assert!(self.values.is_none());
+        self.values = Some(descriptor);
+    }
+    #[inline]
     pub fn push(&mut self, value: T) {
         self.values.get_or_insert_with(self.acquire).push(value);
     }

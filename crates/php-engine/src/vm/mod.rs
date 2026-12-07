@@ -184,6 +184,33 @@ fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::
     }
 }
 
+/// Cold, rarely populated per-frame state moved out of `Frame` so hot user
+/// frames stay compact (~152 bytes instead of 304 bytes).
+#[derive(Clone, Default)]
+pub struct FrameCold {
+    pub path: Path,
+    /// variables not in CVs (dynamic `$$x`, extract())
+    pub sym: Option<BoxArray>,
+    /// `sym` bucket count after the main frame's autoglobals exist and before
+    /// its compiled variables. `get_defined_vars` emits that prefix, then the
+    /// CVs, then symbols created later (`$GLOBALS` insertion order).
+    pub sym_before_cvs: usize,
+    pub generator: Option<crate::object::WeakZObj>,
+    /// foreach iterators by TMP slot
+    pub iters: call_buffer::FrameControlBuffer<(u32, iter::FeIter)>,
+    pub named_extra: Option<BoxArray>,
+    /// `$this` of a constructor frame: if the ctor throws, Zend calls
+    /// `zend_object_store_ctor_failed` so the destructor is skipped.
+    pub ctor_this: Option<ZObj>,
+    /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
+    /// backtrace continues with (ReflectionGenerator splices a saved stack in
+    /// after the current generator's frame).
+    pub prev: Option<frame_owner::OwnedFrame>,
+    /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
+    /// like Zend's ZEND_LIVE_SILENCE live ranges
+    pub silence: call_buffer::FrameControlBuffer<(u32, i64)>,
+}
+
 /// A cloned frame is a backtrace snapshot (fiber/reflection), never resumed:
 /// its foreach iterators keep the objects but drop their store handles.
 #[derive(Clone)]
@@ -204,30 +231,10 @@ pub struct Frame {
     pub num_args: u32,
     pub ret_op: Operand,
     pub flags: u32,
-    pub path: Path,
-    /// variables not in CVs (dynamic `$$x`, extract())
-    pub sym: Option<BoxArray>,
-    /// `sym` bucket count after the main frame's autoglobals exist and before
-    /// its compiled variables. `get_defined_vars` emits that prefix, then the
-    /// CVs, then symbols created later (`$GLOBALS` insertion order).
-    sym_before_cvs: usize,
     pub closure: Option<ZObj>,
-    pub generator: Option<crate::object::WeakZObj>,
-    /// foreach iterators by TMP slot
-    pub iters: call_buffer::FrameControlBuffer<(u32, iter::FeIter)>,
-    pub named_extra: Option<BoxArray>,
     /// line of the op that called into this frame (for internal frames)
     pub call_line: u32,
-    /// `$this` of a constructor frame: if the ctor throws, Zend calls
-    /// `zend_object_store_ctor_failed` so the destructor is skipped.
-    pub ctor_this: Option<ZObj>,
-    /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
-    /// backtrace continues with (ReflectionGenerator splices a saved stack in
-    /// after the current generator's frame).
-    pub prev: Option<frame_owner::OwnedFrame>,
-    /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
-    /// like Zend's ZEND_LIVE_SILENCE live ranges
-    pub silence: call_buffer::FrameControlBuffer<(u32, i64)>,
+    pub cold: Option<Box<FrameCold>>,
 }
 
 impl Frame {
@@ -254,7 +261,7 @@ impl Frame {
         slots: crate::value_buffer::ValueBuffer,
         scope: Option<Rc<ClassEntry>>,
     ) -> Frame {
-        debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
+        debug_assert!(slots.len() >= oa.as_ref().map_or(0, |o| o.num_slots as usize));
         Frame {
             func,
             oa,
@@ -264,22 +271,66 @@ impl Frame {
             scope,
             called_scope: None,
             calls: call_buffer::CallBuffer::pooled(),
-            silence: call_buffer::FrameControlBuffer::new(),
             args: Arguments::new(),
             num_args: 0,
             ret_op: Operand::Unused,
             flags: 0,
-            path: Path::default(),
-            sym: None,
-            sym_before_cvs: 0,
             closure: None,
-            generator: None,
-            prev: None,
-            iters: call_buffer::FrameControlBuffer::new(),
-            named_extra: None,
             call_line: 0,
-            ctor_this: None,
+            cold: None,
         }
+    }
+
+    #[inline]
+    pub fn cold_mut(&mut self) -> &mut FrameCold {
+        self.cold
+            .get_or_insert_with(|| Box::new(FrameCold::default()))
+    }
+
+    #[inline]
+    pub fn take_path(&mut self) -> Path {
+        match &mut self.cold {
+            Some(c) => std::mem::take(&mut c.path),
+            None => Path::default(),
+        }
+    }
+
+    #[inline]
+    pub fn sym(&self) -> Option<&BoxArray> {
+        self.cold.as_deref().and_then(|c| c.sym.as_ref())
+    }
+
+    #[inline]
+    pub fn sym_mut(&mut self) -> Option<&mut BoxArray> {
+        self.cold.as_deref_mut().and_then(|c| c.sym.as_mut())
+    }
+
+    #[inline]
+    pub fn iters(&self) -> &[(u32, iter::FeIter)] {
+        match self.cold.as_deref() {
+            Some(c) => &c.iters,
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn named_extra(&self) -> Option<&BoxArray> {
+        self.cold.as_deref().and_then(|c| c.named_extra.as_ref())
+    }
+
+    #[inline]
+    pub fn ctor_this(&self) -> Option<&ZObj> {
+        self.cold.as_deref().and_then(|c| c.ctor_this.as_ref())
+    }
+
+    #[inline]
+    pub fn generator(&self) -> Option<&crate::object::WeakZObj> {
+        self.cold.as_deref().and_then(|c| c.generator.as_ref())
+    }
+
+    #[inline]
+    pub fn prev(&self) -> Option<&frame_owner::OwnedFrame> {
+        self.cold.as_deref().and_then(|c| c.prev.as_ref())
     }
 
     pub fn is_user(&self) -> bool {
@@ -551,8 +602,25 @@ pub struct VmState {
     /// Host opt-in to bounded, process-wide, request-independent AST reuse.
     pub cache_source: bool,
     pub fpm_fast_cache: bool,
-    /// Recycled `ValueBuffer`s for FPM fast mode (24B per buffer, avoids TLS `SLOTS` and 300B `Frame` moves).
+    /// Recycled `ValueBuffer`s for FPM fast mode (24B per buffer, avoids TLS `SLOTS` and `Frame` moves).
     pub(crate) slot_pool: [Vec<crate::value_buffer::ValueBuffer>; 4],
+    /// Recycled `Box<FrameCold>` allocations for FPM fast mode (preserves the
+    /// heap `Box` allocation across frames so `Frame.cold` avoids re-boxing).
+    #[allow(clippy::vec_box)]
+    pub(crate) cold_frame_pool: Vec<Box<FrameCold>>,
+    /// Recycled `Arguments` storages for zero-alloc builtin calls in FPM fast mode.
+    pub(crate) args_pool: Vec<crate::args::Arguments>,
+    /// Recycled `FrameControlBuffer<Call>` descriptors for FPM fast mode (preserves
+    /// the heap `Box` descriptor to avoid TLS `DESCRIPTORS` and re-boxing).
+    #[allow(clippy::vec_box)]
+    pub(crate) call_buf_pool: Vec<Box<crate::owned_vec::OwnedVec<Call>>>,
+    /// Cached `Closure` class entry to avoid HashMap lookup on every closure creation.
+    pub(crate) closure_ce_cache: Option<Rc<ClassEntry>>,
+    /// Flat pre-allocated `Zval` register stack for ARM64 FastJit direct calls.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) fast_stack: Vec<Zval>,
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) fast_stack_wm: usize,
     /// the SAPI keeps `header()` lines (cli-server) instead of dropping them
     pub sapi_header_keep: bool,
     /// `header()` used `SAPI_HEADER_REPLACE` (the default) rather than `$replace = false`
@@ -1093,6 +1161,14 @@ impl Vm<'_> {
             cache_source: false,
             fpm_fast_cache: false,
             slot_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            cold_frame_pool: Vec::new(),
+            args_pool: Vec::new(),
+            call_buf_pool: Vec::new(),
+            closure_ce_cache: None,
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            fast_stack: Vec::new(),
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            fast_stack_wm: 0,
             sapi_header_keep: false,
             sapi_header_replace: true,
             server_request: None,
@@ -1857,7 +1933,7 @@ impl Vm<'_> {
             let v = &f.slots[i as usize];
             return (!v.is_undef()).then(|| read(v));
         }
-        f.sym.as_ref().and_then(|s| s.query_str(name, read))
+        f.sym().and_then(|s| s.query_str(name, read))
     }
 
     /// A short variable update, creating the symbol if needed. The closure
@@ -1873,7 +1949,10 @@ impl Vm<'_> {
         if let Some(i) = slot {
             return update(&mut f.slots[i as usize]);
         }
-        let sym = f.sym.get_or_insert_with(|| BoxArray::new(ZArray::new()));
+        let sym = f
+            .cold_mut()
+            .sym
+            .get_or_insert_with(|| BoxArray::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
         let (p, _) = sym.lookup_or_insert(k, Zval::Undef);
         sym.update_at(p, update)
@@ -1893,7 +1972,7 @@ impl Vm<'_> {
             f.slots[i as usize] = Zval::Undef;
             return;
         }
-        if let Some(s) = &mut f.sym {
+        if let Some(s) = f.sym_mut() {
             s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
         }
     }
@@ -1912,8 +1991,11 @@ impl Vm<'_> {
         // Zend's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.
-        let (early, late) = match &f.sym {
-            Some(s) => s.split_at_bucket(f.sym_before_cvs),
+        let (early, late) = match f.cold.as_deref() {
+            Some(c) => match &c.sym {
+                Some(s) => s.split_at_bucket(c.sym_before_cvs),
+                None => (Vec::new(), Vec::new()),
+            },
             None => (Vec::new(), Vec::new()),
         };
         let mut seen = Vec::new();
@@ -2702,10 +2784,12 @@ impl Vm<'_> {
         let n = self
             .frames
             .last()
-            .and_then(|f| f.sym.as_ref().map(|s| s.used()))
+            .and_then(|f| f.sym().map(|s| s.used()))
             .unwrap_or(0);
-        if let Some(f) = self.frames.last_mut() {
-            f.sym_before_cvs = n;
+        if let Some(f) = self.frames.last_mut()
+            && n > 0
+        {
+            f.cold_mut().sym_before_cvs = n;
         }
     }
 
@@ -3417,14 +3501,13 @@ impl Vm<'_> {
             loop {
                 let mut changed = false;
                 // dynamic symbols
-                let keys: ArraySnapshot<crate::array::Key> = match &self.frames[0].sym {
+                let keys: ArraySnapshot<crate::array::Key> = match self.frames[0].sym() {
                     Some(sym) => sym.map_entries_owned(|k, _| k.clone()),
                     None => ArraySnapshot::default(),
                 };
                 for k in keys.into_iter().rev() {
                     let sole = self.frames[0]
-                        .sym
-                        .as_ref()
+                        .sym()
                         .and_then(|s| {
                             s.query(
                                 &k,
@@ -3433,7 +3516,7 @@ impl Vm<'_> {
                         })
                         .unwrap_or(false);
                     if sole {
-                        let removed = self.frames[0].sym.as_mut().and_then(|s| s.remove(&k));
+                        let removed = self.frames[0].sym_mut().and_then(|s| s.remove(&k));
                         drop(removed);
                         changed = true;
                         self.run_dtors();
@@ -3863,7 +3946,7 @@ mod buffer_layout_tests {
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(size_of::<super::Call>(), 88);
-            assert_eq!(size_of::<super::Frame>(), 304);
+            assert_eq!(size_of::<super::Frame>(), 152);
             assert_eq!(align_of::<super::Call>(), 8);
             assert_eq!(align_of::<super::Frame>(), 8);
         }

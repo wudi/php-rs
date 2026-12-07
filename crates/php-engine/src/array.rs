@@ -899,7 +899,23 @@ impl ArrayBody {
 
     #[inline]
     pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
-        self.find_str_pos_with(key, || key.array_hash())
+        if self.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        let kb = key.as_bytes();
+        if self.has_duplicate_keys {
+            return self.data.iter().rposition(|b| {
+                !b.val.is_undef()
+                    && matches!(&*b.key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb)
+            });
+        }
+        let ix = self.index.as_ref()?;
+        let data = &self.data;
+        ix.find(
+            key.array_hash(),
+            |&p| matches!(&*data[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb),
+        )
+        .map(|&p| p as usize)
     }
 
     #[inline]

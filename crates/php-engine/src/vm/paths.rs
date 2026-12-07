@@ -280,6 +280,7 @@ impl Vm<'_> {
             Some(index) => Slot::frame(self, owner, index as usize),
             None => {
                 let symbols = self.frames[owner]
+                    .cold_mut()
                     .sym
                     .get_or_insert_with(|| BoxArray::new(ZArray::new()));
                 let (position, _) =
@@ -297,7 +298,7 @@ impl Vm<'_> {
     /// `container_is_object` is set when this path is the object of
     /// ASSIGN_OBJ / UNSET_OBJ, so its last dim is `ZEND_FETCH_DIM_OBJ`.
     fn resolve_path_in(&mut self, fi: usize, mode: FetchMode, container_is_object: bool) -> WLoc {
-        let path = std::mem::take(&mut self.frames[fi].path);
+        let path = self.frames[fi].take_path();
         let mut keep: Vec<Keep> = Vec::new();
         let mut loc = match path.base {
             PathBase::None => return WLoc::err(),
@@ -1147,7 +1148,7 @@ impl Vm<'_> {
     /// (the reference itself is replaced).
     fn resolve_path_for_ref_target(&mut self, fi: usize, mode: FetchMode) -> WLoc {
         // split off the last segment so we can address the slot itself
-        let mut path = std::mem::take(&mut self.frames[fi].path);
+        let mut path = self.frames[fi].take_path();
         let last = path.segs.pop();
         match last {
             None => {
@@ -1200,13 +1201,13 @@ impl Vm<'_> {
                         }
                     }
                     other => {
-                        self.frames[fi].path.base = other;
+                        self.frames[fi].cold_mut().path.base = other;
                         self.resolve_path(fi, FetchMode::W)
                     }
                 }
             }
             Some(seg) => {
-                self.frames[fi].path = path;
+                self.frames[fi].cold_mut().path = path;
                 // the popped segment is the write; a property means the
                 // prefix was fetched as an object (`ZEND_FETCH_DIM_OBJ`)
                 let as_obj = matches!(seg, Seg::Obj(_));

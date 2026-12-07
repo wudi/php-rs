@@ -673,6 +673,9 @@ struct PropertyCacheSite {
     previous: Cell<Option<PropertyCacheEntry>>,
 }
 
+/// Cached monomorphic/polymorphic property slot entry `(class, scope, offset)`.
+pub(crate) type PropCacheEntry = (ClassId, Option<ClassId>, u32);
+
 #[derive(Debug, Default)]
 pub(crate) struct PropertyCache {
     slots: Box<[PropertyCacheSite]>,
@@ -748,6 +751,34 @@ impl PropertyCache {
         }
         let previous = slot.previous.get()?;
         previous.matches(class, scope).then_some(previous)
+    }
+
+    #[inline]
+    pub(crate) fn peek_recent(&self, site: u32) -> Option<(ClassId, Option<ClassId>, u32)> {
+        let entry = self.slots.get(site as usize - 1)?.recent.get()?;
+        Some((entry.class, entry.scope, entry.offset))
+    }
+
+    #[inline]
+    pub(crate) fn peek_recent_write(
+        &self,
+        site: u32,
+    ) -> Option<(ClassId, Option<ClassId>, u32, u32)> {
+        let entry = self.slots.get(site as usize - 1)?.recent.get()?;
+        if entry.write_mask == 0 {
+            return None;
+        }
+        Some((entry.class, entry.scope, entry.offset, entry.write_mask))
+    }
+
+    #[inline]
+    pub(crate) fn peek_two(&self, site: u32) -> (Option<PropCacheEntry>, Option<PropCacheEntry>) {
+        let Some(slot) = self.slots.get(site as usize - 1) else {
+            return (None, None);
+        };
+        let r = slot.recent.get().map(|e| (e.class, e.scope, e.offset));
+        let p = slot.previous.get().map(|e| (e.class, e.scope, e.offset));
+        (r, p)
     }
 
     #[inline]
@@ -836,6 +867,14 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
     pub fn_cache: Vec<std::cell::RefCell<Option<FuncRef>>>,
+    /// Lazily allocated per-op cache for `Opcode::Instanceof` literal class targets.
+    pub instanceof_cache: std::cell::RefCell<Vec<Option<Rc<crate::class::ClassEntry>>>>,
+    /// Execution counter and compiled native entry pointer for FPM ARM64 FastJit.
+    /// `0` = not yet compiled, `1` = permanently skipped, otherwise function pointer.
+    pub fast_jit_hits: std::cell::Cell<u16>,
+    pub fast_jit_code: std::cell::Cell<usize>,
+    /// Direct-call Fast-ABI native entry pointer (0 = uncompiled, 1 = ineligible, else fn ptr).
+    pub fast_abi_code: std::cell::Cell<usize>,
     /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
     /// `OpArray`s can clear stale request-scoped `FuncRef` entries in O(1) when untouched.
     pub fn_cache_dirty: std::cell::Cell<bool>,
@@ -865,9 +904,446 @@ const OP_ARRAY_REQUEST: usize = {
     legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), metadata_bytes)
 };
 
+/// Compile-time classification of trivial leaf method bodies that can execute
+/// without pushing a PHP call frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafPlan {
+    None,
+    /// `return $this->prop;` (with optional `VerifyReturnType`).
+    GetThisProp {
+        cache_slot: u32,
+        verify_ret: bool,
+    },
+    /// `return $this;` (with optional `VerifyReturnType`).
+    ReturnThis {
+        verify_ret: bool,
+    },
+    /// `$this->prop = $arg0; [return $this;]` (single-arg setter).
+    SetThisProp {
+        write_slot: u32,
+        return_this: bool,
+        verify_ret: bool,
+    },
+    /// `return isset($this->prop[$arg0]);` (1-arg key existence check).
+    IssetThisPropDim {
+        cache_slot: u32,
+        verify_ret: bool,
+    },
+    /// `return $this->prop === CONST;` / `!== CONST;` (0-arg property comparison).
+    GetThisPropIsConst {
+        cache_slot: u32,
+        const_idx: u32,
+        identical: bool,
+        verify_ret: bool,
+    },
+    /// `return $this->prop[$arg0] ?? CONST;` (1-arg array property lookup with default).
+    GetThisPropDimCoalesce {
+        cache_slot: u32,
+        default_const_idx: u32,
+        verify_ret: bool,
+    },
+}
+
+fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
+    if payload.is_generator || !payload.auto_globals.is_empty() {
+        return LeafPlan::None;
+    }
+    let ops = &payload.ops;
+    // Pattern 1: `return $this->prop;`
+    if let Some(Op {
+        code: Opcode::FetchObjR,
+        op1: Operand::Unused,
+        result: Operand::Tmp(t0),
+        ext: cache_slot,
+        ..
+    }) = ops.first()
+        && *cache_slot != 0
+    {
+        match (ops.get(1), ops.get(2)) {
+            (
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(t1),
+                    ..
+                }),
+                _,
+            ) if t0 == t1 => {
+                return LeafPlan::GetThisProp {
+                    cache_slot: *cache_slot,
+                    verify_ret: false,
+                };
+            }
+            (
+                Some(Op {
+                    code: Opcode::VerifyReturnType,
+                    op1: Operand::Tmp(t1),
+                    result: Operand::Tmp(t2),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(t3),
+                    ..
+                }),
+            ) if t0 == t1 && t2 == t3 => {
+                return LeafPlan::GetThisProp {
+                    cache_slot: *cache_slot,
+                    verify_ret: true,
+                };
+            }
+            // Pattern 1b: `return $this->prop === CONST;` / `!== CONST;`
+            (
+                Some(Op {
+                    code: c @ (Opcode::IsIdentical | Opcode::IsNotIdentical),
+                    op1,
+                    op2,
+                    result: Operand::Tmp(t_cmp),
+                    ..
+                }),
+                Some(op2_after),
+            ) if (*op1 == Operand::Tmp(*t0) && matches!(op2, Operand::Const(_)))
+                || (*op2 == Operand::Tmp(*t0) && matches!(op1, Operand::Const(_))) =>
+            {
+                let const_idx = match (op1, op2) {
+                    (Operand::Const(ci), _) | (_, Operand::Const(ci)) => *ci,
+                    _ => unreachable!(),
+                };
+                if matches!(
+                    payload.literals.get(const_idx as usize),
+                    Some(Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Str(_))
+                ) {
+                    let identical = *c == Opcode::IsIdentical;
+                    match (op2_after, ops.get(3)) {
+                        (
+                            Op {
+                                code: Opcode::Return,
+                                op1: Operand::Tmp(tr),
+                                ..
+                            },
+                            _,
+                        ) if tr == t_cmp => {
+                            return LeafPlan::GetThisPropIsConst {
+                                cache_slot: *cache_slot,
+                                const_idx,
+                                identical,
+                                verify_ret: false,
+                            };
+                        }
+                        (
+                            Op {
+                                code: Opcode::VerifyReturnType,
+                                op1: Operand::Tmp(tv),
+                                result: Operand::Tmp(tvr),
+                                ..
+                            },
+                            Some(Op {
+                                code: Opcode::Return,
+                                op1: Operand::Tmp(tr),
+                                ..
+                            }),
+                        ) if tv == t_cmp && tvr == tr => {
+                            return LeafPlan::GetThisPropIsConst {
+                                cache_slot: *cache_slot,
+                                const_idx,
+                                identical,
+                                verify_ret: true,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Pattern 1c: 1-arg `return isset($this->prop[$arg0]);`
+    if let (
+        Some(Op {
+            code: Opcode::Recv,
+            op1: Operand::Const(li),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::FetchObjR | Opcode::FetchObjIs,
+            op1: Operand::Unused,
+            result: Operand::Tmp(t_arr),
+            ext: cache_slot,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::IssetIsEmptyDimObj,
+            op1: Operand::Tmp(t_arr2),
+            op2: Operand::Cv(0),
+            result: Operand::Tmp(t_res),
+            ext: 0,
+            ..
+        }),
+    ) = (ops.first(), ops.get(1), ops.get(2))
+        && *cache_slot != 0
+        && t_arr == t_arr2
+        && matches!(payload.literals.get(*li as usize), Some(Zval::Long(1)))
+    {
+        match (ops.get(3), ops.get(4)) {
+            (
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(tr),
+                    ..
+                }),
+                _,
+            ) if tr == t_res => {
+                return LeafPlan::IssetThisPropDim {
+                    cache_slot: *cache_slot,
+                    verify_ret: false,
+                };
+            }
+            (
+                Some(Op {
+                    code: Opcode::VerifyReturnType,
+                    op1: Operand::Tmp(tv),
+                    result: Operand::Tmp(tvr),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(tr),
+                    ..
+                }),
+            ) if tv == t_res && tvr == tr => {
+                return LeafPlan::IssetThisPropDim {
+                    cache_slot: *cache_slot,
+                    verify_ret: true,
+                };
+            }
+            _ => {}
+        }
+    }
+    // Pattern 1d: 1-arg `return $this->prop[$arg0] ?? CONST;`
+    if let (
+        Some(Op {
+            code: Opcode::Recv,
+            op1: Operand::Const(li),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::FetchObjIs | Opcode::FetchObjR,
+            op1: Operand::Unused,
+            result: Operand::Tmp(t_arr),
+            ext: cache_slot,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::FetchDimIs,
+            op1: Operand::Tmp(t_arr2),
+            op2: Operand::Cv(0),
+            result: Operand::Tmp(t_val),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::Coalesce,
+            op1: Operand::Tmp(t_val2),
+            result: Operand::Tmp(t_coal),
+            jmp: 5,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::QmAssign,
+            op1: Operand::Const(def_ci),
+            result: Operand::Tmp(t_coal2),
+            ..
+        }),
+    ) = (ops.first(), ops.get(1), ops.get(2), ops.get(3), ops.get(4))
+        && *cache_slot != 0
+        && t_arr == t_arr2
+        && t_val == t_val2
+        && t_coal == t_coal2
+        && matches!(payload.literals.get(*li as usize), Some(Zval::Long(1)))
+        && matches!(
+            payload.literals.get(*def_ci as usize),
+            Some(Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_))
+        )
+    {
+        match (ops.get(5), ops.get(6)) {
+            (
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(tr),
+                    ..
+                }),
+                _,
+            ) if tr == t_coal => {
+                return LeafPlan::GetThisPropDimCoalesce {
+                    cache_slot: *cache_slot,
+                    default_const_idx: *def_ci,
+                    verify_ret: false,
+                };
+            }
+            (
+                Some(Op {
+                    code: Opcode::VerifyReturnType,
+                    op1: Operand::Tmp(tv),
+                    result: Operand::Tmp(tvr),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(tr),
+                    ..
+                }),
+            ) if tv == t_coal && tvr == tr => {
+                return LeafPlan::GetThisPropDimCoalesce {
+                    cache_slot: *cache_slot,
+                    default_const_idx: *def_ci,
+                    verify_ret: true,
+                };
+            }
+            _ => {}
+        }
+    }
+    // Pattern 2: `return $this;`
+    if let Some(Op {
+        code: Opcode::FetchThis,
+        result: Operand::Tmp(t0),
+        ..
+    }) = ops.first()
+    {
+        match (ops.get(1), ops.get(2)) {
+            (
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(t1),
+                    ..
+                }),
+                _,
+            ) if t0 == t1 => {
+                return LeafPlan::ReturnThis { verify_ret: false };
+            }
+            (
+                Some(Op {
+                    code: Opcode::VerifyReturnType,
+                    op1: Operand::Tmp(t1),
+                    result: Operand::Tmp(t2),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(t3),
+                    ..
+                }),
+            ) if t0 == t1 && t2 == t3 => {
+                return LeafPlan::ReturnThis { verify_ret: true };
+            }
+            _ => {}
+        }
+    }
+    // Pattern 3: 1-arg setter `$this->prop = $arg0; [return $this;]`
+    if let (
+        Some(Op {
+            code: Opcode::Recv,
+            op1: Operand::Const(li),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::AssignObj,
+            op1: Operand::Unused,
+            jmp: write_slot,
+            ext: 0,
+            result: Operand::Unused,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::OpData,
+            op1: Operand::Cv(0),
+            ..
+        }),
+    ) = (ops.first(), ops.get(1), ops.get(2))
+        && *write_slot != 0
+        && matches!(payload.literals.get(*li as usize), Some(Zval::Long(1)))
+    {
+        match (ops.get(3), ops.get(4), ops.get(5)) {
+            (
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Unused,
+                    ..
+                }),
+                _,
+                _,
+            ) => {
+                return LeafPlan::SetThisProp {
+                    write_slot: *write_slot,
+                    return_this: false,
+                    verify_ret: false,
+                };
+            }
+            (
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Const(ci),
+                    ..
+                }),
+                _,
+                _,
+            ) if matches!(payload.literals.get(*ci as usize), Some(Zval::Null)) => {
+                return LeafPlan::SetThisProp {
+                    write_slot: *write_slot,
+                    return_this: false,
+                    verify_ret: false,
+                };
+            }
+            (
+                Some(Op {
+                    code: Opcode::FetchThis,
+                    result: Operand::Tmp(t0),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(t1),
+                    ..
+                }),
+                _,
+            ) if t0 == t1 => {
+                return LeafPlan::SetThisProp {
+                    write_slot: *write_slot,
+                    return_this: true,
+                    verify_ret: false,
+                };
+            }
+            (
+                Some(Op {
+                    code: Opcode::FetchThis,
+                    result: Operand::Tmp(t0),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::VerifyReturnType,
+                    op1: Operand::Tmp(t1),
+                    result: Operand::Tmp(t2),
+                    ..
+                }),
+                Some(Op {
+                    code: Opcode::Return,
+                    op1: Operand::Tmp(t3),
+                    ..
+                }),
+            ) if t0 == t1 && t2 == t3 => {
+                return LeafPlan::SetThisProp {
+                    write_slot: *write_slot,
+                    return_this: true,
+                    verify_ret: true,
+                };
+            }
+            _ => {}
+        }
+    }
+    LeafPlan::None
+}
+
 struct SharedOpArray {
     payload: OpArray,
     constant_return: Option<std::num::NonZeroU32>,
+    leaf_plan: LeafPlan,
     _allocation: FixedHeader<OP_ARRAY_REQUEST>,
 }
 
@@ -910,11 +1386,17 @@ impl OpArrayRef {
             }
             _ => None,
         };
+        let leaf_plan = if constant_return.is_some() {
+            LeafPlan::None
+        } else {
+            detect_leaf_plan(&payload)
+        };
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedOpArray {
             payload,
             constant_return,
+            leaf_plan,
             _allocation: allocation,
         }))
     }
@@ -923,6 +1405,11 @@ impl OpArrayRef {
     pub(crate) fn constant_return(&self) -> Option<&Zval> {
         let index = self.0.constant_return?.get() as usize - 1;
         self.literals.get(index)
+    }
+
+    #[inline(always)]
+    pub(crate) fn leaf_plan(&self) -> LeafPlan {
+        self.0.leaf_plan
     }
 
     pub fn as_ptr(&self) -> *const OpArray {
@@ -989,6 +1476,15 @@ impl OpArray {
                 drop(old);
             }
         }
+        {
+            let mut ic = self.instanceof_cache.borrow_mut();
+            if !ic.is_empty() {
+                ic.clear();
+            }
+        }
+        self.fast_jit_hits.set(0);
+        self.fast_jit_code.set(0);
+        self.fast_abi_code.set(0);
     }
 
     pub fn var_index(&self, name: &[u8]) -> Option<u32> {

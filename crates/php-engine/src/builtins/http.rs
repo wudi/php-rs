@@ -634,7 +634,7 @@ fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
     let exists = {
         let f = &vm.frames[fi];
         f.oa.as_ref().is_some_and(|oa| oa.var_index(name).is_some())
-            || f.sym.as_ref().is_some_and(|s| s.get_str(name).is_some())
+            || f.sym().is_some_and(|s| s.get_str(name).is_some())
     };
     if exists {
         drop(vm.var_replace(fi, name, v));

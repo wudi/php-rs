@@ -73,6 +73,9 @@ pub mod oflags {
     /// property table that `zend_lazy_object_init` had addref'd): the copy is
     /// what table views see, the slots keep changing
     pub const PROPS_FROZEN: u32 = 1 << 13;
+    /// Sticky bit: this object was registered in the lazy-objects store at least
+    /// once, so `ZObject::drop` must clean up its handle in `builtins::lazy`.
+    pub const HAD_LAZY: u32 = 1 << 14;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -258,7 +261,7 @@ pub struct ZObject {
     /// active __get/__set/__isset/__unset guards: (prop name, kind bits)
     pub guards: RefCell<Vec<(ZStr, u8)>>,
     /// per-slot flags (`SLOT_*`)
-    pub slot_flags: RefCell<Vec<u8>>,
+    pub slot_flags: RefCell<smallvec::SmallVec<[u8; 8]>>,
     /// property-table order after a sort reordered it (`zend_array_sort` moves
     /// the HashTable entries, not the values); `None` = slot order then dynamics
     pub prop_order: RefCell<Option<Vec<Key>>>,
@@ -284,22 +287,13 @@ const _: () = {
     assert!(size_of::<Option<WeakZObj>>() == size_of::<WeakZObj>());
 };
 
-// `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
-// a freed handle is NOT put back on the free list, so an object a destructor
-// creates gets a fresh handle and is destroyed later in the same sweep
-// (zend_objects_API.c:45). Reuse would let it take the dying object's slot
-// and run its destructor out of creation order.
-thread_local! {
-    static NO_REUSE: Cell<bool> = const { Cell::new(false) };
-}
-
 /// Enter or leave the shutdown destructor sweep.
 pub fn set_no_reuse(v: bool) {
-    NO_REUSE.with(|n| n.set(v));
+    STORE.with(|s| s.borrow_mut().no_reuse = v);
 }
 
 pub fn no_reuse() -> bool {
-    NO_REUSE.with(|n| n.get())
+    STORE.with(|s| s.borrow().no_reuse)
 }
 
 /// Owner-free identity for a particular object allocation. Handles alone are
@@ -366,6 +360,9 @@ struct Store {
     serials: Vec<u64>,
     objects: OwnedVec<Option<Weak<ZObject>>>,
     free: Vec<u32>,
+    // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
+    // a freed handle is NOT put back on the free list.
+    no_reuse: bool,
 }
 
 impl Store {
@@ -401,7 +398,7 @@ pub(crate) fn warm_store() {
 }
 
 thread_local! {
-    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new() }) };
+    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new(), no_reuse: false }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
@@ -466,6 +463,62 @@ impl Drop for ZObj {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        let self_ptr = self as *const ZObject;
+        let has_weak = self.weak.get().is_some();
+        let had_lazy = self.flags.get() & oflags::HAD_LAZY != 0;
+        let has_gc = self.gc_idx.get() != 0;
+        let props = self.props.get_mut();
+        let mut has_compound =
+            self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
+        let mut has_ref = false;
+        if !has_compound {
+            for v in props.iter() {
+                match v {
+                    Zval::Ref(_) => {
+                        has_compound = true;
+                        has_ref = true;
+                        break;
+                    }
+                    Zval::Obj(_) | Zval::Arr(_) => {
+                        has_compound = true;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for v in props.iter() {
+                if matches!(v, Zval::Ref(_)) {
+                    has_ref = true;
+                    break;
+                }
+            }
+        }
+
+        // Ultra-fast path: no weak observers, no lazy state, no GC root, and no
+        // compound children (so dropping `props` cannot re-enter STORE or queue
+        // any PHP destructors). Completes in a single STORE TLS lookup!
+        if !has_weak && !had_lazy && !has_gc && !has_compound {
+            drop(std::mem::take(props));
+            let h = self.handle;
+            let _ = STORE.try_with(|s| {
+                if let Ok(mut s) = s.try_borrow_mut() {
+                    let Some(slot) = s.objects.get_mut(h as usize) else {
+                        return;
+                    };
+                    if !slot.as_ref().is_some_and(|w| w.as_ptr() == self_ptr) {
+                        return;
+                    }
+                    *slot = None;
+                    if crate::vm::gc::is_pending() {
+                        let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
+                    } else if !s.no_reuse {
+                        s.free.push(h);
+                    }
+                }
+            });
+            return;
+        }
+
         let registered = STORE
             .try_with(|s| {
                 s.try_borrow()
@@ -489,13 +542,23 @@ impl Drop for ZObject {
         // destructor therefore runs now, not at the next map operation)
         // class statics outlive the request and are dropped with the class
         // registry; the destructor queue may already be gone by then
-        let queued = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0);
-        crate::builtins::classobj::notify_freed(self);
+        let queued = if has_weak || has_compound {
+            DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0)
+        } else {
+            0
+        };
+        if has_weak {
+            crate::builtins::classobj::notify_freed(self);
+        }
         // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
-        crate::builtins::lazy::del_handle(self.handle);
+        if had_lazy {
+            crate::builtins::lazy::del_handle(self.handle);
+        }
         // `zend_objects_store_del` removes the object from the GC root buffer
-        crate::vm::gc::remove_root(&self.gc_idx);
+        if has_gc {
+            crate::vm::gc::remove_root(&self.gc_idx);
+        }
         // `zend_objects_store_del`: free_obj (releasing the properties, and
         // with them nested objects) runs before the handle is put on the
         // free list.
@@ -504,29 +567,30 @@ impl Drop for ZObject {
         // a property slot. A clone shares the ref (`typed_properties_081`),
         // so clearing unconditionally would drop typing for the survivor;
         // with only an external `$r` left (`typed_properties_094`), clear.
-        let self_ptr = self as *const ZObject;
-        for (i, v) in self.props.get_mut().iter().enumerate() {
-            if let crate::zval::Zval::Ref(r) = v
-                && let Some(info) = self.ce.slots.get(i)
-            {
-                let held_elsewhere = STORE
-                    .try_with(|s| {
-                        s.try_borrow().ok().is_some_and(|s| {
-                            s.objects.iter().flatten().any(|weak| {
-                                weak.upgrade().is_some_and(|other| {
-                                    !std::ptr::eq(Rc::as_ptr(&other), self_ptr)
-                                        && other.props.borrow().iter().any(
-                                            |pv| matches!(pv, Zval::Ref(r2) if ZRef::ptr_eq(r, r2)),
-                                        )
+        if has_ref {
+            for (i, v) in self.props.get_mut().iter().enumerate() {
+                if let crate::zval::Zval::Ref(r) = v
+                    && let Some(info) = self.ce.slots.get(i)
+                {
+                    let held_elsewhere = STORE
+                        .try_with(|s| {
+                            s.try_borrow().ok().is_some_and(|s| {
+                                s.objects.iter().flatten().any(|weak| {
+                                    weak.upgrade().is_some_and(|other| {
+                                        !std::ptr::eq(Rc::as_ptr(&other), self_ptr)
+                                            && other.props.borrow().iter().any(|pv| {
+                                                matches!(pv, Zval::Ref(r2) if ZRef::ptr_eq(r, r2))
+                                            })
+                                    })
                                 })
                             })
                         })
-                    })
-                    .unwrap_or(true);
-                if !held_elsewhere {
-                    r.0.sources
-                        .borrow_mut()
-                        .retain(|s| !crate::class::PropInfoRef::ptr_eq(s, info));
+                        .unwrap_or(true);
+                    if !held_elsewhere {
+                        r.0.sources
+                            .borrow_mut()
+                            .retain(|s| !crate::class::PropInfoRef::ptr_eq(s, info));
+                    }
                 }
             }
         }
@@ -536,7 +600,8 @@ impl Drop for ZObject {
         // A value with a destructor is only queued here; Zend's `free_obj`
         // runs that destructor (and frees its handle) before the object's own
         // handle goes on the free list, so ours waits for the queue to drain.
-        let defer_handle = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued
+        let defer_handle = ((has_weak || has_compound)
+            && DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued)
             // a deferred collection runs before this handle would be reused
             || crate::vm::gc::is_pending();
         let h = self.handle;
@@ -555,7 +620,7 @@ impl Drop for ZObject {
                 *slot = None;
                 if defer_handle {
                     let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
-                } else if !no_reuse() {
+                } else if !s.no_reuse {
                     s.free.push(h);
                 }
             }
@@ -597,7 +662,7 @@ impl ZObj {
                 flags: Cell::new(0),
                 extra: RefCell::new(extra),
                 guards: RefCell::new(Vec::new()),
-                slot_flags: RefCell::new(vec![0; n]),
+                slot_flags: RefCell::new(smallvec::smallvec![0; n]),
                 prop_order: RefCell::new(None),
                 pos: Cell::new(0),
                 gc_idx: Cell::new(0),
@@ -806,11 +871,11 @@ pub fn reset_store() {
         s.objects.clear();
         s.serials.clear();
         s.free.clear();
+        s.no_reuse = false;
     });
     drop(take_dtor_queue());
     DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
     NO_DTORS.with(|n| n.set(false));
-    NO_REUSE.with(|n| n.set(false));
     crate::safepoint::assign(crate::safepoint::DTORS, false);
 }
 
@@ -898,6 +963,7 @@ mod tests {
             objects: OwnedVec::from_exact_iter([None, None, None].into_iter()),
             serials: Vec::new(),
             free: vec![2, 467, 1],
+            no_reuse: false,
         };
         assert_eq!(s.pop_free(), Some(1));
         assert_eq!(s.pop_free(), Some(2));

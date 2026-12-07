@@ -180,7 +180,7 @@ pub enum FeIter {
 
 impl Vm<'_> {
     fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
-        let iters = &mut self.frames[fi].iters;
+        let iters = &mut self.frame_cold_mut(fi).iters;
         iters.retain(|(s, _)| *s != slot);
         iters.push((slot, it));
     }
@@ -778,12 +778,51 @@ impl Vm<'_> {
 
     pub(crate) fn op_fe_fetch(&mut self, fi: usize, op: &Op) {
         let Operand::Tmp(slot) = op.op1 else { return };
-        let Some(pos) = self.frames[fi].iters.iter().position(|(s, _)| *s == slot) else {
+        let Some(pos) = self.frames[fi].iters().iter().position(|(s, _)| *s == slot) else {
             self.frames[fi].ip = op.jmp;
             return;
         };
+        // Fast path: plain by-value array iteration without heap-allocating a dummy ArrayHandle.
+        if op.code == Opcode::FeFetchR
+            && let Some(cold) = self.frames[fi].cold.as_deref_mut()
+            && let FeIter::Arr { arr, pos: idx } = &mut cold.iters[pos].1
+        {
+            let key_unused = op.result.is_unused();
+            let p = arr.valid_pos(*idx);
+            let item = arr.entry_at(p).map(|(k, v)| {
+                *idx = p + 1;
+                let key = if key_unused { Zval::Undef } else { k.to_zval() };
+                (key, v.deref())
+            });
+            match item {
+                Some((k, v)) => {
+                    match op.op2 {
+                        Operand::Cv(i) => {
+                            let is_ref = matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
+                            if !is_ref {
+                                let old =
+                                    std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
+                                drop(old);
+                            } else {
+                                let slot = super::location::Slot::frame(self, fi, i as usize);
+                                self.assign_to_slot(slot, v);
+                            }
+                        }
+                        Operand::Tmp(i) => self.frames[fi].slots[i as usize] = v,
+                        _ => {}
+                    }
+                    if let Operand::Tmp(_) = op.result {
+                        self.set(fi, op.result, k);
+                    }
+                }
+                None => {
+                    self.frames[fi].ip = op.jmp;
+                }
+            }
+            return;
+        }
         let mut it = std::mem::replace(
-            &mut self.frames[fi].iters[pos].1,
+            &mut self.frames[fi].cold_mut().iters[pos].1,
             FeIter::Arr {
                 arr: ArrayHandle::new(ZArray::new()),
                 pos: 0,
@@ -812,7 +851,7 @@ impl Vm<'_> {
                         *c = true;
                     }
                 }
-                let iters = &mut self.frames[fi].iters;
+                let iters = &mut self.frames[fi].cold_mut().iters;
                 match iters.iter().position(|(s, _)| *s == slot) {
                     Some(p) => iters[p].1 = it,
                     None => iters.push((slot, it)),
@@ -823,7 +862,7 @@ impl Vm<'_> {
         }
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
         // the iterator may have been freed by user code (rare): reinsert by slot
-        let iters = &mut self.frames[fi].iters;
+        let iters = &mut self.frames[fi].cold_mut().iters;
         match iters.iter().position(|(s, _)| *s == slot) {
             Some(p) => iters[p].1 = it,
             None => iters.push((slot, it)),

@@ -183,7 +183,14 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 let unchanged = if a.is_packed() {
                     a.is_list()
                 } else {
-                    a.keys().all(|key| matches!(&*key, Key::Str(_)))
+                    a.try_for_each_entry(|key, _| {
+                        if matches!(key, Key::Str(_)) {
+                            Ok(())
+                        } else {
+                            Err(())
+                        }
+                    })
+                    .is_ok()
                 };
                 if unchanged {
                     return Zval::Arr(a);
@@ -191,13 +198,13 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     }
-    let mut out = ZArray::new();
+    let mut out = ZArray::with_capacity(count as usize);
     for a in args.iter() {
         if let Zval::Arr(a) = a.deref() {
-            for (k, v) in a.iter() {
+            a.for_each_entry(|k, v| {
                 // array.c:4165: a lone reference in the source is unwrapped
-                let v = crate::array::unref_copy(&v);
-                match &*k {
+                let v = crate::array::unref_copy(v);
+                match k {
                     Key::Int(_) => {
                         out.push(v);
                     }
@@ -205,7 +212,7 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                         out.set(k.clone(), v);
                     }
                 }
-            }
+            });
         }
     }
     Zval::arr(out)
@@ -533,7 +540,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         let has_iter = r.refcount() > 3
             || vm.frames.iter().any(|frame| {
-                frame.iters.iter().any(|(_, iter)| {
+                frame.iters().iter().any(|(_, iter)| {
                     matches!(iter, crate::vm::iter::FeIter::ArrRef { r: iter_r, .. } if ZRef::ptr_eq(iter_r, &r))
                 })
             });
@@ -1584,8 +1591,62 @@ fn find_impl(vm: &mut Vm, args: &CallArgs, want: u8) -> Zval {
     let Some(call) = prepare_cb(vm, &arg(args, 1)) else {
         return Zval::Null;
     };
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let fast_cb_ok = vm.fpm_fast_cache
+        && vm.exception.is_none()
+        && !vm.exiting
+        && !vm.bailout
+        && vm.delayed_oom.is_none()
+        && vm.safepoint.get() == 0
+        && !vm.exc_handler_call
+        && !vm.error_handler_call
+        && !call.has_named
+        && call.named.is_none()
+        && call.magic_name.is_none()
+        && !call.is_ctor
+        && call.func.flags
+            & (crate::func::acc::ABSTRACT
+                | crate::func::acc::DEPRECATED
+                | crate::func::acc::NODISCARD)
+            == 0
+        && !call.func.is_variadic()
+        && !call.func.arg_by_ref(0)
+        && !call.func.arg_by_ref(1)
+        && matches!(&call.func.body, crate::func::FuncBody::User(oa) if oa.fast_abi_code.get() != 1);
     for entry in a.entry_cursors() {
         let Some(k) = entry.key_read() else { continue };
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if fast_cb_ok
+            && let crate::func::FuncBody::User(oa) = &call.func.body
+            && let Some(val) = entry.query(|_, v| v.deref())
+            && !matches!(val, Zval::Undef | Zval::Ref(_))
+        {
+            let nparams = call.func.num_params().min(2);
+            let stack_args = if nparams <= 1 {
+                [val, Zval::Undef]
+            } else {
+                [val, key_zval(&k)]
+            };
+            let this_ptr = call.this.as_ref().map_or(std::ptr::null(), |o| o.as_ptr());
+            if let Some(r) = crate::fast_jit::try_invoke_fast_abi(
+                vm,
+                &call.func,
+                oa,
+                this_ptr,
+                call.closure.as_ref(),
+                &stack_args[..nparams],
+            ) {
+                let t = truthy(&r);
+                match want {
+                    0 if t => return entry.query(|_, v| v.deref()).unwrap_or(Zval::Null),
+                    1 if t => return key_zval(&k),
+                    2 if t => return Zval::Bool(true),
+                    3 if !t => return Zval::Bool(false),
+                    _ => {}
+                }
+                continue;
+            }
+        }
         let Some(cargs) = entry.query(|_, v| ArgumentValues::from([v.deref(), key_zval(&k)]))
         else {
             continue;

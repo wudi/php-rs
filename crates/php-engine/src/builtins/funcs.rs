@@ -358,7 +358,7 @@ fn call_user_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm
         .frames
         .last()
-        .and_then(|f| f.named_extra.as_ref())
+        .and_then(|f| f.named_extra())
         .is_some_and(|n| !n.is_empty())
     {
         let packed = vm.with_extra_named(&args.slice(1..));
@@ -801,7 +801,7 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm
         .frames
         .last()
-        .and_then(|f| f.named_extra.as_ref())
+        .and_then(|f| f.named_extra())
         .is_some_and(|n| !n.is_empty())
     {
         let packed = vm.with_extra_named(&rest);
@@ -861,7 +861,7 @@ pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm
         .frames
         .last()
-        .and_then(|f| f.named_extra.as_ref())
+        .and_then(|f| f.named_extra())
         .is_some_and(|n| !n.is_empty())
     {
         let packed = vm.with_extra_named(args);

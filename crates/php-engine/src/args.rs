@@ -125,6 +125,52 @@ impl Arguments {
         }
     }
 
+    /// Reuse a pooled `Arguments` allocation by refilling its `Storage` from `values`.
+    pub(crate) fn refill_from_buffer(&mut self, values: crate::value_buffer::ValueBuffer) {
+        let mut values = values.into_values();
+        if values.capacity() == 0 {
+            if let Some(storage) = &self.storage {
+                storage.values.borrow_mut().clear();
+                storage.backing.borrow_mut().clear();
+            }
+            self.start = 0;
+            self.end = usize::MAX;
+            return;
+        }
+        if let Some(storage) = &self.storage
+            && Rc::strong_count(storage) == 1
+            && Rc::weak_count(storage) == 0
+        {
+            let _metadata = crate::mem::pause();
+            let mut slots = storage.values.borrow_mut();
+            slots.clear();
+            for value in values.iter_mut() {
+                slots.push(ValueSlot::new(std::mem::take(value)));
+            }
+            *storage.backing.borrow_mut() = values;
+            self.start = 0;
+            self.end = usize::MAX;
+            return;
+        }
+        *self = Self::from(values);
+    }
+
+    /// Clear values in-place if exclusively owned so the `Rc<Storage>` and `Vec<ValueSlot>`
+    /// can be recycled with zero heap deallocation.
+    pub(crate) fn clear_for_pool(&mut self) -> bool {
+        if let Some(storage) = &self.storage
+            && Rc::strong_count(storage) == 1
+            && Rc::weak_count(storage) == 0
+        {
+            storage.values.borrow_mut().clear();
+            storage.backing.borrow_mut().clear();
+            self.start = 0;
+            self.end = usize::MAX;
+            return true;
+        }
+        false
+    }
+
     pub fn len(&self) -> usize {
         self.storage.as_ref().map_or(0, |storage| {
             storage

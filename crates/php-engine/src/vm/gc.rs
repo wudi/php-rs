@@ -544,7 +544,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
         }
     }
     // an in-progress foreach in a suspended frame
-    for (_, it) in &f.iters {
+    for (_, it) in f.iters() {
         match it {
             crate::vm::iter::FeIter::Arr { arr, .. } => arr_key(graph, arr, out),
             crate::vm::iter::FeIter::ArrRef { r, .. } => out.push(graph.reference(&r.0)),
@@ -584,7 +584,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
             | crate::vm::iter::FeIter::WeakMap { obj, .. } => out.push(graph.object(obj.rc())),
         }
     }
-    if let Some(s) = &f.sym {
+    if let Some(s) = f.sym() {
         s.for_each_entry(|_, value| zval_key(graph, value, out));
     }
 }

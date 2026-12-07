@@ -7,7 +7,7 @@ use crate::heap_allocation::FixedHeader;
 use std::ops::{Deref, DerefMut};
 
 // The original Box<Frame> request on the supported 64-bit targets.
-const FRAME_REQUEST: usize = 304;
+const FRAME_REQUEST: usize = size_of::<Frame>();
 
 struct Header {
     // Clone allocates the destination before cloning its children, just as
@@ -110,13 +110,13 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         {
             assert_eq!(size_of::<super::super::Path>(), 64);
-            assert_eq!(size_of::<Frame>(), 304);
+            assert_eq!(size_of::<Frame>(), FRAME_REQUEST);
             assert_eq!(size_of::<super::super::Call>(), 88);
             assert_eq!(size_of::<super::super::generator::GeneratorData>(), 144);
             assert_eq!(size_of::<OwnedFrame>(), 8);
             assert_eq!(size_of::<Option<OwnedFrame>>(), 8);
-            assert_eq!(size_of::<Option<Frame>>(), 304);
-            assert_eq!(size_of::<Header>(), 312);
+            assert_eq!(size_of::<Option<Frame>>(), FRAME_REQUEST);
+            assert_eq!(size_of::<Header>(), FRAME_REQUEST + 8);
             assert_eq!(align_of::<Header>(), 8);
         }
     }
@@ -168,40 +168,40 @@ mod tests {
         let array = ArrayHandle::new(ZArray::new());
 
         for slot in 0..17 {
-            frame.iters.push((
+            frame.cold_mut().iters.push((
                 slot,
                 FeIter::Arr {
                     arr: array.clone(),
                     pos: slot as usize,
                 },
             ));
-            frame.silence.push((slot, 1));
+            frame.cold_mut().silence.push((slot, 1));
         }
         assert_eq!(ArrayHandle::strong_count(&array), 18);
-        let capacity = frame.iters.capacity();
-        let silence_capacity = frame.silence.capacity();
+        let capacity = frame.cold_mut().iters.capacity();
+        let silence_capacity = frame.cold_mut().silence.capacity();
         equal();
 
         let mut parked = OwnedFrame::new(frame);
         let clone = parked.clone();
-        assert_eq!(clone.iters.capacity(), 17);
-        assert_eq!(clone.silence.capacity(), 17);
+        assert_eq!(clone.cold.as_ref().unwrap().iters.capacity(), 17);
+        assert_eq!(clone.cold.as_ref().unwrap().silence.capacity(), 17);
         assert_eq!(ArrayHandle::strong_count(&array), 35);
         equal();
         drop(clone);
 
         let mut frame = parked.take_frame();
         drop(parked);
-        let (slot, iterator) = frame.iters.remove(8);
+        let (slot, iterator) = frame.cold_mut().iters.remove(8);
         assert_eq!(slot, 8);
         assert!(matches!(&iterator, FeIter::Arr { pos: 8, .. }));
         assert_eq!(ArrayHandle::strong_count(&array), 18);
         drop(iterator);
-        frame.iters.retain(|(slot, _)| *slot == 10);
+        frame.cold_mut().iters.retain(|(slot, _)| *slot == 10);
         assert_eq!(ArrayHandle::strong_count(&array), 2);
-        assert_eq!(frame.iters.capacity(), capacity);
-        assert_eq!(frame.silence.pop(), Some((16, 1)));
-        assert_eq!(frame.silence.capacity(), silence_capacity);
+        assert_eq!(frame.cold_mut().iters.capacity(), capacity);
+        assert_eq!(frame.cold_mut().silence.pop(), Some((16, 1)));
+        assert_eq!(frame.cold_mut().silence.capacity(), silence_capacity);
         equal();
 
         drop(frame);
@@ -288,7 +288,7 @@ mod tests {
             call.args.reserve_exact(3);
             call.args.push(Zval::Long(1));
             frame.calls.push(call);
-            frame.silence.push((7, 13));
+            frame.cold_mut().silence.push((7, 13));
         }
 
         #[test]
@@ -355,12 +355,12 @@ mod tests {
             let base = mem::usage_now();
             payload(&mut prev);
             let pointer = prev.slots.as_ptr();
-            frame.prev = Some(OwnedFrame::new(prev));
+            frame.cold_mut().prev = Some(OwnedFrame::new(prev));
             let frame = OwnedFrame::new(frame);
             equal();
             let copy = frame.clone();
-            assert_ne!(copy.prev.as_ref().unwrap().slots.as_ptr(), pointer);
-            assert_eq!(frame.prev.as_ref().unwrap().slots.as_ptr(), pointer);
+            assert_ne!(copy.prev().unwrap().slots.as_ptr(), pointer);
+            assert_eq!(frame.prev().unwrap().slots.as_ptr(), pointer);
             equal();
             drop(frame);
             equal();

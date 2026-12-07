@@ -14,6 +14,8 @@ pub mod compile;
 mod compiled_cache;
 pub mod constexpr;
 pub mod extension;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod fast_jit;
 pub mod func;
 mod glob;
 mod heap_allocation;

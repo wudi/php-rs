@@ -65,12 +65,7 @@ pub struct GeneratorData {
 /// in it is an error (GH-9916).
 pub fn mark_frames_forced_close(frames: &[Frame]) {
     for f in frames {
-        let Some(g) = f
-            .generator
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .map(ZObj::from_rc)
-        else {
+        let Some(g) = f.generator().and_then(|w| w.upgrade()).map(ZObj::from_rc) else {
             continue;
         };
         with_gen(&g, |gd| gd.forced_close = true);
@@ -119,7 +114,7 @@ impl Vm<'_> {
         };
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
-        f.generator = Some(o.downgrade());
+        f.cold_mut().generator = Some(o.downgrade());
         with_gen(&o, |g| g.frame = Some(OwnedFrame::new(f)));
         if nested {
             self.nested_ret = Zval::Obj(o);
@@ -443,8 +438,7 @@ impl Vm<'_> {
     /// generator while it is suspended (`generator->execute_data`).
     fn gen_frame_of(vm: &Vm, g: &ZObj) -> Option<Frame> {
         if let Some(f) = vm.frames.iter().find(|f| {
-            f.generator
-                .as_ref()
+            f.generator()
                 .and_then(|w| w.upgrade())
                 .is_some_and(|r| ZObj::ptr_eq(&ZObj::from_rc(r), g))
         }) {
@@ -551,10 +545,7 @@ impl Vm<'_> {
 
     /// The generator owning frame `f` (if alive).
     fn frame_gen(f: &Frame) -> Option<ZObj> {
-        f.generator
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .map(ZObj::from_rc)
+        f.generator().and_then(|w| w.upgrade()).map(ZObj::from_rc)
     }
 
     /// YIELD.
@@ -770,7 +761,7 @@ impl Vm<'_> {
         // past the finally is still running and stays.
         let bound = frame.ip.saturating_sub(1);
         let iter_tmps: Vec<u32> = frame
-            .iters
+            .iters()
             .iter()
             .filter(|(t, _)| {
                 // live range `[FeResetR, FeFree)` still covering the op
@@ -787,7 +778,9 @@ impl Vm<'_> {
             .map(|(t, _)| *t)
             .collect();
         for t in iter_tmps {
-            frame.iters.retain(|(s, _)| *s != t);
+            if let Some(cold) = frame.cold.as_deref_mut() {
+                cold.iters.retain(|(s, _)| *s != t);
+            }
             if let Some(v) = frame.slots.get_mut(t as usize) {
                 *v = Zval::Undef;
             }

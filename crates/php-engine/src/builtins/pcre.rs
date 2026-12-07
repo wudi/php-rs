@@ -44,10 +44,15 @@ pub struct Pce {
     capture_count: u32,
     name_count: u32,
     subpats_table: RefCell<Option<Rc<Vec<Option<ZStr>>>>>,
+    cached_md: std::cell::Cell<*mut pcre2_match_data_8>,
 }
 
 impl Drop for Pce {
     fn drop(&mut self) {
+        let md = self.cached_md.get();
+        if !md.is_null() {
+            unsafe { pcre2_match_data_free_8(md) };
+        }
         unsafe { pcre2_code_free_8(self.re) }
     }
 }
@@ -265,6 +270,11 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     // a locale-aware pattern is cached under `LC_CTYPE . regex`, so switching
     // locale recompiles it against that locale's character tables
     let ctype = ctype_string();
+    if ctype.is_none()
+        && let Some(p) = with_g(|g| g.cache.get(regex).cloned())
+    {
+        return Some(p);
+    }
     let key: Vec<u8> = match &ctype {
         Some(c) => {
             let mut k = c.clone();
@@ -273,7 +283,9 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         }
         None => regex.to_vec(),
     };
-    if let Some(p) = with_g(|g| g.cache.get(&key).cloned()) {
+    if ctype.is_some()
+        && let Some(p) = with_g(|g| g.cache.get(&key).cloned())
+    {
         return Some(p);
     }
     let end = regex.len();
@@ -457,6 +469,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         capture_count,
         name_count,
         subpats_table: RefCell::new(None),
+        cached_md: std::cell::Cell::new(std::ptr::null_mut()),
     });
     with_g(|g| {
         if g.cache.len() >= PCRE_CACHE_SIZE {
@@ -517,16 +530,22 @@ pub fn match_caseless(vm: &mut Vm, pattern: &[u8], subject: &[u8]) -> Option<boo
 }
 
 /// Per-call match data (`pcre2_match_data_create_from_pattern`).
-struct MatchData {
+struct MatchData<'a> {
+    pce: &'a Pce,
     md: *mut pcre2_match_data_8,
     n: usize,
 }
 
-impl MatchData {
-    fn new(pce: &Pce) -> MatchData {
-        let md = unsafe { pcre2_match_data_create_from_pattern_8(pce.re, std::ptr::null_mut()) };
+impl<'a> MatchData<'a> {
+    fn new(pce: &'a Pce) -> MatchData<'a> {
+        let cached = pce.cached_md.replace(std::ptr::null_mut());
+        let md = if !cached.is_null() {
+            cached
+        } else {
+            unsafe { pcre2_match_data_create_from_pattern_8(pce.re, std::ptr::null_mut()) }
+        };
         let n = unsafe { pcre2_get_ovector_count_8(md) } as usize;
-        MatchData { md, n }
+        MatchData { pce, md, n }
     }
     fn ov(&self, count: i32) -> &[usize] {
         // The match data owns the offsets. Matcher requires a mutable
@@ -547,17 +566,42 @@ impl MatchData {
     }
 }
 
-impl Drop for MatchData {
+impl Drop for MatchData<'_> {
     fn drop(&mut self) {
-        unsafe { pcre2_match_data_free_8(self.md) }
+        if self.pce.cached_md.get().is_null() {
+            self.pce.cached_md.set(self.md);
+        } else {
+            unsafe { pcre2_match_data_free_8(self.md) }
+        }
     }
 }
 
 struct Matcher<'a> {
     pce: &'a Pce,
-    md: MatchData,
+    md: MatchData<'a>,
     mctx: *mut pcre2_match_context_8,
     subject: &'a [u8],
+}
+
+/// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
+/// non-UTF8 patterns with zero Frame/Arguments/ZArray allocation.
+pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &[u8], subject: &[u8]) -> Option<Zval> {
+    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR || ctype_string().is_some() {
+        return None;
+    }
+    let pce = with_g(|g| g.cache.get(regex).cloned())?;
+    if pce.utf() {
+        return None;
+    }
+    let mut m = Matcher::new(vm, &pce, subject);
+    let rc = m.first(0, PCRE2_NO_UTF_CHECK);
+    if rc >= 0 {
+        Some(Zval::Long(1))
+    } else if rc == PCRE2_ERROR_NOMATCH {
+        Some(Zval::Long(0))
+    } else {
+        None
+    }
 }
 
 impl<'a> Matcher<'a> {

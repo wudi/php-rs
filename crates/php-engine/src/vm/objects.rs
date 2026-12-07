@@ -21,11 +21,11 @@ const GUARD_SET: u8 = 2;
 const GUARD_ISSET: u8 = 4;
 const GUARD_UNSET: u8 = 8;
 
-pub(super) const PROPERTY_CACHE_BLOCKED_FLAGS: u32 =
+pub(crate) const PROPERTY_CACHE_BLOCKED_FLAGS: u32 =
     oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
 
 #[inline(always)]
-pub(super) fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
+pub(crate) fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
     let props = o.props.borrow();
     match &props[slot] {
         Zval::Undef => None,
@@ -3218,7 +3218,7 @@ impl Vm<'_> {
         if self
             .frames
             .iter()
-            .any(|f| f.iters.iter().any(|(_, i)| is_it(i)))
+            .any(|f| f.iters().iter().any(|(_, i)| is_it(i)))
         {
             return true;
         }

@@ -214,20 +214,23 @@ impl ValueBuffer {
         }
     }
 
+    /// Reset `0..used` to `Zval::Undef` in place while keeping `len` unchanged,
+    /// skipping `drop_in_place<Zval>` for scalar/undef slots.
     #[inline]
-    pub(crate) fn prepare_recycled_slots(&mut self, count: usize) {
-        if count == 0 {
-            self.clear_keep_capacity();
-            return;
-        }
-        let values = self.values_mut();
-        if !values.is_empty() {
-            values.clear();
-        }
-        if values.capacity() >= count {
-            values.resize_undef(count);
-        } else {
-            values.resize_undef_exact(count);
+    pub(crate) fn reset_undef_in_place(&mut self, used: usize) {
+        if let Some(values) = self.values.as_mut() {
+            let n = used.min(values.len());
+            for slot in &mut values[..n] {
+                match slot {
+                    Zval::Undef => {}
+                    Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                        std::mem::forget(std::mem::replace(slot, Zval::Undef));
+                    }
+                    _ => {
+                        *slot = Zval::Undef;
+                    }
+                }
+            }
         }
     }
 

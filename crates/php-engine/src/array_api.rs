@@ -601,6 +601,21 @@ impl ZArray {
         (0..self.used()).filter_map(|position| self.entry_at(position))
     }
 
+    /// Fallible variant of `for_each_entry` that short-circuits on `Err`.
+    #[inline]
+    pub fn try_for_each_entry<E>(
+        &self,
+        mut visit: impl FnMut(&Key, &Zval) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let body = self.body.borrow();
+        for bucket in &body.data {
+            if !bucket.val.is_undef() {
+                visit(&bucket.key, &bucket.val)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Iterate positions without freezing payloads across callbacks. Perform
     /// pure queries before and after reentry at the native observation points.
     pub fn entry_cursors(&self) -> impl DoubleEndedIterator<Item = EntryCursor<'_>> {

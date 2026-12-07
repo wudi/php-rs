@@ -136,7 +136,12 @@ pub fn closure_lexical_line(c: &ZObj) -> u32 {
 
 impl Vm<'_> {
     pub fn closure_ce(&mut self) -> Rc<ClassEntry> {
-        self.find_class_noload(b"closure").expect("Closure class")
+        if let Some(ce) = &self.closure_ce_cache {
+            return ce.clone();
+        }
+        let ce = self.find_class_noload(b"closure").expect("Closure class");
+        self.closure_ce_cache = Some(ce.clone());
+        ce
     }
 
     pub fn closure_data<R>(o: &ZObj, f: impl FnOnce(&ClosureData) -> R) -> Option<R> {
@@ -166,15 +171,22 @@ impl Vm<'_> {
     pub fn new_closure(&mut self, data: ClosureData) -> ZObj {
         let ce = self.closure_ce();
         // `zend_create_closure_ex` copies the function and sets CLOSURE on the
-        // copy, so every Closure object's body carries it
-        let mut f = (*data.func).clone();
-        f.flags |= acc::CLOSURE;
-        if data.fake {
-            f.flags |= acc::FAKE_CLOSURE;
-        }
-        let data = ClosureData {
-            func: FuncRef::new(f),
-            ..data
+        // copy, so every Closure object's body carries it. Skip the clone when
+        // the caller already prepared the flags on a fresh FuncRef.
+        let need_closure = data.func.flags & acc::CLOSURE == 0;
+        let need_fake = data.fake && data.func.flags & acc::FAKE_CLOSURE == 0;
+        let data = if need_closure || need_fake {
+            let mut f = (*data.func).clone();
+            f.flags |= acc::CLOSURE;
+            if data.fake {
+                f.flags |= acc::FAKE_CLOSURE;
+            }
+            ClosureData {
+                func: FuncRef::new(f),
+                ..data
+            }
+        } else {
+            data
         };
         ZObj::new(ce, Vec::new(), Extra::Closure(ClosurePayload::boxed(data)))
     }
@@ -221,15 +233,25 @@ impl Vm<'_> {
                 .clone()
                 .or_else(|| this.as_ref().map(|t| t.ce().clone()))
         };
-        let mut nf = (*f).clone();
-        nf.scope = scope.as_ref().map(|s| s.id);
-        if scope.is_some() {
-            // zend_create_closure_ex: a scoped closure is public
-            nf.flags |= acc::PUBLIC;
-        }
-        let statics = self.initial_statics(&nf, false);
+        let target_scope = scope.as_ref().map(|s| s.id);
+        let func = if f.scope == target_scope
+            && f.flags & acc::CLOSURE != 0
+            && (scope.is_none() || f.flags & acc::PUBLIC != 0)
+        {
+            f
+        } else {
+            let mut nf = (*f).clone();
+            nf.scope = target_scope;
+            nf.flags |= acc::CLOSURE;
+            if scope.is_some() {
+                // zend_create_closure_ex: a scoped closure is public
+                nf.flags |= acc::PUBLIC;
+            }
+            FuncRef::new(nf)
+        };
+        let statics = self.initial_statics(&func, false);
         self.new_closure(ClosureData {
-            func: FuncRef::new(nf),
+            func,
             this,
             scope,
             called_scope: called,

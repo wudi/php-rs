@@ -684,7 +684,7 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
             if vm
                 .frames
                 .last()
-                .and_then(|fr| fr.named_extra.as_ref())
+                .and_then(|fr| fr.named_extra())
                 .is_some_and(|n| !n.is_empty())
             {
                 let packed = vm.with_extra_named(&params);
@@ -1251,6 +1251,125 @@ fn rc_is_instantiable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
 }
 pub fn is_reflection(o: &ZObj) -> bool {
     o.native::<Data, ()>(|_| ()).is_some()
+}
+
+/// Zero-frame fast path for hot, side-effect-free `Reflection*` methods called
+/// from fused method call sites. Returns `None` to fall back to regular dispatch.
+pub(crate) fn fast_method(
+    vm: &mut Vm,
+    obj: &ZObj,
+    ce_lcname: &[u8],
+    method_lcname: &[u8],
+    args: &[&Zval],
+) -> Option<Zval> {
+    match (ce_lcname, method_lcname, args) {
+        (b"reflectionclass", b"isinstantiable", []) => {
+            let Some(ce) = get_class(obj) else {
+                return Some(Zval::Bool(false));
+            };
+            Some(Zval::Bool(
+                !ce.is_abstract()
+                    && !ce.is_interface()
+                    && !ce.is_trait()
+                    && !ce.is_enum()
+                    && ce
+                        .magic
+                        .ctor
+                        .as_ref()
+                        .is_none_or(|f| f.flags & acc::PUBLIC != 0),
+            ))
+        }
+        (b"reflectionclass", b"getconstructor", []) => {
+            let ce = get_class(obj)?;
+            if ce.magic.ctor.is_none() {
+                return Some(Zval::Null);
+            }
+            None
+        }
+        (b"reflectionclass", b"getattributes", _) if args.len() <= 2 => {
+            let ce = get_class(obj)?;
+            if !ce.attrs.is_empty() {
+                return None;
+            }
+            // Validate optional ($name = null, $flags = 0) types before short-circuiting.
+            if let Some(a0) = args.first()
+                && !matches!(a0, Zval::Null | Zval::Str(_))
+            {
+                return None;
+            }
+            if let Some(a1) = args.get(1) {
+                match a1 {
+                    Zval::Long(f) if *f == 0 || *f == 2 => {}
+                    _ => return None,
+                }
+            }
+            Some(empty())
+        }
+        (b"reflectionparameter", b"isvariadic", []) => {
+            let func = get_func(obj)?;
+            let idx = get_param(obj)?;
+            Some(Zval::Bool(func.params.get(idx).is_some_and(|p| p.variadic)))
+        }
+        (b"reflectionparameter", b"isdefaultvalueavailable", []) => {
+            let func = get_func(obj)?;
+            if !func.is_user() {
+                return None;
+            }
+            let idx = get_param(obj)?;
+            Some(Zval::Bool(func.params.get(idx).is_some_and(|p| {
+                p.default.is_some() && !crate::builtins::zpp_unknown_default(p)
+            })))
+        }
+        (b"reflectionparameter", b"getattributes", _) if args.len() <= 2 => {
+            let func = get_func(obj)?;
+            let idx = get_param(obj)?;
+            let p = func.params.get(idx)?;
+            if !p.attrs.is_empty() {
+                return None;
+            }
+            if let Some(a0) = args.first()
+                && !matches!(a0, Zval::Null | Zval::Str(_))
+            {
+                return None;
+            }
+            if let Some(a1) = args.get(1) {
+                match a1 {
+                    Zval::Long(f) if *f == 0 || *f == 2 => {}
+                    _ => return None,
+                }
+            }
+            Some(empty())
+        }
+        (b"reflectionparameter", b"gettype", []) => {
+            let func = get_func(obj)?;
+            let idx = get_param(obj)?;
+            match func.params.get(idx).and_then(|p| p.ty.as_ref()) {
+                None => Some(Zval::Null),
+                Some(ty) => Some(callable_type(vm, &func, ty)),
+            }
+        }
+        (b"reflectionnamedtype", b"isbuiltin", []) => Some(Zval::Bool(data(obj, |d| {
+            d.ty.as_ref()
+                .is_some_and(|t| t.classes.is_empty() && t.mask & mask::STATIC == 0)
+        }))),
+        (b"reflectionnamedtype", b"getname", []) => match data(obj, |d| (d.ty.clone(), d.legacy)) {
+            (Some(mut t), legacy) => {
+                if legacy {
+                    t.mask &= !mask::NULL;
+                }
+                if t.classes.len() == 1
+                    && (t.mask & !mask::NULL) == 0
+                    && let crate::types::TypeClass::Name(name) = &t.classes[0]
+                {
+                    return Some(Zval::Str(name.clone()));
+                }
+                let s = t.to_string_resolved(None, None, None, true);
+                Some(Zval::Str(ZStr::new(s.into_bytes())))
+            }
+            (None, _) => Some(Zval::Null),
+        },
+        _ => None,
+    }
 }
 
 /// `reflection_object_get_debug_info`: the Reflected* dump is a single
@@ -1915,7 +2034,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
             && vm
                 .frames
                 .last()
-                .and_then(|fr| fr.named_extra.as_ref())
+                .and_then(|fr| fr.named_extra())
                 .is_some_and(|n| !n.is_empty())
         {
             let packed = vm.with_extra_named(call_args.iter());
@@ -1946,7 +2065,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
         && vm
             .frames
             .last()
-            .and_then(|fr| fr.named_extra.as_ref())
+            .and_then(|fr| fr.named_extra())
             .is_some_and(|n| !n.is_empty())
     {
         let packed = vm.with_extra_named(call_args.iter());
@@ -2110,7 +2229,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 if vm
                     .frames
                     .last()
-                    .and_then(|fr| fr.named_extra.as_ref())
+                    .and_then(|fr| fr.named_extra())
                     .is_some_and(|n| !n.is_empty())
                 {
                     let packed = vm.with_extra_named(args);
@@ -2126,7 +2245,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if vm
                 .frames
                 .last()
-                .and_then(|fr| fr.named_extra.as_ref())
+                .and_then(|fr| fr.named_extra())
                 .is_some_and(|n| !n.is_empty())
             {
                 let packed = vm.with_extra_named(args);

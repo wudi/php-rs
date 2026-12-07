@@ -244,7 +244,7 @@ impl ClassEntry {
         })
     }
 
-    fn placeholder(id: ClassId, name: ZStr) -> ClassEntryData {
+    pub(crate) fn placeholder(id: ClassId, name: ZStr) -> ClassEntryData {
         ClassEntryData {
             id,
             lcname: name.to_ascii_lowercase(),

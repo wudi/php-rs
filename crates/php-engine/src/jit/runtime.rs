@@ -118,7 +118,7 @@ impl Vm<'_> {
                 header_ip,
                 backedge_ip,
                 &self.frames[fi].slots,
-                &self.frames[fi].iters,
+                self.frames[fi].iters(),
                 self.frames[fi].this.as_ref(),
                 frame_scope,
                 &self.functions,
@@ -196,7 +196,7 @@ impl Vm<'_> {
             for (iid, fi_meta) in cl.fe_iters.iter().enumerate() {
                 if fi_meta.arr_php_slot.is_none() {
                     let Some((_, FeIter::Arr { arr, pos })) = frame
-                        .iters
+                        .iters()
                         .iter()
                         .find(|(s, _)| *s == fi_meta.iter_tmp_slot)
                     else {
@@ -322,12 +322,12 @@ impl Vm<'_> {
             let frame = &mut self.frames[fi];
             for (iid, meta) in cl.fe_iters.iter().enumerate() {
                 if meta.arr_php_slot.is_none() {
-                    let position = frame
-                        .iters
+                    let iters = &mut frame.cold_mut().iters;
+                    let position = iters
                         .iter()
                         .position(|(slot, _)| *slot == meta.iter_tmp_slot)
                         .expect("guarded iterator");
-                    let (_, FeIter::Arr { arr, .. }) = frame.iters.remove(position) else {
+                    let (_, FeIter::Arr { arr, .. }) = iters.remove(position) else {
                         unreachable!()
                     };
                     ctx.iters[iid].arr = super::array_owner::seed(MAX_JIT_SLOTS + iid, arr);
@@ -435,14 +435,14 @@ impl Vm<'_> {
                         arr,
                         pos: ib.pos.max(0) as usize,
                     };
-                    if let Some((_, old)) = frame
-                        .iters
+                    let iters = &mut frame.cold_mut().iters;
+                    if let Some((_, old)) = iters
                         .iter_mut()
                         .find(|(slot, _)| *slot == meta.iter_tmp_slot)
                     {
                         *old = value;
                     } else {
-                        frame.iters.push((meta.iter_tmp_slot, value));
+                        iters.push((meta.iter_tmp_slot, value));
                     }
                 }
             }
@@ -826,7 +826,7 @@ impl Vm<'_> {
                 for (iid, meta) in cf.fe_iters.iter().enumerate() {
                     let ib = ctx.iters[iid];
                     if let Some(arr) = super::array_owner::take(ib.arr) {
-                        f.iters.push((
+                        f.cold_mut().iters.push((
                             meta.iter_tmp_slot,
                             FeIter::Arr {
                                 arr,
