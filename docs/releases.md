@@ -13,11 +13,11 @@ Each archive includes license notices and has a matching `.sha256` file.
 
 For the WASI archives, follow the [Wasmtime and browser guide](wasi.md).
 
-For editors that support VSIX packages, choose the matching `php-rs-language-server-darwin-arm64.vsix`,
-`php-rs-language-server-linux-arm64.vsix`, or `php-rs-language-server-linux-x64.vsix`
+For editors that support VSIX packages, choose the matching `php-analyzer-darwin-arm64.vsix`,
+`php-analyzer-linux-arm64.vsix`, or `php-analyzer-linux-x64.vsix`
 from releases that include editor packages. Each VSIX includes a native
-`php-ls` executable and has a matching `.sha256` file. See the
-[editor installation guide](php-ls.md#vsix-editor-extension).
+`php-analyzer` executable and has a matching `.sha256` file. See the
+[editor installation guide](php-analyzer.md#vsix-editor-extension).
 
 ## Verify and unpack a native archive
 

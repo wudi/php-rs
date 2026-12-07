@@ -1,0 +1,264 @@
+{
+  "name": "php-analyzer",
+  "displayName": "php-analyzer",
+  "description": "PHP language support powered by php-analyzer",
+  "version": "0.2.2",
+  "publisher": "php-rs-local",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wudi/php-rs.git"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "activationEvents": [
+    "onLanguage:php",
+    "onCommand:phpAnalyzer.restart"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "test": "node --test test/config.test.js",
+    "compile": "node esbuild.js --production",
+    "vscode:prepublish": "npm test && npm run compile"
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "php",
+        "extensions": [
+          ".inc",
+          ".phtml"
+        ],
+        "firstLine": "^\\s*<\\?(?:[pP][hH][pP](?:\\s|$)|=)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "phpAnalyzer.restart",
+        "title": "Restart Server",
+        "category": "php-analyzer"
+      },
+      {
+        "command": "phpAnalyzer.showOutput",
+        "title": "Show Server Output",
+        "category": "php-analyzer"
+      },
+      {
+        "command": "phpAnalyzer.clearIndex",
+        "title": "Clear Index Cache",
+        "category": "php-analyzer"
+      },
+      {
+        "command": "phpAnalyzer.showLocations",
+        "title": "Show Locations",
+        "category": "php-analyzer"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "phpAnalyzer.showLocations",
+          "when": "false"
+        }
+      ]
+    },
+    "configurationDefaults": {
+      "[php]": {
+        "editor.inlayHints.enabled": "onUnlessPressed"
+      }
+    },
+    "configuration": {
+      "title": "php-analyzer",
+      "properties": {
+        "phpAnalyzer.serverPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Absolute path, `~/` path, or `${workspaceFolder}` path to `php-analyzer`. Leave empty to use the bundled server, `target/release/php-analyzer` in the workspace, or `php-analyzer` on `PATH`."
+        },
+        "phpAnalyzer.indexVendor": {
+          "type": "boolean",
+          "default": true,
+          "description": "Index vendor/ as a declarations-only dependency root."
+        },
+        "phpAnalyzer.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".git",
+            "node_modules"
+          ],
+          "description": "Directory names skipped while indexing."
+        },
+        "phpAnalyzer.extensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "php",
+            "inc",
+            "phtml",
+            "module",
+            "install",
+            "profile",
+            "theme",
+            "engine"
+          ],
+          "description": "File extensions included in the workspace index."
+        },
+        "phpAnalyzer.maxIndexFiles": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 1,
+          "description": "Maximum number of indexed files."
+        },
+        "phpAnalyzer.maxFileSize": {
+          "type": "number",
+          "default": 2097152,
+          "minimum": 1,
+          "description": "Files larger than this many bytes are analyzed only while open."
+        },
+        "phpAnalyzer.phpVersion": {
+          "type": "string",
+          "default": "8.5",
+          "scope": "window",
+          "description": "Target PHP release for syntax diagnostics and built-in symbols, such as 7.4 or 8.4. Supported releases range from PHP 5.3 through PHP 8.5."
+        },
+        "phpAnalyzer.shortOpenTag": {
+          "type": "boolean",
+          "default": true,
+          "description": "Treat <? as an opening PHP tag."
+        },
+        "phpAnalyzer.formattingLayout": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow formatting to move PHP declarations and statements onto new lines."
+        },
+        "phpAnalyzer.formattingEmbedded": {
+          "type": "boolean",
+          "default": false,
+          "description": "Format HTML, CSS, and JavaScript embedded in PHP templates."
+        },
+        "phpAnalyzer.builtins": {
+          "type": "boolean",
+          "default": true,
+          "description": "Offer built-in PHP functions, classes, and constants."
+        },
+        "phpAnalyzer.documentRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path, or path relative to the workspace root, used to resolve document links. Empty uses the workspace root."
+        },
+        "phpAnalyzer.codeLens": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show reference, implementation, and override CodeLens."
+        },
+        "phpAnalyzer.diagnostics.undefinedClass": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report class references that resolve to nothing."
+        },
+        "phpAnalyzer.diagnostics.undefinedFunction": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report calls to functions missing from the project and built-ins."
+        },
+        "phpAnalyzer.diagnostics.undefinedMember": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report method calls missing from a known receiver."
+        },
+        "phpAnalyzer.diagnostics.undefinedVariable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report undefined local reads and unbound $this."
+        },
+        "phpAnalyzer.diagnostics.undefinedProperty": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report property reads missing from a known class."
+        },
+        "phpAnalyzer.diagnostics.undefinedConstant": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report constant fetches missing from the project and built-ins."
+        },
+        "phpAnalyzer.diagnostics.undefinedClassConstant": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report Class::CONST fetches missing from a known class."
+        },
+        "phpAnalyzer.diagnostics.typeErrors": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report incompatible argument types and invalid argument bindings."
+        },
+        "phpAnalyzer.diagnostics.returnTypes": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report return values that conflict with a declared return type."
+        },
+        "phpAnalyzer.diagnostics.phpdocTypes": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report PHPDoc annotations that conflict with native types."
+        },
+        "phpAnalyzer.diagnostics.deprecatedSymbols": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report references to deprecated project and built-in symbols."
+        },
+        "phpAnalyzer.diagnostics.unreachableCode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Report code after a definite exit."
+        },
+        "phpAnalyzer.inlayHints.parameterNames": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show parameter names at call sites."
+        },
+        "phpAnalyzer.inlayHints.closureParameterTypes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inferred closure parameter types."
+        },
+        "phpAnalyzer.inlayHints.returnTypes": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show inferred return types on declarations."
+        },
+        "phpAnalyzer.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "LSP trace verbosity. Applies when the php-analyzer output log level is Trace."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "^0.25.0"
+  },
+  "overrides": {
+    "@vscode/vsce@4.1.1": {
+      "minimatch": "^11.0.8"
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  }
+}

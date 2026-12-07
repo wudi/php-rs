@@ -119,7 +119,7 @@ async def main():
         parser.error("sizes, runs, queries and timeout must be positive")
     clean = True
     for size in sizes:
-        with tempfile.TemporaryDirectory(prefix="php-ls-indexed-cursor-") as directory:
+        with tempfile.TemporaryDirectory(prefix="php-analyzer-indexed-cursor-") as directory:
             root = Path(directory).resolve()
             type_definition = args.type_definition or args.argument_dependent
             cases = type_fixtures(root, size, args.argument_dependent) if type_definition else fixtures(root, size)

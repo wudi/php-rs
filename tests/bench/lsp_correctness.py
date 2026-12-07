@@ -1319,7 +1319,7 @@ async def main():
     if len(versions) != len(args.command):
         parser.error("supply one --command-version per command")
     clean = True
-    with tempfile.TemporaryDirectory(prefix="php-ls-correctness-") as directory:
+    with tempfile.TemporaryDirectory(prefix="php-analyzer-correctness-") as directory:
         for command, version in zip(args.command, versions):
             result = await run(command, Path(directory).resolve(), version)
             print(json.dumps(result), flush=True)

@@ -2174,6 +2174,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "php-analyzer"
+version = "0.1.0-exp.3"
+dependencies = [
+ "bincode",
+ "clap",
+ "crossbeam-channel",
+ "dprint-plugin-typescript",
+ "hashbrown 0.17.1",
+ "ignore",
+ "libc",
+ "lsp-server",
+ "lsp-types",
+ "malva",
+ "php-ast",
+ "php-lexer",
+ "php-parser",
+ "serde",
+ "serde_json",
+ "similar",
+ "smallvec",
+ "tempfile",
+ "url",
+ "walkdir",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "php-ast"
 version = "0.1.0-exp.3"
 dependencies = [
@@ -2286,33 +2313,6 @@ dependencies = [
 [[package]]
 name = "php-lexer"
 version = "0.1.0-exp.3"
-
-[[package]]
-name = "php-ls"
-version = "0.1.0-exp.3"
-dependencies = [
- "bincode",
- "clap",
- "crossbeam-channel",
- "dprint-plugin-typescript",
- "hashbrown 0.17.1",
- "ignore",
- "libc",
- "lsp-server",
- "lsp-types",
- "malva",
- "php-ast",
- "php-lexer",
- "php-parser",
- "serde",
- "serde_json",
- "similar",
- "smallvec",
- "tempfile",
- "url",
- "walkdir",
- "xxhash-rust",
-]
 
 [[package]]
 name = "php-parser"

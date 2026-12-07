@@ -9,7 +9,7 @@
   The pinned sources shipped with the [PHP License 3.01](LICENSE-PHP)
   and [Zend Engine License 2.00](LICENSE-ZEND).
   See [PHP's licensing notes](https://www.php.net/license/).
-- **JetBrains/phpstorm-stubs** provides builtin declarations for php-ls under the
+- **JetBrains/phpstorm-stubs** provides builtin declarations for php-analyzer under the
   [Apache License 2.0](https://github.com/JetBrains/phpstorm-stubs/blob/v2026.3/LICENSE).
   The pinned submodule includes the license.
 - **timelib** is vendored from php-src's `ext/date/lib` and includes its

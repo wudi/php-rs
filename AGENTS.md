@@ -116,8 +116,8 @@ VM. The crates under `crates/` own these layers.
   `--run` use `php_engine::Vm`, which owns the output buffers. The option
   table is in `src/cli.rs` and order-dependent mode conflicts are handled in
   `src/direct.rs`.
-- `php-ls` is an LSP 3.17 language server built on the lexer, parser and AST.
-  See the [language server guide](docs/php-ls.md).
+- `php-analyzer` is an LSP 3.17 language server built on the lexer, parser and AST.
+  See the [language server guide](docs/php-analyzer.md).
 - `php-runtime` is the reduced-feature executable stub for
   [bundles](docs/bundle.md).
 

@@ -22,8 +22,8 @@ from pathlib import Path
 from lsp_frameworks import installed_packages, locations_match, position_at
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = ROOT / "crates/php-ls/tests/fixtures/project"
-DEFAULT_COMMAND = shlex.join([str(ROOT / "target/release/php-ls"), "--stdio"])
+FIXTURE = ROOT / "crates/php-analyzer/tests/fixtures/project"
+DEFAULT_COMMAND = shlex.join([str(ROOT / "target/release/php-analyzer"), "--stdio"])
 
 CORPORA = {
     "codeigniter": ("system", "CodeIgniter", [
@@ -244,12 +244,12 @@ class Session:
             message = reply["params"]["message"]
             if match := re.search(r"Indexer: Indexing finished\. (\d+) of (\d+) files indexed", message):
                 self.index_counts = {"indexedCount": int(match[1]), "queuedCount": int(match[2])}
-            if match := re.fullmatch(r"php-ls: indexing (\d+) files", message):
+            if match := re.fullmatch(r"php-analyzer: indexing (\d+) files", message):
                 self.queued = int(match[1])
                 self.index_announced_at = time.perf_counter()
-            if match := re.fullmatch(r"php-ls: reused (\d+) cached files", message):
+            if match := re.fullmatch(r"php-analyzer: reused (\d+) cached files", message):
                 self.cached_files = int(match[1])
-            if match := re.fullmatch(r"php-ls: indexing complete(?: \((\d+) files indexed\))?", message):
+            if match := re.fullmatch(r"php-analyzer: indexing complete(?: \((\d+) files indexed\))?", message):
                 self.index_done_at = time.perf_counter()
                 self.index_counts = {"queuedCount": self.queued, "indexedCount": int(match[1]) if match[1] else None}
                 if self.cached_files is not None:

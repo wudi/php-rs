@@ -188,8 +188,8 @@ jobs:
           compression-level: 0
           overwrite: true
 
-  lsp:
-    name: Build and test php-ls (${{ matrix.platform }})
+  php-analyzer:
+    name: Build and test php-analyzer (${{ matrix.platform }})
     if: ${{ !inputs.wasi_only }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
@@ -216,32 +216,32 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         id: rust
-      - name: Cache php-ls build outputs
+      - name: Cache php-analyzer build outputs
         uses: actions/cache@v6
         env:
-          CACHE_PREFIX: rust-build-php-ls-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
+          CACHE_PREFIX: rust-build-php-analyzer-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml') }}
         with:
           path: target
           key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}
           restore-keys: ${{ env.CACHE_PREFIX }}-
-      - run: cargo build --release -p php-ls --locked
-      - run: cargo test -p php-ls --locked
-      - run: python3 tests/bench/lsp_correctness.py --require-clean --command 'target/release/php-ls --stdio'
-      - run: python3 tests/bench/lsp_edit_correctness.py --require-clean --command 'target/release/php-ls --stdio'
+      - run: cargo build --release -p php-analyzer --locked
+      - run: cargo test -p php-analyzer --locked
+      - run: python3 tests/bench/lsp_correctness.py --require-clean --command 'target/release/php-analyzer --stdio'
+      - run: python3 tests/bench/lsp_edit_correctness.py --require-clean --command 'target/release/php-analyzer --stdio'
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: tools/php-ls-vscode/package-lock.json
-      - run: npm ci --prefix tools/php-ls-vscode
+          cache-dependency-path: tools/php-analyzer-vscode/package-lock.json
+      - run: npm ci --prefix tools/php-analyzer-vscode
       - name: Package and verify the editor extension
         env:
           PLATFORM: ${{ matrix.platform }}
-        run: bash .github/scripts/package-php-ls.sh "$PLATFORM" target/release/php-ls
+        run: bash .github/scripts/package-php-analyzer.sh "$PLATFORM" target/release/php-analyzer
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
-          name: php-rs-language-server-${{ matrix.platform }}
+          name: php-analyzer-${{ matrix.platform }}
           path: dist/*.vsix*
           if-no-files-found: error
           compression-level: 0
@@ -330,14 +330,14 @@ jobs:
   publish:
     name: Publish GitHub Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, wasi, lsp]
+    needs: [build, wasi, php-analyzer]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: php-rs-*
+          pattern: php-*
           merge-multiple: true
           path: dist
 
@@ -352,7 +352,7 @@ jobs:
             sha256sum --check "php-rs-$target.tar.gz.sha256"
           done
           for platform in darwin-arm64 linux-arm64 linux-x64; do
-            sha256sum --check "php-rs-language-server-$platform.vsix.sha256"
+            sha256sum --check "php-analyzer-$platform.vsix.sha256"
           done
           release_flags=(--verify-tag --generate-notes)
           if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then

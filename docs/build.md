@@ -149,7 +149,7 @@ Initialize the bundled stubs before building the language server.
 
 ```sh
 git submodule update --init
-cargo build --release --locked -p php-ls
+cargo build --release --locked -p php-analyzer
 ```
 
-Follow the [language server guide](php-ls.md) to configure your editor.
+Follow the [language server guide](php-analyzer.md) to configure your editor.
