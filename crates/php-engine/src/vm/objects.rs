@@ -21,11 +21,11 @@ const GUARD_SET: u8 = 2;
 const GUARD_ISSET: u8 = 4;
 const GUARD_UNSET: u8 = 8;
 
-const PROPERTY_CACHE_BLOCKED_FLAGS: u32 =
+pub(super) const PROPERTY_CACHE_BLOCKED_FLAGS: u32 =
     oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
 
 #[inline(always)]
-fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
+pub(super) fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
     let props = o.props.borrow();
     match &props[slot] {
         Zval::Undef => None,
@@ -56,7 +56,7 @@ fn cacheable_property_object(o: &ZObj) -> bool {
 }
 
 #[inline]
-fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
+pub(super) fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
     if mask == u32::MAX {
         return true;
     }
@@ -3092,12 +3092,27 @@ impl Vm<'_> {
             && f.flags & (acc::PPP_MASK | acc::CHANGED | acc::STATIC | acc::ABSTRACT) == acc::PUBLIC
             && let Some(oa) = &self.frames[fi].oa
         {
-            oa.method_cache.insert(cache_slot, obj_ce.id, index);
+            oa.method_cache
+                .insert_scoped(cache_slot, obj_ce.id, None, index);
             return MethodLookup::Found(f.clone());
         }
-        self.find_method_with_scope(obj_ce, &lc, method.map(|(_, _, f)| f), false, |vm| {
-            vm.scope_of(fi)
-        })
+        let found =
+            self.find_method_with_scope(obj_ce, &lc, method.map(|(_, _, f)| f), false, |vm| {
+                vm.scope_of(fi)
+            });
+        if cache_slot != 0
+            && !obj_ce.has_internal_handlers
+            && let MethodLookup::Found(ref resolved_f) = found
+            && resolved_f.flags & (acc::STATIC | acc::ABSTRACT) == 0
+            && let Some((index, _, table_f)) = method
+            && std::ptr::eq(&**resolved_f, &**table_f)
+            && let Some(caller_scope) = self.frames[fi].scope.as_ref().map(|s| s.id)
+            && let Some(oa) = &self.frames[fi].oa
+        {
+            oa.method_cache
+                .insert_scoped(cache_slot, obj_ce.id, Some(caller_scope), index);
+        }
+        found
     }
 
     fn find_method_with_scope(

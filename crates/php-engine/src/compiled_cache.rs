@@ -696,6 +696,8 @@ struct LinkedClassEntry {
     direct_ifaces: Vec<*const crate::class::ClassEntry>,
     traits: Vec<*const crate::class::ClassEntry>,
     funcs_with_statics: Vec<FuncRef>,
+    has_expr_consts: bool,
+    has_dynamic_defaults: bool,
     dirty: bool,
 }
 
@@ -991,6 +993,14 @@ pub(crate) fn store_linked_class(
         if cache.linked_classes.len() >= MAX_ENTRIES && !cache.linked_classes.contains_key(&key) {
             return;
         }
+        let has_expr_consts = ce.consts.values().any(|c| c.expr.is_some());
+        let has_dynamic_defaults = ce.props.values().any(|p| {
+            !p.is_static()
+                && p.default
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|e| !matches!(e, crate::constexpr::CExpr::Lit(_)))
+        });
         cache.linked_classes.insert(
             key,
             LinkedClassEntry {
@@ -1000,6 +1010,8 @@ pub(crate) fn store_linked_class(
                 direct_ifaces: direct_ifaces.iter().map(std::rc::Rc::as_ptr).collect(),
                 traits: traits.iter().map(std::rc::Rc::as_ptr).collect(),
                 funcs_with_statics,
+                has_expr_consts,
+                has_dynamic_defaults,
                 dirty: true,
             },
         );
@@ -1150,15 +1162,17 @@ pub(crate) fn reset_worker_request() {
                             *cell.borrow_mut() = Zval::Undef;
                         }
                     }
-                    if ce.defaults_ready.replace(false) {
+                    if entry.has_dynamic_defaults && ce.defaults_ready.replace(false) {
                         for slot in ce.defaults.borrow_mut().iter_mut() {
                             *slot = Zval::Undef;
                         }
                     }
-                    for c in ce.consts.values() {
-                        if c.expr.is_some() {
-                            *c.value.borrow_mut() = Zval::Undef;
-                            c.evaluating.set(false);
+                    if entry.has_expr_consts {
+                        for c in ce.consts.values() {
+                            if c.expr.is_some() {
+                                *c.value.borrow_mut() = Zval::Undef;
+                                c.evaluating.set(false);
+                            }
                         }
                     }
                     if ce.backed_ok.replace(false) || !ce.enum_cases.borrow().is_empty() {

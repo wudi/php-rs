@@ -461,6 +461,7 @@ pub struct StaticVarDecl {
 #[derive(Clone, Copy, Debug)]
 struct ClassMemberCacheEntry {
     class: ClassId,
+    scope: Option<ClassId>,
     // Linked member tables keep their indices. Cached entries own no PHP values.
     index: usize,
 }
@@ -493,6 +494,27 @@ impl ClassMemberCache {
                 count += 1;
                 let lowercase = !name.as_bytes().iter().any(u8::is_ascii_uppercase);
                 op.ext = count | if lowercase { METHOD_NAME_LOWERCASE } else { 0 };
+            }
+        }
+        Self::with_slots(count)
+    }
+
+    fn for_static_methods(ops: &mut [Op], literals: &[Zval]) -> Self {
+        let mut count = 0;
+        for op in ops
+            .iter_mut()
+            .filter(|op| op.code == Opcode::InitStaticMethodCall)
+        {
+            op.jmp = 0;
+            if op.ext & PARENT_HOOK == 0
+                && let Operand::Const(ci) = op.op1
+                && matches!(literals.get(ci as usize), Some(Zval::Str(_)))
+                && let Operand::Const(mi) = op.op2
+                && let Some(Zval::Str(name)) = literals.get(mi as usize)
+                && !name.as_bytes().eq_ignore_ascii_case(b"__construct")
+            {
+                count += 1;
+                op.jmp = count;
             }
         }
         Self::with_slots(count)
@@ -533,21 +555,32 @@ impl ClassMemberCache {
 
     #[inline]
     pub(crate) fn get(&self, slot: u32, class: ClassId) -> Option<usize> {
+        self.get_scoped(slot, class, None)
+    }
+
+    #[inline]
+    pub(crate) fn get_scoped(
+        &self,
+        slot: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+    ) -> Option<usize> {
         let site = &self.slots[slot as usize - 1];
         if let Some(entry) = site.e0.get() {
-            if entry.class == class {
+            if entry.class == class && (entry.scope.is_none() || entry.scope == scope) {
                 return Some(entry.index);
             }
             if let Some(e1) = site.e1.get() {
-                if e1.class == class {
+                if e1.class == class && (e1.scope.is_none() || e1.scope == scope) {
                     return Some(e1.index);
                 }
                 if let Some(e2) = site.e2.get() {
-                    if e2.class == class {
+                    if e2.class == class && (e2.scope.is_none() || e2.scope == scope) {
                         return Some(e2.index);
                     }
                     if let Some(e3) = site.e3.get()
                         && e3.class == class
+                        && (e3.scope.is_none() || e3.scope == scope)
                     {
                         return Some(e3.index);
                     }
@@ -564,19 +597,34 @@ impl ClassMemberCache {
     }
 
     pub(crate) fn insert(&self, slot: u32, class: ClassId, index: usize) {
+        self.insert_scoped(slot, class, None, index);
+    }
+
+    pub(crate) fn insert_scoped(
+        &self,
+        slot: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+        index: usize,
+    ) {
         let site = &self.slots[slot as usize - 1];
-        let entry = ClassMemberCacheEntry { class, index };
+        let entry = ClassMemberCacheEntry {
+            class,
+            scope,
+            index,
+        };
+        let same_key = |e: ClassMemberCacheEntry| e.class == class && e.scope == scope;
         let e0 = site.e0.get();
         if let Some(prev0) = e0
-            && prev0.class != class
+            && !same_key(prev0)
         {
             let e1 = site.e1.get();
             if let Some(prev1) = e1
-                && prev1.class != class
+                && !same_key(prev1)
             {
                 let e2 = site.e2.get();
                 if let Some(prev2) = e2
-                    && prev2.class != class
+                    && !same_key(prev2)
                 {
                     site.e3.set(Some(prev2));
                 }
@@ -792,6 +840,7 @@ pub struct OpArray {
     /// `OpArray`s can clear stale request-scoped `FuncRef` entries in O(1) when untouched.
     pub fn_cache_dirty: std::cell::Cell<bool>,
     pub(crate) method_cache: ClassMemberCache,
+    pub(crate) static_method_cache: ClassMemberCache,
     pub(crate) class_constant_cache: ClassMemberCache,
     pub(crate) property_cache: PropertyCache,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
@@ -831,6 +880,8 @@ impl OpArrayRef {
     pub fn new(mut payload: OpArray) -> Self {
         // Also assign slots when instantiating templates written before the cache existed.
         payload.method_cache = ClassMemberCache::for_methods(&mut payload.ops, &payload.literals);
+        payload.static_method_cache =
+            ClassMemberCache::for_static_methods(&mut payload.ops, &payload.literals);
         payload.class_constant_cache =
             ClassMemberCache::for_class_constants(&mut payload.ops, &payload.literals);
         payload.property_cache = PropertyCache::for_ops(&mut payload.ops, &payload.literals);
@@ -929,6 +980,7 @@ impl OpArray {
     #[inline]
     pub(crate) fn clear_runtime_caches(&self) {
         self.method_cache.clear_if_dirty();
+        self.static_method_cache.clear_if_dirty();
         self.class_constant_cache.clear_if_dirty();
         self.property_cache.clear_if_dirty();
         if self.fn_cache_dirty.replace(false) {

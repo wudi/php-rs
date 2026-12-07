@@ -442,22 +442,23 @@ impl ZObj {
 
 impl Drop for ZObj {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.0) == 1
-            && self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
-            && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
-            && !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
-            // zend_objects_destroy_object: a lazy object has no destructor of
-            // its own; a proxy's real instance runs its own when released
-            && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
-        {
-            self.0
-                .flags
-                .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
-            let rc = self.0.clone();
-            if DTOR_QUEUE.try_with(|q| q.borrow_mut().push(rc)).is_ok() {
-                crate::safepoint::assign(crate::safepoint::DTORS, true);
+        if Rc::strong_count(&self.0) == 1 {
+            if self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
+                && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
+                && !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
+                // zend_objects_destroy_object: a lazy object has no destructor of
+                // its own; a proxy's real instance runs its own when released
+                && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
+            {
+                self.0
+                    .flags
+                    .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
+                let rc = self.0.clone();
+                if DTOR_QUEUE.try_with(|q| q.borrow_mut().push(rc)).is_ok() {
+                    crate::safepoint::assign(crate::safepoint::DTORS, true);
+                }
             }
-        } else if Rc::strong_count(&self.0) > 1 {
+        } else if self.0.gc_idx.get() == 0 {
             crate::vm::gc::possible_root(&self.0);
         }
     }

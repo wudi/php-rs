@@ -974,6 +974,7 @@ impl<'e> Compiler<'e> {
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             fn_cache_dirty: std::cell::Cell::new(false),
             method_cache: Default::default(),
+            static_method_cache: Default::default(),
             class_constant_cache: Default::default(),
             property_cache: Default::default(),
             has_integer_loops: false,

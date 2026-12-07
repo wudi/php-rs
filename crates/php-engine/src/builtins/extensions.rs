@@ -588,6 +588,10 @@ fn install_core(vm: &mut Vm) {
             b"fpm_get_status".as_slice().into(),
             super::errfuncs::fpm_get_status,
         );
+        fns.insert(
+            b"fpm_handle_request".as_slice().into(),
+            super::errfuncs::fpm_handle_request,
+        );
     }
     super::constants::register(vm);
 }
@@ -1269,11 +1273,17 @@ impl ExtensionRegistry {
             .get(*self.function_index.get(std::str::from_utf8(name).ok()?)?)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_custom_function(&self, name: &[u8]) -> bool {
         if !self.has_custom_functions {
             return false;
         }
+        self.is_custom_function_slow(name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_custom_function_slow(&self, name: &[u8]) -> bool {
         let lowercase;
         let name = if name.iter().any(u8::is_ascii_uppercase) {
             lowercase = name.to_ascii_lowercase();

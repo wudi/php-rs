@@ -136,7 +136,12 @@ impl ValueBuffer {
                 return slots;
             }
         }
-        self.values_mut().resize_undef_exact(count);
+        let values = self.values_mut();
+        if values.capacity() >= count {
+            values.resize_undef(count);
+        } else {
+            values.resize_undef_exact(count);
+        }
         self
     }
 
@@ -199,6 +204,30 @@ impl ValueBuffer {
     pub(crate) fn resize_undef(&mut self, len: usize) {
         if len != 0 || self.values.is_some() {
             self.values_mut().resize_undef(len);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_keep_capacity(&mut self) {
+        if let Some(values) = self.values.as_mut() {
+            values.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prepare_recycled_slots(&mut self, count: usize) {
+        if count == 0 {
+            self.clear_keep_capacity();
+            return;
+        }
+        let values = self.values_mut();
+        if !values.is_empty() {
+            values.clear();
+        }
+        if values.capacity() >= count {
+            values.resize_undef(count);
+        } else {
+            values.resize_undef_exact(count);
         }
     }
 

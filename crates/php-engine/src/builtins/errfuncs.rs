@@ -2604,6 +2604,69 @@ pub(crate) fn fastcgi_finish_request(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let body = vm.take_output();
     vm.capture_output();
     vm.sapi_finished_output = Some(body);
+    if let Some(mut hooks) = vm.fpm_worker_hooks.take() {
+        if !hooks.flushed {
+            (hooks.flush_response)(vm);
+            hooks.flushed = true;
+        }
+        vm.fpm_worker_hooks = Some(hooks);
+    }
+    Zval::Bool(true)
+}
+
+/// `fpm_handle_request(callable $handler): bool`: generic persistent-worker
+/// request loop hook for FPM mode. Runs `$handler()` for the current request
+/// (or accepts the next FastCGI request on subsequent calls), flushes the HTTP
+/// response, and returns `true` while the worker should keep accepting requests.
+pub(crate) fn fpm_handle_request(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let handler = arg(args, 0);
+    let Some(mut hooks) = vm.fpm_worker_hooks.take() else {
+        return Zval::Bool(false);
+    };
+    if hooks.first_pending {
+        hooks.first_pending = false;
+        hooks.flushed = false;
+    } else {
+        let next = (hooks.next_request)(vm);
+        let Some((server, method)) = next else {
+            vm.fpm_worker_hooks = Some(hooks);
+            return Zval::Bool(false);
+        };
+        hooks.flushed = false;
+        vm.request_method = method;
+        vm.response_code = 200;
+        vm.headers.clear();
+        vm.status_line = None;
+        vm.send_default_content_type = true;
+        vm.headers_sent = false;
+        vm.sapi_finished = false;
+        vm.sapi_finished_output = None;
+        if vm.ini_on(b"expose_php") {
+            vm.headers.push(
+                format!(
+                    "X-Powered-By: PHP/{}",
+                    crate::builtins::constants::PHP_VERSION
+                )
+                .into_bytes(),
+            );
+        }
+        vm.refresh_request_superglobals(server);
+        vm.capture_output();
+    }
+    vm.fpm_worker_hooks = Some(hooks);
+
+    let _ = vm.call_value(&handler, Vec::new());
+    if vm.exception.is_some() || vm.bailout || vm.exiting {
+        return Zval::Bool(false);
+    }
+
+    if let Some(mut hooks) = vm.fpm_worker_hooks.take() {
+        if !hooks.flushed {
+            (hooks.flush_response)(vm);
+            hooks.flushed = true;
+        }
+        vm.fpm_worker_hooks = Some(hooks);
+    }
     Zval::Bool(true)
 }
 

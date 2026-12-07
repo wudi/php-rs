@@ -95,6 +95,7 @@ impl StringHandle {
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Rc::ptr_eq(a.buffer(), b.buffer())
     }
+    #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         &self.buffer().buffer
     }
@@ -439,7 +440,7 @@ impl ZRef {
 
 /// The PHP value (`zval`). `Undef` marks unset CVs, holes and uninitialized
 /// typed properties, exactly like `IS_UNDEF`.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub enum Zval {
     #[default]
     Undef,
@@ -454,6 +455,36 @@ pub enum Zval {
     Resource(Rc<Resource>),
     /// An indirect property bucket copied out of Zend's hooked iterator.
     Indirect(Rc<IndirectProperty>),
+}
+
+impl Clone for Zval {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match self {
+            Zval::Undef => Zval::Undef,
+            Zval::Null => Zval::Null,
+            Zval::Bool(b) => Zval::Bool(*b),
+            Zval::Long(l) => Zval::Long(*l),
+            Zval::Double(d) => Zval::Double(*d),
+            Zval::Str(s) => Zval::Str(s.clone()),
+            Zval::Arr(a) => Zval::Arr(a.clone()),
+            Zval::Obj(o) => Zval::Obj(o.clone()),
+            Zval::Ref(r) => Zval::Ref(r.clone()),
+            other => other.clone_rare(),
+        }
+    }
+}
+
+impl Zval {
+    #[cold]
+    #[inline(never)]
+    fn clone_rare(&self) -> Self {
+        match self {
+            Zval::Resource(r) => Zval::Resource(r.clone()),
+            Zval::Indirect(i) => Zval::Indirect(i.clone()),
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Reads the type of the original property without retaining its object or

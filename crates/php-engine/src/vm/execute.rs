@@ -20,12 +20,14 @@ enum OpcodeContinuation {
     Leave,
 }
 
-struct DispatchCursor<'a> {
-    ops: &'a [Op],
-    op: &'a Op,
-    ip: usize,
-    timeout_countdown: u32,
-    can_fuse: bool,
+pub(super) struct DispatchCursor<'a> {
+    pub(super) ops: &'a [Op],
+    pub(super) op: &'a Op,
+    pub(super) ip: usize,
+    pub(super) timeout_countdown: u32,
+    pub(super) can_fuse: bool,
+    pub(super) fast_pure: bool,
+    pub(super) direct_fuse_tried: bool,
 }
 
 impl Vm<'_> {
@@ -341,11 +343,934 @@ impl Vm<'_> {
             let batch_loops = batch_loops && self.integer_batches_enabled;
             if batch_loops {
                 self.run_ops::<true>(fi, &oa);
+            } else if self.fpm_fast_cache
+                && self.frames[fi].flags & fflags::MAIN == 0
+                && self.const_expr_loc.is_none()
+                && self.delayed_oom.is_none()
+            {
+                self.run_ops_fast(base, fi, oa);
             } else {
                 self.run_ops::<false>(fi, &oa);
             }
         }
         self.depth -= 1;
+    }
+
+    fn run_ops_fast(&mut self, base: usize, mut fi: usize, mut oa: OpArrayRef) {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
+            self.run_ops::<false>(fi, &oa);
+            return;
+        }
+        let mut timeout_countdown = crate::timer::POLL_INTERVAL;
+        'frame: loop {
+            let ops = &oa.ops;
+            let literals = &oa.literals;
+            let depth = fi + 1;
+            let mut ip = self.frames[fi].ip as usize;
+            loop {
+                let op = &ops[ip];
+                match op.code {
+                    Opcode::Recv | Opcode::RecvInit => {
+                        if let Operand::Const(li) = op.op1
+                            && let Zval::Long(argno) = literals[li as usize]
+                        {
+                            let i = argno as usize - 1;
+                            let frame = &self.frames[fi];
+                            if i < frame.num_args as usize {
+                                let val = &frame.slots[i];
+                                if !val.is_undef() {
+                                    let ok = match frame
+                                        .func
+                                        .params
+                                        .get(i)
+                                        .and_then(|p| p.ty.as_ref())
+                                    {
+                                        None => true,
+                                        Some(ty) => super::calls::accepts_plain_value(ty, val),
+                                    };
+                                    if ok {
+                                        ip += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
+                        let frame = &self.frames[fi];
+                        let recv = match op.op1 {
+                            Operand::Unused => frame.this.as_ref(),
+                            Operand::Cv(i) => match &frame.slots[i as usize] {
+                                Zval::Obj(o) => Some(o),
+                                _ => None,
+                            },
+                            Operand::Tmp(i) => match &frame.slots[i as usize] {
+                                Zval::Obj(o)
+                                    if o.ce().magic.dtor.is_none()
+                                        && o.flags() & crate::object::oflags::NATIVE_DTOR == 0 =>
+                                {
+                                    Some(o)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(o) = recv
+                            && o.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0
+                            && let Operand::Tmp(dst) = op.result
+                            && matches!(
+                                frame.slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                        {
+                            let scope = frame.scope.as_ref().map(|s| s.id);
+                            if let Some(slot) = oa.property_cache.get(op.ext, o.ce().id, scope)
+                                && let Some(val) = super::objects::defined_property(o, slot)
+                                && !val.is_ref()
+                            {
+                                if let Operand::Tmp(i) = op.op1
+                                    && i != dst
+                                {
+                                    self.frames[fi].slots[i as usize] = Zval::Undef;
+                                }
+                                self.frames[fi].slots[dst as usize] = val;
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::FetchClassConstant if op.jmp != 0 && !op.op1.is_unused() => {
+                        if let Operand::Tmp(dst) = op.result
+                            && matches!(
+                                self.frames[fi].slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                            && let Some((id, index)) = oa.class_constant_cache.get_named(op.jmp)
+                        {
+                            let frame = &self.frames[fi];
+                            if let Some(Some(val)) = crate::class::query_class_by_id(id, |class| {
+                                Self::cached_class_constant_value(frame, class, index)
+                            }) {
+                                self.frames[fi].slots[dst as usize] = val;
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::InitArray if op.op1.is_unused() => {
+                        if let Operand::Tmp(dst) = op.result
+                            && matches!(
+                                self.frames[fi].slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                        {
+                            self.frames[fi].slots[dst as usize] =
+                                Zval::arr(crate::array::ZArray::new());
+                            ip += 1;
+                            continue;
+                        }
+                    }
+                    Opcode::InitStaticMethodCall
+                        if op.jmp != 0 && op.ext & crate::opcode::PARENT_HOOK == 0 =>
+                    {
+                        if let Some((cid, midx)) = oa.static_method_cache.get_named(op.jmp) {
+                            let ce = crate::class::class_by_id(cid);
+                            if let Some((_, func)) = ce.methods.get_index(midx) {
+                                if self.fpm_fast_cache
+                                    && func.is_static()
+                                    && matches!(func.body, crate::func::FuncBody::User(_))
+                                {
+                                    self.frames[fi].ip = ip as u32 + 1;
+                                    let mut cursor = DispatchCursor {
+                                        ops,
+                                        op,
+                                        ip,
+                                        timeout_countdown,
+                                        can_fuse: true,
+                                        fast_pure: false,
+                                        direct_fuse_tried: true,
+                                    };
+                                    if self.try_direct_fused_static_method_call(
+                                        fi,
+                                        &mut cursor,
+                                        &ce,
+                                        func,
+                                    ) {
+                                        timeout_countdown = cursor.timeout_countdown;
+                                        if self.frames.len() > depth {
+                                            let next_fi = self.frames.len() - 1;
+                                            if let Some(next_oa) = self.frames[next_fi].oa.clone()
+                                                && !next_oa.has_integer_loops
+                                            {
+                                                fi = next_fi;
+                                                oa = next_oa;
+                                                continue 'frame;
+                                            }
+                                            return;
+                                        }
+                                        if self.safepoint.get() == 0 {
+                                            ip = cursor.ip + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let mut c = super::Call::new(func.clone());
+                                c.called_scope = Some(ce);
+                                self.frames[fi].calls.push(c);
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::SendVal | Opcode::SendVarEx => {
+                        if self.try_send_value(fi, op) {
+                            ip += 1;
+                            continue;
+                        }
+                    }
+                    Opcode::Free => {
+                        if let Operand::Tmp(t) = op.op1
+                            && matches!(
+                                self.frames[fi].slots[t as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                        {
+                            self.frames[fi].slots[t as usize] = Zval::Undef;
+                            ip += 1;
+                            continue;
+                        }
+                    }
+                    Opcode::QmAssign => {
+                        if let Operand::Tmp(dst) = op.result {
+                            let slots = &mut self.frames[fi].slots;
+                            if matches!(
+                                slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            ) {
+                                let val = match op.op1 {
+                                    Operand::Const(i) => Some(literals[i as usize].clone()),
+                                    Operand::Cv(i) => match &slots[i as usize] {
+                                        Zval::Undef | Zval::Ref(_) => None,
+                                        v => Some(v.clone()),
+                                    },
+                                    Operand::Tmp(i) => match &slots[i as usize] {
+                                        Zval::Undef | Zval::Ref(_) => None,
+                                        _ => Some(std::mem::replace(
+                                            &mut slots[i as usize],
+                                            Zval::Undef,
+                                        )),
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(v) = val {
+                                    slots[dst as usize] = v;
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Coalesce if op.jmp as usize > ip => {
+                        if let Operand::Tmp(dst) = op.result {
+                            let slots = &mut self.frames[fi].slots;
+                            if matches!(
+                                slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            ) {
+                                let hit = match op.op1 {
+                                    Operand::Cv(i) => match &slots[i as usize] {
+                                        Zval::Undef | Zval::Null => Some(None),
+                                        Zval::Ref(_) => None,
+                                        v => Some(Some(v.clone())),
+                                    },
+                                    Operand::Tmp(i) => match &slots[i as usize] {
+                                        Zval::Undef | Zval::Null => {
+                                            slots[i as usize] = Zval::Undef;
+                                            Some(None)
+                                        }
+                                        Zval::Ref(_) => None,
+                                        _ => Some(Some(std::mem::replace(
+                                            &mut slots[i as usize],
+                                            Zval::Undef,
+                                        ))),
+                                    },
+                                    _ => None,
+                                };
+                                match hit {
+                                    Some(Some(v)) => {
+                                        slots[dst as usize] = v;
+                                        ip = op.jmp as usize;
+                                        continue;
+                                    }
+                                    Some(None) => {
+                                        ip += 1;
+                                        continue;
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                    Opcode::IssetIsEmptyCv if op.ext & !1 == 0 => {
+                        if let (Operand::Cv(src), Operand::Tmp(dst)) = (op.op1, op.result) {
+                            let slots = &mut self.frames[fi].slots;
+                            if matches!(
+                                slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            ) {
+                                let empty = op.ext & 1 != 0;
+                                let res = match &slots[src as usize] {
+                                    Zval::Undef | Zval::Null => Some(empty),
+                                    Zval::Bool(b) => Some(if empty { !*b } else { true }),
+                                    Zval::Long(l) => Some(if empty { *l == 0 } else { true }),
+                                    Zval::Str(s) => Some(if empty {
+                                        s.is_empty() || s.as_bytes() == b"0"
+                                    } else {
+                                        true
+                                    }),
+                                    Zval::Arr(a) => Some(if empty { a.is_empty() } else { true }),
+                                    Zval::Obj(o) if !o.ce().has_internal_handlers => Some(!empty),
+                                    _ => None,
+                                };
+                                if let Some(b) = res {
+                                    slots[dst as usize] = Zval::Bool(b);
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Assign => {
+                        if let Operand::Cv(dst) = op.op1 {
+                            let frame = &mut self.frames[fi];
+                            let old_safe = matches!(
+                                frame.slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            );
+                            let res_safe = match op.result {
+                                Operand::Unused => true,
+                                Operand::Tmp(r) => matches!(
+                                    frame.slots[r as usize],
+                                    Zval::Undef
+                                        | Zval::Null
+                                        | Zval::Bool(_)
+                                        | Zval::Long(_)
+                                        | Zval::Double(_)
+                                        | Zval::Str(_)
+                                ),
+                                _ => false,
+                            };
+                            if old_safe && res_safe {
+                                let val = match op.op2 {
+                                    Operand::Const(i) => Some(literals[i as usize].clone()),
+                                    Operand::Cv(i) => match &frame.slots[i as usize] {
+                                        Zval::Undef | Zval::Ref(_) => None,
+                                        v => Some(v.clone()),
+                                    },
+                                    Operand::Tmp(i) => match &frame.slots[i as usize] {
+                                        Zval::Undef | Zval::Ref(_) => None,
+                                        _ => Some(std::mem::replace(
+                                            &mut frame.slots[i as usize],
+                                            Zval::Undef,
+                                        )),
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(v) = val {
+                                    if let Operand::Tmp(r) = op.result {
+                                        frame.slots[r as usize] = v.clone();
+                                    }
+                                    frame.slots[dst as usize] = v;
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::Jmp => {
+                        let target = op.jmp as usize;
+                        if target > ip {
+                            ip = target;
+                            continue;
+                        }
+                    }
+                    Opcode::JmpZ | Opcode::JmpNz => {
+                        let nz = op.code == Opcode::JmpNz;
+                        let slots = &mut self.frames[fi].slots;
+                        let taken = match op.op1 {
+                            Operand::Tmp(i) => match &slots[i as usize] {
+                                Zval::Bool(b) => Some(*b == nz),
+                                Zval::Long(l) => Some((*l != 0) == nz),
+                                Zval::Null => Some(!nz),
+                                Zval::Str(s) => {
+                                    let t = (!s.is_empty() && s.as_bytes() != b"0") == nz;
+                                    slots[i as usize] = Zval::Undef;
+                                    Some(t)
+                                }
+                                _ => None,
+                            },
+                            Operand::Cv(i) => match &slots[i as usize] {
+                                Zval::Bool(b) => Some(*b == nz),
+                                Zval::Null => Some(!nz),
+                                Zval::Long(l) => Some((*l != 0) == nz),
+                                Zval::Str(s) => Some((!s.is_empty() && s.as_bytes() != b"0") == nz),
+                                Zval::Arr(a) => Some((!a.is_empty()) == nz),
+                                Zval::Obj(o) if !o.ce().has_internal_handlers => Some(nz),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(t) = taken {
+                            if !t {
+                                ip += 1;
+                                continue;
+                            }
+                            let target = op.jmp as usize;
+                            if target > ip {
+                                ip = target;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::IsIdentical | Opcode::IsNotIdentical
+                        if op.ext != crate::opcode::FUSE_NEXT_BRANCH =>
+                    {
+                        if let Operand::Tmp(dst) = op.result {
+                            let slots = &self.frames[fi].slots;
+                            if matches!(
+                                slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            ) {
+                                let borrow = |operand: Operand| -> Option<&Zval> {
+                                    match operand {
+                                        Operand::Const(i) => Some(&literals[i as usize]),
+                                        Operand::Cv(i) => match &slots[i as usize] {
+                                            Zval::Undef | Zval::Ref(_) => None,
+                                            v => Some(v),
+                                        },
+                                        _ => None,
+                                    }
+                                };
+                                if let (Some(a), Some(b)) = (borrow(op.op1), borrow(op.op2)) {
+                                    let same = match (a, b) {
+                                        (Zval::Null, Zval::Null) => Some(true),
+                                        (Zval::Null, _) | (_, Zval::Null) => Some(false),
+                                        (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
+                                        (Zval::Bool(_), _) | (_, Zval::Bool(_)) => Some(false),
+                                        (Zval::Long(x), Zval::Long(y)) => Some(x == y),
+                                        (Zval::Str(x), Zval::Str(y)) => Some(x == y),
+                                        _ => None,
+                                    };
+                                    if let Some(same) = same {
+                                        self.frames[fi].slots[dst as usize] =
+                                            Zval::Bool(same == (op.code == Opcode::IsIdentical));
+                                        ip += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::TypeCheck => {
+                        if let Operand::Tmp(dst) = op.result
+                            && matches!(
+                                self.frames[fi].slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                        {
+                            let val_ref = match op.op1 {
+                                Operand::Const(i) => Some(&literals[i as usize]),
+                                Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
+                                    Zval::Undef | Zval::Ref(_) => None,
+                                    v => Some(v),
+                                },
+                                _ => None,
+                            };
+                            if let Some(v) = val_ref {
+                                let ok = type_check(v, op.ext);
+                                self.frames[fi].slots[dst as usize] = Zval::Bool(ok);
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::BoolNot if op.ext != crate::opcode::FUSE_NEXT_BRANCH => {
+                        if let Operand::Tmp(dst) = op.result {
+                            let slots = &self.frames[fi].slots;
+                            if matches!(
+                                slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            ) {
+                                let truthy = match op.op1 {
+                                    Operand::Tmp(i) => match &slots[i as usize] {
+                                        Zval::Bool(b) => Some(*b),
+                                        Zval::Long(l) => Some(*l != 0),
+                                        Zval::Null => Some(false),
+                                        _ => None,
+                                    },
+                                    Operand::Cv(i) => match &slots[i as usize] {
+                                        Zval::Bool(b) => Some(*b),
+                                        Zval::Null => Some(false),
+                                        Zval::Long(l) => Some(*l != 0),
+                                        Zval::Str(s) => Some(!s.is_empty() && s.as_bytes() != b"0"),
+                                        Zval::Arr(a) => Some(!a.is_empty()),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(t) = truthy {
+                                    self.frames[fi].slots[dst as usize] = Zval::Bool(!t);
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::VerifyReturnType => {
+                        let frame = &mut self.frames[fi];
+                        if let Operand::Tmp(dst) = op.result
+                            && matches!(
+                                frame.slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                        {
+                            let val_ref = match op.op1 {
+                                Operand::Cv(i) | Operand::Tmp(i) => {
+                                    match &frame.slots[i as usize] {
+                                        Zval::Undef | Zval::Ref(_) => None,
+                                        v => Some(v),
+                                    }
+                                }
+                                Operand::Const(i) => Some(&literals[i as usize]),
+                                _ => None,
+                            };
+                            if let Some(vref) = val_ref {
+                                let ok = match frame.func.ret_type.as_ref() {
+                                    None => true,
+                                    Some(t) => super::calls::accepts_plain_value(t, vref),
+                                };
+                                if ok {
+                                    let v = match op.op1 {
+                                        Operand::Cv(i) => frame.slots[i as usize].clone(),
+                                        Operand::Tmp(i) => std::mem::replace(
+                                            &mut frame.slots[i as usize],
+                                            Zval::Undef,
+                                        ),
+                                        Operand::Const(i) => literals[i as usize].clone(),
+                                        _ => unreachable!(),
+                                    };
+                                    frame.slots[dst as usize] = v;
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::IssetIsEmptyDimObj
+                        if op.ext & !1 == 0 =>
+                    {
+                        if let Operand::Cv(arr_slot) = op.op1
+                            && let Operand::Tmp(dst) = op.result
+                            && let Zval::Arr(arr) = &self.frames[fi].slots[arr_slot as usize]
+                            && matches!(
+                                self.frames[fi].slots[dst as usize],
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            )
+                        {
+                            let key = match op.op2 {
+                                Operand::Const(ki) => Some(&literals[ki as usize]),
+                                Operand::Cv(ki) => Some(&self.frames[fi].slots[ki as usize]),
+                                Operand::Tmp(ki) => match &self.frames[fi].slots[ki as usize] {
+                                    Zval::Str(_) | Zval::Long(_) => {
+                                        Some(&self.frames[fi].slots[ki as usize])
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(key) = key {
+                                let predicate = op.code == Opcode::IssetIsEmptyDimObj;
+                                let empty = op.ext & 1 != 0;
+                                let res = query_plain_dimension(arr, key, |v| {
+                                    if predicate {
+                                        Zval::Bool(array_dim_predicate(v, empty))
+                                    } else {
+                                        v.deref()
+                                    }
+                                });
+                                if let Some(found) = res {
+                                    let out = match found {
+                                        Some(v) => Some(v),
+                                        None if predicate => Some(Zval::Bool(empty)),
+                                        None if op.code == Opcode::FetchDimIs => Some(Zval::Null),
+                                        None => None,
+                                    };
+                                    if let Some(val) = out {
+                                        if let Operand::Tmp(ki) = op.op2
+                                            && ki != dst
+                                        {
+                                            self.frames[fi].slots[ki as usize] = Zval::Undef;
+                                        }
+                                        self.frames[fi].slots[dst as usize] = val;
+                                        ip += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Opcode::InitMethodCall if op.ext != 0 && op.jmp == 0 => {
+                        let frame = &mut self.frames[fi];
+                        let recv = match op.op1 {
+                            Operand::Unused => frame.this.clone(),
+                            Operand::Cv(i) => match &frame.slots[i as usize] {
+                                Zval::Obj(o) => Some(o.clone()),
+                                _ => None,
+                            },
+                            Operand::Tmp(i) => match &frame.slots[i as usize] {
+                                Zval::Obj(_) => {
+                                    match std::mem::replace(
+                                        &mut frame.slots[i as usize],
+                                        Zval::Undef,
+                                    ) {
+                                        Zval::Obj(o) => Some(o),
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(o) = recv {
+                            let ce = o.ce();
+                            let cache_slot = op.ext & !crate::opcode::METHOD_NAME_LOWERCASE;
+                            let caller_scope = frame.scope.as_ref().map(|s| s.id);
+                            if !ce.has_internal_handlers
+                                && let Some(index) =
+                                    oa.method_cache.get_scoped(cache_slot, ce.id, caller_scope)
+                                && let Some((_, func)) = ce.methods.get_index(index)
+                                && matches!(func.body, crate::func::FuncBody::User(_))
+                                && !func.is_static()
+                            {
+                                let mut c = super::Call::new(func.clone());
+                                c.called_scope = Some(ce.clone());
+                                c.this = Some(o);
+                                frame.calls.push(c);
+                                ip += 1;
+                                continue;
+                            }
+                            if let Operand::Tmp(i) = op.op1 {
+                                frame.slots[i as usize] = Zval::Obj(o);
+                            } else {
+                                o.drop_borrow();
+                            }
+                        }
+                    }
+                    Opcode::InitMethodCall if op.jmp != 0 && op.ext != 0 => {
+                        self.frames[fi].ip = ip as u32 + 1;
+                        let mut cursor = DispatchCursor {
+                            ops,
+                            op,
+                            ip,
+                            timeout_countdown,
+                            can_fuse: true,
+                            fast_pure: false,
+                            direct_fuse_tried: true,
+                        };
+                        if self.try_direct_fused_method_call(fi, &mut cursor) {
+                            timeout_countdown = cursor.timeout_countdown;
+                            if self.frames.len() > depth {
+                                let next_fi = self.frames.len() - 1;
+                                if let Some(next_oa) = self.frames[next_fi].oa.clone()
+                                    && !next_oa.has_integer_loops
+                                {
+                                    fi = next_fi;
+                                    oa = next_oa;
+                                    continue 'frame;
+                                }
+                                return;
+                            }
+                            if self.safepoint.get() == 0 {
+                                ip = cursor.ip + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::InitDynamicCall => {
+                        self.frames[fi].ip = ip as u32 + 1;
+                        let mut cursor = DispatchCursor {
+                            ops,
+                            op,
+                            ip,
+                            timeout_countdown,
+                            can_fuse: true,
+                            fast_pure: false,
+                            direct_fuse_tried: true,
+                        };
+                        if self.try_direct_fused_dynamic_call(fi, &mut cursor) {
+                            timeout_countdown = cursor.timeout_countdown;
+                            if self.frames.len() > depth {
+                                let next_fi = self.frames.len() - 1;
+                                if let Some(next_oa) = self.frames[next_fi].oa.clone()
+                                    && !next_oa.has_integer_loops
+                                {
+                                    fi = next_fi;
+                                    oa = next_oa;
+                                    continue 'frame;
+                                }
+                                return;
+                            }
+                            if self.safepoint.get() == 0 {
+                                ip = cursor.ip + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp != 0 => {
+                        self.frames[fi].ip = ip as u32 + 1;
+                        let mut cursor = DispatchCursor {
+                            ops,
+                            op,
+                            ip,
+                            timeout_countdown,
+                            can_fuse: true,
+                            fast_pure: false,
+                            direct_fuse_tried: true,
+                        };
+                        if self.try_direct_fused_fcall(fi, &mut cursor) {
+                            timeout_countdown = cursor.timeout_countdown;
+                            if self.frames.len() != depth {
+                                let next_fi = self.frames.len() - 1;
+                                if next_fi >= base
+                                    && let Some(next_oa) = self.frames[next_fi].oa.clone()
+                                    && !next_oa.has_integer_loops
+                                {
+                                    fi = next_fi;
+                                    oa = next_oa;
+                                    continue 'frame;
+                                }
+                                return;
+                            }
+                            if self.safepoint.get() == 0 {
+                                ip = cursor.ip + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::Return
+                        if fi > base
+                            && self.frames[fi].flags
+                                & (fflags::MAIN
+                                    | fflags::GENERATOR
+                                    | fflags::NESTED
+                                    | fflags::CTOR)
+                                == 0
+                            && self.safepoint.get() == 0 =>
+                    {
+                        let ret_op = self.frames[fi].ret_op;
+                        let val = match op.op1 {
+                            Operand::Unused => Some(Zval::Null),
+                            Operand::Const(i) => Some(literals[i as usize].clone()),
+                            Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
+                                Zval::Undef | Zval::Ref(_) => None,
+                                v => Some(v.clone()),
+                            },
+                            Operand::Tmp(i) => match &self.frames[fi].slots[i as usize] {
+                                Zval::Undef | Zval::Ref(_) => None,
+                                _ => Some(std::mem::replace(
+                                    &mut self.frames[fi].slots[i as usize],
+                                    Zval::Undef,
+                                )),
+                            },
+                            _ => None,
+                        };
+                        if let Some(v) = val {
+                            if ret_op.is_unused() {
+                                drop(v);
+                                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                                    self.run_dtors_safe();
+                                }
+                                self.pop_or_recycle_frame(fi);
+                                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                                    self.run_dtors_safe();
+                                }
+                            } else {
+                                self.pop_or_recycle_frame(fi);
+                                match ret_op {
+                                    Operand::Tmp(i) | Operand::Cv(i) => {
+                                        self.frames[fi - 1].slots[i as usize] = v;
+                                    }
+                                    _ => {}
+                                }
+                                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                                    self.run_dtors_safe();
+                                }
+                            }
+                            if self.exception.is_none()
+                                && !self.exiting
+                                && !self.bailout
+                                && !self.abandoning
+                                && self.frames.len() == fi
+                                && self.frames[fi - 1].flags & fflags::MAIN == 0
+                                && let Some(caller_oa) = self.frames[fi - 1].oa.clone()
+                                && !caller_oa.has_integer_loops
+                            {
+                                fi -= 1;
+                                oa = caller_oa;
+                                continue 'frame;
+                            }
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+
+                // General slow path: sync ip and run full dispatch + event checks.
+                self.frames[fi].ip = ip as u32 + 1;
+                let mut cursor = DispatchCursor {
+                    ops,
+                    op,
+                    ip,
+                    timeout_countdown,
+                    can_fuse: true,
+                    fast_pure: false,
+                    direct_fuse_tried: true,
+                };
+                self.dispatch_cold(fi, &mut cursor);
+                if cursor.fast_pure {
+                    timeout_countdown = cursor.timeout_countdown;
+                    ip = self.frames[fi].ip as usize;
+                    continue;
+                }
+                let DispatchCursor {
+                    ip: cur_ip,
+                    op: cur_op,
+                    timeout_countdown: remaining,
+                    ..
+                } = cursor;
+                timeout_countdown = remaining;
+                if self.frames.len() != depth {
+                    if self.exception.is_none()
+                        && !self.exiting
+                        && !self.bailout
+                        && !self.abandoning
+                        && self.frames.len() > base
+                    {
+                        let next_fi = self.frames.len() - 1;
+                        if self.frames[next_fi].flags & fflags::MAIN == 0
+                            && let Some(next_oa) = self.frames[next_fi].oa.clone()
+                            && !next_oa.has_integer_loops
+                        {
+                            fi = next_fi;
+                            oa = next_oa;
+                            continue 'frame;
+                        }
+                    }
+                    return;
+                }
+                let pending_heap_work = self.safepoint.get() != 0;
+                if (pending_heap_work | self.exception.is_some() | self.exiting | self.bailout)
+                    || crate::builtins::pcntl::interrupt_requested()
+                {
+                    let mut location_override = None;
+                    match self.service_opcode_events(depth, &oa, cur_ip, &mut location_override) {
+                        OpcodeContinuation::RunTail => {}
+                        OpcodeContinuation::NextCatch => {
+                            ip = self.frames[fi].ip as usize;
+                            continue;
+                        }
+                        OpcodeContinuation::Leave => return,
+                    }
+                }
+                let target_ip = self.frames[fi].ip;
+                if self.delayed_oom.is_some()
+                    && (target_ip != cur_ip as u32 + 1
+                        || matches!(cur_op.code, Opcode::Jmp | Opcode::FastCall))
+                {
+                    self.handle_delayed_oom();
+                    return;
+                }
+                timeout_countdown -= 1;
+                if timeout_countdown == 0 {
+                    timeout_countdown = crate::timer::POLL_INTERVAL;
+                    let at_target = self
+                        .frames
+                        .get(fi)
+                        .is_some_and(|f| f.ip != cur_ip as u32 + 1)
+                        || matches!(cur_op.code, Opcode::Jmp | Opcode::FastCall);
+                    if !self.timer_tick_at(at_target) {
+                        return;
+                    }
+                }
+                ip = target_ip as usize;
+            }
+        }
     }
 
     fn run_ops<const BATCH_LOOPS: bool>(&mut self, fi: usize, oa: &OpArrayRef) {
@@ -381,8 +1306,14 @@ impl Vm<'_> {
                 ip,
                 timeout_countdown,
                 can_fuse: can_optimize && !has_loc_override,
+                fast_pure: false,
+                direct_fuse_tried: false,
             };
             self.dispatch(fi, &mut cursor);
+            if cursor.fast_pure {
+                timeout_countdown = cursor.timeout_countdown;
+                continue;
+            }
             let DispatchCursor {
                 ip,
                 op,
@@ -1018,6 +1949,11 @@ impl Vm<'_> {
         true
     }
 
+    #[inline(never)]
+    fn dispatch_cold(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
+        self.dispatch(fi, cursor);
+    }
+
     #[inline(always)]
     fn dispatch(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
         let op = cursor.op;
@@ -1127,6 +2063,9 @@ impl Vm<'_> {
                         if let Some(same) = same {
                             self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
                             fuse(self);
+                            cursor.fast_pure = self.fpm_fast_cache
+                                && self.frames[fi].ip as usize > ip
+                                && self.safepoint.get() == 0;
                             return;
                         }
                     }
@@ -1379,6 +2318,7 @@ impl Vm<'_> {
                     },
                     _ => None,
                 };
+                let fast_taken = taken.is_some();
                 let taken = match taken {
                     Some(t) => t,
                     None => {
@@ -1388,6 +2328,11 @@ impl Vm<'_> {
                 };
                 if taken {
                     self.frames[fi].ip = op.jmp;
+                    if fast_taken && op.jmp as usize > ip {
+                        cursor.fast_pure = self.fpm_fast_cache;
+                    }
+                } else if fast_taken {
+                    cursor.fast_pure = self.fpm_fast_cache;
                 }
             }
             JmpZEx | JmpNzEx => {
@@ -1762,6 +2707,12 @@ impl Vm<'_> {
             }
 
             InitFcallByName | InitNsFcallByName => {
+                if !cursor.direct_fuse_tried
+                    && op.jmp != 0
+                    && self.try_direct_fused_fcall(fi, cursor)
+                {
+                    return;
+                }
                 self.op_init_fcall(fi, op);
                 if op.jmp != 0 {
                     self.fuse_call_tail(fi, cursor);
@@ -1770,6 +2721,13 @@ impl Vm<'_> {
             InitUserCall => self.op_init_user_call(fi, op),
             InitDynamicCall => self.op_init_dynamic_call(fi, op),
             InitMethodCall => {
+                if !cursor.direct_fuse_tried
+                    && op.jmp != 0
+                    && op.ext != 0
+                    && self.try_direct_fused_method_call(fi, cursor)
+                {
+                    return;
+                }
                 self.op_init_method_call(fi, op);
                 if op.jmp != 0 {
                     self.fuse_call_tail(fi, cursor);

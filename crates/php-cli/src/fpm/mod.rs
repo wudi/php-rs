@@ -1075,8 +1075,7 @@ fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
                 }
             }
         }
-        let c = conn.as_mut().unwrap();
-        let keep = server::serve_connection(&pool, &mut st, c, &stop);
+        let keep = server::serve_connection(&pool, &mut st, &mut conn, &stop);
         if !keep {
             conn = None;
         }

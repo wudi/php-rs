@@ -453,6 +453,15 @@ fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // path resolved earlier keeps its answer until the bucket expires or
     // clearstatcache(true, ...) drops it
     let now = crate::builtins::datetime::now_secs();
+    if vm.fpm_fast_cache
+        && !vm.realpath_cache.contains_key(full.as_ref())
+        && let Some(hit) = fast_realpath_lookup_any(full.as_ref())
+    {
+        return match hit {
+            Some(resolved) => Zval::from(resolved),
+            None => Zval::Bool(false),
+        };
+    }
     let cached = vm
         .realpath_cache
         .get(full.as_ref())
@@ -513,29 +522,70 @@ fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
 
 /// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
 struct FastRealpathEntry {
-    resolved: Vec<u8>,
+    resolved: Option<Vec<u8>>,
     expires: std::time::Instant,
 }
 
 static FAST_REALPATH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+struct FastStatEntry {
+    stat: Option<StatBuf>,
+    checked_at: std::time::Instant,
+}
+
 thread_local! {
     static FAST_REALPATH_CACHE: std::cell::RefCell<(u64, crate::array::FastHashMap<Vec<u8>, FastRealpathEntry>)> =
+        std::cell::RefCell::new((0, crate::array::FastHashMap::default()));
+    static FAST_STAT_CACHE: std::cell::RefCell<(u64, crate::array::FastHashMap<Vec<u8>, FastStatEntry>)> =
         std::cell::RefCell::new((0, crate::array::FastHashMap::default()));
 }
 
 pub(crate) fn clear_fast_realpath_cache() {
     FAST_REALPATH_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     FAST_REALPATH_CACHE.with(|c| c.borrow_mut().1.clear());
+    FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
 }
 
-/// Fast thread-local realpath cache for FPM/server include resolution.
-/// Caches only positive resolutions with a short TTL and invalidates on
-/// `clearstatcache(true)`, hot reload, and path-mutating filesystem calls.
-pub fn tsrm_realpath_cached(path: &[u8]) -> Option<Vec<u8>> {
+fn fast_stat_lookup(full: &[u8]) -> Option<Option<StatBuf>> {
     let epoch = FAST_REALPATH_GEN.load(std::sync::atomic::Ordering::Acquire);
     let now = std::time::Instant::now();
-    let hit = FAST_REALPATH_CACHE.with(|c| {
+    FAST_STAT_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.0 != epoch {
+            guard.1.clear();
+            guard.0 = epoch;
+            return None;
+        }
+        guard
+            .1
+            .get(full)
+            .filter(|e| now.duration_since(e.checked_at) < std::time::Duration::from_secs(2))
+            .map(|e| e.stat)
+    })
+}
+
+fn fast_stat_store(full: Vec<u8>, stat: Option<StatBuf>) {
+    let _arena = crate::mem::pause();
+    let now = std::time::Instant::now();
+    FAST_STAT_CACHE.with(|c| {
+        let mut guard = c.borrow_mut();
+        if guard.1.len() >= 4096 {
+            guard.1.clear();
+        }
+        guard.1.insert(
+            full,
+            FastStatEntry {
+                stat,
+                checked_at: now,
+            },
+        );
+    });
+}
+
+fn fast_realpath_lookup_any(path: &[u8]) -> Option<Option<Vec<u8>>> {
+    let epoch = FAST_REALPATH_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let now = std::time::Instant::now();
+    FAST_REALPATH_CACHE.with(|c| {
         let mut guard = c.borrow_mut();
         if guard.0 != epoch {
             guard.1.clear();
@@ -547,11 +597,18 @@ pub fn tsrm_realpath_cached(path: &[u8]) -> Option<Vec<u8>> {
             .get(path)
             .filter(|e| e.expires > now)
             .map(|e| e.resolved.clone())
-    });
-    if hit.is_some() {
+    })
+}
+
+/// Fast thread-local realpath cache for FPM/server include resolution.
+/// Caches resolutions with a short TTL and invalidates on
+/// `clearstatcache(true)`, hot reload, and path-mutating filesystem calls.
+pub fn tsrm_realpath_cached(path: &[u8]) -> Option<Vec<u8>> {
+    if let Some(hit) = fast_realpath_lookup_any(path) {
         return hit;
     }
-    let resolved = tsrm_realpath(path)?;
+    let resolved = tsrm_realpath(path);
+    let now = std::time::Instant::now();
     let _arena = crate::mem::pause();
     FAST_REALPATH_CACHE.with(|c| {
         let mut guard = c.borrow_mut();
@@ -566,7 +623,7 @@ pub fn tsrm_realpath_cached(path: &[u8]) -> Option<Vec<u8>> {
             },
         );
     });
-    Some(resolved)
+    resolved
 }
 
 pub fn tsrm_realpath(path: &[u8]) -> Option<Vec<u8>> {
@@ -1544,7 +1601,18 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         fields_to_stat(&fields)
     } else {
         let full = absolute_path(&vm.cwd, path);
-        stat_local(&full, follow).ok()?
+        if vm.fpm_fast_cache
+            && follow
+            && let Some(cached) = fast_stat_lookup(&full)
+        {
+            cached?
+        } else {
+            let res = stat_local(&full, follow).ok();
+            if vm.fpm_fast_cache && follow {
+                fast_stat_store(full.into_owned(), res);
+            }
+            res?
+        }
     };
     if cacheable && !follow {
         vm.ext.stat_cache.store(false, path, stat);
@@ -1964,8 +2032,26 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
     let phar = path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://");
     if !phar && crate::builtins::streams::user_wrapper_class(vm, path).is_none() {
         let full = abs_path(vm, path);
+        if vm.fpm_fast_cache
+            && (which == libc::F_OK || which == libc::R_OK)
+            && let Some(cached) = fast_stat_lookup(&full)
+        {
+            return match cached {
+                Some(b) => which == libc::F_OK || stat_allows(&b, which),
+                None => false,
+            };
+        }
         let c = cstring(&full);
-        return unsafe { libc::access(c.as_ptr(), which) } == 0;
+        let ok = unsafe { libc::access(c.as_ptr(), which) } == 0;
+        if vm.fpm_fast_cache && which == libc::F_OK {
+            let st = if ok {
+                stat_local(&full, true).ok()
+            } else {
+                None
+            };
+            fast_stat_store(full, st);
+        }
+        return ok;
     }
     let Some(b) = do_stat(vm, path, STAT_CHECK) else {
         return false;
@@ -2069,6 +2155,7 @@ fn clearstatcache(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let clear_realpath = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let path = arg(args, 1);
     vm.ext.stat_cache.clear();
+    FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
     if clear_realpath {
         clear_fast_realpath_cache();
         if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
@@ -2172,6 +2259,7 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             // plain_wrapper.c:1653 clears the stat cache only: mkdir does not
             // drop realpath buckets (unlike unlink/rename/rmdir)
             vm.ext.stat_cache.clear();
+            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
             Zval::Bool(true)
         }
         Err(e) => {
@@ -2220,6 +2308,7 @@ fn rmdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // plain_wrapper.c:1560 clears both caches after rmdir
             vm.ext.stat_cache.clear();
+            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
             vm.realpath_cache.clear();
             Zval::Bool(true)
         }
@@ -2266,6 +2355,7 @@ fn unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return match super::phar::stream::unlink(vm, &path) {
             Ok(()) => {
                 vm.ext.stat_cache.clear();
+                FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
                 Zval::Bool(true)
             }
             Err(messages) => {
@@ -2280,6 +2370,7 @@ fn unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // plain_wrapper.c:1320 clears the stat and realpath caches
             vm.ext.stat_cache.clear();
+            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
             vm.realpath_cache.clear();
             Zval::Bool(true)
         }
@@ -2357,6 +2448,7 @@ fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return match super::phar::stream::rename(vm, &from, &to) {
             Ok(()) => {
                 vm.ext.stat_cache.clear();
+                FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
                 Zval::Bool(true)
             }
             Err(error) => {
@@ -2371,6 +2463,7 @@ fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // plain_wrapper.c:1428 clears the stat and realpath caches
             vm.ext.stat_cache.clear();
+            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
             vm.realpath_cache.clear();
             Zval::Bool(true)
         }
@@ -2605,6 +2698,7 @@ fn chmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let c = cstring(&full);
     if unsafe { libc::chmod(c.as_ptr(), mode as libc::mode_t) } == 0 {
         vm.ext.stat_cache.clear();
+        FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
         Zval::Bool(true)
     } else {
         let err = std::io::Error::last_os_error();
@@ -2654,6 +2748,7 @@ fn chown_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zva
     };
     if rc == 0 {
         vm.ext.stat_cache.clear();
+        FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
         Zval::Bool(true)
     } else {
         let err = std::io::Error::last_os_error();
@@ -2703,6 +2798,7 @@ fn chgrp_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zva
     };
     if rc == 0 {
         vm.ext.stat_cache.clear();
+        FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
         Zval::Bool(true)
     } else {
         let err = std::io::Error::last_os_error();
@@ -2819,6 +2915,7 @@ fn touch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // php_clear_stat_cache: the file the next stat must not be stale
             vm.ext.stat_cache.clear();
+            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
             Zval::Bool(true)
         }
         Err(err) => {

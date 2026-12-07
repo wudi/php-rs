@@ -373,6 +373,17 @@ pub struct FpmPipe {
     pub flush: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
+/// Next request provider callback for persistent FPM worker loops.
+pub type NextWorkerRequestFn = Box<dyn FnMut(&mut Vm) -> Option<(ServerRequest, Vec<u8>)>>;
+
+/// Generic SAPI hooks for persistent FPM worker scripts calling `fpm_handle_request($handler)`.
+pub struct FpmWorkerHooks {
+    pub flush_response: Box<dyn FnMut(&mut Vm)>,
+    pub next_request: NextWorkerRequestFn,
+    pub first_pending: bool,
+    pub flushed: bool,
+}
+
 #[derive(Default, Clone)]
 pub struct ServerRequest {
     /// `sapi_cli_server_register_variables`'s `$_SERVER` entries, in order
@@ -509,6 +520,8 @@ pub struct VmState {
     /// its stdout/stderr there (the master turns it into log lines), instead
     /// of the process stderr a CLI build uses.
     pub fpm_pipe: Option<FpmPipe>,
+    /// Generic persistent-worker hooks installed by `php-fpm` for `fpm_handle_request()`.
+    pub fpm_worker_hooks: Option<FpmWorkerHooks>,
     /// `PHP_VALUE` is applied while the previous request's shutdown flag is
     /// still set, so the diagnostic says "PHP Request Shutdown".
     pub ini_docref_shutdown: bool,
@@ -538,6 +551,8 @@ pub struct VmState {
     /// Host opt-in to bounded, process-wide, request-independent AST reuse.
     pub cache_source: bool,
     pub fpm_fast_cache: bool,
+    /// Recycled `ValueBuffer`s for FPM fast mode (24B per buffer, avoids TLS `SLOTS` and 300B `Frame` moves).
+    pub(crate) slot_pool: [Vec<crate::value_buffer::ValueBuffer>; 4],
     /// the SAPI keeps `header()` lines (cli-server) instead of dropping them
     pub sapi_header_keep: bool,
     /// `header()` used `SAPI_HEADER_REPLACE` (the default) rather than `$replace = false`
@@ -1062,6 +1077,7 @@ impl Vm<'_> {
             sapi_finished_output: None,
             fpm_status: None,
             fpm_pipe: None,
+            fpm_worker_hooks: None,
             ini_docref_shutdown: false,
             output_activated: false,
             headers: Vec::new(),
@@ -1076,6 +1092,7 @@ impl Vm<'_> {
             sapi_name: sapi,
             cache_source: false,
             fpm_fast_cache: false,
+            slot_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             sapi_header_keep: false,
             sapi_header_replace: true,
             server_request: None,
@@ -2308,56 +2325,22 @@ impl Vm<'_> {
         self.exit_status
     }
 
-    pub fn has_class_loaded(&self, lcname: &[u8]) -> bool {
-        self.classes.contains_key(lcname)
-    }
-
-    pub fn boot_warm_script(&mut self, src: &[u8], filename: &[u8]) -> bool {
-        self.execute_source(src, filename, false, false);
-        self.exception.is_none()
-            && !self.bailout
-            && !self.exiting
-            && self.exit_status == 0
-            && !self.frames.is_empty()
-    }
-
-    pub fn exec_warm_dispatch(
-        &mut self,
-        oa: &crate::opcode::OpArrayRef,
-        server: ServerRequest,
-    ) -> i32 {
-        self.server_request = Some(server.clone());
-        let order = self
-            .ini
-            .get(b"variables_order".as_slice())
-            .map(|v| v.to_vec())
-            .unwrap_or_else(|| b"EGPCS".to_vec());
-        let has = |c: u8| order.iter().any(|x| x.to_ascii_uppercase() == c);
-        self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), server);
-        self.exception = None;
-        self.exiting = false;
-        self.bailout = false;
-        self.exit_status = 0;
-        self.main_finished = false;
-        self.in_shutdown = false;
-        self.exec_isolated_file(oa.clone());
-        if self.exception.is_some() && !self.exiting {
-            self.uncaught_exception();
+    /// Refresh request superglobals (`$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`,
+    /// `$_REQUEST`) for the next request handled inside a persistent worker loop.
+    pub fn refresh_request_superglobals(&mut self, server: ServerRequest) {
+        let mut s = true;
+        let mut g = true;
+        let mut p = true;
+        let mut c = true;
+        if let Some(order) = self.ini.get(b"variables_order".as_slice()) {
+            let b = order.as_bytes();
+            s = b.iter().any(|x| x.eq_ignore_ascii_case(&b'S'));
+            g = b.iter().any(|x| x.eq_ignore_ascii_case(&b'G'));
+            p = b.iter().any(|x| x.eq_ignore_ascii_case(&b'P'));
+            c = b.iter().any(|x| x.eq_ignore_ascii_case(&b'C'));
         }
-        self.main_finished = true;
-        self.run_dtors();
-        self.exit_status
-    }
-
-    pub fn exec_warm_followup(&mut self, oa: &crate::opcode::OpArrayRef) -> i32 {
-        self.main_finished = false;
-        self.exec_isolated_file(oa.clone());
-        if self.exception.is_some() && !self.exiting {
-            self.uncaught_exception();
-        }
-        self.main_finished = true;
-        self.run_dtors();
-        self.exit_status
+        self.init_request_superglobals(s, g, p, c, &server);
+        self.server_request = Some(server);
     }
 
     fn run_script_in_request(&mut self, path: &std::path::Path, want_retval: bool) -> Option<Zval> {
@@ -2751,7 +2734,7 @@ impl Vm<'_> {
         // Returning early here avoids acquiring the global ENV_LOCK and reading
         // the entire OS environment on every HTTP/FPM request.
         if let Some(req) = self.server_request.clone() {
-            self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), req);
+            self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), &req);
             return;
         }
         let mut env = ZArray::new();
@@ -2940,7 +2923,7 @@ impl Vm<'_> {
         g: bool,
         p: bool,
         c: bool,
-        req: ServerRequest,
+        req: &ServerRequest,
     ) {
         use crate::array::Key;
         let mut server = ZArray::new();
@@ -3049,12 +3032,16 @@ impl Vm<'_> {
             }
             // `check_http_proxy` (php_variables.c): drop a request-supplied
             // HTTP_PROXY unless the process environ already has one (bug #72573).
-            let keep_proxy = {
-                let _env = crate::builtins::errfuncs::env_lock();
-                std::env::var_os("HTTP_PROXY").is_some() || std::env::var_os("http_proxy").is_some()
-            };
-            if !keep_proxy {
-                let _ = server.remove(&Key::from_bytes(b"HTTP_PROXY"));
+            let proxy_key = Key::from_bytes(b"HTTP_PROXY");
+            if server.get(&proxy_key).is_some() {
+                let keep_proxy = {
+                    let _env = crate::builtins::errfuncs::env_lock();
+                    std::env::var_os("HTTP_PROXY").is_some()
+                        || std::env::var_os("http_proxy").is_some()
+                };
+                if !keep_proxy {
+                    let _ = server.remove(&proxy_key);
+                }
             }
         }
         let mut get = ZArray::new();

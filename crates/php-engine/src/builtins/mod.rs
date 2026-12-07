@@ -935,7 +935,22 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
         return false;
     }
     let name = func.name.as_bytes();
-    if !matches!(name.len(), 4 | 8 | 9 | 11 | 13 | 14 | 16 | 22) {
+    let len = name.len();
+    if len < 4 {
+        return false;
+    }
+    let b0 = name[0].to_ascii_lowercase();
+    let candidate = match (argno, len, b0) {
+        (1, 13, b't') => true,                 // timezone_open
+        (1, 8 | 9, b'd') => true,              // dba_open, dba_popen
+        (1, 11, b'_') => func.scope.is_some(), // DateTimeZone::__construct
+        (2, 16, b'c') => true,                 // createfromformat
+        (2, 22, b'd') => true,                 // date_parse_from_format
+        (1 | 2, 14, b'b') => true,             // bindtextdomain
+        (1, 4, b'f') => func.scope.is_none(),  // ftok
+        _ => false,
+    };
+    if !candidate {
         return false;
     }
     zpp_path_arg_slow(func, argno)
