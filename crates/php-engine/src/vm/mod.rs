@@ -603,7 +603,7 @@ pub struct VmState {
     pub cache_source: bool,
     pub fpm_fast_cache: bool,
     /// Recycled `ValueBuffer`s for FPM fast mode (24B per buffer, avoids TLS `SLOTS` and `Frame` moves).
-    pub(crate) slot_pool: [Vec<crate::value_buffer::ValueBuffer>; 4],
+    pub(crate) slot_pool: [Vec<crate::value_buffer::ValueBuffer>; 6],
     /// Recycled `Box<FrameCold>` allocations for FPM fast mode (preserves the
     /// heap `Box` allocation across frames so `Frame.cold` avoids re-boxing).
     #[allow(clippy::vec_box)]
@@ -1160,7 +1160,14 @@ impl Vm<'_> {
             sapi_name: sapi,
             cache_source: false,
             fpm_fast_cache: false,
-            slot_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            slot_pool: [
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
             cold_frame_pool: Vec::new(),
             args_pool: Vec::new(),
             call_buf_pool: Vec::new(),

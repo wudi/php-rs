@@ -403,7 +403,8 @@ impl Vm<'_> {
                 if code_ptr == 0 {
                     let hits = oa.fast_jit_hits.get().wrapping_add(1);
                     oa.fast_jit_hits.set(hits);
-                    if hits >= 2 {
+                    let threshold = if oa.ops.len() > 64 { 16 } else { 2 };
+                    if hits >= threshold {
                         let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
                         code_ptr =
                             crate::fast_jit::compile_op_array(&oa, &self.frames[fi].func, scope_id);

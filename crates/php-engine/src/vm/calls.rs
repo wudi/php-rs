@@ -64,6 +64,56 @@ fn pass_func() -> FuncRef {
 // Only accept types that can be resolved without coercion, class lookup, or
 // consulting the current scope. References use the full verification path.
 #[inline]
+fn fast_substr_compare(
+    main: &[u8],
+    str2: &[u8],
+    offset: i64,
+    length: Option<i64>,
+    case_insensitive: bool,
+) -> Option<Zval> {
+    let main_len = main.len();
+    let start = if offset < 0 {
+        main_len.saturating_add_signed(offset as isize)
+    } else {
+        let s = offset as usize;
+        if s > main_len {
+            return None; // ValueError in PHP 8
+        }
+        s
+    };
+    let rem = main_len - start;
+    let cmp_len = match length {
+        None => rem.max(str2.len()),
+        Some(l) if l < 0 => return None, // ValueError in PHP 8
+        Some(l) => l as usize,
+    };
+    let a = &main[start..start + rem.min(cmp_len)];
+    let b = &str2[..str2.len().min(cmp_len)];
+    let ord = if case_insensitive {
+        let mut res = std::cmp::Ordering::Equal;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let c = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if c != std::cmp::Ordering::Equal {
+                res = c;
+                break;
+            }
+        }
+        if res == std::cmp::Ordering::Equal {
+            a.len().cmp(&b.len())
+        } else {
+            res
+        }
+    } else {
+        a.cmp(b)
+    };
+    let v = match ord {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    Some(Zval::Long(v))
+}
+
 fn fast_substr(s: &ZStr, off: i64, len: Option<i64>) -> Zval {
     let bytes = s.as_bytes();
     let slen = bytes.len() as i64;
@@ -1849,7 +1899,7 @@ impl Vm<'_> {
                 true
             }
             FuncBody::Builtin(_) => {
-                if nargs > 3
+                if nargs > 5
                     || self.sandbox.is_some()
                     || !self.bundled_function_semantics(&func)
                     || (self.timer.armed() && self.timer.expired())
@@ -1858,7 +1908,7 @@ impl Vm<'_> {
                 }
                 let caller = &self.frames[fi];
                 let literals = &caller.oa.as_ref().unwrap().literals;
-                let mut arg_refs: [&Zval; 3] = [&Zval::Undef; 3];
+                let mut arg_refs: [&Zval; 5] = [&Zval::Undef; 5];
                 for (idx, s_ip) in (cursor.ip + 1..end).enumerate() {
                     let send = &cursor.ops[s_ip];
                     arg_refs[idx] = match send.op1 {
@@ -1925,6 +1975,190 @@ impl Vm<'_> {
                         None => Some(Zval::Bool(false)),
                     }
                 }
+            }
+            (6, b's', b"strpos", [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
+                let hb = h.as_bytes();
+                let start = if *off < 0 {
+                    hb.len().checked_add_signed(*off as isize)?
+                } else {
+                    let s = *off as usize;
+                    if s > hb.len() {
+                        return None;
+                    }
+                    s
+                };
+                let nb = n.as_bytes();
+                if nb.is_empty() {
+                    Some(Zval::Long(start as i64))
+                } else if nb.len() == 1 {
+                    match hb[start..].iter().position(|&b| b == nb[0]) {
+                        Some(p) => Some(Zval::Long((start + p) as i64)),
+                        None => Some(Zval::Bool(false)),
+                    }
+                } else {
+                    match hb[start..].windows(nb.len()).position(|w| w == nb) {
+                        Some(p) => Some(Zval::Long((start + p) as i64)),
+                        None => Some(Zval::Bool(false)),
+                    }
+                }
+            }
+            (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask)]) => {
+                let sb = s.as_bytes();
+                let mb = mask.as_bytes();
+                let mut table = [false; 256];
+                for &b in mb {
+                    table[b as usize] = true;
+                }
+                let n = sb.iter().take_while(|&&b| table[b as usize]).count();
+                Some(Zval::Long(n as i64))
+            }
+            (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
+                let sb = s.as_bytes();
+                let start = if *off < 0 {
+                    sb.len().saturating_add_signed(*off as isize)
+                } else {
+                    (*off as usize).min(sb.len())
+                };
+                let mb = mask.as_bytes();
+                let mut table = [false; 256];
+                for &b in mb {
+                    table[b as usize] = true;
+                }
+                let n = sb[start..]
+                    .iter()
+                    .take_while(|&&b| table[b as usize])
+                    .count();
+                Some(Zval::Long(n as i64))
+            }
+            (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask)]) => {
+                let sb = s.as_bytes();
+                let mb = mask.as_bytes();
+                let mut table = [false; 256];
+                for &b in mb {
+                    table[b as usize] = true;
+                }
+                let n = sb.iter().take_while(|&&b| !table[b as usize]).count();
+                Some(Zval::Long(n as i64))
+            }
+            (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
+                let sb = s.as_bytes();
+                let start = if *off < 0 {
+                    sb.len().saturating_add_signed(*off as isize)
+                } else {
+                    (*off as usize).min(sb.len())
+                };
+                let mb = mask.as_bytes();
+                let mut table = [false; 256];
+                for &b in mb {
+                    table[b as usize] = true;
+                }
+                let n = sb[start..]
+                    .iter()
+                    .take_while(|&&b| !table[b as usize])
+                    .count();
+                Some(Zval::Long(n as i64))
+            }
+            (
+                6,
+                b's',
+                b"strspn",
+                [
+                    Zval::Str(s),
+                    Zval::Str(mask),
+                    Zval::Long(off),
+                    Zval::Long(len),
+                ],
+            ) => {
+                let sb = s.as_bytes();
+                let start = if *off < 0 {
+                    sb.len().saturating_add_signed(*off as isize)
+                } else {
+                    (*off as usize).min(sb.len())
+                };
+                let end = if *len < 0 {
+                    sb.len().saturating_add_signed(*len as isize).max(start)
+                } else {
+                    start.saturating_add(*len as usize).min(sb.len())
+                };
+                let mb = mask.as_bytes();
+                let mut table = [false; 256];
+                for &b in mb {
+                    table[b as usize] = true;
+                }
+                let n = sb[start..end]
+                    .iter()
+                    .take_while(|&&b| table[b as usize])
+                    .count();
+                Some(Zval::Long(n as i64))
+            }
+            (
+                7,
+                b's',
+                b"strcspn",
+                [
+                    Zval::Str(s),
+                    Zval::Str(mask),
+                    Zval::Long(off),
+                    Zval::Long(len),
+                ],
+            ) => {
+                let sb = s.as_bytes();
+                let start = if *off < 0 {
+                    sb.len().saturating_add_signed(*off as isize)
+                } else {
+                    (*off as usize).min(sb.len())
+                };
+                let end = if *len < 0 {
+                    sb.len().saturating_add_signed(*len as isize).max(start)
+                } else {
+                    start.saturating_add(*len as usize).min(sb.len())
+                };
+                let mb = mask.as_bytes();
+                let mut table = [false; 256];
+                for &b in mb {
+                    table[b as usize] = true;
+                }
+                let n = sb[start..end]
+                    .iter()
+                    .take_while(|&&b| !table[b as usize])
+                    .count();
+                Some(Zval::Long(n as i64))
+            }
+            (14, b's', b"substr_compare", [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
+                fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, None, false)
+            }
+            (
+                14,
+                b's',
+                b"substr_compare",
+                [Zval::Str(h), Zval::Str(n), Zval::Long(off), Zval::Long(len)],
+            ) => fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, Some(*len), false),
+            (
+                14,
+                b's',
+                b"substr_compare",
+                [
+                    Zval::Str(h),
+                    Zval::Str(n),
+                    Zval::Long(off),
+                    Zval::Null,
+                    Zval::Bool(ci),
+                ],
+            ) => fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, None, *ci),
+            (
+                14,
+                b's',
+                b"substr_compare",
+                [
+                    Zval::Str(h),
+                    Zval::Str(n),
+                    Zval::Long(off),
+                    Zval::Long(len),
+                    Zval::Bool(ci),
+                ],
+            ) => fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, Some(*len), *ci),
+            (3, b'o', b"ord", [Zval::Str(s)]) => {
+                Some(Zval::Long(s.as_bytes().first().copied().unwrap_or(0) as i64))
             }
             (7, b's', b"strrpos", [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
@@ -2587,6 +2821,10 @@ impl Vm<'_> {
             Some((2, 32))
         } else if num_slots <= 64 {
             Some((3, 64))
+        } else if num_slots <= 128 {
+            Some((4, 128))
+        } else if num_slots <= 512 {
+            Some((5, 512))
         } else {
             None
         }
@@ -2615,7 +2853,9 @@ impl Vm<'_> {
             8..=15 => Some((0, 8)),
             16..=31 => Some((1, 16)),
             32..=63 => Some((2, 32)),
-            64..=96 => Some((3, 64)),
+            64..=127 => Some((3, 64)),
+            128..=255 => Some((4, 128)),
+            256..=512 => Some((5, 512)),
             _ => None,
         };
         if let Some((b, bcap)) = bucket
@@ -4132,7 +4372,7 @@ impl Vm<'_> {
             }
             FuncBody::Builtin(_) | FuncBody::Native(_) => {
                 if self.fpm_fast_cache
-                    && call.args.len() <= 3
+                    && call.args.len() <= 5
                     && !call.has_named
                     && call.named.is_none()
                     && call.closure.is_none()
@@ -4149,6 +4389,7 @@ impl Vm<'_> {
                                 | b'j'
                                 | b'l'
                                 | b'm'
+                                | b'o'
                                 | b'p'
                                 | b'r'
                                 | b's'
@@ -4168,7 +4409,7 @@ impl Vm<'_> {
                     && self.bundled_function_semantics(&func)
                     && (!self.timer.armed() || !self.timer.expired())
                 {
-                    let mut arg_refs: [&Zval; 3] = [&Zval::Undef; 3];
+                    let mut arg_refs: [&Zval; 5] = [&Zval::Undef; 5];
                     let n = call.args.len();
                     let mut all_plain = true;
                     for (idx, v) in call.args.iter().enumerate() {

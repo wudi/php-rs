@@ -976,7 +976,7 @@ unsafe extern "C" fn helper_fast_do_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 
             && !vm.error_handler_call
             && let Some(call) = vm.frames[fi].calls.last()
             && matches!(call.func.body, crate::func::FuncBody::Builtin(_))
-            && call.args.len() <= 3
+            && call.args.len() <= 5
             && !call.has_named
             && call.named.is_none()
             && call.closure.is_none()
@@ -984,7 +984,7 @@ unsafe extern "C" fn helper_fast_do_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 
             && !call.is_ctor
             && vm.bundled_function_semantics(&call.func)
         {
-            let mut arg_refs: [&Zval; 3] = [&Zval::Undef; 3];
+            let mut arg_refs: [&Zval; 5] = [&Zval::Undef; 5];
             let n = call.args.len();
             let mut all_plain = true;
             for (idx, v) in call.args.iter().enumerate() {
@@ -1101,6 +1101,49 @@ unsafe extern "C" fn helper_fetch_dim(ctx: *mut JitCtx, op_idx: u32) -> u64 {
                         return next;
                     }
                     write_slot_scalar_checked(&mut slots[dst as usize], val);
+                    return (ip + 1) as u64;
+                }
+            } else if matches!(op.code, Opcode::FetchDimR | Opcode::FetchDimIs)
+                && let Some(Zval::Long(idx)) = key_ref
+            {
+                let str_byte = match op.op1 {
+                    Operand::Cv(i) | Operand::Tmp(i) => match &slots[i as usize] {
+                        Zval::Str(s) => {
+                            let b = s.as_bytes();
+                            let pos = if *idx < 0 {
+                                b.len().checked_add_signed(*idx as isize)
+                            } else {
+                                Some(*idx as usize)
+                            };
+                            pos.and_then(|p| b.get(p).copied())
+                        }
+                        _ => None,
+                    },
+                    Operand::Const(i) => match &literals[i as usize] {
+                        Zval::Str(s) => {
+                            let b = s.as_bytes();
+                            let pos = if *idx < 0 {
+                                b.len().checked_add_signed(*idx as isize)
+                            } else {
+                                Some(*idx as usize)
+                            };
+                            pos.and_then(|p| b.get(p).copied())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(byte) = str_byte {
+                    if let Operand::Tmp(ti) = op.op1 {
+                        slots[ti as usize] = Zval::Undef;
+                    }
+                    if let Operand::Tmp(ti) = op.op2 {
+                        slots[ti as usize] = Zval::Undef;
+                    }
+                    write_slot_scalar_checked(
+                        &mut slots[dst as usize],
+                        Zval::Str(ZStr::from_slice(&[byte])),
+                    );
                     return (ip + 1) as u64;
                 }
             }
@@ -2876,7 +2919,7 @@ pub(crate) fn compile_op_array(
     caller_scope: Option<u32>,
 ) -> usize {
     let l = layout();
-    if !l.valid || oa.ops.is_empty() || oa.ops.len() > 2048 || oa.num_slots > 256 {
+    if !l.valid || oa.ops.is_empty() || oa.ops.len() > 4096 || oa.num_slots > 1024 {
         return 1; // permanently skip
     }
     // Always attempt Fast-ABI compilation alongside full JIT so callers (including
@@ -2900,11 +2943,12 @@ pub(crate) fn compile_op_array(
     let mut a = Asm::new();
     let ops = &oa.ops;
     let nops = ops.len();
-    let mut op_offsets = vec![0usize; nops + 1];
+    let mut op_offsets = vec![usize::MAX; nops + 1];
 
     // Labels for shared epilogues
     let lbl_ret_done = a.new_local();
     let lbl_ret_deopt = a.new_local();
+    let lbl_real_deopt = a.new_local();
     let lbl_dispatch_ip = a.new_local();
 
     // --- Prologue: save x19..x25, x29, x30 (9 regs -> 80 bytes stack frame) ---
@@ -3755,22 +3799,32 @@ pub(crate) fn compile_op_array(
 
             Opcode::Add | Opcode::Sub
                 if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Const(_)) =>
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_))
+                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
             {
                 let Operand::Tmp(dst) = op.result else {
                     unreachable!()
                 };
                 let slow = a.new_local();
                 let done = a.new_local();
-                emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                let tmp1 = match op.op1 {
+                    Operand::Tmp(i) => Some(i),
+                    _ => None,
+                };
+                let tmp2 = match op.op2 {
+                    Operand::Tmp(i) => Some(i),
+                    _ => None,
+                };
+                if tmp1 != Some(dst) && tmp2 != Some(dst) {
+                    emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                }
                 let (b1, o1) = match op.op1 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
                     Operand::Const(i) => (X_LITS, i as usize * 16),
                     _ => unreachable!(),
                 };
                 let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
                     Operand::Const(i) => (X_LITS, i as usize * 16),
                     _ => unreachable!(),
                 };
@@ -3788,6 +3842,17 @@ pub(crate) fn compile_op_array(
                     a.subs_reg(1, 1, 2);
                 }
                 a.b_cond_local(COND_VS, slow);
+                if let Some(ti) = tmp1
+                    && ti != dst
+                {
+                    emit_store_undef(&mut a, l, ti);
+                }
+                if let Some(ti) = tmp2
+                    && ti != dst
+                    && tmp2 != tmp1
+                {
+                    emit_store_undef(&mut a, l, ti);
+                }
                 a.mov_u64(0, l.long_tag as u64);
                 a.strb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
                 a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
@@ -3799,10 +3864,52 @@ pub(crate) fn compile_op_array(
                 continue;
             }
 
+            Opcode::AssignOp
+                if op.result.is_unused()
+                    && (op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32)
+                    && matches!(op.op1, Operand::Cv(_))
+                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
+            {
+                let Operand::Cv(dst) = op.op1 else {
+                    unreachable!()
+                };
+                let (b2, o2) = match op.op2 {
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Const(i) => (X_LITS, i as usize * 16),
+                    _ => unreachable!(),
+                };
+                let slow = a.new_local();
+                let done = a.new_local();
+                a.ldrb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
+                a.cmp_w_imm(0, l.long_tag as u32);
+                a.b_cond_local(COND_NE, slow);
+                a.ldrb(0, b2, o2 + l.tag_off);
+                a.cmp_w_imm(0, l.long_tag as u32);
+                a.b_cond_local(COND_NE, slow);
+                a.ldr_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
+                a.ldr_x(2, b2, o2 + l.long_off);
+                if op.ext == Opcode::Add as u32 {
+                    a.adds_reg(1, 1, 2);
+                } else {
+                    a.subs_reg(1, 1, 2);
+                }
+                a.b_cond_local(COND_VS, slow);
+                if let Operand::Tmp(ti) = op.op2 {
+                    emit_store_undef(&mut a, l, ti);
+                }
+                a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
+                a.b_local(done);
+                a.bind_local(slow);
+                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                a.bind_local(done);
+                ip += 1;
+                continue;
+            }
+
             Opcode::IsSmaller | Opcode::IsSmallerOrEqual
                 if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Const(_)) =>
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_))
+                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
             {
                 let Operand::Tmp(dst) = op.result else {
                     unreachable!()
@@ -3812,20 +3919,28 @@ pub(crate) fn compile_op_array(
                 } else {
                     COND_LE
                 };
+                let tmp1 = match op.op1 {
+                    Operand::Tmp(i) => Some(i),
+                    _ => None,
+                };
+                let tmp2 = match op.op2 {
+                    Operand::Tmp(i) => Some(i),
+                    _ => None,
+                };
                 let fused = op.ext & FUSE_NEXT_BRANCH != 0 && ip + 1 < nops;
                 let slow = a.new_local();
                 let is_true = a.new_local();
                 let is_false = a.new_local();
-                if !fused {
+                if !fused && tmp1 != Some(dst) && tmp2 != Some(dst) {
                     emit_check_slot_scalar(&mut a, l, dst, 0, slow);
                 }
                 let (b1, o1) = match op.op1 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
                     Operand::Const(i) => (X_LITS, i as usize * 16),
                     _ => unreachable!(),
                 };
                 let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
                     Operand::Const(i) => (X_LITS, i as usize * 16),
                     _ => unreachable!(),
                 };
@@ -3837,6 +3952,14 @@ pub(crate) fn compile_op_array(
                 a.b_cond_local(COND_NE, slow);
                 a.ldr_x(1, b1, o1 + l.long_off);
                 a.ldr_x(2, b2, o2 + l.long_off);
+                if let Some(ti) = tmp1 {
+                    emit_store_undef(&mut a, l, ti);
+                }
+                if let Some(ti) = tmp2
+                    && tmp2 != tmp1
+                {
+                    emit_store_undef(&mut a, l, ti);
+                }
                 a.cmp_x_reg(1, 2);
                 a.b_cond_local(cond, is_true);
                 a.b_local(is_false);
@@ -5005,7 +5128,7 @@ pub(crate) fn compile_op_array(
                 a.mov_reg(0, X_CTX);
                 a.mov_u64(1, ip as u64);
                 a.call_helper(std::mem::offset_of!(HelperTable, fast_return));
-                a.cbnz_x_local(0, lbl_ret_deopt);
+                a.cbnz_x_local(0, lbl_real_deopt);
                 a.b_local(lbl_ret_done);
                 ip += 1;
                 continue;
@@ -5049,7 +5172,20 @@ pub(crate) fn compile_op_array(
     a.mov_u64(0, RET_DONE);
     emit_epilogue(&mut a);
 
+    // When a sequential helper advances ip by != 1 (e.g. fused branch/op in dispatch_cold),
+    // stay inside ARM64 JIT by jumping through `lbl_dispatch_ip` instead of deopting to `run_ops_fast`!
     a.bind_local(lbl_ret_deopt);
+    a.ldr_x(
+        X_TIMEOUT,
+        X_CTX,
+        std::mem::offset_of!(JitCtx, timeout_countdown),
+    );
+    a.ldr_w(0, X_CTX, std::mem::offset_of!(JitCtx, resume_ip));
+    a.b_local(lbl_dispatch_ip);
+
+    // Fallback target for mid-fusion `op_offsets[ip] == usize::MAX` or `helper_fast_return` deopt.
+    let real_deopt_pos = a.pos();
+    a.bind_local(lbl_real_deopt);
     a.str_x(
         X_TIMEOUT,
         X_CTX,
@@ -5065,7 +5201,12 @@ pub(crate) fn compile_op_array(
     let immhi = ((rel_bytes >> 2) as u32) & 0x7_FFFF;
     a.code[tbl_adr_pos] = 0x1000_0000 | (immlo << 29) | (immhi << 5) | 1;
     for &off in &op_offsets[..nops] {
-        let delta = (off as isize - table_start as isize) * 4;
+        let target = if off == usize::MAX {
+            real_deopt_pos
+        } else {
+            off
+        };
+        let delta = (target as isize - table_start as isize) * 4;
         a.emit(delta as i32 as u32);
     }
 
@@ -5479,7 +5620,7 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
     let num_slots = oa.num_slots as usize;
 
     let mut a = Asm::new();
-    let mut op_offsets = vec![0usize; nops + 1];
+    let mut op_offsets = vec![usize::MAX; nops + 1];
     let mut fast_edges: Vec<(usize, usize)> = Vec::new();
     let mut used_mask: u64 = if func.num_params() >= 64 {
         u64::MAX
@@ -6953,16 +7094,33 @@ fn emit_inline_assign_obj(
     a.b_cond_local(COND_NE, slow);
     a.ldr_x(4, 2, l.zobj_props_borrow_off);
     a.cbnz_x_local(4, slow);
-    // 3. Load &props[prop_slot] into x3; require existing value to be a defined scalar
-    //    (guarantees slot_flags[prop_slot] == 0 and overwriting drops nothing!).
+    // 3. Load &props[prop_slot] into x3; allow existing defined scalar OR shared Zval::Str (strong > 1).
+    //    (Both guarantee slot_flags[prop_slot] == 0 and overwriting cannot invoke PHP destructors!)
     a.ldr_x(3, 2, l.zobj_props_ptr_off);
     let prop_off = prop_slot as usize * 16;
     a.ldrb(4, 3, prop_off + l.tag_off);
     a.cmp_w_imm(4, l.undef_tag as u32);
     a.b_cond_local(COND_EQ, slow);
+    let old_ok = a.new_local();
+    let check_old_str = a.new_local();
     a.sub_imm(5, 4, l.scalar_min as u32);
     a.cmp_w_imm(5, (l.scalar_max - l.scalar_min) as u32);
-    a.b_cond_local(COND_HI, slow);
+    a.b_cond_local(COND_HI, check_old_str);
+    a.b_local(old_ok);
+    a.bind_local(check_old_str);
+    if l.inline_rc_ok {
+        a.cmp_w_imm(4, 0x0F);
+        a.b_cond_local(COND_HI, slow);
+        a.ldr_x(5, 3, prop_off + 8);
+        a.ldr_x(6, 5, 0);
+        a.cmp_x_imm(6, 1);
+        a.b_cond_local(COND_EQ, slow);
+    } else {
+        a.b_local(slow);
+    }
+    a.bind_local(old_ok);
+    // NOTE: if old was shared Zval::Str (strong > 1), we only decrement strong AFTER
+    // RHS validation succeeds (so slow fallback leaves old property untouched!).
     // 4. Validate RHS tag (not Undef/Ref + satisfies write_mask)
     let (rhs_base, rhs_off) = match rhs_op {
         Operand::Const(ci) => (X_LITS, ci as usize * 16),
@@ -6995,6 +7153,15 @@ fn emit_inline_assign_obj(
             a.b_cond_local(COND_HI, slow);
         }
         a.bind_local(type_ok);
+    }
+    // 4b. If old property value was a shared Zval::Str (strong > 1), release its ref inline!
+    if l.inline_rc_ok {
+        let old_not_str = a.new_local();
+        a.cmp_w_imm(4, 0x0F);
+        a.b_cond_local(COND_HI, old_not_str);
+        a.sub_imm(6, 6, 1);
+        a.str_x(6, 5, 0);
+        a.bind_local(old_not_str);
     }
     // 5. Write RHS into props[prop_slot]!
     match rhs_op {
@@ -7139,6 +7306,10 @@ fn is_fast_pure_builtin_name(name: &[u8]) -> bool {
             | b"str_ends_with"
             | b"strpos"
             | b"strrpos"
+            | b"strspn"
+            | b"strcspn"
+            | b"substr_compare"
+            | b"ord"
             | b"substr"
             | b"strtolower"
             | b"strtoupper"
