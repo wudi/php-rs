@@ -80,6 +80,7 @@ pub(crate) struct Layout {
     pub(crate) arr_shared_off: usize,
     pub(crate) arr_borrow_off: usize,
     pub(crate) arr_flags_off: usize,
+    pub(crate) arr_n_live_off: usize,
     pub(crate) arr_disc_off: usize,
     pub(crate) arr_packed_ptr_off: usize,
     pub(crate) arr_packed_len_off: usize,
@@ -134,6 +135,7 @@ fn probe_layout() -> Layout {
         arr_shared_off: 0,
         arr_borrow_off: 0,
         arr_flags_off: 0,
+        arr_n_live_off: 0,
         arr_disc_off: 0,
         arr_packed_ptr_off: 0,
         arr_packed_len_off: 0,
@@ -386,6 +388,7 @@ fn probe_layout() -> Layout {
             let inline_base = info.inline_base;
             let inline_size = info.inline_size;
             let flags_off = info.flags_off;
+            let n_live_off = info.n_live_off;
             let data_off = info.data_off;
             let data_size = info.data_size;
             let slots_ptr = info.slots_ptr;
@@ -437,7 +440,11 @@ fn probe_layout() -> Layout {
             let shared_zero = unsafe { ptr::read(p_base.add(shared_off) as *const usize) == 0 };
             let slot0_bytes: [u8; 16] = unsafe { ptr::read(slots_ptr as *const [u8; 16]) };
             let expected0 = zval_bytes(&Zval::Long(0x1111_2222_3333_4444_i64));
+            let n_live_ok = n_live_off.is_multiple_of(4)
+                && unsafe { ptr::read(p_base.add(n_live_off) as *const u32) == 2 }
+                && unsafe { ptr::read(e_base.add(n_live_off) as *const u32) == 0 };
             if shared_zero
+                && n_live_ok
                 && slot0_bytes == expected0
                 && let (Some(bo), Some(po), Some(lo), Some(disc)) =
                     (found_borrow, found_ptr, found_len, found_disc)
@@ -445,6 +452,7 @@ fn probe_layout() -> Layout {
                 l.arr_shared_off = shared_off;
                 l.arr_borrow_off = bo;
                 l.arr_flags_off = flags_off;
+                l.arr_n_live_off = n_live_off;
                 l.arr_disc_off = disc;
                 l.arr_packed_ptr_off = po;
                 l.arr_packed_len_off = lo;
@@ -7267,11 +7275,6 @@ pub(crate) fn compile_op_array(
                             {
                                 let slow_call = a.new_local();
                                 let name_bytes = callee_func.name.as_bytes();
-                                a.ldr_x(26, X_CTX, std::mem::offset_of!(JitCtx, fast_sp));
-                                a.ldr_x(7, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end));
-                                a.add_imm(8, 26, (nargs * 16) as u32);
-                                a.cmp_x_reg(8, 7);
-                                a.b_cond_local(COND_HI, slow_call);
                                 let call_op = &ops[end];
                                 let result_unused =
                                     call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0
@@ -7284,47 +7287,67 @@ pub(crate) fn compile_op_array(
                                 } else {
                                     None
                                 };
-                                if result_unused || ret_dst_slot.is_some() {
-                                    if let Some(dst) = ret_dst_slot {
-                                        emit_check_slot_scalar(&mut a, l, dst, 0, slow_call);
-                                    }
-                                    for (k, send) in ops[ip + 1..end].iter().enumerate() {
-                                        let (b, o) = match send.op1 {
-                                            Operand::Const(ci) => (X_LITS, ci as usize * 16),
-                                            Operand::Cv(si) | Operand::Tmp(si) => {
-                                                (X_SLOTS, si as usize * 16)
-                                            }
-                                            _ => unreachable!(),
-                                        };
-                                        a.ldp_x(2, 3, b, o);
-                                        a.stp_x(2, 3, 26, k * 16);
-                                    }
-                                    a.mov_reg(0, X_CTX);
-                                    a.mov_u64(1, name_bytes.as_ptr() as u64);
-                                    a.mov_u64(2, name_bytes.len() as u64);
-                                    a.mov_reg(3, 26);
-                                    a.mov_u64(4, nargs as u64);
-                                    match ret_dst_slot {
-                                        Some(dst) => a.add_imm(5, X_SLOTS, dst * 16),
-                                        None => a.mov_u64(5, 0),
-                                    }
-                                    a.call_helper(std::mem::offset_of!(
-                                        HelperTable,
-                                        fast_builtin_raw
-                                    ));
-                                    a.mov_u64(14, l.undef_tag as u64);
-                                    for k in 0..nargs {
-                                        a.strb(14, 26, k * 16 + l.tag_off);
-                                    }
-                                    a.cbnz_x_local(0, slow_call);
-                                    for send in &ops[ip + 1..end] {
-                                        if let Operand::Tmp(ti) = send.op1 {
-                                            emit_clear_tmp(&mut a, l, ti);
+                                if nargs == 1
+                                    && (result_unused || ret_dst_slot.is_some())
+                                    && emit_inline_pure_builtin_1(
+                                        &mut a,
+                                        l,
+                                        name_bytes,
+                                        ops[ip + 1].op1,
+                                        ret_dst_slot,
+                                        end + 1,
+                                        slow_call,
+                                    )
+                                {
+                                    a.bind_local(slow_call);
+                                } else {
+                                    a.ldr_x(26, X_CTX, std::mem::offset_of!(JitCtx, fast_sp));
+                                    a.ldr_x(7, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end));
+                                    a.add_imm(8, 26, (nargs * 16) as u32);
+                                    a.cmp_x_reg(8, 7);
+                                    a.b_cond_local(COND_HI, slow_call);
+                                    if result_unused || ret_dst_slot.is_some() {
+                                        if let Some(dst) = ret_dst_slot {
+                                            emit_check_slot_scalar(&mut a, l, dst, 0, slow_call);
                                         }
+                                        for (k, send) in ops[ip + 1..end].iter().enumerate() {
+                                            let (b, o) = match send.op1 {
+                                                Operand::Const(ci) => (X_LITS, ci as usize * 16),
+                                                Operand::Cv(si) | Operand::Tmp(si) => {
+                                                    (X_SLOTS, si as usize * 16)
+                                                }
+                                                _ => unreachable!(),
+                                            };
+                                            a.ldp_x(2, 3, b, o);
+                                            a.stp_x(2, 3, 26, k * 16);
+                                        }
+                                        a.mov_reg(0, X_CTX);
+                                        a.mov_u64(1, name_bytes.as_ptr() as u64);
+                                        a.mov_u64(2, name_bytes.len() as u64);
+                                        a.mov_reg(3, 26);
+                                        a.mov_u64(4, nargs as u64);
+                                        match ret_dst_slot {
+                                            Some(dst) => a.add_imm(5, X_SLOTS, dst * 16),
+                                            None => a.mov_u64(5, 0),
+                                        }
+                                        a.call_helper(std::mem::offset_of!(
+                                            HelperTable,
+                                            fast_builtin_raw
+                                        ));
+                                        a.mov_u64(14, l.undef_tag as u64);
+                                        for k in 0..nargs {
+                                            a.strb(14, 26, k * 16 + l.tag_off);
+                                        }
+                                        a.cbnz_x_local(0, slow_call);
+                                        for send in &ops[ip + 1..end] {
+                                            if let Operand::Tmp(ti) = send.op1 {
+                                                emit_clear_tmp(&mut a, l, ti);
+                                            }
+                                        }
+                                        a.b_op(end + 1);
                                     }
-                                    a.b_op(end + 1);
+                                    a.bind_local(slow_call);
                                 }
-                                a.bind_local(slow_call);
                             }
                             _ => {}
                         }
@@ -9060,16 +9083,41 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                             {
                                 let name_bytes = callee_func.name.as_bytes();
                                 let mat_lbl = get_mat(&mut a);
-                                emit_nested_fast_builtin_call(
-                                    &mut a,
-                                    l,
-                                    ops,
-                                    ip,
-                                    end,
-                                    name_bytes.as_ptr(),
-                                    name_bytes.len(),
-                                    mat_lbl,
-                                );
+                                let call_op = &ops[end];
+                                let result_unused =
+                                    call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0
+                                        || call_op.result.is_unused();
+                                let ret_dst_slot = if result_unused {
+                                    None
+                                } else if let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result
+                                {
+                                    Some(dst)
+                                } else {
+                                    None
+                                };
+                                let inlined = nargs == 1
+                                    && (result_unused || ret_dst_slot.is_some())
+                                    && emit_inline_pure_builtin_1(
+                                        &mut a,
+                                        l,
+                                        name_bytes,
+                                        ops[ip + 1].op1,
+                                        ret_dst_slot,
+                                        end + 1,
+                                        mat_lbl,
+                                    );
+                                if !inlined {
+                                    emit_nested_fast_builtin_call(
+                                        &mut a,
+                                        l,
+                                        ops,
+                                        ip,
+                                        end,
+                                        name_bytes.as_ptr(),
+                                        name_bytes.len(),
+                                        mat_lbl,
+                                    );
+                                }
                                 op_offsets[ip + 1..=end].fill(a.pos());
                                 fast_edges.push((ip, end + 1));
                                 if let Operand::Tmp(d) | Operand::Cv(d) = ops[end].result
@@ -9604,6 +9652,105 @@ fn emit_clean_fast_slots(a: &mut Asm, l: &Layout, num_slots: usize, used_mask: u
         a.add_imm(0, X_SLOTS, off as u32);
         a.call_helper(std::mem::offset_of!(HelperTable, drop_slot));
         a.bind_local(next);
+    }
+}
+
+#[inline]
+fn emit_store_long(a: &mut Asm, l: &Layout, dst: u32, val_reg: u32) {
+    let off = dst as usize * 16;
+    let tmp = if val_reg == 1 { 2 } else { 1 };
+    a.mov_u64(tmp, l.long_tag as u64);
+    a.strb(tmp, X_SLOTS, off + l.tag_off);
+    a.str_x(val_reg, X_SLOTS, off + l.long_off);
+}
+
+/// Zero-FFI ARM64 inline emitter for 1-arg `strlen`, `count`/`sizeof`, and `ord`.
+/// Returns `true` if emitted (branches to `next_op` on success or `slow_lbl` on bailout).
+fn emit_inline_pure_builtin_1(
+    a: &mut Asm,
+    l: &Layout,
+    name: &[u8],
+    arg: Operand,
+    ret_dst: Option<u32>,
+    next_op: usize,
+    slow_lbl: usize,
+) -> bool {
+    let (arg_base, arg_off, tmp_arg) = match arg {
+        Operand::Const(ci) => (X_LITS, ci as usize * 16, None),
+        Operand::Cv(si) => (X_SLOTS, si as usize * 16, None),
+        Operand::Tmp(si) if ret_dst != Some(si) => (X_SLOTS, si as usize * 16, Some(si)),
+        _ => return false,
+    };
+    match name {
+        b"strlen" => {
+            if let Some(dst) = ret_dst {
+                emit_check_slot_scalar(a, l, dst, 0, slow_lbl);
+            }
+            a.ldrb(0, arg_base, arg_off + l.tag_off);
+            a.cmp_w_imm(0, 0x0F);
+            a.b_cond_local(COND_HI, slow_lbl);
+            a.ldr_x(1, arg_base, arg_off + 8);
+            // LDR W0, [X1, #16] (PhpStringHeader.len, zero-extends X0)
+            a.emit(0xB940_1000 | (1 << 5));
+            if let Some(dst) = ret_dst {
+                emit_store_long(a, l, dst, 0);
+            }
+            if let Some(ti) = tmp_arg {
+                emit_clear_tmp(a, l, ti);
+            }
+            a.b_op(next_op);
+            true
+        }
+        b"ord" => {
+            if let Some(dst) = ret_dst {
+                emit_check_slot_scalar(a, l, dst, 0, slow_lbl);
+            }
+            a.ldrb(0, arg_base, arg_off + l.tag_off);
+            a.cmp_w_imm(0, 0x0F);
+            a.b_cond_local(COND_HI, slow_lbl);
+            a.ldr_x(1, arg_base, arg_off + 8);
+            // LDR W0, [X1, #16] (PhpStringHeader.len); PHP 8.5 deprecates len != 1.
+            a.emit(0xB940_1000 | (1 << 5));
+            a.cmp_w_imm(0, 1);
+            a.b_cond_local(COND_NE, slow_lbl);
+            a.ldrb(0, 1, 32);
+            if let Some(dst) = ret_dst {
+                emit_store_long(a, l, dst, 0);
+            }
+            if let Some(ti) = tmp_arg {
+                emit_clear_tmp(a, l, ti);
+            }
+            a.b_op(next_op);
+            true
+        }
+        b"count" | b"sizeof" if l.packed_arr_ok => {
+            if let Some(dst) = ret_dst {
+                emit_check_slot_scalar(a, l, dst, 0, slow_lbl);
+            }
+            a.ldrb(0, arg_base, arg_off + l.tag_off);
+            a.cmp_w_imm(0, l.arr_tag as u32);
+            a.b_cond_local(COND_NE, slow_lbl);
+            a.ldr_x(1, arg_base, arg_off + 8);
+            if l.rc_box_bias != 0 {
+                a.add_imm(1, 1, l.rc_box_bias as u32);
+            }
+            a.ldr_x(2, 1, l.arr_shared_off);
+            a.cbnz_x_local(2, slow_lbl);
+            a.ldr_x(2, 1, l.arr_borrow_off);
+            a.cmp_x_imm(2, 0);
+            a.b_cond_local(COND_LT, slow_lbl);
+            // LDR W0, [X1, #arr_n_live_off] (zero-extends X0)
+            a.emit(0xB940_0000 | (((l.arr_n_live_off as u32) / 4) << 10) | (1 << 5));
+            if let Some(dst) = ret_dst {
+                emit_store_long(a, l, dst, 0);
+            }
+            if let Some(ti) = tmp_arg {
+                emit_clear_tmp(a, l, ti);
+            }
+            a.b_op(next_op);
+            true
+        }
+        _ => false,
     }
 }
 

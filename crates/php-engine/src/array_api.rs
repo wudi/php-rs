@@ -17,6 +17,7 @@ pub(crate) struct PackedArrayProbeInfo {
     pub(crate) inline_base: usize,
     pub(crate) inline_size: usize,
     pub(crate) flags_off: usize,
+    pub(crate) n_live_off: usize,
     pub(crate) data_off: usize,
     pub(crate) data_size: usize,
     pub(crate) slots_ptr: usize,
@@ -1109,6 +1110,7 @@ impl ZArray {
             return None;
         };
         let flags_off = std::ptr::from_ref(&body.storage_flags) as usize - base;
+        let n_live_off = std::ptr::from_ref(&body.n_live) as usize - base;
         let data_off = std::ptr::from_ref(&body.data) as usize - base;
         let data_size = size_of_val(&body.data);
         Some(PackedArrayProbeInfo {
@@ -1116,6 +1118,7 @@ impl ZArray {
             inline_base,
             inline_size,
             flags_off,
+            n_live_off,
             data_off,
             data_size,
             slots_ptr: slots.as_ptr() as usize,
