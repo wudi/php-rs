@@ -4998,9 +4998,14 @@ pub(crate) fn compile_op_array(
             }
 
             Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::IssetIsEmptyDimObj => {
-                // Inline ARM64 fast path for packed ZArray reads: `$arr[$i]` with zero FFI!
+                // Inline ARM64 fast path for packed ZArray reads:
+                // - FetchDimR / FetchDimIs: `$arr[$i]` (FetchDimIs returns Null on OOB)
+                // - IssetIsEmptyDimObj (`isset`, ext == 0): returns Bool(true/false)
+                let is_fetch_r = op.code == Opcode::FetchDimR;
+                let is_fetch_is = op.code == Opcode::FetchDimIs;
+                let is_isset_dim = op.code == Opcode::IssetIsEmptyDimObj && op.ext == 0;
                 let mut done_inline = None;
-                if op.code == Opcode::FetchDimR
+                if (is_fetch_r || is_fetch_is || is_isset_dim)
                     && l.packed_arr_ok
                     && l.inline_rc_ok
                     && let Operand::Cv(arr_cv) = op.op1
@@ -5044,7 +5049,6 @@ pub(crate) fn compile_op_array(
                         a.ldr_x(4, 2, l.arr_shared_off);
                         a.cbnz_x_local(4, slow);
                         a.ldr_x(4, 2, l.arr_borrow_off);
-                        // tbnz x4, #63, slow (negative borrow = mutably borrowed)
                         a.cmp_x_imm(4, 0);
                         a.b_cond_local(COND_LT, slow);
                         a.ldrb(4, 2, l.arr_flags_off);
@@ -5054,9 +5058,14 @@ pub(crate) fn compile_op_array(
                         a.ldr_x(4, 2, l.arr_disc_off);
                         a.cbnz_x_local(4, slow);
                         // Guard 5: unsigned bounds check (rejects negative and >= len).
+                        let oob_lbl = if is_fetch_is || is_isset_dim {
+                            a.new_local()
+                        } else {
+                            slow
+                        };
                         a.ldr_x(4, 2, l.arr_packed_len_off);
                         a.cmp_x_reg(3, 4);
-                        a.b_cond_local(COND_HS, slow);
+                        a.b_cond_local(COND_HS, oob_lbl);
                         // x5 = packed_ptr + (idx << 4)
                         a.ldr_x(5, 2, l.arr_packed_ptr_off);
                         // ADD x5, x5, x3, LSL #4
@@ -5065,31 +5074,67 @@ pub(crate) fn compile_op_array(
                         a.ldrb(0, 5, l.tag_off);
                         a.cmp_w_imm(0, l.undef_tag as u32);
                         a.b_cond_local(COND_EQ, slow);
-                        // Scalar check: (tag - scalar_min) <= (scalar_max - scalar_min)
-                        let non_scalar = a.new_local();
-                        a.sub_imm(1, 0, l.scalar_min as u32);
-                        a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
-                        a.b_cond_local(COND_HI, non_scalar);
-                        a.ldp_x(0, 1, 5, 0);
-                        a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                        a.b_local(done);
-                        // Non-scalar: allow inline Rc bump for Str (<= 0x0F), Arr, Obj;
-                        // bail on Hole, Read, Vacant, Ref, Resource!
-                        a.bind_local(non_scalar);
-                        let do_rc = a.new_local();
-                        a.cmp_w_imm(0, 0x0F);
-                        a.b_cond_local(COND_LS, do_rc);
-                        a.cmp_w_imm(0, l.arr_tag as u32);
-                        a.b_cond_local(COND_EQ, do_rc);
-                        a.cmp_w_imm(0, l.obj_tag as u32);
-                        a.b_cond_local(COND_NE, slow);
-                        a.bind_local(do_rc);
-                        a.ldp_x(0, 1, 5, 0);
-                        a.ldr_x(4, 1, 0);
-                        a.add_imm(4, 4, 1);
-                        a.str_x(4, 1, 0);
-                        a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                        a.b_local(done);
+                        if is_isset_dim {
+                            // `isset($arr[$i])`: Null -> false; live non-Null scalar/Str/Arr/Obj -> true; else slow.
+                            a.cmp_w_imm(0, l.null_tag as u32);
+                            a.b_cond_local(COND_EQ, oob_lbl);
+                            let ret_true = a.new_local();
+                            a.sub_imm(1, 0, l.scalar_min as u32);
+                            a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
+                            a.b_cond_local(COND_LS, ret_true);
+                            a.cmp_w_imm(0, 0x0F);
+                            a.b_cond_local(COND_LS, ret_true);
+                            a.cmp_w_imm(0, l.arr_tag as u32);
+                            a.b_cond_local(COND_EQ, ret_true);
+                            a.cmp_w_imm(0, l.obj_tag as u32);
+                            a.b_cond_local(COND_NE, slow);
+                            a.bind_local(ret_true);
+                            let b_true = zval_bytes(&Zval::Bool(true));
+                            a.mov_u64(0, u64::from_ne_bytes(b_true[0..8].try_into().unwrap()));
+                            a.mov_u64(1, u64::from_ne_bytes(b_true[8..16].try_into().unwrap()));
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.b_local(done);
+                            a.bind_local(oob_lbl);
+                            let b_false = zval_bytes(&Zval::Bool(false));
+                            a.mov_u64(0, u64::from_ne_bytes(b_false[0..8].try_into().unwrap()));
+                            a.mov_u64(1, u64::from_ne_bytes(b_false[8..16].try_into().unwrap()));
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.b_local(done);
+                        } else {
+                            // Scalar check: (tag - scalar_min) <= (scalar_max - scalar_min)
+                            let non_scalar = a.new_local();
+                            a.sub_imm(1, 0, l.scalar_min as u32);
+                            a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
+                            a.b_cond_local(COND_HI, non_scalar);
+                            a.ldp_x(0, 1, 5, 0);
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.b_local(done);
+                            // Non-scalar: allow inline Rc bump for Str (<= 0x0F), Arr, Obj;
+                            // bail on Hole, Read, Vacant, Ref, Resource!
+                            a.bind_local(non_scalar);
+                            let do_rc = a.new_local();
+                            a.cmp_w_imm(0, 0x0F);
+                            a.b_cond_local(COND_LS, do_rc);
+                            a.cmp_w_imm(0, l.arr_tag as u32);
+                            a.b_cond_local(COND_EQ, do_rc);
+                            a.cmp_w_imm(0, l.obj_tag as u32);
+                            a.b_cond_local(COND_NE, slow);
+                            a.bind_local(do_rc);
+                            a.ldp_x(0, 1, 5, 0);
+                            a.ldr_x(4, 1, 0);
+                            a.add_imm(4, 4, 1);
+                            a.str_x(4, 1, 0);
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.b_local(done);
+                            if is_fetch_is {
+                                a.bind_local(oob_lbl);
+                                let b_null = zval_bytes(&Zval::Null);
+                                a.mov_u64(0, u64::from_ne_bytes(b_null[0..8].try_into().unwrap()));
+                                a.mov_u64(1, u64::from_ne_bytes(b_null[8..16].try_into().unwrap()));
+                                a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                                a.b_local(done);
+                            }
+                        }
                         a.bind_local(slow);
                         done_inline = Some(done);
                     }
@@ -5768,6 +5813,146 @@ pub(crate) fn compile_op_array(
             }
 
             Opcode::AssignDim => {
+                // Inline ARM64 fast path for in-place packed ZArray scalar overwrite: `$arr[$i] = $val`.
+                if l.packed_arr_ok
+                    && l.inline_rc_ok
+                    && op.result.is_unused()
+                    && ip + 1 < nops
+                    && ops[ip + 1].code == Opcode::OpData
+                    && let Operand::Cv(arr_cv) = op.op1
+                {
+                    let const_idx = match op.op2 {
+                        Operand::Const(ci) => match oa.literals[ci as usize] {
+                            Zval::Long(k) if k >= 0 => Some(k as u64),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let cv_idx = match op.op2 {
+                        Operand::Cv(si) => Some(si),
+                        _ => None,
+                    };
+                    let val_op = ops[ip + 1].op1;
+                    let val_ok = match val_op {
+                        Operand::Const(ci) => matches!(
+                            oa.literals[ci as usize],
+                            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                        ),
+                        Operand::Cv(si) => si != arr_cv,
+                        Operand::Tmp(_) => true,
+                        _ => false,
+                    };
+                    if (const_idx.is_some() || cv_idx.is_some()) && val_ok {
+                        let slow = a.new_local();
+                        let done = a.new_local();
+                        // Guard 1: arr_cv is Zval::Arr with strong == 1 && weak == 1 (unique, no COW).
+                        a.ldrb(0, X_SLOTS, arr_cv as usize * 16 + l.tag_off);
+                        a.cmp_w_imm(0, l.arr_tag as u32);
+                        a.b_cond_local(COND_NE, slow);
+                        a.ldr_x(2, X_SLOTS, arr_cv as usize * 16 + 8);
+                        a.ldr_x(4, 2, 0); // strong
+                        a.cmp_x_imm(4, 1);
+                        a.b_cond_local(COND_NE, slow);
+                        a.ldr_x(4, 2, 8); // weak (1 = no WeakArray handles)
+                        a.cmp_x_imm(4, 1);
+                        a.b_cond_local(COND_NE, slow);
+                        // Guard 2: load index into x3.
+                        if let Some(k) = const_idx {
+                            a.mov_u64(3, k);
+                        } else if let Some(idx_cv) = cv_idx {
+                            a.ldrb(0, X_SLOTS, idx_cv as usize * 16 + l.tag_off);
+                            a.cmp_w_imm(0, l.long_tag as u32);
+                            a.b_cond_local(COND_NE, slow);
+                            a.ldr_x(3, X_SLOTS, idx_cv as usize * 16 + l.long_off);
+                        }
+                        // Guard 3: ZArray inline (shared == 0), unborrowed (borrow == 0), !hash_reset, Packed.
+                        if l.rc_box_bias != 0 {
+                            a.add_imm(2, 2, l.rc_box_bias as u32);
+                        }
+                        a.ldr_x(4, 2, l.arr_shared_off);
+                        a.cbnz_x_local(4, slow);
+                        a.ldr_x(4, 2, l.arr_borrow_off);
+                        a.cbnz_x_local(4, slow);
+                        a.ldrb(4, 2, l.arr_flags_off);
+                        a.emit(0x7200_001F | (4 << 5));
+                        a.b_cond_local(COND_NE, slow);
+                        a.ldr_x(4, 2, l.arr_disc_off);
+                        a.cbnz_x_local(4, slow);
+                        // Guard 4: 0 <= idx < len.
+                        a.ldr_x(4, 2, l.arr_packed_len_off);
+                        a.cmp_x_reg(3, 4);
+                        a.b_cond_local(COND_HS, slow);
+                        // x5 = packed_ptr + (idx << 4)
+                        a.ldr_x(5, 2, l.arr_packed_ptr_off);
+                        a.emit(0x8B00_0000 | (4 << 10) | (3 << 16) | (5 << 5) | 5);
+                        // Guard 5: existing slot must be a live scalar (no Hole, no Read, no Ref, no Drop).
+                        a.ldrb(0, 5, l.tag_off);
+                        a.cmp_w_imm(0, l.undef_tag as u32);
+                        a.b_cond_local(COND_EQ, slow);
+                        a.sub_imm(1, 0, l.scalar_min as u32);
+                        a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
+                        a.b_cond_local(COND_HI, slow);
+                        // Guard 6 + store RHS.
+                        match val_op {
+                            Operand::Const(ci) => {
+                                a.ldp_x(0, 1, X_LITS, ci as usize * 16);
+                                a.stp_x(0, 1, 5, 0);
+                            }
+                            Operand::Tmp(ti) => {
+                                a.ldrb(0, X_SLOTS, ti as usize * 16 + l.tag_off);
+                                a.cmp_w_imm(0, l.undef_tag as u32);
+                                a.b_cond_local(COND_EQ, slow);
+                                a.cmp_w_imm(0, l.ref_tag as u32);
+                                a.b_cond_local(COND_EQ, slow);
+                                a.ldp_x(0, 1, X_SLOTS, ti as usize * 16);
+                                a.stp_x(0, 1, 5, 0);
+                                a.mov_u64(0, l.undef_tag as u64);
+                                a.strb(0, X_SLOTS, ti as usize * 16 + l.tag_off);
+                            }
+                            Operand::Cv(si) => {
+                                a.ldrb(0, X_SLOTS, si as usize * 16 + l.tag_off);
+                                a.cmp_w_imm(0, l.undef_tag as u32);
+                                a.b_cond_local(COND_EQ, slow);
+                                let non_sc = a.new_local();
+                                a.sub_imm(1, 0, l.scalar_min as u32);
+                                a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
+                                a.b_cond_local(COND_HI, non_sc);
+                                a.ldp_x(0, 1, X_SLOTS, si as usize * 16);
+                                a.stp_x(0, 1, 5, 0);
+                                a.b_local(done);
+                                a.bind_local(non_sc);
+                                let do_rc = a.new_local();
+                                a.cmp_w_imm(0, 0x0F);
+                                a.b_cond_local(COND_LS, do_rc);
+                                a.cmp_w_imm(0, l.arr_tag as u32);
+                                a.b_cond_local(COND_EQ, do_rc);
+                                a.cmp_w_imm(0, l.obj_tag as u32);
+                                a.b_cond_local(COND_NE, slow);
+                                a.bind_local(do_rc);
+                                a.ldp_x(0, 1, X_SLOTS, si as usize * 16);
+                                a.ldr_x(4, 1, 0);
+                                a.add_imm(4, 4, 1);
+                                a.str_x(4, 1, 0);
+                                a.stp_x(0, 1, 5, 0);
+                            }
+                            _ => unreachable!(),
+                        }
+                        a.b_local(done);
+                        a.bind_local(slow);
+                        emit_branching_helper_call(
+                            &mut a,
+                            ip as u32,
+                            ip + 2,
+                            std::mem::offset_of!(HelperTable, assign_dim),
+                            lbl_ret_done,
+                            lbl_dispatch_ip,
+                        );
+                        a.bind_local(done);
+                        op_offsets[ip + 1] = a.pos();
+                        ip += 2;
+                        continue;
+                    }
+                }
                 emit_branching_helper_call(
                     &mut a,
                     ip as u32,
