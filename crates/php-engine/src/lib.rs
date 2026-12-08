@@ -25,6 +25,8 @@ mod identity_set;
 mod include_stat;
 #[cfg(feature = "jit")]
 pub mod jit;
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod jit_cranelift;
 pub(crate) mod kernel;
 pub mod mem;
 #[cfg(not(target_os = "wasi"))]

@@ -44,43 +44,43 @@ pub(crate) const RET_DEOPT: u64 = 1;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Layout {
-    tag_off: usize,
-    undef_tag: u8,
-    null_tag: u8,
-    bool_tag: u8,
-    long_tag: u8,
-    double_tag: u8,
-    arr_tag: u8,
-    obj_tag: u8,
-    ref_tag: u8,
-    bool_val_off: usize,
-    long_off: usize,
-    obj_ptr_off: usize,
-    rc_box_bias: usize,
+pub(crate) struct Layout {
+    pub(crate) tag_off: usize,
+    pub(crate) undef_tag: u8,
+    pub(crate) null_tag: u8,
+    pub(crate) bool_tag: u8,
+    pub(crate) long_tag: u8,
+    pub(crate) double_tag: u8,
+    pub(crate) arr_tag: u8,
+    pub(crate) obj_tag: u8,
+    pub(crate) ref_tag: u8,
+    pub(crate) bool_val_off: usize,
+    pub(crate) long_off: usize,
+    pub(crate) obj_ptr_off: usize,
+    pub(crate) rc_box_bias: usize,
     /// True when Zval::Str (tag <= 0x0f), Zval::Arr, and Zval::Obj all store
     /// a non-null `*const RcBox` at offset 8 with `strong: usize` at `[ptr + 0]`.
-    inline_rc_ok: bool,
+    pub(crate) inline_rc_ok: bool,
     // True when undef..=double are contiguous scalar tags (no Drop needed)
-    scalars_contiguous: bool,
-    scalar_min: u8,
-    scalar_max: u8,
+    pub(crate) scalars_contiguous: bool,
+    pub(crate) scalar_min: u8,
+    pub(crate) scalar_max: u8,
     // ZObject offsets
-    zobj_ce_off: usize,
-    zobj_flags_off: usize,
-    zobj_props_ptr_off: usize,
-    zobj_props_len_off: usize,
-    zobj_props_borrow_off: usize,
+    pub(crate) zobj_ce_off: usize,
+    pub(crate) zobj_flags_off: usize,
+    pub(crate) zobj_props_ptr_off: usize,
+    pub(crate) zobj_props_len_off: usize,
+    pub(crate) zobj_props_borrow_off: usize,
     // ClassEntry offsets
-    ce_id_off: usize,
+    pub(crate) ce_id_off: usize,
     // Property cache blocked flags mask
-    prop_blocked_flags: u32,
-    valid: bool,
+    pub(crate) prop_blocked_flags: u32,
+    pub(crate) valid: bool,
 }
 
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
 
-fn layout() -> &'static Layout {
+pub(crate) fn layout() -> &'static Layout {
     LAYOUT.get_or_init(probe_layout)
 }
 
@@ -399,52 +399,54 @@ fn alloc_code(code: &[u32]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
-struct HelperTable {
-    exec_op: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    exec_op_seq: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    clone_to_slot: unsafe extern "C" fn(*mut Zval, *const Zval),
-    drop_slot: unsafe extern "C" fn(*mut Zval),
-    truthy_ptr: unsafe extern "C" fn(*const Zval) -> u64,
-    identical_ptrs: unsafe extern "C" fn(*const Zval, *const Zval) -> u64,
-    fast_return: unsafe extern "C" fn(*mut JitCtx, u32, u32) -> u64,
-    fused_method_call: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fused_fcall: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fast_do_fcall: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    timer_tick: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fetch_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    send_val: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    assign_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    init_method_unfused: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    init_static_method: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    init_dynamic_call: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fetch_class_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    concat: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    instanceof_obj: unsafe extern "C" fn(*mut JitCtx, u32, *const Zval) -> u64,
-    dim_raw: unsafe extern "C" fn(*const Zval, *const Zval, *mut Zval, u64) -> u64,
-    concat_raw: unsafe extern "C" fn(*const Zval, *const Zval, *mut Zval) -> u64,
-    assign_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fe_fetch: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fast_cast: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fast_builtin_raw:
+pub(crate) struct HelperTable {
+    pub(crate) exec_op: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) exec_op_seq: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) clone_to_slot: unsafe extern "C" fn(*mut Zval, *const Zval),
+    pub(crate) drop_slot: unsafe extern "C" fn(*mut Zval),
+    pub(crate) truthy_ptr: unsafe extern "C" fn(*const Zval) -> u64,
+    pub(crate) identical_ptrs: unsafe extern "C" fn(*const Zval, *const Zval) -> u64,
+    pub(crate) fast_return: unsafe extern "C" fn(*mut JitCtx, u32, u32) -> u64,
+    pub(crate) fused_method_call: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fused_fcall: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fast_do_fcall: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) timer_tick: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fetch_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) send_val: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) assign_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) init_method_unfused: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) init_static_method: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) init_dynamic_call: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fetch_class_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) concat: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) instanceof_obj: unsafe extern "C" fn(*mut JitCtx, u32, *const Zval) -> u64,
+    pub(crate) dim_raw: unsafe extern "C" fn(*const Zval, *const Zval, *mut Zval, u64) -> u64,
+    pub(crate) concat_raw: unsafe extern "C" fn(*const Zval, *const Zval, *mut Zval) -> u64,
+    pub(crate) assign_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fe_fetch: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fast_cast: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fast_builtin_raw:
         unsafe extern "C" fn(*mut JitCtx, *const u8, usize, *const Zval, usize, *mut Zval) -> u64,
-    accepts_plain: unsafe extern "C" fn(*const crate::types::TypeDecl, *const Zval) -> u64,
-    instanceof_raw: unsafe extern "C" fn(*mut JitCtx, *const OpArray, u32, *const Zval) -> u64,
-    op_new: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fe_reset: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    declare_lambda: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fe_free: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    init_fcall_unfused: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    arr_is_empty: unsafe extern "C" fn(*const Zval) -> u64,
-    new_empty_array: unsafe extern "C" fn(*mut Zval),
-    send_prop: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
-    assign_prop_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    add_array_elem: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fetch_list: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fetch_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u64,
-    fetch_class_const_idx: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
-    fetch_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    fused_method_call_frame: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) accepts_plain:
+        unsafe extern "C" fn(*const crate::types::TypeDecl, *const Zval) -> u64,
+    pub(crate) instanceof_raw:
+        unsafe extern "C" fn(*mut JitCtx, *const OpArray, u32, *const Zval) -> u64,
+    pub(crate) op_new: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fe_reset: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) declare_lambda: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fe_free: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) init_fcall_unfused: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) arr_is_empty: unsafe extern "C" fn(*const Zval) -> u64,
+    pub(crate) new_empty_array: unsafe extern "C" fn(*mut Zval),
+    pub(crate) send_prop: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
+    pub(crate) assign_prop_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) add_array_elem: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fetch_list: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fetch_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u64,
+    pub(crate) fetch_class_const_idx: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
+    pub(crate) fetch_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    pub(crate) fused_method_call_frame: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
 }
 
 static HELPERS: HelperTable = HelperTable {
@@ -495,21 +497,21 @@ static HELPERS: HelperTable = HelperTable {
 };
 
 #[repr(C)]
-struct JitCtx {
-    vm: *mut Vm<'static>,
-    oa: *const OpArray,
-    slots: *mut Zval,
-    this_ptr: *const ZObject,
-    literals: *const Zval,
-    helpers: *const HelperTable,
-    fast_sp: *mut Zval,
-    fast_sp_end: *mut Zval,
-    fi: usize,
-    base: usize,
-    depth: usize,
-    num_args: u64,
-    timeout_countdown: i64,
-    resume_ip: u32,
+pub(crate) struct JitCtx {
+    pub(crate) vm: *mut Vm<'static>,
+    pub(crate) oa: *const OpArray,
+    pub(crate) slots: *mut Zval,
+    pub(crate) this_ptr: *const ZObject,
+    pub(crate) literals: *const Zval,
+    pub(crate) helpers: *const HelperTable,
+    pub(crate) fast_sp: *mut Zval,
+    pub(crate) fast_sp_end: *mut Zval,
+    pub(crate) fi: usize,
+    pub(crate) base: usize,
+    pub(crate) depth: usize,
+    pub(crate) num_args: u64,
+    pub(crate) timeout_countdown: i64,
+    pub(crate) resume_ip: u32,
 }
 
 type JitEntryFn = unsafe extern "C" fn(*mut JitCtx) -> u64;
@@ -6390,7 +6392,7 @@ fn emit_fallback_branching(a: &mut Asm, op_idx: u32, lbl_done: usize, lbl_dispat
     a.b_local(lbl_dispatch);
 }
 
-fn can_change_ip(code: Opcode) -> bool {
+pub(crate) fn can_change_ip(code: Opcode) -> bool {
     matches!(
         code,
         Opcode::Jmp

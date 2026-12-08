@@ -399,15 +399,35 @@ impl Vm<'_> {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             if self.is_jit_enabled() && self.frames[fi].flags & fflags::MAIN == 0 {
                 let mut code_ptr = oa.fast_jit_code.get();
+                let hits = oa.fast_jit_hits.get().wrapping_add(1);
+                oa.fast_jit_hits.set(hits);
                 if code_ptr == 0 {
-                    let hits = oa.fast_jit_hits.get().wrapping_add(1);
-                    oa.fast_jit_hits.set(hits);
                     let threshold = if oa.ops.len() > 64 { 32 } else { 16 };
                     if hits >= threshold {
                         let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
                         code_ptr =
                             crate::fast_jit::compile_op_array(&oa, &self.frames[fi].func, scope_id);
                         oa.fast_jit_code.set(code_ptr);
+                    }
+                } else {
+                    #[cfg(feature = "jit")]
+                    if code_ptr > 1 && hits == crate::jit_cranelift::TIER2_THRESHOLD {
+                        // Optional Tier-2 Cranelift promotion when enabled via PHP_RS_TIER2=1.
+                        static TIER2_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        if *TIER2_ON.get_or_init(|| {
+                            std::env::var_os("PHP_RS_TIER2").is_some_and(|v| v == "1")
+                        }) {
+                            let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
+                            let t2 = crate::jit_cranelift::compile_op_array(
+                                &oa,
+                                &self.frames[fi].func,
+                                scope_id,
+                            );
+                            if t2 > 1 {
+                                code_ptr = t2;
+                                oa.fast_jit_code.set(t2);
+                            }
+                        }
                     }
                 }
                 if code_ptr > 1 {
