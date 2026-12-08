@@ -1893,14 +1893,14 @@ impl Vm<'_> {
             if ok_sends {
                 let frame = &self.frames[fi];
                 let lits = &frame.oa.as_ref().unwrap().literals;
-                let resolve_str = |opnd: Operand| -> Option<&[u8]> {
+                let resolve_zstr = |opnd: Operand| -> Option<&ZStr> {
                     let v = match opnd {
                         Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
                         Operand::Const(i) => &lits[i as usize],
                         _ => return None,
                     };
                     match v {
-                        Zval::Str(s) => Some(s.as_bytes()),
+                        Zval::Str(s) => Some(s),
                         _ => None,
                     }
                 };
@@ -1935,13 +1935,17 @@ impl Vm<'_> {
                     _ => true,
                 };
                 if matches_ok
-                    && let Some(pat) = resolve_str(s0.op1)
-                    && let Some(subj) = resolve_str(s1.op1)
+                    && let Some(pat) = resolve_zstr(s0.op1)
+                    && let Some(subj) = resolve_zstr(s1.op1)
                     && let Some(flags) = resolve_long(4, 0)
                     && let Some(offset) = resolve_long(5, 0)
                     && let Some((ret_val, matches_arr)) =
                         crate::builtins::pcre::fast_preg_match_matches(
-                            self, pat, subj, flags, offset,
+                            self,
+                            pat,
+                            subj.as_bytes(),
+                            flags,
+                            offset,
                         )
                 {
                     let call_op = &cursor.ops[end];
@@ -2108,7 +2112,7 @@ impl Vm<'_> {
         let first = *name.first()?;
         match (name.len(), first, name, args) {
             (10, b'p', b"preg_match", [Zval::Str(pat), Zval::Str(subj)]) => {
-                crate::builtins::pcre::fast_preg_match_2(self, pat.as_bytes(), subj.as_bytes())
+                crate::builtins::pcre::fast_preg_match_2(self, pat, subj.as_bytes())
             }
             (6, b's', b"strlen", [Zval::Str(s)]) => Some(Zval::Long(s.len() as i64)),
             (12, b's', b"str_contains", [Zval::Str(h), Zval::Str(n)]) => {

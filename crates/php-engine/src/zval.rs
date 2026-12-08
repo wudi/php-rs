@@ -289,7 +289,7 @@ impl Drop for ZRef {
     #[inline(always)]
     fn drop(&mut self) {
         // refcount decremented to non-zero: possible cycle root
-        if KernelRc::strong_count(&self.0) > 1 {
+        if KernelRc::strong_count(&self.0) > 1 && self.0.gc_idx.get() == 0 {
             self.drop_possible_root();
         }
     }

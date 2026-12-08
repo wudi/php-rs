@@ -212,13 +212,40 @@ impl Vm<'_> {
         let mut stacked: smallvec::SmallVec<[ZObj; 4]> = smallvec::SmallVec::new();
         loop {
             let mut already = stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur));
-            // a suspended yield-from: step into the delegate, or over it
-            // once it has returned (`zend_generator_get_current`)
-            if let Some(inner) = Self::delegate_gen(&cur) {
-                let inner_state = Self::gen_state(&inner);
+            // Single borrow to step into a suspended `yield from` generator delegate
+            // (or promote it once finished) without redundant RefCell borrows or clones.
+            enum DelegateStep {
+                None,
+                Promote(ZObj),
+                RunningErr,
+                DoInitStop,
+                StepInto(ZObj, Option<Frame>),
+            }
+            let step = with_gen(&cur, |g| {
+                let Some(Delegate::Gen(inner)) = &g.delegate else {
+                    return DelegateStep::None;
+                };
+                if g.state != GenState::Suspended {
+                    return DelegateStep::None;
+                }
+                let inner_state = Self::gen_state(inner);
                 if inner_state == GenState::Finished {
-                    // the parent's frame attributes the ClosedGeneratorException
-                    // and receives the delegate's return value
+                    return DelegateStep::Promote(inner.clone());
+                }
+                if inner_state == GenState::Running {
+                    return DelegateStep::RunningErr;
+                }
+                let do_init = std::mem::take(&mut g.do_init);
+                if do_init && inner_state != GenState::Created {
+                    return DelegateStep::DoInitStop;
+                }
+                let frame = if already { None } else { g.frame.take() };
+                DelegateStep::StepInto(inner.clone(), frame)
+            })
+            .unwrap_or(DelegateStep::None);
+            match step {
+                DelegateStep::None => {}
+                DelegateStep::Promote(inner) => {
                     if !already {
                         if !self.lift_frame(&cur, &mut stacked) {
                             break;
@@ -227,23 +254,20 @@ impl Vm<'_> {
                     }
                     let fi = Some(self.frames.len() - 1);
                     self.promote_delegate(&cur, &inner, fi);
-                } else {
-                    // zend_generator_resume checks CURRENTLY_RUNNING before
-                    // ZEND_GENERATOR_DO_INIT, so a delegate whose fiber
-                    // suspended inside it still rejects the resume
-                    if inner_state == GenState::Running {
-                        self.plain_error("Cannot resume an already running generator");
-                        break;
-                    }
-                    // ZEND_GENERATOR_DO_INIT: the first resumption does not
-                    // advance a delegate that already has a value
-                    let do_init =
-                        with_gen(&cur, |g| std::mem::take(&mut g.do_init)).unwrap_or(false);
-                    if do_init && inner_state != GenState::Created {
-                        break;
-                    }
-                    if !self.lift_frame(&cur, &mut stacked) {
-                        break;
+                }
+                DelegateStep::RunningErr => {
+                    self.plain_error("Cannot resume an already running generator");
+                    break;
+                }
+                DelegateStep::DoInitStop => break,
+                DelegateStep::StepInto(inner, opt_frame) => {
+                    if !already {
+                        let Some(mut f) = opt_frame else {
+                            break;
+                        };
+                        f.flags |= fflags::NESTED | fflags::GENERATOR;
+                        self.frames.push(f);
+                        stacked.push(cur);
                     }
                     cur = inner;
                     continue;

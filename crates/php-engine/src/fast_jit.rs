@@ -366,7 +366,7 @@ fn probe_layout() -> Layout {
             Zval::Long(0x1111_2222_3333_4444_i64),
         )]));
         let a_hash2 = crate::array::ArrayHandle::new(crate::array::ZArray::from_entries(
-            (0..10)
+            (0..20)
                 .map(|i| {
                     (
                         crate::array::Key::Str(ZStr::from(format!("k{i}"))),
@@ -2842,7 +2842,7 @@ unsafe extern "C" fn helper_fast_builtin_span(
             };
             let res = crate::builtins::pcre::fast_preg_match_matches(
                 vm,
-                pat.as_bytes(),
+                pat,
                 subj.as_bytes(),
                 flags,
                 offset,
@@ -9965,8 +9965,10 @@ mod tests {
     fn probe_layout_succeeds() {
         let l = probe_layout();
         eprintln!(
-            "valid={} tag_off={} undef={:#x} null={:#x} bool={:#x} long={:#x} double={:#x} arr={:#x} obj={:#x} ref={:#x} obj_ptr_off={} ce_off={} ce_id_off={} props_ptr={} props_len={} props_borrow={}",
+            "valid={} packed_arr_ok={} hash_arr_ok={} tag_off={} undef={:#x} null={:#x} bool={:#x} long={:#x} double={:#x} arr={:#x} obj={:#x} ref={:#x} bptr={} sptr={} slen={} bkey={} bval={}",
             l.valid,
+            l.packed_arr_ok,
+            l.hash_arr_ok,
             l.tag_off,
             l.undef_tag,
             l.null_tag,
@@ -9976,13 +9978,14 @@ mod tests {
             l.arr_tag,
             l.obj_tag,
             l.ref_tag,
-            l.obj_ptr_off,
-            l.zobj_ce_off,
-            l.ce_id_off,
-            l.zobj_props_ptr_off,
-            l.zobj_props_len_off,
-            l.zobj_props_borrow_off,
+            l.arr_hash_buckets_ptr_off,
+            l.arr_hash_slots_ptr_off,
+            l.arr_hash_slots_len_off,
+            l.arr_bucket_key_off,
+            l.arr_bucket_val_off,
         );
         assert!(l.valid, "FastJit layout probe must succeed on ARM64 macOS");
+        assert!(l.packed_arr_ok, "FastJit packed_arr_ok must succeed");
+        assert!(l.hash_arr_ok, "FastJit hash_arr_ok must succeed");
     }
 }

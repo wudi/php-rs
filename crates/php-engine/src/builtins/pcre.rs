@@ -112,6 +112,9 @@ impl Pce {
 
 struct Globals {
     cache: FastIndexMap<Vec<u8>, Rc<Pce>>,
+    /// Small pointer-identity MRU ring for `ZStr` regex patterns (cleared on
+    /// request reset and cache eviction so `ZStr::ptr_eq` is always sound).
+    mru: Vec<(ZStr, Rc<Pce>)>,
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     jit_stack: *mut pcre2_jit_stack_8,
@@ -137,6 +140,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
             );
             Globals {
                 cache: FastIndexMap::default(),
+                mru: Vec::with_capacity(16),
                 cctx,
                 mctx,
                 jit_stack,
@@ -474,6 +478,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     with_g(|g| {
         if g.cache.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
+            g.mru.clear();
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.cache.retain(|_, v| {
                 if num_clean > 0 && Rc::strong_count(v) == 1 {
@@ -583,18 +588,37 @@ struct Matcher<'a> {
     subject: &'a [u8],
 }
 
+#[inline]
+fn lookup_cached_zstr(regex: &ZStr) -> Option<Rc<Pce>> {
+    with_g(|g| {
+        for (k, pce) in &g.mru {
+            if ZStr::ptr_eq(k, regex) {
+                return Some(pce.clone());
+            }
+        }
+        let pce = g.cache.get(regex.as_bytes()).cloned()?;
+        if g.mru.len() >= 16 {
+            g.mru.remove(0);
+        }
+        g.mru.push((regex.clone(), pce.clone()));
+        Some(pce)
+    })
+}
+
 /// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
-/// non-UTF8 patterns with zero Frame/Arguments/ZArray allocation.
-pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &[u8], subject: &[u8]) -> Option<Zval> {
+/// patterns with zero Frame/Arguments/ZArray allocation.
+pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
     if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR || ctype_string().is_some() {
         return None;
     }
-    let pce = with_g(|g| g.cache.get(regex).cloned())?;
-    if pce.utf() {
-        return None;
-    }
+    let pce = lookup_cached_zstr(regex)?;
+    let options = if pce.utf() && !subject.is_ascii() {
+        0
+    } else {
+        PCRE2_NO_UTF_CHECK
+    };
     let mut m = Matcher::new(vm, &pce, subject);
-    let rc = m.first(0, PCRE2_NO_UTF_CHECK);
+    let rc = m.first(0, options);
     if rc >= 0 {
         Some(Zval::Long(1))
     } else if rc == PCRE2_ERROR_NOMATCH {
@@ -608,7 +632,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &[u8], subject: &[u8]) -> Option
 /// Avoids creating a `ZRef`, `Call`, `Frame`, and `Arguments` on the dominant hot path.
 pub(crate) fn fast_preg_match_matches(
     vm: &Vm,
-    regex: &[u8],
+    regex: &ZStr,
     subject: &[u8],
     flags: i64,
     start_offset: i64,
@@ -622,7 +646,7 @@ pub(crate) fn fast_preg_match_matches(
     {
         return None;
     }
-    let pce = with_g(|g| g.cache.get(regex).cloned())?;
+    let pce = lookup_cached_zstr(regex)?;
     let options = if pce.utf() && !subject.is_ascii() {
         0
     } else {
@@ -740,6 +764,11 @@ thread_local! {
 /// by address against the previous request's freed heap.
 pub fn reset() {
     VALID_UTF8.with(|v| v.borrow_mut().clear());
+    G.with(|g| {
+        if let Some(globals) = &mut *g.borrow_mut() {
+            globals.mru.clear();
+        }
+    });
 }
 
 fn is_known_valid_utf8(s: &ZStr, start: usize) -> bool {
