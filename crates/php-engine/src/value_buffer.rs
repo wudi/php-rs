@@ -30,11 +30,16 @@ impl ValueBuffer {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn undef(count: usize) -> Self {
-        let mut values = ArgumentValues::with_capacity(count);
-        values.resize_undef_exact(count);
-        Self { values }
+        Self {
+            values: ArgumentValues::frame_slots_on_stack(count),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_on_stack(&self) -> bool {
+        self.values.is_on_stack()
     }
 
     #[inline(always)]
@@ -132,7 +137,9 @@ impl ValueBuffer {
 impl Drop for ValueBuffer {
     #[inline(always)]
     fn drop(&mut self) {
-        self.values.retire_slots();
+        if !self.values.is_on_stack() {
+            self.values.retire_slots();
+        }
     }
 }
 

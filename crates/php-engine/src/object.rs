@@ -206,7 +206,6 @@ impl WeakZObj {
 
     #[inline(always)]
     pub(crate) fn from_rc(object: &Rc<ZObject>) -> Self {
-        object.flags.set(object.flags.get() | oflags::HAS_WEAK);
         Self(Rc::downgrade(object))
     }
 

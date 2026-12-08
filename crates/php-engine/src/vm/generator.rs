@@ -4,7 +4,6 @@
 
 use crate::array::ArrayHandle;
 
-use super::frame_owner::OwnedFrame;
 use super::{Frame, Vm, fflags};
 use crate::array::Key;
 use crate::object::{Extra, IterHandle, ZObj};
@@ -27,7 +26,7 @@ pub enum Delegate {
 }
 
 pub struct GeneratorData {
-    pub frame: Option<OwnedFrame>,
+    pub frame: Option<Frame>,
     /// `zend_generator->func`: survives the frame so
     /// `ReflectionGenerator::getFunction` works after termination
     pub func: Option<crate::func::FuncRef>,
@@ -115,7 +114,7 @@ impl Vm<'_> {
         let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
         f.cold_mut().generator = Some(o.downgrade());
-        with_gen(&o, |g| g.frame = Some(OwnedFrame::new(f)));
+        with_gen(&o, |g| g.frame = Some(f));
         if nested {
             self.nested_ret = Zval::Obj(o);
         } else if let Some(caller) = self.frames.last_mut()
@@ -186,7 +185,7 @@ impl Vm<'_> {
             return false;
         };
         f.flags |= fflags::NESTED | fflags::GENERATOR;
-        self.frames.push(f.take_frame());
+        self.frames.push(f);
         stacked.push(g.clone());
         true
     }
@@ -196,7 +195,7 @@ impl Vm<'_> {
     fn unlift_frames(&mut self, stacked: &mut Vec<ZObj>) {
         while let Some(g) = stacked.pop() {
             let Some(f) = self.frames.pop() else { break };
-            with_gen(&g, |gd| gd.frame = Some(OwnedFrame::new(f)));
+            with_gen(&g, |gd| gd.frame = Some(f));
         }
     }
 
@@ -294,7 +293,7 @@ impl Vm<'_> {
                     }
                 }
                 frame.flags |= fflags::NESTED | fflags::GENERATOR;
-                self.frames.push(frame.take_frame());
+                self.frames.push(frame);
                 (self.frames.len() - 1, Some(cur.clone()))
             };
             if let Some(v) = send.take()
@@ -444,7 +443,7 @@ impl Vm<'_> {
         }) {
             return Some(f.clone());
         }
-        with_gen(g, |d| d.frame.as_ref().map(|f| (**f).clone())).flatten()
+        with_gen(g, |d| d.frame.clone()).flatten()
     }
 
     /// The generator's call stack, innermost frame first: each `yield from`
@@ -609,7 +608,7 @@ impl Vm<'_> {
             gd.value = value;
             gd.send_target = op.result;
             gd.state = GenState::Suspended;
-            gd.frame = Some(OwnedFrame::new(f));
+            gd.frame = Some(f);
         });
     }
 
@@ -1018,7 +1017,7 @@ impl Vm<'_> {
                 self.frames[fi].ip = ip + 1;
                 let mut f = self.frames.pop().unwrap();
                 f.flags &= !fflags::NESTED;
-                with_gen(&g, |gd| gd.frame = Some(OwnedFrame::new(f)));
+                with_gen(&g, |gd| gd.frame = Some(f));
                 return;
             }
             Delegate::Iter { obj, started } => {
@@ -1067,7 +1066,7 @@ impl Vm<'_> {
                     gd.key = k;
                     gd.send_target = op.result;
                     gd.state = GenState::Suspended;
-                    gd.frame = Some(OwnedFrame::new(f));
+                    gd.frame = Some(f);
                 });
             }
         }

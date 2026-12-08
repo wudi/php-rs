@@ -62,6 +62,7 @@ fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0).deref() else {
         return Zval::Null;
     };
+    o.set_flag(crate::object::oflags::HAS_WEAK);
     let weak = o.downgrade();
     // zend_weakref_find: a referent has at most one WeakReference
     let known = WEAKREFS.with(|m| m.borrow().clone());
@@ -93,6 +94,7 @@ fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     WEAKREFS.with(|m| {
         let mut m = m.borrow_mut();
         m.retain(|x| x.strong_count() > 0);
+        r.set_flag(crate::object::oflags::HAS_WEAK);
         m.push(r.downgrade());
     });
     Zval::Obj(r)
@@ -409,6 +411,7 @@ pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
     let replaced = with_live_map(map, |d| match find(d, &key) {
         Some(i) => Some(std::mem::replace(&mut d.entries[i].1, v)),
         None => {
+            key.set_flag(crate::object::oflags::HAS_WEAK);
             d.push(key.downgrade(), v);
             None
         }

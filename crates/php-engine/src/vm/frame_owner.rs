@@ -19,14 +19,6 @@ impl OwnedFrame {
             inner: Some(KernelBox::new(frame)),
         }
     }
-
-    #[inline]
-    pub(crate) fn take_frame(&mut self) -> Frame {
-        self.inner
-            .take()
-            .expect("initialized parked frame")
-            .into_inner()
-    }
 }
 
 impl Clone for OwnedFrame {

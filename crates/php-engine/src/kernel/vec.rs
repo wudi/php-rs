@@ -12,6 +12,7 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use super::heap::{LARGE_BIN, alloc_bytes_deferred, free_bytes};
+use super::stack::{alloc_frame_slots, free_frame_slots};
 
 const FLAG_PACKED: u8 = 1 << 0;
 /// Buffer was allocated via global `Layout` with `align > 8`.
@@ -21,13 +22,15 @@ pub(crate) struct KernelVec<T> {
     ptr: NonNull<T>,
     len: usize,
     cap: usize,
-    /// Slab bin (`0..NUM_BINS`), `LARGE_BIN` for large global alloc, or `0xFE` when unallocated.
+    /// Slab bin (`0..NUM_BINS`), `LARGE_BIN` for large global alloc,
+    /// `STACK_BIN` for contiguous `VmStack` frame slots, or `UNALLOCATED_BIN`.
     bin: u8,
     flags: u8,
     _marker: PhantomData<T>,
 }
 
 const UNALLOCATED_BIN: u8 = 0xFE;
+const STACK_BIN: u8 = 0xFD;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -189,8 +192,20 @@ impl<T> KernelVec<T> {
         }
 
         if old_cap != 0 {
-            unsafe {
-                free_backing::<T>(old_ptr, old_bin, old_cap, old_overaligned);
+            if old_bin == STACK_BIN {
+                // Values in `0..self.len` were bitwise-moved to `new_ptr`;
+                // re-seed those slots to `Zval::Undef` before returning to `VmStack`.
+                unsafe {
+                    let base = old_ptr.as_ptr() as *mut crate::zval::Zval;
+                    for i in 0..self.len {
+                        base.add(i).write(crate::zval::Zval::Undef);
+                    }
+                    free_frame_slots(old_ptr.cast::<crate::zval::Zval>(), old_cap);
+                }
+            } else {
+                unsafe {
+                    free_backing::<T>(old_ptr, old_bin, old_cap, old_overaligned);
+                }
             }
         }
         if charge != 0 && !crate::mem::accounting_paused() {
@@ -352,12 +367,61 @@ impl<T: Clone> KernelVec<T> {
 }
 
 impl KernelVec<crate::zval::Zval> {
+    /// Bump-allocate `count` pre-`Undef`-initialized `Zval` slots directly on
+    /// the contiguous `VmStack` (~1 ns), falling back to `RequestHeap` if the
+    /// frame is oversized or the stack segment is full.
+    #[inline(always)]
+    pub(crate) fn frame_slots_on_stack(count: usize) -> Self {
+        if let Some(ptr) = alloc_frame_slots(count) {
+            return Self {
+                ptr,
+                len: count,
+                cap: count,
+                bin: STACK_BIN,
+                flags: 0,
+                _marker: PhantomData,
+            };
+        }
+        let mut v = Self::with_capacity(count);
+        v.resize_undef(count, true);
+        v
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_on_stack(&self) -> bool {
+        self.bin == STACK_BIN
+    }
+
     /// Fast scalar-skipping clear that avoids `drop_glue<Zval>` calls on
     /// `Undef`/`Null`/`Bool`/`Long`/`Double` slots.
     #[inline]
     pub(crate) fn clear_zvals_fast(&mut self) {
         let old_len = self.len;
         if old_len == 0 {
+            return;
+        }
+        if self.bin == STACK_BIN {
+            // Preserve `VmStack` Undef invariant if cleared before Drop.
+            let base = self.ptr.as_ptr();
+            self.len = 0;
+            for i in 0..old_len {
+                unsafe {
+                    let p = base.add(i);
+                    match *p {
+                        crate::zval::Zval::Undef => {}
+                        crate::zval::Zval::Null
+                        | crate::zval::Zval::Bool(_)
+                        | crate::zval::Zval::Long(_)
+                        | crate::zval::Zval::Double(_) => {
+                            p.write(crate::zval::Zval::Undef);
+                        }
+                        _ => {
+                            ptr::drop_in_place(p);
+                            p.write(crate::zval::Zval::Undef);
+                        }
+                    }
+                }
+            }
             return;
         }
         self.len = 0;
@@ -427,9 +491,59 @@ unsafe fn free_backing<T>(ptr: NonNull<T>, bin: u8, cap: usize, overaligned: boo
     }
 }
 
+#[inline]
+unsafe fn reset_and_free_stack_slots(ptr: NonNull<crate::zval::Zval>, len: usize, cap: usize) {
+    struct StackFreeGuard {
+        ptr: NonNull<crate::zval::Zval>,
+        cap: usize,
+    }
+    impl Drop for StackFreeGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            unsafe {
+                free_frame_slots(self.ptr, self.cap);
+            }
+        }
+    }
+    let _guard = StackFreeGuard { ptr, cap };
+    let base = ptr.as_ptr();
+    for i in 0..len {
+        unsafe {
+            let p = base.add(i);
+            match *p {
+                crate::zval::Zval::Undef => {}
+                crate::zval::Zval::Null
+                | crate::zval::Zval::Bool(_)
+                | crate::zval::Zval::Long(_)
+                | crate::zval::Zval::Double(_) => {
+                    p.write(crate::zval::Zval::Undef);
+                }
+                _ => {
+                    // Write `Undef` before dropping so unwinding never sees a
+                    // partially-dropped slot on `VmStack`.
+                    let v = p.read();
+                    p.write(crate::zval::Zval::Undef);
+                    drop(v);
+                }
+            }
+        }
+    }
+}
+
 impl<T> Drop for KernelVec<T> {
     #[inline]
     fn drop(&mut self) {
+        if self.bin == STACK_BIN {
+            let len = self.len;
+            let cap = self.cap;
+            self.len = 0;
+            self.cap = 0;
+            self.bin = UNALLOCATED_BIN;
+            unsafe {
+                reset_and_free_stack_slots(self.ptr.cast::<crate::zval::Zval>(), len, cap);
+            }
+            return;
+        }
         if self.len != 0 {
             let old_len = self.len;
             self.len = 0;
@@ -538,6 +652,36 @@ impl<T> Drop for KernelIntoIter<T> {
         self.start = self.end;
         self.cap = 0;
         self.bin = UNALLOCATED_BIN;
+        if bin == STACK_BIN {
+            struct StackFreeGuard {
+                ptr: NonNull<crate::zval::Zval>,
+                cap: usize,
+            }
+            impl Drop for StackFreeGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        free_frame_slots(self.ptr, self.cap);
+                    }
+                }
+            }
+            let _guard = StackFreeGuard {
+                ptr: ptr.cast::<crate::zval::Zval>(),
+                cap,
+            };
+            unsafe {
+                let base = ptr.as_ptr() as *mut crate::zval::Zval;
+                for i in 0..start {
+                    base.add(i).write(crate::zval::Zval::Undef);
+                }
+                for i in start..(start + rem) {
+                    let p = base.add(i);
+                    let v = p.read();
+                    p.write(crate::zval::Zval::Undef);
+                    drop(v);
+                }
+            }
+            return;
+        }
         struct FreeGuard<T> {
             ptr: NonNull<T>,
             bin: u8,

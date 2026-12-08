@@ -2849,15 +2849,7 @@ impl Vm<'_> {
         &mut self,
         num_slots: usize,
     ) -> crate::value_buffer::ValueBuffer {
-        if let Some((bucket, cap)) = Self::slot_pool_bucket(num_slots) {
-            if let Some(s) = self.slot_pool[bucket].pop() {
-                return s;
-            }
-            if self.fpm_fast_cache {
-                return crate::value_buffer::ValueBuffer::undef(cap);
-            }
-        }
-        crate::value_buffer::ValueBuffer::new().into_frame_slots(num_slots)
+        crate::value_buffer::ValueBuffer::undef(num_slots)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3043,7 +3035,6 @@ impl Vm<'_> {
 
     #[inline]
     pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
-        let slots = std::mem::take(&mut self.frames[fi].slots);
         if let Some(mut cold) = self.frames[fi].cold.take()
             && self.cold_frame_pool.len() < 32
             && cold.prev.is_none()
@@ -3058,6 +3049,15 @@ impl Vm<'_> {
             cold.silence.clear();
             self.cold_frame_pool.push(cold);
         }
+        if self.frames[fi].slots.is_on_stack() {
+            if fi + 1 == self.frames.len() {
+                let _ = self.frames.pop();
+            } else {
+                self.frames.truncate(fi);
+            }
+            return;
+        }
+        let slots = std::mem::take(&mut self.frames[fi].slots);
         if fi + 1 == self.frames.len() {
             let _ = self.frames.pop();
         } else {

@@ -46,18 +46,6 @@ impl<T> KernelBox<T> {
             }
         }
     }
-
-    #[inline(always)]
-    pub(crate) fn into_inner(self) -> T {
-        let ptr = self.ptr;
-        let bin = self.bin;
-        std::mem::forget(self);
-        let value = unsafe { ptr.as_ptr().read() };
-        unsafe {
-            free_box_backing::<T>(ptr, bin);
-        }
-        value
-    }
 }
 
 #[inline]

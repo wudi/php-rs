@@ -157,6 +157,18 @@ impl OwnedVec<crate::array::Bucket> {
 
 impl OwnedVec<crate::zval::Zval> {
     #[inline(always)]
+    pub(crate) fn frame_slots_on_stack(count: usize) -> Self {
+        Self {
+            values: KernelVec::frame_slots_on_stack(count),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_on_stack(&self) -> bool {
+        self.values.is_on_stack()
+    }
+
+    #[inline(always)]
     pub(crate) fn retire_slots(&mut self) {
         self.values.clear_zvals_fast();
     }
