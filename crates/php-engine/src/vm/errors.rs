@@ -783,8 +783,10 @@ impl Vm<'_> {
                 out.push(Zval::arr(frame));
             }
         }
+        let spliced = self.splice_parked_gen_parents();
         let n = self.frames.len();
         if n == 0 {
+            self.restore_parked_gen_parents(spliced);
             return out;
         }
         let mut idx = n - 1;
@@ -996,6 +998,7 @@ impl Vm<'_> {
             }
             idx -= 1;
         }
+        self.restore_parked_gen_parents(spliced);
         out
     }
 

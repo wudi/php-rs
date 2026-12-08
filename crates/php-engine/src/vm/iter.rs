@@ -1569,16 +1569,13 @@ impl Vm<'_> {
             FeIter::Gen { obj, first, h: _ } => {
                 let o = obj.clone();
                 if !*first {
-                    self.gen_next(&o);
-                    if self.exception.is_some() {
-                        return None;
-                    }
+                    return self.gen_next_and_current(&o, !_no_key);
                 }
                 *first = false;
                 if Self::gen_state(&o) == GenState::Finished {
                     return None;
                 }
-                let (v, k) = Self::gen_current(&o);
+                let (v, k) = Self::gen_current_opt(&o, !_no_key);
                 Some((k, v))
             }
         }
