@@ -128,30 +128,25 @@ impl<T> OwnedVec<T> {
     }
 }
 
-impl OwnedVec<crate::array::Bucket> {
-    #[inline(always)]
-    pub(crate) fn is_packed_buffer(&self) -> bool {
-        self.values.is_packed_flag()
-    }
-
+impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
     #[inline]
     pub(crate) fn with_packed_capacity(capacity: usize) -> Self {
-        let mut buckets = Self::with_capacity(capacity);
+        let mut slots = Self::with_capacity(capacity);
         if capacity != 0 {
-            buckets.values.set_packed_flag(true);
+            slots.values.set_packed_flag(true);
         }
-        buckets
+        slots
     }
 
     #[inline]
     pub(crate) fn from_packed_iter(
         capacity: usize,
-        iter: impl ExactSizeIterator<Item = crate::array::Bucket>,
+        iter: impl ExactSizeIterator<Item = crate::array_storage::ArraySlot<crate::zval::Zval>>,
     ) -> Self {
         debug_assert!(capacity >= iter.len());
-        let mut buckets = Self::with_packed_capacity(capacity);
-        buckets.values.extend_from_iter(iter);
-        buckets
+        let mut slots = Self::with_packed_capacity(capacity);
+        slots.values.extend_from_iter(iter);
+        slots
     }
 }
 
@@ -361,36 +356,6 @@ impl<T> std::ops::Index<usize> for OwnedRows<T> {
     type Output = [T];
     fn index(&self, index: usize) -> &[T] {
         &self.rows[index]
-    }
-}
-
-pub(crate) struct DropStack<T> {
-    iterators: OwnedVec<IntoIter<T>>,
-}
-
-impl<T> DropStack<T> {
-    pub(crate) fn new(root: OwnedVec<T>) -> Self {
-        let mut stack = Self {
-            iterators: OwnedVec::with_capacity(1),
-        };
-        stack.push(root);
-        stack
-    }
-
-    pub(crate) fn push(&mut self, values: OwnedVec<T>) {
-        self.iterators.push(values.into_iter());
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.iterators.is_empty()
-    }
-
-    pub(crate) fn next(&mut self) -> Option<T> {
-        self.iterators.last_mut().unwrap().next()
-    }
-
-    pub(crate) fn pop(&mut self) {
-        let _ = self.iterators.pop();
     }
 }
 

@@ -75,11 +75,6 @@ impl<T> KernelVec<T> {
     }
 
     #[inline(always)]
-    pub(crate) fn is_packed_flag(&self) -> bool {
-        self.flags & FLAG_PACKED != 0
-    }
-
-    #[inline(always)]
     pub(crate) fn set_packed_flag(&mut self, packed: bool) {
         if packed {
             self.flags |= FLAG_PACKED;

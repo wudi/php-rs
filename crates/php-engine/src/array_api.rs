@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use super::{ArrayBody, ArrayEntries, ArraySnapshot, BucketToken, CursorPositions, Key};
+use super::{ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, CursorPositions, Key};
 use crate::array_storage::SlotRead;
 use crate::zval::{ZStr, Zval};
 
@@ -120,8 +120,12 @@ impl EntryCursor<'_> {
     pub fn key_read(&self) -> Option<ArrayRead<'_, Key>> {
         let mut body = self.owner.body.borrow_mut();
         let position = body.token_position(&self.bucket)?;
+        let value = match &mut body.data {
+            ArrayData::Packed(_) => SlotRead::inline(Key::Int(position as i64)),
+            ArrayData::Hash(buckets, _) => buckets[position].key.read(),
+        };
         Some(ArrayRead {
-            value: body.data[position].key.read(),
+            value,
             owner: PhantomData,
         })
     }
@@ -138,8 +142,16 @@ impl EntryCursor<'_> {
     pub fn query<R>(&self, query: impl FnOnce(&Key, &Zval) -> R) -> Option<R> {
         let body = self.owner.body.borrow();
         let position = body.token_position(&self.bucket)?;
-        let bucket = &body.data[position];
-        Some(query(&bucket.key, &bucket.val))
+        match &body.data {
+            ArrayData::Packed(slots) => {
+                let key = Key::Int(position as i64);
+                Some(query(&key, &slots[position]))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let bucket = &buckets[position];
+                Some(query(&bucket.key, &bucket.val))
+            }
+        }
     }
 }
 
@@ -261,7 +273,7 @@ impl ZArray {
         let mut body = self.body.borrow_mut();
         let position = body.find_pos(key)?;
         Some(ArrayRead {
-            value: body.data[position].val.read(),
+            value: body.val_slot_mut(position).read(),
             owner: PhantomData,
         })
     }
@@ -274,7 +286,7 @@ impl ZArray {
         let mut body = self.body.borrow_mut();
         let position = body.find_str_pos(key)?;
         Some(ArrayRead {
-            value: body.data[position].val.read(),
+            value: body.val_slot_mut(position).read(),
             owner: PhantomData,
         })
     }
@@ -323,7 +335,7 @@ impl ZArray {
     pub(crate) fn jit_get_str_hashed(&self, key: &[u8], hash: u64) -> Option<Zval> {
         let body = self.body.borrow();
         let position = body.jit_str_pos(key, hash)?;
-        match &*body.data[position].val {
+        match &**body.val_slot(position) {
             value @ (Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Str(_)) => {
                 Some(value.clone())
             }
@@ -338,7 +350,7 @@ impl ZArray {
         let Some(position) = body.jit_str_pos(key, hash) else {
             return false;
         };
-        match &*body.data[position].val {
+        match &**body.val_slot(position) {
             Zval::Ref(reference) => !reference.borrow().is_null(),
             value => !value.is_null(),
         }
@@ -353,14 +365,14 @@ impl ZArray {
         let Some(position) = body.jit_str_pos(key, hash) else {
             return false;
         };
-        let bucket = &mut body.data[position];
+        let slot = body.val_slot_mut(position);
         if !matches!(
-            &*bucket.val,
+            &**slot,
             Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
         ) {
             return false;
         }
-        *bucket.val.exclusive_mut() = value;
+        *slot.exclusive_mut() = value;
         true
     }
 
@@ -368,10 +380,10 @@ impl ZArray {
     #[cfg(feature = "jit")]
     pub(crate) fn jit_packed_get(&self, idx: usize) -> Option<Zval> {
         let body = self.body.borrow();
-        if body.index.is_some() {
+        let ArrayData::Packed(slots) = &body.data else {
             return None;
-        }
-        match &*body.data.get(idx)?.val {
+        };
+        match &**slots.get(idx)? {
             Zval::Long(n) => Some(Zval::Long(*n)),
             Zval::Double(d) => Some(Zval::Double(*d)),
             Zval::Bool(b) => Some(Zval::Bool(*b)),
@@ -388,19 +400,19 @@ impl ZArray {
             return false;
         }
         let mut body = self.body.borrow_mut();
-        if body.index.is_some() {
+        let ArrayData::Packed(slots) = &mut body.data else {
             return false;
-        }
-        let Some(bucket) = body.data.get_mut(idx) else {
+        };
+        let Some(slot) = slots.get_mut(idx) else {
             return false;
         };
         if !matches!(
-            &*bucket.val,
+            &**slot,
             Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
         ) {
             return false;
         }
-        *bucket.val.exclusive_mut() = value;
+        *slot.exclusive_mut() = value;
         true
     }
 
@@ -430,11 +442,14 @@ impl ZArray {
     #[cfg(feature = "jit")]
     pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {
         let body = self.body.borrow();
-        if body.index.is_some() || body.n_live == 0 {
+        let ArrayData::Packed(slots) = &body.data else {
+            return None;
+        };
+        if body.n_live == 0 {
             return None;
         }
-        let bucket = body.data.iter().find(|bucket| !bucket.val.is_undef())?;
-        crate::jit::ScalarTy::from_zval(&bucket.val)
+        let slot = slots.iter().find(|s| !s.is_undef())?;
+        crate::jit::ScalarTy::from_zval(slot)
     }
 
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
@@ -466,9 +481,13 @@ impl ZArray {
     /// let escaped = array.map_entries(|key, value| (key, value));
     /// ```
     pub fn map_entries<R>(&self, mut project: impl FnMut(&Key, &Zval) -> R) -> Vec<R> {
-        self.body
-            .borrow()
-            .map_entries(|key, value| project(key, value))
+        let mut out = Vec::new();
+        {
+            let body = self.body.borrow();
+            out.reserve(body.len());
+            body.for_each_entry(|key, value| out.push(project(key, value)));
+        }
+        out
     }
 
     /// An owned projection with the same short, callback-free contract. Its
@@ -483,9 +502,11 @@ impl ZArray {
         &self,
         mut project: impl FnMut(&Key, &Zval) -> R,
     ) -> ArraySnapshot<R> {
+        let mut out = ArraySnapshot::default();
         self.body
             .borrow()
-            .map_entries_owned(|key, value| project(key, value))
+            .for_each_entry(|key, value| out.push(project(key, value)));
+        out
     }
 
     /// A bounded owned projection with the same short, callback-free contract.
@@ -502,9 +523,15 @@ impl ZArray {
         mut project: impl FnMut(&Key, &Zval) -> R,
     ) -> ArraySnapshot<R> {
         let mut out = ArraySnapshot::default();
-        for (key, value) in self.body.borrow().iter().take(limit) {
-            out.push(project(key, value));
+        if limit == 0 {
+            return out;
         }
+        let mut count = 0usize;
+        let _ = self.body.borrow().try_for_each_entry(|key, value| {
+            out.push(project(key, value));
+            count += 1;
+            if count >= limit { Err(()) } else { Ok(()) }
+        });
         out
     }
 
@@ -518,10 +545,12 @@ impl ZArray {
     /// let mut escaped = Vec::new();
     /// array.for_each_entry(|key, value| escaped.push((key, value)));
     /// ```
+    #[inline]
     pub fn for_each_entry(&self, mut visit: impl FnMut(&Key, &Zval)) {
-        for (key, value) in self.body.borrow().iter() {
-            visit(key, value);
-        }
+        self.body
+            .borrow()
+            .for_each_entry(|key, value| visit(key, value));
+        drop(visit);
     }
 
     pub fn query_entry_at<R>(
@@ -533,8 +562,7 @@ impl ZArray {
         let result = self
             .body
             .borrow()
-            .entry_at(position)
-            .map(|(key, value)| query.take().unwrap()(key, value));
+            .query_entry_at(position, |key, value| query.take().unwrap()(key, value));
         drop(query);
         result
     }
@@ -545,9 +573,8 @@ impl ZArray {
         let result = self
             .body
             .borrow()
-            .iter()
-            .nth(position)
-            .map(|(_, value)| query.take().unwrap()(value));
+            .nth_value(position)
+            .map(|value| query.take().unwrap()(value));
         drop(query);
         result
     }
@@ -579,17 +606,34 @@ impl ZArray {
     /// ```
     pub fn read_entry_at(&self, position: usize) -> Option<EntryRead<'_>> {
         let mut body = self.body.borrow_mut();
-        let bucket = body.data.get_mut(position).filter(|b| !b.val.is_undef())?;
-        Some(EntryRead {
-            key: ArrayRead {
-                value: bucket.key.read(),
-                owner: PhantomData,
-            },
-            value: ArrayRead {
-                value: bucket.val.read(),
-                owner: PhantomData,
-            },
-        })
+        match &mut body.data {
+            ArrayData::Packed(slots) => {
+                let slot = slots.get_mut(position).filter(|s| !s.is_undef())?;
+                Some(EntryRead {
+                    key: ArrayRead {
+                        value: SlotRead::inline(Key::Int(position as i64)),
+                        owner: PhantomData,
+                    },
+                    value: ArrayRead {
+                        value: slot.read(),
+                        owner: PhantomData,
+                    },
+                })
+            }
+            ArrayData::Hash(buckets, _) => {
+                let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
+                Some(EntryRead {
+                    key: ArrayRead {
+                        value: bucket.key.read(),
+                        owner: PhantomData,
+                    },
+                    value: ArrayRead {
+                        value: bucket.val.read(),
+                        owner: PhantomData,
+                    },
+                })
+            }
+        }
     }
 
     pub fn entry_at(&self, position: usize) -> Option<(ArrayRead<'_, Key>, ArrayRead<'_>)> {
@@ -606,14 +650,28 @@ impl ZArray {
     ) -> Option<(usize, Zval, Zval)> {
         let body = self.body.borrow();
         let p = body.valid_pos(position);
-        let bucket = body.data.get(p).filter(|b| !b.val.is_undef())?;
-        let key = if need_key {
-            bucket.key.to_zval()
-        } else {
-            Zval::Undef
-        };
-        let val = Zval::deref(&bucket.val);
-        Some((p + 1, key, val))
+        match &body.data {
+            ArrayData::Packed(slots) => {
+                let slot = slots.get(p).filter(|s| !s.is_undef())?;
+                let key = if need_key {
+                    Zval::Long(p as i64)
+                } else {
+                    Zval::Undef
+                };
+                let val = Zval::deref(slot);
+                Some((p + 1, key, val))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let bucket = buckets.get(p).filter(|b| !b.val.is_undef())?;
+                let key = if need_key {
+                    bucket.key.to_zval()
+                } else {
+                    Zval::Undef
+                };
+                let val = Zval::deref(&bucket.val);
+                Some((p + 1, key, val))
+            }
+        }
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (ArrayRead<'_, Key>, ArrayRead<'_>)> {
@@ -626,13 +684,12 @@ impl ZArray {
         &self,
         mut visit: impl FnMut(&Key, &Zval) -> Result<(), E>,
     ) -> Result<(), E> {
-        let body = self.body.borrow();
-        for bucket in &body.data {
-            if !bucket.val.is_undef() {
-                visit(&bucket.key, &bucket.val)?;
-            }
-        }
-        Ok(())
+        let result = self
+            .body
+            .borrow()
+            .try_for_each_entry(|key, value| visit(key, value));
+        drop(visit);
+        result
     }
 
     /// Iterate positions without freezing payloads across callbacks. Perform
@@ -640,7 +697,7 @@ impl ZArray {
     pub fn entry_cursors(&self) -> impl DoubleEndedIterator<Item = EntryCursor<'_>> {
         (0..self.used()).filter_map(|position| {
             let mut body = self.body.borrow_mut();
-            if body.data.get(position)?.val.is_undef() {
+            if body.data.val_at(position)?.is_undef() {
                 return None;
             }
             Some(EntryCursor {
@@ -653,11 +710,22 @@ impl ZArray {
     pub fn keys(&self) -> impl Iterator<Item = ArrayRead<'_, Key>> {
         (0..self.used()).filter_map(|position| {
             let mut body = self.body.borrow_mut();
-            let bucket = body.data.get_mut(position).filter(|b| !b.val.is_undef())?;
-            Some(ArrayRead {
-                value: bucket.key.read(),
-                owner: PhantomData,
-            })
+            match &mut body.data {
+                ArrayData::Packed(slots) => {
+                    slots.get(position).filter(|s| !s.is_undef())?;
+                    Some(ArrayRead {
+                        value: SlotRead::inline(Key::Int(position as i64)),
+                        owner: PhantomData,
+                    })
+                }
+                ArrayData::Hash(buckets, _) => {
+                    let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
+                    Some(ArrayRead {
+                        value: bucket.key.read(),
+                        owner: PhantomData,
+                    })
+                }
+            }
         })
     }
 
@@ -667,9 +735,9 @@ impl ZArray {
 
     pub fn value_at(&self, position: usize) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
-        let bucket = body.data.get_mut(position).filter(|b| !b.val.is_undef())?;
+        let slot = body.data.val_at_mut(position).filter(|s| !s.is_undef())?;
         Some(ArrayRead {
-            value: bucket.val.read(),
+            value: slot.read(),
             owner: PhantomData,
         })
     }
@@ -862,8 +930,7 @@ impl ZArray {
         let result = self
             .body
             .borrow_mut()
-            .entry_at_mut(position)
-            .map(|(key, value)| update.take().unwrap()(key, value));
+            .update_entry_at(position, |key, value| update.take().unwrap()(key, value));
         drop(update);
         result
     }
@@ -877,7 +944,10 @@ impl ZArray {
         position: usize,
         value: Zval,
     ) -> crate::slot::DisplacedValue {
-        self.body.borrow_mut().data[position].val.displace(value)
+        self.body
+            .borrow_mut()
+            .val_slot_mut(position)
+            .displace(value)
     }
 
     pub(crate) fn replace_bucket(
@@ -888,8 +958,10 @@ impl ZArray {
         let mut pending = Some(value);
         let displaced = {
             let mut body = self.body.borrow_mut();
-            body.token_position(token)
-                .map(|position| body.data[position].val.displace(pending.take().unwrap()))
+            body.token_position(token).map(|position| {
+                body.val_slot_mut(position)
+                    .displace(pending.take().unwrap())
+            })
         };
         displaced.ok_or_else(|| pending.take().unwrap())
     }

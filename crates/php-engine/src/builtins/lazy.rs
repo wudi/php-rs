@@ -516,7 +516,7 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     // prevent reentrant initialization
     o.clear_flag(oflags::LAZY_UNINIT);
     // snapshot declared properties; initialize lazy ones to their defaults
-    let snapshot: Vec<Zval> = o.props.borrow().clone();
+    let snapshot = o.props.borrow().copy_values();
     let sflags_snapshot = o.slot_flags.borrow().clone();
     let dyn_snapshot = o.dyn_props.borrow().clone();
     let defaults = ce.defaults.borrow().clone();
@@ -534,7 +534,7 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         }
     }
     let revert = |o: &ZObj| {
-        *o.props.borrow_mut() = snapshot.clone();
+        *o.props.borrow_mut() = snapshot.copy_values();
         *o.slot_flags.borrow_mut() = sflags_snapshot.clone();
         *o.dyn_props.borrow_mut() = dyn_snapshot.clone();
         o.set_flag(oflags::LAZY_UNINIT);

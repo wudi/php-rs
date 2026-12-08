@@ -33,9 +33,21 @@ enum Repr<T> {
 
 pub(crate) struct ArraySlot<T>(Repr<T>);
 
+enum SlotReadRepr<T> {
+    Shared(Rc<T>),
+    Inline(T),
+}
+
 /// Kept private to the crate: exported array reads must bind this metadata to
 /// their existing container owner, rather than treating it as another GC root.
-pub(crate) struct SlotRead<T>(Rc<T>);
+pub(crate) struct SlotRead<T>(SlotReadRepr<T>);
+
+impl<T> SlotRead<T> {
+    #[inline(always)]
+    pub(crate) fn inline(value: T) -> Self {
+        Self(SlotReadRepr::Inline(value))
+    }
+}
 
 impl<T: ArrayPayload> ArraySlot<T> {
     pub(crate) fn new(value: T) -> Self {
@@ -44,7 +56,7 @@ impl<T: ArrayPayload> ArraySlot<T> {
 
     pub(crate) fn read(&mut self) -> SlotRead<T> {
         if let Repr::Read(value) = &self.0 {
-            return SlotRead(value.clone());
+            return SlotRead(SlotReadRepr::Shared(value.clone()));
         }
         assert!(
             !matches!(self.0, Repr::Hole),
@@ -58,7 +70,7 @@ impl<T: ArrayPayload> ArraySlot<T> {
         };
         let value = Rc::new(value);
         self.0 = Repr::Read(value.clone());
-        SlotRead(value)
+        SlotRead(SlotReadRepr::Shared(value))
     }
 
     /// Destruction must release a shared version without cloning its PHP
@@ -66,7 +78,9 @@ impl<T: ArrayPayload> ArraySlot<T> {
     pub(crate) fn try_into_inner(self) -> Result<T, SlotRead<T>> {
         match self.0 {
             Repr::Inline(value) => Ok(value),
-            Repr::Read(value) => Rc::try_unwrap(value).map_err(SlotRead),
+            Repr::Read(value) => {
+                Rc::try_unwrap(value).map_err(|rc| SlotRead(SlotReadRepr::Shared(rc)))
+            }
             Repr::Hole => Ok(T::hole_value().clone()),
             Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
         }
@@ -144,7 +158,11 @@ impl<T: ArrayPayload> Deref for ArraySlot<T> {
 impl<T> Deref for SlotRead<T> {
     type Target = T;
 
+    #[inline(always)]
     fn deref(&self) -> &T {
-        &self.0
+        match &self.0 {
+            SlotReadRepr::Shared(rc) => rc,
+            SlotReadRepr::Inline(value) => value,
+        }
     }
 }

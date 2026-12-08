@@ -3237,7 +3237,10 @@ impl Vm<'_> {
         if !ce.defaults_ready.get() {
             self.init_class_defaults(ce);
         }
-        let props = ce.defaults.borrow().clone();
+        let props = {
+            let defaults = ce.defaults.borrow();
+            crate::owned_vec::OwnedVec::from_exact_iter(defaults.iter().cloned())
+        };
         let mut create = ce.builtin.and_then(|b| b.create);
         if create.is_none()
             && ce.builtin.is_some_and(|handlers| {
@@ -3259,19 +3262,23 @@ impl Vm<'_> {
             Some(create) => create(self, ce),
             None => Extra::None,
         };
-        let o = ZObj::new(ce.clone(), props, extra);
-        let native_dtor = ce.builtin.is_some_and(|handlers| {
-            self.extension_registry()
-                .class_definition(handlers.name.as_bytes())
-                .is_some()
-        }) && o.native_destructor().is_some();
-        #[cfg(feature = "ext-intl")]
-        let native_dtor = native_dtor || crate::builtins::intl::uconverter::is_callback_object(&o);
-        if native_dtor {
-            o.set_flag(crate::object::oflags::NATIVE_DTOR);
-        }
-        if crate::builtins::classobj::is_weakmap(&o) {
-            crate::builtins::classobj::register_map(&o);
+        let has_native_extra = !matches!(extra, Extra::None);
+        let o = ZObj::new_owned(ce.clone(), props, extra);
+        if has_native_extra {
+            let native_dtor = ce.builtin.is_some_and(|handlers| {
+                self.extension_registry()
+                    .class_definition(handlers.name.as_bytes())
+                    .is_some()
+            }) && o.native_destructor().is_some();
+            #[cfg(feature = "ext-intl")]
+            let native_dtor =
+                native_dtor || crate::builtins::intl::uconverter::is_callback_object(&o);
+            if native_dtor {
+                o.set_flag(crate::object::oflags::NATIVE_DTOR);
+            }
+            if crate::builtins::classobj::is_weakmap(&o) {
+                crate::builtins::classobj::register_map(&o);
+            }
         }
         o
     }
@@ -3388,7 +3395,7 @@ impl Vm<'_> {
         // the native state is not cloneable (a `CurlHandle` duphandles)
         #[cfg(feature = "ext-curl")]
         if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
-            let n = ZObj::new(ce.clone(), o.props.borrow().clone(), e);
+            let n = ZObj::new_owned(ce.clone(), o.props.borrow().copy_values(), e);
             n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
             *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
             return Some(n);
@@ -3430,13 +3437,11 @@ impl Vm<'_> {
         } else {
             crate::builtins::classes::clone_extra(self, o)?
         };
-        let props: Vec<Zval> = o
-            .props
-            .borrow()
-            .iter()
-            .map(Self::separate_clone_prop)
-            .collect();
-        let n = ZObj::new(ce.clone(), props, extra);
+        let props = {
+            let src = o.props.borrow();
+            crate::owned_vec::OwnedVec::from_exact_iter(src.iter().map(Self::separate_clone_prop))
+        };
+        let n = ZObj::new_owned(ce.clone(), props, extra);
         let native_dtor = ce.builtin.is_some_and(|handlers| {
             self.extension_registry()
                 .class_definition(handlers.name.as_bytes())

@@ -193,10 +193,10 @@ fn probe_layout() -> Layout {
     let dummy_ce = ClassEntry::shared(ClassEntry::placeholder(0x1234, ZStr::from("JitProbe")));
     let ce_base = std::rc::Rc::as_ptr(&dummy_ce) as usize;
     let ce_id_rel = (&dummy_ce.id as *const u32 as usize) - ce_base;
-    let mut probe_props = Vec::with_capacity(5);
+    let mut probe_props = crate::owned_vec::OwnedVec::with_capacity(5);
     probe_props.push(Zval::Long(42));
     probe_props.push(Zval::Long(99));
-    let dummy_obj = ZObj::new(dummy_ce.clone(), probe_props, crate::object::Extra::None);
+    let dummy_obj = ZObj::new_owned(dummy_ce.clone(), probe_props, crate::object::Extra::None);
     let zobj_val = Zval::Obj(dummy_obj.clone());
     let b_obj = zval_bytes(&zobj_val);
     l.obj_tag = b_obj[to];
@@ -240,9 +240,9 @@ fn probe_layout() -> Layout {
         return l;
     }
 
-    // Probe RefCell<Vec<Zval>> internal offsets inside ZObject
+    // Probe RefCell<OwnedVec<Zval>> internal offsets inside ZObject
     let props_base = std::mem::offset_of!(ZObject, props);
-    let props_size = size_of::<RefCell<Vec<Zval>>>();
+    let props_size = size_of::<RefCell<crate::owned_vec::OwnedVec<Zval>>>();
     let obj_base_ptr = dummy_obj.as_ptr() as *const u8;
     let expected_vec_ptr = dummy_obj.props.borrow().as_ptr() as usize;
     let expected_vec_len = dummy_obj.props.borrow().len();
@@ -2468,7 +2468,8 @@ unsafe extern "C" fn helper_fast_builtin_span(
             return 1;
         };
         let frame = &vm.frames[fi];
-        let mut guards: [Option<std::cell::Ref<'_, Vec<Zval>>>; 5] = [None, None, None, None, None];
+        let mut guards: [Option<std::cell::Ref<'_, crate::owned_vec::OwnedVec<Zval>>>; 5] =
+            [None, None, None, None, None];
         let mut ptrs: [*const Zval; 5] = [std::ptr::null(); 5];
         let mut nargs = 0usize;
         let mut k = init_ip as usize + 1;

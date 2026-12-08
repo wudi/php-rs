@@ -16,7 +16,7 @@ mod index;
 use index::HashIndex;
 
 use crate::array_storage::ArraySlot;
-use crate::owned_vec::{DropStack, OwnedVec};
+use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
 
 pub type BucketSplit = (Vec<(Key, Zval)>, Vec<(Key, Zval)>);
@@ -209,8 +209,10 @@ impl BucketToken {
         let mut pending = Some(value);
         let displaced = {
             let mut body = source.borrow_mut();
-            body.token_position(self)
-                .map(|position| body.data[position].val.displace(pending.take().unwrap()))
+            body.token_position(self).map(|position| {
+                body.val_slot_mut(position)
+                    .displace(pending.take().unwrap())
+            })
         };
         displaced.ok_or_else(|| pending.take().unwrap())
     }
@@ -233,6 +235,59 @@ pub struct Bucket {
     val: ArraySlot<Zval>,
 }
 
+enum ArrayData {
+    /// True 16-byte packed array: position `i` implicitly has key `Key::Int(i as i64)`.
+    Packed(OwnedVec<ArraySlot<Zval>>),
+    /// Mixed / associative array: 32-byte buckets + open-addressed hash index.
+    Hash(OwnedVec<Bucket>, HashIndex),
+}
+
+impl Default for ArrayData {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::Packed(OwnedVec::new())
+    }
+}
+
+impl ArrayData {
+    #[inline(always)]
+    fn is_packed(&self) -> bool {
+        matches!(self, Self::Packed(_))
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(slots) => slots.len(),
+            Self::Hash(buckets, _) => buckets.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn val_at(&self, pos: usize) -> Option<&ArraySlot<Zval>> {
+        match self {
+            Self::Packed(slots) => slots.get(pos),
+            Self::Hash(buckets, _) => buckets.get(pos).map(|b| &b.val),
+        }
+    }
+
+    #[inline(always)]
+    fn val_at_mut(&mut self, pos: usize) -> Option<&mut ArraySlot<Zval>> {
+        match self {
+            Self::Packed(slots) => slots.get_mut(pos),
+            Self::Hash(buckets, _) => buckets.get_mut(pos).map(|b| &mut b.val),
+        }
+    }
+
+    #[inline(always)]
+    fn is_undef_at(&self, pos: usize) -> bool {
+        match self {
+            Self::Packed(slots) => slots[pos].is_undef(),
+            Self::Hash(buckets, _) => buckets[pos].val.is_undef(),
+        }
+    }
+}
+
 #[path = "array_api.rs"]
 mod api;
 pub use api::{ArrayRead, EntryCursor, EntryRead, ZArray};
@@ -250,9 +305,7 @@ mod cursor_map;
 use cursor_map::CursorMap;
 
 struct ArrayBody {
-    data: OwnedVec<Bucket>,
-    /// `None` = packed.
-    index: Option<HashIndex>,
+    data: ArrayData,
     n_live: u32,
     /// `nNextFreeElement`; the absent state appends at 0. Keep presence
     /// separate so an explicitly stored i64::MIN remains distinguishable.
@@ -306,23 +359,35 @@ impl ArrayBody {
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         let empty = self.n_live == 0;
-        let entries = self.data.iter().map(|b| Bucket {
-            key: ArraySlot::new(b.key.clone()),
-            val: if b.val.is_hole() {
-                ArraySlot::hole()
-            } else {
-                ArraySlot::new(dup_bucket_val(source, &b.val))
-            },
-        });
+        let data = if empty {
+            ArrayData::Packed(OwnedVec::new())
+        } else {
+            match &self.data {
+                ArrayData::Packed(slots) => ArrayData::Packed(OwnedVec::from_packed_iter(
+                    self.bucket_capacity(),
+                    slots.iter().map(|slot| {
+                        if slot.is_hole() {
+                            ArraySlot::hole()
+                        } else {
+                            ArraySlot::new(dup_bucket_val(source, slot))
+                        }
+                    }),
+                )),
+                ArrayData::Hash(buckets, ix) => ArrayData::Hash(
+                    OwnedVec::from_exact_iter(buckets.iter().map(|b| Bucket {
+                        key: ArraySlot::new(b.key.clone()),
+                        val: if b.val.is_hole() {
+                            ArraySlot::hole()
+                        } else {
+                            ArraySlot::new(dup_bucket_val(source, &b.val))
+                        },
+                    })),
+                    ix.clone(),
+                ),
+            }
+        };
         ArrayBody {
-            data: if empty {
-                OwnedVec::new()
-            } else if self.is_packed() {
-                OwnedVec::from_packed_iter(self.bucket_capacity(), entries)
-            } else {
-                OwnedVec::from_exact_iter(entries)
-            },
-            index: if empty { None } else { self.index.clone() },
+            data,
             n_live: self.n_live,
             next_free: self.next_free,
             next_free_present: self.next_free_present,
@@ -388,26 +453,54 @@ impl Drop for ArrayBody {
     fn drop(&mut self) {
         use crate::zval::Zval as Z;
 
+        enum DropIter {
+            Packed(crate::owned_vec::IntoIter<ArraySlot<Zval>>),
+            Hash(crate::owned_vec::IntoIter<Bucket>),
+        }
+
+        impl DropIter {
+            fn from_data(data: ArrayData) -> Self {
+                match data {
+                    ArrayData::Packed(slots) => Self::Packed(slots.into_iter()),
+                    ArrayData::Hash(buckets, index) => {
+                        drop(index);
+                        Self::Hash(buckets.into_iter())
+                    }
+                }
+            }
+
+            fn next_val(&mut self) -> Option<ArraySlot<Zval>> {
+                match self {
+                    Self::Packed(it) => it.next(),
+                    // key drops before the value, as the glue drops fields
+                    Self::Hash(it) => it.next().map(|Bucket { key: _, val }| val),
+                }
+            }
+        }
+
         self.bucket_storage = None;
         // no nested table: the default glue is one frame deep, so skip the
         // stack allocation (the common case)
-        if !self.data.iter().any(|b| matches!(&*b.val, Z::Arr(_))) {
+        let has_nested = match &self.data {
+            ArrayData::Packed(slots) => slots.iter().any(|slot| matches!(&**slot, Z::Arr(_))),
+            ArrayData::Hash(buckets, _) => buckets.iter().any(|b| matches!(&*b.val, Z::Arr(_))),
+        };
+        if !has_nested {
             return;
         }
-        let mut stack = DropStack::new(std::mem::take(&mut self.data));
-        while !stack.is_empty() {
-            match stack.next() {
-                // key drops before the value, as the glue drops fields
-                Some(Bucket { key: _, val }) => match val.try_into_inner() {
+        let mut stack: OwnedVec<DropIter> = OwnedVec::with_capacity(1);
+        stack.push(DropIter::from_data(std::mem::take(&mut self.data)));
+        while let Some(top) = stack.last_mut() {
+            match top.next_val() {
+                Some(val) => match val.try_into_inner() {
                     Err(version) => drop(version),
                     Ok(value) => match value {
                         Z::Arr(rc) => match ArrayHandle::try_unwrap(rc) {
                             Ok(a) => match a.body.into_body() {
                                 Ok(mut body) => {
-                                    body.index = None; // the table dies before its buckets
                                     let data = std::mem::take(&mut body.data);
                                     drop(body);
-                                    stack.push(data);
+                                    stack.push(DropIter::from_data(data));
                                 }
                                 Err(body) => drop(body),
                             },
@@ -417,7 +510,7 @@ impl Drop for ArrayBody {
                     },
                 },
                 None => {
-                    stack.pop();
+                    let _ = stack.pop();
                 }
             }
         }
@@ -534,8 +627,7 @@ impl ArrayBody {
 
     fn with_identity(identity: u64) -> ArrayBody {
         ArrayBody {
-            data: OwnedVec::new(),
-            index: None,
+            data: ArrayData::Packed(OwnedVec::new()),
             n_live: 0,
             next_free: 0,
             next_free_present: false,
@@ -559,7 +651,7 @@ impl ArrayBody {
         let mut a = ArrayBody::new();
         a.set_bucket_capacity(n);
         if n != 0 {
-            a.data = OwnedVec::with_packed_capacity(a.bucket_capacity());
+            a.data = ArrayData::Packed(OwnedVec::with_packed_capacity(a.bucket_capacity()));
         }
         a
     }
@@ -583,18 +675,16 @@ impl ArrayBody {
         let capacity = if used == 0 { 0 } else { 1 << capacity_shift };
         let data = OwnedVec::from_packed_iter(
             capacity,
-            (0..used).map(|i| Bucket {
-                key: ArraySlot::new(Key::Int(i as i64)),
-                val: if i < start {
+            (0..used).map(|i| {
+                if i < start {
                     ArraySlot::hole()
                 } else {
                     ArraySlot::new(vals.next().expect("packed value"))
-                },
+                }
             }),
         );
         ArrayBody {
-            data,
-            index: None,
+            data: ArrayData::Packed(data),
             n_live: n as u32,
             next_free: used as i64,
             next_free_present: n > 0,
@@ -638,13 +728,29 @@ impl ArrayBody {
             self.bucket_storage = None;
             self.set_bucket_capacity(required);
         }
-        if self.is_packed() {
-            let capacity = self.bucket_capacity();
-            if self.data.capacity() == 0 {
-                self.data = OwnedVec::with_packed_capacity(capacity);
-            } else if capacity > self.data.capacity() {
-                self.data.reserve_exact(capacity - self.data.len());
+        let capacity = self.bucket_capacity();
+        if let ArrayData::Packed(slots) = &mut self.data {
+            if slots.capacity() == 0 {
+                *slots = OwnedVec::with_packed_capacity(capacity);
+            } else if capacity > slots.capacity() {
+                slots.reserve_exact(capacity - slots.len());
             }
+        }
+    }
+
+    #[inline(always)]
+    fn val_slot(&self, position: usize) -> &ArraySlot<Zval> {
+        match &self.data {
+            ArrayData::Packed(slots) => &slots[position],
+            ArrayData::Hash(buckets, _) => &buckets[position].val,
+        }
+    }
+
+    #[inline(always)]
+    fn val_slot_mut(&mut self, position: usize) -> &mut ArraySlot<Zval> {
+        match &mut self.data {
+            ArrayData::Packed(slots) => &mut slots[position],
+            ArrayData::Hash(buckets, _) => &mut buckets[position].val,
         }
     }
 
@@ -671,23 +777,23 @@ impl ArrayBody {
     }
 
     fn bucket_is_addressable(&self, position: usize) -> bool {
-        let Some(bucket) = self.data.get(position) else {
+        let Some(slot) = self.data.val_at(position) else {
             return false;
         };
         // Live Undef slots remain addressable while an owning update holds
         // their payload. Deletion/gaps have a separate tombstone state, in
         // packed tables as well as mixed tables.
-        !bucket.val.is_hole()
+        !slot.is_hole()
     }
 
     pub(crate) fn bucket_value(&self, token: &BucketToken) -> Option<&Zval> {
         let position = self.token_position(token)?;
-        Some(&self.data[position].val)
+        Some(self.val_slot(position))
     }
 
     pub(crate) fn bucket_value_mut(&mut self, token: &BucketToken) -> Option<&mut Zval> {
         let position = self.token_position(token)?;
-        Some(self.data[position].val.exclusive_mut())
+        Some(self.val_slot_mut(position).exclusive_mut())
     }
 
     /// `zend_hash_sort_internal`: hash chains are unusable until the sort
@@ -719,7 +825,7 @@ impl ArrayBody {
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn is_dense_packed(&self) -> bool {
-        self.index.is_none() && (self.n_live as usize) == self.data.len()
+        matches!(&self.data, ArrayData::Packed(slots) if (self.n_live as usize) == slots.len())
     }
 
     #[inline]
@@ -765,7 +871,7 @@ impl ArrayBody {
     /// HashTable stays the same object, only bucket positions move, so a
     /// foreach cursor relocates instead of restarting (Zend/zend_hash.c:3250).
     pub fn inherit_identity(&mut self, old: &ArrayBody, reuse_buffer: bool) {
-        if self.is_packed() && self.data.capacity() != 0 {
+        if matches!(&self.data, ArrayData::Packed(slots) if slots.capacity() != 0) {
             self.grow_bucket_capacity(old.bucket_capacity());
         } else {
             self.set_bucket_capacity(old.bucket_capacity());
@@ -802,8 +908,9 @@ impl ArrayBody {
         out.splice_map.clone_from(&self.splice_map);
         out
     }
+    #[inline(always)]
     pub fn is_packed(&self) -> bool {
-        self.index.is_none()
+        self.data.is_packed()
     }
 
     /// Keep this table's identity across `php_splice`'s in-place rebuild and
@@ -834,16 +941,16 @@ impl ArrayBody {
         ret_used: bool,
     ) -> CursorPositions {
         let n = self.data.len();
-        let packed = self.index.is_none();
+        let packed = self.data.is_packed();
         let mut map = OwnedVec::with_capacity(n + 1);
         // The output cannot grow and these scalar computations cannot call
         // PHP or allocate. Keep one scratch buffer alive across the pure loop;
         // its first birth/last release preserve the old scratch peak/limits.
-        let mut undef = OwnedVec::from_exact_iter(self.data.iter().map(|b| b.val.is_undef()));
+        let mut undef = OwnedVec::from_exact_iter((0..n).map(|i| self.data.is_undef_at(i)));
         for start in 0..=n {
             if start != 0 {
-                for (flag, bucket) in undef.iter_mut().zip(self.data.iter()) {
-                    *flag = bucket.val.is_undef();
+                for (i, flag) in undef.iter_mut().enumerate() {
+                    *flag = self.data.is_undef_at(i);
                 }
             }
             map.push(splice_map_one(
@@ -866,28 +973,22 @@ impl ArrayBody {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
-        if self.has_duplicate_keys {
-            return self
-                .data
-                .iter()
-                .rposition(|b| !b.val.is_undef() && *b.key == *k);
-        }
-        match &self.index {
-            None => match k {
-                Key::Int(i) if *i >= 0 && (*i as usize) < self.data.len() => {
+        match &self.data {
+            ArrayData::Packed(slots) => match k {
+                Key::Int(i) if *i >= 0 && (*i as usize) < slots.len() => {
                     let p = *i as usize;
-                    if self.data[p].val.is_undef() {
-                        None
-                    } else {
-                        Some(p)
-                    }
+                    if slots[p].is_undef() { None } else { Some(p) }
                 }
                 _ => None,
             },
-            Some(ix) => {
+            ArrayData::Hash(buckets, ix) => {
+                if self.has_duplicate_keys {
+                    return buckets
+                        .iter()
+                        .rposition(|b| !b.val.is_undef() && *b.key == *k);
+                }
                 let h = hash_key(k);
-                let data = &self.data;
-                ix.find(h, |&p| *data[p as usize].key == *k)
+                ix.find(h, |&p| *buckets[p as usize].key == *k)
                     .map(|&p| p as usize)
             }
         }
@@ -902,18 +1003,19 @@ impl ArrayBody {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
+        let ArrayData::Hash(buckets, ix) = &self.data else {
+            return None;
+        };
         let kb = key.as_bytes();
         if self.has_duplicate_keys {
-            return self.data.iter().rposition(|b| {
+            return buckets.iter().rposition(|b| {
                 !b.val.is_undef()
                     && matches!(&*b.key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb)
             });
         }
-        let ix = self.index.as_ref()?;
-        let data = &self.data;
         ix.find(
             key.array_hash(),
-            |&p| matches!(&*data[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb),
+            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb),
         )
         .map(|&p| p as usize)
     }
@@ -923,31 +1025,45 @@ impl ArrayBody {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
+        let ArrayData::Hash(buckets, ix) = &self.data else {
+            return None;
+        };
         if self.has_duplicate_keys {
-            return self.data.iter().rposition(|b| {
+            return buckets.iter().rposition(|b| {
                 !b.val.is_undef() && matches!(&*b.key, Key::Str(s) if s.as_bytes() == k)
             });
         }
-        let ix = self.index.as_ref()?;
-        let data = &self.data;
         ix.find(
             hash(),
-            |&p| matches!(&*data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if s.as_bytes() == k),
         )
         .map(|&p| p as usize)
     }
 
     #[inline]
     pub fn get(&self, k: &Key) -> Option<&Zval> {
-        self.find_pos(k).map(|p| &*self.data[p].val)
+        self.find_pos(k).map(|p| &**self.val_slot(p))
     }
     #[inline]
     pub fn get_int(&self, i: i64) -> Option<&Zval> {
-        self.get(&Key::Int(i))
+        if self.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                if i >= 0 && (i as usize) < slots.len() {
+                    let s = &slots[i as usize];
+                    if s.is_undef() { None } else { Some(s) }
+                } else {
+                    None
+                }
+            }
+            ArrayData::Hash(_, _) => self.get(&Key::Int(i)),
+        }
     }
     /// Exact string-key lookup (no numeric normalization).
     pub fn get_str(&self, k: &[u8]) -> Option<&Zval> {
-        self.find_str_pos(k).map(|p| &*self.data[p].val)
+        self.find_str_pos(k).map(|p| &**self.val_slot(p))
     }
 
     /// Inspect a value without exporting a borrow of the bucket. Only return
@@ -977,8 +1093,7 @@ impl ArrayBody {
     }
 
     pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        self.find_zstr_pos(key)
-            .map(|pos| query(&self.data[pos].val))
+        self.find_zstr_pos(key).map(|pos| query(self.val_slot(pos)))
     }
 
     pub fn contains_key(&self, k: &Key) -> bool {
@@ -987,11 +1102,11 @@ impl ArrayBody {
     #[inline]
     pub fn get_mut(&mut self, k: &Key) -> Option<&mut Zval> {
         let p = self.find_pos(k)?;
-        Some(self.data[p].val.exclusive_mut())
+        Some(self.val_slot_mut(p).exclusive_mut())
     }
     pub fn get_str_mut(&mut self, k: &[u8]) -> Option<&mut Zval> {
         let p = self.find_str_pos(k)?;
-        Some(self.data[p].val.exclusive_mut())
+        Some(self.val_slot_mut(p).exclusive_mut())
     }
 
     // ---- insertion ----------------------------------------------------------
@@ -1009,43 +1124,40 @@ impl ArrayBody {
     }
 
     fn convert_to_hash(&mut self) {
-        if self.index.is_some() {
+        if !self.data.is_packed() {
             return;
         }
         self.bucket_storage = None;
-        // drop holes while converting (zend_hash_packed_to_hash keeps
-        // them, but positions of live elements keep their relative order)
-        let had_holes = self.n_live as usize != self.data.len();
+        let ArrayData::Packed(slots) = std::mem::take(&mut self.data) else {
+            unreachable!();
+        };
+        let old_ip = self.ip as usize;
+        let had_holes = self.n_live as usize != slots.len();
+        // Conversion replaces Zend's packed allocation with mixed buckets.
+        // Allocate before releasing the source buffer.
+        let mut buckets = OwnedVec::with_capacity(slots.capacity().max(self.n_live as usize));
+        let mut new_ip = None;
+        for (i, slot) in slots.into_iter().enumerate() {
+            if !slot.is_undef() {
+                if i >= old_ip && new_ip.is_none() {
+                    new_ip = Some(buckets.len());
+                }
+                buckets.push(Bucket {
+                    key: ArraySlot::new(Key::Int(i as i64)),
+                    val: slot,
+                });
+            }
+        }
         if had_holes {
-            // the pointer denotes a live element, not the hole it may sit on
-            let ip_key = self
-                .data
-                .get(self.valid_pos(self.ip as usize))
-                .map(|b| b.key.clone());
-            self.data.retain(|b| !b.val.is_undef());
             self.generation = self.generation.wrapping_add(1);
-            self.ip = match ip_key {
-                Some(k) => self
-                    .data
-                    .iter()
-                    .position(|b| *b.key == k)
-                    .unwrap_or(self.data.len()) as u32,
-                None => self.data.len() as u32,
-            };
+            self.ip = new_ip.unwrap_or(buckets.len()) as u32;
         }
-        if self.data.is_packed_buffer() {
-            // Conversion replaces Zend's packed allocation with mixed
-            // buckets. Allocate before releasing the source buffer.
-            let mut mixed = OwnedVec::with_capacity(self.data.capacity());
-            mixed.extend_owned(std::mem::take(&mut self.data));
-            self.data = mixed;
-        }
-        let mut ix = HashIndex::with_capacity(self.data.len().max(8));
-        for (p, b) in self.data.iter().enumerate() {
+        let mut ix = HashIndex::with_capacity(buckets.len().max(8));
+        for (p, b) in buckets.iter().enumerate() {
             ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
         }
         // rehash closure above is never called because capacity suffices
-        self.index = Some(ix);
+        self.data = ArrayData::Hash(buckets, ix);
         self.storage_flags.set(self.storage_flags.get() | 0x80);
     }
 
@@ -1068,51 +1180,52 @@ impl ArrayBody {
             return;
         }
         let ip = self.ip as usize;
-        if self.is_packed() {
-            // Reuse the packed allocation and preserve the position of the
-            // first live bucket at or after the old internal pointer.
-            self.ip = self.data[..ip.min(self.data.len())]
-                .iter()
-                .filter(|b| !b.val.is_undef())
-                .count() as u32;
-            self.data.retain(|b| !b.val.is_undef());
-            self.generation = self.generation.wrapping_add(1);
-            return;
-        }
-        let mut new_ip = None;
-        let mut out = OwnedVec::with_capacity(self.n_live as usize);
-        for (p, b) in std::mem::take(&mut self.data).into_iter().enumerate() {
-            if p >= ip && new_ip.is_none() && !b.val.is_undef() {
-                new_ip = Some(out.len());
+        match &mut self.data {
+            ArrayData::Packed(slots) => {
+                // Reuse the packed allocation and preserve the position of the
+                // first live bucket at or after the old internal pointer.
+                self.ip = slots[..ip.min(slots.len())]
+                    .iter()
+                    .filter(|s| !s.is_undef())
+                    .count() as u32;
+                slots.retain(|s| !s.is_undef());
+                self.generation = self.generation.wrapping_add(1);
             }
-            if !b.val.is_undef() {
-                out.push(b);
+            ArrayData::Hash(buckets, ix) => {
+                let mut new_ip = None;
+                let mut out = OwnedVec::with_capacity(self.n_live as usize);
+                for (p, b) in std::mem::take(buckets).into_iter().enumerate() {
+                    if p >= ip && new_ip.is_none() && !b.val.is_undef() {
+                        new_ip = Some(out.len());
+                    }
+                    if !b.val.is_undef() {
+                        out.push(b);
+                    }
+                }
+                self.ip = new_ip.unwrap_or(out.len()) as u32;
+                let mut new_ix = HashIndex::with_capacity(out.len().max(8));
+                for (p, b) in out.iter().enumerate() {
+                    new_ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
+                }
+                *buckets = out;
+                *ix = new_ix;
+                self.generation = self.generation.wrapping_add(1);
             }
-        }
-        self.ip = new_ip.unwrap_or(out.len()) as u32;
-        self.data = out;
-        self.generation = self.generation.wrapping_add(1);
-        if self.index.is_some() {
-            let storage = self.bucket_storage.take();
-            self.index = None;
-            self.convert_to_hash();
-            self.bucket_storage = storage;
         }
     }
 
     fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {
         self.maybe_compact();
-        let p = self.data.len();
+        let ArrayData::Hash(buckets, ix) = &mut self.data else {
+            unreachable!("hash_insert_new called on packed array");
+        };
+        let p = buckets.len();
         let h = hash_key(&key);
-        self.data.push(Bucket {
+        buckets.push(Bucket {
             key: ArraySlot::new(key),
             val: ArraySlot::new(val),
         });
-        let data = &self.data;
-        self.index
-            .as_mut()
-            .unwrap()
-            .insert_unique(h, p as u32, |&q| hash_key(&data[q as usize].key));
+        ix.insert_unique(h, p as u32, |&q| hash_key(&buckets[q as usize].key));
         self.n_live += 1;
         p
     }
@@ -1120,7 +1233,7 @@ impl ArrayBody {
     /// Insert or overwrite; returns the slot.
     pub fn set(&mut self, k: Key, v: Zval) -> &mut Zval {
         let p = self.lookup_or_insert(k, Zval::Null).0;
-        let slot = self.data[p].val.exclusive_mut();
+        let slot = self.val_slot_mut(p).exclusive_mut();
         *slot = v;
         slot
     }
@@ -1134,23 +1247,21 @@ impl ArrayBody {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
         if let Key::Int(i) = k {
             self.bump_next_free(i);
-            if self.index.is_none() && i >= 0 {
-                let len = self.data.len() as i64;
+            if let ArrayData::Packed(slots) = &self.data
+                && i >= 0
+            {
+                let len = slots.len() as i64;
                 if i == len || (i > len && i - len <= 8 && i <= 2 * len + 8) {
                     self.grow_bucket_capacity((i as usize).saturating_add(1));
-                    while (self.data.len() as i64) < i {
-                        let hole = self.data.len() as i64;
-                        self.data.push(Bucket {
-                            key: ArraySlot::new(Key::Int(hole)),
-                            val: ArraySlot::hole(),
-                        });
+                    let ArrayData::Packed(slots) = &mut self.data else {
+                        unreachable!();
+                    };
+                    while (slots.len() as i64) < i {
+                        slots.push(ArraySlot::hole());
                     }
-                    self.data.push(Bucket {
-                        key: ArraySlot::new(Key::Int(i)),
-                        val: ArraySlot::new(default),
-                    });
+                    slots.push(ArraySlot::new(default));
                     self.n_live += 1;
-                    return (self.data.len() - 1, true);
+                    return (slots.len() - 1, true);
                 }
             }
         }
@@ -1159,7 +1270,7 @@ impl ArrayBody {
     }
 
     pub fn entry_at_pos_mut(&mut self, p: usize) -> &mut Zval {
-        self.data[p].val.exclusive_mut()
+        self.val_slot_mut(p).exclusive_mut()
     }
 
     // ---- removal ------------------------------------------------------------
@@ -1168,36 +1279,41 @@ impl ArrayBody {
     /// rehashes only when numeric keys actually change; string-only tables
     /// keep their hole and the original physical bucket positions.
     pub fn shift(&mut self) -> Zval {
-        let Some(position) = self.data.iter().position(|b| !b.val.is_undef()) else {
+        let position = match &self.data {
+            ArrayData::Packed(slots) => slots.iter().position(|s| !s.is_undef()),
+            ArrayData::Hash(buckets, _) => buckets.iter().position(|b| !b.val.is_undef()),
+        };
+        let Some(position) = position else {
             return Zval::Null;
         };
         let generation = self.generation;
         let first = self.remove_at(position);
         let packed = self.is_packed();
+        let next;
+        let mut rehash = false;
         if packed {
             self.compact();
-        }
-        let mut next = 0;
-        let mut rehash = false;
-        for bucket in &mut self.data {
-            if bucket.val.is_undef() {
-                continue;
-            }
-            if let Key::Int(index) = &*bucket.key {
-                if *index != next {
-                    drop(bucket.key.replace(Key::Int(next)));
-                    rehash = true;
+            next = self.data.len() as i64;
+        } else {
+            let mut n = 0i64;
+            if let ArrayData::Hash(buckets, _) = &mut self.data {
+                for bucket in buckets.iter_mut() {
+                    if bucket.val.is_undef() {
+                        continue;
+                    }
+                    if let Key::Int(index) = &*bucket.key {
+                        if *index != n {
+                            drop(bucket.key.replace(Key::Int(n)));
+                            rehash = true;
+                        }
+                        n += 1;
+                    }
                 }
-                next += 1;
             }
-        }
-        if !packed && rehash {
-            self.compact();
-            let mut index = HashIndex::with_capacity(self.data.len().max(8));
-            for (position, bucket) in self.data.iter().enumerate() {
-                index.insert_unique(hash_key(&bucket.key), position as u32, |_| 0);
+            next = n;
+            if rehash {
+                self.compact();
             }
-            self.index = Some(index);
         }
         self.set_next_free(next);
         self.reset_ip();
@@ -1224,37 +1340,55 @@ impl ArrayBody {
     }
 
     fn remove_at_displaced(&mut self, p: usize) -> crate::slot::DisplacedValue {
-        if let Some(ix) = &mut self.index {
-            let h = hash_key(&self.data[p].key);
-            ix.remove(h, |&q| q as usize == p);
-        }
-        let old = self.data[p].val.remove();
-        // Zend releases a deleted string key even when its bucket remains a
-        // hole. Retaining that owner until compaction changes refcounts/usage.
-        drop(self.data[p].key.replace(Key::Int(0)));
+        let old = match &mut self.data {
+            ArrayData::Packed(slots) => slots[p].remove(),
+            ArrayData::Hash(buckets, ix) => {
+                let h = hash_key(&buckets[p].key);
+                ix.remove(h, |&q| q as usize == p);
+                let old = buckets[p].val.remove();
+                // Zend releases a deleted string key even when its bucket remains a
+                // hole. Retaining that owner until compaction changes refcounts/usage.
+                drop(buckets[p].key.replace(Key::Int(0)));
+                old
+            }
+        };
         self.n_live -= 1;
+        let len = self.data.len();
         // the internal pointer moves past a deleted current element
         if self.ip as usize == p {
             let mut q = p + 1;
-            while q < self.data.len() && self.data[q].val.is_undef() {
+            while q < len && self.data.is_undef_at(q) {
                 q += 1;
             }
             self.ip = q as u32;
         }
         // trailing tombstones are trimmed (nNumUsed shrinks)
-        if p + 1 == self.data.len() {
-            while let Some(b) = self.data.last() {
-                if !b.val.is_undef() {
-                    break;
+        if p + 1 == len {
+            match &mut self.data {
+                ArrayData::Packed(slots) => {
+                    while let Some(s) = slots.last() {
+                        if !s.is_undef() {
+                            break;
+                        }
+                        slots.pop();
+                    }
                 }
-                self.data.pop();
+                ArrayData::Hash(buckets, _) => {
+                    while let Some(b) = buckets.last() {
+                        if !b.val.is_undef() {
+                            break;
+                        }
+                        buckets.pop();
+                    }
+                }
             }
-            if self.ip as usize > self.data.len() {
-                self.ip = self.data.len() as u32;
+            let new_len = self.data.len();
+            if self.ip as usize > new_len {
+                self.ip = new_len as u32;
             }
             // `zend_hash_iterators_clamp_max`: a cursor one past the old end
             // follows nNumUsed down, so the element appended next is visited
-            self.shrink_to = self.data.len() as u32;
+            self.shrink_to = new_len as u32;
             self.shrink_gen = self.shrink_gen.wrapping_add(1);
         }
         old
@@ -1262,43 +1396,105 @@ impl ArrayBody {
 
     // ---- iteration --------------------------------------------------------
 
-    /// Collect owned/scalar entry projections in table order without exporting
-    /// bucket or key borrows. This keeps existing snapshot allocation and PHP
-    /// copies explicit. As with `Self::query`, the projection must not call PHP
-    /// or run displaced-value cleanup.
-    ///
-    /// ```compile_fail
-    /// use php_engine::array::ZArray;
-    /// let array = ZArray::new();
-    /// let escaped = array.map_entries(|key, value| (key, value));
-    /// ```
     #[inline]
-    pub fn map_entries<R>(&self, mut project: impl FnMut(&Key, &Zval) -> R) -> Vec<R> {
-        self.iter()
-            .map(|(key, value)| project(key, value))
-            .collect()
-    }
-
-    /// The live filter has lower size hint zero. Match Vec's generic collect:
-    /// project first, then push/grow, observing EVERY grow before the next
-    /// potentially allocating projection. No live-count preallocation.
-    pub fn map_entries_owned<R>(
-        &self,
-        mut project: impl FnMut(&Key, &Zval) -> R,
-    ) -> ArraySnapshot<R> {
-        let mut out = OwnedVec::new();
-        for (key, value) in self.iter() {
-            out.push(project(key, value));
+    pub fn for_each_entry(&self, mut visit: impl FnMut(&Key, &Zval)) {
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                if self.n_live as usize == slots.len() {
+                    for (i, slot) in slots.iter().enumerate() {
+                        let key = Key::Int(i as i64);
+                        visit(&key, slot);
+                    }
+                } else {
+                    for (i, slot) in slots.iter().enumerate() {
+                        if !slot.is_undef() {
+                            let key = Key::Int(i as i64);
+                            visit(&key, slot);
+                        }
+                    }
+                }
+            }
+            ArrayData::Hash(buckets, _) => {
+                if self.n_live as usize == buckets.len() {
+                    for b in buckets.iter() {
+                        visit(&b.key, &b.val);
+                    }
+                } else {
+                    for b in buckets.iter() {
+                        if !b.val.is_undef() {
+                            visit(&b.key, &b.val);
+                        }
+                    }
+                }
+            }
         }
-        out
     }
 
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Key, &Zval)> {
-        self.data
-            .iter()
-            .filter(|b| !b.val.is_undef())
-            .map(|b| (&*b.key, &*b.val))
+    #[inline]
+    pub fn try_for_each_entry<E>(
+        &self,
+        mut visit: impl FnMut(&Key, &Zval) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                if self.n_live as usize == slots.len() {
+                    for (i, slot) in slots.iter().enumerate() {
+                        let key = Key::Int(i as i64);
+                        visit(&key, slot)?;
+                    }
+                } else {
+                    for (i, slot) in slots.iter().enumerate() {
+                        if !slot.is_undef() {
+                            let key = Key::Int(i as i64);
+                            visit(&key, slot)?;
+                        }
+                    }
+                }
+            }
+            ArrayData::Hash(buckets, _) => {
+                if self.n_live as usize == buckets.len() {
+                    for b in buckets.iter() {
+                        visit(&b.key, &b.val)?;
+                    }
+                } else {
+                    for b in buckets.iter() {
+                        if !b.val.is_undef() {
+                            visit(&b.key, &b.val)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
+
+    pub fn nth_value(&self, position: usize) -> Option<&Zval> {
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                if self.n_live as usize == slots.len() {
+                    slots.get(position).map(|s| &**s)
+                } else {
+                    slots
+                        .iter()
+                        .filter(|s| !s.is_undef())
+                        .nth(position)
+                        .map(|s| &**s)
+                }
+            }
+            ArrayData::Hash(buckets, _) => {
+                if self.n_live as usize == buckets.len() {
+                    buckets.get(position).map(|b| &*b.val)
+                } else {
+                    buckets
+                        .iter()
+                        .filter(|b| !b.val.is_undef())
+                        .nth(position)
+                        .map(|b| &*b.val)
+                }
+            }
+        }
+    }
+
     /// Number of bucket positions (including tombstones): `nNumUsed`.
     #[inline]
     pub fn used(&self) -> usize {
@@ -1308,15 +1504,32 @@ impl ArrayBody {
     pub fn split_at_bucket(&self, at: usize) -> BucketSplit {
         let mut early = Vec::new();
         let mut late = Vec::new();
-        for (i, b) in self.data.iter().enumerate() {
-            if b.val.is_undef() {
-                continue;
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                for (i, slot) in slots.iter().enumerate() {
+                    if slot.is_undef() {
+                        continue;
+                    }
+                    let item = (Key::Int(i as i64), (**slot).clone());
+                    if i < at {
+                        early.push(item);
+                    } else {
+                        late.push(item);
+                    }
+                }
             }
-            let item = (b.key.clone(), b.val.clone());
-            if i < at {
-                early.push(item);
-            } else {
-                late.push(item);
+            ArrayData::Hash(buckets, _) => {
+                for (i, b) in buckets.iter().enumerate() {
+                    if b.val.is_undef() {
+                        continue;
+                    }
+                    let item = (b.key.clone(), b.val.clone());
+                    if i < at {
+                        early.push(item);
+                    } else {
+                        late.push(item);
+                    }
+                }
             }
         }
         (early, late)
@@ -1324,35 +1537,66 @@ impl ArrayBody {
     /// First live position at or after `p` (or `used()`).
     #[inline]
     pub fn valid_pos(&self, mut p: usize) -> usize {
-        while p < self.data.len() && self.data[p].val.is_undef() {
-            p += 1;
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                if self.n_live as usize == slots.len() {
+                    return p.min(slots.len());
+                }
+                while p < slots.len() && slots[p].is_undef() {
+                    p += 1;
+                }
+                p
+            }
+            ArrayData::Hash(buckets, _) => {
+                while p < buckets.len() && buckets[p].val.is_undef() {
+                    p += 1;
+                }
+                p
+            }
         }
-        p
     }
     /// Last live position strictly before `p`.
     pub fn prev_pos(&self, p: usize) -> Option<usize> {
         let mut q = p.min(self.data.len());
         while q > 0 {
             q -= 1;
-            if !self.data[q].val.is_undef() {
+            if !self.data.is_undef_at(q) {
                 return Some(q);
             }
         }
         None
     }
     #[inline]
-    pub fn entry_at(&self, p: usize) -> Option<(&Key, &Zval)> {
-        self.data
-            .get(p)
-            .filter(|b| !b.val.is_undef())
-            .map(|b| (&*b.key, &*b.val))
+    pub fn query_entry_at<R>(&self, p: usize, query: impl FnOnce(&Key, &Zval) -> R) -> Option<R> {
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                let slot = slots.get(p).filter(|s| !s.is_undef())?;
+                let key = Key::Int(p as i64);
+                Some(query(&key, slot))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let b = buckets.get(p).filter(|b| !b.val.is_undef())?;
+                Some(query(&b.key, &b.val))
+            }
+        }
     }
     #[inline]
-    pub fn entry_at_mut(&mut self, p: usize) -> Option<(&Key, &mut Zval)> {
-        self.data
-            .get_mut(p)
-            .filter(|b| !b.val.is_undef())
-            .map(|b| (&*b.key, b.val.exclusive_mut()))
+    pub fn update_entry_at<R>(
+        &mut self,
+        p: usize,
+        update: impl FnOnce(&Key, &mut Zval) -> R,
+    ) -> Option<R> {
+        match &mut self.data {
+            ArrayData::Packed(slots) => {
+                let slot = slots.get_mut(p).filter(|s| !s.is_undef())?;
+                let key = Key::Int(p as i64);
+                Some(update(&key, slot.exclusive_mut()))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let b = buckets.get_mut(p).filter(|b| !b.val.is_undef())?;
+                Some(update(&b.key, b.val.exclusive_mut()))
+            }
+        }
     }
 
     // ---- internal pointer (current/next/reset/end) --------------------------
@@ -1373,10 +1617,24 @@ impl ArrayBody {
     // ---- misc ---------------------------------------------------------------
 
     /// `zend_array_is_list`.
+    #[inline]
     pub fn is_list(&self) -> bool {
-        self.iter()
-            .enumerate()
-            .all(|(i, (k, _))| *k == Key::Int(i as i64))
+        match &self.data {
+            ArrayData::Packed(slots) => self.n_live as usize == slots.len(),
+            ArrayData::Hash(buckets, _) => {
+                let mut i = 0i64;
+                for b in buckets.iter() {
+                    if b.val.is_undef() {
+                        continue;
+                    }
+                    if *b.key != Key::Int(i) {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
+            }
+        }
     }
 
     /// Rebuild from (key, value) pairs in order (sorting helpers).
@@ -1419,9 +1677,23 @@ impl ArrayBody {
         self.shrink_to = shrink_to;
         self.splice_gen = splice_gen;
         self.splice_map = splice_map;
-        data.filter_map_in_place(|b| {
-            (!b.val.is_undef()).then(|| (b.key.into_inner(), b.val.into_inner()))
-        })
+        match data {
+            ArrayData::Packed(slots) => {
+                let mut out = OwnedVec::with_capacity(slots.len());
+                for (i, slot) in slots.into_iter().enumerate() {
+                    if !slot.is_undef() {
+                        out.push((Key::Int(i as i64), slot.into_inner()));
+                    }
+                }
+                out
+            }
+            ArrayData::Hash(buckets, ix) => {
+                drop(ix);
+                buckets.filter_map_in_place(|b| {
+                    (!b.val.is_undef()).then(|| (b.key.into_inner(), b.val.into_inner()))
+                })
+            }
+        }
     }
 
     /// Reset `nNextFreeElement` after renumbering (array_values-like ops).
@@ -2238,11 +2510,9 @@ mod snapshot_tests {
                     }; N]
                 };
                 let legacy: Vec<_> = source
-                    .body
-                    .borrow()
                     .iter()
                     .take(limit)
-                    .map(|(key, value)| project(key, value))
+                    .map(|(key, value)| project(&key, &value))
                     .collect();
                 let calls = Cell::new(0);
                 let owned = source.map_entry_prefix_owned(limit, |key, value| {
@@ -2372,11 +2642,9 @@ mod snapshot_tests {
                 drop(values);
             } else {
                 let values: Vec<_> = source
-                    .body
-                    .borrow()
                     .iter()
                     .take(limit)
-                    .map(|(key, value)| project(key, value))
+                    .map(|(key, value)| project(&key, &value))
                     .collect();
                 capacity = values.capacity();
                 record(&mut trace);

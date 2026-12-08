@@ -240,7 +240,7 @@ pub struct ZObject {
     pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
-    pub props: RefCell<Vec<Zval>>,
+    pub props: RefCell<OwnedVec<Zval>>,
     /// dynamic properties (and the order they were added)
     pub dyn_props: RefCell<Option<BoxArray>>,
     pub flags: Cell<u32>,
@@ -607,6 +607,10 @@ impl Drop for ZObject {
 
 impl ZObj {
     pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
+        Self::new_owned(ce, OwnedVec::from_exact_iter(props.into_iter()), extra)
+    }
+
+    pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
         let n = props.len();
         let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
             let handle = STORE.with(|s| {
