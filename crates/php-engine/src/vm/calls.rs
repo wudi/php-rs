@@ -3050,6 +3050,7 @@ impl Vm<'_> {
             self.cold_frame_pool.push(cold);
         }
         if self.frames[fi].slots.is_on_stack() {
+            self.frames[fi].slots.clamp_stack_len(used);
             if fi + 1 == self.frames.len() {
                 let _ = self.frames.pop();
             } else {

@@ -159,6 +159,11 @@ impl OwnedVec<crate::zval::Zval> {
     }
 
     #[inline(always)]
+    pub(crate) fn clamp_stack_len(&mut self, used: usize) {
+        self.values.clamp_stack_len(used);
+    }
+
+    #[inline(always)]
     pub(crate) fn is_on_stack(&self) -> bool {
         self.values.is_on_stack()
     }

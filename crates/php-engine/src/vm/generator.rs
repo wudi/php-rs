@@ -249,40 +249,65 @@ impl Vm<'_> {
                     continue;
                 }
             }
-            let state = with_gen(&cur, |g| g.state).unwrap_or(GenState::Finished);
-            match state {
-                GenState::Finished => {
+            // Single borrow to validate state, mark Running, take frame + pending_throw + metadata.
+            enum ResumePrep {
+                Finished,
+                Running,
+                Ready {
+                    target: Operand,
+                    frame: Option<Frame>,
+                    array_delegate: bool,
+                    pending: Option<ZObj>,
+                },
+            }
+            let prep = with_gen(&cur, |g| match g.state {
+                GenState::Finished => ResumePrep::Finished,
+                GenState::Running => ResumePrep::Running,
+                _ => {
+                    g.state = GenState::Running;
+                    let target = g.send_target;
+                    let frame = if already { None } else { g.frame.take() };
+                    let array_delegate = !already
+                        && g.delegate
+                            .as_ref()
+                            .is_some_and(|d| !matches!(d, Delegate::Gen(_)));
+                    let pending = g.pending_throw.take();
+                    ResumePrep::Ready {
+                        target,
+                        frame,
+                        array_delegate,
+                        pending,
+                    }
+                }
+            })
+            .unwrap_or(ResumePrep::Finished);
+            let (target, opt_frame, array_delegate, pending) = match prep {
+                ResumePrep::Finished => {
                     if let Some(ex) = throw.take() {
                         self.throw(ex);
                     }
                     break;
                 }
-                GenState::Running => {
+                ResumePrep::Running => {
                     self.plain_error("Cannot resume an already running generator");
                     break;
                 }
-                _ => {}
-            }
-            let target = with_gen(&cur, |g| {
-                g.state = GenState::Running;
-                g.send_target
-            })
-            .unwrap();
+                ResumePrep::Ready {
+                    target,
+                    frame,
+                    array_delegate,
+                    pending,
+                } => (target, frame, array_delegate, pending),
+            };
             let (fi, lifted) = if already {
-                (self.frames.len() - 1, None)
+                (self.frames.len() - 1, false)
             } else {
-                let Some(mut frame) = with_gen(&cur, |g| g.frame.take()).flatten() else {
+                let Some(mut frame) = opt_frame else {
                     break;
                 };
                 // suspended on an array / iterator delegate: the stored ip is
                 // the next op, but Zend's opline points at the YIELD_FROM
                 // itself and resumes by re-polling the delegate
-                let array_delegate = with_gen(&cur, |g| {
-                    g.delegate
-                        .as_ref()
-                        .is_some_and(|d| !matches!(d, Delegate::Gen(_)))
-                })
-                .unwrap_or(false);
                 if array_delegate {
                     let at = frame.ip as usize;
                     if let Some(oa) = &frame.oa
@@ -294,15 +319,14 @@ impl Vm<'_> {
                 }
                 frame.flags |= fflags::NESTED | fflags::GENERATOR;
                 self.frames.push(frame);
-                (self.frames.len() - 1, Some(cur.clone()))
+                (self.frames.len() - 1, true)
             };
             if let Some(v) = send.take()
                 && let Operand::Tmp(i) | Operand::Cv(i) = target
             {
                 self.frames[fi].slots[i as usize] = v;
             }
-            let pending = with_gen(&cur, |g| g.pending_throw.take()).flatten();
-            if lifted.is_some() {
+            if lifted {
                 stacked.push(cur.clone());
             }
             if let Some(ex) = throw.take().or(pending) {
@@ -317,23 +341,28 @@ impl Vm<'_> {
             if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur)) {
                 stacked.pop();
             }
-            // still running = exception escaped / exit: mark finished
-            if with_gen(&cur, |g| g.state) == Some(GenState::Running) {
-                with_gen(&cur, |g| {
+            // Single borrow to finalize state and check for a fresh yield-from delegate.
+            let (finished, has_gen_delegate) = with_gen(&cur, |g| {
+                if g.state == GenState::Running {
+                    // still running = exception escaped / exit: mark finished
                     g.state = GenState::Finished;
                     g.frame = None;
-                });
-            }
+                }
+                let fin = g.state == GenState::Finished;
+                let has_del = !fin && matches!(g.delegate, Some(Delegate::Gen(_)));
+                (fin, has_del)
+            })
+            .unwrap_or((true, false));
             // exit()/fatal: Zend's zend_bailout longjmps out of the delegate's
             // frame, so the delegating parent never looks at the aborted
             // delegate and no ClosedGeneratorException is raised
             if self.bailout || self.exiting {
                 break;
             }
-            if with_gen(&cur, |g| g.state) != Some(GenState::Finished) {
+            if !finished {
                 // yielded a value, or parked on a fresh `yield from` whose
                 // delegate the next iteration steps into
-                if Self::delegate_gen(&cur).is_some() {
+                if has_gen_delegate {
                     continue;
                 }
                 break;

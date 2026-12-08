@@ -382,6 +382,15 @@ impl KernelVec<crate::zval::Zval> {
         v
     }
 
+    /// For `VmStack`-backed frame slots where only `0..used` were touched
+    /// before an early return, clamp `len` so `Drop` only scans the touched prefix.
+    #[inline(always)]
+    pub(crate) fn clamp_stack_len(&mut self, used: usize) {
+        if self.bin == STACK_BIN && used < self.len {
+            self.len = used;
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn is_on_stack(&self) -> bool {
         self.bin == STACK_BIN
