@@ -2151,18 +2151,16 @@ impl Vm<'_> {
             (7, b's', b"strrpos", [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
                 let hb = h.as_bytes();
-                if nb.is_empty() {
-                    Some(Zval::Long(hb.len() as i64))
-                } else if nb.len() == 1 {
-                    match hb.iter().rposition(|&b| b == nb[0]) {
+                match nb {
+                    [] => Some(Zval::Long(hb.len() as i64)),
+                    [b0] => match memchr::memrchr(*b0, hb) {
                         Some(p) => Some(Zval::Long(p as i64)),
                         None => Some(Zval::Bool(false)),
-                    }
-                } else {
-                    match hb.windows(nb.len()).rposition(|w| w == nb) {
+                    },
+                    _ => match memchr::memmem::rfind(hb, nb) {
                         Some(p) => Some(Zval::Long(p as i64)),
                         None => Some(Zval::Bool(false)),
-                    }
+                    },
                 }
             }
             (6, b's', b"substr", [Zval::Str(s), Zval::Long(off)]) => {

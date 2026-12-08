@@ -444,6 +444,7 @@ struct HelperTable {
     fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u64,
     fetch_class_const_idx: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
     fetch_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    fused_method_call_frame: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
 }
 
 static HELPERS: HelperTable = HelperTable {
@@ -490,6 +491,7 @@ static HELPERS: HelperTable = HelperTable {
     fast_builtin_span: helper_fast_builtin_span,
     fetch_class_const_idx: helper_fetch_class_const_idx,
     fetch_obj: helper_fetch_obj,
+    fused_method_call_frame: helper_fused_method_call_frame,
 };
 
 #[repr(C)]
@@ -716,6 +718,41 @@ unsafe extern "C" fn helper_fused_method_call(ctx: *mut JitCtx, op_idx: u32) -> 
             return finish_slow_events(c, vm, oa, cursor.ip);
         }
         helper_exec_op(ctx, op_idx)
+    }
+}
+
+/// Direct frame-pushing fused method call (skips Fast-ABI lookup when callee is known non-Fast-ABI).
+unsafe extern "C" fn helper_fused_method_call_frame(ctx: *mut JitCtx, op_idx: u32) -> u64 {
+    unsafe {
+        let c = &mut *ctx;
+        let vm = &mut *c.vm;
+        let oa = &*c.oa;
+        let fi = c.fi;
+        let ip = op_idx as usize;
+        let op = &oa.ops[ip];
+        vm.frames[fi].ip = op_idx + 1;
+        let mut cursor = DispatchCursor {
+            ops: &oa.ops,
+            op,
+            ip,
+            timeout_countdown: c.timeout_countdown.max(1) as u32,
+            can_fuse: true,
+            fast_pure: false,
+            direct_fuse_tried: true,
+        };
+        if vm.try_direct_fused_method_call(fi, &mut cursor) {
+            c.timeout_countdown = cursor.timeout_countdown as i64;
+            if vm.frames.len() != c.depth {
+                return u64::MAX;
+            }
+            return vm.frames[fi].ip as u64;
+        }
+        vm.dispatch_cold(fi, &mut cursor);
+        c.timeout_countdown = cursor.timeout_countdown as i64;
+        if vm.frames.len() != c.depth {
+            return u64::MAX;
+        }
+        finish_slow_events(c, vm, oa, cursor.ip)
     }
 }
 
@@ -5787,6 +5824,7 @@ pub(crate) fn compile_op_array(
             Opcode::InitMethodCall if op.jmp != 0 && op.ext != 0 => {
                 let end = ip + op.jmp as usize;
                 let cache_slot = op.ext & !crate::opcode::METHOD_NAME_LOWERCASE;
+                let mut known_not_fast_abi = false;
                 if end < nops
                     && ops[end].code == Opcode::DoFcall
                     && matches!(op.op1, Operand::Unused | Operand::Cv(_) | Operand::Tmp(_))
@@ -5972,9 +6010,15 @@ pub(crate) fn compile_op_array(
                         if !inlined_leaf
                             && nargs <= 4
                             && nargs <= callee_func.num_params()
-                            && ops[ip + 1..end]
-                                .iter()
-                                .all(|s| matches!(s.code, Opcode::SendVal | Opcode::SendVarEx))
+                            && ops[ip + 1..end].iter().all(|s| {
+                                matches!(
+                                    s.code,
+                                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                                ) && matches!(
+                                    s.op1,
+                                    Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
+                                )
+                            })
                         {
                             let callee_scope = callee_func.scope.or(Some(cid));
                             let fast_entry =
@@ -5993,15 +6037,24 @@ pub(crate) fn compile_op_array(
                                     slow_call,
                                 );
                                 a.bind_local(slow_call);
+                            } else if fast_entry == 1 {
+                                known_not_fast_abi = true;
                             }
+                        } else if !inlined_leaf && callee_oa.fast_abi_code.get() == 1 {
+                            known_not_fast_abi = true;
                         }
                     }
                 }
+                let helper_off = if known_not_fast_abi {
+                    std::mem::offset_of!(HelperTable, fused_method_call_frame)
+                } else {
+                    std::mem::offset_of!(HelperTable, fused_method_call)
+                };
                 emit_branching_helper_call(
                     &mut a,
                     ip as u32,
                     end + 1,
-                    std::mem::offset_of!(HelperTable, fused_method_call),
+                    helper_off,
                     lbl_ret_done,
                     lbl_dispatch_ip,
                 );
