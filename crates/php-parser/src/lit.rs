@@ -1,6 +1,8 @@
 //! Decoding of literal token text into values (numbers and string escapes),
 //! following `zend_scan_escape_string` and the number rules in the scanner.
 
+use std::borrow::Cow;
+
 /// Parse an integer/float literal token. Returns `Ok(Int)` if it fits in `i64`,
 /// otherwise a float (as PHP does on overflow).
 pub enum Num {
@@ -23,44 +25,48 @@ fn radix_overflow_float(digits: &str, radix: u32) -> f64 {
 }
 
 pub fn parse_number(text: &[u8]) -> Num {
-    let clean: Vec<u8> = text.iter().copied().filter(|&b| b != b'_').collect();
+    let clean = if text.contains(&b'_') {
+        Cow::Owned(text.iter().copied().filter(|&b| b != b'_').collect())
+    } else {
+        Cow::Borrowed(text)
+    };
     let s = std::str::from_utf8(&clean).unwrap_or("0");
-    let lower = s.to_ascii_lowercase();
-    let radix_digits = |prefix: &str, radix: u32| -> Option<Num> {
-        let d = lower.strip_prefix(prefix)?;
-        Some(match i64::from_str_radix(d, radix) {
+    let radix = match s.as_bytes().get(..2) {
+        Some(b"0x" | b"0X") => Some(16),
+        Some(b"0b" | b"0B") => Some(2),
+        Some(b"0o" | b"0O") => Some(8),
+        _ => None,
+    };
+    if let Some(radix) = radix {
+        let d = &s[2..];
+        return match i64::from_str_radix(d, radix) {
             Ok(v) => Num::Int(v),
             Err(_) => Num::Float(radix_overflow_float(d, radix)),
-        })
-    };
-    if let Some(n) = radix_digits("0x", 16)
-        .or_else(|| radix_digits("0b", 2))
-        .or_else(|| radix_digits("0o", 8))
-    {
-        return n;
+        };
     }
-    let is_float = lower.contains(['.', 'e']);
+    let is_float = s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'));
     if !is_float {
-        if lower.len() > 1 && lower.starts_with('0') {
+        if s.len() > 1 && s.starts_with('0') {
             // legacy octal; digits 8/9 were already truncated by the lexer's error path
-            let d: String = lower
-                .chars()
-                .take_while(|c| ('0'..='7').contains(c))
-                .collect();
-            return match i64::from_str_radix(&d, 8) {
+            let len = s.bytes().take_while(|b| matches!(b, b'0'..=b'7')).count();
+            let d = &s[..len];
+            return match i64::from_str_radix(d, 8) {
                 Ok(v) => Num::Int(v),
-                Err(_) => Num::Float(radix_overflow_float(&d, 8)),
+                Err(_) => Num::Float(radix_overflow_float(d, 8)),
             };
         }
-        if let Ok(v) = lower.parse::<i64>() {
+        if let Ok(v) = s.parse::<i64>() {
             return Num::Int(v);
         }
     }
-    Num::Float(lower.parse::<f64>().unwrap_or(0.0))
+    Num::Float(s.parse::<f64>().unwrap_or(0.0))
 }
 
 /// `'...'`: only `\\` and `\'` are escapes. `text` excludes the quotes.
 pub fn unescape_single(text: &[u8]) -> Vec<u8> {
+    if !text.contains(&b'\\') {
+        return text.to_vec();
+    }
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
@@ -99,6 +105,9 @@ fn push_utf8(out: &mut Vec<u8>, cp: u32) {
 /// delimiter that `\<quote>` escapes (`"` or `` ` ``), or 0 for heredoc where
 /// `\"` stays as written.
 pub fn unescape_double(text: &[u8], quote: u8) -> Vec<u8> {
+    if !text.contains(&b'\\') {
+        return text.to_vec();
+    }
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
@@ -174,9 +183,9 @@ mod tests {
     #[test]
     fn numbers() {
         assert_eq!(int("1_000"), 1000);
-        assert_eq!(int("0x1F"), 31);
-        assert_eq!(int("0b101"), 5);
-        assert_eq!(int("0o17"), 15);
+        assert_eq!(int("0X1_F"), 31);
+        assert_eq!(int("0B101"), 5);
+        assert_eq!(int("0O17"), 15);
         assert_eq!(int("017"), 15);
         assert!(matches!(
             parse_number(b"9223372036854775808"),
@@ -186,7 +195,7 @@ mod tests {
             parse_number(b"0b1111111111111111111111111111111111111111111111111111111111111111"),
             Num::Float(f) if f.to_bits() == 0x43ef_ffff_ffff_ffff
         ));
-        assert!(matches!(parse_number(b"1e3"), Num::Float(f) if f == 1000.0));
+        assert!(matches!(parse_number(b"1E3"), Num::Float(f) if f == 1000.0));
         assert!(matches!(parse_number(b".5"), Num::Float(f) if f == 0.5));
     }
 

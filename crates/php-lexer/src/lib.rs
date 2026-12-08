@@ -77,6 +77,16 @@ fn is_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\n' | b'\r' | b'\t')
 }
 
+/// Fold a possible keyword into caller-provided storage. Longer labels
+/// cannot be keywords and do not need to be copied.
+fn lowercase_into<'a>(word: &[u8], buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+    let lower = buffer.get_mut(..word.len())?;
+    for (dst, src) in lower.iter_mut().zip(word) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(lower)
+}
+
 /// Tokenize `src` the way `PhpToken::tokenize` does, including the
 /// `__halt_compiler` handling that turns the trailing data into inline HTML.
 pub fn tokenize(src: &[u8]) -> Vec<Token> {
@@ -662,7 +672,7 @@ impl<'a> Lexer<'a> {
         let c1 = self.at(start + 1).to_ascii_lowercase();
         if self.at(start) == b'0' {
             let prefixed = match c1 {
-                b'x' => Some((16u32, (|b: u8| b.is_ascii_hexdigit()) as fn(u8) -> bool)),
+                b'x' => Some((16, (|b: u8| b.is_ascii_hexdigit()) as fn(u8) -> bool)),
                 b'b' => Some((2, (|b: u8| b == b'0' || b == b'1') as fn(u8) -> bool)),
                 b'o' => Some((8, (|b: u8| (b'0'..=b'7').contains(&b)) as fn(u8) -> bool)),
                 _ => None,
@@ -670,12 +680,8 @@ impl<'a> Lexer<'a> {
             if let Some((radix, ok)) = prefixed {
                 let end = self.scan_digits(start + 2, ok);
                 if end > start + 2 {
-                    let digits: Vec<u8> = self.src[start + 2..end]
-                        .iter()
-                        .copied()
-                        .filter(|&b| b != b'_')
-                        .collect();
-                    return (Self::int_kind(&digits, radix), end);
+                    let digits = &self.src[start + 2..end];
+                    return (Self::int_kind(digits, radix), end);
                 }
             }
         }
@@ -705,29 +711,35 @@ impl<'a> Lexer<'a> {
         if float {
             return (T::DNumber, end);
         }
-        let mut digits: Vec<u8> = self.src[start..end]
-            .iter()
-            .copied()
-            .filter(|&b| b != b'_')
-            .collect();
+        let mut digits = &self.src[start..end];
         if digits[0] == b'0' {
             if let Some(i) = digits.iter().position(|&b| b == b'8' || b == b'9') {
+                digits = &digits[..i];
                 self.error("Invalid numeric literal");
-                digits.truncate(i);
             }
-            return (Self::int_kind(&digits, 8), end);
+            return (Self::int_kind(digits, 8), end);
         }
-        (Self::int_kind(&digits, 10), end)
+        (Self::int_kind(digits, 10), end)
     }
 
-    /// `T_LNUMBER` if the literal fits in an `i64`, otherwise `T_DNUMBER`.
-    fn int_kind(digits: &[u8], radix: u32) -> TokenKind {
-        let s = std::str::from_utf8(digits).unwrap_or("0");
-        if i64::from_str_radix(s, radix).is_ok() {
-            T::LNumber
-        } else {
-            T::DNumber
+    /// Classify already-validated digits without allocating a normalized literal.
+    fn int_kind(digits: &[u8], radix: i64) -> TokenKind {
+        let mut value = 0i64;
+        for &byte in digits {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'_' => continue,
+                _ => byte.to_ascii_lowercase() - b'a' + 10,
+            };
+            let Some(next) = value
+                .checked_mul(radix)
+                .and_then(|n| n.checked_add(i64::from(digit)))
+            else {
+                return T::DNumber;
+            };
+            value = next;
         }
+        T::LNumber
     }
 
     fn name(&mut self, start: usize) -> (TokenKind, usize) {
@@ -759,8 +771,11 @@ impl<'a> Lexer<'a> {
             };
             return (kind, p);
         }
-        let lower = word.to_ascii_lowercase();
-        match lower.as_slice() {
+        let mut buffer = [0; b"__halt_compiler".len()];
+        let Some(lower) = lowercase_into(word, &mut buffer) else {
+            return (T::String, end);
+        };
+        match lower {
             b"yield" => {
                 let p = self.skip_ws_comments(end);
                 if p > end && self.starts_with_ci(p, b"from") && !is_label_char(self.at(p + 4)) {
@@ -781,7 +796,7 @@ impl<'a> Lexer<'a> {
                 return (T::String, end);
             }
             b"public" | b"protected" | b"private" if self.starts_with_ci(end, b"(set)") => {
-                let kind = match lower.as_slice() {
+                let kind = match lower {
                     b"public" => T::PublicSet,
                     b"protected" => T::ProtectedSet,
                     _ => T::PrivateSet,
@@ -790,7 +805,7 @@ impl<'a> Lexer<'a> {
             }
             _ => {}
         }
-        (keyword(&lower).unwrap_or(T::String), end)
+        (keyword(lower).unwrap_or(T::String), end)
     }
 
     fn cast(&mut self, start: usize) -> Option<(TokenKind, usize)> {
@@ -802,14 +817,16 @@ impl<'a> Lexer<'a> {
         while self.at(p).is_ascii_alphabetic() {
             p += 1;
         }
-        let word = self.src[w..p].to_ascii_lowercase();
+        let end = p;
         while matches!(self.at(p), b' ' | b'\t') {
             p += 1;
         }
         if self.at(p) != b')' {
             return None;
         }
-        let kind = match word.as_slice() {
+        let mut buffer = [0; b"integer".len()];
+        let word = lowercase_into(&self.src[w..end], &mut buffer)?;
+        let kind = match word {
             b"int" | b"integer" => T::IntCast,
             b"float" | b"double" | b"real" => T::DoubleCast,
             b"string" | b"binary" => T::StringCast,

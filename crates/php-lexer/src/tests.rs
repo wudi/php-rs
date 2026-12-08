@@ -51,8 +51,17 @@ fn close_tag_eats_one_newline() {
 fn keywords_are_case_insensitive_but_names_are_not() {
     assert_eq!(kinds("<?php ECHO Foo;"), ["T_ECHO", "T_STRING", ";"]);
     assert_eq!(
-        kinds("<?php __CLASS__ __class__"),
-        ["T_CLASS_C", "T_CLASS_C"]
+        kinds("<?php __CLASS__ __class__ __HALT_COMPILER_SUFFIX; __HALT_COMPILER();"),
+        [
+            "T_CLASS_C",
+            "T_CLASS_C",
+            "T_STRING",
+            ";",
+            "T_HALT_COMPILER",
+            "(",
+            ")",
+            ";"
+        ]
     );
 }
 
@@ -64,13 +73,17 @@ fn numbers() {
     assert_eq!(k("9223372036854775807"), ["T_LNUMBER"]);
     assert_eq!(k("9223372036854775808"), ["T_DNUMBER"]);
     assert_eq!(k("0xFFFFFFFFFFFFFFFF"), ["T_DNUMBER"]);
+    assert_eq!(
+        k("0X7FFF_FFFF_FFFF_FFFF 0X8000_0000_0000_0000"),
+        ["T_LNUMBER", "T_DNUMBER"]
+    );
     assert_eq!(k("1.5 .5 1. 1e3 1E-3 1.5e+2"), ["T_DNUMBER"; 6]);
 }
 
 #[test]
 fn casts_and_operators() {
     assert_eq!(
-        kinds("<?php (int)$a (  float ) (void) (foo) $a |> f(...) ?-> **= ??= <=>"),
+        kinds("<?php (INTEGER)$a (  FlOaT ) (void) (foo) $a |> f(...) ?-> **= ??= <=>"),
         [
             "T_INT_CAST",
             "T_VARIABLE",
@@ -121,7 +134,7 @@ fn enum_is_contextual() {
 #[test]
 fn asymmetric_visibility_and_yield_from() {
     assert_eq!(
-        kinds("<?php private(set) public(set) yield  from $x yield"),
+        kinds("<?php PrIvAtE(SET) public(set) YiElD  FrOm $x yield"),
         [
             "T_PRIVATE_SET",
             "T_PUBLIC_SET",

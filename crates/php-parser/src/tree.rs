@@ -22,9 +22,7 @@ pub struct Ctx<'a> {
     pub src: &'a [u8],
     /// Byte offsets where each line starts (line 1 = offset 0).
     line_starts: Vec<usize>,
-    /// Significant tokens (trivia dropped, doc comments kept), for
-    /// `backup_doc_comment` lookup.
-    tokens: Vec<php_lexer::Token>,
+    tokens: &'a [php_lexer::Token],
     doc_scopes: Vec<DocScope>,
     attribute_groups: Vec<(usize, usize)>,
 }
@@ -55,6 +53,15 @@ impl DocScope {
     }
 }
 
+fn doc_visible(token: &php_lexer::Token) -> bool {
+    !matches!(
+        token.kind,
+        php_lexer::TokenKind::Whitespace
+            | php_lexer::TokenKind::Comment
+            | php_lexer::TokenKind::InlineHtml
+    )
+}
+
 fn boxed(e: Expr) -> Box<Expr> {
     Box::new(e)
 }
@@ -71,8 +78,29 @@ fn stmt(kind: StmtKind, line: u32, span: Span) -> Stmt {
 // node inspection helpers
 // ---------------------------------------------------------------------------
 
-/// Find an edge terminal without copying the siblings onto the search stack.
-fn edge_tok<const LAST: bool>(mut node: &PNode) -> Option<&DefaultLexeme<u32>> {
+fn edge_tok<const LAST: bool>(root: &PNode) -> Option<&DefaultLexeme<u32>> {
+    let mut node = root;
+    loop {
+        match node {
+            Node::Term { lexeme } => return Some(lexeme),
+            Node::Nonterm { nodes, .. } => {
+                let child = if LAST { nodes.last() } else { nodes.first() };
+                let Some(child) = child else {
+                    return if std::ptr::eq(root, node) {
+                        None
+                    } else {
+                        edge_tok_with_siblings::<LAST>(root)
+                    };
+                };
+                node = child;
+            }
+        }
+    }
+}
+
+/// An empty production can hide the edge terminal in a sibling.
+#[inline(never)]
+fn edge_tok_with_siblings<const LAST: bool>(mut node: &PNode) -> Option<&DefaultLexeme<u32>> {
     let mut pending = SmallVec::<[&[PNode]; 16]>::new();
     loop {
         match node {
@@ -116,31 +144,19 @@ pub(crate) fn first_tok(n: &PNode) -> Option<&DefaultLexeme<u32>> {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(src: &'a [u8], tokens: &[php_lexer::Token]) -> Ctx<'a> {
+    pub fn new(src: &'a [u8], tokens: &'a [php_lexer::Token]) -> Ctx<'a> {
         let mut line_starts = vec![0usize];
         for (i, b) in src.iter().enumerate() {
             if *b == b'\n' {
                 line_starts.push(i + 1);
             }
         }
-        let tokens: Vec<_> = tokens
-            .iter()
-            .copied()
-            .filter(|t| {
-                !matches!(
-                    t.kind,
-                    php_lexer::TokenKind::Whitespace
-                        | php_lexer::TokenKind::Comment
-                        | php_lexer::TokenKind::InlineHtml
-                )
-            })
-            .collect();
         // Build the visibility index once, rather than scan/allocate a full
         // file-sized token vector for every declaration (quadratic on classes).
         let mut groups = Vec::new();
         let mut depth = 0usize;
         let mut gstart = 0usize;
-        for t in &tokens {
+        for t in tokens {
             match t.kind {
                 php_lexer::TokenKind::Attribute if depth == 0 => {
                     depth = 1;
@@ -159,12 +175,12 @@ impl<'a> Ctx<'a> {
         let doc_scopes = if groups.is_empty() {
             vec![DocScope {
                 tokens: None,
-                comments: DocScope::comment_positions(&tokens),
+                comments: DocScope::comment_positions(tokens),
             }]
         } else {
             let mut scoped = vec![Vec::new(); groups.len() + 1];
             let mut group = 0;
-            for token in &tokens {
+            for token in tokens.iter().filter(|token| doc_visible(token)) {
                 while group < groups.len() && token.start >= groups[group].1 {
                     group += 1;
                 }
@@ -211,7 +227,7 @@ impl<'a> Ctx<'a> {
         } else {
             &self.doc_scopes[0]
         };
-        let vis = scope.tokens.as_deref().unwrap_or(&self.tokens);
+        let vis = scope.tokens.as_deref().unwrap_or(self.tokens);
         let seen = vis.partition_point(|t| t.start < at);
         let comment = scope.comments.partition_point(|&i| i < seen);
         let pos = *scope.comments.get(comment.checked_sub(1)?)?;
@@ -1701,9 +1717,10 @@ fn next_token_line(ctx: &Ctx, n: &PNode) -> u32 {
     let Some(end) = last_tok(n).map(|l| crate::lexeme_span(l).end()) else {
         return 0;
     };
-    ctx.tokens
+    let start = ctx.tokens.partition_point(|t| t.start < end);
+    ctx.tokens[start..]
         .iter()
-        .find(|t| t.start >= end)
+        .find(|t| doc_visible(t))
         .map_or(0, |t| t.line)
 }
 

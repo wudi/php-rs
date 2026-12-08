@@ -222,7 +222,7 @@ static TERMINAL_IDS: LazyLock<HashMap<&'static str, u32>> =
 /// Grammar terminal name for a lexer token kind (None: dropped before the parser).
 fn terminal(k: K) -> Option<Cow<'static, str>> {
     Some(match k {
-        K::Whitespace | K::Comment | K::DocComment | K::OpenTag => return None,
+        K::Whitespace | K::Comment | K::DocComment | K::OpenTag | K::BadCharacter => return None,
         K::CloseTag => ";".into(),
         K::OpenTagWithEcho => "T_ECHO".into(),
         other => other.name(),
@@ -254,15 +254,25 @@ static TERMINALS: LazyLock<[Option<u32>; K::TABLE_SIZE]> = LazyLock::new(|| {
 // The generated parser uses RecoveryKind::None and its tree actions only
 // capture lexemes. We build Zend diagnostics from source bytes below, so lrpar
 // never needs UTF-8 text or its own newline index.
-struct ParserLexer(Vec<DefaultLexeme<u32>>);
+struct ParserLexer<'a>(&'a [php_lexer::Token]);
 
-impl Lexer<LT> for ParserLexer {
-    fn iter(&self) -> Box<dyn Iterator<Item = Result<DefaultLexeme<u32>, LRLexError>> + '_> {
-        Box::new(self.0.iter().copied().map(Ok))
+impl ParserLexer<'_> {
+    fn lexemes(&self) -> impl Iterator<Item = DefaultLexeme<u32>> + '_ {
+        let terminals = &*TERMINALS;
+        self.0.iter().filter_map(|t| {
+            let id = terminals[t.kind.table_index()]?;
+            Some(DefaultLexeme::new(id, t.start, t.end - t.start))
+        })
     }
 }
 
-impl<'input> NonStreamingLexer<'input, LT> for ParserLexer {
+impl Lexer<LT> for ParserLexer<'_> {
+    fn iter(&self) -> Box<dyn Iterator<Item = Result<DefaultLexeme<u32>, LRLexError>> + '_> {
+        Box::new(self.lexemes().map(Ok))
+    }
+}
+
+impl<'input> NonStreamingLexer<'input, LT> for ParserLexer<'_> {
     fn span_str(&self, _: lrpar::Span) -> &'input str {
         unreachable!("the Zend parser uses byte spans")
     }
@@ -276,41 +286,55 @@ impl<'input> NonStreamingLexer<'input, LT> for ParserLexer {
     }
 }
 
-/// Turn the scanned token stream into lrpar lexemes. Returns Err on a grammar
-/// terminal with no token id (a lexer/parser naming mismatch).
-fn lexemes(
+struct InputDiagnostics {
+    lex_errors: Vec<php_lexer::LexError>,
+    overflow: Option<(usize, u32)>,
+}
+
+/// Validate the token stream before lrpar collects lexemes from it. Record
+/// the nesting limit here so diagnostics need no extra pass over the tokens.
+fn input_diagnostics(
     src: &[u8],
     tokens: &[php_lexer::Token],
-    mut errors: Vec<php_lexer::LexError>,
-) -> Result<(ParserLexer, Vec<php_lexer::LexError>), String> {
-    let mut out = Vec::new();
+    mut lex_errors: Vec<php_lexer::LexError>,
+) -> Result<InputDiagnostics, String> {
     let terminals = &*TERMINALS;
+    let mut depth = 0usize;
+    let mut overflow = None;
     for t in tokens {
-        if t.kind == K::BadCharacter {
-            // Zend returns T_BAD_CHARACTER, which appears in no rule, so the
-            // parse fails at this token (zend_yytnamerr names the byte)
-            errors.push(php_lexer::LexError {
-                line: t.line,
-                message: format!(
-                    "syntax error, unexpected character 0x{:02X}",
-                    src.get(t.start).copied().unwrap_or(0)
-                ),
-                offset: t.start,
-            });
-            continue;
+        match t.kind {
+            K::BadCharacter => {
+                // T_BAD_CHARACTER appears in no rule; Zend names the bad byte.
+                lex_errors.push(php_lexer::LexError {
+                    line: t.line,
+                    message: format!(
+                        "syntax error, unexpected character 0x{:02X}",
+                        src.get(t.start).copied().unwrap_or(0)
+                    ),
+                    offset: t.start,
+                });
+            }
+            K::Char(b'[' | b'(' | b'{') => {
+                depth += 1;
+                if depth > YYMAXDEPTH && overflow.is_none() {
+                    overflow = Some((t.start, t.line));
+                }
+            }
+            K::Char(b']' | b')' | b'}') => depth = depth.saturating_sub(1),
+            _ => {}
         }
-        let id = match terminals[t.kind.table_index()] {
-            Some(id) => id,
-            None => match terminal(t.kind) {
-                None => continue,
-                Some(name) => return Err(name.into_owned()),
-            },
-        };
-        out.push(DefaultLexeme::new(id, t.start, t.end - t.start));
+        if terminals[t.kind.table_index()].is_none()
+            && let Some(name) = terminal(t.kind)
+        {
+            return Err(name.into_owned());
+        }
     }
     // the first error in source order is the one Zend reports
-    errors.sort_by_key(|e| e.offset);
-    Ok((ParserLexer(out), errors))
+    lex_errors.sort_by_key(|e| e.offset);
+    Ok(InputDiagnostics {
+        lex_errors,
+        overflow,
+    })
 }
 
 fn lexeme_span(l: &DefaultLexeme<u32>) -> lrpar::Span {
@@ -344,12 +368,16 @@ fn parse_tree_with_offsets(
     lex_errors: Vec<php_lexer::LexError>,
     allow_legacy_offsets: bool,
 ) -> Result<ParseNode, ParseError> {
-    let (lexer, lex_errors) = lexemes(src, tokens, lex_errors).map_err(|name| ParseError {
+    let InputDiagnostics {
+        lex_errors,
+        overflow,
+    } = input_diagnostics(src, tokens, lex_errors).map_err(|name| ParseError {
         line: 0,
         message: format!("no grammar terminal for {name}"),
         offset: 0,
         scanner: false,
     })?;
+    let lexer = ParserLexer(tokens);
     let (mut tree, mut errs) = zend_y::parse(&lexer);
     let mut legacy_offsets = false;
     if allow_legacy_offsets && let Some(lrpar::LexParseError::ParseError(error)) = errs.first() {
@@ -379,23 +407,6 @@ fn parse_tree_with_offsets(
         }
         Some(lrpar::LexParseError::LexError(_)) => Some((0, false)),
     };
-    // Nesting is what fills bison's stack: the opener that would push past
-    // YYMAXDEPTH aborts before the parser can report a syntax error.
-    let mut depth = 0usize;
-    let mut overflow = None;
-    for t in tokens {
-        match t.kind {
-            K::Char(b'[' | b'(' | b'{') => {
-                depth += 1;
-                if depth > YYMAXDEPTH {
-                    overflow = Some((t.start, t.line));
-                    break;
-                }
-            }
-            K::Char(b']' | b')' | b'}') => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
     // A scanner error the scanner only reaches after the parser has already
     // overflowed loses to the overflow.
     let lex_stop = match (parse_fail, overflow) {
@@ -463,8 +474,7 @@ fn parse_tree_with_offsets(
             let mut clause = String::new();
             if !legacy_offsets {
                 let stream: Vec<u32> = lexer
-                    .0
-                    .iter()
+                    .lexemes()
                     .map(|l| l.tok_id())
                     .chain(std::iter::once(ERR_EOF))
                     .collect();
