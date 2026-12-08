@@ -5612,10 +5612,12 @@ pub(crate) fn compile_op_array(
                             // x15 = buckets_ptr; x5 = buckets_ptr + (pos << 5) (32B bucket)
                             a.ldr_x(15, 2, l.arr_hash_buckets_ptr_off);
                             a.emit(0x8B00_0000 | (5 << 10) | (13 << 16) | (15 << 5) | 5);
-                            // Check bucket.key is Key::Str (tag <= 0x0F)
+                            // Check bucket.key is inline Key::Str (tag <= 0x0F).
+                            // Bail to `slow` (never `lbl_next`!) if promoted to `ArraySlot::Read`
+                            // or colliding with an int key.
                             a.ldrb(0, 5, l.arr_bucket_key_off);
                             a.cmp_w_imm(0, 0x0F);
-                            a.b_cond_local(COND_HI, lbl_next);
+                            a.b_cond_local(COND_HI, slow);
                             // x14 = bucket key PhpStringHeader ptr
                             a.ldr_x(14, 5, l.arr_bucket_key_off + 8);
                             a.cmp_x_reg(14, 6);

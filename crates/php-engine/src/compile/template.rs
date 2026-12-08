@@ -397,9 +397,10 @@ impl Freeze {
         }
         let ptr = begin_node!(self, arrays, a);
         let entries = a
-            .iter()
+            .map_entries(|k, v| (k.clone(), v.clone()))
+            .into_iter()
             .map(|(k, v)| {
-                let k = match &*k {
+                let k = match &k {
                     Key::Int(n) => ArrayKey::Int(*n),
                     Key::Str(s) => ArrayKey::Str(self.string(s)),
                 };
