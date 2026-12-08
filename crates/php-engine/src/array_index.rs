@@ -1,42 +1,152 @@
-//! Inline hash index for associative PHP arrays (zero `Box` indirection, zero
-//! TLS opaque-ledger overhead).
+//! Slab-backed open-addressing hash index for associative PHP arrays.
+//!
+//! Uses [`KernelU64Buf`] (16 bytes, `RequestHeap` slabs, zero OS `malloc`/`free`)
+//! with each slot packing `(hash32 << 32) | bucket_pos`. Because `hash32`
+//! retains the low 32 bits of the key hash, rehashing needs no key re-hashing,
+//! and lookups filter collisions in a single register compare before touching
+//! `buckets[pos]`.
 
 #![forbid(unsafe_code)]
 
-use hashbrown::HashTable;
-use std::ops::Deref;
+use crate::kernel::vec::KernelU64Buf;
 
-#[derive(Clone)]
+const EMPTY: u32 = u32::MAX;
+const TOMBSTONE: u32 = u32::MAX - 1;
+const EMPTY_ENTRY: u64 = u64::MAX;
+const TOMBSTONE_ENTRY: u64 = ((u32::MAX as u64) << 32) | (TOMBSTONE as u64);
+
+#[inline(always)]
+const fn pack(hash: u64, pos: u32) -> u64 {
+    ((hash as u32 as u64) << 32) | (pos as u64)
+}
+
 pub(super) struct HashIndex {
-    table: HashTable<u32>,
+    slots: KernelU64Buf,
+    live: u32,
+    used: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<HashIndex>() == 24);
+
+impl Clone for HashIndex {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone_buf(),
+            live: self.live,
+            used: self.used,
+        }
+    }
 }
 
 impl HashIndex {
     #[inline]
     pub(super) fn with_capacity(capacity: usize) -> Self {
+        let cap = (capacity.saturating_mul(4) / 3 + 1)
+            .max(8)
+            .next_power_of_two();
+        let cap_u32 = u32::try_from(cap).expect("array hash index capacity overflow");
         Self {
-            table: HashTable::with_capacity(capacity),
+            slots: KernelU64Buf::new_filled(cap_u32, EMPTY_ENTRY),
+            live: 0,
+            used: 0,
         }
     }
 
     #[inline]
-    pub(super) fn insert_unique(&mut self, hash: u64, value: u32, hasher: impl Fn(&u32) -> u64) {
-        self.table.insert_unique(hash, value, hasher);
+    pub(super) fn find(&self, hash: u64, mut eq: impl FnMut(&u32) -> bool) -> Option<u32> {
+        let slice = self.slots.as_slice();
+        let mask = slice.len() - 1;
+        let tag = hash as u32;
+        let mut i = (tag as usize) & mask;
+        loop {
+            let e = slice[i];
+            let pos = e as u32;
+            if pos == EMPTY {
+                return None;
+            }
+            if pos != TOMBSTONE && (e >> 32) as u32 == tag && eq(&pos) {
+                return Some(pos);
+            }
+            i = (i + 1) & mask;
+        }
     }
 
     #[inline]
-    pub(super) fn remove(&mut self, hash: u64, equal: impl FnMut(&u32) -> bool) {
-        if let Ok(entry) = self.table.find_entry(hash, equal) {
-            entry.remove();
+    pub(super) fn insert_unique(&mut self, hash: u64, value: u32, _hasher: impl Fn(&u32) -> u64) {
+        let cap = self.slots.len();
+        if (self.used as usize + 1) * 4 > cap * 3 {
+            let new_cap = if (self.live as usize + 1) * 2 <= cap {
+                cap
+            } else {
+                cap * 2
+            };
+            self.rehash(new_cap);
+        }
+        let slice = self.slots.as_mut_slice();
+        let mask = slice.len() - 1;
+        let mut i = (hash as u32 as usize) & mask;
+        loop {
+            let pos = slice[i] as u32;
+            if pos == EMPTY {
+                slice[i] = pack(hash, value);
+                self.live += 1;
+                self.used += 1;
+                return;
+            }
+            if pos == TOMBSTONE {
+                slice[i] = pack(hash, value);
+                self.live += 1;
+                return;
+            }
+            i = (i + 1) & mask;
         }
     }
-}
 
-impl Deref for HashIndex {
-    type Target = HashTable<u32>;
+    #[inline]
+    pub(super) fn remove(&mut self, hash: u64, mut equal: impl FnMut(&u32) -> bool) {
+        let slice = self.slots.as_mut_slice();
+        let mask = slice.len() - 1;
+        let tag = hash as u32;
+        let mut i = (tag as usize) & mask;
+        loop {
+            let e = slice[i];
+            let pos = e as u32;
+            if pos == EMPTY {
+                return;
+            }
+            if pos != TOMBSTONE && (e >> 32) as u32 == tag && equal(&pos) {
+                slice[i] = TOMBSTONE_ENTRY;
+                self.live -= 1;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
 
-    #[inline(always)]
-    fn deref(&self) -> &Self::Target {
-        &self.table
+    #[cold]
+    #[inline(never)]
+    fn rehash(&mut self, new_cap: usize) {
+        let cap_u32 = u32::try_from(new_cap).expect("array hash index capacity overflow");
+        let mut new_slots = KernelU64Buf::new_filled(cap_u32, EMPTY_ENTRY);
+        let dst = new_slots.as_mut_slice();
+        let mask = new_cap - 1;
+        let mut live = 0u32;
+        for &e in self.slots.as_slice() {
+            let pos = e as u32;
+            if pos == EMPTY || pos == TOMBSTONE {
+                continue;
+            }
+            let mut i = ((e >> 32) as u32 as usize) & mask;
+            while dst[i] as u32 != EMPTY {
+                i = (i + 1) & mask;
+            }
+            dst[i] = e;
+            live += 1;
+        }
+        self.slots = new_slots;
+        self.live = live;
+        self.used = live;
     }
 }

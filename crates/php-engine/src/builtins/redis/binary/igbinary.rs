@@ -158,7 +158,7 @@ impl Encoder {
         let (value, reference) = match input {
             Zval::Ref(reference) if reference.refcount() >= 2 => {
                 self.data.push(0x25);
-                (reference.get(), Some(Rc::as_ptr(&reference.0) as usize))
+                (reference.get(), Some(reference.id()))
             }
             value => (value.deref(), None),
         };

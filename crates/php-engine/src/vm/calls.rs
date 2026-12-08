@@ -1859,6 +1859,128 @@ impl Vm<'_> {
         if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
             return false;
         }
+        // Frameless zero-ref fast path for 3/4/5-arg `preg_match($pat, $subj, $matches [, $flags [, $offset]])`:
+        // avoids `make_ref`, `Call`, `Frame`, and `Arguments` allocation completely.
+        if matches!(func.body, FuncBody::Builtin(_))
+            && (3..=5).contains(&nargs)
+            && func.name.as_bytes() == b"preg_match"
+            && self.sandbox.is_none()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && self.bundled_function_semantics(&func)
+            && (!self.timer.armed() || !self.timer.expired())
+        {
+            let s0 = &cursor.ops[cursor.ip + 1];
+            let s1 = &cursor.ops[cursor.ip + 2];
+            let s2 = &cursor.ops[cursor.ip + 3];
+            let ok_sends = matches!(
+                s0.code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            ) && s0.op2 == Operand::Unused
+                && (s0.ext & SEND_ARGS) == 1
+                && matches!(
+                    s1.code,
+                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                )
+                && s1.op2 == Operand::Unused
+                && (s1.ext & SEND_ARGS) == 2
+                && matches!(
+                    s2.code,
+                    Opcode::SendVar | Opcode::SendVarEx | Opcode::SendRef
+                )
+                && s2.op2 == Operand::Unused
+                && (s2.ext & SEND_ARGS) == 3
+                && matches!(s2.op1, Operand::Cv(_));
+            if ok_sends {
+                let frame = &self.frames[fi];
+                let lits = &frame.oa.as_ref().unwrap().literals;
+                let resolve_str = |opnd: Operand| -> Option<&[u8]> {
+                    let v = match opnd {
+                        Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
+                        Operand::Const(i) => &lits[i as usize],
+                        _ => return None,
+                    };
+                    match v {
+                        Zval::Str(s) => Some(s.as_bytes()),
+                        _ => None,
+                    }
+                };
+                let resolve_long = |idx: usize, def: i64| -> Option<i64> {
+                    if nargs < idx {
+                        return Some(def);
+                    }
+                    let s = &cursor.ops[cursor.ip + idx];
+                    if !matches!(
+                        s.code,
+                        Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                    ) || s.op2 != Operand::Unused
+                        || (s.ext & SEND_ARGS) as usize != idx
+                    {
+                        return None;
+                    }
+                    let v = match s.op1 {
+                        Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
+                        Operand::Const(i) => &lits[i as usize],
+                        _ => return None,
+                    };
+                    match v {
+                        Zval::Long(n) => Some(*n),
+                        _ => None,
+                    }
+                };
+                let Operand::Cv(matches_cv) = s2.op1 else {
+                    unreachable!()
+                };
+                let matches_ok = match &frame.slots[matches_cv as usize] {
+                    Zval::Ref(r) => !r.has_sources(),
+                    _ => true,
+                };
+                if matches_ok
+                    && let Some(pat) = resolve_str(s0.op1)
+                    && let Some(subj) = resolve_str(s1.op1)
+                    && let Some(flags) = resolve_long(4, 0)
+                    && let Some(offset) = resolve_long(5, 0)
+                    && let Some((ret_val, matches_arr)) =
+                        crate::builtins::pcre::fast_preg_match_matches(
+                            self, pat, subj, flags, offset,
+                        )
+                {
+                    let call_op = &cursor.ops[end];
+                    let unused = call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+                    // Consume any Tmp arguments before storing results.
+                    for k in 1..=nargs {
+                        if let Operand::Tmp(ti) = cursor.ops[cursor.ip + k].op1 {
+                            let old = std::mem::replace(
+                                &mut self.frames[fi].slots[ti as usize],
+                                Zval::Undef,
+                            );
+                            drop(old);
+                        }
+                    }
+                    let old_m = match &mut self.frames[fi].slots[matches_cv as usize] {
+                        Zval::Ref(r) => r.set(Zval::arr(matches_arr)),
+                        slot => std::mem::replace(slot, Zval::arr(matches_arr)),
+                    };
+                    drop(old_m);
+                    if !unused {
+                        match call_op.result {
+                            Operand::Tmp(dst) | Operand::Cv(dst) => {
+                                let old_r = std::mem::replace(
+                                    &mut self.frames[fi].slots[dst as usize],
+                                    ret_val,
+                                );
+                                drop(old_r);
+                            }
+                            Operand::Unused => {}
+                            _ => self.set(fi, call_op.result, ret_val),
+                        }
+                    }
+                    self.frames[fi].ip = end as u32 + 1;
+                    cursor.timeout_countdown -= len;
+                    cursor.fast_pure = true;
+                    return true;
+                }
+            }
+        }
         let frame = &self.frames[fi];
         // Pre-validate all Send* ops before mutating caller.
         for send in &cursor.ops[cursor.ip + 1..end] {

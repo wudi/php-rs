@@ -171,10 +171,10 @@ impl AsMut<ZArray> for BoxArray {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<ZArray>() == 160);
+    assert!(size_of::<ZArray>() == 152);
     assert!(size_of::<FixedHeader<SHARED_REQUEST>>() == 8);
-    assert!(size_of::<ArrayData<SHARED_REQUEST>>() == 168);
-    assert!(size_of::<ArrayData<BOX_REQUEST>>() == 168);
+    assert!(size_of::<ArrayData<SHARED_REQUEST>>() == 160);
+    assert!(size_of::<ArrayData<BOX_REQUEST>>() == 160);
     assert!(size_of::<ArrayHandle>() == 8);
     assert!(size_of::<WeakArray>() == 8);
     assert!(size_of::<BoxArray>() == 8);

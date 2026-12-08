@@ -648,7 +648,7 @@ fn value_may_trigger_dtor(value: &Zval, depth: usize) -> bool {
     match value {
         Zval::Obj(_) => true,
         Zval::Ref(r) => {
-            Rc::strong_count(&r.0) == 1
+            r.refcount() == 1
                 && (depth >= 64 || value_may_trigger_dtor(&r.0.val.borrow(), depth + 1))
         }
         Zval::Arr(arr) => ArrayHandle::strong_count(arr) == 1 && array_may_trigger_dtor(arr, depth),
@@ -688,7 +688,7 @@ fn destroy_releasing_array(vm: &mut Vm, node: &Rc<ReleasingArray>) {
 
 fn destroy_releasing_slot(vm: &mut Vm, node: &Rc<ReleasingArray>, idx: usize, value: Zval) {
     let value = match value {
-        Zval::Ref(r) if Rc::strong_count(&r.0) == 1 => {
+        Zval::Ref(r) if r.refcount() == 1 => {
             let inner = std::mem::replace(&mut *r.0.val.borrow_mut(), Zval::Undef);
             drop(r);
             inner
@@ -746,7 +746,7 @@ fn write_data(vm: &mut Vm, object: &ZObj, data: Zval) {
         Zval::Undef,
     );
     let old = match old {
-        Zval::Ref(r) if Rc::strong_count(&r.0) == 1 => {
+        Zval::Ref(r) if r.refcount() == 1 => {
             let inner = std::mem::replace(&mut *r.0.val.borrow_mut(), Zval::Undef);
             drop(r);
             inner

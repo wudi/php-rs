@@ -2574,6 +2574,8 @@ unsafe extern "C" fn helper_fast_builtin_span(
             return 1;
         };
         let frame = &vm.frames[fi];
+        let is_preg_match = callee.name.as_bytes() == b"preg_match";
+        let mut matches_cv: Option<u32> = None;
         let mut guards: [Option<std::cell::Ref<'_, crate::owned_vec::OwnedVec<Zval>>>; 5] =
             [None, None, None, None, None];
         let mut ptrs: [*const Zval; 5] = [std::ptr::null(); 5];
@@ -2585,6 +2587,25 @@ unsafe extern "C" fn helper_fast_builtin_span(
                 return 1;
             }
             let sop = &oa.ops[k];
+            if is_preg_match && nargs == 2 {
+                if matches!(
+                    sop.code,
+                    Opcode::SendVar | Opcode::SendVarEx | Opcode::SendRef
+                ) && let Operand::Cv(si) = sop.op1
+                {
+                    if let Zval::Ref(r) = &frame.slots[si as usize]
+                        && r.has_sources()
+                    {
+                        return 1;
+                    }
+                    matches_cv = Some(si);
+                    ptrs[nargs] = &Zval::Undef as *const Zval;
+                    nargs += 1;
+                    k += 1;
+                    continue;
+                }
+                return 1;
+            }
             match sop.code {
                 Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
                     let v: &Zval = match sop.op1 {
@@ -2698,17 +2719,71 @@ unsafe extern "C" fn helper_fast_builtin_span(
         for i in 0..nargs {
             refs[i] = &*ptrs[i];
         }
-        let res = vm.eval_fast_fused_builtin(callee.name.as_bytes(), &refs[..nargs]);
-        drop(guards);
-        let Some(val) = res else {
-            return 1;
+        let (val, preg_matches) = if is_preg_match && nargs >= 3 {
+            let Some(mcv) = matches_cv else {
+                drop(guards);
+                return 1;
+            };
+            if vm.sandbox.is_some()
+                || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+                || !vm.bundled_function_semantics(&callee)
+                || (vm.timer.armed() && vm.timer.expired())
+            {
+                drop(guards);
+                return 1;
+            }
+            let Zval::Str(pat) = refs[0] else {
+                drop(guards);
+                return 1;
+            };
+            let Zval::Str(subj) = refs[1] else {
+                drop(guards);
+                return 1;
+            };
+            let flags = if nargs >= 4 {
+                let Zval::Long(f) = refs[3] else {
+                    drop(guards);
+                    return 1;
+                };
+                *f
+            } else {
+                0
+            };
+            let offset = if nargs >= 5 {
+                let Zval::Long(o) = refs[4] else {
+                    drop(guards);
+                    return 1;
+                };
+                *o
+            } else {
+                0
+            };
+            let res = crate::builtins::pcre::fast_preg_match_matches(
+                vm,
+                pat.as_bytes(),
+                subj.as_bytes(),
+                flags,
+                offset,
+            );
+            drop(guards);
+            let Some((ret_val, matches_arr)) = res else {
+                return 1;
+            };
+            (ret_val, Some((mcv, matches_arr)))
+        } else {
+            let res = vm.eval_fast_fused_builtin(callee.name.as_bytes(), &refs[..nargs]);
+            drop(guards);
+            let Some(val) = res else {
+                return 1;
+            };
+            (val, None)
         };
         // Consume any `Operand::Tmp` argument slots (matching `Send*` semantics).
         let mut ck = init_ip as usize + 1;
         while ck < end {
             let sop = &oa.ops[ck];
             match sop.code {
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::SendRef => {
                     if let Operand::Tmp(si) = sop.op1 {
                         vm.frames[fi].slots[si as usize] = Zval::Undef;
                     }
@@ -2717,6 +2792,13 @@ unsafe extern "C" fn helper_fast_builtin_span(
                 Opcode::PathBegin => ck += 3,
                 _ => break,
             }
+        }
+        if let Some((mcv, matches_arr)) = preg_matches {
+            let old_m = match &mut vm.frames[fi].slots[mcv as usize] {
+                Zval::Ref(r) => r.set(Zval::arr(matches_arr)),
+                slot => std::mem::replace(slot, Zval::arr(matches_arr)),
+            };
+            drop(old_m);
         }
         let call_op = &oa.ops[end];
         if call_op.ext & crate::compile::stmt::RESULT_UNUSED == 0
@@ -5993,6 +6075,7 @@ pub(crate) fn compile_op_array(
                     let mut packed_slots: u64 = 0x0FFF_FFFF_FFFF_FFFF;
                     let expected_ce_id = caller_scope.unwrap_or(0);
                     let scope_ce = caller_scope.map(crate::class::class_by_id);
+                    let is_preg_match = callee_func.name.as_bytes() == b"preg_match";
                     while k < nops && ops[k].code != Opcode::DoFcall {
                         if nargs >= 5 {
                             span_ok = false;
@@ -6004,6 +6087,14 @@ pub(crate) fn compile_op_array(
                                     ops[k].op1,
                                     Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
                                 ) =>
+                            {
+                                nargs += 1;
+                                k += 1;
+                            }
+                            Opcode::SendRef
+                                if is_preg_match
+                                    && nargs == 2
+                                    && matches!(ops[k].op1, Operand::Cv(_)) =>
                             {
                                 nargs += 1;
                                 k += 1;
@@ -6790,7 +6881,9 @@ pub(crate) fn compile_op_array(
                                 }
                             }
                             crate::func::FuncBody::Builtin(_)
-                                if is_fast_pure_builtin_name(callee_func.name.as_bytes()) =>
+                                if is_fast_pure_builtin_name(callee_func.name.as_bytes())
+                                    && !(callee_func.name.as_bytes() == b"preg_match"
+                                        && nargs >= 3) =>
                             {
                                 let slow_call = a.new_local();
                                 let name_bytes = callee_func.name.as_bytes();
@@ -8532,7 +8625,9 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                                 }
                             }
                             crate::func::FuncBody::Builtin(_)
-                                if is_fast_pure_builtin_name(callee_func.name.as_bytes()) =>
+                                if is_fast_pure_builtin_name(callee_func.name.as_bytes())
+                                    && !(callee_func.name.as_bytes() == b"preg_match"
+                                        && nargs >= 3) =>
                             {
                                 let name_bytes = callee_func.name.as_bytes();
                                 let mat_lbl = get_mat(&mut a);

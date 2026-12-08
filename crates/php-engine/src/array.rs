@@ -989,7 +989,7 @@ impl ArrayBody {
                 }
                 let h = hash_key(k);
                 ix.find(h, |&p| *buckets[p as usize].key == *k)
-                    .map(|&p| p as usize)
+                    .map(|p| p as usize)
             }
         }
     }
@@ -1017,7 +1017,7 @@ impl ArrayBody {
             key.array_hash(),
             |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb),
         )
-        .map(|&p| p as usize)
+        .map(|p| p as usize)
     }
 
     #[inline]
@@ -1037,7 +1037,7 @@ impl ArrayBody {
             hash(),
             |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if s.as_bytes() == k),
         )
-        .map(|&p| p as usize)
+        .map(|p| p as usize)
     }
 
     #[inline]

@@ -604,6 +604,63 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &[u8], subject: &[u8]) -> Option
     }
 }
 
+/// Frameless fast path for 3/4/5-arg `preg_match($regex, $subject, $matches [, $flags [, $offset]])`.
+/// Avoids creating a `ZRef`, `Call`, `Frame`, and `Arguments` on the dominant hot path.
+pub(crate) fn fast_preg_match_matches(
+    vm: &Vm,
+    regex: &[u8],
+    subject: &[u8],
+    flags: i64,
+    start_offset: i64,
+) -> Option<(Zval, ZArray)> {
+    const ALLOWED_FLAGS: i64 = PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL;
+    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR
+        || ctype_string().is_some()
+        || (flags & !ALLOWED_FLAGS) != 0
+        || start_offset < 0
+        || (start_offset as usize) > subject.len()
+    {
+        return None;
+    }
+    let pce = with_g(|g| g.cache.get(regex).cloned())?;
+    let options = if pce.utf() && !subject.is_ascii() {
+        0
+    } else {
+        PCRE2_NO_UTF_CHECK
+    };
+    let mut m = Matcher::new(vm, &pce, subject);
+    let rc = m.first(start_offset as usize, options);
+    if rc == PCRE2_ERROR_NOMATCH {
+        return Some((Zval::Long(0), ZArray::new()));
+    }
+    if rc <= 0 {
+        return None;
+    }
+    let ov = m.md.ov(rc);
+    if ov[1] < ov[0] {
+        return None;
+    }
+    let mut result = ZArray::new();
+    let num_subpats = pce.capture_count as usize + 1;
+    let names = if pce.name_count > 0 {
+        Some(pce.subpats_table())
+    } else {
+        None
+    };
+    let names_ref = names.as_deref().map(|v| v.as_slice());
+    populate_subpat_array(
+        &mut result,
+        subject,
+        ov,
+        names_ref,
+        num_subpats,
+        rc as usize,
+        m.md.mark(),
+        flags,
+    );
+    Some((Zval::Long(1), result))
+}
+
 impl<'a> Matcher<'a> {
     fn new(vm: &Vm, pce: &'a Pce, subject: &'a [u8]) -> Matcher<'a> {
         Matcher {

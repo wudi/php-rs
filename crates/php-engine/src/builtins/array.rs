@@ -1004,7 +1004,7 @@ fn walk(
             // table pointer: by-ref self-references can have a separated
             // table after copy-on-write. Only ancestors count; siblings
             // may share the same table and must not look like recursion.
-            let id = Rc::as_ptr(&er.0) as usize;
+            let id = er.id();
             if stack.contains(&id) {
                 vm.throw_error("Error", "Recursion detected");
                 break;

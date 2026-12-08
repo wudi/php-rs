@@ -121,10 +121,9 @@ impl Freeze {
                 Identity::Array(ArrayHandle::as_ptr(array) as usize),
                 |this| Ok(Node::Array(this.entries(array)?, array.next_index())),
             ),
-            Zval::Ref(reference) => self.node(
-                Identity::Reference(std::rc::Rc::as_ptr(&reference.0) as usize),
-                |this| Ok(Node::Reference(this.value(&reference.borrow())?)),
-            ),
+            Zval::Ref(reference) => self.node(Identity::Reference(reference.id()), |this| {
+                Ok(Node::Reference(this.value(&reference.borrow())?))
+            }),
             Zval::Obj(object) => self.object(object),
             Zval::Resource(resource) => match &mut *resource.kind.borrow_mut() {
                 ResourceKind::Stream(stream) => {

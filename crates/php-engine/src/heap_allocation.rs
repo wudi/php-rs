@@ -549,7 +549,7 @@ mod tests {
         crate::mem::calibrate();
         let before = crate::mem::usage_now();
         let reference = ZRef::new(Zval::Long(1));
-        let weak = Rc::downgrade(&reference.0);
+        let weak = crate::kernel::rc::KernelRc::downgrade(&reference.0);
         assert!(crate::mem::usage_now() > before);
         drop(reference);
         assert!(weak.upgrade().is_none());

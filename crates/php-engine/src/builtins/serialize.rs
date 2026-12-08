@@ -154,7 +154,7 @@ fn add_var_hash(st: &RefCell<SerState>, v: &Zval) -> i64 {
     let (key, keep, is_ref) = match v {
         Zval::Ref(r) => match &*r.borrow() {
             Zval::Obj(o) => (o.as_ptr() as usize, Zval::Obj(o.clone()), true),
-            _ => (Rc::as_ptr(&r.0) as usize, v.clone(), true),
+            _ => (r.id(), v.clone(), true),
         },
         Zval::Obj(o) => (o.as_ptr() as usize, v.clone(), false),
         _ => return 0,
@@ -864,7 +864,7 @@ fn var_destroy(vm: &mut Vm, st: &Rc<RefCell<UnserState>>) {
 }
 
 fn rc_ptr(r: &ZRef) -> usize {
-    Rc::as_ptr(&r.0) as usize
+    r.id()
 }
 
 /// Unwraps the internal cells of a parsed value.

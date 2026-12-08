@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use crate::array::ZArray;
 use crate::byte_buffer::ByteBuffer;
+use crate::kernel::rc::KernelRc;
 use crate::object::{WeakZObj, ZObj};
 use crate::read_pin::ReadPin;
 use crate::resource::Resource;
@@ -277,22 +278,29 @@ impl Drop for Reference {
 }
 
 #[derive(Clone)]
-pub struct ZRef(pub Rc<Reference>);
+pub struct ZRef(pub(crate) KernelRc<Reference>);
 
 impl Drop for ZRef {
+    #[inline(always)]
     fn drop(&mut self) {
         // refcount decremented to non-zero: possible cycle root
-        if Rc::strong_count(&self.0) > 1 {
-            crate::vm::gc::possible_ref_root(&self.0);
+        if KernelRc::strong_count(&self.0) > 1 {
+            self.drop_possible_root();
         }
     }
 }
 
 impl ZRef {
+    #[cold]
+    #[inline(never)]
+    fn drop_possible_root(&self) {
+        crate::vm::gc::possible_ref_root(&self.0);
+    }
+
     /// Release a handle that exists only because a read cloned the reference.
     /// PHP does not incref it, so this must not mark a possible GC root.
     pub fn drop_borrow(self) {
-        if Rc::strong_count(&self.0) > 1 {
+        if KernelRc::strong_count(&self.0) > 1 {
             // No payload is destroyed on this branch: only the temporary
             // handle's root notification is suppressed.
             crate::vm::gc::suppress_roots(|| drop(self));
@@ -305,12 +313,12 @@ impl ZRef {
         ReadPin::new(self)
     }
 
-    pub fn from_rc(rc: Rc<Reference>) -> Self {
+    pub(crate) fn from_rc(rc: KernelRc<Reference>) -> Self {
         Self(rc)
     }
 
     pub fn new(v: Zval) -> ZRef {
-        Self::from_rc(Rc::new(Reference {
+        Self::from_rc(KernelRc::new(Reference {
             val: RefCell::new(v),
             sources: RefCell::new(Vec::new()),
             gc_idx: std::cell::Cell::new(0),
@@ -333,10 +341,14 @@ impl ZRef {
         self.0.val.borrow_mut()
     }
     pub fn ptr_eq(a: &ZRef, b: &ZRef) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
+        KernelRc::ptr_eq(&a.0, &b.0)
     }
     pub fn refcount(&self) -> usize {
-        Rc::strong_count(&self.0)
+        KernelRc::strong_count(&self.0)
+    }
+    #[inline]
+    pub fn id(&self) -> usize {
+        KernelRc::as_ptr(&self.0) as usize
     }
     pub fn has_sources(&self) -> bool {
         !self.0.sources.borrow().is_empty()

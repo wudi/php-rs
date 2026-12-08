@@ -56,7 +56,6 @@ pub fn accounting_comparison() -> (AccountingState, AccountingState) {
 mod tests {
     use super::*;
     use crate::zval::{ZRef, Zval};
-    use std::rc::Rc;
 
     fn equal() {
         let (owned, observed) = accounting_comparison();
@@ -92,7 +91,7 @@ mod tests {
         reset_request();
         calibrate();
         let reference = ZRef::new(Zval::Null);
-        let weak = Rc::downgrade(&reference.0);
+        let weak = crate::kernel::rc::KernelRc::downgrade(&reference.0);
         equal();
         drop(reference);
         let (owned, observed) = accounting_comparison();

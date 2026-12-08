@@ -2,20 +2,20 @@
 
 #![forbid(unsafe_code)]
 
+use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::zval::{Reference, ZRef};
-use std::rc::{Rc, Weak};
 
 /// The Rust header may outlive the cell; its owner ticket has already released
 /// the PHP charge. Weak locations need neither PHP owners nor a registry lookup.
 #[derive(Clone)]
-pub(crate) struct ReferenceIdentity(Weak<Reference>);
+pub(crate) struct ReferenceIdentity(KernelWeak<Reference>);
 
 impl ReferenceIdentity {
     pub(crate) fn capture(reference: &ZRef) -> Self {
-        Self(Rc::downgrade(&reference.0))
+        Self(KernelRc::downgrade(&reference.0))
     }
 
-    fn resolve(&self) -> Option<Rc<Reference>> {
+    fn resolve(&self) -> Option<KernelRc<Reference>> {
         self.0.upgrade()
     }
 
@@ -47,7 +47,7 @@ impl ReferenceIdentity {
     }
 
     pub(crate) fn points_to(&self, reference: &ZRef) -> bool {
-        std::ptr::eq(self.0.as_ptr(), Rc::as_ptr(&reference.0))
+        std::ptr::eq(self.0.as_ptr(), KernelRc::as_ptr(&reference.0))
     }
 }
 

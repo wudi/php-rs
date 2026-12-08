@@ -1223,7 +1223,7 @@ fn rref_get_id(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     };
     // shortcut: SHA1 of the pointer is enough for uniqueness within a run; a
     // per-process random salt is only needed when ids cross processes
-    let bytes = (Rc::as_ptr(&r.0) as usize).to_ne_bytes();
+    let bytes = r.id().to_ne_bytes();
     let digest = super::hash::sha1_digest(&bytes);
     Zval::Str(ZStr::new(
         digest

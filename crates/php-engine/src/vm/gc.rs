@@ -8,16 +8,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::array::{ArrayHandle, BoxArray, FastHashMap, FastHashSet, WeakArray};
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
-use std::rc::{Rc, Weak};
-
 use crate::array::ZArray;
-use crate::kernel::rc::KernelRc;
+use crate::array::{ArrayHandle, BoxArray, FastHashMap, FastHashSet, WeakArray};
+use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::object::{Extra, WeakZObj, ZObj, ZObject, oflags};
 use crate::vm::Vm;
 use crate::zval::{Reference, ZRef, Zval};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 
 pub const THRESHOLD_DEFAULT: usize = 10001;
 const THRESHOLD_STEP: usize = 10000;
@@ -93,7 +91,7 @@ fn get_flag(bit: u8) -> bool {
 /// swap the last entry in, because `gc_compact` walks holes from both ends.
 enum Root {
     Obj(WeakZObj),
-    Ref(Weak<Reference>),
+    Ref(KernelWeak<Reference>),
 }
 
 struct RootBuffer {
@@ -200,7 +198,7 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
 
 /// ... for a reference.
 #[inline]
-pub fn possible_ref_root(r: &Rc<Reference>) {
+pub(crate) fn possible_ref_root(r: &KernelRc<Reference>) {
     if r.gc_idx.get() != 0 {
         return;
     }
@@ -229,7 +227,7 @@ pub fn possible_ref_root(r: &Rc<Reference>) {
     if ROOTS.try_with(|_| ()).is_err() {
         return;
     }
-    let idx = push_root(Root::Ref(Rc::downgrade(r)));
+    let idx = push_root(Root::Ref(KernelRc::downgrade(r)));
     r.gc_idx.set(idx);
 }
 
@@ -249,8 +247,8 @@ fn drain_overflow() {
                 drop(o);
             }
             Overflow::Ref(r) => {
-                if r.0.gc_idx.get() == 0 && Rc::strong_count(&r.0) > 1 {
-                    let idx = push_root(Root::Ref(Rc::downgrade(&r.0)));
+                if r.0.gc_idx.get() == 0 && KernelRc::strong_count(&r.0) > 1 {
+                    let idx = push_root(Root::Ref(KernelRc::downgrade(&r.0)));
                     r.0.gc_idx.set(idx);
                 }
                 drop(r);
@@ -353,7 +351,7 @@ pub fn reset() {
 /// was disabled. Objects are dismantled separately by the object store. Take
 /// strong holds before releasing any values: their drops mutate ROOTS.
 pub(crate) fn release_request_references() {
-    let mut refs: Vec<Rc<Reference>> = ROOTS.with(|roots| {
+    let mut refs: Vec<KernelRc<Reference>> = ROOTS.with(|roots| {
         roots
             .borrow()
             .slots
@@ -445,13 +443,13 @@ struct Node {
 enum WeakNode {
     Obj(WeakZObj),
     Arr(WeakArray),
-    Ref(Weak<Reference>),
+    Ref(KernelWeak<Reference>),
 }
 
 enum StrongNode {
     Obj(KernelRc<ZObject>),
     Arr(ArrayHandle),
-    Ref(Rc<Reference>),
+    Ref(KernelRc<Reference>),
 }
 
 impl WeakNode {
@@ -505,8 +503,8 @@ impl Graph {
         self.remember(WeakNode::Arr(ArrayHandle::downgrade(value)))
     }
 
-    fn reference(&self, value: &Rc<Reference>) -> Key {
-        self.remember(WeakNode::Ref(Rc::downgrade(value)))
+    fn reference(&self, value: &KernelRc<Reference>) -> Key {
+        self.remember(WeakNode::Ref(KernelRc::downgrade(value)))
     }
 
     fn strong_count(&self, key: Key) -> isize {
@@ -1139,7 +1137,7 @@ impl Vm<'_> {
         let graph = Graph::default();
         // possible roots, in buffer order
         let mut roots: Vec<KernelRc<ZObject>> = Vec::new();
-        let mut refs: Vec<Rc<Reference>> = Vec::new();
+        let mut refs: Vec<KernelRc<Reference>> = Vec::new();
         // slot order, holes included: `gc_compact` needs them to decide
         // which end of the buffer a white root moves to
         let mut slots: Vec<Option<Key>> = Vec::new();
@@ -1249,7 +1247,7 @@ impl Vm<'_> {
         // properties releases the array that is still later in `garbage`; hold
         // them too so the destroy loop never touches freed storage (gc_006).
         let mut held_arrays: Vec<ArrayHandle> = Vec::new();
-        let mut held_refs: Vec<Rc<Reference>> = Vec::new();
+        let mut held_refs: Vec<KernelRc<Reference>> = Vec::new();
         for k in &garbage {
             match c.graph.upgrade(*k).expect("live white GC node") {
                 StrongNode::Obj(value) => held_objs.push(ZObj::from_rc(value)),
@@ -1446,7 +1444,7 @@ impl Vm<'_> {
         let reference_index: FastHashMap<_, _> = held_refs
             .iter()
             .enumerate()
-            .map(|(index, value)| (Rc::as_ptr(value), index))
+            .map(|(index, value)| (KernelRc::as_ptr(value), index))
             .collect();
         c.graph.clear();
         // a WeakMap entry dies with its key
@@ -1566,7 +1564,7 @@ mod request_reset_tests {
     fn root_buffer_is_nonowning_and_last_owner_removes_its_entry() {
         reset();
         let reference = ZRef::new(Zval::new_arr());
-        let weak = Rc::downgrade(&reference.0);
+        let weak = KernelRc::downgrade(&reference.0);
         possible_ref_root(&reference.0);
         assert_eq!(reference.refcount(), 1);
         assert_eq!(status().3, 1);
@@ -1580,7 +1578,7 @@ mod request_reset_tests {
     fn request_teardown_upgrades_buffered_reference_cycles() {
         reset();
         let reference = ZRef::new(Zval::Null);
-        let weak = Rc::downgrade(&reference.0);
+        let weak = KernelRc::downgrade(&reference.0);
         reference.set(Zval::Ref(reference.clone()));
         possible_ref_root(&reference.0);
         drop(reference);
@@ -1597,7 +1595,7 @@ mod request_reset_tests {
         let mut vm = Vm::new();
         reset();
         let reference = ZRef::new(Zval::Null);
-        let weak = Rc::downgrade(&reference.0);
+        let weak = KernelRc::downgrade(&reference.0);
         drop(reference);
         // Model a stale entry without its normal owner-removal hook. Neither
         // request teardown nor collection may recover ownership from it.
@@ -1612,7 +1610,7 @@ mod request_reset_tests {
     fn root_buffer_reuses_lowest_holes_and_evicts_stale_indices() {
         let mut vm = Vm::new();
         reset();
-        let push = || push_root(Root::Ref(Weak::new()));
+        let push = || push_root(Root::Ref(KernelWeak::new()));
         let remove = |slot| remove_root(&Cell::new(slot));
 
         assert_eq!([push(), push(), push(), push()], [1, 2, 3, 4]);
@@ -1650,7 +1648,7 @@ mod request_reset_tests {
     fn request_teardown_breaks_cycles_in_unbuffered_overflow_references() {
         reset();
         let reference = ZRef::new(Zval::Null);
-        let weak = Rc::downgrade(&reference.0);
+        let weak = KernelRc::downgrade(&reference.0);
         let mut array = ZArray::new();
         array.push(Zval::Ref(reference.clone()));
         reference.set(Zval::arr(array));

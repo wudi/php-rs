@@ -185,7 +185,6 @@ pub(crate) unsafe fn alloc_bytes_deferred(size: usize) -> (NonNull<u8>, u8, usiz
 }
 
 /// Allocate `size` bytes and charge immediately.
-#[cfg(test)]
 #[inline(always)]
 pub(crate) unsafe fn alloc_bytes(size: usize) -> (NonNull<u8>, u8, usize) {
     let (ptr, bin, cap, charge) = unsafe { alloc_bytes_deferred(size) };

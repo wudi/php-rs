@@ -152,7 +152,7 @@ impl Encoder {
         }
         let value = input.deref();
         let reference = match input {
-            Zval::Ref(reference) => Some(Rc::as_ptr(&reference.0) as usize),
+            Zval::Ref(reference) => Some(reference.id()),
             _ => None,
         };
         match &value {

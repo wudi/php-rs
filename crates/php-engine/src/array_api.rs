@@ -76,7 +76,7 @@ impl ArrayStorage {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<ArrayStorage>() == 160);
+const _: () = assert!(size_of::<ArrayStorage>() == 152);
 
 /// An immutable payload version, borrowing its existing containing owner.
 /// Sharing this metadata does not copy a PHP value or key. No storage guard

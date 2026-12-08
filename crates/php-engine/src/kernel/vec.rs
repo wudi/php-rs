@@ -11,7 +11,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use super::heap::{LARGE_BIN, alloc_bytes_deferred, free_bytes};
+use super::heap::{LARGE_BIN, alloc_bytes, alloc_bytes_deferred, free_bytes};
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
 const FLAG_PACKED: u8 = 1 << 0;
@@ -711,6 +711,68 @@ impl<T> Drop for KernelIntoIter<T> {
                 ptr::drop_in_place(elems);
             }
         }
+    }
+}
+
+/// Compact 16-byte slab-backed `u64` buffer for [`crate::array::index::HashIndex`].
+pub(crate) struct KernelU64Buf {
+    ptr: NonNull<u64>,
+    len: u32,
+    bin: u8,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<KernelU64Buf>() == 16);
+
+impl KernelU64Buf {
+    #[inline]
+    pub(crate) fn new_filled(len: u32, fill: u64) -> Self {
+        debug_assert!(len > 0);
+        let bytes = (len as usize) * size_of::<u64>();
+        let (raw, bin, _cap) = unsafe { alloc_bytes(bytes) };
+        let ptr = raw.cast::<u64>();
+        unsafe {
+            slice::from_raw_parts_mut(ptr.as_ptr(), len as usize).fill(fill);
+        }
+        Self { ptr, len, bin }
+    }
+
+    #[inline]
+    pub(crate) fn clone_buf(&self) -> Self {
+        let bytes = (self.len as usize) * size_of::<u64>();
+        let (raw, bin, _cap) = unsafe { alloc_bytes(bytes) };
+        let ptr = raw.cast::<u64>();
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.len as usize);
+        }
+        Self {
+            ptr,
+            len: self.len,
+            bin,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u64] {
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len as usize) }
+    }
+}
+
+impl Drop for KernelU64Buf {
+    #[inline]
+    fn drop(&mut self) {
+        let bytes = (self.len as usize) * size_of::<u64>();
+        unsafe { free_bytes(self.ptr.cast(), self.bin, bytes) };
     }
 }
 

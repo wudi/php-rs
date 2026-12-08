@@ -1088,7 +1088,7 @@ mod tests {
     fn last_reference_read_pin_releases_buffered_root() {
         let _request = crate::RequestGuard::begin();
         let reference = ZRef::new(Zval::new_arr());
-        let weak = Rc::downgrade(&reference.0);
+        let weak = KernelRc::downgrade(&reference.0);
         drop(reference.clone());
         assert_eq!(crate::vm::gc::status().3, 1);
         reference.drop_borrow();
@@ -1112,7 +1112,7 @@ mod tests {
             assert!(weak.upgrade().is_some());
             // Also cover cycles containing only references/arrays.
             let r = ZRef::new(Zval::Null);
-            let weak_ref = Rc::downgrade(&r.0);
+            let weak_ref = KernelRc::downgrade(&r.0);
             r.set(Zval::Ref(r.clone()));
             drop(r);
             drop(request);
