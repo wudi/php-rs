@@ -777,10 +777,26 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_fe_fetch(&mut self, fi: usize, op: &Op) {
-        let Operand::Tmp(slot) = op.op1 else { return };
-        let Some(pos) = self.frames[fi].iters().iter().position(|(s, _)| *s == slot) else {
-            self.frames[fi].ip = op.jmp;
-            return;
+        let _ = self.op_fe_fetch_fast(fi, op);
+    }
+
+    /// Returns `true` when `FeFetchR` completed on a plain array without
+    /// running any destructor or error path (so callers can skip slow-event checks).
+    #[inline]
+    pub(crate) fn op_fe_fetch_fast(&mut self, fi: usize, op: &Op) -> bool {
+        let Operand::Tmp(slot) = op.op1 else {
+            return false;
+        };
+        let pos = {
+            let iters = self.frames[fi].iters();
+            if iters.last().is_some_and(|(s, _)| *s == slot) {
+                iters.len() - 1
+            } else if let Some(p) = iters.iter().rposition(|(s, _)| *s == slot) {
+                p
+            } else {
+                self.frames[fi].ip = op.jmp;
+                return true;
+            }
         };
         // Fast path: plain by-value array iteration without heap-allocating a dummy ArrayHandle.
         if op.code == Opcode::FeFetchR
@@ -794,30 +810,70 @@ impl Vm<'_> {
             });
             match item {
                 Some((k, v)) => {
+                    let mut pure = true;
                     match op.op2 {
                         Operand::Cv(i) => {
                             let is_ref = matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
                             if !is_ref {
                                 let old =
                                     std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
+                                if !matches!(
+                                    old,
+                                    Zval::Undef
+                                        | Zval::Null
+                                        | Zval::Bool(_)
+                                        | Zval::Long(_)
+                                        | Zval::Double(_)
+                                        | Zval::Str(_)
+                                ) {
+                                    pure = false;
+                                }
                                 drop(old);
                             } else {
+                                pure = false;
                                 let slot = super::location::Slot::frame(self, fi, i as usize);
                                 self.assign_to_slot(slot, v);
                             }
                         }
-                        Operand::Tmp(i) => self.frames[fi].slots[i as usize] = v,
+                        Operand::Tmp(i) => {
+                            let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
+                            if !matches!(
+                                old,
+                                Zval::Undef
+                                    | Zval::Null
+                                    | Zval::Bool(_)
+                                    | Zval::Long(_)
+                                    | Zval::Double(_)
+                                    | Zval::Str(_)
+                            ) {
+                                pure = false;
+                            }
+                            drop(old);
+                        }
                         _ => {}
                     }
-                    if let Operand::Tmp(_) = op.result {
-                        self.set(fi, op.result, k);
+                    if let Operand::Tmp(ki) = op.result {
+                        let old_k = std::mem::replace(&mut self.frames[fi].slots[ki as usize], k);
+                        if !matches!(
+                            old_k,
+                            Zval::Undef
+                                | Zval::Null
+                                | Zval::Bool(_)
+                                | Zval::Long(_)
+                                | Zval::Double(_)
+                                | Zval::Str(_)
+                        ) {
+                            pure = false;
+                        }
+                        drop(old_k);
                     }
+                    return pure;
                 }
                 None => {
                     self.frames[fi].ip = op.jmp;
+                    return true;
                 }
             }
-            return;
         }
         let mut it = std::mem::replace(
             &mut self.frames[fi].cold_mut().iters[pos].1,
@@ -855,7 +911,7 @@ impl Vm<'_> {
                     None => iters.push((slot, it)),
                 }
                 self.frames[fi].ip = op.jmp;
-                return;
+                return false;
             }
         }
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
@@ -869,7 +925,7 @@ impl Vm<'_> {
             if self.exception.is_none() {
                 self.frames[fi].ip = op.jmp;
             }
-            return;
+            return false;
         };
         // value
         match op.op2 {
@@ -888,6 +944,7 @@ impl Vm<'_> {
         if let Operand::Tmp(_) = op.result {
             self.set(fi, op.result, k);
         }
+        false
     }
 
     /// Advance an iterator: Some((key, value)) or None at the end.

@@ -442,6 +442,7 @@ struct HelperTable {
     fetch_list: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     fetch_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u64,
+    fetch_class_const_idx: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
 }
 
 static HELPERS: HelperTable = HelperTable {
@@ -486,6 +487,7 @@ static HELPERS: HelperTable = HelperTable {
     fetch_list: helper_fetch_list,
     fetch_const: helper_fetch_const,
     fast_builtin_span: helper_fast_builtin_span,
+    fetch_class_const_idx: helper_fetch_class_const_idx,
 };
 
 #[repr(C)]
@@ -1545,12 +1547,10 @@ unsafe extern "C" fn helper_fetch_class_const(ctx: *mut JitCtx, op_idx: u32) -> 
         let oa = &*c.oa;
         let fi = c.fi;
         let op = &oa.ops[op_idx as usize];
-        if let Operand::Tmp(dst) = op.result
-            && is_scalar_slot(&vm.frames[fi].slots[dst as usize])
-        {
+        if let Operand::Tmp(dst) = op.result {
             if op.op1.is_unused() {
                 if let Some(val) = vm.lexical_class_constant(fi, op) {
-                    write_slot_scalar_checked(&mut vm.frames[fi].slots[dst as usize], val);
+                    vm.frames[fi].slots[dst as usize] = val;
                     return 0;
                 }
             } else if let Some((id, index)) = oa.class_constant_cache.get_named(op.jmp) {
@@ -1558,9 +1558,37 @@ unsafe extern "C" fn helper_fetch_class_const(ctx: *mut JitCtx, op_idx: u32) -> 
                 if let Some(Some(val)) = crate::class::query_class_by_id(id, |class| {
                     Vm::cached_class_constant_value(frame, class, index)
                 }) {
-                    write_slot_scalar_checked(&mut vm.frames[fi].slots[dst as usize], val);
+                    vm.frames[fi].slots[dst as usize] = val;
                     return 0;
                 }
+            }
+        }
+        helper_exec_op_seq(ctx, op_idx)
+    }
+}
+
+/// Direct O(1) indexed `self::CONST` fetch bypassing hash lookup, TLS, and `dispatch_cold`.
+unsafe extern "C" fn helper_fetch_class_const_idx(
+    ctx: *mut JitCtx,
+    op_idx: u32,
+    ce_id: u32,
+    const_idx: u32,
+) -> u64 {
+    unsafe {
+        let c = &mut *ctx;
+        let vm = &mut *c.vm;
+        let oa = &*c.oa;
+        let fi = c.fi;
+        let op = &oa.ops[op_idx as usize];
+        if let Operand::Tmp(dst) = op.result
+            && let Some(class) = vm.frames[fi].scope.as_deref()
+            && class.id == ce_id
+            && let Some((_, cc)) = class.consts.get_index(const_idx as usize)
+        {
+            let val = cc.value.borrow().clone();
+            if !matches!(val, Zval::Undef) {
+                vm.frames[fi].slots[dst as usize] = val;
+                return 0;
             }
         }
         helper_exec_op_seq(ctx, op_idx)
@@ -1761,7 +1789,9 @@ unsafe extern "C" fn helper_fe_fetch(ctx: *mut JitCtx, op_idx: u32) -> u64 {
         let ip = op_idx as usize;
         let op = &oa.ops[ip];
         vm.frames[fi].ip = op_idx + 1;
-        vm.op_fe_fetch(fi, op);
+        if vm.op_fe_fetch_fast(fi, op) {
+            return vm.frames[fi].ip as u64;
+        }
         if vm.frames.len() != c.depth {
             return u64::MAX;
         }
@@ -5377,6 +5407,93 @@ pub(crate) fn compile_op_array(
                     std::mem::offset_of!(HelperTable, assign_dim),
                     lbl_ret_done,
                     lbl_dispatch_ip,
+                );
+                ip += 1;
+                continue;
+            }
+
+            Opcode::FetchClassConstant
+                if op.op1.is_unused()
+                    && op.ext == crate::opcode::fetch_class::SELF
+                    && matches!(op.result, Operand::Tmp(_))
+                    && let Some(sid) = caller_scope
+                    && let Operand::Const(ci) = op.op2
+                    && let Zval::Str(cname) = &oa.literals[ci as usize] =>
+            {
+                let Operand::Tmp(dst) = op.result else {
+                    unreachable!()
+                };
+                let ce = crate::class::class_by_id(sid);
+                let resolved = ce.consts.get_full(cname).and_then(|(idx, _, cc)| {
+                    if cc.flags & crate::func::acc::DEPRECATED == 0
+                        && cc.expr.is_none()
+                        && (cc.flags & crate::func::acc::PRIVATE == 0 || cc.ce == sid)
+                    {
+                        let v = cc.value.borrow();
+                        match &*v {
+                            Zval::Undef => None,
+                            Zval::Null => Some((idx, Some(Zval::Null))),
+                            Zval::Bool(b) => Some((idx, Some(Zval::Bool(*b)))),
+                            Zval::Long(n) => Some((idx, Some(Zval::Long(*n)))),
+                            _ => Some((idx, None)),
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some((idx, scalar_opt)) = resolved {
+                    if let Some(scalar_val) = scalar_opt {
+                        let slow = a.new_local();
+                        let done = a.new_local();
+                        emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                        match scalar_val {
+                            Zval::Null => {
+                                a.mov_u64(0, l.null_tag as u64);
+                                a.strb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
+                            }
+                            Zval::Bool(b) => {
+                                a.mov_u64(1, b as u64);
+                                emit_store_bool(&mut a, l, dst, 1);
+                            }
+                            Zval::Long(n) => {
+                                a.mov_u64(0, l.long_tag as u64);
+                                a.strb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
+                                a.mov_u64(1, n as u64);
+                                a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
+                            }
+                            _ => unreachable!(),
+                        }
+                        a.b_local(done);
+                        a.bind_local(slow);
+                        a.mov_reg(0, X_CTX);
+                        a.mov_u64(1, ip as u64);
+                        a.mov_u64(2, sid as u64);
+                        a.mov_u64(3, idx as u64);
+                        a.call_helper(std::mem::offset_of!(HelperTable, fetch_class_const_idx));
+                        a.cmp_x_imm(0, 1);
+                        a.b_cond_local(COND_EQ, lbl_ret_done);
+                        a.cbnz_x_local(0, lbl_ret_deopt);
+                        a.bind_local(done);
+                        ip += 1;
+                        continue;
+                    }
+                    a.mov_reg(0, X_CTX);
+                    a.mov_u64(1, ip as u64);
+                    a.mov_u64(2, sid as u64);
+                    a.mov_u64(3, idx as u64);
+                    a.call_helper(std::mem::offset_of!(HelperTable, fetch_class_const_idx));
+                    a.cmp_x_imm(0, 1);
+                    a.b_cond_local(COND_EQ, lbl_ret_done);
+                    a.cbnz_x_local(0, lbl_ret_deopt);
+                    ip += 1;
+                    continue;
+                }
+                emit_fast_seq_helper(
+                    &mut a,
+                    ip as u32,
+                    std::mem::offset_of!(HelperTable, fetch_class_const),
+                    lbl_ret_done,
+                    lbl_ret_deopt,
                 );
                 ip += 1;
                 continue;

@@ -64,6 +64,36 @@ fn pass_func() -> FuncRef {
 // Only accept types that can be resolved without coercion, class lookup, or
 // consulting the current scope. References use the full verification path.
 #[inline]
+fn fast_strspn_bytes(haystack: &[u8], mask: &[u8]) -> usize {
+    match mask {
+        [] => 0,
+        [b0] => haystack.iter().take_while(|&&b| b == *b0).count(),
+        _ => {
+            let mut table = [false; 256];
+            for &b in mask {
+                table[b as usize] = true;
+            }
+            haystack.iter().take_while(|&&b| table[b as usize]).count()
+        }
+    }
+}
+
+#[inline]
+fn fast_strcspn_bytes(haystack: &[u8], mask: &[u8]) -> usize {
+    match mask {
+        [] => haystack.len(),
+        [b0] => memchr::memchr(*b0, haystack).unwrap_or(haystack.len()),
+        _ => {
+            let mut table = [false; 256];
+            for &b in mask {
+                table[b as usize] = true;
+            }
+            haystack.iter().take_while(|&&b| !table[b as usize]).count()
+        }
+    }
+}
+
+#[inline]
 fn fast_substr_compare(
     main: &[u8],
     str2: &[u8],
@@ -1951,7 +1981,11 @@ impl Vm<'_> {
             (6, b's', b"strlen", [Zval::Str(s)]) => Some(Zval::Long(s.len() as i64)),
             (12, b's', b"str_contains", [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
-                let found = nb.is_empty() || h.as_bytes().windows(nb.len()).any(|w| w == nb);
+                let found = match nb {
+                    [] => true,
+                    [b0] => memchr::memchr(*b0, h.as_bytes()).is_some(),
+                    _ => memchr::memmem::find(h.as_bytes(), nb).is_some(),
+                };
                 Some(Zval::Bool(found))
             }
             (15, b's', b"str_starts_with", [Zval::Str(h), Zval::Str(n)]) => {
@@ -1962,18 +1996,16 @@ impl Vm<'_> {
             }
             (6, b's', b"strpos", [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
-                if nb.is_empty() {
-                    Some(Zval::Long(0))
-                } else if nb.len() == 1 {
-                    match h.as_bytes().iter().position(|&b| b == nb[0]) {
+                match nb {
+                    [] => Some(Zval::Long(0)),
+                    [b0] => match memchr::memchr(*b0, h.as_bytes()) {
                         Some(p) => Some(Zval::Long(p as i64)),
                         None => Some(Zval::Bool(false)),
-                    }
-                } else {
-                    match h.as_bytes().windows(nb.len()).position(|w| w == nb) {
+                    },
+                    _ => match memchr::memmem::find(h.as_bytes(), nb) {
                         Some(p) => Some(Zval::Long(p as i64)),
                         None => Some(Zval::Bool(false)),
-                    }
+                    },
                 }
             }
             (6, b's', b"strpos", [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
@@ -1988,30 +2020,21 @@ impl Vm<'_> {
                     s
                 };
                 let nb = n.as_bytes();
-                if nb.is_empty() {
-                    Some(Zval::Long(start as i64))
-                } else if nb.len() == 1 {
-                    match hb[start..].iter().position(|&b| b == nb[0]) {
+                match nb {
+                    [] => Some(Zval::Long(start as i64)),
+                    [b0] => match memchr::memchr(*b0, &hb[start..]) {
                         Some(p) => Some(Zval::Long((start + p) as i64)),
                         None => Some(Zval::Bool(false)),
-                    }
-                } else {
-                    match hb[start..].windows(nb.len()).position(|w| w == nb) {
+                    },
+                    _ => match memchr::memmem::find(&hb[start..], nb) {
                         Some(p) => Some(Zval::Long((start + p) as i64)),
                         None => Some(Zval::Bool(false)),
-                    }
+                    },
                 }
             }
-            (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask)]) => {
-                let sb = s.as_bytes();
-                let mb = mask.as_bytes();
-                let mut table = [false; 256];
-                for &b in mb {
-                    table[b as usize] = true;
-                }
-                let n = sb.iter().take_while(|&&b| table[b as usize]).count();
-                Some(Zval::Long(n as i64))
-            }
+            (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask)]) => Some(Zval::Long(
+                fast_strspn_bytes(s.as_bytes(), mask.as_bytes()) as i64,
+            )),
             (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
                 let sb = s.as_bytes();
                 let start = if *off < 0 {
@@ -2019,27 +2042,13 @@ impl Vm<'_> {
                 } else {
                     (*off as usize).min(sb.len())
                 };
-                let mb = mask.as_bytes();
-                let mut table = [false; 256];
-                for &b in mb {
-                    table[b as usize] = true;
-                }
-                let n = sb[start..]
-                    .iter()
-                    .take_while(|&&b| table[b as usize])
-                    .count();
-                Some(Zval::Long(n as i64))
+                Some(Zval::Long(
+                    fast_strspn_bytes(&sb[start..], mask.as_bytes()) as i64
+                ))
             }
-            (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask)]) => {
-                let sb = s.as_bytes();
-                let mb = mask.as_bytes();
-                let mut table = [false; 256];
-                for &b in mb {
-                    table[b as usize] = true;
-                }
-                let n = sb.iter().take_while(|&&b| !table[b as usize]).count();
-                Some(Zval::Long(n as i64))
-            }
+            (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask)]) => Some(Zval::Long(
+                fast_strcspn_bytes(s.as_bytes(), mask.as_bytes()) as i64,
+            )),
             (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
                 let sb = s.as_bytes();
                 let start = if *off < 0 {
@@ -2047,16 +2056,9 @@ impl Vm<'_> {
                 } else {
                     (*off as usize).min(sb.len())
                 };
-                let mb = mask.as_bytes();
-                let mut table = [false; 256];
-                for &b in mb {
-                    table[b as usize] = true;
-                }
-                let n = sb[start..]
-                    .iter()
-                    .take_while(|&&b| !table[b as usize])
-                    .count();
-                Some(Zval::Long(n as i64))
+                Some(Zval::Long(
+                    fast_strcspn_bytes(&sb[start..], mask.as_bytes()) as i64,
+                ))
             }
             (
                 6,
@@ -2080,16 +2082,9 @@ impl Vm<'_> {
                 } else {
                     start.saturating_add(*len as usize).min(sb.len())
                 };
-                let mb = mask.as_bytes();
-                let mut table = [false; 256];
-                for &b in mb {
-                    table[b as usize] = true;
-                }
-                let n = sb[start..end]
-                    .iter()
-                    .take_while(|&&b| table[b as usize])
-                    .count();
-                Some(Zval::Long(n as i64))
+                Some(Zval::Long(
+                    fast_strspn_bytes(&sb[start..end], mask.as_bytes()) as i64,
+                ))
             }
             (
                 7,
@@ -2113,16 +2108,9 @@ impl Vm<'_> {
                 } else {
                     start.saturating_add(*len as usize).min(sb.len())
                 };
-                let mb = mask.as_bytes();
-                let mut table = [false; 256];
-                for &b in mb {
-                    table[b as usize] = true;
-                }
-                let n = sb[start..end]
-                    .iter()
-                    .take_while(|&&b| !table[b as usize])
-                    .count();
-                Some(Zval::Long(n as i64))
+                Some(Zval::Long(
+                    fast_strcspn_bytes(&sb[start..end], mask.as_bytes()) as i64,
+                ))
             }
             (14, b's', b"substr_compare", [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
                 fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, None, false)
