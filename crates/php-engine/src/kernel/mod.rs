@@ -6,6 +6,7 @@
 
 pub(crate) mod boxed;
 pub(crate) mod heap;
+pub(crate) mod rc;
 pub(crate) mod stack;
 pub(crate) mod string;
 pub(crate) mod vec;

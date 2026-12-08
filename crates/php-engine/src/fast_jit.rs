@@ -3347,22 +3347,21 @@ pub(crate) fn compile_op_array(
     if !l.valid || oa.ops.is_empty() || oa.ops.len() > 4096 || oa.num_slots > 1024 {
         return 1; // permanently skip
     }
-    // Always attempt Fast-ABI compilation alongside full JIT so callers (including
-    // polymorphic sites, static methods, user functions, and callbacks) can hit
-    // zero-frame Fast-ABI on the very next invocation!
-    if oa.fast_abi_code.get() == 0 {
+    let is_generator = oa.is_generator
+        || oa.ops.iter().any(|op| {
+            matches!(
+                op.code,
+                Opcode::GeneratorCreate
+                    | Opcode::Yield
+                    | Opcode::YieldFrom
+                    | Opcode::GeneratorReturn
+            )
+        });
+    // Always attempt Fast-ABI compilation alongside full JIT for non-generators so
+    // callers (including polymorphic sites, static methods, user functions, and
+    // callbacks) can hit zero-frame Fast-ABI on the very next invocation!
+    if !is_generator && oa.fast_abi_code.get() == 0 {
         let _ = get_or_compile_fast_abi(oa, func, caller_scope);
-    }
-    // Skip functions with try/catch/finally or generators or eval/include-heavy weirdness?
-    // Actually our general fallback handles try/catch cleanly via service_opcode_events!
-    // Just skip if ops contain GeneratorCreate/Yield/YieldFrom for simplicity.
-    for op in &oa.ops {
-        if matches!(
-            op.code,
-            Opcode::GeneratorCreate | Opcode::Yield | Opcode::YieldFrom | Opcode::GeneratorReturn
-        ) {
-            return 1;
-        }
     }
 
     let mut a = Asm::new();
@@ -6424,6 +6423,10 @@ fn can_change_ip(code: Opcode) -> bool {
             | Opcode::AssignStaticProp
             | Opcode::AssignStaticPropOp
             | Opcode::IncludeOrEval
+            | Opcode::GeneratorCreate
+            | Opcode::Yield
+            | Opcode::YieldFrom
+            | Opcode::GeneratorReturn
     )
 }
 

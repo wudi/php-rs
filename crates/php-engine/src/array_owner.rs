@@ -3,10 +3,11 @@
 #![forbid(unsafe_code)]
 
 use std::ops::{Deref, DerefMut};
-use std::rc::{Rc, Weak};
 
 use super::ZArray;
 use crate::heap_allocation::FixedHeader;
+use crate::kernel::boxed::KernelBox;
+use crate::kernel::rc::{KernelRc, KernelWeak};
 
 const SHARED_REQUEST: usize = 176;
 const BOX_REQUEST: usize = 160;
@@ -30,51 +31,60 @@ impl<const REQUEST: usize> Clone for ArrayData<REQUEST> {
 }
 
 #[derive(Clone)]
-pub struct ArrayHandle(Rc<ArrayData<SHARED_REQUEST>>);
+pub struct ArrayHandle(KernelRc<ArrayData<SHARED_REQUEST>>);
 
 #[derive(Clone)]
-pub struct WeakArray(Weak<ArrayData<SHARED_REQUEST>>);
+pub struct WeakArray(KernelWeak<ArrayData<SHARED_REQUEST>>);
 
-pub struct BoxArray(Box<ArrayData<BOX_REQUEST>>);
+pub struct BoxArray(KernelBox<ArrayData<BOX_REQUEST>>);
 
 impl ArrayHandle {
+    #[inline]
     pub fn new(table: ZArray) -> Self {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        Self(Rc::new(ArrayData { table, allocation }))
+        Self(KernelRc::new(ArrayData { table, allocation }))
     }
+    #[inline]
     pub fn make_mut(owner: &mut Self) -> &mut ZArray {
-        if Rc::strong_count(&owner.0) == 1 && Rc::weak_count(&owner.0) == 0 {
-            return &mut Rc::get_mut(&mut owner.0).unwrap().table;
+        if KernelRc::strong_count(&owner.0) == 1 && KernelRc::weak_count(&owner.0) == 0 {
+            return &mut KernelRc::get_mut(&mut owner.0).unwrap().table;
         }
-        // Rc allocates before cloning buckets, or moves the descriptor when
+        // Allocates before cloning buckets, or moves the descriptor when
         // disassociating Weak owners. Both allocate a fresh physical header.
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        let data = Rc::make_mut(&mut owner.0);
+        let data = KernelRc::make_mut(&mut owner.0);
         data.allocation = allocation;
         &mut data.table
     }
+    #[inline]
     pub fn get_mut(owner: &mut Self) -> Option<&mut ZArray> {
-        Rc::get_mut(&mut owner.0).map(|data| &mut data.table)
+        KernelRc::get_mut(&mut owner.0).map(|data| &mut data.table)
     }
+    #[inline]
     pub fn strong_count(owner: &Self) -> usize {
-        Rc::strong_count(&owner.0)
+        KernelRc::strong_count(&owner.0)
     }
+    #[inline]
     pub fn weak_count(owner: &Self) -> usize {
-        Rc::weak_count(&owner.0)
+        KernelRc::weak_count(&owner.0)
     }
+    #[inline]
     pub fn as_ptr(owner: &Self) -> *const ZArray {
         std::ptr::from_ref(&owner.0.table)
     }
+    #[inline]
     pub fn ptr_eq(left: &Self, right: &Self) -> bool {
-        Rc::ptr_eq(&left.0, &right.0)
+        KernelRc::ptr_eq(&left.0, &right.0)
     }
+    #[inline]
     pub fn downgrade(owner: &Self) -> WeakArray {
-        WeakArray(Rc::downgrade(&owner.0))
+        WeakArray(KernelRc::downgrade(&owner.0))
     }
+    #[inline]
     pub fn try_unwrap(owner: Self) -> Result<ZArray, Self> {
-        match Rc::try_unwrap(owner.0) {
+        match KernelRc::try_unwrap(owner.0) {
             Ok(ArrayData { table, allocation }) => {
                 drop(allocation);
                 Ok(table)
@@ -85,26 +95,31 @@ impl ArrayHandle {
 }
 
 impl WeakArray {
+    #[inline]
     pub fn as_ptr(&self) -> *const ZArray {
         // repr(C)'s first-field address is an opaque identity, never dereferenced.
         self.0.as_ptr().cast()
     }
+    #[inline]
     pub fn strong_count(&self) -> usize {
         self.0.strong_count()
     }
+    #[inline]
     pub fn upgrade(&self) -> Option<ArrayHandle> {
         self.0.upgrade().map(ArrayHandle)
     }
 }
 
 impl BoxArray {
+    #[inline]
     pub fn new(table: ZArray) -> Self {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        Self(Box::new(ArrayData { table, allocation }))
+        Self(KernelBox::new(ArrayData { table, allocation }))
     }
+    #[inline]
     pub fn into_inner(owner: Self) -> ZArray {
-        let ArrayData { table, allocation } = *owner.0;
+        let ArrayData { table, allocation } = owner.0.into_inner();
         drop(allocation);
         table
     }
@@ -114,9 +129,9 @@ impl Clone for BoxArray {
     fn clone(&self) -> Self {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        let mut data = self.0.clone();
+        let mut data = (*self.0).clone();
         data.allocation = allocation;
-        Self(data)
+        Self(KernelBox::new(data))
     }
 }
 

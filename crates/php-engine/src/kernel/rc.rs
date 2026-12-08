@@ -1,0 +1,318 @@
+//! Single-threaded reference-counted pointer backed by [`crate::kernel::heap`]
+//! size-classed slabs (`KernelRc<T>` / `KernelWeak<T>`).
+//!
+//! Layout of `RcInner<T>` matches `std::rc::RcBox<T>` (`strong` at offset 0,
+//! `weak` at offset 8, `value` at offset 16) so JIT inline refcount checks
+//! (`inline_rc_ok`) work without modification while eliminating OS
+//! `malloc`/`free` traffic for hot PHP arrays and objects.
+
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::ptr::{self, NonNull};
+
+use super::heap::{BIN_SIZES, LARGE_BIN, alloc_bytes_deferred, free_bytes, size_to_bin};
+
+#[repr(C)]
+struct RcInner<T> {
+    strong: Cell<usize>,
+    /// Number of `KernelWeak` handles plus 1 implicit weak count while `strong > 0`.
+    weak: Cell<usize>,
+    value: T,
+}
+
+#[inline(always)]
+fn rc_bin<T>() -> u8 {
+    debug_assert!(align_of::<RcInner<T>>() <= 8);
+    size_to_bin(size_of::<RcInner<T>>()).unwrap_or(LARGE_BIN)
+}
+
+#[inline(always)]
+unsafe fn free_rc_inner<T>(ptr: NonNull<RcInner<T>>) {
+    let bin = rc_bin::<T>();
+    let actual = if bin == LARGE_BIN {
+        size_of::<RcInner<T>>().next_multiple_of(8)
+    } else {
+        BIN_SIZES[bin as usize]
+    };
+    unsafe {
+        free_bytes(ptr.cast::<u8>(), bin, actual);
+    }
+}
+
+pub(crate) struct KernelRc<T> {
+    ptr: NonNull<RcInner<T>>,
+    _marker: PhantomData<RcInner<T>>,
+}
+
+pub(crate) struct KernelWeak<T> {
+    ptr: NonNull<RcInner<T>>,
+    _marker: PhantomData<RcInner<T>>,
+}
+
+impl<T> KernelRc<T> {
+    #[inline]
+    pub(crate) fn new(value: T) -> Self {
+        assert!(
+            align_of::<RcInner<T>>() <= 8,
+            "KernelRc requires align <= 8"
+        );
+        let bytes = size_of::<RcInner<T>>();
+        let (raw, _bin, _cap, charge) = unsafe { alloc_bytes_deferred(bytes) };
+        let ptr = raw.cast::<RcInner<T>>();
+        unsafe {
+            ptr.as_ptr().write(RcInner {
+                strong: Cell::new(1),
+                weak: Cell::new(1),
+                value,
+            });
+        }
+        if charge != 0 && !crate::mem::accounting_paused() {
+            crate::mem::note_alloc(charge);
+        }
+        Self {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn inner(&self) -> &RcInner<T> {
+        unsafe { self.ptr.as_ref() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn strong_count(this: &Self) -> usize {
+        this.inner().strong.get()
+    }
+
+    #[inline(always)]
+    pub(crate) fn weak_count(this: &Self) -> usize {
+        this.inner().weak.get() - 1
+    }
+
+    #[inline(always)]
+    pub(crate) fn ptr_eq(this: &Self, other: &Self) -> bool {
+        this.ptr == other.ptr
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_mut(this: &mut Self) -> Option<&mut T> {
+        if Self::strong_count(this) == 1 && Self::weak_count(this) == 0 {
+            Some(unsafe { &mut (*this.ptr.as_ptr()).value })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn make_mut(this: &mut Self) -> &mut T
+    where
+        T: Clone,
+    {
+        if Self::strong_count(this) != 1 {
+            let cloned = (**this).clone();
+            *this = Self::new(cloned);
+        } else if Self::weak_count(this) != 0 {
+            // Unique strong owner with outstanding weak handles: move value
+            // into a fresh allocation and retire the old allocation's strong slot.
+            let fresh = unsafe {
+                let value = ptr::read(&(*this.ptr.as_ptr()).value);
+                let inner = this.inner();
+                inner.strong.set(0);
+                // Release the implicit weak count held by the strong owners.
+                let w = inner.weak.get() - 1;
+                inner.weak.set(w);
+                debug_assert!(w > 0);
+                Self::new(value)
+            };
+            // Replace without running Drop on the old `this` (we already decremented strong).
+            let old = std::mem::replace(this, fresh);
+            std::mem::forget(old);
+        }
+        unsafe { &mut (*this.ptr.as_ptr()).value }
+    }
+
+    #[inline]
+    pub(crate) fn downgrade(this: &Self) -> KernelWeak<T> {
+        let inner = this.inner();
+        let w = inner.weak.get();
+        inner.weak.set(w + 1);
+        KernelWeak {
+            ptr: this.ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_unwrap(this: Self) -> Result<T, Self> {
+        if Self::strong_count(&this) != 1 {
+            return Err(this);
+        }
+        unsafe {
+            let ptr = this.ptr;
+            std::mem::forget(this);
+            let value = ptr::read(&(*ptr.as_ptr()).value);
+            let inner = ptr.as_ref();
+            inner.strong.set(0);
+            let w = inner.weak.get() - 1;
+            inner.weak.set(w);
+            if w == 0 {
+                free_rc_inner(ptr);
+            }
+            Ok(value)
+        }
+    }
+}
+
+impl<T> Clone for KernelRc<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        let inner = self.inner();
+        inner.strong.set(inner.strong.get() + 1);
+        Self {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Deref for KernelRc<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> Drop for KernelRc<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let inner = self.inner();
+        let s = inner.strong.get() - 1;
+        inner.strong.set(s);
+        if s == 0 {
+            struct WeakReleaseGuard<T>(NonNull<RcInner<T>>);
+            impl<T> Drop for WeakReleaseGuard<T> {
+                fn drop(&mut self) {
+                    unsafe {
+                        let inner = self.0.as_ref();
+                        let w = inner.weak.get() - 1;
+                        inner.weak.set(w);
+                        if w == 0 {
+                            free_rc_inner(self.0);
+                        }
+                    }
+                }
+            }
+            let _guard = WeakReleaseGuard(self.ptr);
+            unsafe {
+                ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value);
+            }
+        }
+    }
+}
+
+impl<T> KernelWeak<T> {
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *const T {
+        unsafe { ptr::addr_of!((*self.ptr.as_ptr()).value) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn strong_count(&self) -> usize {
+        unsafe { self.ptr.as_ref().strong.get() }
+    }
+
+    #[inline]
+    pub(crate) fn upgrade(&self) -> Option<KernelRc<T>> {
+        let inner = unsafe { self.ptr.as_ref() };
+        let s = inner.strong.get();
+        if s == 0 {
+            None
+        } else {
+            inner.strong.set(s + 1);
+            Some(KernelRc {
+                ptr: self.ptr,
+                _marker: PhantomData,
+            })
+        }
+    }
+}
+
+impl<T> Clone for KernelWeak<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        let inner = unsafe { self.ptr.as_ref() };
+        inner.weak.set(inner.weak.get() + 1);
+        Self {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for KernelWeak<T> {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe {
+            let inner = self.ptr.as_ref();
+            let w = inner.weak.get() - 1;
+            inner.weak.set(w);
+            if w == 0 {
+                free_rc_inner(self.ptr);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn rc_strong_weak_and_make_mut_work() {
+        let mut a = KernelRc::new(42u64);
+        assert_eq!(*a, 42);
+        assert_eq!(KernelRc::strong_count(&a), 1);
+        assert_eq!(KernelRc::weak_count(&a), 0);
+
+        let w = KernelRc::downgrade(&a);
+        assert_eq!(KernelRc::weak_count(&a), 1);
+        assert_eq!(*w.upgrade().unwrap(), 42);
+
+        // make_mut with weak handle disassociates
+        *KernelRc::make_mut(&mut a) = 99;
+        assert_eq!(*a, 99);
+        assert!(w.upgrade().is_none());
+        assert_eq!(KernelRc::weak_count(&a), 0);
+
+        let b = a.clone();
+        assert_eq!(KernelRc::strong_count(&a), 2);
+        *KernelRc::make_mut(&mut a) = 123;
+        assert_eq!(*a, 123);
+        assert_eq!(*b, 99);
+
+        assert_eq!(KernelRc::try_unwrap(a).ok(), Some(123));
+        assert_eq!(KernelRc::try_unwrap(b).ok(), Some(99));
+    }
+
+    #[test]
+    fn rc_drop_order_with_weak() {
+        let drops = Rc::new(Cell::new(0));
+        struct D(Rc<Cell<usize>>);
+        impl Drop for D {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let a = KernelRc::new(D(drops.clone()));
+        let w = KernelRc::downgrade(&a);
+        assert_eq!(drops.get(), 0);
+        drop(a);
+        assert_eq!(drops.get(), 1);
+        assert!(w.upgrade().is_none());
+        drop(w);
+    }
+}

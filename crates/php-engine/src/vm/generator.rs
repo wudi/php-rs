@@ -177,7 +177,7 @@ impl Vm<'_> {
     /// `yield from` chain is visible to backtraces and to a dying fiber, which
     /// unwinds the frames on its stack (`zend_generator_update_current` keeps
     /// the parents as `execute_fake` placeholders in Zend).
-    fn lift_frame(&mut self, g: &ZObj, stacked: &mut Vec<ZObj>) -> bool {
+    fn lift_frame(&mut self, g: &ZObj, stacked: &mut smallvec::SmallVec<[ZObj; 4]>) -> bool {
         if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, g)) {
             return true;
         }
@@ -192,7 +192,7 @@ impl Vm<'_> {
 
     /// Put lifted frames back into their generators before returning to the
     /// caller, which must only see its own frames.
-    fn unlift_frames(&mut self, stacked: &mut Vec<ZObj>) {
+    fn unlift_frames(&mut self, stacked: &mut smallvec::SmallVec<[ZObj; 4]>) {
         while let Some(g) = stacked.pop() {
             let Some(f) = self.frames.pop() else { break };
             with_gen(&g, |gd| gd.frame = Some(f));
@@ -209,7 +209,7 @@ impl Vm<'_> {
         let mut throw = throw;
         // generators whose frames this call lifted onto the VM stack
         // (outer to inner; the last one is the delegator of `cur`)
-        let mut stacked: Vec<ZObj> = Vec::new();
+        let mut stacked: smallvec::SmallVec<[ZObj; 4]> = smallvec::SmallVec::new();
         loop {
             let mut already = stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur));
             // a suspended yield-from: step into the delegate, or over it
