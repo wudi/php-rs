@@ -373,29 +373,26 @@ impl<'a> Lowerer<'a> {
                 }
                 Opcode::FetchObjR => env.emit_fetch_obj_r(b, ip, op, self.caller_scope, next_blk),
                 Opcode::AssignObj => {
-                    env.emit_seq_helper(
+                    env.emit_branch_helper(
                         b,
                         ip as u32,
                         std::mem::offset_of!(HelperTable, assign_obj),
-                        next_blk,
                     );
                     true
                 }
                 Opcode::FetchDimR => {
-                    env.emit_seq_helper(
+                    env.emit_branch_helper(
                         b,
                         ip as u32,
                         std::mem::offset_of!(HelperTable, fetch_dim),
-                        next_blk,
                     );
                     true
                 }
                 Opcode::AssignDim => {
-                    env.emit_seq_helper(
+                    env.emit_branch_helper(
                         b,
                         ip as u32,
                         std::mem::offset_of!(HelperTable, assign_dim),
-                        next_blk,
                     );
                     true
                 }
@@ -422,7 +419,6 @@ impl<'a> Lowerer<'a> {
                         b,
                         ip as u32,
                         std::mem::offset_of!(HelperTable, fe_fetch),
-                        next_blk,
                     );
                     true
                 }
@@ -431,16 +427,6 @@ impl<'a> Lowerer<'a> {
                         b,
                         ip as u32,
                         std::mem::offset_of!(HelperTable, fe_reset),
-                        next_blk,
-                    );
-                    true
-                }
-                Opcode::FeFree => {
-                    env.emit_seq_helper(
-                        b,
-                        ip as u32,
-                        std::mem::offset_of!(HelperTable, fe_free),
-                        next_blk,
                     );
                     true
                 }
@@ -449,7 +435,6 @@ impl<'a> Lowerer<'a> {
                         b,
                         ip as u32,
                         std::mem::offset_of!(HelperTable, fast_do_fcall),
-                        next_blk,
                     );
                     true
                 }
@@ -716,13 +701,7 @@ impl LowerEnv<'_> {
         );
     }
 
-    fn emit_branch_helper(
-        &self,
-        b: &mut FunctionBuilder<'_>,
-        ip: u32,
-        helper_off: usize,
-        next_blk: cranelift_codegen::ir::Block,
-    ) {
+    fn emit_branch_helper(&self, b: &mut FunctionBuilder<'_>, ip: u32, helper_off: usize) {
         self.sync_timeout(b);
         let fptr = self.load_helper(b, helper_off);
         let ip_val = b.ins().iconst(types::I32, ip as i64);
@@ -733,18 +712,8 @@ impl LowerEnv<'_> {
         self.reload_timeout(b);
         let neg1 = b.ins().iconst(types::I64, -1);
         let is_done = b.ins().icmp(IntCC::Equal, rv, neg1);
-        let chk_bail = b.create_block();
-        b.ins().brif(is_done, self.blk_ret_done, &[], chk_bail, &[]);
-
-        b.switch_to_block(chk_bail);
-        let neg2 = b.ins().iconst(types::I64, -2);
-        let is_bail = b.ins().icmp(IntCC::Equal, rv, neg2);
-        let slow = b.create_block();
         let disp = b.create_block();
-        b.ins().brif(is_bail, slow, &[], disp, &[]);
-
-        b.switch_to_block(slow);
-        self.emit_fallback(b, ip, true, next_blk);
+        b.ins().brif(is_done, self.blk_ret_done, &[], disp, &[]);
 
         b.switch_to_block(disp);
         let next_ip = b.ins().ireduce(types::I32, rv);
