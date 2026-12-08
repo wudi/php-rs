@@ -494,7 +494,7 @@ impl Drop for ZObject {
         // compound children (so dropping `props` cannot re-enter STORE or queue
         // any PHP destructors). Completes in a single STORE TLS lookup!
         if !has_weak && !had_lazy && !has_gc && !has_compound {
-            drop(std::mem::take(props));
+            props.retire_slots();
             let h = self.handle;
             let _ = STORE.try_with(|s| {
                 if let Ok(mut s) = s.try_borrow_mut() {

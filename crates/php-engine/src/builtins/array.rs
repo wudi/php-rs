@@ -665,6 +665,14 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Some(call) = vm.callable_to_call(fi, &cb, false) else {
             return Zval::Null;
         };
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if let Some(out) = crate::fast_jit::try_array_map_fast(vm, &call, a) {
+            return if vm.exception.is_some() {
+                Zval::Null
+            } else {
+                Zval::arr(out)
+            };
+        }
         let mut out = ZArray::with_capacity(a.len());
         for entry in a.entry_cursors() {
             let Some(key) = entry.key_read() else {
@@ -770,6 +778,14 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(call) = prepare_cb(vm, &cb) else {
         return Zval::Null;
     };
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if let Some(out) = crate::fast_jit::try_array_filter_fast(vm, &call, &a, mode) {
+        return if vm.exception.is_some() {
+            Zval::Null
+        } else {
+            Zval::arr(out)
+        };
+    }
     for entry in a.entry_cursors() {
         let Some(key) = entry.key_read() else {
             continue;

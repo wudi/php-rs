@@ -9957,6 +9957,313 @@ pub(crate) fn try_invoke_fast_abi(
     ret
 }
 
+struct FastAbiBatch {
+    fast_entry: usize,
+    num_slots: usize,
+    callee_this: *const ZObject,
+    bound: smallvec::SmallVec<[(usize, Zval); 4]>,
+}
+
+/// Prepare `Fast-ABI` metadata (entry pointer + closure by-value `BindStatic`
+/// slots) once for a batched array callback (`array_map` / `array_filter`).
+fn prepare_fast_abi_batch(
+    vm: &mut Vm<'_>,
+    call: &crate::vm::Call,
+    nargs: usize,
+    min_len: usize,
+) -> Option<FastAbiBatch> {
+    if !vm.is_jit_enabled()
+        || crate::mem::overflow_pending()
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+        || vm.exception.is_some()
+        || call.magic_name.is_some()
+        || call.func.is_variadic()
+        || call.func.flags
+            & (crate::func::acc::ABSTRACT
+                | crate::func::acc::DEPRECATED
+                | crate::func::acc::NODISCARD)
+            != 0
+    {
+        return None;
+    }
+    for i in 0..nargs {
+        if call.func.arg_by_ref(i) {
+            return None;
+        }
+    }
+    let crate::func::FuncBody::User(callee_oa) = &call.func.body else {
+        return None;
+    };
+    let mut fast_entry = callee_oa.fast_abi_code.get();
+    if fast_entry == 0 && min_len >= 2 {
+        fast_entry = get_or_compile_fast_abi(callee_oa, &call.func, call.func.scope);
+    }
+    if fast_entry <= 1 {
+        return None;
+    }
+    let num_slots = callee_oa.num_slots as usize;
+    let mut bound: smallvec::SmallVec<[(usize, Zval); 4]> = smallvec::SmallVec::new();
+    if let Some(cobj) = call.closure.as_ref() {
+        let extra = cobj.extra.borrow();
+        let crate::object::Extra::Closure(cl) = &*extra else {
+            return None;
+        };
+        let st = cl.statics.borrow();
+        for cop in &callee_oa.ops {
+            match cop.code {
+                Opcode::Recv | Opcode::RecvInit | Opcode::Nop | Opcode::Ticks => {}
+                Opcode::BindStatic => {
+                    if cop.ext
+                        & (crate::compile::stmt::STATIC_BIND_REF
+                            | crate::compile::stmt::STATIC_INIT_OR_JMP)
+                        == 0
+                        && let Operand::Cv(cv) = cop.op1
+                    {
+                        let idx = (cop.ext & crate::compile::stmt::STATIC_IDX_MASK) as usize;
+                        if let Some(sv) = st.get(idx)
+                            && !matches!(sv, Zval::Undef | Zval::Ref(_))
+                            && (cv as usize) < num_slots
+                        {
+                            bound.push((cv as usize, sv.clone()));
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    let callee_this: *const ZObject = call.this.as_ref().map_or(ptr::null(), |t| t.as_ptr());
+    Some(FastAbiBatch {
+        fast_entry,
+        num_slots,
+        callee_this,
+        bound,
+    })
+}
+
+/// Batched zero-alloc `Fast-ABI` loop for 1-array `array_map($cb, $arr)`.
+pub(crate) fn try_array_map_fast(
+    vm: &mut Vm<'_>,
+    call: &crate::vm::Call,
+    a: &crate::array::ArrayHandle,
+) -> Option<crate::array::ZArray> {
+    let FastAbiBatch {
+        fast_entry,
+        num_slots,
+        callee_this,
+        bound,
+    } = prepare_fast_abi_batch(vm, call, 1, a.len())?;
+    let crate::func::FuncBody::User(callee_oa) = &call.func.body else {
+        return None;
+    };
+    if vm.fast_stack.is_empty() {
+        vm.fast_stack = vec![Zval::Undef; 4096];
+    }
+    let prev_wm = vm.fast_stack_wm;
+    let end_wm = (prev_wm + 256).min(vm.fast_stack.len());
+    if prev_wm + num_slots > end_wm {
+        return None;
+    }
+    vm.fast_stack_wm = end_wm;
+    let fs_base = vm.fast_stack.as_mut_ptr();
+    let fi = vm.frames.len().saturating_sub(1);
+    let oa_ptr: *const OpArray = vm
+        .frames
+        .get(fi)
+        .and_then(|f| f.oa.as_deref())
+        .map_or(&**callee_oa as *const OpArray, |o| o as *const OpArray);
+    let mut out = crate::array::ZArray::with_capacity(a.len());
+    let used = a.used();
+    let entry: FastAbiEntryFn = unsafe { std::mem::transmute(fast_entry) };
+    let mut fallback_from: Option<usize> = None;
+    unsafe {
+        let fast_sp = fs_base.add(prev_wm);
+        let fast_sp_end = fs_base.add(end_wm);
+        let mut ctx = JitCtx {
+            vm: (vm as *mut Vm<'_>).cast::<Vm<'static>>(),
+            oa: oa_ptr,
+            slots: fast_sp,
+            this_ptr: callee_this,
+            literals: callee_oa.literals.as_ptr(),
+            helpers: &HELPERS as *const HelperTable,
+            fast_sp,
+            fast_sp_end,
+            fi,
+            base: vm.frames.len(),
+            depth: vm.frames.len(),
+            num_args: 1,
+            timeout_countdown: 1024,
+            resume_ip: 0,
+        };
+        for pos in 0..used {
+            let Some((key, val)) = a.query_entry_at(pos, |k, v| (k.clone(), v.deref())) else {
+                continue;
+            };
+            for &(cv, ref sv) in &bound {
+                ptr::write(fast_sp.add(cv), sv.clone());
+            }
+            ptr::write(fast_sp, val);
+            let mut ret_val = Zval::Undef;
+            let rc = entry(
+                fast_sp,
+                callee_this,
+                1,
+                &mut ret_val as *mut Zval,
+                &HELPERS as *const HelperTable,
+                fast_sp_end,
+                &mut ctx as *mut JitCtx,
+            );
+            if rc == 0 {
+                out.set(key, ret_val);
+            } else {
+                fallback_from = Some(pos);
+                break;
+            }
+        }
+    }
+    vm.fast_stack_wm = prev_wm;
+    if let Some(start_pos) = fallback_from {
+        for pos in start_pos..used {
+            let Some((key, val)) = a.query_entry_at(pos, |k, v| (k.clone(), v.deref())) else {
+                continue;
+            };
+            let c = crate::builtins::array::clone_call(call);
+            let Some(r) = vm.invoke_call_values(c, crate::args::ArgumentValues::from([val])) else {
+                return Some(crate::array::ZArray::new());
+            };
+            out.set(key, r);
+        }
+    }
+    Some(out)
+}
+
+/// Batched zero-alloc `Fast-ABI` loop for `array_filter($arr, $cb, $mode)`.
+pub(crate) fn try_array_filter_fast(
+    vm: &mut Vm<'_>,
+    call: &crate::vm::Call,
+    a: &crate::array::ArrayHandle,
+    mode: i64,
+) -> Option<crate::array::ZArray> {
+    let nargs = if mode == 1 { 2 } else { 1 };
+    let FastAbiBatch {
+        fast_entry,
+        num_slots,
+        callee_this,
+        bound,
+    } = prepare_fast_abi_batch(vm, call, nargs, a.len())?;
+    let crate::func::FuncBody::User(callee_oa) = &call.func.body else {
+        return None;
+    };
+    if vm.fast_stack.is_empty() {
+        vm.fast_stack = vec![Zval::Undef; 4096];
+    }
+    let prev_wm = vm.fast_stack_wm;
+    let end_wm = (prev_wm + 256).min(vm.fast_stack.len());
+    if prev_wm + num_slots > end_wm {
+        return None;
+    }
+    vm.fast_stack_wm = end_wm;
+    let fs_base = vm.fast_stack.as_mut_ptr();
+    let fi = vm.frames.len().saturating_sub(1);
+    let oa_ptr: *const OpArray = vm
+        .frames
+        .get(fi)
+        .and_then(|f| f.oa.as_deref())
+        .map_or(&**callee_oa as *const OpArray, |o| o as *const OpArray);
+    let mut out = crate::array::ZArray::new();
+    let used = a.used();
+    let entry: FastAbiEntryFn = unsafe { std::mem::transmute(fast_entry) };
+    let mut fallback_from: Option<usize> = None;
+    unsafe {
+        let fast_sp = fs_base.add(prev_wm);
+        let fast_sp_end = fs_base.add(end_wm);
+        let mut ctx = JitCtx {
+            vm: (vm as *mut Vm<'_>).cast::<Vm<'static>>(),
+            oa: oa_ptr,
+            slots: fast_sp,
+            this_ptr: callee_this,
+            literals: callee_oa.literals.as_ptr(),
+            helpers: &HELPERS as *const HelperTable,
+            fast_sp,
+            fast_sp_end,
+            fi,
+            base: vm.frames.len(),
+            depth: vm.frames.len(),
+            num_args: nargs as u64,
+            timeout_countdown: 1024,
+            resume_ip: 0,
+        };
+        for pos in 0..used {
+            let Some((key, val)) = a.query_entry_at(pos, |k, v| (k.clone(), v.deref())) else {
+                continue;
+            };
+            for &(cv, ref sv) in &bound {
+                ptr::write(fast_sp.add(cv), sv.clone());
+            }
+            match mode {
+                2 => ptr::write(fast_sp, key.to_zval()),
+                1 => {
+                    ptr::write(fast_sp, val);
+                    ptr::write(fast_sp.add(1), key.to_zval());
+                }
+                _ => ptr::write(fast_sp, val),
+            }
+            let mut ret_val = Zval::Undef;
+            let rc = entry(
+                fast_sp,
+                callee_this,
+                nargs as u64,
+                &mut ret_val as *mut Zval,
+                &HELPERS as *const HelperTable,
+                fast_sp_end,
+                &mut ctx as *mut JitCtx,
+            );
+            if rc == 0 {
+                if crate::vm::ops::truthy(&ret_val)
+                    && let Some(orig_val) = a.query_entry_at(pos, |_, v| v.clone())
+                {
+                    out.set(key, orig_val);
+                }
+            } else {
+                fallback_from = Some(pos);
+                break;
+            }
+        }
+    }
+    vm.fast_stack_wm = prev_wm;
+    if let Some(start_pos) = fallback_from {
+        for pos in start_pos..used {
+            let Some((key, cargs)) = a.query_entry_at(pos, |k, v| {
+                let k_clone = k.clone();
+                let args = match mode {
+                    2 => crate::args::ArgumentValues::from([k_clone.to_zval()]),
+                    1 => crate::args::ArgumentValues::from([v.deref(), k_clone.to_zval()]),
+                    _ => crate::args::ArgumentValues::from([v.deref()]),
+                };
+                (k_clone, args)
+            }) else {
+                continue;
+            };
+            let c = crate::builtins::array::clone_call(call);
+            let Some(r) = vm.invoke_call_values(c, cargs) else {
+                return Some(crate::array::ZArray::new());
+            };
+            if crate::vm::ops::truthy(&r)
+                && let Some(orig_val) = a.query_entry_at(pos, |_, v| v.clone())
+            {
+                out.set(key, orig_val);
+            }
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

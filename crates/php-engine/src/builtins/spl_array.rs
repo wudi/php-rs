@@ -376,18 +376,6 @@ fn store_count(o: &ZObj) -> i64 {
     }
 }
 
-/// The iteration order: the store, minus the protected entries.
-pub(crate) fn iter_entries(o: &ZObj) -> Vec<(Key, Zval)> {
-    match store(o) {
-        Store::Arr(_, a) => a.map_entries(|k, v| (k.clone(), v.clone())),
-        Store::Obj(obj) => obj_table(&obj)
-            .iter()
-            .filter(|(k, _)| visible(k))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-    }
-}
-
 /// `spl_array_it_rewind`: the object's own cursor goes back to the first
 /// visible entry (the cursor lives in `pos`, shared with `current`/`next`).
 pub(crate) fn it_rewind(o: &ZObj) {
@@ -494,11 +482,27 @@ pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
 }
 
 fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
-    iter_entries(o).into_iter().nth(pos)
+    match store(o) {
+        Store::Arr(_, a) => a.nth_entry(pos),
+        Store::Obj(obj) => obj_table(&obj)
+            .iter()
+            .filter(|(k, _)| visible(k))
+            .nth(pos)
+            .map(|(k, v)| (k.clone(), v.clone())),
+    }
 }
 
 fn entry_at_vm(vm: &mut Vm, o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
-    iter_entries_vm(vm, o).into_iter().nth(pos)
+    match store(o) {
+        Store::Arr(_, a) => a.nth_entry(pos),
+        Store::Obj(obj) => resolve_store_back(vm, &obj).and_then(|obj| {
+            obj_table(&obj)
+                .iter()
+                .filter(|(k, _)| visible(k))
+                .nth(pos)
+                .map(|(k, v)| (k.clone(), v.clone()))
+        }),
+    }
 }
 
 fn iter_len_vm(vm: &mut Vm, o: &ZObj) -> usize {
@@ -507,21 +511,6 @@ fn iter_len_vm(vm: &mut Vm, o: &ZObj) -> usize {
         Store::Obj(obj) => resolve_store_back(vm, &obj).map_or(0, |obj| {
             obj_table(&obj).iter().filter(|(k, _)| visible(k)).count()
         }),
-    }
-}
-
-/// `iter_entries` for a caller that can initialize a lazy backing object.
-pub(crate) fn iter_entries_vm(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval)> {
-    match store(o) {
-        Store::Arr(_, a) => a.map_entries(|k, v| (k.clone(), v.clone())),
-        Store::Obj(obj) => match resolve_store_back(vm, &obj) {
-            Some(obj) => obj_table(&obj)
-                .iter()
-                .filter(|(k, _)| visible(k))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            None => Vec::new(),
-        },
     }
 }
 

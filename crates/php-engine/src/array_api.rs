@@ -1089,6 +1089,11 @@ impl ZArray {
     pub fn take_entries(&mut self) -> ArrayEntries {
         self.body.borrow_mut().take_entries()
     }
+    #[inline]
+    pub fn nth_entry(&self, position: usize) -> Option<(Key, Zval)> {
+        self.body.borrow().nth_entry(position)
+    }
+
     pub fn clear(&mut self) {
         let old = std::mem::replace(&mut *self.body.borrow_mut(), ArrayBody::new());
         drop(old);

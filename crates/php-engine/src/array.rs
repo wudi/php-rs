@@ -1495,6 +1495,39 @@ impl ArrayBody {
         }
     }
 
+    #[inline]
+    pub fn nth_entry(&self, position: usize) -> Option<(Key, Zval)> {
+        match &self.data {
+            ArrayData::Packed(slots) => {
+                if self.n_live as usize == slots.len() {
+                    slots
+                        .get(position)
+                        .map(|s| (Key::Int(position as i64), (**s).clone()))
+                } else {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.is_undef())
+                        .nth(position)
+                        .map(|(i, s)| (Key::Int(i as i64), (**s).clone()))
+                }
+            }
+            ArrayData::Hash(buckets, _) => {
+                if self.n_live as usize == buckets.len() {
+                    buckets
+                        .get(position)
+                        .map(|b| ((*b.key).clone(), (*b.val).clone()))
+                } else {
+                    buckets
+                        .iter()
+                        .filter(|b| !b.val.is_undef())
+                        .nth(position)
+                        .map(|b| ((*b.key).clone(), (*b.val).clone()))
+                }
+            }
+        }
+    }
+
     /// Number of bucket positions (including tombstones): `nNumUsed`.
     #[inline]
     pub fn used(&self) -> usize {
