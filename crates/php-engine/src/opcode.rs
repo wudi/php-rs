@@ -875,6 +875,9 @@ pub struct OpArray {
     pub fast_jit_code: std::cell::Cell<usize>,
     /// Direct-call Fast-ABI native entry pointer (0 = uncompiled, 1 = ineligible, else fn ptr).
     pub fast_abi_code: std::cell::Cell<usize>,
+    /// Monomorphic `ClassId` cache for typed parameters `0..4` and return type (`0` = empty).
+    pub param_ce_cache: [std::cell::Cell<u32>; 4],
+    pub ret_ce_cache: std::cell::Cell<u32>,
     /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
     /// `OpArray`s can clear stale request-scoped `FuncRef` entries in O(1) when untouched.
     pub fn_cache_dirty: std::cell::Cell<bool>,
@@ -1485,6 +1488,10 @@ impl OpArray {
         self.fast_jit_hits.set(0);
         self.fast_jit_code.set(0);
         self.fast_abi_code.set(0);
+        for c in &self.param_ce_cache {
+            c.set(0);
+        }
+        self.ret_ce_cache.set(0);
     }
 
     pub fn var_index(&self, name: &[u8]) -> Option<u32> {

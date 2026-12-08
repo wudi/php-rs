@@ -494,7 +494,11 @@ impl Vm<'_> {
                                             {
                                                 None => true,
                                                 Some(ty) => {
-                                                    super::calls::accepts_plain_value(ty, val)
+                                                    super::calls::accepts_plain_value_cached(
+                                                        ty,
+                                                        val,
+                                                        oa.param_ce_cache.get(i),
+                                                    )
                                                 }
                                             };
                                             if ok {
@@ -1219,7 +1223,11 @@ impl Vm<'_> {
                                     if let Some(vref) = val_ref {
                                         let ok = match func_ret_type {
                                             None => true,
-                                            Some(t) => super::calls::accepts_plain_value(t, vref),
+                                            Some(t) => super::calls::accepts_plain_value_cached(
+                                                t,
+                                                vref,
+                                                Some(&oa.ret_ce_cache),
+                                            ),
                                         };
                                         if ok {
                                             let v = match op.op1 {

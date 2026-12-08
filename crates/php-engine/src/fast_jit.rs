@@ -3732,8 +3732,18 @@ pub(crate) fn compile_op_array(
                         a.cmp_w_imm(0, l.undef_tag as u32);
                         a.b_cond_local(COND_EQ, slow);
                         if let Some(ty) = p.ty.as_ref() {
-                            if !emit_type_check(&mut a, l, ty, X_SLOTS, idx * 16, done, slow, false)
-                            {
+                            let cached_cid = oa.param_ce_cache.get(idx).map_or(0, |c| c.get());
+                            if !emit_type_check(
+                                &mut a,
+                                l,
+                                ty,
+                                X_SLOTS,
+                                idx * 16,
+                                done,
+                                slow,
+                                false,
+                                cached_cid,
+                            ) {
                                 a.b_local(slow);
                             }
                         } else {
@@ -3785,7 +3795,9 @@ pub(crate) fn compile_op_array(
                     {
                         emit_check_slot_scalar(&mut a, l, dst, 0, slow);
                     }
-                    if !emit_type_check(&mut a, l, ty, base, off, verified, slow, false) {
+                    let cached_cid = oa.ret_ce_cache.get();
+                    if !emit_type_check(&mut a, l, ty, base, off, verified, slow, false, cached_cid)
+                    {
                         a.b_local(slow);
                     }
                     a.bind_local(verified);
@@ -6782,6 +6794,80 @@ pub(crate) fn compile_op_array(
             }
 
             Opcode::FetchClassConstant if op.jmp != 0 => {
+                // Inline ARM64 fast path for cached `ClassName::CONST` scalar/string constants.
+                if matches!(op.result, Operand::Tmp(_))
+                    && let Some((cid, idx)) = oa.class_constant_cache.get_named(op.jmp)
+                {
+                    let Operand::Tmp(dst) = op.result else {
+                        unreachable!()
+                    };
+                    let ce = crate::class::class_by_id(cid);
+                    let resolved = ce.consts.get_index(idx).and_then(|(_, cc)| {
+                        let vis_ok = cc.flags & crate::func::acc::PUBLIC != 0
+                            || caller_scope.is_some_and(|sid| {
+                                if cc.flags & crate::func::acc::PRIVATE != 0 {
+                                    cc.ce == sid
+                                } else {
+                                    let sc = crate::class::class_by_id(sid);
+                                    ce.instance_of(&sc) || sc.instance_of(&ce)
+                                }
+                            });
+                        if vis_ok
+                            && cc.flags & crate::func::acc::DEPRECATED == 0
+                            && cc.expr.is_none()
+                        {
+                            let v = cc.value.borrow();
+                            match &*v {
+                                Zval::Null => Some((Some(Zval::Null), None)),
+                                Zval::Bool(b) => Some((Some(Zval::Bool(*b)), None)),
+                                Zval::Long(n) => Some((Some(Zval::Long(*n)), None)),
+                                Zval::Double(d) => Some((Some(Zval::Double(*d)), None)),
+                                Zval::Str(_) if l.inline_rc_ok => {
+                                    let words = unsafe {
+                                        std::ptr::read((&*v as *const Zval) as *const [u64; 2])
+                                    };
+                                    Some((None, Some(words)))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((scalar_opt, str_words_opt)) = resolved {
+                        let slow = a.new_local();
+                        let done = a.new_local();
+                        emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                        if let Some(scalar_val) = scalar_opt {
+                            let bytes = zval_bytes(&scalar_val);
+                            let w0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+                            let w1 = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+                            a.mov_u64(0, w0);
+                            a.mov_u64(1, w1);
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.b_local(done);
+                        } else if let Some([w0, w1]) = str_words_opt {
+                            a.mov_u64(0, w0);
+                            a.mov_u64(1, w1);
+                            a.ldr_x(2, 1, 0);
+                            a.add_imm(2, 2, 1);
+                            a.str_x(2, 1, 0);
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.b_local(done);
+                        }
+                        a.bind_local(slow);
+                        emit_fast_seq_helper(
+                            &mut a,
+                            ip as u32,
+                            std::mem::offset_of!(HelperTable, fetch_class_const),
+                            lbl_ret_done,
+                            lbl_ret_deopt,
+                        );
+                        a.bind_local(done);
+                        ip += 1;
+                        continue;
+                    }
+                }
                 emit_fast_seq_helper(
                     &mut a,
                     ip as u32,
@@ -7708,6 +7794,7 @@ fn emit_type_check(
     ok_lbl: usize,
     fail_lbl: usize,
     allow_raw_ty_ptr: bool,
+    cached_ce_id: u32,
 ) -> bool {
     // `mixed` accepts any defined non-ref value.
     if ty.mask & crate::types::mask::MIXED != 0 {
@@ -7734,6 +7821,40 @@ fn emit_type_check(
         }
         a.b_local(ok_lbl);
         return true;
+    }
+    if !ty.classes.is_empty() && cached_ce_id != 0 && l.ce_id_off.is_multiple_of(4) {
+        let miss_lbl = if allow_raw_ty_ptr {
+            a.new_local()
+        } else {
+            fail_lbl
+        };
+        a.ldrb(0, base, off + l.tag_off);
+        if ty.allows_null() {
+            a.cmp_w_imm(0, l.null_tag as u32);
+            a.b_cond_local(COND_EQ, ok_lbl);
+        }
+        a.cmp_w_imm(0, l.obj_tag as u32);
+        a.b_cond_local(COND_NE, miss_lbl);
+        if ty.mask & crate::types::mask::OBJECT != 0 {
+            a.b_local(ok_lbl);
+        } else {
+            a.ldr_x(1, base, off + l.obj_ptr_off);
+            if l.rc_box_bias != 0 {
+                a.add_imm(1, 1, l.rc_box_bias as u32);
+            }
+            a.ldr_x(1, 1, l.zobj_ce_off);
+            // LDR W1, [X1, #ce_id_off]
+            a.emit(0xB940_0000 | (((l.ce_id_off as u32) / 4) << 10) | (1 << 5) | 1);
+            a.mov_u64(2, cached_ce_id as u64);
+            // CMP W1, W2
+            a.emit(0x6B00_001F | (2 << 16) | (1 << 5));
+            a.b_cond_local(COND_EQ, ok_lbl);
+        }
+        if !allow_raw_ty_ptr {
+            a.b_local(fail_lbl);
+            return true;
+        }
+        a.bind_local(miss_lbl);
     }
     if !allow_raw_ty_ptr {
         return false;
@@ -7829,7 +7950,18 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                     a.cmp_w_imm(0, l.undef_tag as u32);
                     a.b_cond_local(COND_EQ, mat_lbl);
                     if let Some(ty) = p.ty.as_ref() {
-                        if !emit_type_check(&mut a, l, ty, X_SLOTS, idx * 16, done, mat_lbl, true) {
+                        let cached_cid = oa.param_ce_cache.get(idx).map_or(0, |c| c.get());
+                        if !emit_type_check(
+                            &mut a,
+                            l,
+                            ty,
+                            X_SLOTS,
+                            idx * 16,
+                            done,
+                            mat_lbl,
+                            true,
+                            cached_cid,
+                        ) {
                             a.b_local(mat_lbl);
                         }
                     } else {
@@ -7893,7 +8025,10 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                     {
                         emit_check_slot_scalar(&mut a, l, dst, 0, mat_lbl);
                     }
-                    if !emit_type_check(&mut a, l, ty, base, off, verified, mat_lbl, true) {
+                    let cached_cid = oa.ret_ce_cache.get();
+                    if !emit_type_check(
+                        &mut a, l, ty, base, off, verified, mat_lbl, true, cached_cid,
+                    ) {
                         a.b_local(mat_lbl);
                     }
                     a.bind_local(verified);

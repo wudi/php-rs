@@ -977,6 +977,13 @@ impl<'e> Compiler<'e> {
             fast_jit_hits: std::cell::Cell::new(0),
             fast_jit_code: std::cell::Cell::new(0),
             fast_abi_code: std::cell::Cell::new(0),
+            param_ce_cache: [
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(0),
+            ],
+            ret_ce_cache: std::cell::Cell::new(0),
             method_cache: Default::default(),
             static_method_cache: Default::default(),
             class_constant_cache: Default::default(),

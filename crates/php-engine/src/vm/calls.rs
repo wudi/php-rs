@@ -179,6 +179,31 @@ fn fast_substr(s: &ZStr, off: i64, len: Option<i64>) -> Zval {
 }
 
 #[inline]
+pub(crate) fn accepts_plain_value_cached(
+    ty: &crate::types::TypeDecl,
+    value: &Zval,
+    cache: Option<&std::cell::Cell<u32>>,
+) -> bool {
+    if let Zval::Obj(object) = value {
+        let cid = object.ce().id;
+        if let Some(c) = cache
+            && cid != 0
+            && c.get() == cid
+        {
+            return true;
+        }
+        let ok = accepts_plain_value(ty, value);
+        if ok
+            && let Some(c) = cache
+            && cid != 0
+        {
+            c.set(cid);
+        }
+        return ok;
+    }
+    accepts_plain_value(ty, value)
+}
+
 pub(crate) fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
     match value {
         Zval::Obj(object) => {
@@ -5294,10 +5319,10 @@ impl Vm<'_> {
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];
             if !value.is_undef()
-                && frame.func.params[i]
-                    .ty
-                    .as_ref()
-                    .is_none_or(|ty| accepts_plain_value(ty, value))
+                && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
+                    let cache = frame.oa.as_deref().and_then(|o| o.param_ce_cache.get(i));
+                    accepts_plain_value_cached(ty, value, cache)
+                })
             {
                 return;
             }
@@ -5637,7 +5662,8 @@ impl Vm<'_> {
         };
         let frame = &self.frames[fi];
         let t = frame.func.ret_type.as_ref().unwrap();
-        if accepts_plain_value(t, &raw) {
+        let ret_cache = frame.oa.as_deref().map(|o| &o.ret_ce_cache);
+        if accepts_plain_value_cached(t, &raw, ret_cache) {
             self.set(fi, op.result, raw);
             return;
         }
