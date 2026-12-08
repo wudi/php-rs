@@ -443,6 +443,7 @@ struct HelperTable {
     fetch_const: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     fast_builtin_span: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32, u64) -> u64,
     fetch_class_const_idx: unsafe extern "C" fn(*mut JitCtx, u32, u32, u32) -> u64,
+    fetch_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
 }
 
 static HELPERS: HelperTable = HelperTable {
@@ -488,6 +489,7 @@ static HELPERS: HelperTable = HelperTable {
     fetch_const: helper_fetch_const,
     fast_builtin_span: helper_fast_builtin_span,
     fetch_class_const_idx: helper_fetch_class_const_idx,
+    fetch_obj: helper_fetch_obj,
 };
 
 #[repr(C)]
@@ -1595,6 +1597,71 @@ unsafe extern "C" fn helper_fetch_class_const_idx(
     }
 }
 
+/// Direct cached `FetchObjR` / `FetchObjIs` bypassing `dispatch_cold` and `op_literal_property_read`.
+unsafe extern "C" fn helper_fetch_obj(ctx: *mut JitCtx, op_idx: u32) -> u64 {
+    unsafe {
+        let c = &mut *ctx;
+        let vm = &mut *c.vm;
+        let oa = &*c.oa;
+        let fi = c.fi;
+        let op = &oa.ops[op_idx as usize];
+        if op.ext != 0
+            && let Operand::Tmp(dst) = op.result
+        {
+            let frame = &vm.frames[fi];
+            let obj_opt = match op.op1 {
+                Operand::Unused => frame.this.as_ref(),
+                Operand::Cv(si) => match &frame.slots[si as usize] {
+                    Zval::Obj(o) => Some(o),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(obj) = obj_opt
+                && obj.flags() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0
+                && let Some(slot) =
+                    oa.property_cache
+                        .get(op.ext, obj.ce().id, frame.scope.as_ref().map(|s| s.id))
+                && let Some(val) = crate::vm::objects::defined_property(obj, slot)
+                && !val.is_ref()
+            {
+                let old = std::mem::replace(&mut vm.frames[fi].slots[dst as usize], val);
+                if matches!(
+                    old,
+                    Zval::Undef
+                        | Zval::Null
+                        | Zval::Bool(_)
+                        | Zval::Long(_)
+                        | Zval::Double(_)
+                        | Zval::Str(_)
+                ) {
+                    drop(old);
+                    return 0;
+                }
+                drop(old);
+                if vm.frames.len() != c.depth {
+                    return 1;
+                }
+                if vm.safepoint.get() == 0
+                    && vm.exception.is_none()
+                    && !vm.exiting
+                    && !vm.bailout
+                    && vm.delayed_oom.is_none()
+                    && !crate::builtins::pcntl::interrupt_requested()
+                {
+                    return 0;
+                }
+                return if finish_slow_events(c, vm, oa, op_idx as usize) == u64::MAX {
+                    1
+                } else {
+                    2
+                };
+            }
+        }
+        helper_exec_op_seq(ctx, op_idx)
+    }
+}
+
 /// Fast `Concat` for `Zval::Str + Zval::Str`.
 unsafe extern "C" fn helper_concat(ctx: *mut JitCtx, op_idx: u32) -> u64 {
     unsafe {
@@ -2487,6 +2554,21 @@ unsafe extern "C" fn helper_fast_builtin_span(
         let Some(val) = res else {
             return 1;
         };
+        // Consume any `Operand::Tmp` argument slots (matching `Send*` semantics).
+        let mut ck = init_ip as usize + 1;
+        while ck < end {
+            let sop = &oa.ops[ck];
+            match sop.code {
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
+                    if let Operand::Tmp(si) = sop.op1 {
+                        vm.frames[fi].slots[si as usize] = Zval::Undef;
+                    }
+                    ck += 1;
+                }
+                Opcode::PathBegin => ck += 3,
+                _ => break,
+            }
+        }
         let call_op = &oa.ops[end];
         if call_op.ext & crate::compile::stmt::RESULT_UNUSED == 0
             && let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result
@@ -3870,11 +3952,26 @@ pub(crate) fn compile_op_array(
                     a.b_local(done);
                     // Slow fallback
                     a.bind_local(slow);
-                    emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                    emit_fast_seq_helper(
+                        &mut a,
+                        ip as u32,
+                        std::mem::offset_of!(HelperTable, fetch_obj),
+                        lbl_ret_done,
+                        lbl_ret_deopt,
+                    );
                     a.bind_local(done);
                     ip += 1;
                     continue;
                 }
+                emit_fast_seq_helper(
+                    &mut a,
+                    ip as u32,
+                    std::mem::offset_of!(HelperTable, fetch_obj),
+                    lbl_ret_done,
+                    lbl_ret_deopt,
+                );
+                ip += 1;
+                continue;
             }
 
             Opcode::IssetIsEmptyCv

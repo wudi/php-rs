@@ -44,7 +44,8 @@ fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool
         ) => true,
         (
             Free | BoolNot | Bool | BwNot | Cast | QmAssign | Count | Strlen | TypeCheck | JmpZEx
-            | JmpNzEx | JmpSet | VerifyReturnType | Return | ReturnByRef | Throw | Echo,
+            | JmpNzEx | JmpSet | VerifyReturnType | Return | ReturnByRef | Throw | Echo | SendVal
+            | SendVar | SendVarEx,
             0,
         ) => true,
         _ => false,
@@ -106,6 +107,13 @@ fn produces_scalar_temporary(code: Opcode) -> bool {
             | IsSmaller
             | IsSmallerOrEqual
             | Spaceship
+            | Sub
+            | Mul
+            | Div
+            | Mod
+            | Sl
+            | Sr
+            | Pow
             | BoolNot
             | Bool
             | BoolXor
@@ -214,7 +222,6 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
                 scalar_pool.push((next, vec![(start, end)]));
                 next += 1;
             }
-            group = None;
             continue;
         }
         let interval = if !temp.dedicated
