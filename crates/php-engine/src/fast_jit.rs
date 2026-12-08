@@ -4772,6 +4772,297 @@ pub(crate) fn compile_op_array(
                 }
             }
 
+            Opcode::PreDec | Opcode::PostDec
+                if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) =>
+            {
+                let Operand::Cv(si) = op.op1 else {
+                    unreachable!()
+                };
+                let slow = a.new_local();
+                let done = a.new_local();
+                a.ldrb(0, X_SLOTS, si as usize * 16 + l.tag_off);
+                a.cmp_w_imm(0, l.long_tag as u32);
+                a.b_cond_local(COND_NE, slow);
+                a.ldr_x(1, X_SLOTS, si as usize * 16 + l.long_off);
+                a.mov_u64(2, 1);
+                a.subs_reg(1, 1, 2);
+                a.b_cond_local(COND_VS, slow);
+                a.str_x(1, X_SLOTS, si as usize * 16 + l.long_off);
+                a.b_local(done);
+                a.bind_local(slow);
+                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                a.bind_local(done);
+                ip += 1;
+                continue;
+            }
+
+            Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor
+                if matches!(op.result, Operand::Tmp(_))
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_))
+                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
+            {
+                let Operand::Tmp(dst) = op.result else {
+                    unreachable!()
+                };
+                let (b1, o1) = match op.op1 {
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Const(i) => (X_LITS, i as usize * 16),
+                    _ => unreachable!(),
+                };
+                let (b2, o2) = match op.op2 {
+                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Const(i) => (X_LITS, i as usize * 16),
+                    _ => unreachable!(),
+                };
+                let slow = a.new_local();
+                let done = a.new_local();
+                emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                a.ldrb(0, b1, o1 + l.tag_off);
+                a.cmp_w_imm(0, l.long_tag as u32);
+                a.b_cond_local(COND_NE, slow);
+                a.ldrb(0, b2, o2 + l.tag_off);
+                a.cmp_w_imm(0, l.long_tag as u32);
+                a.b_cond_local(COND_NE, slow);
+                a.ldr_x(1, b1, o1 + l.long_off);
+                a.ldr_x(2, b2, o2 + l.long_off);
+                match op.code {
+                    // AND X1, X1, X2
+                    Opcode::BwAnd => a.emit(0x8A00_0000 | (2 << 16) | (1 << 5) | 1),
+                    // ORR X1, X1, X2
+                    Opcode::BwOr => a.emit(0xAA00_0000 | (2 << 16) | (1 << 5) | 1),
+                    // EOR X1, X1, X2
+                    Opcode::BwXor => a.emit(0xCA00_0000 | (2 << 16) | (1 << 5) | 1),
+                    _ => unreachable!(),
+                }
+                if let Operand::Tmp(ti) = op.op1
+                    && ti != dst
+                {
+                    emit_store_undef(&mut a, l, ti);
+                }
+                if let Operand::Tmp(ti) = op.op2
+                    && ti != dst
+                    && op.op2 != op.op1
+                {
+                    emit_store_undef(&mut a, l, ti);
+                }
+                a.mov_u64(0, l.long_tag as u64);
+                if l.long_off == 8 {
+                    a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                } else {
+                    a.stp_x(1, 0, X_SLOTS, dst as usize * 16);
+                }
+                a.b_local(done);
+                a.bind_local(slow);
+                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                a.bind_local(done);
+                ip += 1;
+                continue;
+            }
+
+            Opcode::Coalesce
+                if l.inline_rc_ok
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                    && matches!(op.result, Operand::Tmp(_) | Operand::Cv(_)) =>
+            {
+                let (Operand::Tmp(dst) | Operand::Cv(dst)) = op.result else {
+                    unreachable!()
+                };
+                let (si, is_tmp) = match op.op1 {
+                    Operand::Cv(i) => (i, false),
+                    Operand::Tmp(i) => (i, true),
+                    _ => unreachable!(),
+                };
+                let target = op.jmp as usize;
+                let slow = a.new_local();
+                let fall = a.new_local();
+                if !is_tmp || si != dst {
+                    emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                }
+                a.ldrb(0, X_SLOTS, si as usize * 16 + l.tag_off);
+                a.cmp_w_imm(0, l.ref_tag as u32);
+                a.b_cond_local(COND_EQ, slow);
+                a.cmp_w_imm(0, l.undef_tag as u32);
+                a.b_cond_local(COND_EQ, fall);
+                a.cmp_w_imm(0, l.null_tag as u32);
+                a.b_cond_local(COND_EQ, fall);
+                if is_tmp {
+                    if si != dst {
+                        a.ldp_x(0, 1, X_SLOTS, si as usize * 16);
+                        a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                        emit_store_undef(&mut a, l, si);
+                    }
+                    a.b_op(target);
+                } else {
+                    let non_sc = a.new_local();
+                    a.sub_imm(1, 0, l.scalar_min as u32);
+                    a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
+                    a.b_cond_local(COND_HI, non_sc);
+                    a.ldp_x(0, 1, X_SLOTS, si as usize * 16);
+                    a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                    a.b_op(target);
+                    a.bind_local(non_sc);
+                    let do_rc = a.new_local();
+                    a.cmp_w_imm(0, 0x0F);
+                    a.b_cond_local(COND_LS, do_rc);
+                    a.cmp_w_imm(0, l.arr_tag as u32);
+                    a.b_cond_local(COND_EQ, do_rc);
+                    a.cmp_w_imm(0, l.obj_tag as u32);
+                    a.b_cond_local(COND_NE, slow);
+                    a.bind_local(do_rc);
+                    a.ldp_x(0, 1, X_SLOTS, si as usize * 16);
+                    a.ldr_x(4, 1, 0);
+                    a.add_imm(4, 4, 1);
+                    a.str_x(4, 1, 0);
+                    a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                    a.b_op(target);
+                }
+                a.bind_local(slow);
+                emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
+                a.bind_local(fall);
+                if is_tmp {
+                    emit_store_undef(&mut a, l, si);
+                }
+                ip += 1;
+                continue;
+            }
+
+            Opcode::Case | Opcode::CaseStrict
+                if matches!(op.result, Operand::Tmp(_))
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                    && matches!(op.op2, Operand::Cv(_) | Operand::Const(_)) =>
+            {
+                let Operand::Tmp(dst) = op.result else {
+                    unreachable!()
+                };
+                let (Operand::Cv(s1) | Operand::Tmp(s1)) = op.op1 else {
+                    unreachable!()
+                };
+                let (b2, o2) = match op.op2 {
+                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
+                    Operand::Const(i) => (X_LITS, i as usize * 16),
+                    _ => unreachable!(),
+                };
+                let slow = a.new_local();
+                let is_eq = a.new_local();
+                let is_ne = a.new_local();
+                let done = a.new_local();
+                emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                a.ldrb(0, X_SLOTS, s1 as usize * 16 + l.tag_off);
+                a.ldrb(1, b2, o2 + l.tag_off);
+                let same_tag = a.new_local();
+                a.cmp_w_reg(0, 1);
+                a.b_cond_local(COND_EQ, same_tag);
+                if op.code == Opcode::CaseStrict {
+                    a.cmp_w_imm(0, l.undef_tag as u32);
+                    a.b_cond_local(COND_EQ, slow);
+                    a.cmp_w_imm(0, l.ref_tag as u32);
+                    a.b_cond_local(COND_EQ, slow);
+                    a.cmp_w_imm(1, l.undef_tag as u32);
+                    a.b_cond_local(COND_EQ, slow);
+                    a.cmp_w_imm(1, l.ref_tag as u32);
+                    a.b_cond_local(COND_EQ, slow);
+                    a.cmp_w_imm(0, 0x0F);
+                    a.b_cond_local(COND_HI, is_ne);
+                    a.cmp_w_imm(1, 0x0F);
+                    a.b_cond_local(COND_HI, is_ne);
+                }
+                a.b_local(slow);
+                a.bind_local(same_tag);
+                let not_long = a.new_local();
+                a.cmp_w_imm(0, l.long_tag as u32);
+                a.b_cond_local(COND_NE, not_long);
+                a.ldr_x(2, X_SLOTS, s1 as usize * 16 + l.long_off);
+                a.ldr_x(3, b2, o2 + l.long_off);
+                a.cmp_x_reg(2, 3);
+                a.b_cond_local(COND_EQ, is_eq);
+                a.b_local(is_ne);
+                a.bind_local(not_long);
+                let not_bool = a.new_local();
+                a.cmp_w_imm(0, l.bool_tag as u32);
+                a.b_cond_local(COND_NE, not_bool);
+                a.ldrb(2, X_SLOTS, s1 as usize * 16 + l.bool_val_off);
+                a.ldrb(3, b2, o2 + l.bool_val_off);
+                a.cmp_w_reg(2, 3);
+                a.b_cond_local(COND_EQ, is_eq);
+                a.b_local(is_ne);
+                a.bind_local(not_bool);
+                a.cmp_w_imm(0, l.null_tag as u32);
+                a.b_cond_local(COND_EQ, is_eq);
+                a.b_local(slow);
+                a.bind_local(is_eq);
+                a.mov_u64(1, 1);
+                emit_store_bool(&mut a, l, dst, 1);
+                a.b_local(done);
+                a.bind_local(is_ne);
+                a.mov_u64(1, 0);
+                emit_store_bool(&mut a, l, dst, 1);
+                a.b_local(done);
+                a.bind_local(slow);
+                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                a.bind_local(done);
+                ip += 1;
+                continue;
+            }
+
+            Opcode::IssetIsEmptyPropObj
+                if op.ext == 0
+                    && op.op1 == Operand::Unused
+                    && let Operand::Const(ci) = op.op2
+                    && let Operand::Tmp(dst) = op.result
+                    && let Some(sid) = caller_scope
+                    && let Zval::Str(prop_name) = &oa.literals[ci as usize] =>
+            {
+                let ce = crate::class::class_by_id(sid);
+                if let Some(info) = ce.props.get(prop_name)
+                    && info.flags & crate::func::acc::STATIC == 0
+                    && info.hooks[0].is_none()
+                    && (info.flags & crate::func::acc::PRIVATE == 0 || info.ce == sid)
+                {
+                    let slow = a.new_local();
+                    let ret_true = a.new_local();
+                    let ret_false = a.new_local();
+                    let done = a.new_local();
+                    emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                    a.cbz_x_local(X_THIS, slow);
+                    a.ldr_x(3, X_THIS, l.zobj_ce_off);
+                    a.ldr_w(4, 3, l.ce_id_off);
+                    a.cmp_w_imm(4, sid);
+                    a.b_cond_local(COND_NE, slow);
+                    a.ldr_w(4, X_THIS, l.zobj_flags_off);
+                    a.mov_u64(
+                        5,
+                        (l.prop_blocked_flags | crate::object::oflags::HAS_UNSET_PROP) as u64,
+                    );
+                    a.tst_w_reg(4, 5);
+                    a.b_cond_local(COND_NE, slow);
+                    a.ldr_x(4, X_THIS, l.zobj_props_borrow_off);
+                    a.cmp_x_imm(4, 0);
+                    a.b_cond_local(COND_LT, slow);
+                    a.ldr_x(3, X_THIS, l.zobj_props_ptr_off);
+                    a.ldrb(0, 3, info.slot as usize * 16 + l.tag_off);
+                    a.cmp_w_imm(0, l.ref_tag as u32);
+                    a.b_cond_local(COND_EQ, slow);
+                    a.cmp_w_imm(0, l.undef_tag as u32);
+                    a.b_cond_local(COND_EQ, ret_false);
+                    a.cmp_w_imm(0, l.null_tag as u32);
+                    a.b_cond_local(COND_EQ, ret_false);
+                    a.b_local(ret_true);
+                    a.bind_local(ret_true);
+                    a.mov_u64(1, 1);
+                    emit_store_bool(&mut a, l, dst, 1);
+                    a.b_local(done);
+                    a.bind_local(ret_false);
+                    a.mov_u64(1, 0);
+                    emit_store_bool(&mut a, l, dst, 1);
+                    a.b_local(done);
+                    a.bind_local(slow);
+                    emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                    a.bind_local(done);
+                    ip += 1;
+                    continue;
+                }
+            }
+
             Opcode::PreInc if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) => {
                 let Operand::Cv(si) = op.op1 else {
                     unreachable!()
@@ -7075,8 +7366,8 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
     let l = layout();
     if !l.valid
         || oa.ops.is_empty()
-        || oa.ops.len() > 192
-        || oa.num_slots > 48
+        || oa.ops.len() > 256
+        || oa.num_slots > 64
         || oa.is_generator
         || !oa.auto_globals.is_empty()
         || !oa.try_catch.is_empty()
@@ -8476,7 +8767,7 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
     }
 
     if has_unsupported {
-        if has_assign_obj || nops > 64 || num_slots > 28 {
+        if has_assign_obj || nops > 96 || num_slots > 36 {
             return 1;
         }
         // Verify at least one side-effect-free path from ip=0 reaches Return/end!
