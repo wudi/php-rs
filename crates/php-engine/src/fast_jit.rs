@@ -3642,6 +3642,12 @@ pub(crate) fn compile_op_array(
                         ) {
                             a.ldp_x(0, 1, X_LITS, ci as usize * 16);
                             a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                        } else if l.inline_rc_ok && matches!(src_lit, Zval::Str(_) | Zval::Arr(_)) {
+                            a.ldp_x(0, 1, X_LITS, ci as usize * 16);
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.ldr_x(2, 1, 0);
+                            a.add_imm(2, 2, 1);
+                            a.str_x(2, 1, 0);
                         } else {
                             a.add_imm(0, X_SLOTS, dst * 16);
                             a.add_imm(1, X_LITS, ci * 16);
@@ -3722,6 +3728,12 @@ pub(crate) fn compile_op_array(
                         ) {
                             a.ldp_x(0, 1, X_LITS, ci as usize * 16);
                             a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                        } else if l.inline_rc_ok && matches!(src_lit, Zval::Str(_) | Zval::Arr(_)) {
+                            a.ldp_x(0, 1, X_LITS, ci as usize * 16);
+                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                            a.ldr_x(2, 1, 0);
+                            a.add_imm(2, 2, 1);
+                            a.str_x(2, 1, 0);
                         } else {
                             a.add_imm(0, X_SLOTS, dst * 16);
                             a.add_imm(1, X_LITS, ci * 16);
@@ -4186,12 +4198,12 @@ pub(crate) fn compile_op_array(
                     a.b_cond_local(COND_HI, slow);
                     a.bind_local(t2_ok);
                 }
-                // If either is Str (tag <= 0x0f), call helper_identical_ptrs
+                // Fast inline Str-vs-non-Str and Str-pointer-equality before helper_identical_ptrs
+                let check_str = a.new_local();
                 let call_hlp = a.new_local();
                 a.cmp_w_imm(0, 0x0F);
-                a.b_cond_local(COND_LO, call_hlp);
-                a.cmp_w_imm(0, 0x0F);
-                a.b_cond_local(COND_EQ, call_hlp);
+                a.b_cond_local(COND_LO, check_str);
+                a.b_cond_local(COND_EQ, check_str);
                 a.cmp_w_reg(0, 1);
                 a.b_cond_local(COND_NE, is_ne);
                 // Tags equal and non-string:
@@ -4215,6 +4227,17 @@ pub(crate) fn compile_op_array(
                 a.b_cond_local(COND_EQ, is_eq);
                 a.b_local(is_ne);
                 a.bind_local(not_long);
+                a.b_local(call_hlp);
+                // op1 is Str (tag <= 0x0f): if op2 is not Str -> is_ne; if same tag & ptr -> is_eq!
+                a.bind_local(check_str);
+                a.cmp_w_imm(1, 0x0F);
+                a.b_cond_local(COND_HI, is_ne);
+                a.cmp_w_reg(0, 1);
+                a.b_cond_local(COND_NE, call_hlp);
+                a.ldr_x(2, b1, o1 + 8);
+                a.ldr_x(3, b2, o2 + 8);
+                a.cmp_x_reg(2, 3);
+                a.b_cond_local(COND_EQ, is_eq);
                 a.bind_local(call_hlp);
                 a.add_imm(0, b1, o1 as u32);
                 a.add_imm(1, b2, o2 as u32);
@@ -5529,16 +5552,24 @@ pub(crate) fn compile_op_array(
                         let v = cc.value.borrow();
                         match &*v {
                             Zval::Undef => None,
-                            Zval::Null => Some((idx, Some(Zval::Null))),
-                            Zval::Bool(b) => Some((idx, Some(Zval::Bool(*b)))),
-                            Zval::Long(n) => Some((idx, Some(Zval::Long(*n)))),
-                            _ => Some((idx, None)),
+                            Zval::Null => Some((idx, Some(Zval::Null), None)),
+                            Zval::Bool(b) => Some((idx, Some(Zval::Bool(*b)), None)),
+                            Zval::Long(n) => Some((idx, Some(Zval::Long(*n)), None)),
+                            Zval::Str(_) if l.inline_rc_ok => {
+                                // Safety: `ClassEntry` outlives every execution of its methods (`frame.scope`
+                                // retains `Rc<ClassEntry>`) and evaluated class constants are immutable.
+                                let words = unsafe {
+                                    std::ptr::read((&*v as *const Zval) as *const [u64; 2])
+                                };
+                                Some((idx, None, Some(words)))
+                            }
+                            _ => Some((idx, None, None)),
                         }
                     } else {
                         None
                     }
                 });
-                if let Some((idx, scalar_opt)) = resolved {
+                if let Some((idx, scalar_opt, str_words_opt)) = resolved {
                     if let Some(scalar_val) = scalar_opt {
                         let slow = a.new_local();
                         let done = a.new_local();
@@ -5560,6 +5591,53 @@ pub(crate) fn compile_op_array(
                             }
                             _ => unreachable!(),
                         }
+                        a.b_local(done);
+                        a.bind_local(slow);
+                        a.mov_reg(0, X_CTX);
+                        a.mov_u64(1, ip as u64);
+                        a.mov_u64(2, sid as u64);
+                        a.mov_u64(3, idx as u64);
+                        a.call_helper(std::mem::offset_of!(HelperTable, fetch_class_const_idx));
+                        a.cmp_x_imm(0, 1);
+                        a.b_cond_local(COND_EQ, lbl_ret_done);
+                        a.cbnz_x_local(0, lbl_ret_deopt);
+                        a.bind_local(done);
+                        ip += 1;
+                        continue;
+                    }
+                    if let Some(words) = str_words_opt {
+                        let slow = a.new_local();
+                        let done = a.new_local();
+                        let dst_ok = a.new_local();
+                        let check_dst_rc = a.new_local();
+                        let dec_dst_rc = a.new_local();
+                        a.ldrb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
+                        a.sub_imm(5, 0, l.scalar_min as u32);
+                        a.cmp_w_imm(5, (l.scalar_max - l.scalar_min) as u32);
+                        a.b_cond_local(COND_HI, check_dst_rc);
+                        a.b_local(dst_ok);
+                        a.bind_local(check_dst_rc);
+                        a.cmp_w_imm(0, 0x0F);
+                        a.b_cond_local(COND_LO, dec_dst_rc);
+                        a.b_cond_local(COND_EQ, dec_dst_rc);
+                        a.cmp_w_imm(0, l.arr_tag as u32);
+                        a.b_cond_local(COND_EQ, dec_dst_rc);
+                        a.cmp_w_imm(0, l.obj_tag as u32);
+                        a.b_cond_local(COND_NE, slow);
+                        a.bind_local(dec_dst_rc);
+                        a.ldr_x(5, X_SLOTS, dst as usize * 16 + 8);
+                        a.ldr_x(6, 5, 0);
+                        a.cmp_x_imm(6, 1);
+                        a.b_cond_local(COND_EQ, slow);
+                        a.sub_imm(6, 6, 1);
+                        a.str_x(6, 5, 0);
+                        a.bind_local(dst_ok);
+                        a.mov_u64(0, words[0]);
+                        a.mov_u64(1, words[1]);
+                        a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                        a.ldr_x(2, 1, 0);
+                        a.add_imm(2, 2, 1);
+                        a.str_x(2, 1, 0);
                         a.b_local(done);
                         a.bind_local(slow);
                         a.mov_reg(0, X_CTX);
