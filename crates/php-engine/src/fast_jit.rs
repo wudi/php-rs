@@ -9543,10 +9543,14 @@ fn emit_clear_tmp(a: &mut Asm, l: &Layout, ti: u32) {
     a.b_local(done);
     a.bind_local(need_drop);
     if l.inline_rc_ok {
-        // Inline fast drop for shared Zval::Str (tag <= 0x0f, strong > 1):
-        // strings never have destructors or GC cycles.
+        // Inline fast drop for shared Zval::Str (tag <= 0x0f) and Zval::Arr
+        // (strong > 1): neither has destructors or GC root hooks on Drop.
+        let do_rc_dec = a.new_local();
         a.cmp_w_imm(0, 0x0F);
-        a.b_cond_local(COND_HI, slow_drop);
+        a.b_cond_local(COND_LS, do_rc_dec);
+        a.cmp_w_imm(0, l.arr_tag as u32);
+        a.b_cond_local(COND_NE, slow_drop);
+        a.bind_local(do_rc_dec);
         a.ldr_x(1, X_SLOTS, off + 8);
         a.ldr_x(2, 1, 0);
         a.cmp_x_imm(2, 1);
@@ -9581,8 +9585,12 @@ fn emit_clean_fast_slots(a: &mut Asm, l: &Layout, num_slots: usize, used_mask: u
         a.b_local(next);
         a.bind_local(need_drop);
         if l.inline_rc_ok {
+            let do_rc_dec = a.new_local();
             a.cmp_w_imm(0, 0x0F);
-            a.b_cond_local(COND_HI, slow_drop);
+            a.b_cond_local(COND_LS, do_rc_dec);
+            a.cmp_w_imm(0, l.arr_tag as u32);
+            a.b_cond_local(COND_NE, slow_drop);
+            a.bind_local(do_rc_dec);
             a.ldr_x(1, X_SLOTS, off + 8);
             a.ldr_x(2, 1, 0);
             a.cmp_x_imm(2, 1);

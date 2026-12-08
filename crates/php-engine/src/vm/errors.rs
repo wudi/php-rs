@@ -741,7 +741,9 @@ impl Vm<'_> {
     ) -> ZArray {
         #[cfg(not(target_os = "wasi"))]
         let lens = crate::builtins::fiber::splice_frames(self);
+        let gen_spliced = self.splice_parked_gen_parents();
         let out = self.debug_backtrace_inner(skip, provide_object, ignore_args);
+        self.restore_parked_gen_parents(gen_spliced);
         #[cfg(not(target_os = "wasi"))]
         crate::builtins::fiber::unsplice_frames(self, lens);
         out
@@ -783,10 +785,8 @@ impl Vm<'_> {
                 out.push(Zval::arr(frame));
             }
         }
-        let spliced = self.splice_parked_gen_parents();
         let n = self.frames.len();
         if n == 0 {
-            self.restore_parked_gen_parents(spliced);
             return out;
         }
         let mut idx = n - 1;
@@ -998,7 +998,6 @@ impl Vm<'_> {
             }
             idx -= 1;
         }
-        self.restore_parked_gen_parents(spliced);
         out
     }
 
