@@ -75,6 +75,14 @@ pub(crate) struct Layout {
     pub(crate) ce_id_off: usize,
     // Property cache blocked flags mask
     pub(crate) prop_blocked_flags: u32,
+    // Packed ZArray fast-read offsets (verified in probe_layout)
+    pub(crate) packed_arr_ok: bool,
+    pub(crate) arr_shared_off: usize,
+    pub(crate) arr_borrow_off: usize,
+    pub(crate) arr_flags_off: usize,
+    pub(crate) arr_disc_off: usize,
+    pub(crate) arr_packed_ptr_off: usize,
+    pub(crate) arr_packed_len_off: usize,
     pub(crate) valid: bool,
 }
 
@@ -114,6 +122,13 @@ fn probe_layout() -> Layout {
         zobj_props_borrow_off: 0,
         ce_id_off: 0,
         prop_blocked_flags: crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS,
+        packed_arr_ok: false,
+        arr_shared_off: 0,
+        arr_borrow_off: 0,
+        arr_flags_off: 0,
+        arr_disc_off: 0,
+        arr_packed_ptr_off: 0,
+        arr_packed_len_off: 0,
         valid: false,
     };
 
@@ -320,6 +335,95 @@ fn probe_layout() -> Layout {
         // s1 + s2 + zv_s = 3; a1 + a2 + zv_a = 3; dummy_obj + zobj_val = 2
         if bs[to] <= 0x0F && s_strong == 3 && a_strong == 3 && o_strong == 2 {
             l.inline_rc_ok = true;
+        }
+    }
+
+    // Probe packed ZArray layout for zero-FFI FetchDimR.
+    if l.inline_rc_ok && l.obj_ptr_off == 8 {
+        let a_packed = crate::array::ArrayHandle::new(crate::array::ZArray::from_list(vec![
+            Zval::Long(0x1111_2222_3333_4444_i64),
+            Zval::Long(0x5555_6666_7777_8888_i64),
+        ]));
+        let a_empty = crate::array::ArrayHandle::new(crate::array::ZArray::new());
+        let a_hash = crate::array::ArrayHandle::new(crate::array::ZArray::from_entries(vec![(
+            crate::array::Key::Str(ZStr::from("k")),
+            Zval::Long(1),
+        )]));
+        let zv_ap = Zval::Arr(a_packed.clone());
+        let b_ap = zval_bytes(&zv_ap);
+        let ap_rc = usize::from_ne_bytes(b_ap[8..16].try_into().unwrap());
+        let ap_ptr = crate::array::ArrayHandle::as_ptr(&a_packed) as usize;
+        if ap_rc + l.rc_box_bias == ap_ptr
+            && let Some(info) = a_packed.probe_packed_info()
+        {
+            let shared_off = info.shared_off;
+            let inline_base = info.inline_base;
+            let inline_size = info.inline_size;
+            let flags_off = info.flags_off;
+            let data_off = info.data_off;
+            let data_size = info.data_size;
+            let slots_ptr = info.slots_ptr;
+            let slots_len = info.slots_len;
+            let p_base = ap_ptr as *const u8;
+            let e_base = crate::array::ArrayHandle::as_ptr(&a_empty) as *const u8;
+            let h_base = crate::array::ArrayHandle::as_ptr(&a_hash) as *const u8;
+
+            // Find RefCell borrow word inside inline RefCell<ArrayBody>.
+            let mut found_borrow = None;
+            let mut off = inline_base;
+            while off + 8 <= inline_base + inline_size {
+                if off < data_off || off >= data_off + data_size {
+                    let before = unsafe { ptr::read(p_base.add(off) as *const usize) };
+                    if before == 0 {
+                        let during = a_packed.with_inline_borrow(|| unsafe {
+                            ptr::read(p_base.add(off) as *const isize)
+                        });
+                        if during == 1 {
+                            found_borrow = Some(off);
+                            break;
+                        }
+                    }
+                }
+                off += 8;
+            }
+
+            // Find ptr, len, and Packed/Hash discriminant word inside ArrayData.
+            let mut found_ptr = None;
+            let mut found_len = None;
+            let mut found_disc = None;
+            let mut doff = data_off;
+            while doff + 8 <= data_off + data_size {
+                let pv = unsafe { ptr::read(p_base.add(doff) as *const usize) };
+                let ev = unsafe { ptr::read(e_base.add(doff) as *const usize) };
+                let hv = unsafe { ptr::read(h_base.add(doff) as *const usize) };
+                if pv == slots_ptr {
+                    found_ptr = Some(doff);
+                } else if pv == slots_len && ev == 0 {
+                    found_len = Some(doff);
+                } else if pv == 0 && ev == 0 && hv != 0 && found_disc.is_none() {
+                    found_disc = Some(doff);
+                }
+                doff += 8;
+            }
+
+            // Verify ArraySlot<Zval> inline representation matches raw Zval bytes,
+            // and shared OnceCell starts at 0.
+            let shared_zero = unsafe { ptr::read(p_base.add(shared_off) as *const usize) == 0 };
+            let slot0_bytes: [u8; 16] = unsafe { ptr::read(slots_ptr as *const [u8; 16]) };
+            let expected0 = zval_bytes(&Zval::Long(0x1111_2222_3333_4444_i64));
+            if shared_zero
+                && slot0_bytes == expected0
+                && let (Some(bo), Some(po), Some(lo), Some(disc)) =
+                    (found_borrow, found_ptr, found_len, found_disc)
+            {
+                l.arr_shared_off = shared_off;
+                l.arr_borrow_off = bo;
+                l.arr_flags_off = flags_off;
+                l.arr_disc_off = disc;
+                l.arr_packed_ptr_off = po;
+                l.arr_packed_len_off = lo;
+                l.packed_arr_ok = true;
+            }
         }
     }
 
@@ -2819,6 +2923,7 @@ enum FixupKind {
 const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
 const COND_HS: u32 = 0x2; // unsigned >=
+const COND_LS: u32 = 0x9; // unsigned <=
 const COND_LO: u32 = 0x3; // unsigned <
 const COND_VS: u32 = 0x6; // signed overflow
 const COND_HI: u32 = 0x8; // unsigned >
@@ -4893,6 +4998,102 @@ pub(crate) fn compile_op_array(
             }
 
             Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::IssetIsEmptyDimObj => {
+                // Inline ARM64 fast path for packed ZArray reads: `$arr[$i]` with zero FFI!
+                let mut done_inline = None;
+                if op.code == Opcode::FetchDimR
+                    && l.packed_arr_ok
+                    && l.inline_rc_ok
+                    && let Operand::Cv(arr_cv) = op.op1
+                    && let Operand::Tmp(dst) = op.result
+                {
+                    let const_idx = match op.op2 {
+                        Operand::Const(ci) => match oa.literals[ci as usize] {
+                            Zval::Long(k) if k >= 0 => Some(k as u64),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let cv_idx = match op.op2 {
+                        Operand::Cv(si) => Some(si),
+                        _ => None,
+                    };
+                    if const_idx.is_some() || cv_idx.is_some() {
+                        let slow = a.new_local();
+                        let done = a.new_local();
+                        // Guard 1: destination Tmp must be scalar (no Drop on overwrite).
+                        emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                        // Guard 2: op1 is Zval::Arr.
+                        a.ldrb(0, X_SLOTS, arr_cv as usize * 16 + l.tag_off);
+                        a.cmp_w_imm(0, l.arr_tag as u32);
+                        a.b_cond_local(COND_NE, slow);
+                        // Guard 3: load index into x3.
+                        if let Some(k) = const_idx {
+                            a.mov_u64(3, k);
+                        } else if let Some(idx_cv) = cv_idx {
+                            a.ldrb(0, X_SLOTS, idx_cv as usize * 16 + l.tag_off);
+                            a.cmp_w_imm(0, l.long_tag as u32);
+                            a.b_cond_local(COND_NE, slow);
+                            a.ldr_x(3, X_SLOTS, idx_cv as usize * 16 + l.long_off);
+                        }
+                        // x2 = *const ZArray (rc_ptr + rc_box_bias)
+                        a.ldr_x(2, X_SLOTS, arr_cv as usize * 16 + 8);
+                        if l.rc_box_bias != 0 {
+                            a.add_imm(2, 2, l.rc_box_bias as u32);
+                        }
+                        // Guard 4: inline (shared == 0), unborrowed (borrow >= 0), !hash_reset, Packed (disc == 0).
+                        a.ldr_x(4, 2, l.arr_shared_off);
+                        a.cbnz_x_local(4, slow);
+                        a.ldr_x(4, 2, l.arr_borrow_off);
+                        // tbnz x4, #63, slow (negative borrow = mutably borrowed)
+                        a.cmp_x_imm(4, 0);
+                        a.b_cond_local(COND_LT, slow);
+                        a.ldrb(4, 2, l.arr_flags_off);
+                        // TST W4, #1 (bit 0 = hash_reset)
+                        a.emit(0x7200_001F | (4 << 5));
+                        a.b_cond_local(COND_NE, slow);
+                        a.ldr_x(4, 2, l.arr_disc_off);
+                        a.cbnz_x_local(4, slow);
+                        // Guard 5: unsigned bounds check (rejects negative and >= len).
+                        a.ldr_x(4, 2, l.arr_packed_len_off);
+                        a.cmp_x_reg(3, 4);
+                        a.b_cond_local(COND_HS, slow);
+                        // x5 = packed_ptr + (idx << 4)
+                        a.ldr_x(5, 2, l.arr_packed_ptr_off);
+                        // ADD x5, x5, x3, LSL #4
+                        a.emit(0x8B00_0000 | (4 << 10) | (3 << 16) | (5 << 5) | 5);
+                        // Inspect element tag byte.
+                        a.ldrb(0, 5, l.tag_off);
+                        a.cmp_w_imm(0, l.undef_tag as u32);
+                        a.b_cond_local(COND_EQ, slow);
+                        // Scalar check: (tag - scalar_min) <= (scalar_max - scalar_min)
+                        let non_scalar = a.new_local();
+                        a.sub_imm(1, 0, l.scalar_min as u32);
+                        a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
+                        a.b_cond_local(COND_HI, non_scalar);
+                        a.ldp_x(0, 1, 5, 0);
+                        a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                        a.b_local(done);
+                        // Non-scalar: allow inline Rc bump for Str (<= 0x0F), Arr, Obj;
+                        // bail on Hole, Read, Vacant, Ref, Resource!
+                        a.bind_local(non_scalar);
+                        let do_rc = a.new_local();
+                        a.cmp_w_imm(0, 0x0F);
+                        a.b_cond_local(COND_LS, do_rc);
+                        a.cmp_w_imm(0, l.arr_tag as u32);
+                        a.b_cond_local(COND_EQ, do_rc);
+                        a.cmp_w_imm(0, l.obj_tag as u32);
+                        a.b_cond_local(COND_NE, slow);
+                        a.bind_local(do_rc);
+                        a.ldp_x(0, 1, 5, 0);
+                        a.ldr_x(4, 1, 0);
+                        a.add_imm(4, 4, 1);
+                        a.str_x(4, 1, 0);
+                        a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                        a.b_local(done);
+                        a.bind_local(slow);
+                        done_inline = Some(done);
+                    }
+                }
                 a.str_x(
                     X_TIMEOUT,
                     X_CTX,
@@ -4917,6 +5118,9 @@ pub(crate) fn compile_op_array(
                     a.b_cond_local(COND_EQ, next_ok);
                     a.b_local(lbl_dispatch_ip);
                     a.bind_local(next_ok);
+                }
+                if let Some(done) = done_inline {
+                    a.bind_local(done);
                 }
                 ip += 1;
                 continue;

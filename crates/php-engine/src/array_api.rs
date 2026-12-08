@@ -11,6 +11,18 @@ use super::{ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, Curs
 use crate::array_storage::SlotRead;
 use crate::zval::{ZStr, Zval};
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) struct PackedArrayProbeInfo {
+    pub(crate) shared_off: usize,
+    pub(crate) inline_base: usize,
+    pub(crate) inline_size: usize,
+    pub(crate) flags_off: usize,
+    pub(crate) data_off: usize,
+    pub(crate) data_size: usize,
+    pub(crate) slots_ptr: usize,
+    pub(crate) slots_len: usize,
+}
+
 pub struct ZArray {
     pub(super) body: ArrayStorage,
 }
@@ -1070,6 +1082,37 @@ impl ZArray {
         let old = std::mem::replace(&mut *self.body.borrow_mut(), ArrayBody::new());
         drop(old);
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) fn probe_packed_info(&self) -> Option<PackedArrayProbeInfo> {
+        let base = std::ptr::from_ref(self) as usize;
+        let shared_off = std::ptr::from_ref(&self.body.shared) as usize - base;
+        let inline_base = std::ptr::from_ref(&self.body.inline) as usize - base;
+        let inline_size = size_of_val(&self.body.inline);
+        let body = self.body.inline.borrow();
+        let super::ArrayData::Packed(slots) = &body.data else {
+            return None;
+        };
+        let flags_off = std::ptr::from_ref(&body.storage_flags) as usize - base;
+        let data_off = std::ptr::from_ref(&body.data) as usize - base;
+        let data_size = size_of_val(&body.data);
+        Some(PackedArrayProbeInfo {
+            shared_off,
+            inline_base,
+            inline_size,
+            flags_off,
+            data_off,
+            data_size,
+            slots_ptr: slots.as_ptr() as usize,
+            slots_len: slots.len(),
+        })
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) fn with_inline_borrow<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _g = self.body.inline.borrow();
+        f()
+    }
+
     pub fn set_hash_reset(&self, on: bool) {
         self.body.borrow().set_hash_reset(on);
     }

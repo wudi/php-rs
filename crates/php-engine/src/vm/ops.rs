@@ -1212,9 +1212,13 @@ impl Vm<'_> {
     }
 
     /// `zend_compare`.
+    #[inline]
     pub fn compare(&mut self, a: &Zval, b: &Zval) -> i32 {
-        // ZEND_COMPARE_OBJECTS triggers lazy initialization
-        // (zend_std_get_properties_ex); do it before either side is compared
+        // ZEND_COMPARE_OBJECTS only initializes when both sides can be objects;
+        // skip all cloning on the dominant non-object path.
+        if !matches!(a, Zval::Obj(_) | Zval::Ref(_)) || !matches!(b, Zval::Obj(_) | Zval::Ref(_)) {
+            return self.compare_inner(a, b);
+        }
         let a = self.deferred_lazy_value(a, b);
         let b = self.deferred_lazy_value(b, &a);
         self.compare_inner(&a, &b)

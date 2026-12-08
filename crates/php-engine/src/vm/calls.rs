@@ -2977,14 +2977,14 @@ impl Vm<'_> {
             s
         };
         let unused = op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        let mut f = Frame::with_slots_and_scope(call.func.clone(), Some(oa), slots, scope);
+        let mut f = Frame::with_slots_and_scope(call.func, Some(oa), slots, scope);
         if let Some(extra) = extra_args {
             f.args = extra;
         }
         f.num_args = n as u32;
-        f.this = call.this.take();
+        f.this = call.this;
         f.called_scope = called_scope.or_else(|| f.scope.clone());
-        if let Some(c) = call.closure.take() {
+        if let Some(c) = call.closure {
             self.setup_closure_frame(&mut f, c);
         }
         if call.is_ctor {
