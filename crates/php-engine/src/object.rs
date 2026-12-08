@@ -78,6 +78,8 @@ pub mod oflags {
     pub const HAD_LAZY: u32 = 1 << 14;
     /// Sticky bit: a `WeakZObj` handle was created for this object (WeakRef/WeakMap/GC).
     pub const HAS_WEAK: u32 = 1 << 15;
+    /// Sticky bit: at least one declared property slot has `SLOT_UNSET` set.
+    pub const HAS_UNSET_PROP: u32 = 1 << 16;
 }
 
 /// Slot flag: readonly property initialized at least once.

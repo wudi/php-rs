@@ -8560,34 +8560,40 @@ fn emit_inline_assign_obj(
             return;
         }
     }
-    // 2. Check ce.id, blocked flags, and props RefCell borrow == 0
+    // 2. Check ce.id, blocked flags (including HAS_UNSET_PROP so Undef is safe to overwrite),
+    //    and props RefCell borrow == 0
     a.ldr_x(3, 2, l.zobj_ce_off);
     a.ldr_w(4, 3, l.ce_id_off);
     a.cmp_w_imm(4, expected_ce_id);
     a.b_cond_local(COND_NE, slow);
     a.ldr_w(4, 2, l.zobj_flags_off);
-    a.mov_u64(5, l.prop_blocked_flags as u64);
+    a.mov_u64(
+        5,
+        (l.prop_blocked_flags | crate::object::oflags::HAS_UNSET_PROP) as u64,
+    );
     a.tst_w_reg(4, 5);
     a.b_cond_local(COND_NE, slow);
     a.ldr_x(4, 2, l.zobj_props_borrow_off);
     a.cbnz_x_local(4, slow);
-    // 3. Load &props[prop_slot] into x3; allow existing defined scalar OR shared Zval::Str (strong > 1).
-    //    (Both guarantee slot_flags[prop_slot] == 0 and overwriting cannot invoke PHP destructors!)
+    // 3. Load &props[prop_slot] into x3; allow existing scalar (including Undef in constructors
+    //    since HAS_UNSET_PROP == 0 and READONLY == 0!) OR shared Zval::Str/Arr (strong > 1).
     a.ldr_x(3, 2, l.zobj_props_ptr_off);
     let prop_off = prop_slot as usize * 16;
     a.ldrb(4, 3, prop_off + l.tag_off);
-    a.cmp_w_imm(4, l.undef_tag as u32);
-    a.b_cond_local(COND_EQ, slow);
     let old_ok = a.new_local();
-    let check_old_str = a.new_local();
+    let check_old_rc = a.new_local();
     a.sub_imm(5, 4, l.scalar_min as u32);
     a.cmp_w_imm(5, (l.scalar_max - l.scalar_min) as u32);
-    a.b_cond_local(COND_HI, check_old_str);
+    a.b_cond_local(COND_HI, check_old_rc);
     a.b_local(old_ok);
-    a.bind_local(check_old_str);
+    a.bind_local(check_old_rc);
     if l.inline_rc_ok {
+        let old_is_rc = a.new_local();
         a.cmp_w_imm(4, 0x0F);
-        a.b_cond_local(COND_HI, slow);
+        a.b_cond_local(COND_LS, old_is_rc);
+        a.cmp_w_imm(4, l.arr_tag as u32);
+        a.b_cond_local(COND_NE, slow);
+        a.bind_local(old_is_rc);
         a.ldr_x(5, 3, prop_off + 8);
         a.ldr_x(6, 5, 0);
         a.cmp_x_imm(6, 1);
@@ -8631,14 +8637,18 @@ fn emit_inline_assign_obj(
         }
         a.bind_local(type_ok);
     }
-    // 4b. If old property value was a shared Zval::Str (strong > 1), release its ref inline!
+    // 4b. If old property value was a shared Zval::Str/Arr (strong > 1), release its ref inline!
     if l.inline_rc_ok {
-        let old_not_str = a.new_local();
+        let old_not_rc = a.new_local();
+        let old_dec = a.new_local();
         a.cmp_w_imm(4, 0x0F);
-        a.b_cond_local(COND_HI, old_not_str);
+        a.b_cond_local(COND_LS, old_dec);
+        a.cmp_w_imm(4, l.arr_tag as u32);
+        a.b_cond_local(COND_NE, old_not_rc);
+        a.bind_local(old_dec);
         a.sub_imm(6, 6, 1);
         a.str_x(6, 5, 0);
-        a.bind_local(old_not_str);
+        a.bind_local(old_not_rc);
     }
     // 5. Write RHS into props[prop_slot]!
     match rhs_op {

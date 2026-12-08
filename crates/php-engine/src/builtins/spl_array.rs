@@ -271,6 +271,7 @@ fn obj_unset(obj: &ZObj, key: &Key) {
     if let Some(i) = obj_slot(obj, key) {
         let old = std::mem::take(&mut obj.props.borrow_mut()[i]);
         obj.slot_flags.borrow_mut()[i] |= crate::object::SLOT_UNSET;
+        obj.set_flag(crate::object::oflags::HAS_UNSET_PROP);
         // spl_array_unset_dimension_ex clears the indirect slot and marks the
         // rebuilt table empty before the value's destructor runs
         if !old.is_undef() && obj.flags() & crate::object::oflags::PROPS_REBUILT != 0 {

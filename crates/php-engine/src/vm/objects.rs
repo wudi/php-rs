@@ -2655,6 +2655,7 @@ impl Vm<'_> {
                         .retain(|s| !PropInfoRef::ptr_eq(s, &info));
                 }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
+                o.set_flag(crate::object::oflags::HAS_UNSET_PROP);
                 let defined = !old.is_undef();
                 // the slot is already undef, but HASH_FLAG_HAS_EMPTY_IND is
                 // stored only after zval_ptr_dtor. Destructors of the value
@@ -3397,6 +3398,9 @@ impl Vm<'_> {
         if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
             let n = ZObj::new_owned(ce.clone(), o.props.borrow().copy_values(), e);
             n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
+            if o.flags() & crate::object::oflags::HAS_UNSET_PROP != 0 {
+                n.set_flag(crate::object::oflags::HAS_UNSET_PROP);
+            }
             *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
             return Some(n);
         }

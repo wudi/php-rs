@@ -5,8 +5,10 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::{Bound, RangeBounds};
-use std::rc::{Rc, Weak};
+#[cfg(test)]
+use std::rc::Rc;
 
+use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{Ty, ZStr, Zval};
 
@@ -27,13 +29,13 @@ struct Storage {
 /// distinguish executions without retaining any argument values after return.
 /// Weak keeps the allocation address reserved until the identity is dropped.
 #[derive(Clone)]
-pub(crate) struct ArgumentsIdentity(Weak<Storage>);
+pub(crate) struct ArgumentsIdentity(KernelWeak<Storage>);
 
 impl ArgumentsIdentity {
     pub(crate) fn matches(&self, args: &Arguments) -> bool {
         args.storage
             .as_ref()
-            .is_some_and(|storage| std::ptr::eq(self.0.as_ptr(), Rc::as_ptr(storage)))
+            .is_some_and(|storage| std::ptr::eq(self.0.as_ptr(), KernelRc::as_ptr(storage)))
     }
 }
 
@@ -43,7 +45,7 @@ impl ArgumentsIdentity {
 /// sharing is explicit through share(); range views share their existing slots.
 /// Neither reads nor replacements retain a RefCell guard across PHP callbacks.
 pub struct Arguments {
-    storage: Option<Rc<Storage>>,
+    storage: Option<KernelRc<Storage>>,
     start: usize,
     end: usize,
 }
@@ -91,7 +93,7 @@ impl From<ArgumentValues> for Arguments {
             .map(|value| ValueSlot::new(std::mem::take(value)))
             .collect();
         Self {
-            storage: Some(Rc::new(Storage {
+            storage: Some(KernelRc::new(Storage {
                 values: RefCell::new(slots),
                 backing: RefCell::new(values),
             })),
@@ -138,8 +140,8 @@ impl Arguments {
             return;
         }
         if let Some(storage) = &self.storage
-            && Rc::strong_count(storage) == 1
-            && Rc::weak_count(storage) == 0
+            && KernelRc::strong_count(storage) == 1
+            && KernelRc::weak_count(storage) == 0
         {
             let _metadata = crate::mem::pause();
             let mut slots = storage.values.borrow_mut();
@@ -159,8 +161,8 @@ impl Arguments {
     /// can be recycled with zero heap deallocation.
     pub(crate) fn clear_for_pool(&mut self) -> bool {
         if let Some(storage) = &self.storage
-            && Rc::strong_count(storage) == 1
-            && Rc::weak_count(storage) == 0
+            && KernelRc::strong_count(storage) == 1
+            && KernelRc::weak_count(storage) == 0
             && storage.values.borrow().capacity() > 0
         {
             storage.values.borrow_mut().clear();
@@ -311,11 +313,11 @@ impl Arguments {
     pub(crate) fn identity(&self) -> usize {
         self.storage
             .as_ref()
-            .map_or(0, |storage| Rc::as_ptr(storage) as usize)
+            .map_or(0, |storage| KernelRc::as_ptr(storage) as usize)
     }
 
     pub(crate) fn identity_token(&mut self) -> ArgumentsIdentity {
-        ArgumentsIdentity(Rc::downgrade(self.ensure_storage()))
+        ArgumentsIdentity(KernelRc::downgrade(self.ensure_storage()))
     }
 
     pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
@@ -402,7 +404,7 @@ impl Arguments {
         let Some(storage) = self.storage else {
             return ArgumentValues::default();
         };
-        match Rc::try_unwrap(storage) {
+        match KernelRc::try_unwrap(storage) {
             Ok(storage) => {
                 let mut backing = storage.backing.into_inner();
                 for (slot, value) in backing.iter_mut().zip(storage.values.into_inner()) {
@@ -425,10 +427,10 @@ impl Arguments {
             .map_or(0, |storage| storage.backing.borrow().capacity())
     }
 
-    fn ensure_storage(&mut self) -> &Rc<Storage> {
+    fn ensure_storage(&mut self) -> &KernelRc<Storage> {
         self.storage.get_or_insert_with(|| {
             let _metadata = crate::mem::pause();
-            Rc::new(Storage {
+            KernelRc::new(Storage {
                 values: RefCell::new(Vec::new()),
                 backing: RefCell::new(ArgumentValues::default()),
             })
