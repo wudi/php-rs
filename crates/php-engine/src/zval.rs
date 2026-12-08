@@ -130,6 +130,11 @@ impl ZStr {
         self.0.set_cached_hash(hash);
         hash
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    pub(crate) fn raw_header_ptr(&self) -> usize {
+        self.0.raw_header_ptr()
+    }
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, suffix: &[u8]) {
         self.0.extend_from_slice(suffix);

@@ -560,14 +560,22 @@ impl Vm<'_> {
 
     /// Generator::next().
     pub fn gen_next(&mut self, o: &ZObj) {
-        let st = Self::gen_state(o);
-        if st == GenState::Created {
+        let needs_init = with_gen(o, |g| {
+            if g.state == GenState::Created {
+                true
+            } else {
+                g.advanced = true;
+                false
+            }
+        })
+        .unwrap_or(false);
+        if needs_init {
             self.gen_resume(o, None, None);
             if self.exception.is_some() {
                 return;
             }
+            with_gen(o, |g| g.advanced = true);
         }
-        with_gen(o, |g| g.advanced = true);
         self.gen_resume(o, None, None);
     }
 
@@ -607,13 +615,16 @@ impl Vm<'_> {
         if self.exception.is_some() {
             return;
         }
-        if self.in_forced_close(fi) {
+        let Some(g) = Self::frame_gen(&self.frames[fi]) else {
+            self.frames.pop();
+            return;
+        };
+        let forced = with_gen(&g, |gd| gd.forced_close).unwrap_or(false);
+        if forced {
             self.plain_error("Cannot yield from finally in a force-closed generator");
             return;
         }
-        let f = self.frames.pop().unwrap();
-        let Some(g) = Self::frame_gen(&f) else { return };
-        let mut f = f;
+        let mut f = self.frames.pop().unwrap();
         f.flags &= !fflags::NESTED;
         // the yield expression evaluates to null unless a value is sent
         if let Operand::Tmp(i) | Operand::Cv(i) = op.result {

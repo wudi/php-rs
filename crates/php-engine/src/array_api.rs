@@ -23,6 +23,17 @@ pub(crate) struct PackedArrayProbeInfo {
     pub(crate) slots_len: usize,
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) struct HashArrayProbeInfo {
+    pub(crate) has_dup_off: usize,
+    pub(crate) buckets_ptr: usize,
+    pub(crate) slots_ptr: usize,
+    pub(crate) slots_len: u32,
+    pub(crate) bucket_size: usize,
+    pub(crate) bucket_key_off: usize,
+    pub(crate) bucket_val_off: usize,
+}
+
 pub struct ZArray {
     pub(super) body: ArrayStorage,
 }
@@ -1104,6 +1115,27 @@ impl ZArray {
             data_size,
             slots_ptr: slots.as_ptr() as usize,
             slots_len: slots.len(),
+        })
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) fn probe_hash_info(&self) -> Option<HashArrayProbeInfo> {
+        let base = std::ptr::from_ref(self) as usize;
+        let body = self.body.inline.borrow();
+        let super::ArrayData::Hash(buckets, ix) = &body.data else {
+            return None;
+        };
+        let b0 = buckets.first()?;
+        let b_base = std::ptr::from_ref(b0) as usize;
+        let (slots_ptr, slots_len) = ix.slots_ptr_and_len();
+        Some(HashArrayProbeInfo {
+            has_dup_off: std::ptr::from_ref(&body.has_duplicate_keys) as usize - base,
+            buckets_ptr: buckets.as_ptr() as usize,
+            slots_ptr,
+            slots_len,
+            bucket_size: size_of::<super::Bucket>(),
+            bucket_key_off: std::ptr::from_ref(&b0.key) as usize - b_base,
+            bucket_val_off: std::ptr::from_ref(&b0.val) as usize - b_base,
         })
     }
 

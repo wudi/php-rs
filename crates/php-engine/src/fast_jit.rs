@@ -83,6 +83,14 @@ pub(crate) struct Layout {
     pub(crate) arr_disc_off: usize,
     pub(crate) arr_packed_ptr_off: usize,
     pub(crate) arr_packed_len_off: usize,
+    // Associative (Hash) ZArray fast-read offsets (verified in probe_layout)
+    pub(crate) hash_arr_ok: bool,
+    pub(crate) arr_has_dup_off: usize,
+    pub(crate) arr_hash_buckets_ptr_off: usize,
+    pub(crate) arr_hash_slots_ptr_off: usize,
+    pub(crate) arr_hash_slots_len_off: usize,
+    pub(crate) arr_bucket_key_off: usize,
+    pub(crate) arr_bucket_val_off: usize,
     pub(crate) valid: bool,
 }
 
@@ -129,6 +137,13 @@ fn probe_layout() -> Layout {
         arr_disc_off: 0,
         arr_packed_ptr_off: 0,
         arr_packed_len_off: 0,
+        hash_arr_ok: false,
+        arr_has_dup_off: 0,
+        arr_hash_buckets_ptr_off: 0,
+        arr_hash_slots_ptr_off: 0,
+        arr_hash_slots_len_off: 0,
+        arr_bucket_key_off: 0,
+        arr_bucket_val_off: 0,
         valid: false,
     };
 
@@ -345,10 +360,21 @@ fn probe_layout() -> Layout {
             Zval::Long(0x5555_6666_7777_8888_i64),
         ]));
         let a_empty = crate::array::ArrayHandle::new(crate::array::ZArray::new());
+        let probe_key = ZStr::from("alpha");
         let a_hash = crate::array::ArrayHandle::new(crate::array::ZArray::from_entries(vec![(
-            crate::array::Key::Str(ZStr::from("k")),
-            Zval::Long(1),
+            crate::array::Key::Str(probe_key.clone()),
+            Zval::Long(0x1111_2222_3333_4444_i64),
         )]));
+        let a_hash2 = crate::array::ArrayHandle::new(crate::array::ZArray::from_entries(
+            (0..10)
+                .map(|i| {
+                    (
+                        crate::array::Key::Str(ZStr::from(format!("k{i}"))),
+                        Zval::Long(i),
+                    )
+                })
+                .collect(),
+        ));
         let zv_ap = Zval::Arr(a_packed.clone());
         let b_ap = zval_bytes(&zv_ap);
         let ap_rc = usize::from_ne_bytes(b_ap[8..16].try_into().unwrap());
@@ -423,6 +449,62 @@ fn probe_layout() -> Layout {
                 l.arr_packed_ptr_off = po;
                 l.arr_packed_len_off = lo;
                 l.packed_arr_ok = true;
+
+                // Probe associative (Hash) ZArray layout for zero-FFI string-keyed reads.
+                if let (Some(hinfo), Some(hinfo2)) =
+                    (a_hash.probe_hash_info(), a_hash2.probe_hash_info())
+                    && hinfo.bucket_size == 32
+                    && hinfo.slots_len != hinfo2.slots_len
+                {
+                    let h2_base = crate::array::ArrayHandle::as_ptr(&a_hash2) as *const u8;
+                    let mut found_bptr = None;
+                    let mut found_sptr = None;
+                    let mut found_slen = None;
+                    let mut doff = data_off;
+                    while doff + 8 <= data_off + data_size {
+                        let hv = unsafe { ptr::read(h_base.add(doff) as *const usize) };
+                        if hv == hinfo.buckets_ptr {
+                            found_bptr = Some(doff);
+                        } else if hv == hinfo.slots_ptr {
+                            found_sptr = Some(doff);
+                        }
+                        doff += 8;
+                    }
+                    let mut doff4 = data_off;
+                    while doff4 + 4 <= data_off + data_size {
+                        let in_bptr = found_bptr.is_some_and(|b| doff4 >= b && doff4 < b + 8);
+                        let in_sptr = found_sptr.is_some_and(|s| doff4 >= s && doff4 < s + 8);
+                        if !in_bptr && !in_sptr {
+                            let v1 = unsafe { ptr::read(h_base.add(doff4) as *const u32) };
+                            let v2 = unsafe { ptr::read(h2_base.add(doff4) as *const u32) };
+                            if v1 == hinfo.slots_len && v2 == hinfo2.slots_len {
+                                found_slen = Some(doff4);
+                                break;
+                            }
+                        }
+                        doff4 += 4;
+                    }
+                    // Verify bucket key layout (tag <= 0x0F at +0, header ptr at +8) and val layout.
+                    let b0_ptr = hinfo.buckets_ptr as *const u8;
+                    let k_tag = unsafe { ptr::read(b0_ptr.add(hinfo.bucket_key_off)) };
+                    let k_hdr =
+                        unsafe { ptr::read(b0_ptr.add(hinfo.bucket_key_off + 8) as *const usize) };
+                    let v_bytes: [u8; 16] =
+                        unsafe { ptr::read(b0_ptr.add(hinfo.bucket_val_off) as *const [u8; 16]) };
+                    if k_tag <= 0x0F
+                        && k_hdr == probe_key.raw_header_ptr()
+                        && v_bytes == expected0
+                        && let (Some(bp), Some(sp), Some(sl)) = (found_bptr, found_sptr, found_slen)
+                    {
+                        l.arr_has_dup_off = hinfo.has_dup_off;
+                        l.arr_hash_buckets_ptr_off = bp;
+                        l.arr_hash_slots_ptr_off = sp;
+                        l.arr_hash_slots_len_off = sl;
+                        l.arr_bucket_key_off = hinfo.bucket_key_off;
+                        l.arr_bucket_val_off = hinfo.bucket_val_off;
+                        l.hash_arr_ok = true;
+                    }
+                }
             }
         }
     }
@@ -5371,12 +5453,37 @@ pub(crate) fn compile_op_array(
             }
 
             Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::IssetIsEmptyDimObj => {
-                // Inline ARM64 fast path for packed ZArray reads:
-                // - FetchDimR / FetchDimIs: `$arr[$i]` (FetchDimIs returns Null on OOB)
-                // - IssetIsEmptyDimObj (`isset`, ext == 0): returns Bool(true/false)
+                // Inline ARM64 fast path for ZArray reads (both Packed int-keyed and
+                // Hash string-keyed) + fused `if (isset($arr[$k]))` branch:
+                // - FetchDimR / FetchDimIs: `$arr[$k]` (FetchDimIs returns Null on miss)
+                // - IssetIsEmptyDimObj (`isset`, ext == 0 or FUSE_NEXT_BRANCH)
                 let is_fetch_r = op.code == Opcode::FetchDimR;
                 let is_fetch_is = op.code == Opcode::FetchDimIs;
-                let is_isset_dim = op.code == Opcode::IssetIsEmptyDimObj && op.ext == 0;
+                let is_isset_plain = op.code == Opcode::IssetIsEmptyDimObj && op.ext == 0;
+                let is_isset_fused = op.code == Opcode::IssetIsEmptyDimObj
+                    && op.ext == FUSE_NEXT_BRANCH
+                    && ip + 1 < nops
+                    && matches!(ops[ip + 1].code, Opcode::JmpZ | Opcode::JmpNz)
+                    && (ops[ip + 1].jmp as usize) > ip;
+                let is_isset_dim = is_isset_plain || is_isset_fused;
+                let isset_true_target = if is_isset_fused {
+                    if ops[ip + 1].code == Opcode::JmpNz {
+                        ops[ip + 1].jmp as usize
+                    } else {
+                        ip + 2
+                    }
+                } else {
+                    0
+                };
+                let isset_false_target = if is_isset_fused {
+                    if ops[ip + 1].code == Opcode::JmpZ {
+                        ops[ip + 1].jmp as usize
+                    } else {
+                        ip + 2
+                    }
+                } else {
+                    0
+                };
                 let mut done_inline = None;
                 if (is_fetch_r || is_fetch_is || is_isset_dim)
                     && l.packed_arr_ok
@@ -5391,34 +5498,53 @@ pub(crate) fn compile_op_array(
                         },
                         _ => None,
                     };
+                    let const_str_key: Option<(u32, u64, &[u8])> = if l.hash_arr_ok {
+                        match op.op2 {
+                            Operand::Const(ci) => match &oa.literals[ci as usize] {
+                                Zval::Str(s)
+                                    if crate::array::numeric_key(s.as_bytes()).is_none() =>
+                                {
+                                    Some((
+                                        s.array_hash() as u32,
+                                        s.raw_header_ptr() as u64,
+                                        s.as_bytes(),
+                                    ))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     let cv_idx = match op.op2 {
                         Operand::Cv(si) => Some(si),
                         _ => None,
                     };
-                    if const_idx.is_some() || cv_idx.is_some() {
+                    if const_idx.is_some() || const_str_key.is_some() || cv_idx.is_some() {
                         let slow = a.new_local();
                         let done = a.new_local();
-                        // Guard 1: destination Tmp must be scalar (no Drop on overwrite).
-                        emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                        let found_val = a.new_local();
+                        let oob_lbl = if is_fetch_is || is_isset_dim {
+                            a.new_local()
+                        } else {
+                            slow
+                        };
+                        // Guard 1: destination Tmp must be scalar (no Drop on overwrite),
+                        // unless fused isset skips writing `dst`.
+                        if !is_isset_fused {
+                            emit_check_slot_scalar(&mut a, l, dst, 0, slow);
+                        }
                         // Guard 2: op1 is Zval::Arr.
                         a.ldrb(0, X_SLOTS, arr_cv as usize * 16 + l.tag_off);
                         a.cmp_w_imm(0, l.arr_tag as u32);
                         a.b_cond_local(COND_NE, slow);
-                        // Guard 3: load index into x3.
-                        if let Some(k) = const_idx {
-                            a.mov_u64(3, k);
-                        } else if let Some(idx_cv) = cv_idx {
-                            a.ldrb(0, X_SLOTS, idx_cv as usize * 16 + l.tag_off);
-                            a.cmp_w_imm(0, l.long_tag as u32);
-                            a.b_cond_local(COND_NE, slow);
-                            a.ldr_x(3, X_SLOTS, idx_cv as usize * 16 + l.long_off);
-                        }
                         // x2 = *const ZArray (rc_ptr + rc_box_bias)
                         a.ldr_x(2, X_SLOTS, arr_cv as usize * 16 + 8);
                         if l.rc_box_bias != 0 {
                             a.add_imm(2, 2, l.rc_box_bias as u32);
                         }
-                        // Guard 4: inline (shared == 0), unborrowed (borrow >= 0), !hash_reset, Packed (disc == 0).
+                        // Guard 3: inline (shared == 0), unborrowed (borrow >= 0), !hash_reset.
                         a.ldr_x(4, 2, l.arr_shared_off);
                         a.cbnz_x_local(4, slow);
                         a.ldr_x(4, 2, l.arr_borrow_off);
@@ -5428,27 +5554,182 @@ pub(crate) fn compile_op_array(
                         // TST W4, #1 (bit 0 = hash_reset)
                         a.emit(0x7200_001F | (4 << 5));
                         a.b_cond_local(COND_NE, slow);
-                        a.ldr_x(4, 2, l.arr_disc_off);
-                        a.cbnz_x_local(4, slow);
-                        // Guard 5: unsigned bounds check (rejects negative and >= len).
-                        let oob_lbl = if is_fetch_is || is_isset_dim {
-                            a.new_local()
-                        } else {
-                            slow
+
+                        // Helper closure to emit the HashIndex probe once x6 = key_hdr_ptr,
+                        // w7 = hash32, and x2 = *const ZArray are loaded.
+                        let emit_hash_probe = |a: &mut Asm, const_bytes: Option<&[u8]>| {
+                            // Packed array (disc == 0) cannot hold a non-numeric string key.
+                            a.ldr_x(4, 2, l.arr_disc_off);
+                            a.cbz_x_local(4, oob_lbl);
+                            // Bail on duplicate keys (rare).
+                            a.ldrb(4, 2, l.arr_has_dup_off);
+                            a.cbnz_w_local(4, slow);
+                            // x8 = slots_ptr, w9 = slots_len - 1 (mask), w10 = hash32 & mask
+                            a.ldr_x(8, 2, l.arr_hash_slots_ptr_off);
+                            // LDR W9, [X2, #arr_hash_slots_len_off]
+                            a.emit(
+                                0xB940_0000
+                                    | (((l.arr_hash_slots_len_off as u32) / 4) << 10)
+                                    | (2 << 5)
+                                    | 9,
+                            );
+                            // SUB W9, W9, #1
+                            a.emit(0x5100_0400 | (9 << 5) | 9);
+                            // AND W10, W7, W9
+                            a.emit(0x0A00_0000 | (9 << 16) | (7 << 5) | 10);
+                            // Max 4 linear probes (w11 = 4)
+                            a.mov_u64(11, 4);
+                            let lbl_probe = a.new_local();
+                            let lbl_next = a.new_local();
+                            a.bind_local(lbl_probe);
+                            // LDR X12, [X8, X10, LSL #3]
+                            a.emit(0xF860_7800 | (10 << 16) | (8 << 5) | 12);
+                            // MOV W13, W12 (also zero-extends X13)
+                            a.emit(0x2A00_03E0 | (12 << 16) | 13);
+                            // CMN W13, #1 (pos == u32::MAX => EMPTY)
+                            a.emit(0x3100_041F | (13 << 5));
+                            a.b_cond_local(COND_EQ, oob_lbl);
+                            // CMN W13, #2 (pos == u32::MAX - 1 => TOMBSTONE)
+                            a.emit(0x3100_081F | (13 << 5));
+                            a.b_cond_local(COND_EQ, lbl_next);
+                            // LSR X14, X12, #32 (entry hash32)
+                            a.emit(0xD360_FC00 | (12 << 5) | 14);
+                            // CMP W14, W7
+                            a.emit(0x6B00_001F | (7 << 16) | (14 << 5));
+                            a.b_cond_local(COND_NE, lbl_next);
+                            // x15 = buckets_ptr; x5 = buckets_ptr + (pos << 5) (32B bucket)
+                            a.ldr_x(15, 2, l.arr_hash_buckets_ptr_off);
+                            a.emit(0x8B00_0000 | (5 << 10) | (13 << 16) | (15 << 5) | 5);
+                            // Check bucket.key is Key::Str (tag <= 0x0F)
+                            a.ldrb(0, 5, l.arr_bucket_key_off);
+                            a.cmp_w_imm(0, 0x0F);
+                            a.b_cond_local(COND_HI, lbl_next);
+                            // x14 = bucket key PhpStringHeader ptr
+                            a.ldr_x(14, 5, l.arr_bucket_key_off + 8);
+                            a.cmp_x_reg(14, 6);
+                            let lbl_hit = a.new_local();
+                            a.b_cond_local(COND_EQ, lbl_hit);
+                            // Cross-file / dynamic byte-equality fast path for const keys <= 16B
+                            if let Some(kb) = const_bytes
+                                && kb.len() <= 16
+                            {
+                                // LDR W0, [X14, #16] (PhpStringHeader.len)
+                                a.emit(0xB940_1000 | (14 << 5));
+                                a.cmp_w_imm(0, kb.len() as u32);
+                                a.b_cond_local(COND_NE, lbl_next);
+                                if kb.is_empty() {
+                                    a.b_local(lbl_hit);
+                                } else if kb.len() <= 8 {
+                                    let mut buf = [0u8; 8];
+                                    buf[..kb.len()].copy_from_slice(kb);
+                                    let w0 = u64::from_le_bytes(buf);
+                                    a.ldr_x(0, 14, 32);
+                                    if kb.len() < 8 {
+                                        let mask = (1u64 << (kb.len() * 8)) - 1;
+                                        a.mov_u64(1, mask);
+                                        a.emit(0x8A00_0000 | (1 << 16));
+                                    }
+                                    a.mov_u64(1, w0);
+                                    a.cmp_x_reg(0, 1);
+                                    a.b_cond_local(COND_EQ, lbl_hit);
+                                } else {
+                                    let w0 = u64::from_le_bytes(kb[0..8].try_into().unwrap());
+                                    let mut buf1 = [0u8; 8];
+                                    let rem = kb.len() - 8;
+                                    buf1[..rem].copy_from_slice(&kb[8..]);
+                                    let w1 = u64::from_le_bytes(buf1);
+                                    a.ldr_x(0, 14, 32);
+                                    a.mov_u64(1, w0);
+                                    a.cmp_x_reg(0, 1);
+                                    a.b_cond_local(COND_NE, lbl_next);
+                                    a.ldr_x(0, 14, 40);
+                                    if rem < 8 {
+                                        let mask = (1u64 << (rem * 8)) - 1;
+                                        a.mov_u64(1, mask);
+                                        a.emit(0x8A00_0000 | (1 << 16));
+                                    }
+                                    a.mov_u64(1, w1);
+                                    a.cmp_x_reg(0, 1);
+                                    a.b_cond_local(COND_EQ, lbl_hit);
+                                }
+                            } else {
+                                // Dynamic key ptr mismatch (or >16B const key): bail to helper.
+                                a.b_local(slow);
+                            }
+                            a.bind_local(lbl_next);
+                            // SUBS W11, W11, #1; B.EQ slow
+                            a.emit(0x7100_0400 | (11 << 5) | 11);
+                            a.b_cond_local(COND_EQ, slow);
+                            // ADD W10, W10, #1; AND W10, W10, W9; B lbl_probe
+                            a.emit(0x1100_0400 | (10 << 5) | 10);
+                            a.emit(0x0A00_0000 | (9 << 16) | (10 << 5) | 10);
+                            a.b_local(lbl_probe);
+                            a.bind_local(lbl_hit);
+                            if l.arr_bucket_val_off != 0 {
+                                a.add_imm(5, 5, l.arr_bucket_val_off as u32);
+                            }
+                            a.b_local(found_val);
                         };
-                        a.ldr_x(4, 2, l.arr_packed_len_off);
-                        a.cmp_x_reg(3, 4);
-                        a.b_cond_local(COND_HS, oob_lbl);
-                        // x5 = packed_ptr + (idx << 4)
-                        a.ldr_x(5, 2, l.arr_packed_ptr_off);
-                        // ADD x5, x5, x3, LSL #4
-                        a.emit(0x8B00_0000 | (4 << 10) | (3 << 16) | (5 << 5) | 5);
-                        // Inspect element tag byte.
+
+                        if let Some((const_tag, const_ptr, const_bytes)) = const_str_key {
+                            a.mov_u64(6, const_ptr);
+                            a.mov_u64(7, const_tag as u64);
+                            emit_hash_probe(&mut a, Some(const_bytes));
+                        } else {
+                            // Packed int-index path (and for Cv key, also dispatch Str -> Hash).
+                            let try_hash_cv = if cv_idx.is_some() && l.hash_arr_ok {
+                                Some(a.new_local())
+                            } else {
+                                None
+                            };
+                            if let Some(k) = const_idx {
+                                a.mov_u64(3, k);
+                            } else if let Some(idx_cv) = cv_idx {
+                                a.ldrb(0, X_SLOTS, idx_cv as usize * 16 + l.tag_off);
+                                if let Some(hash_lbl) = try_hash_cv {
+                                    a.cmp_w_imm(0, 0x0F);
+                                    a.b_cond_local(COND_LS, hash_lbl);
+                                }
+                                a.cmp_w_imm(0, l.long_tag as u32);
+                                a.b_cond_local(COND_NE, slow);
+                                a.ldr_x(3, X_SLOTS, idx_cv as usize * 16 + l.long_off);
+                            }
+                            // Packed check (disc == 0) + unsigned bounds check.
+                            a.ldr_x(4, 2, l.arr_disc_off);
+                            a.cbnz_x_local(4, slow);
+                            a.ldr_x(4, 2, l.arr_packed_len_off);
+                            a.cmp_x_reg(3, 4);
+                            a.b_cond_local(COND_HS, oob_lbl);
+                            // x5 = packed_ptr + (idx << 4)
+                            a.ldr_x(5, 2, l.arr_packed_ptr_off);
+                            a.emit(0x8B00_0000 | (4 << 10) | (3 << 16) | (5 << 5) | 5);
+                            a.b_local(found_val);
+
+                            if let (Some(idx_cv), Some(hash_lbl)) = (cv_idx, try_hash_cv) {
+                                a.bind_local(hash_lbl);
+                                // x6 = key PhpStringHeader ptr
+                                a.ldr_x(6, X_SLOTS, idx_cv as usize * 16 + 8);
+                                // LDR W0, [X6, #16] (len); CBZ W0, slow
+                                a.emit(0xB940_1000 | (6 << 5));
+                                a.cbz_w_local(0, slow);
+                                // Check first byte >= b'A' (0x41) to guarantee non-numeric key.
+                                a.ldrb(0, 6, 32);
+                                a.cmp_w_imm(0, b'A' as u32);
+                                a.b_cond_local(COND_LO, slow);
+                                // Load cached hash at [X6, #8]; bail if 0 (uncached).
+                                a.ldr_x(7, 6, 8);
+                                a.cbz_x_local(7, slow);
+                                emit_hash_probe(&mut a, None);
+                            }
+                        }
+
+                        // Common element readout / isset / OOB handling with x5 = *const Zval.
+                        a.bind_local(found_val);
                         a.ldrb(0, 5, l.tag_off);
                         a.cmp_w_imm(0, l.undef_tag as u32);
                         a.b_cond_local(COND_EQ, slow);
                         if is_isset_dim {
-                            // `isset($arr[$i])`: Null -> false; live non-Null scalar/Str/Arr/Obj -> true; else slow.
+                            // `isset($arr[$k])`: Null -> false; live non-Null scalar/Str/Arr/Obj -> true; else slow.
                             a.cmp_w_imm(0, l.null_tag as u32);
                             a.b_cond_local(COND_EQ, oob_lbl);
                             let ret_true = a.new_local();
@@ -5462,17 +5743,28 @@ pub(crate) fn compile_op_array(
                             a.cmp_w_imm(0, l.obj_tag as u32);
                             a.b_cond_local(COND_NE, slow);
                             a.bind_local(ret_true);
-                            let b_true = zval_bytes(&Zval::Bool(true));
-                            a.mov_u64(0, u64::from_ne_bytes(b_true[0..8].try_into().unwrap()));
-                            a.mov_u64(1, u64::from_ne_bytes(b_true[8..16].try_into().unwrap()));
-                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                            a.b_local(done);
+                            if is_isset_fused {
+                                a.b_op(isset_true_target);
+                            } else {
+                                let b_true = zval_bytes(&Zval::Bool(true));
+                                a.mov_u64(0, u64::from_ne_bytes(b_true[0..8].try_into().unwrap()));
+                                a.mov_u64(1, u64::from_ne_bytes(b_true[8..16].try_into().unwrap()));
+                                a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                                a.b_local(done);
+                            }
                             a.bind_local(oob_lbl);
-                            let b_false = zval_bytes(&Zval::Bool(false));
-                            a.mov_u64(0, u64::from_ne_bytes(b_false[0..8].try_into().unwrap()));
-                            a.mov_u64(1, u64::from_ne_bytes(b_false[8..16].try_into().unwrap()));
-                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                            a.b_local(done);
+                            if is_isset_fused {
+                                a.b_op(isset_false_target);
+                            } else {
+                                let b_false = zval_bytes(&Zval::Bool(false));
+                                a.mov_u64(0, u64::from_ne_bytes(b_false[0..8].try_into().unwrap()));
+                                a.mov_u64(
+                                    1,
+                                    u64::from_ne_bytes(b_false[8..16].try_into().unwrap()),
+                                );
+                                a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                                a.b_local(done);
+                            }
                         } else {
                             // Scalar check: (tag - scalar_min) <= (scalar_max - scalar_min)
                             let non_scalar = a.new_local();

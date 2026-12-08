@@ -125,6 +125,13 @@ impl HashIndex {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    pub(super) fn slots_ptr_and_len(&self) -> (usize, u32) {
+        let slice = self.slots.as_slice();
+        (slice.as_ptr() as usize, slice.len() as u32)
+    }
+
     #[cold]
     #[inline(never)]
     fn rehash(&mut self, new_cap: usize) {

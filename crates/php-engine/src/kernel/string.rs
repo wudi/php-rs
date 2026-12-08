@@ -256,6 +256,12 @@ impl StringHandle {
         self.header().hash.get()
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline(always)]
+    pub(crate) fn raw_header_ptr(&self) -> usize {
+        self.ptr.as_ptr() as usize
+    }
+
     #[inline(always)]
     pub(crate) fn set_cached_hash(&self, hash: u64) {
         self.header().hash.set(hash);
