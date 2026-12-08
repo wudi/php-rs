@@ -1,6 +1,7 @@
 //! PHP allocation ownership independent of Rust allocator headers.
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // 16-byte Rc header. This is the existing model's request, not sizeof(zend_reference).
 const REFERENCE_REQUEST: usize = 80;
 // Preserve the original Rc<Vec<u8>> request; buffer provenance is Rust metadata.
+#[cfg(test)]
 pub(crate) const STRING_HEADER_REQUEST: usize = 40;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -20,10 +22,14 @@ static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 // Restricting flags to 0..15 preserves a discriminant niche for the 16-byte
 // Zval enum even while a consumed string handle temporarily holds None.
 const MAX_EPOCH: u64 = u64::MAX >> 8;
+#[cfg(test)]
 const METADATA_MASK: u8 = 3;
+#[cfg(test)]
 const RAW: u8 = 4;
+#[cfg(test)]
 const ARMED: u8 = 8;
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum StringFlags {
@@ -44,6 +50,7 @@ enum StringFlags {
     F14,
     F15,
 }
+#[cfg(test)]
 impl StringFlags {
     fn from_bits(bits: u8) -> Self {
         const VALUES: [StringFlags; 16] = [
@@ -122,6 +129,7 @@ pub(crate) struct BufferAllocation {
     _thread: PhantomData<Rc<()>>,
 }
 
+#[allow(dead_code)]
 impl BufferAllocation {
     pub(crate) const fn legacy() -> Self {
         Self {
@@ -230,6 +238,7 @@ pub(crate) struct OpaqueAllocation {
     bytes: usize,
 }
 
+#[allow(dead_code)]
 impl OpaqueAllocation {
     pub(crate) fn new(allocation: BufferAllocation, bytes: usize) -> Self {
         let identity = NEXT_OPAQUE_ID.with(|next| {
@@ -400,12 +409,15 @@ impl Drop for ReferenceAllocation {
 /// for the last Rc owner, then drop their Rc before this field. Clones are
 /// descriptor copies, not additional allocation charges or ledger entries.
 /// Two caller metadata bits share the existing eight-byte handle tail.
+#[cfg(test)]
 pub(crate) struct StringAllocation {
     epoch: [u8; 7],
     flags: StringFlags,
     _thread: PhantomData<Rc<()>>,
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 impl StringAllocation {
     pub(crate) const fn untracked() -> Self {
         Self {
@@ -474,6 +486,7 @@ impl StringAllocation {
         }
     }
 }
+#[cfg(test)]
 impl Clone for StringAllocation {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -484,6 +497,7 @@ impl Clone for StringAllocation {
         }
     }
 }
+#[cfg(test)]
 impl Drop for StringAllocation {
     #[inline(always)]
     fn drop(&mut self) {

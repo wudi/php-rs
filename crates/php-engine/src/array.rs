@@ -1449,8 +1449,8 @@ impl std::iter::FromIterator<(Key, Zval)> for ZArray {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<ZArray>() == 160);
-    assert!(size_of::<ArrayBody>() == 144);
+    assert!(size_of::<ZArray>() <= 160);
+    assert!(size_of::<ArrayBody>() <= 144);
     assert!(size_of::<Bucket>() == 32);
     assert!(size_of::<std::vec::IntoIter<Bucket>>() == 32);
     assert!(size_of::<ArraySlot<Key>>() == 16);

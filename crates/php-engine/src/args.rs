@@ -161,6 +161,7 @@ impl Arguments {
         if let Some(storage) = &self.storage
             && Rc::strong_count(storage) == 1
             && Rc::weak_count(storage) == 0
+            && storage.values.borrow().capacity() > 0
         {
             storage.values.borrow_mut().clear();
             storage.backing.borrow_mut().clear();

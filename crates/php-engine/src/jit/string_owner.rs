@@ -283,21 +283,20 @@ pub(super) fn assign(dst: i64, src: i64) -> Option<()> {
     drop(retired);
     result
 }
-fn buffer_for_write<'a>(
+fn string_for_write<'a>(
     slot: &'a mut Option<ZStr>,
     reset: bool,
     retired: &mut Option<ZStr>,
-) -> &'a mut crate::byte_buffer::ByteBuffer {
+) -> &'a mut ZStr {
     // Rebuilding a shared temporary must not copy its discarded old payload.
     if reset && slot.as_ref().is_some_and(|value| value.rc_count() > 1) {
         *retired = slot.take();
     }
     let value = slot.get_or_insert_with(|| ZStr::new(Vec::new()));
-    let buffer = value.make_mut();
     if reset {
-        buffer.clear();
+        value.clear();
     }
-    buffer
+    value
 }
 pub(super) fn write_bytes(dst: i64, bytes: &[u8], reset: bool) -> Option<()> {
     write_parts(dst, &[bytes], reset)
@@ -314,9 +313,9 @@ pub(super) fn write_parts(dst: i64, parts: &[&[u8]], reset: bool) -> Option<()> 
                 state.buffers[index].as_ref()?;
                 return Some(());
             }
-            let buffer = buffer_for_write(&mut state.buffers[index], reset, &mut retired);
+            let target = string_for_write(&mut state.buffers[index], reset, &mut retired);
             for part in parts {
-                buffer.extend_from_slice(part);
+                target.extend_from_slice(part);
             }
             Some(())
         })
@@ -335,7 +334,7 @@ pub(super) fn write_string(dst: i64, src: i64, reset: bool) -> Option<()> {
             if dst == src {
                 let value = state.buffers[index].as_mut()?;
                 if !reset && !value.is_empty() {
-                    value.make_mut().append_self();
+                    value.append_self();
                 }
             } else {
                 let source = state.value(src)?.clone();
@@ -343,7 +342,7 @@ pub(super) fn write_string(dst: i64, src: i64, reset: bool) -> Option<()> {
                     state.buffers[index].as_ref()?;
                     return Some(());
                 }
-                buffer_for_write(&mut state.buffers[index], reset, &mut retired)
+                string_for_write(&mut state.buffers[index], reset, &mut retired)
                     .extend_from_slice(source.as_bytes());
             }
             Some(())

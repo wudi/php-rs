@@ -1,0 +1,592 @@
+//! Request-heap-backed contiguous growable array (`KernelVec<T>`).
+//!
+//! Small buffers (`<= 3072` bytes, `align <= 8`) are allocated directly from
+//! [`crate::kernel::heap`] size-classed slabs in O(1) time (~1.5 ns, zero OS
+//! `malloc`/`free`, zero TLS heap-model simulation). Larger buffers fall back
+//! to the global allocator with direct `crate::mem` accounting.
+
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
+use std::slice;
+
+use super::heap::{LARGE_BIN, alloc_bytes_deferred, free_bytes};
+
+const FLAG_PACKED: u8 = 1 << 0;
+/// Buffer was allocated via global `Layout` with `align > 8`.
+const FLAG_OVERALIGNED: u8 = 1 << 1;
+
+pub(crate) struct KernelVec<T> {
+    ptr: NonNull<T>,
+    len: usize,
+    cap: usize,
+    /// Slab bin (`0..NUM_BINS`), `LARGE_BIN` for large global alloc, or `0xFE` when unallocated.
+    bin: u8,
+    flags: u8,
+    _marker: PhantomData<T>,
+}
+
+const UNALLOCATED_BIN: u8 = 0xFE;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<KernelVec<u64>>() == 32);
+};
+
+impl<T> KernelVec<T> {
+    #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: 0,
+            bin: UNALLOCATED_BIN,
+            flags: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let mut v = Self::new();
+        if capacity != 0 {
+            v.reserve_exact(capacity);
+        }
+        v
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub(crate) fn capacity(&self) -> usize {
+        if size_of::<T>() == 0 {
+            usize::MAX
+        } else {
+            self.cap
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_packed_flag(&self) -> bool {
+        self.flags & FLAG_PACKED != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_packed_flag(&mut self, packed: bool) {
+        if packed {
+            self.flags |= FLAG_PACKED;
+        } else {
+            self.flags &= !FLAG_PACKED;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        // SAFETY: `self.ptr` is valid for `self.len` initialized elements.
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `self.ptr` is exclusively owned and valid for `self.len` elements.
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, value: T) {
+        if self.len == self.cap {
+            self.grow_for(1, false);
+        }
+        unsafe {
+            self.ptr.as_ptr().add(self.len).write(value);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        unsafe { Some(self.ptr.as_ptr().add(self.len).read()) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if additional > self.cap.saturating_sub(self.len) {
+            self.grow_for(additional, false);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        if additional > self.cap.saturating_sub(self.len) {
+            self.grow_for(additional, true);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_for(&mut self, additional: usize, exact: bool) {
+        if size_of::<T>() == 0 {
+            panic!("ZST capacity overflow");
+        }
+        let required = self.len.checked_add(additional).expect("capacity overflow");
+        let target_cap = if exact {
+            required
+        } else {
+            let min_non_zero = if size_of::<T>() <= 1 {
+                8
+            } else if size_of::<T>() <= 1024 {
+                4
+            } else {
+                1
+            };
+            required.max(self.cap.saturating_mul(2)).max(min_non_zero)
+        };
+        let bytes = target_cap
+            .checked_mul(size_of::<T>())
+            .expect("allocation overflow");
+        assert!(bytes <= isize::MAX as usize, "allocation overflow");
+
+        let (new_ptr, new_bin, new_cap, new_overaligned, charge) = if align_of::<T>() <= 8 {
+            let (raw, bin, actual_bytes, charge) = unsafe { alloc_bytes_deferred(bytes) };
+            let actual_cap = actual_bytes / size_of::<T>();
+            (raw.cast::<T>(), bin, actual_cap, false, charge)
+        } else {
+            let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
+            let raw = unsafe { alloc(layout) };
+            let Some(ptr) = NonNull::new(raw) else {
+                handle_alloc_error(layout);
+            };
+            (ptr.cast::<T>(), LARGE_BIN, target_cap, true, bytes)
+        };
+
+        let old_ptr = self.ptr;
+        let old_cap = self.cap;
+        let old_bin = self.bin;
+        let old_overaligned = self.flags & FLAG_OVERALIGNED != 0;
+
+        if self.len != 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(old_ptr.as_ptr(), new_ptr.as_ptr(), self.len);
+            }
+        }
+
+        self.ptr = new_ptr;
+        self.cap = new_cap;
+        self.bin = new_bin;
+        if new_overaligned {
+            self.flags |= FLAG_OVERALIGNED;
+        } else {
+            self.flags &= !FLAG_OVERALIGNED;
+        }
+
+        if old_cap != 0 {
+            unsafe {
+                free_backing::<T>(old_ptr, old_bin, old_cap, old_overaligned);
+            }
+        }
+        if charge != 0 && !crate::mem::accounting_paused() {
+            crate::mem::note_alloc(charge);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> T {
+        assert!(index < self.len, "removal index out of bounds");
+        unsafe {
+            let ptr = self.ptr.as_ptr().add(index);
+            let value = ptr.read();
+            ptr::copy(ptr.add(1), ptr, self.len - index - 1);
+            self.len -= 1;
+            value
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let old_len = self.len;
+        self.len = new_len;
+        unsafe {
+            let tail = slice::from_raw_parts_mut(self.ptr.as_ptr().add(new_len), old_len - new_len);
+            ptr::drop_in_place(tail);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let old_len = self.len;
+        // Set len = 0 while scanning so a panic in `keep` never double-drops.
+        self.len = 0;
+        struct Guard<'a, T> {
+            vec: &'a mut KernelVec<T>,
+            write: usize,
+            read: usize,
+            old_len: usize,
+        }
+        impl<T> Drop for Guard<'_, T> {
+            fn drop(&mut self) {
+                if self.read < self.old_len {
+                    let rem = self.old_len - self.read;
+                    unsafe {
+                        ptr::copy(
+                            self.vec.ptr.as_ptr().add(self.read),
+                            self.vec.ptr.as_ptr().add(self.write),
+                            rem,
+                        );
+                    }
+                    self.write += rem;
+                }
+                self.vec.len = self.write;
+            }
+        }
+        let mut g = Guard {
+            vec: self,
+            write: 0,
+            read: 0,
+            old_len,
+        };
+        while g.read < g.old_len {
+            let cur = unsafe { &*g.vec.ptr.as_ptr().add(g.read) };
+            if keep(cur) {
+                if g.write != g.read {
+                    unsafe {
+                        let val = g.vec.ptr.as_ptr().add(g.read).read();
+                        g.vec.ptr.as_ptr().add(g.write).write(val);
+                    }
+                }
+                g.write += 1;
+                g.read += 1;
+            } else {
+                let to_drop = unsafe { g.vec.ptr.as_ptr().add(g.read).read() };
+                g.read += 1;
+                drop(to_drop);
+            }
+        }
+        drop(g);
+    }
+
+    pub(crate) fn split_off(&mut self, at: usize) -> Self {
+        assert!(at <= self.len, "split_off index out of bounds");
+        let tail_len = self.len - at;
+        if tail_len == 0 {
+            return Self::new();
+        }
+        let mut tail = Self::with_capacity(tail_len);
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.as_ptr().add(at), tail.ptr.as_ptr(), tail_len);
+        }
+        self.len = at;
+        tail.len = tail_len;
+        tail
+    }
+
+    pub(crate) fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    pub(crate) fn into_iter_owned(mut self) -> KernelIntoIter<T> {
+        let ptr = self.ptr;
+        let len = self.len;
+        let cap = self.cap;
+        let bin = self.bin;
+        let flags = self.flags;
+        self.ptr = NonNull::dangling();
+        self.len = 0;
+        self.cap = 0;
+        self.bin = UNALLOCATED_BIN;
+        self.flags = 0;
+        KernelIntoIter {
+            ptr,
+            start: 0,
+            end: len,
+            cap,
+            bin,
+            flags,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T: Clone> KernelVec<T> {
+    pub(crate) fn clone_all(&self) -> Self {
+        if self.len == 0 {
+            return Self::new();
+        }
+        let mut out = Self::with_capacity(self.len);
+        for item in self.as_slice() {
+            out.push(item.clone());
+        }
+        out
+    }
+
+    pub(crate) fn resize(&mut self, new_len: usize, value: T) {
+        if new_len <= self.len {
+            self.truncate(new_len);
+            return;
+        }
+        let add = new_len - self.len;
+        self.reserve(add);
+        for _ in 0..add {
+            self.push(value.clone());
+        }
+    }
+}
+
+impl KernelVec<crate::zval::Zval> {
+    /// Fast scalar-skipping clear that avoids `drop_glue<Zval>` calls on
+    /// `Undef`/`Null`/`Bool`/`Long`/`Double` slots.
+    #[inline]
+    pub(crate) fn clear_zvals_fast(&mut self) {
+        let old_len = self.len;
+        if old_len == 0 {
+            return;
+        }
+        self.len = 0;
+        let base = self.ptr.as_ptr();
+        for i in 0..old_len {
+            unsafe {
+                let p = base.add(i);
+                if !matches!(
+                    *p,
+                    crate::zval::Zval::Undef
+                        | crate::zval::Zval::Null
+                        | crate::zval::Zval::Bool(_)
+                        | crate::zval::Zval::Long(_)
+                        | crate::zval::Zval::Double(_)
+                ) {
+                    ptr::drop_in_place(p);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resize_undef(&mut self, new_len: usize, exact: bool) {
+        if new_len <= self.len {
+            self.truncate(new_len);
+            return;
+        }
+        let add = new_len - self.len;
+        if exact {
+            self.reserve_exact(add);
+        } else {
+            self.reserve(add);
+        }
+        let base = self.ptr.as_ptr();
+        for i in self.len..new_len {
+            unsafe {
+                base.add(i).write(crate::zval::Zval::Undef);
+            }
+        }
+        self.len = new_len;
+    }
+}
+
+#[inline]
+unsafe fn free_backing<T>(ptr: NonNull<T>, bin: u8, cap: usize, overaligned: bool) {
+    if size_of::<T>() == 0 || cap == 0 || bin == UNALLOCATED_BIN {
+        return;
+    }
+    let bytes = cap * size_of::<T>();
+    if overaligned {
+        let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
+        unsafe {
+            dealloc(ptr.as_ptr().cast::<u8>(), layout);
+        }
+        if !crate::mem::accounting_paused() {
+            crate::mem::note_free(bytes);
+        }
+    } else {
+        let actual_bytes = if bin == LARGE_BIN {
+            bytes.next_multiple_of(8)
+        } else {
+            super::heap::BIN_SIZES[bin as usize]
+        };
+        unsafe {
+            free_bytes(ptr.cast::<u8>(), bin, actual_bytes);
+        }
+    }
+}
+
+impl<T> Drop for KernelVec<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.len != 0 {
+            let old_len = self.len;
+            self.len = 0;
+            // Free the backing buffer even if an element destructor unwinds.
+            struct FreeGuard<T> {
+                ptr: NonNull<T>,
+                bin: u8,
+                cap: usize,
+                overaligned: bool,
+            }
+            impl<T> Drop for FreeGuard<T> {
+                fn drop(&mut self) {
+                    unsafe {
+                        free_backing(self.ptr, self.bin, self.cap, self.overaligned);
+                    }
+                }
+            }
+            let _guard = FreeGuard {
+                ptr: self.ptr,
+                bin: self.bin,
+                cap: self.cap,
+                overaligned: self.flags & FLAG_OVERALIGNED != 0,
+            };
+            self.cap = 0;
+            self.bin = UNALLOCATED_BIN;
+            unsafe {
+                let elems = slice::from_raw_parts_mut(self.ptr.as_ptr(), old_len);
+                ptr::drop_in_place(elems);
+            }
+        } else if self.cap != 0 {
+            let cap = self.cap;
+            let bin = self.bin;
+            self.cap = 0;
+            self.bin = UNALLOCATED_BIN;
+            unsafe {
+                free_backing(self.ptr, bin, cap, self.flags & FLAG_OVERALIGNED != 0);
+            }
+        }
+    }
+}
+
+impl<T> Deref for KernelVec<T> {
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> DerefMut for KernelVec<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+pub(crate) struct KernelIntoIter<T> {
+    ptr: NonNull<T>,
+    start: usize,
+    end: usize,
+    cap: usize,
+    bin: u8,
+    flags: u8,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Iterator for KernelIntoIter<T> {
+    type Item = T;
+    #[inline(always)]
+    fn next(&mut self) -> Option<T> {
+        if self.start == self.end {
+            return None;
+        }
+        let idx = self.start;
+        self.start += 1;
+        unsafe { Some(self.ptr.as_ptr().add(idx).read()) }
+    }
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.end - self.start;
+        (rem, Some(rem))
+    }
+}
+
+impl<T> DoubleEndedIterator for KernelIntoIter<T> {
+    #[inline(always)]
+    fn next_back(&mut self) -> Option<T> {
+        if self.start == self.end {
+            return None;
+        }
+        self.end -= 1;
+        unsafe { Some(self.ptr.as_ptr().add(self.end).read()) }
+    }
+}
+
+impl<T> ExactSizeIterator for KernelIntoIter<T> {}
+
+impl<T> Drop for KernelIntoIter<T> {
+    fn drop(&mut self) {
+        let rem = self.end - self.start;
+        let ptr = self.ptr;
+        let start = self.start;
+        let cap = self.cap;
+        let bin = self.bin;
+        let overaligned = self.flags & FLAG_OVERALIGNED != 0;
+        self.start = self.end;
+        self.cap = 0;
+        self.bin = UNALLOCATED_BIN;
+        struct FreeGuard<T> {
+            ptr: NonNull<T>,
+            bin: u8,
+            cap: usize,
+            overaligned: bool,
+        }
+        impl<T> Drop for FreeGuard<T> {
+            fn drop(&mut self) {
+                unsafe {
+                    free_backing(self.ptr, self.bin, self.cap, self.overaligned);
+                }
+            }
+        }
+        let _guard = FreeGuard {
+            ptr,
+            bin,
+            cap,
+            overaligned,
+        };
+        if rem != 0 {
+            unsafe {
+                let elems = slice::from_raw_parts_mut(ptr.as_ptr().add(start), rem);
+                ptr::drop_in_place(elems);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_vec_push_pop_retain_split_and_iter() {
+        let mut v = KernelVec::new();
+        for i in 0..32u64 {
+            v.push(i);
+        }
+        assert_eq!(v.len(), 32);
+        assert_eq!(v.pop(), Some(31));
+        v.retain(|x| x % 2 == 0);
+        assert_eq!(
+            v.as_slice(),
+            &[0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]
+        );
+        let tail = v.split_off(8);
+        assert_eq!(v.len(), 8);
+        assert_eq!(tail.len(), 8);
+        let collected: Vec<u64> = tail.into_iter_owned().rev().collect();
+        assert_eq!(collected, vec![30, 28, 26, 24, 22, 20, 18, 16]);
+    }
+}

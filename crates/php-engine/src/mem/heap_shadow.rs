@@ -186,7 +186,7 @@ mod tests {
         let handle = original.rc();
         let mut copy = original.clone();
         equal();
-        copy.make_mut().resize(32769, b'b');
+        copy.set_byte_padded(32768, b'b', b'b');
         equal();
         let transferred = original.clone().into_buffer();
         equal();

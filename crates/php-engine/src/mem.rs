@@ -298,6 +298,8 @@ pub(crate) fn owned_allocation_kind_scope(owned: bool, raw: bool) -> OwnedAlloca
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn owned_string_header_scope(owned: bool) -> OwnedAllocationScope {
     owned_header_scope(owned, crate::heap_allocation::STRING_HEADER_REQUEST)
 }

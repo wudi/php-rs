@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::ArrayHandle;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
@@ -14,6 +14,8 @@ use crate::object::{WeakZObj, ZObj};
 use crate::read_pin::ReadPin;
 use crate::resource::Resource;
 
+pub use crate::kernel::string::StringHandle;
+
 mod string_table;
 pub(crate) use string_table::StringTable;
 
@@ -21,121 +23,12 @@ pub(crate) use string_table::StringTable;
 #[derive(Clone)]
 pub struct ZStr(StringHandle);
 
-/// An opaque strong owner of shared bytes. The inline allocation ticket also
-/// carries ZStr's two per-view flags, keeping both handle types 16 bytes.
-#[derive(Clone)]
-pub struct StringHandle {
-    // None exists only while a consumed handle transfers its Vec out.
-    bytes: Option<Rc<StringBytes>>,
-    // Field order matters: last-owner release follows Rc/payload destruction.
-    allocation: crate::heap_allocation::StringAllocation,
-}
-
-struct StringBytes {
-    buffer: ByteBuffer,
-    // Zero means uncached. A hash of zero is valid and is recomputed.
-    array_hash: Cell<u64>,
-}
-
-impl StringBytes {
-    fn new(buffer: ByteBuffer) -> Self {
-        Self {
-            buffer,
-            array_hash: Cell::new(0),
-        }
-    }
-}
-
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<ZStr>() == 16);
     assert!(std::mem::size_of::<StringHandle>() == 16);
     assert!(std::mem::size_of::<Zval>() == 16);
 };
-
-impl StringHandle {
-    pub(crate) fn new(bytes: Vec<u8>) -> Self {
-        Self::from_buffer(bytes.into())
-    }
-    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
-        Self::from_buffer(ByteBuffer::from_slice(bytes))
-    }
-    fn from_buffer(bytes: ByteBuffer) -> Self {
-        let mut allocation = crate::heap_allocation::StringAllocation::new();
-        let _physical = allocation.physical_scope();
-        let bytes = Rc::new(StringBytes::new(bytes));
-        allocation.disarm();
-        Self {
-            bytes: Some(bytes),
-            allocation,
-        }
-    }
-    fn copy_from(source: &ByteBuffer) -> Self {
-        let mut allocation = crate::heap_allocation::StringAllocation::new();
-        let _physical = allocation.physical_scope();
-        // Like Rc::make_mut, allocate the header before cloning its payload.
-        // new_cyclic provides safe in-place initialization; its Weak is unused
-        // and never escapes, so the completed handle has no weak observers.
-        let bytes = Rc::new_cyclic(|_| StringBytes::new(source.clone()));
-        allocation.disarm();
-        Self {
-            bytes: Some(bytes),
-            allocation,
-        }
-    }
-    fn buffer(&self) -> &Rc<StringBytes> {
-        self.bytes.as_ref().expect("live string handle")
-    }
-    pub fn identity(&self) -> usize {
-        Rc::as_ptr(self.buffer()) as usize
-    }
-    pub fn rc_count(&self) -> usize {
-        Rc::strong_count(self.buffer())
-    }
-    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
-        Rc::ptr_eq(a.buffer(), b.buffer())
-    }
-    #[inline(always)]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buffer().buffer
-    }
-    fn make_mut(&mut self) -> &mut ByteBuffer {
-        if self.rc_count() > 1 {
-            *self = Self::copy_from(&self.buffer().buffer);
-        }
-        // Opaque handles expose neither raw Rc owners nor Weak observers.
-        let bytes = Rc::get_mut(self.bytes.as_mut().unwrap()).expect("exclusive string buffer");
-        bytes.array_hash.set(0);
-        &mut bytes.buffer
-    }
-    fn into_buffer(mut self) -> ByteBuffer {
-        let bytes = self.bytes.take().unwrap();
-        let exclusive = Rc::strong_count(&bytes) == 1;
-        let bytes = match Rc::try_unwrap(bytes) {
-            Ok(bytes) => bytes.buffer,
-            Err(shared) => shared.buffer.clone(),
-        };
-        // try_unwrap has retired this header; the Vec itself moves on.
-        if exclusive {
-            self.allocation.arm();
-        }
-        bytes
-    }
-}
-
-impl Drop for StringHandle {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.allocation.is_tracked()
-            && self
-                .bytes
-                .as_ref()
-                .is_some_and(|bytes| Rc::strong_count(bytes) == 1)
-        {
-            self.allocation.arm();
-        }
-    }
-}
 
 impl Default for ZStr {
     fn default() -> Self {
@@ -153,9 +46,7 @@ impl ZStr {
     /// Rebuild an immutable compiler-template string with its original flags.
     /// The caller supplies a request-local shared handle or validated binding.
     pub(crate) fn from_template(mut bytes: StringHandle, valid_utf8: bool, interned: bool) -> Self {
-        bytes
-            .allocation
-            .set_metadata(u8::from(valid_utf8) | (u8::from(interned) << 1));
+        bytes.set_metadata(u8::from(valid_utf8) | (u8::from(interned) << 1));
         Self(bytes)
     }
     fn with_flags(bytes: Vec<u8>, valid_utf8: bool, interned: bool) -> Self {
@@ -222,7 +113,7 @@ impl ZStr {
     }
     #[inline]
     pub fn is_valid_utf8(&self) -> bool {
-        self.0.allocation.metadata() & 1 != 0
+        self.0.metadata() & 1 != 0
     }
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -230,28 +121,47 @@ impl ZStr {
     }
     #[inline]
     pub(crate) fn array_hash(&self) -> u64 {
-        let bytes = self.0.buffer();
-        let cached = bytes.array_hash.get();
+        let cached = self.0.cached_hash();
         if cached != 0 {
             return cached;
         }
-        let hash = crate::array::hash_bytes(&bytes.buffer);
-        bytes.array_hash.set(hash);
+        let hash = crate::array::hash_bytes(self.0.as_bytes());
+        self.0.set_cached_hash(hash);
         hash
     }
-    /// Mutable access separates shared bytes and clears both per-view flags.
     #[inline]
-    pub fn make_mut(&mut self) -> &mut ByteBuffer {
-        self.0.allocation.set_metadata(0);
-        self.0.make_mut()
+    pub(crate) fn extend_from_slice(&mut self, suffix: &[u8]) {
+        self.0.extend_from_slice(suffix);
+    }
+    #[inline]
+    pub(crate) fn extend_exact(&mut self, suffix: &[u8]) {
+        self.0.extend_exact(suffix);
+    }
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn append_self(&mut self) {
+        self.0.append_self();
+    }
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+    #[inline]
+    pub(crate) fn set_byte_padded(&mut self, index: usize, byte: u8, pad: u8) {
+        self.0.set_byte_padded(index, byte, pad);
+    }
+    #[inline]
+    pub(crate) fn make_ascii_lowercase_mut(&mut self) {
+        self.0.make_ascii_lowercase_mut();
     }
     pub(crate) fn append(&mut self, suffix: &Self) {
         if self.is_empty() {
             *self = suffix.clone();
         } else if !suffix.is_empty() {
             let valid = self.is_valid_utf8() && suffix.is_valid_utf8();
-            self.make_mut().extend_from_slice(suffix);
-            self.0.allocation.set_metadata(u8::from(valid));
+            self.0.extend_from_slice(suffix.as_bytes());
+            self.0.set_metadata(u8::from(valid));
         }
     }
     pub fn into_buffer(self) -> ByteBuffer {
@@ -276,7 +186,7 @@ impl ZStr {
         Self::from_template(rc, valid, true)
     }
     pub fn is_interned(&self) -> bool {
-        self.0.allocation.metadata() & 2 != 0
+        self.0.metadata() & 2 != 0
     }
     pub fn to_string_lossy(&self) -> String {
         String::from_utf8_lossy(self).into_owned()
@@ -357,8 +267,6 @@ pub struct Reference {
     pub sources: RefCell<Vec<crate::class::PropInfoRef>>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: std::cell::Cell<u32>,
-    /// Last field: release the PHP allocation after values and type sources.
-    _allocation: crate::heap_allocation::ReferenceAllocation,
 }
 
 impl Drop for Reference {
@@ -402,13 +310,10 @@ impl ZRef {
     }
 
     pub fn new(v: Zval) -> ZRef {
-        let allocation = crate::heap_allocation::ReferenceAllocation::new();
-        let _physical = allocation.physical_scope();
         Self::from_rc(Rc::new(Reference {
             val: RefCell::new(v),
             sources: RefCell::new(Vec::new()),
             gc_idx: std::cell::Cell::new(0),
-            _allocation: allocation,
         }))
     }
     #[inline]
@@ -785,15 +690,14 @@ mod string_storage_tests {
     }
 
     #[test]
-    fn copy_on_write_preserves_original_capacity_bytes_and_flags() {
+    fn copy_on_write_preserves_original_bytes_and_flags() {
         let mut bytes = Vec::with_capacity(64);
         bytes.extend_from_slice(b"abc");
         let original = ZStr::new_valid_utf8(bytes);
         let handle = original.rc();
         let mut copy = original.clone();
         assert!(ZStr::ptr_eq(&original, &copy));
-        assert_eq!(copy.make_mut().capacity(), 3);
-        copy.make_mut().push(b'd');
+        copy.extend_from_slice(b"d");
         assert_eq!(original.as_bytes(), b"abc");
         assert_eq!(handle.as_bytes(), b"abc");
         assert_eq!(copy.as_bytes(), b"abcd");
@@ -801,7 +705,7 @@ mod string_storage_tests {
         assert!(original.is_valid_utf8());
         assert!(!copy.is_valid_utf8());
         drop(handle);
-        assert_eq!(original.into_buffer().capacity(), 64);
+        assert_eq!(&*original.into_buffer(), b"abc");
     }
 
     #[test]

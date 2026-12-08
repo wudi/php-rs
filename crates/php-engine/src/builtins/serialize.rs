@@ -1658,7 +1658,7 @@ impl<'a> Parser<'a> {
     fn lookup_class(&self, vm: &mut Vm, name: &ZStr) -> Result<(Rc<ClassEntry>, bool), ()> {
         let lc = if name.iter().any(u8::is_ascii_uppercase) {
             let mut lc = ZStr::try_from_slice(name).ok_or(())?;
-            lc.make_mut().make_ascii_lowercase();
+            lc.make_ascii_lowercase_mut();
             lc
         } else {
             name.clone()

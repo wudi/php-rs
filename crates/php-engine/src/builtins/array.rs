@@ -1592,7 +1592,7 @@ fn find_impl(vm: &mut Vm, args: &CallArgs, want: u8) -> Zval {
         return Zval::Null;
     };
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    let fast_cb_ok = vm.fpm_fast_cache
+    let fast_cb_ok = vm.is_jit_enabled()
         && vm.exception.is_none()
         && !vm.exiting
         && !vm.bailout

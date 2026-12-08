@@ -10,13 +10,12 @@
 
 use crate::array::BoxArray;
 use std::any::Any;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
 use crate::class::ClassEntry;
-use crate::heap_allocation::FixedHeader;
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -76,6 +75,8 @@ pub mod oflags {
     /// Sticky bit: this object was registered in the lazy-objects store at least
     /// once, so `ZObject::drop` must clean up its handle in `builtins::lazy`.
     pub const HAD_LAZY: u32 = 1 << 14;
+    /// Sticky bit: a `WeakZObj` handle was created for this object (WeakRef/WeakMap/GC).
+    pub const HAS_WEAK: u32 = 1 << 15;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -193,51 +194,38 @@ pub enum Extra {
     Native(Box<dyn NativeData>),
 }
 
-const OBJECT_REQUEST: usize = 216;
-
-struct WeakObjectData {
-    // Release the physical weak handle before retiring the request charge.
-    object: Weak<ZObject>,
-    _allocation: FixedHeader<OBJECT_REQUEST>,
-}
-
-/// A weak object handle that carries the accounting for a retained Rc header.
+/// A weak object handle with zero extra heap allocation.
 #[derive(Clone)]
-pub struct WeakZObj(Rc<WeakObjectData>);
+pub struct WeakZObj(Weak<ZObject>);
 
 impl WeakZObj {
+    #[inline(always)]
     pub fn new() -> Self {
-        let _metadata = crate::mem::pause();
-        Self(Rc::new(WeakObjectData {
-            object: Weak::new(),
-            _allocation: FixedHeader::unowned(),
-        }))
+        Self(Weak::new())
     }
 
+    #[inline(always)]
     pub(crate) fn from_rc(object: &Rc<ZObject>) -> Self {
-        let shared = object.weak.get_or_init(|| {
-            let allocation = object.allocation.replace(FixedHeader::unowned());
-            let _metadata = crate::mem::pause();
-            Rc::new(WeakObjectData {
-                object: Rc::downgrade(object),
-                _allocation: allocation,
-            })
-        });
-        Self(shared.clone())
+        object.flags.set(object.flags.get() | oflags::HAS_WEAK);
+        Self(Rc::downgrade(object))
     }
 
+    #[inline(always)]
     pub fn upgrade(&self) -> Option<Rc<ZObject>> {
-        self.0.object.upgrade()
+        self.0.upgrade()
     }
 
+    #[inline(always)]
     pub fn as_ptr(&self) -> *const ZObject {
-        self.0.object.as_ptr()
+        self.0.as_ptr()
     }
 
+    #[inline(always)]
     pub fn strong_count(&self) -> usize {
-        self.0.object.strong_count()
+        self.0.strong_count()
     }
 
+    #[inline(always)]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         std::ptr::eq(a.as_ptr(), b.as_ptr())
     }
@@ -269,20 +257,10 @@ pub struct ZObject {
     pub pos: Cell<u32>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: Cell<u32>,
-    // A weak observer moves the inline charge into a shared descriptor.
-    // Keep both carriers after the payload fields so cleanup runs first.
-    allocation: Cell<FixedHeader<OBJECT_REQUEST>>,
-    weak: OnceCell<Rc<WeakObjectData>>,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(
-        size_of::<ZObject>() + 2 * size_of::<usize>()
-            == OBJECT_REQUEST
-                + size_of::<Cell<FixedHeader<OBJECT_REQUEST>>>()
-                + size_of::<OnceCell<Rc<WeakObjectData>>>()
-    );
     assert!(size_of::<WeakZObj>() == size_of::<Weak<ZObject>>());
     assert!(size_of::<Option<WeakZObj>>() == size_of::<WeakZObj>());
 };
@@ -464,7 +442,7 @@ impl Drop for ZObj {
 impl Drop for ZObject {
     fn drop(&mut self) {
         let self_ptr = self as *const ZObject;
-        let has_weak = self.weak.get().is_some();
+        let has_weak = self.flags.get() & oflags::HAS_WEAK != 0;
         let had_lazy = self.flags.get() & oflags::HAD_LAZY != 0;
         let has_gc = self.gc_idx.get() != 0;
         let props = self.props.get_mut();
@@ -631,8 +609,6 @@ impl Drop for ZObject {
 impl ZObj {
     pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
         let n = props.len();
-        let allocation = FixedHeader::new();
-        let _physical = allocation.physical_scope();
         let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -666,8 +642,6 @@ impl ZObj {
                 prop_order: RefCell::new(None),
                 pos: Cell::new(0),
                 gc_idx: Cell::new(0),
-                allocation: Cell::new(allocation),
-                weak: OnceCell::new(),
             }
         });
         Self::from_rc(obj)

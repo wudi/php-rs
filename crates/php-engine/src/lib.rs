@@ -25,6 +25,7 @@ mod identity_set;
 mod include_stat;
 #[cfg(feature = "jit")]
 pub mod jit;
+pub(crate) mod kernel;
 pub mod mem;
 #[cfg(not(target_os = "wasi"))]
 pub mod net;

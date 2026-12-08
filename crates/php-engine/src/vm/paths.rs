@@ -1974,14 +1974,7 @@ impl Vm<'_> {
                 let Zval::Str(string) = value else {
                     return None;
                 };
-                let bytes = string.make_mut();
-                let real = real as usize;
-                if real >= bytes.len() {
-                    bytes.resize(real, b' ');
-                    bytes.push(vs[0]);
-                } else {
-                    bytes[real] = vs[0];
-                }
+                string.set_byte_padded(real as usize, vs[0], b' ');
                 Some(Zval::Str(ZStr::from_slice(&vs[..1])))
             })
         }

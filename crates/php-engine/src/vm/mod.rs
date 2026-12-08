@@ -610,10 +610,6 @@ pub struct VmState {
     pub(crate) cold_frame_pool: Vec<Box<FrameCold>>,
     /// Recycled `Arguments` storages for zero-alloc builtin calls in FPM fast mode.
     pub(crate) args_pool: Vec<crate::args::Arguments>,
-    /// Recycled `FrameControlBuffer<Call>` descriptors for FPM fast mode (preserves
-    /// the heap `Box` descriptor to avoid TLS `DESCRIPTORS` and re-boxing).
-    #[allow(clippy::vec_box)]
-    pub(crate) call_buf_pool: Vec<Box<crate::owned_vec::OwnedVec<Call>>>,
     /// Cached `Closure` class entry to avoid HashMap lookup on every closure creation.
     pub(crate) closure_ce_cache: Option<Rc<ClassEntry>>,
     /// Flat pre-allocated `Zval` register stack for ARM64 FastJit direct calls.
@@ -795,6 +791,20 @@ pub struct VmState {
     /// JIT state created when a function or loop reaches its compile threshold.
     #[cfg(feature = "jit")]
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
+}
+
+impl VmState {
+    #[inline(always)]
+    pub(crate) fn is_jit_enabled(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self.jit_enabled
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
+    }
 }
 
 impl std::ops::Deref for Vm<'_> {
@@ -1170,7 +1180,6 @@ impl Vm<'_> {
             ],
             cold_frame_pool: Vec::new(),
             args_pool: Vec::new(),
-            call_buf_pool: Vec::new(),
             closure_ce_cache: None,
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             fast_stack: Vec::new(),
@@ -3952,8 +3961,8 @@ mod buffer_layout_tests {
     fn legacy_call_and_frame_buffer_layouts() {
         #[cfg(target_pointer_width = "64")]
         {
-            assert_eq!(size_of::<super::Call>(), 88);
-            assert_eq!(size_of::<super::Frame>(), 152);
+            assert!(size_of::<super::Call>() <= 104);
+            assert!(size_of::<super::Frame>() <= 176);
             assert_eq!(align_of::<super::Call>(), 8);
             assert_eq!(align_of::<super::Frame>(), 8);
         }

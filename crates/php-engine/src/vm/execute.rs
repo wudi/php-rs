@@ -376,8 +376,7 @@ impl Vm<'_> {
             let batch_loops = batch_loops && self.integer_batches_enabled;
             if batch_loops {
                 self.run_ops::<true>(fi, &oa);
-            } else if self.fpm_fast_cache
-                && self.frames[fi].flags & fflags::MAIN == 0
+            } else if self.frames[fi].flags & fflags::MAIN == 0
                 && self.const_expr_loc.is_none()
                 && self.delayed_oom.is_none()
             {
@@ -398,7 +397,7 @@ impl Vm<'_> {
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         'frame: loop {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            if self.fpm_fast_cache && self.frames[fi].flags & fflags::MAIN == 0 {
+            if self.is_jit_enabled() && self.frames[fi].flags & fflags::MAIN == 0 {
                 let mut code_ptr = oa.fast_jit_code.get();
                 if code_ptr == 0 {
                     let hits = oa.fast_jit_hits.get().wrapping_add(1);
@@ -936,15 +935,15 @@ impl Vm<'_> {
                             }
                             Opcode::JmpZ | Opcode::JmpNz => {
                                 let nz = op.code == Opcode::JmpNz;
+                                let mut clear_tmp_str = None;
                                 let taken = match op.op1 {
                                     Operand::Tmp(i) => match &slots[i as usize] {
                                         Zval::Bool(b) => Some(*b == nz),
                                         Zval::Long(l) => Some((*l != 0) == nz),
                                         Zval::Null => Some(!nz),
                                         Zval::Str(s) => {
-                                            let t = (!s.is_empty() && s.as_bytes() != b"0") == nz;
-                                            slots[i as usize] = Zval::Undef;
-                                            Some(t)
+                                            clear_tmp_str = Some(i as usize);
+                                            Some((!s.is_empty() && s.as_bytes() != b"0") == nz)
                                         }
                                         _ => None,
                                     },
@@ -963,11 +962,17 @@ impl Vm<'_> {
                                 };
                                 if let Some(t) = taken {
                                     if !t {
+                                        if let Some(idx) = clear_tmp_str {
+                                            slots[idx] = Zval::Undef;
+                                        }
                                         ip += 1;
                                         continue;
                                     }
                                     let target = op.jmp as usize;
                                     if target > ip {
+                                        if let Some(idx) = clear_tmp_str {
+                                            slots[idx] = Zval::Undef;
+                                        }
                                         ip = target;
                                         continue;
                                     }
@@ -1559,7 +1564,14 @@ impl Vm<'_> {
                             },
                             _ => None,
                         };
-                        let val_ok = if key_ok.is_some() {
+                        let has_ref_at_key =
+                            match (&key_ok, &self.frames[fi].slots[arr_slot as usize]) {
+                                (Some(Some(k)), Zval::Arr(a)) => {
+                                    a.query(k, |v| matches!(v, Zval::Ref(_))) == Some(true)
+                                }
+                                _ => false,
+                            };
+                        let val_ok = if key_ok.is_some() && !has_ref_at_key {
                             match data_op {
                                 Operand::Const(i) => Some(literals[i as usize].clone()),
                                 Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
@@ -1649,8 +1661,7 @@ impl Vm<'_> {
                         if let Some((cid, midx)) = oa.static_method_cache.get_named(op.jmp) {
                             let ce = crate::class::class_by_id(cid);
                             if let Some((_, func)) = ce.methods.get_index(midx) {
-                                if self.fpm_fast_cache
-                                    && func.is_static()
+                                if func.is_static()
                                     && matches!(func.body, crate::func::FuncBody::User(_))
                                 {
                                     self.frames[fi].ip = ip as u32 + 1;
@@ -2808,7 +2819,7 @@ impl Vm<'_> {
                         if let Some(same) = same {
                             self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
                             fuse(self);
-                            cursor.fast_pure = self.fpm_fast_cache
+                            cursor.fast_pure = self.delayed_oom.is_none()
                                 && self.frames[fi].ip as usize > ip
                                 && self.safepoint.get() == 0;
                             return;
@@ -2826,16 +2837,12 @@ impl Vm<'_> {
                     && x.rc_count() == 1
                 {
                     let valid = x.is_valid_utf8() && y.is_valid_utf8();
-                    let Zval::Str(x) = a else { unreachable!() };
-                    let mut bytes = x.into_buffer();
-                    // zend_string_extend requests the exact new length, not
-                    // Vec's geometric capacity (observable at memory_limit).
-                    bytes.reserve_exact(y.len());
-                    bytes.extend_from_slice(y);
+                    let Zval::Str(mut x) = a else { unreachable!() };
+                    x.extend_exact(y.as_bytes());
                     let value = if valid {
-                        ZStr::from_valid_utf8_buffer(bytes)
+                        ZStr::from_template(x.rc(), true, false)
                     } else {
-                        ZStr::from_buffer(bytes)
+                        x
                     };
                     self.set(fi, op.result, Zval::Str(value));
                     return;
@@ -3073,11 +3080,15 @@ impl Vm<'_> {
                 };
                 if taken {
                     self.frames[fi].ip = op.jmp;
-                    if fast_taken && op.jmp as usize > ip {
-                        cursor.fast_pure = self.fpm_fast_cache;
+                    if fast_taken
+                        && op.jmp as usize > ip
+                        && self.delayed_oom.is_none()
+                        && self.safepoint.get() == 0
+                    {
+                        cursor.fast_pure = true;
                     }
-                } else if fast_taken {
-                    cursor.fast_pure = self.fpm_fast_cache;
+                } else if fast_taken && self.delayed_oom.is_none() && self.safepoint.get() == 0 {
+                    cursor.fast_pure = true;
                 }
             }
             JmpZEx | JmpNzEx => {
@@ -3176,7 +3187,7 @@ impl Vm<'_> {
                     Zval::Str(a) => a,
                     _ => ZStr::empty(),
                 };
-                acc.make_mut().extend_from_slice(&s);
+                acc.extend_from_slice(&s);
                 self.set(fi, op.result, Zval::Str(acc));
             }
 

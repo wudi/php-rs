@@ -8,9 +8,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::array::{ArrayHandle, BoxArray, WeakArray};
+use crate::array::{ArrayHandle, BoxArray, FastHashMap, FastHashSet, WeakArray};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
 use crate::array::ZArray;
@@ -44,7 +44,14 @@ fn hrtime() -> u64 {
     start.elapsed().as_nanos() as u64
 }
 
+const GC_FLAG_ENABLED: u8 = 1 << 0;
+const GC_FLAG_ACTIVE: u8 = 1 << 1;
+const GC_FLAG_COLLECTING: u8 = 1 << 2;
+const GC_FLAG_PENDING: u8 = 1 << 3;
+const GC_FLAG_SUPPRESS: u8 = 1 << 4;
+
 thread_local! {
+    static GC_FLAGS: Cell<u8> = const { Cell::new(GC_FLAG_ENABLED) };
     static ROOTS: RefCell<RootBuffer> = const {
         RefCell::new(RootBuffer {
             slots: Vec::new(),
@@ -55,11 +62,6 @@ thread_local! {
     /// `GC_G(buf_size)`: the root buffer's capacity (it only reports, except
     /// that gc_adjust_threshold cannot raise the threshold past it)
     static BUF_SIZE: Cell<usize> = const { Cell::new(BUF_DEFAULT) };
-    static ENABLED: Cell<bool> = const { Cell::new(true) };
-    static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// traversing / freeing: refcount changes are not new roots
-    static COLLECTING: Cell<bool> = const { Cell::new(false) };
-    static PENDING: Cell<bool> = const { Cell::new(false) };
     /// Roots that hit `gc_possible_root_when_full`: held (ADDREF) until the
     /// collection they triggered has finished, then inserted if still live.
     static OVERFLOW: RefCell<Vec<Overflow>> = const { RefCell::new(Vec::new()) };
@@ -67,7 +69,20 @@ thread_local! {
     /// `GC_G(activated_at)`: `gc_reset()`'s timestamp
     static ACTIVATED_AT: Cell<u64> = const { Cell::new(0) };
     /// arrays that are compile-time literals (Zend's immutable arrays)
-    static IMMUTABLE: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
+    static IMMUTABLE: RefCell<FastHashSet<usize>> = RefCell::new(Default::default());
+}
+
+#[inline(always)]
+fn set_flag(bit: u8, on: bool) {
+    GC_FLAGS.with(|f| {
+        let cur = f.get();
+        f.set(if on { cur | bit } else { cur & !bit });
+    });
+}
+
+#[inline(always)]
+fn get_flag(bit: u8) -> bool {
+    GC_FLAGS.with(|f| f.get() & bit != 0)
 }
 
 /// A buffer entry. Zend keeps the bare `zend_refcounted*`, and the owner
@@ -123,57 +138,59 @@ fn push_root(r: Root) -> u32 {
 
 fn defer_overflow(item: Overflow) {
     OVERFLOW.with(|q| q.borrow_mut().push(item));
-    PENDING.with(|p| p.set(true));
+    set_flag(GC_FLAG_PENDING, true);
     crate::object::request_safepoint();
-}
-
-thread_local! {
-    /// set while releasing zvals that Zend destroys without `gc_check_possible_root`
-    static SUPPRESS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `zend_vm_stack_free_args` frees argument zvals with `zval_ptr_dtor_nogc`,
 /// which does not call `gc_check_possible_root`; releasing them in Rust must
 /// not register a possible root the reference never had.
+#[inline]
 pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<bool>);
+    struct Restore(Option<u8>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some(old) = self.0 {
-                let _ = SUPPRESS.try_with(|s| s.set(old));
+            if let Some(old_bit) = self.0 {
+                let _ = GC_FLAGS.try_with(|s| {
+                    let cur = s.get();
+                    s.set((cur & !GC_FLAG_SUPPRESS) | old_bit);
+                });
             }
         }
     }
-    let _restore = Restore(SUPPRESS.try_with(|s| s.replace(true)).ok());
+    let old = GC_FLAGS
+        .try_with(|s| {
+            let cur = s.get();
+            s.set(cur | GC_FLAG_SUPPRESS);
+            cur & GC_FLAG_SUPPRESS
+        })
+        .ok();
+    let _restore = Restore(old);
     f()
-}
-
-/// The root buffers are thread-locals: at thread exit their destructors free
-/// the deferred roots, and a drop there must not buffer again (the buffer it
-/// would push into may be the one being destroyed, which recurses forever).
-/// Zend's shutdown frees the store without collecting, so nothing is lost.
-fn buffers_gone() -> bool {
-    ROOTS
-        .try_with(|_| ())
-        .and_then(|()| OVERFLOW.try_with(|_| ()))
-        .and_then(|()| SUPPRESS.try_with(|_| ()))
-        .is_err()
 }
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 #[inline]
 pub fn possible_root(o: &Rc<ZObject>) {
-    if o.gc_idx.get() != 0
-        || buffers_gone()
-        || COLLECTING.with(|a| a.get())
-        || SUPPRESS.with(|s| s.get())
-    {
+    if o.gc_idx.get() != 0 {
+        return;
+    }
+    let Ok(flags) = GC_FLAGS.try_with(Cell::get) else {
+        return;
+    };
+    if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
         return;
     }
     // `gc_possible_root_when_full`: collect before this root is inserted, and
     // keep an extra reference so the collection cannot free it.
-    if !ACTIVE.with(|a| a.get()) && ENABLED.with(|e| e.get()) && buffer_full() {
+    if flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED && buffer_full() {
+        if OVERFLOW.try_with(|_| ()).is_err() {
+            return;
+        }
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
+        return;
+    }
+    if ROOTS.try_with(|_| ()).is_err() {
         return;
     }
     let idx = push_root(Root::Obj(WeakZObj::from_rc(o)));
@@ -183,11 +200,13 @@ pub fn possible_root(o: &Rc<ZObject>) {
 /// ... for a reference.
 #[inline]
 pub fn possible_ref_root(r: &Rc<Reference>) {
-    if r.gc_idx.get() != 0
-        || buffers_gone()
-        || COLLECTING.with(|a| a.get())
-        || SUPPRESS.with(|s| s.get())
-    {
+    if r.gc_idx.get() != 0 {
+        return;
+    }
+    let Ok(flags) = GC_FLAGS.try_with(Cell::get) else {
+        return;
+    };
+    if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
         return;
     }
     // only references holding collectable values can be in a cycle. A failed
@@ -199,8 +218,14 @@ pub fn possible_ref_root(r: &Rc<Reference>) {
         return;
     }
     drop(v);
-    if !ACTIVE.with(|a| a.get()) && ENABLED.with(|e| e.get()) && buffer_full() {
+    if flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED && buffer_full() {
+        if OVERFLOW.try_with(|_| ()).is_err() {
+            return;
+        }
         defer_overflow(Overflow::Ref(ZRef::from_rc(r.clone())));
+        return;
+    }
+    if ROOTS.try_with(|_| ()).is_err() {
         return;
     }
     let idx = push_root(Root::Ref(Rc::downgrade(r)));
@@ -282,14 +307,18 @@ pub fn is_immutable(a: &ArrayHandle) -> bool {
 }
 
 pub fn take_pending() -> bool {
-    PENDING.with(|p| p.replace(false))
+    GC_FLAGS.with(|f| {
+        let cur = f.get();
+        f.set(cur & !GC_FLAG_PENDING);
+        cur & GC_FLAG_PENDING != 0
+    })
 }
 
 /// A root-buffer overflow is waiting for the next safepoint. Zend collects
 /// synchronously inside the `gc_possible_root` call instead, so whatever the
 /// interrupted destruction does afterwards happens after the collection.
 pub fn is_pending() -> bool {
-    PENDING.with(|p| p.get())
+    get_flag(GC_FLAG_PENDING)
 }
 
 /// `gc_reset`: request startup restores the collector's globals. A worker
@@ -311,10 +340,10 @@ pub fn reset() {
     IMMUTABLE.with(|s| s.borrow_mut().clear());
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
     BUF_SIZE.with(|b| b.set(BUF_DEFAULT));
-    ENABLED.with(|e| e.set(true));
-    ACTIVE.with(|a| a.set(false));
-    COLLECTING.with(|a| a.set(false));
-    PENDING.with(|p| p.set(false));
+    set_flag(GC_FLAG_ENABLED, true);
+    set_flag(GC_FLAG_ACTIVE, false);
+    set_flag(GC_FLAG_COLLECTING, false);
+    set_flag(GC_FLAG_PENDING, false);
     STATS.with(|s| *s.borrow_mut() = GcStats::default());
     ACTIVATED_AT.with(|a| a.set(hrtime()));
 }
@@ -352,13 +381,13 @@ pub(crate) fn release_request_references() {
 }
 
 pub fn set_enabled(on: bool) {
-    ENABLED.with(|e| e.set(on));
+    set_flag(GC_FLAG_ENABLED, on);
 }
 pub fn enabled() -> bool {
-    ENABLED.with(|e| e.get())
+    get_flag(GC_FLAG_ENABLED)
 }
 pub fn active() -> bool {
-    ACTIVE.with(|a| a.get())
+    get_flag(GC_FLAG_ACTIVE)
 }
 pub fn status() -> (i64, i64, usize, usize) {
     let (runs, collected) = STATS.with(|s| {
@@ -456,7 +485,7 @@ impl WeakNode {
 /// an expired entry's address cannot be reused by another Rc in that interval.
 #[derive(Default)]
 struct Graph {
-    handles: RefCell<HashMap<Key, WeakNode>>,
+    handles: RefCell<FastHashMap<Key, WeakNode>>,
 }
 
 impl Graph {
@@ -717,9 +746,9 @@ struct WmMark {
 
 struct Collector {
     graph: Graph,
-    nodes: HashMap<Key, Node>,
+    nodes: FastHashMap<Key, Node>,
     /// `(map ptr, key ptr)` → how this entry was marked
-    wm: HashMap<(usize, usize), WmMark>,
+    wm: FastHashMap<(usize, usize), WmMark>,
     /// Grey maps/keys discovered while painting the other side black.
     /// `gc_scan_roots` scans these after the original roots.
     extra: Vec<Key>,
@@ -1078,7 +1107,7 @@ impl Vm<'_> {
         if active() {
             return 0;
         }
-        ACTIVE.with(|a| a.set(true));
+        set_flag(GC_FLAG_ACTIVE, true);
         let start = hrtime();
         let mut total = 0;
         // objects whose destructors ran stay (as zombies) in the buffer
@@ -1097,7 +1126,7 @@ impl Vm<'_> {
             }
             break;
         }
-        ACTIVE.with(|a| a.set(false));
+        set_flag(GC_FLAG_ACTIVE, false);
         let elapsed = hrtime().saturating_sub(start);
         STATS.with(|s| s.borrow_mut().collector_ns += elapsed);
         total as i64
@@ -1169,15 +1198,15 @@ impl Vm<'_> {
         if keys.is_empty() {
             return (0, None);
         }
-        COLLECTING.with(|a| a.set(true));
+        set_flag(GC_FLAG_COLLECTING, true);
         STATS.with(|s| s.borrow_mut().runs += 1);
         // Zend's GC uses its own allocator arena, not request memory: these
         // Rust maps must not count against memory_limit or trip a second OOM.
         let _gc_pause = crate::mem::pause();
         let mut c = Collector {
             graph,
-            nodes: HashMap::new(),
-            wm: HashMap::new(),
+            nodes: FastHashMap::default(),
+            wm: FastHashMap::default(),
             extra: Vec::new(),
         };
         // our own handles are not references from the heap (a carried
@@ -1296,7 +1325,7 @@ impl Vm<'_> {
             // release our holds on what survives this pass: destructors may
             // free those objects normally
             held_objs.retain(|o| !removed.contains(&Key::Obj(o.as_ptr())));
-            COLLECTING.with(|a| a.set(false));
+            set_flag(GC_FLAG_COLLECTING, false);
             let mut next = Vec::new();
             // `EG(active_fiber)`: only then do destructors run on the
             // collector's own fiber (`gc_call_destructors_in_fiber`); from the
@@ -1319,7 +1348,7 @@ impl Vm<'_> {
                             self.call_destructor(&o, &d);
                         }
                         if self.bailout {
-                            ACTIVE.with(|a| a.set(false));
+                            set_flag(GC_FLAG_ACTIVE, false);
                             return (0, None);
                         }
                     }
@@ -1334,7 +1363,7 @@ impl Vm<'_> {
             let dtor_ns = hrtime().saturating_sub(dtor_start);
             STATS.with(|s| s.borrow_mut().dtor_ns += dtor_ns);
             if self.bailout {
-                ACTIVE.with(|a| a.set(false));
+                set_flag(GC_FLAG_ACTIVE, false);
                 return (0, None);
             }
             // PHP's GC_DELREF does not free: a count of 0 stays buffered for
@@ -1352,7 +1381,7 @@ impl Vm<'_> {
                 }
             }
             zombies = Some(keep);
-            COLLECTING.with(|a| a.set(true));
+            set_flag(GC_FLAG_COLLECTING, true);
             // Only retained nodes are needed to rank the remaining garbage.
             for object in &held_objs {
                 c.graph.object(object.rc());
@@ -1403,24 +1432,24 @@ impl Vm<'_> {
                 .map_or(u32::MAX, |n| n.rank)
         };
         held_objs.sort_by_key(rank);
-        let object_index: HashMap<_, _> = held_objs
+        let object_index: FastHashMap<_, _> = held_objs
             .iter()
             .enumerate()
             .map(|(index, value)| (value.as_ptr(), index))
             .collect();
-        let array_index: HashMap<_, _> = held_arrays
+        let array_index: FastHashMap<_, _> = held_arrays
             .iter()
             .enumerate()
             .map(|(index, value)| (ArrayHandle::as_ptr(value), index))
             .collect();
-        let reference_index: HashMap<_, _> = held_refs
+        let reference_index: FastHashMap<_, _> = held_refs
             .iter()
             .enumerate()
             .map(|(index, value)| (Rc::as_ptr(value), index))
             .collect();
         c.graph.clear();
         // a WeakMap entry dies with its key
-        let dead: std::collections::HashSet<usize> = garbage
+        let dead: FastHashSet<usize> = garbage
             .iter()
             .filter_map(|k| match k {
                 Key::Obj(p) => Some(*p as usize),
@@ -1471,7 +1500,7 @@ impl Vm<'_> {
         drop(held_arrays);
         drop(held_refs);
         crate::object::set_no_dtors(false);
-        COLLECTING.with(|a| a.set(false));
+        set_flag(GC_FLAG_COLLECTING, false);
         // re-buffer surviving keys now that refcount drops are roots again
         drop(weak_alive);
         let free_ns = hrtime().saturating_sub(free_start);

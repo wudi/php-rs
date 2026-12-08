@@ -254,7 +254,7 @@ pub fn notify_freed(o: &crate::object::ZObject) {
 /// `gc_collect_white`: an entry dies with its key. The values are returned
 /// still alive so the collector can dismantle a value that is itself garbage
 /// before the last `Rc` drops.
-pub fn purge_collected_keys(dead: &std::collections::HashSet<usize>) -> Vec<Zval> {
+pub fn purge_collected_keys(dead: &crate::array::FastHashSet<usize>) -> Vec<Zval> {
     let mut held = Vec::new();
     if dead.is_empty() {
         return held;

@@ -780,7 +780,7 @@ unsafe fn try_call_fast_abi_fused(
         }
         let c = &mut *ctx;
         let len = (end - ip) as i64;
-        if !vm.fpm_fast_cache
+        if !vm.is_jit_enabled()
             || c.timeout_countdown <= len
             || vm.exception.is_some()
             || vm.exiting
@@ -943,7 +943,7 @@ unsafe extern "C" fn helper_fast_do_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 
         if let Some(call) = vm.frames[fi].calls.last()
             && let crate::func::FuncBody::User(callee_oa) = &call.func.body
             && callee_oa.fast_abi_code.get() > 1
-            && vm.fpm_fast_cache
+            && vm.is_jit_enabled()
             && vm.exception.is_none()
             && !vm.exiting
             && !vm.bailout
@@ -1010,8 +1010,7 @@ unsafe extern "C" fn helper_fast_do_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 
             return finish_slow_events(c, vm, oa, ip);
         }
         // Fast pure builtin dispatch without Frame/Arguments allocation!
-        if vm.fpm_fast_cache
-            && vm.exception.is_none()
+        if vm.exception.is_none()
             && !vm.exiting
             && !vm.bailout
             && vm.delayed_oom.is_none()
@@ -1246,7 +1245,13 @@ unsafe extern "C" fn helper_assign_dim(ctx: *mut JitCtx, op_idx: u32) -> u64 {
                 },
                 _ => None,
             };
-            let val_ok = if key_ok.is_some() {
+            let has_ref_at_key = match (&key_ok, &vm.frames[fi].slots[arr_slot as usize]) {
+                (Some(Some(k)), Zval::Arr(a)) => {
+                    a.query(k, |v| matches!(v, Zval::Ref(_))) == Some(true)
+                }
+                _ => false,
+            };
+            let val_ok = if key_ok.is_some() && !has_ref_at_key {
                 match data_op {
                     Operand::Const(i) => Some(literals[i as usize].clone()),
                     Operand::Cv(i) => match &vm.frames[fi].slots[i as usize] {
