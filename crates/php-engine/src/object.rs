@@ -11,11 +11,12 @@
 use crate::array::BoxArray;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
 use crate::class::ClassEntry;
+use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -196,21 +197,21 @@ pub enum Extra {
 
 /// A weak object handle with zero extra heap allocation.
 #[derive(Clone)]
-pub struct WeakZObj(Weak<ZObject>);
+pub struct WeakZObj(KernelWeak<ZObject>);
 
 impl WeakZObj {
     #[inline(always)]
     pub fn new() -> Self {
-        Self(Weak::new())
+        Self(KernelWeak::new())
     }
 
     #[inline(always)]
-    pub(crate) fn from_rc(object: &Rc<ZObject>) -> Self {
-        Self(Rc::downgrade(object))
+    pub(crate) fn from_rc(object: &KernelRc<ZObject>) -> Self {
+        Self(KernelRc::downgrade(object))
     }
 
     #[inline(always)]
-    pub fn upgrade(&self) -> Option<Rc<ZObject>> {
+    pub(crate) fn upgrade(&self) -> Option<KernelRc<ZObject>> {
         self.0.upgrade()
     }
 
@@ -260,8 +261,8 @@ pub struct ZObject {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<WeakZObj>() == size_of::<Weak<ZObject>>());
-    assert!(size_of::<Option<WeakZObj>>() == size_of::<WeakZObj>());
+    assert!(size_of::<WeakZObj>() == 8);
+    assert!(size_of::<Option<WeakZObj>>() == 8);
 };
 
 /// Enter or leave the shutdown destructor sweep.
@@ -335,7 +336,7 @@ struct Store {
     // Additional identity metadata is uncharged. The store's bootstrap weak
     // handle is removed by ZObject::drop before the rest of the payload drops.
     serials: Vec<u64>,
-    objects: OwnedVec<Option<Weak<ZObject>>>,
+    objects: OwnedVec<Option<KernelWeak<ZObject>>>,
     free: Vec<u32>,
     // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
     // a freed handle is NOT put back on the free list.
@@ -376,7 +377,7 @@ pub(crate) fn warm_store() {
 
 thread_local! {
     static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new(), no_reuse: false }) };
-    static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
+    static DTOR_QUEUE: RefCell<Vec<KernelRc<ZObject>>> = const { RefCell::new(Vec::new()) };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
     /// under `free_obj` in Zend, so such a value's handle is reused first.
@@ -386,7 +387,7 @@ thread_local! {
 }
 
 /// A handle to an object (`zval` IS_OBJECT).
-pub struct ZObj(Rc<ZObject>);
+pub struct ZObj(KernelRc<ZObject>);
 
 impl Clone for ZObj {
     #[inline]
@@ -400,7 +401,7 @@ impl ZObj {
     /// PHP does not incref an object to read it, so this must not mark a
     /// possible GC root the way a real `unset` does.
     pub fn drop_borrow(self) {
-        if Rc::strong_count(&self.0) > 1 {
+        if KernelRc::strong_count(&self.0) > 1 {
             // A non-final Rc release cannot run payload destruction or PHP.
             // Suppress only this read handle's possible-root notification.
             crate::vm::gc::suppress_roots(|| drop(self));
@@ -416,7 +417,7 @@ impl ZObj {
 
 impl Drop for ZObj {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.0) == 1 {
+        if KernelRc::strong_count(&self.0) == 1 {
             if self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
                 && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
                 && !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
@@ -554,7 +555,7 @@ impl Drop for ZObject {
                             s.try_borrow().ok().is_some_and(|s| {
                                 s.objects.iter().flatten().any(|weak| {
                                     weak.upgrade().is_some_and(|other| {
-                                        !std::ptr::eq(Rc::as_ptr(&other), self_ptr)
+                                        !std::ptr::eq(KernelRc::as_ptr(&other), self_ptr)
                                             && other.props.borrow().iter().any(|pv| {
                                                 matches!(pv, Zval::Ref(r2) if ZRef::ptr_eq(r, r2))
                                             })
@@ -571,7 +572,9 @@ impl Drop for ZObject {
                 }
             }
         }
-        drop(std::mem::take(self.props.get_mut()));
+        let mut props = std::mem::take(self.props.get_mut());
+        props.retire_slots();
+        drop(props);
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));
         // A value with a destructor is only queued here; Zend's `free_obj`
@@ -612,7 +615,7 @@ impl ZObj {
 
     pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
         let n = props.len();
-        let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
+        let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
                 let handle = match s.pop_free() {
@@ -663,16 +666,16 @@ impl ZObj {
     }
     #[inline]
     pub fn ptr_eq(a: &ZObj, b: &ZObj) -> bool {
-        Rc::ptr_eq(&a.0, &b.0)
+        KernelRc::ptr_eq(&a.0, &b.0)
     }
     pub fn downgrade(&self) -> WeakZObj {
         WeakZObj::from_rc(&self.0)
     }
-    pub fn from_rc(rc: Rc<ZObject>) -> ZObj {
+    pub(crate) fn from_rc(rc: KernelRc<ZObject>) -> ZObj {
         Self(rc)
     }
     pub fn refcount(&self) -> usize {
-        Rc::strong_count(&self.0)
+        KernelRc::strong_count(&self.0)
     }
     pub fn flags(&self) -> u32 {
         self.0.flags.get()
@@ -712,11 +715,11 @@ impl ZObj {
         let Some(order) = order.as_ref() else { return };
         list.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(usize::MAX));
     }
-    pub fn rc(&self) -> &Rc<ZObject> {
+    pub(crate) fn rc(&self) -> &KernelRc<ZObject> {
         &self.0
     }
     pub fn as_ptr(&self) -> *const ZObject {
-        Rc::as_ptr(&self.0)
+        KernelRc::as_ptr(&self.0)
     }
 
     /// Attach traced native state to an object without replacing existing engine
@@ -786,7 +789,7 @@ pub fn dtors_pending() -> bool {
     crate::safepoint::test(crate::safepoint::DTORS)
 }
 
-pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {
+pub(crate) fn take_dtor_queue() -> Vec<KernelRc<ZObject>> {
     crate::safepoint::assign(crate::safepoint::DTORS, false);
     DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
@@ -1107,7 +1110,7 @@ mod tests {
         let request = crate::RequestGuard::begin();
         let old = bare_object();
         let strong = old.refcount();
-        let weak = Rc::weak_count(&old.0);
+        let weak = KernelRc::weak_count(&old.0);
         crate::mem::calibrate();
         let charged = crate::mem::usage_now();
         let identity = ObjectIdentity::capture(&old).unwrap();
@@ -1118,7 +1121,7 @@ mod tests {
         assert_eq!(allocations, 0);
         assert_eq!(crate::mem::usage_now(), charged);
         assert_eq!(old.refcount(), strong);
-        assert_eq!(Rc::weak_count(&old.0), weak);
+        assert_eq!(KernelRc::weak_count(&old.0), weak);
         assert!(ZObj::ptr_eq(&identity.resolve().unwrap(), &old));
         assert_eq!(old.refcount(), strong);
         let handle = old.handle();

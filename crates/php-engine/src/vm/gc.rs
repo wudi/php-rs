@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::rc::{Rc, Weak};
 
 use crate::array::ZArray;
+use crate::kernel::rc::KernelRc;
 use crate::object::{Extra, WeakZObj, ZObj, ZObject, oflags};
 use crate::vm::Vm;
 use crate::zval::{Reference, ZRef, Zval};
@@ -171,7 +172,7 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
 
 /// `gc_check_possible_root` for an object whose refcount was decremented.
 #[inline]
-pub fn possible_root(o: &Rc<ZObject>) {
+pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
     if o.gc_idx.get() != 0 {
         return;
     }
@@ -239,7 +240,7 @@ fn drain_overflow() {
     for item in items {
         match item {
             Overflow::Obj(o) => {
-                if o.rc().gc_idx.get() == 0 && Rc::strong_count(o.rc()) > 1 {
+                if o.rc().gc_idx.get() == 0 && KernelRc::strong_count(o.rc()) > 1 {
                     let idx = push_root(Root::Obj(o.downgrade()));
                     o.rc().gc_idx.set(idx);
                 }
@@ -448,7 +449,7 @@ enum WeakNode {
 }
 
 enum StrongNode {
-    Obj(Rc<ZObject>),
+    Obj(KernelRc<ZObject>),
     Arr(ArrayHandle),
     Ref(Rc<Reference>),
 }
@@ -496,7 +497,7 @@ impl Graph {
         key
     }
 
-    fn object(&self, value: &Rc<ZObject>) -> Key {
+    fn object(&self, value: &KernelRc<ZObject>) -> Key {
         self.remember(WeakNode::Obj(WeakZObj::from_rc(value)))
     }
 
@@ -766,7 +767,7 @@ fn key_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
         zval_key(graph, v, &mut ks);
         if let Some(val) = ks.into_iter().next() {
             graph.object(map);
-            out.push((Rc::as_ptr(map), val));
+            out.push((KernelRc::as_ptr(map), val));
         }
     });
     out
@@ -780,7 +781,7 @@ fn map_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
         zval_key(graph, v, &mut ks);
         if let Some(val) = ks.into_iter().next() {
             graph.object(key);
-            out.push((Rc::as_ptr(key), val));
+            out.push((KernelRc::as_ptr(key), val));
         }
     });
     out
@@ -1137,7 +1138,7 @@ impl Vm<'_> {
     fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, Option<Vec<ZObj>>) {
         let graph = Graph::default();
         // possible roots, in buffer order
-        let mut roots: Vec<Rc<ZObject>> = Vec::new();
+        let mut roots: Vec<KernelRc<ZObject>> = Vec::new();
         let mut refs: Vec<Rc<Reference>> = Vec::new();
         // slot order, holes included: `gc_compact` needs them to decide
         // which end of the buffer a white root moves to
@@ -1374,7 +1375,7 @@ impl Vm<'_> {
             // (bug #76427).
             let mut keep = Vec::new();
             for o in next {
-                if Rc::strong_count(o.rc()) == 1 {
+                if KernelRc::strong_count(o.rc()) == 1 {
                     keep.push(o);
                 } else {
                     drop(o);

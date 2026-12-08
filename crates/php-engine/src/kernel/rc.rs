@@ -76,6 +76,49 @@ impl<T> KernelRc<T> {
         }
     }
 
+    #[inline]
+    pub(crate) fn new_cyclic<F>(data_fn: F) -> Self
+    where
+        F: FnOnce(&KernelWeak<T>) -> T,
+    {
+        assert!(
+            align_of::<RcInner<T>>() <= 8,
+            "KernelRc requires align <= 8"
+        );
+        let bytes = size_of::<RcInner<T>>();
+        let (raw, _bin, _cap, charge) = unsafe { alloc_bytes_deferred(bytes) };
+        let ptr = raw.cast::<RcInner<T>>();
+        unsafe {
+            ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(Cell::new(0));
+            ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(Cell::new(1));
+        }
+        if charge != 0 && !crate::mem::accounting_paused() {
+            crate::mem::note_alloc(charge);
+        }
+        // Hold the implicit weak count in a KernelWeak so an unwind in `data_fn`
+        // decrements `weak` and frees the uninitialized allocation cleanly.
+        let init_weak = KernelWeak {
+            ptr,
+            _marker: PhantomData,
+        };
+        let value = data_fn(&init_weak);
+        unsafe {
+            ptr::addr_of_mut!((*ptr.as_ptr()).value).write(value);
+            ptr.as_ref().strong.set(1);
+        }
+        // Transfer the implicit weak count from `init_weak` to the new `KernelRc`.
+        std::mem::forget(init_weak);
+        Self {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_ptr(this: &Self) -> *const T {
+        unsafe { ptr::addr_of!((*this.ptr.as_ptr()).value) }
+    }
+
     #[inline(always)]
     fn inner(&self) -> &RcInner<T> {
         unsafe { self.ptr.as_ref() }
@@ -215,17 +258,41 @@ impl<T> Drop for KernelRc<T> {
 
 impl<T> KernelWeak<T> {
     #[inline(always)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            ptr: NonNull::dangling(),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn is_dangling(&self) -> bool {
+        self.ptr == NonNull::dangling()
+    }
+
+    #[inline(always)]
     pub(crate) fn as_ptr(&self) -> *const T {
-        unsafe { ptr::addr_of!((*self.ptr.as_ptr()).value) }
+        if self.is_dangling() {
+            NonNull::<T>::dangling().as_ptr()
+        } else {
+            unsafe { ptr::addr_of!((*self.ptr.as_ptr()).value) }
+        }
     }
 
     #[inline(always)]
     pub(crate) fn strong_count(&self) -> usize {
-        unsafe { self.ptr.as_ref().strong.get() }
+        if self.is_dangling() {
+            0
+        } else {
+            unsafe { self.ptr.as_ref().strong.get() }
+        }
     }
 
     #[inline]
     pub(crate) fn upgrade(&self) -> Option<KernelRc<T>> {
+        if self.is_dangling() {
+            return None;
+        }
         let inner = unsafe { self.ptr.as_ref() };
         let s = inner.strong.get();
         if s == 0 {
@@ -243,8 +310,10 @@ impl<T> KernelWeak<T> {
 impl<T> Clone for KernelWeak<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
-        let inner = unsafe { self.ptr.as_ref() };
-        inner.weak.set(inner.weak.get() + 1);
+        if !self.is_dangling() {
+            let inner = unsafe { self.ptr.as_ref() };
+            inner.weak.set(inner.weak.get() + 1);
+        }
         Self {
             ptr: self.ptr,
             _marker: PhantomData,
@@ -255,6 +324,9 @@ impl<T> Clone for KernelWeak<T> {
 impl<T> Drop for KernelWeak<T> {
     #[inline]
     fn drop(&mut self) {
+        if self.is_dangling() {
+            return;
+        }
         unsafe {
             let inner = self.ptr.as_ref();
             let w = inner.weak.get() - 1;

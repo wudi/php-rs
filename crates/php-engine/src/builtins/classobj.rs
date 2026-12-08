@@ -187,15 +187,15 @@ pub fn has_weak_entry(o: &ZObj) -> bool {
 
 /// Entries whose weak key is `key`: `(map, value)`. The callback must not
 /// re-enter the map. Clones are the caller's concern; this only borrows.
-pub fn for_each_key_entry(
+pub(crate) fn for_each_key_entry(
     key: *const crate::object::ZObject,
-    mut f: impl FnMut(&Rc<crate::object::ZObject>, &Zval),
+    mut f: impl FnMut(&crate::kernel::rc::KernelRc<crate::object::ZObject>, &Zval),
 ) {
     for map in live_maps() {
         with_map(&map, |d| {
             for (k, v) in d.entries.iter() {
                 let Some(k) = k.upgrade() else { continue };
-                if Rc::as_ptr(&k) == key {
+                if crate::kernel::rc::KernelRc::as_ptr(&k) == key {
                     f(map.rc(), v);
                 }
             }
@@ -204,9 +204,9 @@ pub fn for_each_key_entry(
 }
 
 /// Entries stored in this WeakMap: `(key, value)`.
-pub fn for_each_map_entry(
+pub(crate) fn for_each_map_entry(
     map_ptr: *const crate::object::ZObject,
-    mut f: impl FnMut(&Rc<crate::object::ZObject>, &Zval),
+    mut f: impl FnMut(&crate::kernel::rc::KernelRc<crate::object::ZObject>, &Zval),
 ) {
     for map in live_maps() {
         if map.as_ptr() != map_ptr {
@@ -266,7 +266,7 @@ pub fn purge_collected_keys(dead: &crate::array::FastHashSet<usize>) -> Vec<Zval
             let mut i = 0;
             while i < d.entries.len() {
                 let dead_key = match d.entries[i].0.upgrade() {
-                    Some(k) => dead.contains(&(Rc::as_ptr(&k) as usize)),
+                    Some(k) => dead.contains(&(crate::kernel::rc::KernelRc::as_ptr(&k) as usize)),
                     None => true,
                 };
                 if dead_key {
