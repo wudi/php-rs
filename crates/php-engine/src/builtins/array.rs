@@ -140,16 +140,19 @@ fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn array_values(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let a = arr(args, 0);
-    // array.c:392: an empty input yields a fresh empty array (next free 0)
+    array_values_from(arr(args, 0))
+}
+
+pub(crate) fn array_values_from(a: ArrayHandle) -> Zval {
+    // An empty input yields a fresh empty array with next free index 0.
     if a.is_empty() {
         return Zval::new_arr();
     }
-    if a.is_list() && a.is_packed() && a.next_index() == a.len() as i64 {
+    if a.is_packed() && a.is_list() && a.next_index() == a.len() as i64 {
         return Zval::Arr(a);
     }
     Zval::arr(ZArray::from_owned_list(
-        a.map_entries_owned(|_, value| value.clone()),
+        a.map_entries_owned(|_, value| crate::array::unref_copy(value)),
     ))
 }
 

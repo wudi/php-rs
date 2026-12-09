@@ -221,6 +221,8 @@ def loaded_extensions():
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             _EXT_LOADED = {e.strip().lower()
                            for e in p.stdout.decode("utf-8", "replace").split(",")}
+            if "zend opcache" in _EXT_LOADED:
+                _EXT_LOADED.add("opcache")
         return _EXT_LOADED
 
 

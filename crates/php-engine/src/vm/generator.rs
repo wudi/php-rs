@@ -64,21 +64,10 @@ pub struct GeneratorData {
 /// in it is an error (GH-9916).
 pub fn mark_frames_forced_close(frames: &[Frame]) {
     for f in frames {
-        let Some(mut g) = f.generator().and_then(|w| w.upgrade()).map(ZObj::from_rc) else {
+        let Some(g) = f.generator().and_then(|w| w.upgrade()).map(ZObj::from_rc) else {
             continue;
         };
-        loop {
-            let parent = with_gen(&g, |gd| {
-                gd.forced_close = true;
-                gd.parent
-                    .as_ref()
-                    .and_then(|w| w.upgrade())
-                    .map(ZObj::from_rc)
-            })
-            .flatten();
-            let Some(p) = parent else { break };
-            g = p;
-        }
+        with_gen(&g, |gd| gd.forced_close = true);
     }
 }
 
@@ -184,63 +173,38 @@ impl Vm<'_> {
         with_gen(parent, |p| p.value = value);
     }
 
-    /// Temporarily splice parked `yield from` parent generator frames onto
-    /// `self.frames` for `debug_backtrace()` / exception stack traces.
-    pub(crate) fn splice_parked_gen_parents(&mut self) -> Vec<(usize, ZObj)> {
-        if !self.frames.iter().any(|f| f.flags & fflags::GENERATOR != 0) {
-            return Vec::new();
+    /// Keep the delegating frames for this resume on the VM stack. If the
+    /// fiber suspends, it owns these frames for GC and forced unwinding.
+    /// Backtraces also use this chain, which can differ from the generator
+    /// tree when several generators share a delegate.
+    fn lift_frame(&mut self, g: &ZObj, stacked: &mut smallvec::SmallVec<[ZObj; 4]>) -> bool {
+        if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, g)) {
+            return true;
         }
-        let mut spliced = Vec::new();
-        let mut i = 0;
-        while i < self.frames.len() {
-            if self.frames[i].flags & fflags::GENERATOR != 0
-                && let Some(mut cur) = Self::frame_gen(&self.frames[i])
-            {
-                let mut chain: Vec<(ZObj, Frame)> = Vec::new();
-                loop {
-                    let parent = with_gen(&cur, |gd| {
-                        gd.parent
-                            .as_ref()
-                            .and_then(|w| w.upgrade())
-                            .map(ZObj::from_rc)
-                    })
-                    .flatten();
-                    let Some(p) = parent else { break };
-                    let frame = with_gen(&p, |gd| gd.frame.take()).flatten();
-                    let Some(mut f) = frame else { break };
-                    f.flags |= fflags::NESTED | fflags::GENERATOR;
-                    chain.push((p.clone(), f));
-                    cur = p;
-                }
-                while let Some((p, f)) = chain.pop() {
-                    self.frames.push(f);
-                    self.frames[i..].rotate_right(1);
-                    spliced.push((i, p));
-                    i += 1;
-                }
-            }
-            i += 1;
-        }
-        spliced
+        let Some(mut f) = with_gen(g, |gd| gd.frame.take()).flatten() else {
+            return false;
+        };
+        f.flags |= fflags::NESTED | fflags::GENERATOR;
+        self.frames.push(f);
+        stacked.push(g.clone());
+        true
     }
 
-    /// Restore temporarily spliced `yield from` parent frames back into their
-    /// `GeneratorData`.
-    pub(crate) fn restore_parked_gen_parents(&mut self, mut spliced: Vec<(usize, ZObj)>) {
-        while let Some((idx, g)) = spliced.pop() {
-            if idx < self.frames.len() {
-                let f = self.frames.remove(idx);
-                with_gen(&g, |gd| gd.frame = Some(f));
-            }
+    /// Put lifted frames back into their generators before returning to the
+    /// caller, which must only see its own frames.
+    fn unlift_frames(&mut self, stacked: &mut smallvec::SmallVec<[ZObj; 4]>) {
+        while let Some(g) = stacked.pop() {
+            let Some(f) = self.frames.pop() else { break };
+            with_gen(&g, |gd| gd.frame = Some(f));
         }
     }
 
     /// Resume a generator once (`zend_generator_resume`). The `yield from`
-    /// chain is walked iteratively without lifting parent frames onto
-    /// `self.frames` on every `yield`; parents stay parked in `GeneratorData`
-    /// and are only pushed when a delegate finishes or a backtrace is built.
+    /// chain is walked iteratively and its frames are lifted onto the VM
+    /// stack instead of recursing on the Rust stack, so the depth is not
+    /// limited by the native stack (yield_from_deep_recursion.phpt).
     pub fn gen_resume(&mut self, o: &ZObj, send: Option<Zval>, throw: Option<ZObj>) {
-        let _ = self.gen_resume_inner(o, send, throw);
+        self.gen_resume_inner(o, send, throw);
     }
 
     fn gen_resume_inner(
@@ -250,18 +214,19 @@ impl Vm<'_> {
         mut throw: Option<ZObj>,
     ) -> Option<ZObj> {
         let mut cur = o.clone();
-        let mut cur_on_stack = false;
-        // Parked delegating parents (outer to inner; last one delegates to `cur`).
-        let mut parents: smallvec::SmallVec<[ZObj; 4]> = smallvec::SmallVec::new();
+        // generators whose frames this call lifted onto the VM stack
+        // (outer to inner; the last one is the delegator of `cur`)
+        let mut stacked: smallvec::SmallVec<[ZObj; 4]> = smallvec::SmallVec::new();
         loop {
+            let mut already = stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur));
             // Single borrow to step into a suspended `yield from` generator delegate
-            // (or promote it once finished) without moving parent frames.
+            // (or promote it once finished) without redundant RefCell borrows or clones.
             enum DelegateStep {
                 None,
                 Promote(ZObj),
                 RunningErr,
                 DoInitStop,
-                StepInto(ZObj),
+                StepInto(ZObj, Option<Frame>),
             }
             let step = with_gen(&cur, |g| {
                 let Some(Delegate::Gen(inner)) = &g.delegate else {
@@ -281,19 +246,18 @@ impl Vm<'_> {
                 if do_init && inner_state != GenState::Created {
                     return DelegateStep::DoInitStop;
                 }
-                DelegateStep::StepInto(inner.clone())
+                let frame = if already { None } else { g.frame.take() };
+                DelegateStep::StepInto(inner.clone(), frame)
             })
             .unwrap_or(DelegateStep::None);
             match step {
                 DelegateStep::None => {}
                 DelegateStep::Promote(inner) => {
-                    if !cur_on_stack {
-                        let Some(mut f) = with_gen(&cur, |gd| gd.frame.take()).flatten() else {
+                    if !already {
+                        if !self.lift_frame(&cur, &mut stacked) {
                             break;
-                        };
-                        f.flags |= fflags::NESTED | fflags::GENERATOR;
-                        self.frames.push(f);
-                        cur_on_stack = true;
+                        }
+                        already = true;
                     }
                     let fi = Some(self.frames.len() - 1);
                     self.promote_delegate(&cur, &inner, fi);
@@ -303,14 +267,15 @@ impl Vm<'_> {
                     break;
                 }
                 DelegateStep::DoInitStop => break,
-                DelegateStep::StepInto(inner) => {
-                    if cur_on_stack {
-                        if let Some(f) = self.frames.pop() {
-                            with_gen(&cur, |gd| gd.frame = Some(f));
-                        }
-                        cur_on_stack = false;
+                DelegateStep::StepInto(inner, opt_frame) => {
+                    if !already {
+                        let Some(mut f) = opt_frame else {
+                            break;
+                        };
+                        f.flags |= fflags::NESTED | fflags::GENERATOR;
+                        self.frames.push(f);
+                        stacked.push(cur);
                     }
-                    parents.push(cur);
                     cur = inner;
                     continue;
                 }
@@ -332,8 +297,8 @@ impl Vm<'_> {
                 _ => {
                     g.state = GenState::Running;
                     let target = g.send_target;
-                    let frame = if cur_on_stack { None } else { g.frame.take() };
-                    let array_delegate = !cur_on_stack
+                    let frame = if already { None } else { g.frame.take() };
+                    let array_delegate = !already
                         && g.delegate
                             .as_ref()
                             .is_some_and(|d| !matches!(d, Delegate::Gen(_)));
@@ -365,8 +330,8 @@ impl Vm<'_> {
                     pending,
                 } => (target, frame, array_delegate, pending),
             };
-            let fi = if cur_on_stack {
-                self.frames.len() - 1
+            let (fi, lifted) = if already {
+                (self.frames.len() - 1, false)
             } else {
                 let Some(mut frame) = opt_frame else {
                     break;
@@ -385,13 +350,15 @@ impl Vm<'_> {
                 }
                 frame.flags |= fflags::NESTED | fflags::GENERATOR;
                 self.frames.push(frame);
-                self.frames.len() - 1
+                (self.frames.len() - 1, true)
             };
-            cur_on_stack = false;
             if let Some(v) = send.take()
                 && let Operand::Tmp(i) | Operand::Cv(i) = target
             {
                 self.frames[fi].slots[i as usize] = v;
+            }
+            if lifted {
+                stacked.push(cur.clone());
             }
             if let Some(ex) = throw.take().or(pending) {
                 self.throw(ex);
@@ -401,6 +368,10 @@ impl Vm<'_> {
                 self.discard_yield_values(&cur);
             }
             self.execute(fi);
+            // the frame is popped on yield and on return alike
+            if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur)) {
+                stacked.pop();
+            }
             // Single borrow to finalize state and check for a fresh yield-from delegate.
             let (finished, has_gen_delegate) = with_gen(&cur, |g| {
                 if g.state == GenState::Running {
@@ -425,29 +396,22 @@ impl Vm<'_> {
                 if has_gen_delegate {
                     continue;
                 }
+                self.unlift_frames(&mut stacked);
                 return Some(cur);
             }
             // the delegate returned (or unwound with an exception, which
-            // `promote_delegate` leaves pending): lift its parked delegating
-            // parent onto the stack and carry on in it
-            let Some(parent) = parents.pop() else {
+            // `promote_delegate` leaves pending): carry on in its delegating
+            // parent, whose frame is the top one now
+            let Some(parent) = stacked.last().cloned() else {
                 break;
             };
-            let Some(mut pf) = with_gen(&parent, |gd| gd.frame.take()).flatten() else {
-                break;
-            };
-            pf.flags |= fflags::NESTED | fflags::GENERATOR;
-            self.frames.push(pf);
-            let pfi = Some(self.frames.len() - 1);
-            self.promote_delegate(&parent, &cur, pfi);
+            let fi = Some(self.frames.len() - 1);
+            self.promote_delegate(&parent, &cur, fi);
             cur = parent;
-            cur_on_stack = true;
             send = None;
             throw = None;
         }
-        if cur_on_stack && let Some(f) = self.frames.pop() {
-            with_gen(&cur, |gd| gd.frame = Some(f));
-        }
+        self.unlift_frames(&mut stacked);
         None
     }
 

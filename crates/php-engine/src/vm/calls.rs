@@ -2401,11 +2401,7 @@ impl Vm<'_> {
                 Some(Zval::Bool(a.contains_key(&Key::from_zstr(s))))
             }
             (12, b'a', b"array_values", [Zval::Arr(a)]) => {
-                let mut out = ZArray::with_capacity(a.len());
-                a.for_each_entry(|_, v| {
-                    out.push(v.clone());
-                });
-                Some(Zval::arr(out))
+                Some(crate::builtins::array::array_values_from(a.clone()))
             }
             (10, b'a', b"array_keys", [Zval::Arr(a)]) => {
                 let mut out = ZArray::with_capacity(a.len());
@@ -3366,6 +3362,7 @@ impl Vm<'_> {
             return;
         };
         if op.jmp != 0
+            && !ce.is_trait()
             && c.func.is_static()
             && c.magic_name.is_none()
             && c.this.is_none()
