@@ -92,6 +92,10 @@ return and interpreter resume routines as checked functions. The runtime checks
 timeouts and interrupts at call boundaries and polls within native loops.
 Native double operations preserve signed zero and use the original opcode to
 handle division by zero and produce PHP's observable NaN bits.
+Native scalar code also lowers integer shifts, remainder, and three-way
+comparison, and the numeric intrinsics for absolute value, integer division,
+integer minimum and maximum, square root, floor, ceiling, and floating-point
+classification.
 
 Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
 `native_func_entries` counters in `--jit-stats` count machine-code entries.

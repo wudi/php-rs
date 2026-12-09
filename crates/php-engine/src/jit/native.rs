@@ -9,10 +9,10 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::{
-    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Body, Comparison, FLOAT,
+    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Body, Builtin, Comparison, FLOAT,
     FloatArithmetic, FloatInput, Function, INTEGER, ReturnPath, Step, Truth, Word,
 };
-use crate::jit::JIT_POLL_INTERVAL;
+use crate::jit::{JIT_POLL_INTERVAL, analyze::BuiltinIntrinsicKind};
 
 impl BlockFunction {
     pub(crate) fn lower_native(
@@ -222,6 +222,16 @@ impl<'b, 'f> Lowering<'b, 'f> {
             Arithmetic::BitAnd => return Some(ins.band(left, right)),
             Arithmetic::BitOr => return Some(ins.bor(left, right)),
             Arithmetic::BitXor => return Some(ins.bxor(left, right)),
+            Arithmetic::Remainder => {
+                let zero = ins.icmp_imm_s(IntCC::Equal, right, 0);
+                self.deopt_if(zero, resume_ip);
+                // Signed remainder is defined for i64::MIN with a divisor of
+                // -1. Its result is zero, even though the quotient overflows.
+                return Some(self.builder.ins().srem(left, right));
+            }
+            Arithmetic::ShiftLeft | Arithmetic::ShiftRight => {
+                return Some(self.shift(operator, left, right, resume_ip));
+            }
             Arithmetic::Float {
                 operator,
                 left: left_encoding,
@@ -231,12 +241,35 @@ impl<'b, 'f> Lowering<'b, 'f> {
                 let right = self.float_value(right, right_encoding);
                 return Some(self.float_arithmetic(operator, left, right, resume_ip));
             }
-            _ => return None,
         };
         // Overflow leaves the destination untouched. Only the preceding
         // instructions are visible when PHP re-executes this opcode.
         self.deopt_if(overflow, resume_ip);
         Some(value)
+    }
+
+    fn shift(&mut self, operator: Arithmetic, left: Value, right: Value, resume_ip: u32) -> Value {
+        let negative = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, right, 0);
+        self.deopt_if(negative, resume_ip);
+        // Machine shifts mask the count. PHP returns zero for an oversized
+        // left shift and sign-extends the original value for a right shift.
+        let last_bit = i64::from(i64::BITS - 1);
+        if matches!(operator, Arithmetic::ShiftRight) {
+            let cap = self.builder.ins().iconst(types::I64, last_bit);
+            let count = self.builder.ins().smin(right, cap);
+            self.builder.ins().sshr(left, count)
+        } else {
+            let oversized =
+                self.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThan, right, last_bit);
+            let shifted = self.builder.ins().ishl(left, right);
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            self.builder.ins().select(oversized, zero, shifted)
+        }
     }
 
     fn float_arithmetic(
@@ -257,6 +290,10 @@ impl<'b, 'f> Lowering<'b, 'f> {
                 self.builder.ins().fdiv(left, right)
             }
         };
+        self.checked_float_bits(value, resume_ip)
+    }
+
+    fn checked_float_bits(&mut self, value: Value, resume_ip: u32) -> Value {
         // Packed doubles in PHP expose NaN bits. Let the VM produce those
         // bits at the original opcode, before committing the destination.
         let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, value, value);
@@ -273,15 +310,122 @@ impl<'b, 'f> Lowering<'b, 'f> {
             Comparison::ThreeWay => {
                 let equal = self.builder.ins().fcmp(FloatCC::Equal, left, right);
                 let less = self.builder.ins().fcmp(FloatCC::LessThan, left, right);
-                let zero = self.builder.ins().iconst(types::I64, 0);
-                let negative = self.builder.ins().iconst(types::I64, -1);
-                let positive = self.builder.ins().iconst(types::I64, 1);
-                let ordered = self.builder.ins().select(less, negative, positive);
-                return self.builder.ins().select(equal, zero, ordered);
+                return self.three_way(equal, less);
             }
         };
         let compared = self.builder.ins().fcmp(cc, left, right);
         self.bool_word(compared)
+    }
+
+    fn integer_comparison(&mut self, condition: Comparison, left: Value, right: Value) -> Value {
+        let cc = match condition {
+            Comparison::Equal => IntCC::Equal,
+            Comparison::NotEqual => IntCC::NotEqual,
+            Comparison::Less => IntCC::SignedLessThan,
+            Comparison::LessOrEqual => IntCC::SignedLessThanOrEqual,
+            Comparison::ThreeWay => {
+                let equal = self.builder.ins().icmp(IntCC::Equal, left, right);
+                let less = self.builder.ins().icmp(IntCC::SignedLessThan, left, right);
+                return self.three_way(equal, less);
+            }
+        };
+        let compared = self.builder.ins().icmp(cc, left, right);
+        self.bool_word(compared)
+    }
+
+    fn three_way(&mut self, equal: Value, less: Value) -> Value {
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let negative = self.builder.ins().iconst(types::I64, -1);
+        let positive = self.builder.ins().iconst(types::I64, 1);
+        let nonzero = self.builder.ins().select(less, negative, positive);
+        self.builder.ins().select(equal, zero, nonzero)
+    }
+
+    fn builtin(&mut self, function: Builtin, resume_ip: u32) -> Option<Value> {
+        let value = match function {
+            Builtin::AbsInt(argument) => {
+                let value = self.word(argument)?;
+                let minimum = self.builder.ins().icmp_imm_s(IntCC::Equal, value, i64::MIN);
+                self.deopt_if(minimum, resume_ip);
+                self.builder.ins().iabs(value)
+            }
+            Builtin::IntDiv(left, right) => {
+                let left = self.word(left)?;
+                let right = self.word(right)?;
+                let zero = self.builder.ins().icmp_imm_s(IntCC::Equal, right, 0);
+                let negative_one = self.builder.ins().icmp_imm_s(IntCC::Equal, right, -1);
+                let minimum = self.builder.ins().icmp_imm_s(IntCC::Equal, left, i64::MIN);
+                let overflow = self.builder.ins().band(minimum, negative_one);
+                let invalid = self.builder.ins().bor(zero, overflow);
+                self.deopt_if(invalid, resume_ip);
+                self.builder.ins().sdiv(left, right)
+            }
+            Builtin::IntMinMax {
+                left,
+                right,
+                minimum,
+            } => {
+                let left = self.word(left)?;
+                let right = self.word(right)?;
+                if minimum {
+                    self.builder.ins().smin(left, right)
+                } else {
+                    self.builder.ins().smax(left, right)
+                }
+            }
+            Builtin::Float {
+                kind,
+                argument,
+                encoding,
+            } => {
+                let word = self.word(argument)?;
+                return self.float_builtin(kind, word, encoding, resume_ip);
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    fn float_builtin(
+        &mut self,
+        kind: BuiltinIntrinsicKind,
+        word: Value,
+        encoding: FloatInput,
+        resume_ip: u32,
+    ) -> Option<Value> {
+        use BuiltinIntrinsicKind::*;
+        if matches!(kind, IsNan | IsFinite | IsInfinite) {
+            if matches!(encoding, FloatInput::Integer) {
+                return Some(
+                    self.builder
+                        .ins()
+                        .iconst(types::I64, i64::from(kind == IsFinite)),
+                );
+            }
+            let magnitude = self.builder.ins().band_imm_s(word, i64::MAX);
+            let cc = match kind {
+                IsNan => IntCC::UnsignedGreaterThan,
+                IsFinite => IntCC::UnsignedLessThan,
+                _ => IntCC::Equal,
+            };
+            let result =
+                self.builder
+                    .ins()
+                    .icmp_imm_s(cc, magnitude, f64::INFINITY.to_bits() as i64);
+            return Some(self.bool_word(result));
+        }
+        let float = self.float_value(word, encoding);
+        let result = match kind {
+            Abs => {
+                let absolute = self.builder.ins().fabs(float);
+                return Some(self.float_bits(absolute));
+            }
+            Sqrt => self.builder.ins().sqrt(float),
+            Floor => self.builder.ins().floor(float),
+            Ceil => self.builder.ins().ceil(float),
+            _ => return None,
+        };
+        Some(self.checked_float_bits(result, resume_ip))
     }
 
     fn deopt_if(&mut self, condition: Value, resume_ip: u32) {
@@ -340,15 +484,7 @@ impl<'b, 'f> Lowering<'b, 'f> {
             } => {
                 let left = self.word(left)?;
                 let right = self.word(right)?;
-                let cc = match condition {
-                    Comparison::Equal => IntCC::Equal,
-                    Comparison::NotEqual => IntCC::NotEqual,
-                    Comparison::Less => IntCC::SignedLessThan,
-                    Comparison::LessOrEqual => IntCC::SignedLessThanOrEqual,
-                    Comparison::ThreeWay => return None,
-                };
-                let compared = self.builder.ins().icmp(cc, left, right);
-                let value = self.bool_word(compared);
+                let value = self.integer_comparison(condition, left, right);
                 self.write(target, value)?;
             }
             Step::CompareFloat {
@@ -390,6 +526,14 @@ impl<'b, 'f> Lowering<'b, 'f> {
                 let value = self.float_value(value, FloatInput::Integer);
                 let bits = self.float_bits(value);
                 self.write(target, bits)?;
+            }
+            Step::Builtin {
+                target,
+                function,
+                resume_ip,
+            } => {
+                let value = self.builtin(function, resume_ip)?;
+                self.write(target, value)?;
             }
             _ => return None,
         }

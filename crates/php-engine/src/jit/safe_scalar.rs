@@ -443,6 +443,12 @@ impl Builtin {
                     kind: BuiltinIntrinsicKind::Min | BuiltinIntrinsicKind::Max,
                     ..
                 }
+                | Self::Float {
+                    kind: BuiltinIntrinsicKind::Sqrt
+                        | BuiltinIntrinsicKind::Floor
+                        | BuiltinIntrinsicKind::Ceil,
+                    ..
+                }
         )
     }
 
