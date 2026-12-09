@@ -113,9 +113,8 @@ Use `phpAnalyzer.showLocations` as the configured command ID.
 ## Configuration
 
 Settings arrive through `initializationOptions` or
-`workspace/didChangeConfiguration`. See the
-[configuration reference](../../docs/php-analyzer.md#configuration) for all settings
-and defaults. Common settings include the following.
+`workspace/didChangeConfiguration`.
+[Configuration reference](../../docs/php-analyzer-reference.md#configuration)
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

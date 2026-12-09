@@ -149,9 +149,9 @@ the operation. A closure stored in a local variable after a factory call
 can still support definition and references while its binding is known.
 That form lacks the workspace proof for factory parameter rename.
 
-See [namespace moves](php-analyzer.md#namespace-rename-and-psr-4-file-moves) and
-[parameter rename details](php-analyzer.md#workspace-indexing) for call and client
-requirements.
+See the reference for call and client requirements.
+[Namespace moves](php-analyzer-reference.md#namespace-rename-and-psr-4-file-moves)
+and [parameter rename](php-analyzer-reference.md#workspace-indexing)
 
 ## Diagnostics and quick fixes
 
@@ -207,7 +207,7 @@ server initialization options.
 }
 ```
 
-[Diagnostics reference](php-analyzer.md#diagnostics) describes the checks in
+[Diagnostics reference](php-analyzer-reference.md#diagnostics) describes the checks in
 closed files and which uncertain cases are left unresolved.
 
 ## PHPDoc and type inference
@@ -272,9 +272,9 @@ the callback return binds the result template. Malformed or unsupported
 PHPDoc pieces are ignored. Unknown receivers, circular constants and
 conflicting sources can leave inference partial.
 
-See [PHPDoc aliases](php-analyzer.md#phpdoc-type-aliases),
-[value projections](php-analyzer.md#phpdoc-value-projections) and
-[inference limits](php-analyzer.md#limits).
+See [PHPDoc aliases](php-analyzer-reference.md#phpdoc-type-aliases),
+[value projections](php-analyzer-reference.md#phpdoc-value-projections) and
+[inference limits](php-analyzer-reference.md#limits).
 
 ## Workspace metadata
 
@@ -294,7 +294,7 @@ For a project function `Demo\openReport(string $mode)`, the rule
 `expectedArguments(\Demo\openReport(), 0, 'read', 'write');` lets completion
 offer `read` and `write` in that argument. Conflicting rules for a return
 or a map key leave the regular type inference in effect. See the
-[metadata reference](php-analyzer.md#workspace-metadata) for supported operands
+[metadata reference](php-analyzer-reference.md#workspace-metadata) for supported operands
 and templates.
 
 ## Formatting
@@ -313,7 +313,7 @@ diagnostic or backtrace line numbers, so PHP templates with closing tags
 and buffers with `__LINE__` use the line-preserving PHP pass.
 `__halt_compiler()` suppresses formatting.
 
-[Formatting details](php-analyzer.md#formatting) cover comments, multiline lists,
+[Formatting details](php-analyzer-reference.md#formatting) cover comments, multiline lists,
 range constraints and the difference between PHP and embedded whitespace.
 
 ## PHP templates, HTML, CSS and JavaScript
@@ -350,9 +350,9 @@ Embedded formatting can change rendered whitespace. It protects unsupported
 dynamic regions and template markers. Some static echoes can be projected
 safely so surrounding text can be formatted, including a supported
 `json_encode()` expression in a complete JavaScript value position. See
-[HTML completion](php-analyzer.md#html-completion),
-[document links](php-analyzer.md#document-links) and
-[embedded formatting rules](php-analyzer.md#formatting).
+[HTML completion](php-analyzer-reference.md#html-completion),
+[document links](php-analyzer-reference.md#document-links) and
+[embedded formatting rules](php-analyzer-reference.md#formatting).
 
 ## Editor views and debugger integration
 
@@ -397,6 +397,6 @@ It does not execute application code or dependency setup scripts. A partial
 index can return partial navigation results. Refactorings that need the
 complete set of call sites or declarations require indexing to finish.
 
-See [settings and defaults](php-analyzer.md#configuration),
-[workspace freshness](php-analyzer.md#workspace-indexing) and
+See [settings and defaults](php-analyzer-reference.md#configuration),
+[workspace freshness](php-analyzer-reference.md#workspace-indexing) and
 [editor setup](php-analyzer.md#editor-setup).
