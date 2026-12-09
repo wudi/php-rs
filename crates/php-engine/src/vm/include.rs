@@ -206,26 +206,15 @@ fn detect_utf_encoding(src: &[u8]) -> &'static mb_tables::Info {
 /// Fast case-insensitive ASCII substring search.
 #[inline]
 fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let n = needle_lower.len();
-    if n == 0 {
+    let Some((&last, prefix)) = needle_lower.split_last() else {
         return true;
-    }
-    if haystack.len() < n {
+    };
+    let Some(ends) = haystack.get(prefix.len()..) else {
         return false;
-    }
-    let first_lo = needle_lower[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let end = haystack.len() - n + 1;
-    let mut i = 0;
-    while i < end {
-        let b = haystack[i];
-        if (b == first_lo || b == first_hi) && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
+    };
+    // An ending byte's offset in this slice is its match's start in the source.
+    memchr::memchr2_iter(last, last.to_ascii_uppercase(), ends)
+        .any(|start| haystack[start..start + needle_lower.len()].eq_ignore_ascii_case(needle_lower))
 }
 
 /// Collect every `declare(encoding=...)` in the file, in source order.
