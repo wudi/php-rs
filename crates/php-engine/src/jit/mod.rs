@@ -9,6 +9,11 @@
 pub mod analyze;
 mod array_owner;
 mod helpers;
+#[cfg(any(
+    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+mod native_leaf;
 mod object_owner;
 pub mod runtime;
 pub(crate) mod safe_scalar;
@@ -313,11 +318,12 @@ pub struct CompiledLoop {
     pub inlined_oas: Vec<OpArrayRef>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    entry: Entry<safe_scalar::Loop>,
+    entry: LoopEntry,
 }
 
-enum Entry<T> {
-    Checked(Arc<T>),
+#[derive(Clone)]
+enum LoopEntry {
+    Checked(Arc<safe_scalar::Loop>),
     #[cfg(any(
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
@@ -325,20 +331,7 @@ enum Entry<T> {
     Native(Arc<crate::jit_native::NativeCode>),
 }
 
-impl<T> Clone for Entry<T> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Checked(code) => Self::Checked(Arc::clone(code)),
-            #[cfg(any(
-                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-                all(target_arch = "x86_64", target_os = "linux")
-            ))]
-            Self::Native(code) => Self::Native(Arc::clone(code)),
-        }
-    }
-}
-
-impl Entry<safe_scalar::Loop> {
+impl LoopEntry {
     fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<u32, u32> {
         match self {
             Self::Checked(code) => {
@@ -371,9 +364,6 @@ impl Entry<safe_scalar::Loop> {
     fn uses_accumulation(&self) -> bool {
         matches!(self, Self::Checked(code) if code.uses_accumulation())
     }
-}
-
-impl<T> Entry<T> {
     fn is_native(&self) -> bool {
         match self {
             Self::Checked(_) => false,
@@ -394,11 +384,34 @@ extern "C" fn poll_native() -> u8 {
     helpers::phprs_jit_interrupt_requested()
 }
 
+#[derive(Clone)]
+enum FunctionEntry {
+    Checked(Arc<safe_scalar::Function>),
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    Tiered {
+        checked: Arc<safe_scalar::Function>,
+        leaf: Arc<native_leaf::NativeLeaf>,
+    },
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    Native(Arc<crate::jit_native::NativeCode>),
+}
+
 #[cfg(test)]
-impl Entry<safe_scalar::Function> {
+impl FunctionEntry {
     fn checked(&self) -> &safe_scalar::Function {
         match self {
             Self::Checked(code) => code,
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Tiered { checked, .. } => checked,
             #[cfg(any(
                 all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
                 all(target_arch = "x86_64", target_os = "linux")
@@ -448,7 +461,7 @@ pub struct CompiledFunc {
     pub inlined_oas: Vec<OpArrayRef>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    entry: Entry<safe_scalar::Function>,
+    entry: FunctionEntry,
 }
 
 impl CompiledFunc {
@@ -620,6 +633,7 @@ pub struct JitStats {
     pub loop_osr_entries: u64,
     pub native_loop_entries: u64,
     pub native_func_entries: u64,
+    pub native_funcs_compiled: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
@@ -709,10 +723,11 @@ impl Drop for JitRuntime {
         if self.print_stats
             && (self.stats.funcs_compiled > 0
                 || self.stats.loops_compiled > 0
-                || self.stats.cache_hits > 0)
+                || self.stats.cache_hits > 0
+                || self.stats.native_funcs_compiled > 0)
         {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={} native_func_entries={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={} native_func_entries={} native_funcs_compiled={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
                 self.stats.cache_hits,
@@ -722,6 +737,7 @@ impl Drop for JitRuntime {
                 self.stats.fallbacks,
                 self.stats.native_loop_entries,
                 self.stats.native_func_entries,
+                self.stats.native_funcs_compiled,
             );
         }
         let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
@@ -754,10 +770,33 @@ struct PersistentKey {
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_func`.
 #[derive(Clone)]
 struct SharedFuncCode {
-    entry: Entry<safe_scalar::Function>,
+    entry: SharedFunctionEntry,
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
+}
+
+#[derive(Clone)]
+enum SharedFunctionEntry {
+    Checked(Arc<safe_scalar::Function>),
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    Tiered(Arc<native_leaf::NativeLeaf>),
+}
+
+impl SharedFunctionEntry {
+    fn bind(self) -> FunctionEntry {
+        match self {
+            Self::Checked(code) => FunctionEntry::Checked(code),
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Tiered(leaf) => leaf.bind(),
+        }
+    }
 }
 
 fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
@@ -768,18 +807,19 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    if native_enabled()
-        && let Some(native) = code.compile_native(plan)
-    {
+    if native_enabled() && code.can_lower_native(plan) {
         return Some(SharedFuncCode {
-            entry: Entry::Native(Arc::new(native)),
+            entry: SharedFunctionEntry::Tiered(Arc::new(native_leaf::NativeLeaf::new(
+                code,
+                plan.slots.len(),
+            ))),
             is_recursive: false,
             deopt_valid_masks,
             uses_string_owners,
         });
     }
     Some(SharedFuncCode {
-        entry: Entry::Checked(Arc::new(code)),
+        entry: SharedFunctionEntry::Checked(Arc::new(code)),
         is_recursive: !plan.self_calls.is_empty(),
         deopt_valid_masks,
         uses_string_owners,
@@ -790,7 +830,7 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_loop`.
 #[derive(Clone)]
 struct SharedLoopCode {
-    entry: Entry<safe_scalar::Loop>,
+    entry: LoopEntry,
     exit_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
 }
@@ -808,13 +848,13 @@ fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedL
     {
         return Some(SharedLoopCode {
             exit_valid_masks,
-            entry: Entry::Native(Arc::new(native)),
+            entry: LoopEntry::Native(Arc::new(native)),
             uses_string_owners,
         });
     }
     Some(SharedLoopCode {
         exit_valid_masks,
-        entry: Entry::Checked(Arc::new(code)),
+        entry: LoopEntry::Checked(Arc::new(code)),
         uses_string_owners,
     })
 }
@@ -836,7 +876,7 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Rc<Comp
         inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         uses_string_owners: shared.uses_string_owners,
-        entry: shared.entry,
+        entry: shared.entry.bind(),
     })
 }
 

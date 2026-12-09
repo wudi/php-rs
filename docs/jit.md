@@ -95,6 +95,15 @@ Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
 During migration, unsupported graphs use the checked path where it applies.
 Closed-form integer batches keep their existing execution strategy.
 
+Eligible leaf functions start as checked code. After 256 successful checked
+calls, a worker attempts native compilation for that cache entry. Workers in
+the same cache generation share the count and the published machine code.
+`native_funcs_compiled` counts these promotions. After publication, existing
+calls can finish with the checked plan, which is released as workers switch
+to the native entry. Reload starts with a fresh cache generation. A fork
+child can execute inherited code, and promotions of newly bound plans use
+request-local compilation.
+
 1. Extend the shared lowering to more hot scalar functions and the scalar
    operations accelerated by the ARM64 dispatcher. Keep one interpreter
    resume contract for all three targets.

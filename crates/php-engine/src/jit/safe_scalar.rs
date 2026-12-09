@@ -2822,18 +2822,14 @@ impl Function {
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    pub(super) fn compile_native(&self, plan: &FuncPlan) -> Option<crate::jit_native::NativeCode> {
-        if !matches!(self.body, Body::Straight(_) | Body::Split { .. })
-            || !self.inlined.is_empty()
-            || !matches!(plan.ret_ty, Some(INTEGER | BOOLEAN))
-            || !plan
+    pub(super) fn can_lower_native(&self, plan: &FuncPlan) -> bool {
+        matches!(self.body, Body::Straight(_) | Body::Split { .. })
+            && self.inlined.is_empty()
+            && matches!(plan.ret_ty, Some(INTEGER | BOOLEAN))
+            && plan
                 .slots
                 .iter()
                 .all(|&(_, ty)| matches!(ty, INTEGER | BOOLEAN))
-        {
-            return None;
-        }
-        crate::jit_native::NativeCode::compile_function(self, plan.slots.len())
     }
 
     pub(super) fn deopt_masks(&self, plan: &FuncPlan) -> Vec<(u32, u64)> {

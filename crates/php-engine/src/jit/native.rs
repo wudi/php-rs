@@ -450,6 +450,55 @@ mod tests {
     }
 
     #[test]
+    fn native_leaf_promotes_once_and_releases_its_checked_snapshot() {
+        use std::sync::Arc;
+
+        use crate::jit::{
+            FunctionEntry,
+            native_leaf::{NATIVE_LEAF_THRESHOLD, NativeLeaf},
+        };
+
+        let function = Function {
+            body: Body::Straight(ReturnPath {
+                steps: vec![],
+                result: Word::Slot(0),
+            }),
+            inlined: vec![],
+            owns_strings: false,
+        };
+        let leaf = Arc::new(NativeLeaf::new(function, 1));
+        let FunctionEntry::Tiered { checked, .. } = leaf.bind() else {
+            panic!("new leaf must start checked");
+        };
+        let weak = Arc::downgrade(&checked);
+        for _ in 1..NATIVE_LEAF_THRESHOLD {
+            assert!(!leaf.record_completion(&checked));
+        }
+        assert!(leaf.native().is_none());
+        let compiled = std::thread::scope(|scope| {
+            let workers = std::array::from_fn::<_, 4, _>(|_| {
+                scope.spawn(|| leaf.record_completion(&checked))
+            });
+            workers
+                .into_iter()
+                .map(|worker| usize::from(worker.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(compiled, 1);
+
+        let FunctionEntry::Native(native) = leaf.bind() else {
+            panic!("compiled leaf must bind as native");
+        };
+        assert!(Arc::ptr_eq(leaf.native().unwrap(), &native));
+        drop(checked);
+        assert!(weak.upgrade().is_none());
+        let mut slots = [0; MAX_JIT_SLOTS];
+        slots[0] = 19;
+        assert_eq!(native.execute(&mut slots, keep_running), Ok(0));
+        assert_eq!(slots[0], 19);
+    }
+
+    #[test]
     fn rejects_float_truth_literals_without_float_slots() {
         let input = Truth {
             word: Word::Literal((-0.0_f64).to_bits() as i64),

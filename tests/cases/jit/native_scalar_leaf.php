@@ -20,7 +20,7 @@ function scalar_leaf_compare(int $left, int $right): bool {
 $total = 'scalar_leaf_total';
 $select = 'scalar_leaf_select';
 $compare = 'scalar_leaf_compare';
-for ($i = 0; $i < 24; ++$i) {
+for ($i = 0; $i < 280; ++$i) {
     $total($i);
     $select(true, $i);
     $compare($i, 10);

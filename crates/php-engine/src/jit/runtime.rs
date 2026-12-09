@@ -12,9 +12,9 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFunc, CompiledLoop, Entry, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf,
-    JitRuntime, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
-    STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
+    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, FunctionEntry, JitCtx,
+    JitIterBuf, JitRuntime, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS,
+    STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
 /// Limit the private frame storage used by compiled recursive calls.
@@ -553,12 +553,29 @@ impl Vm<'_> {
             oa,
         };
         match &cf.entry {
-            Entry::Checked(code) => self.call_checked_function(site, call, &cf, code),
+            FunctionEntry::Checked(code) => self.call_checked_function(site, call, &cf, code),
             #[cfg(any(
                 all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
                 all(target_arch = "x86_64", target_os = "linux")
             ))]
-            Entry::Native(code) => self.call_native_leaf(site, call, &cf, code),
+            FunctionEntry::Native(code) => self.call_native_leaf(site, call, &cf, code),
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            FunctionEntry::Tiered { checked, leaf } => {
+                if let Some(code) = leaf.native() {
+                    {
+                        let _pause = crate::mem::pause();
+                        let mut promoted = (*cf).clone();
+                        promoted.entry = FunctionEntry::Native(code.clone());
+                        oa.jit.borrow_mut().func = FuncJitState::Compiled(Rc::new(promoted));
+                    }
+                    self.call_native_leaf(site, call, &cf, code)
+                } else {
+                    self.call_checked_function(site, call, &cf, checked)
+                }
+            }
         }
     }
 
@@ -845,7 +862,21 @@ impl Vm<'_> {
                 };
                 drop(arrays);
                 drop(strings);
-                Some(self.finish_jit_return(&site, call, val))
+                let result = self.finish_jit_return(&site, call, val);
+                #[cfg(any(
+                    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                    all(target_arch = "x86_64", target_os = "linux")
+                ))]
+                if let FunctionEntry::Tiered { leaf, .. } = &cf.entry
+                    && self.exception.is_none()
+                    && !self.exiting
+                    && !self.bailout
+                    && leaf.record_completion(code)
+                    && let Some(rt) = self.jit_runtime.as_deref_mut()
+                {
+                    rt.stats.native_funcs_compiled += 1;
+                }
+                Some(result)
             }
             STATUS_FALLBACK_ENTRY => {
                 for &(slot, id) in &moved_params {
