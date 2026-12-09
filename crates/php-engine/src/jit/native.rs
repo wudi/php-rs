@@ -1,14 +1,16 @@
-//! Shared machine-code lowering for integer and boolean regions.
+//! Shared machine-code lowering for scalar regions.
 
 use cranelift_codegen::ir::{
-    AbiParam, Block as ClifBlock, InstBuilder, MachMemFlags, SigRef, Signature, Value,
-    condcodes::IntCC, types,
+    AbiParam, Block as ClifBlock, InstBuilder, MachMemFlags, MemFlagsData, SigRef, Signature,
+    Value,
+    condcodes::{FloatCC, IntCC},
+    types,
 };
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::{
-    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Body, Comparison, Function,
-    INTEGER, ReturnPath, Step, Truth, Word,
+    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Body, Comparison, FLOAT,
+    FloatArithmetic, FloatInput, Function, INTEGER, ReturnPath, Step, Truth, Word,
 };
 use crate::jit::JIT_POLL_INTERVAL;
 
@@ -161,13 +163,36 @@ impl<'b, 'f> Lowering<'b, 'f> {
         self.builder.ins().uextend(types::I64, value)
     }
 
-    fn truth_word(&mut self, input: Truth) -> Option<Value> {
-        // Literals carry their type separately from the slot map. In
-        // particular, the bits of -0.0 are nonzero but its truth value is false.
-        if !matches!(input.ty, INTEGER | BOOLEAN) {
-            return None;
+    fn float_value(&mut self, word: Value, encoding: FloatInput) -> Value {
+        match encoding {
+            FloatInput::Bits => self
+                .builder
+                .ins()
+                .bitcast(types::F64, MemFlagsData::new(), word),
+            FloatInput::Integer => self.builder.ins().fcvt_from_sint(types::F64, word),
         }
-        self.word(input.word)
+    }
+
+    fn float_bits(&mut self, value: Value) -> Value {
+        self.builder
+            .ins()
+            .bitcast(types::I64, MemFlagsData::new(), value)
+    }
+
+    fn truth_word(&mut self, input: Truth, resume_ip: u32) -> Option<Value> {
+        let word = self.word(input.word)?;
+        match input.ty {
+            INTEGER | BOOLEAN => Some(word),
+            FLOAT => {
+                let float = self.float_value(word, FloatInput::Bits);
+                let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, float, float);
+                self.deopt_if(is_nan, resume_ip);
+                let zero = self.builder.ins().f64const(0.0);
+                let nonzero = self.builder.ins().fcmp(FloatCC::NotEqual, float, zero);
+                Some(self.bool_word(nonzero))
+            }
+            _ => None,
+        }
     }
 
     fn arithmetic(
@@ -185,15 +210,73 @@ impl<'b, 'f> Lowering<'b, 'f> {
             Arithmetic::BitAnd => return Some(ins.band(left, right)),
             Arithmetic::BitOr => return Some(ins.bor(left, right)),
             Arithmetic::BitXor => return Some(ins.bxor(left, right)),
+            Arithmetic::Float {
+                operator,
+                left: left_encoding,
+                right: right_encoding,
+            } => {
+                let left = self.float_value(left, left_encoding);
+                let right = self.float_value(right, right_encoding);
+                return Some(self.float_arithmetic(operator, left, right, resume_ip));
+            }
             _ => return None,
         };
         // Overflow leaves the destination untouched. Only the preceding
         // instructions are visible when PHP re-executes this opcode.
+        self.deopt_if(overflow, resume_ip);
+        Some(value)
+    }
+
+    fn float_arithmetic(
+        &mut self,
+        operator: FloatArithmetic,
+        left: Value,
+        right: Value,
+        resume_ip: u32,
+    ) -> Value {
+        let value = match operator {
+            FloatArithmetic::Add => self.builder.ins().fadd(left, right),
+            FloatArithmetic::Subtract => self.builder.ins().fsub(left, right),
+            FloatArithmetic::Multiply => self.builder.ins().fmul(left, right),
+            FloatArithmetic::Divide => {
+                let zero = self.builder.ins().f64const(0.0);
+                let is_zero = self.builder.ins().fcmp(FloatCC::Equal, right, zero);
+                self.deopt_if(is_zero, resume_ip);
+                self.builder.ins().fdiv(left, right)
+            }
+        };
+        // Packed doubles in PHP expose NaN bits. Let the VM produce those
+        // bits at the original opcode, before committing the destination.
+        let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, value, value);
+        self.deopt_if(is_nan, resume_ip);
+        self.float_bits(value)
+    }
+
+    fn float_comparison(&mut self, condition: Comparison, left: Value, right: Value) -> Value {
+        let cc = match condition {
+            Comparison::Equal => FloatCC::Equal,
+            Comparison::NotEqual => FloatCC::NotEqual,
+            Comparison::Less => FloatCC::LessThan,
+            Comparison::LessOrEqual => FloatCC::LessThanOrEqual,
+            Comparison::ThreeWay => {
+                let equal = self.builder.ins().fcmp(FloatCC::Equal, left, right);
+                let less = self.builder.ins().fcmp(FloatCC::LessThan, left, right);
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                let negative = self.builder.ins().iconst(types::I64, -1);
+                let positive = self.builder.ins().iconst(types::I64, 1);
+                let ordered = self.builder.ins().select(less, negative, positive);
+                return self.builder.ins().select(equal, zero, ordered);
+            }
+        };
+        let compared = self.builder.ins().fcmp(cc, left, right);
+        self.bool_word(compared)
+    }
+
+    fn deopt_if(&mut self, condition: Value, resume_ip: u32) {
         let success = self.builder.create_block();
         let deopt = self.exit(resume_ip, true);
-        self.builder.ins().brif(overflow, deopt, &[], success, &[]);
+        self.builder.ins().brif(condition, deopt, &[], success, &[]);
         self.builder.switch_to_block(success);
-        Some(value)
     }
 
     fn step(&mut self, step: Step) -> Option<()> {
@@ -256,13 +339,26 @@ impl<'b, 'f> Lowering<'b, 'f> {
                 let value = self.bool_word(compared);
                 self.write(target, value)?;
             }
+            Step::CompareFloat {
+                target,
+                condition,
+                left: (left, left_encoding),
+                right: (right, right_encoding),
+            } => {
+                let left = self.word(left)?;
+                let right = self.word(right)?;
+                let left = self.float_value(left, left_encoding);
+                let right = self.float_value(right, right_encoding);
+                let value = self.float_comparison(condition, left, right);
+                self.write(target, value)?;
+            }
             Step::Truth {
                 target,
                 input,
                 invert,
-                ..
+                resume_ip,
             } => {
-                let input = self.truth_word(input)?;
+                let input = self.truth_word(input, resume_ip)?;
                 let cc = if invert {
                     IntCC::Equal
                 } else {
@@ -276,6 +372,12 @@ impl<'b, 'f> Lowering<'b, 'f> {
                 let input = self.word(value)?;
                 let value = self.builder.ins().bnot(input);
                 self.write(target, value)?;
+            }
+            Step::CastIntToFloat { target, value } => {
+                let value = self.word(value)?;
+                let value = self.float_value(value, FloatInput::Integer);
+                let bits = self.float_bits(value);
+                self.write(target, bits)?;
             }
             _ => return None,
         }
@@ -304,9 +406,9 @@ impl<'b, 'f> Lowering<'b, 'f> {
                 output,
                 when_zero,
                 otherwise,
-                ..
+                resume_ip,
             } => {
-                let condition = self.truth_word(input)?;
+                let condition = self.truth_word(input, resume_ip)?;
                 if let Some(output) = output {
                     let truth = self.builder.ins().icmp_imm_s(IntCC::NotEqual, condition, 0);
                     let value = self.bool_word(truth);
@@ -371,8 +473,8 @@ impl<'b, 'f> Lowering<'b, 'f> {
     fn emit_exits(&mut self) {
         for &(block, ip, deopt) in &self.exits {
             self.builder.switch_to_block(block);
-            // The VM selects the valid PHP slots for this exit. Only the raw
-            // integer and boolean words are written here.
+            // The VM selects the valid PHP slots for this exit. Every slot
+            // holds a scalar word, with doubles stored as their raw bits.
             for (index, &slot) in self.slots.iter().enumerate() {
                 let value = self.builder.use_var(slot);
                 self.builder.ins().store(
@@ -392,10 +494,7 @@ impl<'b, 'f> Lowering<'b, 'f> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jit::{
-        MAX_JIT_SLOTS,
-        safe_scalar::{Block, FLOAT},
-    };
+    use crate::jit::{MAX_JIT_SLOTS, safe_scalar::Block};
     use crate::jit_native::NativeCode;
 
     extern "C" fn keep_running() -> u8 {
@@ -547,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_float_truth_literals_without_float_slots() {
+    fn native_truth_preserves_signed_zero_and_exits_before_writing_on_nan() {
         let input = Truth {
             word: Word::Literal((-0.0_f64).to_bits() as i64),
             ty: FLOAT,
@@ -567,17 +666,32 @@ mod tests {
             poll_targets: vec![],
             branch_accumulator: None,
         };
-        assert!(NativeCode::compile_loop(&graph, 1).is_none());
+        let code = NativeCode::compile_loop(&graph, 1).expect("native float truth");
+        let mut slots = [1; MAX_JIT_SLOTS];
+        assert_eq!(code.execute(&mut slots, keep_running), Ok(20));
+        assert_eq!(slots[0], 0);
 
         graph.blocks[0].steps.clear();
         graph.blocks[0].exit = BlockExit::TruthBranch {
-            input,
+            input: Truth {
+                word: Word::Slot(1),
+                ..input
+            },
             output: Some(0),
             when_zero: BlockTarget::Exit(20),
             otherwise: BlockTarget::Exit(21),
             resume_ip: 17,
         };
-        assert!(NativeCode::compile_loop(&graph, 1).is_none());
+        let code = NativeCode::compile_loop(&graph, 2).expect("native float truth branch");
+        for (value, outcome, truth) in [
+            (-0.0, Ok(20), 0),
+            (f64::INFINITY, Ok(21), 1),
+            (f64::NAN, Err(17), 99),
+        ] {
+            slots[..2].copy_from_slice(&[99, value.to_bits() as i64]);
+            assert_eq!(code.execute(&mut slots, keep_running), outcome);
+            assert_eq!(slots[0], truth);
+        }
     }
 
     #[test]

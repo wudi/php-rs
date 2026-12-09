@@ -193,6 +193,8 @@ impl Arithmetic {
     }
 
     fn can_deopt(self) -> bool {
+        // Native floating-point operations replay in the VM when they produce
+        // a NaN. Keep the initialized-slot mask at each potential exit.
         matches!(
             self,
             Self::Add
@@ -201,10 +203,7 @@ impl Arithmetic {
                 | Self::Remainder
                 | Self::ShiftLeft
                 | Self::ShiftRight
-                | Self::Float {
-                    operator: FloatArithmetic::Divide,
-                    ..
-                }
+                | Self::Float { .. }
         )
     }
 
@@ -2825,11 +2824,8 @@ impl Function {
     pub(super) fn can_lower_native(&self, plan: &FuncPlan) -> bool {
         matches!(self.body, Body::Straight(_) | Body::Split { .. })
             && self.inlined.is_empty()
-            && matches!(plan.ret_ty, Some(INTEGER | BOOLEAN))
-            && plan
-                .slots
-                .iter()
-                .all(|&(_, ty)| matches!(ty, INTEGER | BOOLEAN))
+            && plan.ret_ty.is_some_and(ValTy::is_scalar)
+            && plan.slots.iter().all(|&(_, ty)| ty.is_scalar())
     }
 
     pub(super) fn deopt_masks(&self, plan: &FuncPlan) -> Vec<(u32, u64)> {
@@ -3842,10 +3838,7 @@ impl Loop {
         };
         if graph.branch_accumulator.is_some()
             || !self.inlined.is_empty()
-            || !plan
-                .slots
-                .iter()
-                .all(|&(_, ty)| matches!(ty, INTEGER | BOOLEAN))
+            || !plan.slots.iter().all(|&(_, ty)| ty.is_scalar())
         {
             return None;
         }
