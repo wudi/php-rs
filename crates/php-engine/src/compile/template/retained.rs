@@ -42,7 +42,7 @@ measure_fields!(Function {
 measure_fields!(Code {
     ops, literals, vars, try_catch, statics, cexprs, const_attrs, funcs, classes,
     auto_globals, tmp_def, new_live;
-    num_slots, filename, line_start, line_end, strict_types, is_generator, halt_offset
+    num_slots, filename, line_start, line_end, strict_types, is_generator, halt_offset, metadata
 });
 measure_fields!(Constant { expr, ty, attrs; name, flags, doc, line });
 measure_fields!(Property { ty, default, attrs; name, flags, hooks, doc, line });

@@ -728,6 +728,10 @@ impl PropertyCache {
                     };
             }
         }
+        Self::with_slots(count)
+    }
+
+    fn with_slots(count: u32) -> Self {
         if count == 0 {
             return Self::default();
         }
@@ -1347,6 +1351,16 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
     LeafPlan::None
 }
 
+/// Metadata for opcode flags and cache site indices prepared by `OpArrayRef::new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpArrayMetadata {
+    method_sites: u32,
+    static_method_sites: u32,
+    class_constant_sites: u32,
+    property_sites: u32,
+    has_integer_loops: bool,
+}
+
 struct SharedOpArray {
     payload: OpArray,
     constant_return: Option<std::num::NonZeroU32>,
@@ -1361,7 +1375,7 @@ pub struct OpArrayRef(Rc<SharedOpArray>);
 
 impl OpArrayRef {
     pub fn new(mut payload: OpArray) -> Self {
-        // Also assign slots when instantiating templates written before the cache existed.
+        // Serialized templates use the same preparation path as newly compiled code.
         payload.method_cache = ClassMemberCache::for_methods(&mut payload.ops, &payload.literals);
         payload.static_method_cache =
             ClassMemberCache::for_static_methods(&mut payload.ops, &payload.literals);
@@ -1373,6 +1387,30 @@ impl OpArrayRef {
         mark_adjacent_branches(&mut payload.ops);
         mark_adjacent_property_consumers(&mut payload.ops);
         mark_adjacent_calls(&mut payload.ops);
+        Self::allocate(payload)
+    }
+
+    pub(crate) fn metadata(&self) -> OpArrayMetadata {
+        OpArrayMetadata {
+            method_sites: self.method_cache.slots.len() as u32,
+            static_method_sites: self.static_method_cache.slots.len() as u32,
+            class_constant_sites: self.class_constant_cache.slots.len() as u32,
+            property_sites: self.property_cache.slots.len() as u32,
+            has_integer_loops: self.has_integer_loops,
+        }
+    }
+
+    /// Reuse the flags and indices carried by a copy of the original opcodes.
+    pub(crate) fn from_prepared(mut payload: OpArray, metadata: OpArrayMetadata) -> Self {
+        payload.method_cache = ClassMemberCache::with_slots(metadata.method_sites);
+        payload.static_method_cache = ClassMemberCache::with_slots(metadata.static_method_sites);
+        payload.class_constant_cache = ClassMemberCache::with_slots(metadata.class_constant_sites);
+        payload.property_cache = PropertyCache::with_slots(metadata.property_sites);
+        payload.has_integer_loops = metadata.has_integer_loops;
+        Self::allocate(payload)
+    }
+
+    fn allocate(payload: OpArray) -> Self {
         // A zero-slot body that returns immediately creates no local values.
         // Keep only a literal index, including when thawing a compiled file.
         let constant_return = match payload.ops.first() {

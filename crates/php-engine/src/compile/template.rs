@@ -16,7 +16,7 @@ use super::{CaseDecl, ClassDecl, ClassDeclRef, CompiledFile, ConstDecl, PropDecl
 use crate::array::{Key, ZArray};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, FuncRef, ParamInfo};
-use crate::opcode::{NewLive, Op, OpArray, OpArrayRef, StaticVarDecl, TryCatch};
+use crate::opcode::{NewLive, Op, OpArray, OpArrayMetadata, OpArrayRef, StaticVarDecl, TryCatch};
 use crate::owned_vec::OwnedVec;
 use crate::types::{TypeClass, TypeDecl};
 use crate::vm::closure::Statics;
@@ -147,6 +147,9 @@ struct Function {
 #[derive(Serialize, Deserialize)]
 struct Code {
     ops: Vec<Op>,
+    // Only live templates can rely on the current opcode marking rules.
+    #[serde(skip)]
+    metadata: Option<OpArrayMetadata>,
     literals: Vec<Value>,
     vars: Vec<Str>,
     num_slots: u32,
@@ -612,6 +615,7 @@ impl Freeze {
         let ptr = begin_node!(self, code, o);
         let value = Code {
             ops: o.ops.to_vec(),
+            metadata: Some(o.metadata()),
             literals: o
                 .literals
                 .iter()
@@ -995,7 +999,7 @@ impl Thaw<'_> {
             return o.clone();
         }
         let o = &self.template.code[id];
-        let out = OpArrayRef::new(OpArray {
+        let payload = OpArray {
             ops: OwnedVec::from_exact_iter(o.ops.iter().cloned()),
             literals: OwnedVec::from_exact_iter(o.literals.iter().map(|v| self.value(v))),
             vars: self.strings(&o.vars),
@@ -1052,7 +1056,11 @@ impl Thaw<'_> {
                 .collect(),
             #[cfg(feature = "jit")]
             jit: Default::default(),
-        });
+        };
+        let out = match o.metadata {
+            Some(metadata) => OpArrayRef::from_prepared(payload, metadata),
+            None => OpArrayRef::new(payload),
+        };
         self.code[id] = Some(out.clone());
         out
     }
@@ -1154,6 +1162,39 @@ mod tests {
             .unwrap()
             .0
     }
+    #[test]
+    fn opcode_metadata_is_reused_in_memory_and_rebuilt_after_deserialization() {
+        let src = b"<?php for ($i = 0; $i < 4; ++$i) {} $x->method(); A::method(); A::VALUE; $x->property;";
+        let ast = php_parser::parse(src).unwrap();
+        let (original, _) =
+            crate::compile::compile(&Env, &ast, b"metadata-test.php", src, false, true).unwrap();
+        let template = Template::freeze(&original, &[]).unwrap();
+        assert_eq!(
+            template.code[template.main].metadata,
+            Some(original.main.metadata())
+        );
+
+        let config = bincode::config::standard();
+        let encoded = bincode::serde::encode_to_vec(&template, config).unwrap();
+        let (decoded, consumed): (Template, _) =
+            bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        assert_eq!(consumed, encoded.len());
+        assert!(decoded.code[decoded.main].metadata.is_none());
+
+        for file in [template.instantiate(&[]), decoded.instantiate(&[])] {
+            assert!(file.main.has_integer_loops);
+            assert_eq!(file.main.metadata(), original.main.metadata());
+            assert_eq!(
+                format!("{:?}", file.main.ops),
+                format!("{:?}", original.main.ops)
+            );
+            assert!(file.main.method_cache.get(1, 0).is_none());
+            assert!(file.main.static_method_cache.get(1, 0).is_none());
+            assert!(file.main.class_constant_cache.get(1, 0).is_none());
+            assert!(file.main.property_cache.get(1, 0, None).is_none());
+        }
+    }
+
     #[test]
     fn template_is_thread_safe_and_instances_isolate_mutable_storage() {
         fn send_sync<T: Send + Sync>() {}
