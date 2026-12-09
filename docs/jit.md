@@ -96,13 +96,15 @@ During migration, unsupported graphs use the checked path where it applies.
 Closed-form integer batches keep their existing execution strategy.
 
 Eligible leaf functions start as checked code. After 256 successful checked
-calls, a worker attempts native compilation for that cache entry. Workers in
-the same cache generation share the count and the published machine code.
-`native_funcs_compiled` counts these promotions. After publication, existing
-calls can finish with the checked plan, which is released as workers switch
-to the native entry. Reload starts with a fresh cache generation. A fork
-child can execute inherited code, and promotions of newly bound plans use
-request-local compilation.
+calls, a shared entry joins its cache generation's pending group. A worker
+compiles the group when it reaches eight functions or one of its members
+completes another 32 successful checked calls. The entries share the code
+pages and those pages remain live until the last entry is released.
+`native_funcs_compiled` counts individual promotions and `native_func_batches`
+counts groups published together. After publication, existing calls can finish
+with the checked plan, which is released as workers switch to the native entry.
+Reload starts with a fresh cache generation. A fork child can execute inherited
+code, and newly bound request-local entries promote individually at 256 calls.
 
 1. Extend the shared lowering to more hot scalar functions and the scalar
    operations accelerated by the ARM64 dispatcher. Keep one interpreter

@@ -450,12 +450,12 @@ mod tests {
     }
 
     #[test]
-    fn native_leaf_promotes_once_and_releases_its_checked_snapshot() {
+    fn native_leaf_deadline_promotes_once_and_releases_its_checked_snapshot() {
         use std::sync::Arc;
 
         use crate::jit::{
             FunctionEntry,
-            native_leaf::{NATIVE_LEAF_THRESHOLD, NativeLeaf},
+            native_leaf::{BATCH_DEADLINE, NativeLeaf},
         };
 
         let function = Function {
@@ -466,13 +466,13 @@ mod tests {
             inlined: vec![],
             owns_strings: false,
         };
-        let leaf = Arc::new(NativeLeaf::new(function, 1));
+        let leaf = Arc::new(NativeLeaf::new(function, 1, Some(Arc::default())));
         let FunctionEntry::Tiered { checked, .. } = leaf.bind() else {
             panic!("new leaf must start checked");
         };
         let weak = Arc::downgrade(&checked);
-        for _ in 1..NATIVE_LEAF_THRESHOLD {
-            assert!(!leaf.record_completion(&checked));
+        for _ in 1..BATCH_DEADLINE {
+            assert_eq!(leaf.record_completion(&checked), (0, 0));
         }
         assert!(leaf.native().is_none());
         let compiled = std::thread::scope(|scope| {
@@ -481,21 +481,69 @@ mod tests {
             });
             workers
                 .into_iter()
-                .map(|worker| usize::from(worker.join().unwrap()))
-                .sum::<usize>()
+                .map(|worker| worker.join().unwrap().0)
+                .sum::<u64>()
         });
         assert_eq!(compiled, 1);
 
         let FunctionEntry::Native(native) = leaf.bind() else {
             panic!("compiled leaf must bind as native");
         };
-        assert!(Arc::ptr_eq(leaf.native().unwrap(), &native));
         drop(checked);
         assert!(weak.upgrade().is_none());
         let mut slots = [0; MAX_JIT_SLOTS];
         slots[0] = 19;
         assert_eq!(native.execute(&mut slots, keep_running), Ok(0));
         assert_eq!(slots[0], 19);
+    }
+
+    #[test]
+    fn native_leaf_group_publishes_supported_entries_and_keeps_code_alive() {
+        use std::sync::Arc;
+
+        use crate::jit::{
+            FunctionEntry,
+            native_leaf::{BATCH_SIZE, NATIVE_LEAF_THRESHOLD, NativeBatch, NativeLeaf},
+        };
+
+        let batch = Arc::new(NativeBatch::default());
+        let leaves: Vec<_> = (0..BATCH_SIZE)
+            .map(|index| {
+                let function = Function {
+                    body: Body::Straight(ReturnPath {
+                        steps: vec![],
+                        result: Word::Literal(index as i64),
+                    }),
+                    inlined: vec![],
+                    owns_strings: false,
+                };
+                let slot_count = if index == 0 { MAX_JIT_SLOTS + 1 } else { 1 };
+                Arc::new(NativeLeaf::new(function, slot_count, Some(batch.clone())))
+            })
+            .collect();
+        for (index, leaf) in leaves.iter().enumerate() {
+            let FunctionEntry::Tiered { checked, .. } = leaf.bind() else {
+                panic!("new leaf must start checked");
+            };
+            for _ in 1..NATIVE_LEAF_THRESHOLD {
+                assert_eq!(leaf.record_completion(&checked), (0, 0));
+            }
+            let promotions = leaf.record_completion(&checked);
+            if index + 1 == BATCH_SIZE {
+                assert_eq!(promotions, ((BATCH_SIZE - 1) as u64, 1));
+            } else {
+                assert_eq!(promotions, (0, 0));
+            }
+        }
+        assert!(matches!(leaves[0].bind(), FunctionEntry::Checked(_)));
+        let FunctionEntry::Native(last_entry) = leaves[BATCH_SIZE - 1].bind() else {
+            panic!("supported leaf must bind as native");
+        };
+        drop(batch);
+        drop(leaves);
+        let mut slots = [0; MAX_JIT_SLOTS];
+        assert_eq!(last_entry.execute(&mut slots, keep_running), Ok(0));
+        assert_eq!(slots[0], (BATCH_SIZE - 1) as i64);
     }
 
     #[test]

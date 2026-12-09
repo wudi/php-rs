@@ -871,10 +871,11 @@ impl Vm<'_> {
                     && self.exception.is_none()
                     && !self.exiting
                     && !self.bailout
-                    && leaf.record_completion(code)
                     && let Some(rt) = self.jit_runtime.as_deref_mut()
                 {
-                    rt.stats.native_funcs_compiled += 1;
+                    let (compiled, batches) = leaf.record_completion(code);
+                    rt.stats.native_funcs_compiled += compiled;
+                    rt.stats.native_func_batches += batches;
                 }
                 Some(result)
             }

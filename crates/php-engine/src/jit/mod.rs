@@ -399,7 +399,7 @@ enum FunctionEntry {
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    Native(Arc<crate::jit_native::NativeCode>),
+    Native(crate::jit_native::NativeCode),
 }
 
 #[cfg(test)]
@@ -634,6 +634,7 @@ pub struct JitStats {
     pub native_loop_entries: u64,
     pub native_func_entries: u64,
     pub native_funcs_compiled: u64,
+    pub native_func_batches: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
@@ -682,7 +683,7 @@ impl JitRuntime {
                 return Some(bind_shared_func(shared, plan));
             }
         }
-        let compiled = compile_scalar_leaf(oa, plan)?;
+        let compiled = compile_scalar_leaf(oa, plan, None)?;
         self.stats.funcs_compiled += 1;
         Some(bind_shared_func(compiled, plan))
     }
@@ -727,7 +728,7 @@ impl Drop for JitRuntime {
                 || self.stats.native_funcs_compiled > 0)
         {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={} native_func_entries={} native_funcs_compiled={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={} native_func_entries={} native_funcs_compiled={} native_func_batches={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
                 self.stats.cache_hits,
@@ -738,6 +739,7 @@ impl Drop for JitRuntime {
                 self.stats.native_loop_entries,
                 self.stats.native_func_entries,
                 self.stats.native_funcs_compiled,
+                self.stats.native_func_batches,
             );
         }
         let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
@@ -799,7 +801,11 @@ impl SharedFunctionEntry {
     }
 }
 
-fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
+fn compile_scalar_leaf(
+    oa: &OpArray,
+    plan: &analyze::FuncPlan,
+    _generation: Option<&ProcessJitGen>,
+) -> Option<SharedFuncCode> {
     let code = safe_scalar::Function::compile(oa, plan)?;
     let deopt_valid_masks = code.deopt_masks(plan);
     let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
@@ -812,6 +818,8 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
             entry: SharedFunctionEntry::Tiered(Arc::new(native_leaf::NativeLeaf::new(
                 code,
                 plan.slots.len(),
+                _generation
+                    .map(|generation| generation.native_batch.get_or_init(Arc::default).clone()),
             ))),
             is_recursive: false,
             deopt_valid_masks,
@@ -906,6 +914,11 @@ struct ProcessJitGen {
     compile_gate: Mutex<()>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    native_batch: std::sync::OnceLock<Arc<native_leaf::NativeBatch>>,
 }
 
 // A fork child compiles request-local code without accessing inherited locks.
@@ -1172,6 +1185,11 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
         compile_gate: Mutex::new(()),
         funcs: RwLock::new(HashMap::new()),
         loops: RwLock::new(HashMap::new()),
+        #[cfg(any(
+            all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+            all(target_arch = "x86_64", target_os = "linux")
+        ))]
+        native_batch: std::sync::OnceLock::new(),
     });
     *guard = Some(generation.clone());
     Some(generation)
@@ -1250,7 +1268,7 @@ fn persistent_compile_func(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let shared = compile_scalar_leaf(oa, plan)?;
+    let shared = compile_scalar_leaf(oa, plan, Some(&generation))?;
     generation
         .funcs
         .write()
