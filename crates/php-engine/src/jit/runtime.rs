@@ -707,9 +707,7 @@ impl Vm<'_> {
         let mut ctx = JitCtx::new(this_word, MAX_CHECKED_REC_DEPTH);
         ctx.class_ids = cf.class_ids;
         let poll = self.timer.jit_poll_scope();
-        let raw_ret = match cf.entry.execute(&mut buf, &mut ctx, || {
-            super::helpers::phprs_jit_interrupt_requested() != 0
-        }) {
+        let raw_ret = match cf.entry.execute(&mut buf, &mut ctx) {
             Ok(value) => value,
             Err(_) if cf.is_recursive => {
                 ctx.status = STATUS_FALLBACK_ENTRY;
@@ -735,6 +733,7 @@ impl Vm<'_> {
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.func_entries += 1;
+            rt.stats.native_func_entries += u64::from(cf.entry.is_native());
             if ctx.status == STATUS_DEOPT {
                 rt.stats.deopts += 1;
             } else if ctx.status == STATUS_FALLBACK_ENTRY {
@@ -993,7 +992,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("forward integer function did not compile");
                 };
-                let code = &code.entry;
+                let code = code.entry.checked();
                 assert!(code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
@@ -1054,7 +1053,7 @@ mod tests {
                 let FuncJitState::Compiled(compiled) = &state.func else {
                     panic!("branching loop function did not compile");
                 };
-                let code = &compiled.entry;
+                let code = compiled.entry.checked();
                 assert!(code.uses_branch_accumulator());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
@@ -1098,7 +1097,7 @@ mod tests {
                 let FuncJitState::Compiled(compiled) = &state.func else {
                     panic!("mixed numeric loop did not compile");
                 };
-                let code = &compiled.entry;
+                let code = compiled.entry.checked();
                 assert!(code.uses_blocks());
 
                 let divide = vm.functions.get(b"mixed_division".as_slice()).unwrap();
@@ -1143,7 +1142,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("string leaf did not compile");
                     };
-                    let code = &compiled.entry;
+                    let code = compiled.entry.checked();
                     assert!(code.uses_string_intrinsic());
                     let needs_owners = name != b"checked_length" && name != b"checked_first_byte";
                     assert_eq!(compiled.uses_string_owners, needs_owners);
@@ -1491,7 +1490,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("whole foreach function did not compile");
                     };
-                    let code = &compiled.entry;
+                    let code = compiled.entry.checked();
                     assert!(code.uses_blocks());
                     let [snapshot] = compiled.fe_iters.as_slice() else {
                         panic!("expected one foreach snapshot");
@@ -1563,7 +1562,7 @@ mod tests {
                 let FuncJitState::Compiled(wrapper) = &state.func else {
                     panic!("scalar wrapper did not compile");
                 };
-                let wrapper = &wrapper.entry;
+                let wrapper = wrapper.entry.checked();
                 assert!(wrapper.uses_inlines());
 
                 let caller = vm.functions.get(b"checked_inline_osr".as_slice()).unwrap();
@@ -1682,7 +1681,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("recursive scalar function did not compile");
                     };
-                    let code = &compiled.entry;
+                    let code = compiled.entry.checked();
                     assert!(compiled.is_recursive);
                     if name == b"checked_recursive_fib" {
                         let mut slots = [0; super::MAX_JIT_SLOTS];
@@ -1733,7 +1732,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("caller containing the instance call did not compile");
                     };
-                    assert!(compiled.entry.uses_inlines() && compiled.uses_objects);
+                    assert!(compiled.entry.checked().uses_inlines() && compiled.uses_objects);
                 }
                 assert!(vm.jit_runtime.as_ref().unwrap().stats.deopts >= 2);
             }
@@ -1967,7 +1966,7 @@ mod tests {
                     panic!("argument preparation did not compile");
                 };
 
-                assert!(compiled.entry.uses_inlines());
+                assert!(compiled.entry.checked().uses_inlines());
                 assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
             }
             vm.take_output()
@@ -1994,7 +1993,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("counting function did not compile");
                 };
-                let code = &code.entry;
+                let code = code.entry.checked();
                 assert!(code.uses_counted_loop());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);

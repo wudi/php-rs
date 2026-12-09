@@ -4391,7 +4391,8 @@ impl Vm<'_> {
                     && self.jit_enabled
                     && (!cfg!(all(target_arch = "aarch64", target_os = "macos"))
                         || oa.has_integer_loops
-                        || self.jit_print_stats)
+                        || self.jit_print_stats
+                        || crate::jit::native_enabled())
                     && let Some(outcome) =
                         self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
                 {

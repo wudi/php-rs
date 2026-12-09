@@ -3,8 +3,8 @@
 The `jit` feature analyzes frequently executed PHP functions and loop regions
 and builds CPU-independent plans. The checked backend executes those plans in
 safe Rust. The experimental native backend generates machine code for supported
-integer and boolean loops. Code outside the supported plans continues in the
-PHP interpreter.
+integer and boolean loops and leaf functions. Code outside the supported plans
+continues in the PHP interpreter.
 
 ## Entry and resume
 
@@ -51,7 +51,7 @@ uses request-local compilation to avoid inherited process-cache locks.
 | [`jit/analyze.rs`](../crates/php-engine/src/jit/analyze.rs) | Type inference, region analysis, definite initialization, and call-site resolution |
 | [`jit/safe_scalar.rs`](../crates/php-engine/src/jit/safe_scalar.rs) | Checked instructions, loop and call execution, and guard locations |
 | [`jit/safe_string.rs`](../crates/php-engine/src/jit/safe_string.rs) | String queries, summary leaves, and preparation of concatenation operands |
-| [`jit/native_loop.rs`](../crates/php-engine/src/jit/native_loop.rs) | Shared native lowering for integer and boolean loop blocks |
+| [`jit/native.rs`](../crates/php-engine/src/jit/native.rs) | Shared native lowering for integer and boolean regions |
 | [`jit_native.rs`](../crates/php-engine/src/jit_native.rs) | Executable memory ownership and the native call boundary |
 | [`jit/runtime.rs`](../crates/php-engine/src/jit/runtime.rs) | Interpreter entry, request-local owner scopes, and PHP state restoration |
 | [`jit/mod.rs`](../crates/php-engine/src/jit/mod.rs) | Compiled artifact cache, feature configuration, and statistics |
@@ -79,18 +79,19 @@ performance.
 
 ## Shared native backend migration
 
-The first native path lowers integer and boolean loop blocks on ARM64 macOS,
-ARM64 Linux, and x86-64 Linux. It uses the existing loop analysis, slot guards,
-and exit masks. A native guard or interrupt returns the bytecode position at
-which the interpreter resumes. An evicted compiled entry keeps its code alive
-until the last in-flight invocation releases the entry.
+The native path lowers integer and boolean loop blocks and leaf functions on
+ARM64 macOS, ARM64 Linux, and x86-64 Linux. Leaf functions can use straight-line
+code or a conditional with two return paths. Both paths use the existing
+analysis, slot guards, and exit masks. A native guard or interrupt returns the
+bytecode position at which the interpreter resumes. An evicted compiled entry
+keeps its code alive until the last in-flight invocation releases the entry.
 
-Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` counter
-in `--jit-stats` confirms that a loop ran as machine code. During migration,
-unsupported graphs continue using the current checked path where it applies.
+Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
+`native_func_entries` counters in `--jit-stats` count machine-code entries.
+During migration, unsupported graphs use the checked path where it applies.
 Closed-form integer batches keep their existing execution strategy.
 
-1. Extend the shared lowering to hot scalar functions and the scalar
+1. Extend the shared lowering to more hot scalar functions and the scalar
    operations accelerated by the ARM64 dispatcher. Keep one interpreter
    resume contract for all three targets.
 2. Use the existing ownership helpers for hot array, string and object

@@ -1,14 +1,14 @@
-//! Integer lowering from the checked loop graph to native code on both CPU architectures.
+//! Shared machine-code lowering for integer and boolean regions.
 
 use cranelift_codegen::ir::{
-    AbiParam, Block as ClifBlock, InstBuilder, MachMemFlags, SigRef, Signature, Type, Value,
+    AbiParam, Block as ClifBlock, InstBuilder, MachMemFlags, SigRef, Signature, Value,
     condcodes::IntCC, types,
 };
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::{
-    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Comparison, INTEGER, Step, Truth,
-    Word,
+    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Body, Comparison, Function,
+    INTEGER, ReturnPath, Step, Truth, Word,
 };
 use crate::jit::JIT_POLL_INTERVAL;
 
@@ -16,16 +16,97 @@ impl BlockFunction {
     pub(crate) fn lower_native(
         &self,
         builder: &mut FunctionBuilder<'_>,
-        pointer: Type,
         slot_count: usize,
     ) -> Option<()> {
+        let mut lower = Lowering::new(builder, slot_count)?;
+        let builder = &mut *lower.builder;
+        let countdown = builder.declare_var(types::I64);
+        let interval = builder.ins().iconst(types::I64, JIT_POLL_INTERVAL);
+        builder.def_var(countdown, interval);
+        let mut poll_sig = Signature::new(builder.func.signature.call_conv);
+        poll_sig.returns.push(AbiParam::new(types::I8));
+        let poll_sig = builder.import_signature(poll_sig);
+        let targets: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|block| {
+                let target = builder.create_block();
+                let back_edge = self
+                    .poll_targets
+                    .binary_search(&block.start_ip)
+                    .is_ok()
+                    .then(|| builder.create_block());
+                (target, back_edge)
+            })
+            .collect();
+        builder.ins().jump(targets.first()?.0, &[]);
+        for (index, block) in self.blocks.iter().enumerate() {
+            lower.builder.switch_to_block(targets[index].0);
+            for &step in &block.steps {
+                lower.step(step)?;
+            }
+            lower.terminate(&targets, index, &block.exit)?;
+        }
+        for (&(target, edge), block) in targets.iter().zip(&self.blocks) {
+            if let Some(edge) = edge {
+                lower.poll_edge(poll_sig, countdown, edge, target, block.start_ip);
+            }
+        }
+        lower.emit_exits();
+        Some(())
+    }
+}
+
+impl Function {
+    pub(crate) fn lower_native(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        slot_count: usize,
+    ) -> Option<()> {
+        let mut lower = Lowering::new(builder, slot_count)?;
+        match &self.body {
+            Body::Straight(path) => lower.return_path(path)?,
+            Body::Split {
+                prefix,
+                condition,
+                when_zero,
+                otherwise,
+            } => {
+                for &step in prefix {
+                    lower.step(step)?;
+                }
+                let condition = lower.word(*condition)?;
+                let zero = lower.builder.create_block();
+                let nonzero = lower.builder.create_block();
+                lower.builder.ins().brif(condition, nonzero, &[], zero, &[]);
+                lower.builder.switch_to_block(zero);
+                lower.return_path(when_zero)?;
+                lower.builder.switch_to_block(nonzero);
+                lower.return_path(otherwise)?;
+            }
+            _ => return None,
+        }
+        lower.emit_exits();
+        Some(())
+    }
+}
+
+struct Lowering<'b, 'f> {
+    builder: &'b mut FunctionBuilder<'f>,
+    input: Value,
+    poll: Value,
+    slots: Vec<Variable>,
+    exits: Vec<(ClifBlock, u32, bool)>,
+}
+
+impl<'b, 'f> Lowering<'b, 'f> {
+    fn new(builder: &'b mut FunctionBuilder<'f>, slot_count: usize) -> Option<Self> {
         let entry = builder.create_block();
         builder.append_block_params_for_function_params(entry);
         builder.switch_to_block(entry);
         let &[input, poll] = builder.block_params(entry) else {
             return None;
         };
-        debug_assert_eq!(builder.func.dfg.value_type(input), pointer);
         let slots = (0..slot_count)
             .map(|index| {
                 let slot = builder.declare_var(types::I64);
@@ -39,65 +120,30 @@ impl BlockFunction {
                 slot
             })
             .collect();
-        let countdown = builder.declare_var(types::I64);
-        let interval = builder.ins().iconst(types::I64, JIT_POLL_INTERVAL);
-        builder.def_var(countdown, interval);
-        let mut poll_sig = Signature::new(builder.func.signature.call_conv);
-        poll_sig.returns.push(AbiParam::new(types::I8));
-        let poll_sig = builder.import_signature(poll_sig);
-        let blocks: Vec<_> = self.blocks.iter().map(|_| builder.create_block()).collect();
-        let back_edges = self
-            .blocks
-            .iter()
-            .map(|block| {
-                self.poll_targets
-                    .binary_search(&block.start_ip)
-                    .is_ok()
-                    .then(|| builder.create_block())
-            })
-            .collect();
-        builder.ins().jump(*blocks.first()?, &[]);
-        let mut lower = Lowering {
+        Some(Self {
             builder,
             input,
             poll,
-            poll_sig,
-            countdown,
             slots,
-            blocks,
-            back_edges,
             exits: Vec::new(),
-        };
-        for (index, block) in self.blocks.iter().enumerate() {
-            lower.builder.switch_to_block(lower.blocks[index]);
-            for &step in &block.steps {
-                lower.step(step)?;
-            }
-            lower.terminate(index, &block.exit)?;
+        })
+    }
+
+    fn return_path(&mut self, path: &ReturnPath) -> Option<()> {
+        for &step in &path.steps {
+            self.step(step)?;
         }
-        for (index, block) in self.blocks.iter().enumerate() {
-            if let Some(edge) = lower.back_edges[index] {
-                lower.poll_edge(edge, lower.blocks[index], block.start_ip);
-            }
-        }
-        lower.emit_exits();
+        let value = self.word(path.result)?;
+        // On success the function uses word zero for the scalar result. Guard
+        // exits preserve the slot layout so the interpreter can resume.
+        self.builder
+            .ins()
+            .store(MachMemFlags::trusted(), value, self.input, 0);
+        let status = self.builder.ins().iconst(types::I64, 0);
+        self.builder.ins().return_(&[status]);
         Some(())
     }
-}
 
-struct Lowering<'b, 'f> {
-    builder: &'b mut FunctionBuilder<'f>,
-    input: Value,
-    poll: Value,
-    poll_sig: SigRef,
-    countdown: Variable,
-    slots: Vec<Variable>,
-    blocks: Vec<ClifBlock>,
-    back_edges: Vec<Option<ClifBlock>>,
-    exits: Vec<(ClifBlock, u32, bool)>,
-}
-
-impl Lowering<'_, '_> {
     fn word(&mut self, word: Word) -> Option<Value> {
         match word {
             Word::Slot(index) => Some(self.builder.use_var(*self.slots.get(index)?)),
@@ -236,10 +282,15 @@ impl Lowering<'_, '_> {
         Some(())
     }
 
-    fn terminate(&mut self, index: usize, exit: &BlockExit) -> Option<()> {
+    fn terminate(
+        &mut self,
+        targets: &[(ClifBlock, Option<ClifBlock>)],
+        index: usize,
+        exit: &BlockExit,
+    ) -> Option<()> {
         let (condition, when_zero, otherwise) = match *exit {
             BlockExit::Jump(target) => {
-                let target = self.target(index, target)?;
+                let target = self.target(targets, index, target)?;
                 self.builder.ins().jump(target, &[]);
                 return Some(());
             }
@@ -265,36 +316,45 @@ impl Lowering<'_, '_> {
             }
             _ => return None,
         };
-        let when_zero = self.target(index, when_zero)?;
-        let otherwise = self.target(index, otherwise)?;
+        let when_zero = self.target(targets, index, when_zero)?;
+        let otherwise = self.target(targets, index, otherwise)?;
         self.builder
             .ins()
             .brif(condition, otherwise, &[], when_zero, &[]);
         Some(())
     }
 
-    fn target(&mut self, index: usize, target: BlockTarget) -> Option<ClifBlock> {
+    fn target(
+        &mut self,
+        targets: &[(ClifBlock, Option<ClifBlock>)],
+        index: usize,
+        target: BlockTarget,
+    ) -> Option<ClifBlock> {
         match target {
-            BlockTarget::Internal(next) if next <= index => *self.back_edges.get(next)?,
-            BlockTarget::Internal(next) => self.blocks.get(next).copied(),
+            BlockTarget::Internal(next) if next <= index => targets.get(next)?.1,
+            BlockTarget::Internal(next) => Some(targets.get(next)?.0),
             BlockTarget::Exit(ip) => Some(self.exit(ip, false)),
         }
     }
 
-    fn poll_edge(&mut self, edge: ClifBlock, target: ClifBlock, header_ip: u32) {
+    fn poll_edge(
+        &mut self,
+        poll_sig: SigRef,
+        countdown: Variable,
+        edge: ClifBlock,
+        target: ClifBlock,
+        header_ip: u32,
+    ) {
         let poll = self.builder.create_block();
         self.builder.switch_to_block(edge);
-        let remaining = self.builder.use_var(self.countdown);
+        let remaining = self.builder.use_var(countdown);
         let remaining = self.builder.ins().iadd_imm_s(remaining, -1);
-        self.builder.def_var(self.countdown, remaining);
+        self.builder.def_var(countdown, remaining);
         self.builder.ins().brif(remaining, target, &[], poll, &[]);
         self.builder.switch_to_block(poll);
         let interval = self.builder.ins().iconst(types::I64, JIT_POLL_INTERVAL);
-        self.builder.def_var(self.countdown, interval);
-        let call = self
-            .builder
-            .ins()
-            .call_indirect(self.poll_sig, self.poll, &[]);
+        self.builder.def_var(countdown, interval);
+        let call = self.builder.ins().call_indirect(poll_sig, self.poll, &[]);
         let interrupted = self.builder.inst_results(call)[0];
         let deopt = self.exit(header_ip, true);
         self.builder
@@ -336,7 +396,7 @@ mod tests {
         MAX_JIT_SLOTS,
         safe_scalar::{Block, FLOAT},
     };
-    use crate::jit_native::NativeLoop;
+    use crate::jit_native::NativeCode;
 
     extern "C" fn keep_running() -> u8 {
         0
@@ -344,6 +404,49 @@ mod tests {
 
     extern "C" fn interrupt() -> u8 {
         1
+    }
+
+    #[test]
+    fn native_function_returns_scalar_and_preserves_slots_on_overflow() {
+        let function = Function {
+            body: Body::Split {
+                prefix: vec![Step::Assign {
+                    target: 2,
+                    result: None,
+                    source: Word::Literal(19),
+                }],
+                condition: Word::Slot(1),
+                when_zero: ReturnPath {
+                    steps: vec![],
+                    result: Word::Slot(2),
+                },
+                otherwise: ReturnPath {
+                    steps: vec![Step::Calculate {
+                        target: 2,
+                        operator: Arithmetic::Add,
+                        left: Word::Slot(0),
+                        right: Word::Slot(2),
+                        resume_ip: 5,
+                    }],
+                    result: Word::Slot(2),
+                },
+            },
+            inlined: vec![],
+            owns_strings: false,
+        };
+        let code = NativeCode::compile_function(&function, 3).expect("native scalar function");
+        let mut slots = [0; MAX_JIT_SLOTS];
+        slots[..4].copy_from_slice(&[i64::MAX, 0, 0, 99]);
+        assert_eq!(code.execute(&mut slots, keep_running), Ok(0));
+        assert_eq!(slots[0], 19);
+
+        slots[..4].copy_from_slice(&[3, 1, 0, 99]);
+        assert_eq!(code.execute(&mut slots, keep_running), Ok(0));
+        assert_eq!(slots[0], 22);
+
+        slots[..4].copy_from_slice(&[i64::MAX, 1, 0, 99]);
+        assert_eq!(code.execute(&mut slots, keep_running), Err(5));
+        assert_eq!(&slots[..4], &[i64::MAX, 1, 19, 99]);
     }
 
     #[test]
@@ -367,7 +470,7 @@ mod tests {
             poll_targets: vec![],
             branch_accumulator: None,
         };
-        assert!(NativeLoop::compile(&graph, 1).is_none());
+        assert!(NativeCode::compile_loop(&graph, 1).is_none());
 
         graph.blocks[0].steps.clear();
         graph.blocks[0].exit = BlockExit::TruthBranch {
@@ -377,7 +480,7 @@ mod tests {
             otherwise: BlockTarget::Exit(21),
             resume_ip: 17,
         };
-        assert!(NativeLoop::compile(&graph, 1).is_none());
+        assert!(NativeCode::compile_loop(&graph, 1).is_none());
     }
 
     #[test]
@@ -412,7 +515,7 @@ mod tests {
             poll_targets: vec![17],
             branch_accumulator: None,
         };
-        let code = NativeLoop::compile(&graph, 4).expect("native integer loop");
+        let code = NativeCode::compile_loop(&graph, 4).expect("native integer loop");
         let mut slots = [0; MAX_JIT_SLOTS];
         slots[..5].copy_from_slice(&[0, 4, 0, 0, 99]);
         assert_eq!(code.execute(&mut slots, keep_running), Ok(21));

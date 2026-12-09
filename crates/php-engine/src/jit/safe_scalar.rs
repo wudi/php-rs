@@ -20,8 +20,8 @@ use crate::vm::paths::opcode_from_ext;
     all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
     all(target_arch = "x86_64", target_os = "linux")
 ))]
-#[path = "native_loop.rs"]
-mod native_loop;
+#[path = "native.rs"]
+mod native;
 
 const INTEGER: ValTy = ValTy::Scalar(ScalarTy::Int);
 const FLOAT: ValTy = ValTy::Scalar(ScalarTy::Float);
@@ -2664,7 +2664,7 @@ impl RecursiveFunction {
     }
 }
 
-pub(super) struct Function {
+pub(crate) struct Function {
     body: Body,
     inlined: Vec<InlineCall>,
     owns_strings: bool,
@@ -2816,6 +2816,24 @@ impl Function {
             when_zero,
             otherwise,
         })
+    }
+
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    pub(super) fn compile_native(&self, plan: &FuncPlan) -> Option<crate::jit_native::NativeCode> {
+        if !matches!(self.body, Body::Straight(_) | Body::Split { .. })
+            || !self.inlined.is_empty()
+            || !matches!(plan.ret_ty, Some(INTEGER | BOOLEAN))
+            || !plan
+                .slots
+                .iter()
+                .all(|&(_, ty)| matches!(ty, INTEGER | BOOLEAN))
+        {
+            return None;
+        }
+        crate::jit_native::NativeCode::compile_function(self, plan.slots.len())
     }
 
     pub(super) fn deopt_masks(&self, plan: &FuncPlan) -> Vec<(u32, u64)> {
@@ -3822,7 +3840,7 @@ impl Loop {
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    pub(super) fn compile_native(&self, plan: &LoopPlan) -> Option<crate::jit_native::NativeLoop> {
+    pub(super) fn compile_native(&self, plan: &LoopPlan) -> Option<crate::jit_native::NativeCode> {
         let LoopBody::Blocks(graph) = &self.body else {
             return None;
         };
@@ -3835,7 +3853,7 @@ impl Loop {
         {
             return None;
         }
-        crate::jit_native::NativeLoop::compile(graph, plan.slots.len())
+        crate::jit_native::NativeCode::compile_loop(graph, plan.slots.len())
     }
 
     #[cfg(test)]

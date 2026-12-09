@@ -65,8 +65,8 @@ pub const STATUS_DEOPT: u32 = 1;
 /// function call from entry in the interpreter (used by self-recursive JIT).
 pub const STATUS_FALLBACK_ENTRY: u32 = 2;
 
-/// Opt in to native integer loops while the remaining checked plans migrate.
-pub(crate) fn native_loop_enabled() -> bool {
+/// Opt in to native scalar execution while the remaining checked plans migrate.
+pub(crate) fn native_enabled() -> bool {
     #[cfg(any(
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
@@ -313,20 +313,32 @@ pub struct CompiledLoop {
     pub inlined_oas: Vec<OpArrayRef>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    entry: LoopEntry,
+    entry: Entry<safe_scalar::Loop>,
 }
 
-#[derive(Clone)]
-enum LoopEntry {
-    Checked(Arc<safe_scalar::Loop>),
+enum Entry<T> {
+    Checked(Arc<T>),
     #[cfg(any(
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    Native(Arc<crate::jit_native::NativeLoop>),
+    Native(Arc<crate::jit_native::NativeCode>),
 }
 
-impl LoopEntry {
+impl<T> Clone for Entry<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Checked(code) => Self::Checked(Arc::clone(code)),
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Native(code) => Self::Native(Arc::clone(code)),
+        }
+    }
+}
+
+impl Entry<safe_scalar::Loop> {
     fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<u32, u32> {
         match self {
             Self::Checked(code) => {
@@ -336,23 +348,7 @@ impl LoopEntry {
                 all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
                 all(target_arch = "x86_64", target_os = "linux")
             ))]
-            Self::Native(code) => {
-                extern "C" fn poll() -> u8 {
-                    helpers::phprs_jit_interrupt_requested()
-                }
-                code.execute(slots, poll)
-            }
-        }
-    }
-
-    fn is_native(&self) -> bool {
-        match self {
-            Self::Checked(_) => false,
-            #[cfg(any(
-                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-                all(target_arch = "x86_64", target_os = "linux")
-            ))]
-            Self::Native(_) => true,
+            Self::Native(code) => code.execute(slots, poll_native),
         }
     }
 
@@ -374,6 +370,54 @@ impl LoopEntry {
     #[cfg(test)]
     fn uses_accumulation(&self) -> bool {
         matches!(self, Self::Checked(code) if code.uses_accumulation())
+    }
+}
+
+impl<T> Entry<T> {
+    fn is_native(&self) -> bool {
+        match self {
+            Self::Checked(_) => false,
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Native(_) => true,
+        }
+    }
+}
+
+#[cfg(any(
+    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+extern "C" fn poll_native() -> u8 {
+    helpers::phprs_jit_interrupt_requested()
+}
+
+impl Entry<safe_scalar::Function> {
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<i64, u32> {
+        match self {
+            Self::Checked(code) => {
+                code.execute(slots, ctx, || helpers::phprs_jit_interrupt_requested() != 0)
+            }
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Native(code) => code.execute(slots, poll_native).map(|_| slots[0]),
+        }
+    }
+
+    #[cfg(test)]
+    fn checked(&self) -> &safe_scalar::Function {
+        match self {
+            Self::Checked(code) => code,
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Native(_) => panic!("expected checked function"),
+        }
     }
 }
 
@@ -417,7 +461,7 @@ pub struct CompiledFunc {
     pub inlined_oas: Vec<OpArrayRef>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    entry: Arc<safe_scalar::Function>,
+    entry: Entry<safe_scalar::Function>,
 }
 
 impl CompiledFunc {
@@ -588,6 +632,7 @@ pub struct JitStats {
     pub func_entries: u64,
     pub loop_osr_entries: u64,
     pub native_loop_entries: u64,
+    pub native_func_entries: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
@@ -680,7 +725,7 @@ impl Drop for JitRuntime {
                 || self.stats.cache_hits > 0)
         {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={} native_func_entries={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
                 self.stats.cache_hits,
@@ -689,6 +734,7 @@ impl Drop for JitRuntime {
                 self.stats.deopts,
                 self.stats.fallbacks,
                 self.stats.native_loop_entries,
+                self.stats.native_func_entries,
             );
         }
         let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
@@ -721,7 +767,7 @@ struct PersistentKey {
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_func`.
 #[derive(Clone)]
 struct SharedFuncCode {
-    entry: Arc<safe_scalar::Function>,
+    entry: Entry<safe_scalar::Function>,
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
@@ -731,8 +777,22 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
     let code = safe_scalar::Function::compile(oa, plan)?;
     let deopt_valid_masks = code.deopt_masks(plan);
     let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    if native_enabled()
+        && let Some(native) = code.compile_native(plan)
+    {
+        return Some(SharedFuncCode {
+            entry: Entry::Native(Arc::new(native)),
+            is_recursive: false,
+            deopt_valid_masks,
+            uses_string_owners,
+        });
+    }
     Some(SharedFuncCode {
-        entry: Arc::new(code),
+        entry: Entry::Checked(Arc::new(code)),
         is_recursive: !plan.self_calls.is_empty(),
         deopt_valid_masks,
         uses_string_owners,
@@ -743,7 +803,7 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_loop`.
 #[derive(Clone)]
 struct SharedLoopCode {
-    entry: LoopEntry,
+    entry: Entry<safe_scalar::Loop>,
     exit_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
 }
@@ -756,18 +816,18 @@ fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedL
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    if native_loop_enabled()
+    if native_enabled()
         && let Some(native) = code.compile_native(plan)
     {
         return Some(SharedLoopCode {
             exit_valid_masks,
-            entry: LoopEntry::Native(Arc::new(native)),
+            entry: Entry::Native(Arc::new(native)),
             uses_string_owners,
         });
     }
     Some(SharedLoopCode {
         exit_valid_masks,
-        entry: LoopEntry::Checked(Arc::new(code)),
+        entry: Entry::Checked(Arc::new(code)),
         uses_string_owners,
     })
 }

@@ -2036,7 +2036,7 @@ impl Vm<'_> {
                     && self.jit_enabled
                     && !self.fpm_fast_cache
                     && (!cfg!(all(target_arch = "aarch64", target_os = "macos"))
-                        || crate::jit::native_loop_enabled())
+                        || crate::jit::native_enabled())
                     && self.frames[fi].flags & fflags::ATTACHED == 0
                     && self.try_jit_loop(fi, &oa, target_ip as usize, cur_ip)
                 {

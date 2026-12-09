@@ -1,0 +1,35 @@
+<?php
+
+function scalar_leaf_total(int $value) {
+    $saved = $value & 7;
+    $value += 9;
+    return $value + $saved;
+}
+
+function scalar_leaf_select(bool $choose, int $value): int {
+    if ($choose) {
+        return $value ^ 7;
+    }
+    return $value - 3;
+}
+
+function scalar_leaf_compare(int $left, int $right): bool {
+    return $left < $right;
+}
+
+$total = 'scalar_leaf_total';
+$select = 'scalar_leaf_select';
+$compare = 'scalar_leaf_compare';
+for ($i = 0; $i < 24; ++$i) {
+    $total($i);
+    $select(true, $i);
+    $compare($i, 10);
+}
+
+$value = 20;
+$alias =& $value;
+var_dump($total($alias), $value);
+var_dump($select(true, 20), $select(false, 20));
+var_dump($compare(3, 10), $compare(20, 10));
+var_dump($total(PHP_INT_MAX));
+var_dump($total(20));

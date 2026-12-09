@@ -1,4 +1,4 @@
-//! Owns executable code and the ABI boundary for the native loop compiler.
+//! Owns executable code and the ABI boundary for the native compiler.
 
 use std::sync::Mutex;
 
@@ -11,7 +11,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 
 use crate::jit::MAX_JIT_SLOTS;
-use crate::jit::safe_scalar::BlockFunction;
+use crate::jit::safe_scalar::{BlockFunction, Function};
 
 type Poll = extern "C" fn() -> u8;
 type Entry = unsafe extern "C" fn(*mut i64, Poll) -> u64;
@@ -21,22 +21,37 @@ struct Memory(Option<JITModule>);
 impl Drop for Memory {
     fn drop(&mut self) {
         if let Some(module) = self.0.take() {
-            // SAFETY: The entry pointer never escapes NativeLoop. All callers
+            // SAFETY: The entry pointer never escapes NativeCode. All callers
             // borrow that owner across the call, so no invocation can remain.
             unsafe { module.free_memory() };
         }
     }
 }
 
-pub(crate) struct NativeLoop {
+pub(crate) struct NativeCode {
     entry: Entry,
     // JITModule is Send, but its compiler metadata is not Sync. The module
     // stays immutable after publication and execution requires no lock.
     _memory: Mutex<Memory>,
 }
 
-impl NativeLoop {
-    pub(crate) fn compile(graph: &BlockFunction, slot_count: usize) -> Option<Self> {
+impl NativeCode {
+    pub(crate) fn compile_loop(graph: &BlockFunction, slot_count: usize) -> Option<Self> {
+        Self::compile(slot_count, |builder| {
+            graph.lower_native(builder, slot_count)
+        })
+    }
+
+    pub(crate) fn compile_function(function: &Function, slot_count: usize) -> Option<Self> {
+        Self::compile(slot_count, |builder| {
+            function.lower_native(builder, slot_count)
+        })
+    }
+
+    fn compile(
+        slot_count: usize,
+        lower: impl FnOnce(&mut FunctionBuilder<'_>) -> Option<()>,
+    ) -> Option<Self> {
         if slot_count > MAX_JIT_SLOTS {
             return None;
         }
@@ -57,14 +72,14 @@ impl NativeLoop {
         context.func.signature.returns = vec![AbiParam::new(types::I64)];
         let id = module
             .declare_function(
-                "php_rs_native_loop",
+                "php_rs_native_entry",
                 Linkage::Local,
                 &context.func.signature,
             )
             .ok()?;
         let mut builder_context = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
-        graph.lower_native(&mut builder, pointer, slot_count)?;
+        lower(&mut builder)?;
         builder.seal_all_blocks();
         builder.finalize(config);
         module.define_function(id, &mut context).ok()?;
