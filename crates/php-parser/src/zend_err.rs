@@ -248,8 +248,8 @@ fn action(state: usize, token: usize) -> Option<u32> {
 }
 
 /// Whether the state reads a lookahead before acting. Bison gives such states a
-/// real `yypact` row; states with only reductions reduce without one. lrpar
-/// encodes bison's final `shift end-of-file` as an `Accept` action, so accept
+/// real `yypact` row; states with only reductions reduce without one. The LR
+/// table encodes bison's final `shift end-of-file` as an `Accept` action, so accept
 /// counts as reading the lookahead too.
 fn reads_lookahead(state: usize) -> bool {
     let off = ERR_ACTION_OFF[state] as usize;

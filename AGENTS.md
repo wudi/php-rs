@@ -100,10 +100,11 @@ VM. The crates under `crates/` own these layers.
   every source byte with a token span, including whitespace and comments.
   The parser decodes string values.
 - `php-parser` uses the Zend yacc grammar with its actions stripped in
-  `src/zend.y`. `build.rs` compiles it with lrpar in `GenericParseTree` mode
-  and generates `token_map.rs` and `rule_map.rs`. `src/lib.rs` maps lexer
-  tokens to lrpar lexemes. Edit `zend.y` for grammar changes, `src/tree.rs`
-  for AST construction and `src/lit.rs` for literal decoding.
+  `src/zend.y`. `build.rs` generates compact LR tables, terminal and rule IDs,
+  and the diagnostic replay table. `src/grammar.rs` drives the tables with
+  lexer tokens. `src/cst.rs` stores reductions and terminal boundaries in a
+  flat buffer for the AST and editor passes. Edit `zend.y` for grammar changes,
+  `src/tree.rs` for AST construction and `src/lit.rs` for literal decoding.
 - `php-ast` defines `Expr` and `Stmt` nodes with source locations.
 - `php-engine` compiles ASTs to Zend-like op arrays in `src/compile/` and
   `src/opcode.rs`. `src/vm/` handles values, call frames, errors, include

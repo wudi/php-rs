@@ -1,21 +1,26 @@
-//! Build the Zend-derived yacc grammar with lrpar. The grammar is kept in
-//! `YaccKind::Original(GenericParseTree)` mode — actions stripped, exactly as
-//! produced from `Zend/zend_language_parser.y` by `scripts/strip_zend_grammar.py`
-//! — and emits:
-//!   * the generated parser module,
-//!   * a `token_map.rs` mapping terminal names to lrpar token ids,
-//!   * a `rule_map.rs` mapping rule names to lrpar rule ids,
+//! Build LR tables from the Zend-derived, action-free yacc grammar
+//! produced by `scripts/strip_zend_grammar.py`. Emit:
+//!   * exact runtime tables for the standard grammar and PHP 7 brace offsets,
+//!   * the terminal and rule IDs shared by the lexer adapter and tree walker,
 //!   * `err_table.rs`, the parse table in bison's shape so a syntax error can
 //!     report the same `, expecting ...` clause Zend does.
 
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::path::Path;
+
+use cfgrammar::yacc::ast::ASTWithValidityInfo;
 use cfgrammar::yacc::{YaccGrammar, YaccKind, YaccOriginalActionKind};
-use lrpar::{CTParserBuilder, RecoveryKind};
-use lrtable::{Action, Minimiser, from_yacc};
+use lrtable::{Action, Minimiser, StIdx, StateGraph, StateTable, from_yacc};
 
 /// Action encodings in `err_table.rs`.
 const ACT_ERROR: u32 = 0;
 const ACT_ACCEPT: u32 = 0x4000_0000;
 const ACT_REDUCE: u32 = 0x8000_0000;
+
+const BLOCK_WIDTH: usize = 16;
+const RUNTIME_REDUCE: u16 = 1 << 15;
+const RUNTIME_ACCEPT: u16 = u16::MAX;
 
 fn rust_string_literal(k: &str) -> String {
     let mut out = String::from("\"");
@@ -51,8 +56,12 @@ const TRAILING_PUNCT: &[&str] = &[",", "]", ";", "(", ")", "{", "}", "[", "`", "
 /// at most four are printed. Its tables are built from the same conflict-free
 /// LALR(1) automaton lrpar builds, so the sets agree once the default
 /// reductions are reconstructed the same way — which the emitted table does.
-fn emit_err_table(grm: &YaccGrammar<u32>, out_dir: &str) {
-    let (sg, st) = from_yacc(grm, Minimiser::Pager).unwrap();
+fn emit_err_table(
+    grm: &YaccGrammar<u32>,
+    sg: &StateGraph<u32>,
+    st: &StateTable<u32>,
+    out_dir: &Path,
+) {
     let nstates = usize::from(sg.all_states_len());
     let ntokens = usize::from(grm.tokens_len());
 
@@ -215,14 +224,129 @@ fn emit_err_table(grm: &YaccGrammar<u32>, out_dir: &str) {
         "pub const ERR_NSTATES: usize = {nstates};\npub const ERR_NTOKENS: usize = {ntokens};\npub const ERR_EOF: u32 = {};\n",
         usize::from(grm.eof_token_idx())
     ));
-    std::fs::write(format!("{out_dir}/err_table.rs"), s).unwrap();
+    std::fs::write(out_dir.join("err_table.rs"), s).unwrap();
 }
 
-/// The editor can parse the PHP 7 brace-offset productions alongside modern
-/// syntax. Keep the Zend grammar and its error tables intact for the runtime.
-fn build_legacy_offset_grammar(modern: &lrpar::CTParser<u32>, out_dir: &str) {
-    println!("cargo:rerun-if-changed=src/zend.y");
-    let mut grammar = std::fs::read_to_string("src/zend.y").unwrap();
+/// Intern fixed-width blocks while retaining the exact action at each cell.
+fn emit_packed_rows(
+    output: &mut String,
+    name: &str,
+    columns: usize,
+    sg: &StateGraph<u32>,
+    out_dir: &Path,
+    cell: impl Fn(StIdx<u32>, usize) -> u16,
+) {
+    let blocks_per_row = columns.div_ceil(BLOCK_WIDTH);
+    let mut indices = Vec::new();
+    let mut blocks = Vec::new();
+    let mut unique = HashMap::new();
+    for state in sg.iter_stidxs() {
+        for block in 0..blocks_per_row {
+            let values = std::array::from_fn::<_, BLOCK_WIDTH, _>(|i| {
+                let col = block * BLOCK_WIDTH + i;
+                if col < columns { cell(state, col) } else { 0 }
+            });
+            let id = *unique.entry(values).or_insert_with(|| {
+                let id = u16::try_from(blocks.len() / BLOCK_WIDTH).unwrap();
+                blocks.extend(values);
+                id
+            });
+            indices.push(id);
+        }
+    }
+    for (suffix, words) in [("indices", indices), ("blocks", blocks)] {
+        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(out_dir.join(format!("{name}_{suffix}.bin")), bytes).unwrap();
+    }
+    writeln!(
+        output,
+        "PackedRows {{
+            blocks_per_row: {blocks_per_row},
+            indices: include_bytes!(\"{name}_indices.bin\"),
+            blocks: include_bytes!(\"{name}_blocks.bin\"),
+        }},",
+    )
+    .unwrap();
+}
+
+fn emit_runtime_table(
+    output: &mut String,
+    name: &str,
+    grm: &YaccGrammar<u32>,
+    sg: &StateGraph<u32>,
+    st: &StateTable<u32>,
+    out_dir: &Path,
+) {
+    assert!(usize::from(sg.all_states_len()) < usize::from(RUNTIME_REDUCE));
+    assert!(usize::from(grm.prods_len()) < usize::from(RUNTIME_REDUCE));
+    writeln!(
+        output,
+        "pub(super) static {name}: Grammar = Grammar {{
+            start: {},
+            eof: {},
+            actions:",
+        usize::from(st.start_state()),
+        u32::from(grm.eof_token_idx()),
+    )
+    .unwrap();
+    emit_packed_rows(
+        output,
+        &format!("{name}_actions"),
+        usize::from(grm.tokens_len()),
+        sg,
+        out_dir,
+        |state, token| match st.action(state, cfgrammar::TIdx(token as u32)) {
+            Action::Error => 0,
+            Action::Accept => RUNTIME_ACCEPT,
+            Action::Reduce(prod) => RUNTIME_REDUCE | u16::try_from(usize::from(prod)).unwrap(),
+            Action::Shift(next) => u16::try_from(usize::from(next)).unwrap() + 1,
+        },
+    );
+    output.push_str("gotos:");
+    emit_packed_rows(
+        output,
+        &format!("{name}_gotos"),
+        usize::from(grm.rules_len()),
+        sg,
+        out_dir,
+        |state, rule| {
+            st.goto(state, cfgrammar::RIdx(rule as u32))
+                .map_or(0, |next| u16::try_from(usize::from(next)).unwrap() + 1)
+        },
+    );
+    output.push_str("productions: &[\n");
+    for prod in grm.iter_pidxs() {
+        let len = u8::try_from(usize::from(grm.prod_len(prod))).unwrap();
+        let rule = u8::try_from(usize::from(grm.prod_to_rule(prod))).unwrap();
+        writeln!(output, "({len}, {rule}),").unwrap();
+    }
+    output.push_str("],\n};\n");
+}
+
+fn grammar(source: &str, name: &str) -> YaccGrammar<u32> {
+    let kind = YaccKind::Original(YaccOriginalActionKind::GenericParseTree);
+    let ast = ASTWithValidityInfo::new(kind, source);
+    let grammar = YaccGrammar::new_from_ast_with_validity_info(&ast)
+        .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
+    let warnings = ast.ast().warnings();
+    assert!(warnings.is_empty(), "{name}: {warnings:?}");
+    grammar
+}
+
+fn tables(grm: &YaccGrammar<u32>, name: &str) -> (StateGraph<u32>, StateTable<u32>) {
+    let (sg, st) = from_yacc(grm, Minimiser::Pager).unwrap();
+    let (sr, rr) = st.conflicts().map_or((0, 0), |c| (c.sr_len(), c.rr_len()));
+    assert_eq!(
+        (sr, rr),
+        (grm.expect().unwrap_or(0), grm.expectrr().unwrap_or(0)),
+        "{name}: unexpected shift/reduce or reduce/reduce conflicts: {:?}",
+        st.conflicts(),
+    );
+    (sg, st)
+}
+
+/// The editor can parse PHP 7 brace-offset productions alongside modern syntax.
+fn legacy_offset_source(mut grammar: String) -> String {
     for (rule, production) in [
         (
             "callable_variable:\n   simple_variable",
@@ -239,68 +363,76 @@ fn build_legacy_offset_grammar(modern: &lrpar::CTParser<u32>, out_dir: &str) {
     // At the seven brace lookaheads the editor prefers shifting an offset
     // over reducing its receiver to a complete expression.
     grammar.insert_str(0, "%expect 7\n");
-    let path = format!("{out_dir}/zend_legacy.y");
-    std::fs::write(&path, grammar).unwrap();
-    let parser = CTParserBuilder::<lrlex::DefaultLexerTypes<u32>>::new()
-        .yacckind(YaccKind::Original(YaccOriginalActionKind::GenericParseTree))
-        .recoverer(RecoveryKind::None)
-        .grammar_path(&path)
-        .output_path(format!("{path}.rs"))
-        .mod_name("zend_legacy_y")
-        .build()
-        .unwrap();
-    // Both parsers consume the same lexemes and share the AST builder.
-    assert_eq!(parser.token_map(), modern.token_map());
-    let legacy = parser.yacc_grammar();
-    let modern = modern.yacc_grammar();
-    for rule in modern.iter_rules() {
-        assert_eq!(legacy.rule_name_str(rule), modern.rule_name_str(rule));
-    }
+    grammar
 }
 
 fn main() {
-    let out_dir = std::env::var("OUT_DIR").unwrap();
-    let ctp = CTParserBuilder::<lrlex::DefaultLexerTypes<u32>>::new()
-        .yacckind(YaccKind::Original(YaccOriginalActionKind::GenericParseTree))
-        // Only the first error is reported (Zend stops at the first syntax
-        // error too) and CPCT+ can allocate hundreds of MB on a short
-        // "a b c"-style error, so recovery is pointless work.
-        .recoverer(RecoveryKind::None)
-        .grammar_in_src_dir("zend.y")
-        .unwrap()
-        .build()
-        .unwrap();
+    println!("cargo:rerun-if-changed=src/zend.y");
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let source = std::fs::read_to_string("src/zend.y").unwrap();
+    let modern = grammar(&source, "zend.y");
+    let legacy = grammar(&legacy_offset_source(source), "PHP 7 brace offsets");
+    assert_eq!(modern.tokens_map(), legacy.tokens_map());
+    assert_eq!(modern.eof_token_idx(), legacy.eof_token_idx());
+    assert_eq!(modern.rules_len(), legacy.rules_len());
+    for rule in modern.iter_rules() {
+        assert_eq!(legacy.rule_name_str(rule), modern.rule_name_str(rule));
+    }
 
     let mut s = String::from("pub static TOKENS: &[(&str, u32)] = &[\n");
-    let mut entries: Vec<_> = ctp
-        .token_map()
-        .iter()
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
+    let mut entries: Vec<_> = modern.tokens_map().into_iter().collect();
     entries.sort();
     for (k, v) in entries {
         s.push_str("    (");
-        s.push_str(&rust_string_literal(&k));
-        s.push_str(&format!(", {v}),\n"));
+        s.push_str(&rust_string_literal(k));
+        writeln!(s, ", {}),", u32::from(v)).unwrap();
     }
     s.push_str("];\n");
-    std::fs::write(format!("{out_dir}/token_map.rs"), s).unwrap();
+    std::fs::write(out_dir.join("token_map.rs"), s).unwrap();
 
-    // rule names indexed by ridx (0 is the implicit start rule wrapper)
-    let g = ctp.yacc_grammar();
-    let mut names: Vec<String> = Vec::with_capacity(usize::from(g.rules_len()));
-    for ridx in g.iter_rules() {
-        names.push(g.rule_name_str(ridx).to_string());
-    }
     let mut s = String::from("pub static RULE_NAMES: &[&str] = &[\n");
-    for n in names {
+    for rule in modern.iter_rules() {
         s.push_str("    ");
-        s.push_str(&rust_string_literal(&n));
+        s.push_str(&rust_string_literal(modern.rule_name_str(rule)));
         s.push_str(",\n");
     }
-    s.push_str("];\n");
-    std::fs::write(format!("{out_dir}/rule_map.rs"), s).unwrap();
+    s.push_str("];\n// The tree consumers use the rule IDs of the generated grammar.\n");
+    s.push_str("#[allow(dead_code)]\nmod zend_y {\npub(super) use super::ParseNode as Node;\n");
+    for rule in modern.iter_rules() {
+        if !modern.rule_to_prods(rule).contains(&modern.start_prod()) {
+            writeln!(
+                s,
+                "pub const R_{}: u32 = {};",
+                modern.rule_name_str(rule).to_ascii_uppercase(),
+                u32::from(rule),
+            )
+            .unwrap();
+        }
+    }
+    s.push_str("}\n");
+    std::fs::write(out_dir.join("rule_map.rs"), s).unwrap();
 
-    emit_err_table(ctp.yacc_grammar(), &out_dir);
-    build_legacy_offset_grammar(&ctp, &out_dir);
+    let (modern_graph, modern_table) = tables(&modern, "zend.y");
+    let (legacy_graph, legacy_table) = tables(&legacy, "PHP 7 brace offsets");
+    emit_err_table(&modern, &modern_graph, &modern_table, &out_dir);
+    let mut s = format!(
+        "const BLOCK_WIDTH: usize = {BLOCK_WIDTH};\nconst ACCEPT: u16 = {RUNTIME_ACCEPT};\nconst REDUCE: u16 = {RUNTIME_REDUCE};\n",
+    );
+    emit_runtime_table(
+        &mut s,
+        "MODERN",
+        &modern,
+        &modern_graph,
+        &modern_table,
+        &out_dir,
+    );
+    emit_runtime_table(
+        &mut s,
+        "LEGACY",
+        &legacy,
+        &legacy_graph,
+        &legacy_table,
+        &out_dir,
+    );
+    std::fs::write(out_dir.join("grammar_tables.rs"), s).unwrap();
 }

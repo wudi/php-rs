@@ -1,6 +1,6 @@
 [package]
 name = "php-parser"
-description = "PHP 8.5 parser (Zend yacc grammar via lrpar, driven by the php-lexer token stream)"
+description = "PHP 8.5 parser (Zend yacc grammar driven by the php-lexer token stream)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,10 +13,6 @@ cfgrammar = "0.15.0"
 lrlex = "0.15.0"
 lrpar = "0.15.0"
 
-smallvec = "1"
-
 [build-dependencies]
 cfgrammar = "0.15.0"
-lrlex = "0.15.0"
-lrpar = "0.15.0"
 lrtable = "0.15.0"

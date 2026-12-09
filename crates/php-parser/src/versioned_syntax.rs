@@ -1,12 +1,10 @@
 //! Release-specific syntax diagnostics for an editor's target PHP.
 
-use lrpar::Lexeme;
 use php_ast::Span;
 use php_lexer::{Token, TokenKind as K};
 
-use crate::ParseNode;
-use crate::tree::first_tok;
 use crate::zend_y::*;
+use crate::{Cst, ParseNode};
 
 type Release = (u16, u16);
 
@@ -29,11 +27,12 @@ pub enum SyntaxChange {
 pub(crate) fn check_syntax(
     source: &[u8],
     tokens: &[Token],
-    tree: &ParseNode,
+    tree: &Cst<'_>,
     target: Option<Release>,
 ) -> Vec<VersionedSyntax> {
     let mut check = Check {
         source,
+        tree,
         target: target.unwrap_or((8, 5)),
         findings: Vec::new(),
     };
@@ -68,11 +67,12 @@ pub(crate) fn check_syntax(
     if target.is_none() {
         return check.findings;
     }
-    let mut pending = vec![(tree, 0, false)];
+    let mut pending = vec![(tree.root(), 0, false)];
     while let Some((node, parent, constant)) = pending.pop() {
-        let Node::Nonterm { ridx, nodes } = node else {
+        let Node::Nonterm { ridx, .. } = node else {
             continue;
         };
+        let nodes = tree.children(node);
         let rule = (*ridx).into();
         check.reduction(rule, nodes, parent, constant);
         pending.extend(nodes.iter().rev().map(|child| {
@@ -97,6 +97,7 @@ pub(crate) fn check_syntax(
 
 struct Check<'a> {
     source: &'a [u8],
+    tree: &'a Cst<'a>,
     target: Release,
     findings: Vec<VersionedSyntax>,
 }
@@ -173,16 +174,15 @@ impl Check<'_> {
 
     fn mark(&mut self, node: &ParseNode, since: Release, feature: &'static str) {
         if since > self.target
-            && let Some(token) = first_tok(node)
+            && let Some(token) = self.tree.first(node)
         {
-            let span = token.span();
-            self.record(span.start(), span.end(), since, feature);
+            self.record(token.start, token.end, since, feature);
         }
     }
 
     fn text(&self, node: &ParseNode) -> &[u8] {
         match node {
-            Node::Term { lexeme } => &self.source[lexeme.span().start()..lexeme.span().end()],
+            Node::Term { token } => self.tree.token(*token).text(self.source),
             Node::Nonterm { .. } => &[],
         }
     }
@@ -213,7 +213,7 @@ impl Check<'_> {
             (R_ATTRIBUTE, [start, ..]) => self.mark(start, (8, 0), "Attributes"),
             (R_TOP_STATEMENT, [attributes, declaration])
                 if grammar_rule(attributes) == R_ATTRIBUTES
-                    && matches!(children(declaration), [keyword, ..] if self.text(keyword).eq_ignore_ascii_case(b"const")) =>
+                    && matches!(self.tree.children(declaration), [keyword, ..] if self.text(keyword).eq_ignore_ascii_case(b"const")) =>
             {
                 self.mark(attributes, (8, 5), "Attributes on global constants");
             }
@@ -267,7 +267,7 @@ impl Check<'_> {
                 self.compound_type(ty);
             }
             (R_PARAMETER, [modifiers, ..]) => {
-                if !children(modifiers).is_empty() {
+                if !self.tree.children(modifiers).is_empty() {
                     self.mark(modifiers, (8, 0), "Constructor property promotion");
                     self.property_modifiers(modifiers, true);
                 }
@@ -275,7 +275,7 @@ impl Check<'_> {
             (R_ATTRIBUTED_CLASS_STATEMENT, [modifiers, ty, ..])
                 if grammar_rule(modifiers) == R_PROPERTY_MODIFIERS =>
             {
-                if !children(ty).is_empty() {
+                if !self.tree.children(ty).is_empty() {
                     self.mark(ty, (7, 4), "Typed properties");
                 }
                 self.property_modifiers(modifiers, false);
@@ -286,7 +286,7 @@ impl Check<'_> {
                 if grammar_rule(ty) == R_TYPE_EXPR {
                     self.mark(ty, (8, 3), "Typed class constants");
                 }
-                for modifier in modifier_tokens(modifiers) {
+                for modifier in modifier_tokens(self.tree, modifiers) {
                     let (since, feature) = if self.text(modifier).eq_ignore_ascii_case(b"final") {
                         ((8, 1), "Final class constants")
                     } else {
@@ -302,15 +302,17 @@ impl Check<'_> {
             }
             (R_TRAIT_ALIAS, [_, _, modifier, ..])
                 if grammar_rule(modifier) == R_MEMBER_MODIFIER
-                    && modifier_tokens(modifier)
+                    && modifier_tokens(self.tree, modifier)
                         .any(|token| self.text(token).eq_ignore_ascii_case(b"final")) =>
             {
                 self.mark(modifier, (8, 3), "Final trait method adaptations");
             }
-            (R_CATCH_LIST, [_, keyword, _, _, variable, ..]) if children(variable).is_empty() => {
+            (R_CATCH_LIST, [_, keyword, _, _, variable, ..])
+                if self.tree.children(variable).is_empty() =>
+            {
                 self.mark(keyword, (8, 0), "Catch clauses without a variable");
             }
-            (R_CATCH_NAME_LIST, [left, pipe, _]) if children(left).len() == 1 => {
+            (R_CATCH_NAME_LIST, [left, pipe, _]) if self.tree.children(left).len() == 1 => {
                 self.mark(pipe, (7, 1), "Multi-catch clauses");
             }
             (R_FINALLY_STATEMENT, [keyword, ..]) => self.mark(keyword, (5, 5), "Finally clauses"),
@@ -343,9 +345,8 @@ impl Check<'_> {
             }
             (R_CLASS_CONSTANT, [receiver, _, name])
                 if grammar_rule(name) == R_IDENTIFIER
-                    && first_tok(name).is_some_and(|token| {
-                        self.source[token.span().start()..token.span().end()]
-                            .eq_ignore_ascii_case(b"class")
+                    && self.tree.first(name).is_some_and(|token| {
+                        token.text(self.source).eq_ignore_ascii_case(b"class")
                     }) =>
             {
                 let since = if grammar_rule(receiver) == R_VARIABLE_CLASS_NAME {
@@ -359,14 +360,15 @@ impl Check<'_> {
                 R_VARIABLE | R_CALLABLE_VARIABLE | R_STATIC_MEMBER | R_CLASS_CONSTANT
                 | R_FUNCTION_CALL,
                 [receiver, op, ..],
-            ) if is_direct_new(receiver) && self.is_dereference(op) => {
+            ) if is_direct_new(self.tree, receiver) && self.is_dereference(op) => {
                 self.mark(op, (8, 4), "Dereferencing new without parentheses");
             }
             _ => {}
         }
     }
 
-    fn compound_type(&mut self, mut ty: &ParseNode) {
+    fn compound_type(&mut self, ty: &ParseNode) {
+        let mut ty = ty;
         let rule = grammar_rule(ty);
         let (since, name) = match rule {
             R_UNION_TYPE | R_UNION_TYPE_WITHOUT_STATIC => ((8, 0), "Union types"),
@@ -378,12 +380,12 @@ impl Check<'_> {
         if self.target >= (8, 2) {
             return;
         }
-        while let [left, operator, right] = children(ty) {
+        while let [left, operator, right] = self.tree.children(ty) {
             let open = [left, right].into_iter().find_map(|element| {
                 if matches!(
                     grammar_rule(element),
                     R_UNION_TYPE_ELEMENT | R_UNION_TYPE_WITHOUT_STATIC_ELEMENT
-                ) && let [open, _, _] = children(element)
+                ) && let [open, _, _] = self.tree.children(element)
                 {
                     return Some(open);
                 }
@@ -407,9 +409,9 @@ impl Check<'_> {
     }
 
     fn property_modifiers(&mut self, group: &ParseNode, promoted: bool) {
-        let is_static =
-            modifier_tokens(group).any(|node| self.text(node).eq_ignore_ascii_case(b"static"));
-        for modifier in modifier_tokens(group) {
+        let is_static = modifier_tokens(self.tree, group)
+            .any(|node| self.text(node).eq_ignore_ascii_case(b"static"));
+        for modifier in modifier_tokens(self.tree, group) {
             let spelling = self.text(modifier);
             let (since, feature) = if spelling.eq_ignore_ascii_case(b"readonly") {
                 ((8, 1), "Readonly properties")
@@ -450,27 +452,24 @@ fn starts_constant_expression(parent: u32, child: &ParseNode) -> bool {
     }
 }
 
-fn children(node: &ParseNode) -> &[ParseNode] {
-    match node {
-        Node::Nonterm { nodes, .. } => nodes,
-        Node::Term { .. } => &[],
-    }
-}
-
-fn modifier_tokens(group: &ParseNode) -> impl Iterator<Item = &ParseNode> {
+fn modifier_tokens<'a>(
+    tree: &'a Cst<'a>,
+    group: &'a ParseNode,
+) -> impl Iterator<Item = &'a ParseNode> {
     let mut pending = vec![group];
     std::iter::from_fn(move || {
         while let Some(node) = pending.pop() {
             if grammar_rule(node) == R_MEMBER_MODIFIER {
-                return children(node).first();
+                return tree.children(node).first();
             }
-            pending.extend(children(node).iter().rev());
+            pending.extend(tree.children(node).iter().rev());
         }
         None
     })
 }
 
-fn is_direct_new(mut receiver: &ParseNode) -> bool {
+fn is_direct_new(tree: &Cst<'_>, receiver: &ParseNode) -> bool {
+    let mut receiver = receiver;
     while matches!(
         grammar_rule(receiver),
         R_ARRAY_OBJECT_DEREFERENCEABLE
@@ -478,7 +477,7 @@ fn is_direct_new(mut receiver: &ParseNode) -> bool {
             | R_VARIABLE_CLASS_NAME
             | R_CALLABLE_EXPR
     ) {
-        let [child] = children(receiver) else {
+        let [child] = tree.children(receiver) else {
             return false;
         };
         receiver = child;

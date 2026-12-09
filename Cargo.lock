@@ -2554,7 +2554,6 @@ dependencies = [
  "lrtable",
  "php-ast",
  "php-lexer",
- "smallvec",
 ]
 
 [[package]]

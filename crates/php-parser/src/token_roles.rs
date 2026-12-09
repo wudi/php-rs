@@ -1,10 +1,9 @@
 //! Grammar roles and statement boundaries used by the formatter.
 
-use lrpar::Lexeme;
 use php_ast::{Stmt, StmtKind, UseKind};
 use php_lexer::TokenKind as K;
 
-use crate::{ParseNode, zend_y};
+use crate::{Cst, ParseNode, zend_y};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenRole {
@@ -63,22 +62,23 @@ pub struct FormattingSyntax {
 
 pub(crate) fn formatting_syntax(
     source: &[u8],
-    tree: &ParseNode,
+    tree: &Cst<'_>,
     program: &[Stmt],
 ) -> FormattingSyntax {
     use TokenRole::*;
     use zend_y::*;
 
     let mut syntax = FormattingSyntax::default();
-    let mut pending = vec![(tree, None, false)];
+    let mut pending = vec![(tree.root(), None, false)];
     while let Some((node, parent, inside_directives)) = pending.pop() {
-        let Node::Nonterm { ridx, nodes } = node else {
+        let Node::Nonterm { ridx, .. } = node else {
             continue;
         };
+        let nodes = tree.children(node);
         let rule: u32 = (*ridx).into();
         let declare = rule == R_STATEMENT
-            && matches!(nodes.first(), Some(Node::Term { lexeme }) if
-                source[lexeme.span().start()..lexeme.span().end()].eq_ignore_ascii_case(b"declare"));
+            && matches!(nodes.first(), Some(Node::Term { token }) if
+                tree.token(*token).text(source).eq_ignore_ascii_case(b"declare"));
         pending.extend(nodes.iter().enumerate().rev().map(|(index, child)| {
             (
                 child,
@@ -89,9 +89,9 @@ pub(crate) fn formatting_syntax(
         if matches!(
             rule,
             R_TOP_STATEMENT_LIST | R_INNER_STATEMENT_LIST | R_CLASS_STATEMENT_LIST
-        ) && let Some(first) = nodes.get(1).and_then(crate::first_lexeme)
+        ) && let Some(first) = nodes.get(1).and_then(|child| tree.first(child))
         {
-            syntax.statement_starts.push(first.span().start());
+            syntax.statement_starts.push(first.start);
         }
         let multiline_list = matches!(
             rule,
@@ -102,15 +102,15 @@ pub(crate) fn formatting_syntax(
                 | R_INLINE_FUNCTION
                 | R_LEXICAL_VARS
                 | R_OPTIONAL_PARAMETER_LIST
-        ) && collect_list_gaps(source, nodes, &mut syntax);
-        collect_control_gaps(source, rule, nodes, &mut syntax);
+        ) && collect_list_gaps(tree, source, nodes, &mut syntax);
+        collect_control_gaps(tree, source, rule, nodes, &mut syntax);
         let wrapped_inheritance = matches!(
             rule,
             R_CLASS_DECLARATION_STATEMENT
                 | R_INTERFACE_DECLARATION_STATEMENT
                 | R_ENUM_DECLARATION_STATEMENT
                 | R_ANONYMOUS_CLASS
-        ) && collect_inheritance_gaps(source, nodes, &mut syntax);
+        ) && collect_inheritance_gaps(tree, source, nodes, &mut syntax);
         let declaration_open = if multiline_list {
             InlineBodyOpen
         } else {
@@ -118,23 +118,23 @@ pub(crate) fn formatting_syntax(
         };
         if rule == R_ATTRIBUTED_CLASS_STATEMENT {
             for child in nodes {
-                if let Node::Nonterm { ridx, nodes } = child
+                if let Node::Nonterm { ridx, .. } = child
                     && u32::from(*ridx) == R_METHOD_BODY
-                    && let Some(Node::Term { lexeme }) = nodes.first()
-                    && source[lexeme.span().start()] == b'{'
+                    && let Some(Node::Term { token }) = tree.children(child).first()
+                    && source[tree.token(*token).start] == b'{'
                 {
                     syntax
                         .token_roles
-                        .push((lexeme.span().start(), declaration_open));
+                        .push((tree.token(*token).start, declaration_open));
                 }
             }
         }
         for child in nodes {
-            let Node::Term { lexeme } = child else {
+            let Node::Term { token } = child else {
                 continue;
             };
-            let span = lexeme.span();
-            let token = &source[span.start()..span.end()];
+            let terminal = tree.token(*token);
+            let token = terminal.text(source);
             let role = match (rule, token) {
                 (_, b"(") if declare => CompactDeclare,
                 (_, b"=" | b",") if inside_directives => CompactDeclare,
@@ -269,7 +269,7 @@ pub(crate) fn formatting_syntax(
                 ) => BlockClose,
                 _ => continue,
             };
-            syntax.token_roles.push((span.start(), role));
+            syntax.token_roles.push((terminal.start, role));
         }
     }
     syntax
@@ -298,20 +298,21 @@ enum HeaderBlock {
     Body,
 }
 
-fn terminal<'a>(source: &'a [u8], node: &ParseNode) -> Option<&'a [u8]> {
-    let zend_y::Node::Term { lexeme } = node else {
+fn terminal<'a>(tree: &Cst<'_>, source: &'a [u8], node: &ParseNode) -> Option<&'a [u8]> {
+    let zend_y::Node::Term { token } = node else {
         return None;
     };
-    Some(&source[lexeme.span().start()..lexeme.span().end()])
+    Some(tree.token(*token).text(source))
 }
 
-fn node_span(node: &ParseNode) -> Option<(usize, usize)> {
-    let first = crate::tree::first_tok(node)?.span();
-    let last = crate::tree::last_tok(node)?.span();
-    Some((first.start(), last.end()))
+fn node_span(tree: &Cst<'_>, node: &ParseNode) -> Option<(usize, usize)> {
+    let first = tree.first(node)?;
+    let last = tree.last(node)?;
+    Some((first.start, last.end))
 }
 
 fn collect_control_gaps(
+    tree: &Cst<'_>,
     source: &[u8],
     rule: u32,
     nodes: &[ParseNode],
@@ -324,7 +325,7 @@ fn collect_control_gaps(
     ) {
         return;
     }
-    let keyword = nodes.first().and_then(|node| terminal(source, node));
+    let keyword = nodes.first().and_then(|node| terminal(tree, source, node));
     let is_for =
         rule == R_STATEMENT && keyword.is_some_and(|text| text.eq_ignore_ascii_case(b"for"));
     let control = match rule {
@@ -341,13 +342,13 @@ fn collect_control_gaps(
     }
     let Some(open) = nodes
         .iter()
-        .position(|node| terminal(source, node) == Some(b"("))
+        .position(|node| terminal(tree, source, node) == Some(b"("))
     else {
         return;
     };
     let Some(close) = nodes
         .iter()
-        .rposition(|node| terminal(source, node) == Some(b")"))
+        .rposition(|node| terminal(tree, source, node) == Some(b")"))
     else {
         return;
     };
@@ -355,23 +356,24 @@ fn collect_control_gaps(
         return;
     };
 
-    let opening = node_span(&nodes[open]).expect("control parentheses");
-    let closing = node_span(&nodes[close]).expect("control parentheses");
+    let opening = node_span(tree, &nodes[open]).expect("control parentheses");
+    let closing = node_span(tree, &nodes[close]).expect("control parentheses");
     let mut parts = vec![(opening, false)];
     let mut boolean_operators = Vec::new();
     let mut pending: Vec<_> = middle.iter().rev().collect();
     while let Some(node) = pending.pop() {
-        if let Node::Nonterm { ridx, nodes } = node
+        if let Node::Nonterm { ridx, .. } = node
             && (is_for
                 && matches!(
                     u32::from(*ridx),
                     R_FOR_EXPRS | R_FOR_COND_EXPRS | R_NON_EMPTY_FOR_EXPRS
                 )
-                || u32::from(*ridx) == R_EXPR && is_infix_expression(source, nodes))
+                || u32::from(*ridx) == R_EXPR
+                    && is_infix_expression(tree, source, tree.children(node)))
         {
-            pending.extend(nodes.iter().rev());
-        } else if let Some(span) = node_span(node) {
-            let spelling = terminal(source, node);
+            pending.extend(tree.children(node).iter().rev());
+        } else if let Some(span) = node_span(tree, node) {
+            let spelling = terminal(tree, source, node);
             if !is_for && spelling.is_some_and(is_boolean_operator) {
                 boolean_operators.push(parts.len());
             }
@@ -464,7 +466,7 @@ fn collect_boolean_breaks(
     );
 }
 
-fn is_infix_expression(source: &[u8], nodes: &[ParseNode]) -> bool {
+fn is_infix_expression(tree: &Cst<'_>, source: &[u8], nodes: &[ParseNode]) -> bool {
     use zend_y::Node;
     matches!(
         nodes,
@@ -473,45 +475,46 @@ fn is_infix_expression(source: &[u8], nodes: &[ParseNode]) -> bool {
             Node::Term { .. },
             Node::Nonterm { .. }
         ]
-    ) || matches!(nodes, [Node::Nonterm { .. }, question, ..] if terminal(source, question) == Some(b"?"))
+    ) || matches!(nodes, [Node::Nonterm { .. }, question, ..] if terminal(tree, source, question) == Some(b"?"))
 }
 
 fn collect_inheritance_gaps(
+    tree: &Cst<'_>,
     source: &[u8],
     nodes: &[ParseNode],
     syntax: &mut FormattingSyntax,
 ) -> bool {
     use zend_y::*;
     let Some([keyword, names]) = nodes.iter().find_map(|child| {
-        let Node::Nonterm { ridx, nodes } = child else {
+        let Node::Nonterm { ridx, .. } = child else {
             return None;
         };
         matches!(
             u32::from(*ridx),
             R_IMPLEMENTS_LIST | R_INTERFACE_EXTENDS_LIST
         )
-        .then_some(nodes.as_slice())
+        .then(|| tree.children(child))
         .filter(|nodes| !nodes.is_empty())
     }) else {
         return false;
     };
-    let keyword = node_span(keyword).expect("inheritance keyword");
+    let keyword = node_span(tree, keyword).expect("inheritance keyword");
     let Some(brace) = nodes
         .iter()
-        .find(|node| terminal(source, node) == Some(b"{"))
-        .and_then(node_span)
+        .find(|node| terminal(tree, source, node) == Some(b"{"))
+        .and_then(|node| node_span(tree, node))
     else {
         return false;
     };
     let mut parts = vec![(keyword, false)];
     let mut pending = vec![names];
     while let Some(node) = pending.pop() {
-        if let Node::Nonterm { ridx, nodes } = node
+        if let Node::Nonterm { ridx, .. } = node
             && u32::from(*ridx) == R_CLASS_NAME_LIST
         {
-            pending.extend(nodes.iter().rev());
-        } else if let Some(span) = node_span(node) {
-            parts.push((span, terminal(source, node) == Some(b",")));
+            pending.extend(tree.children(node).iter().rev());
+        } else if let Some(span) = node_span(tree, node) {
+            parts.push((span, terminal(tree, source, node) == Some(b",")));
         }
     }
     if !parts
@@ -540,10 +543,16 @@ fn collect_inheritance_gaps(
 }
 
 /// Find newlines at the list's own boundaries, skipping each item as a whole.
-fn collect_list_gaps(source: &[u8], nodes: &[ParseNode], syntax: &mut FormattingSyntax) -> bool {
+fn collect_list_gaps(
+    tree: &Cst<'_>,
+    source: &[u8],
+    nodes: &[ParseNode],
+    syntax: &mut FormattingSyntax,
+) -> bool {
     use zend_y::*;
 
-    let delimiter = |node: &ParseNode, spelling: &[u8]| terminal(source, node) == Some(spelling);
+    let delimiter =
+        |node: &ParseNode, spelling: &[u8]| terminal(tree, source, node) == Some(spelling);
     let Some(open) = nodes.iter().position(|node| delimiter(node, b"(")) else {
         return false;
     };
@@ -557,11 +566,11 @@ fn collect_list_gaps(source: &[u8], nodes: &[ParseNode], syntax: &mut Formatting
         return false;
     }
 
-    let opening = node_span(&nodes[open]).expect("opening delimiter");
+    let opening = node_span(tree, &nodes[open]).expect("opening delimiter");
     let mut parts = vec![(opening, false)];
     let mut pending: Vec<_> = middle.iter().rev().collect();
     while let Some(node) = pending.pop() {
-        if let Node::Nonterm { ridx, nodes } = node
+        if let Node::Nonterm { ridx, .. } = node
             && matches!(
                 u32::from(*ridx),
                 R_PARAMETER_LIST
@@ -572,15 +581,18 @@ fn collect_list_gaps(source: &[u8], nodes: &[ParseNode], syntax: &mut Formatting
                     | R_POSSIBLE_COMMA
             )
         {
-            pending.extend(nodes.iter().rev());
-        } else if let Some(span) = node_span(node) {
+            pending.extend(tree.children(node).iter().rev());
+        } else if let Some(span) = node_span(tree, node) {
             parts.push((span, delimiter(node, b",")));
         }
     }
     if parts.len() == 1 {
         return false;
     }
-    parts.push((node_span(&nodes[close]).expect("closing delimiter"), false));
+    parts.push((
+        node_span(tree, &nodes[close]).expect("closing delimiter"),
+        false,
+    ));
     let gaps = parts
         .windows(2)
         .map(|pair| (pair[0].0.1, pair[1].0.0, pair[1].1));
