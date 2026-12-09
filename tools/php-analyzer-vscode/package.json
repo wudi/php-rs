@@ -1,9 +1,9 @@
 {
   "name": "php-analyzer",
-  "displayName": "php-analyzer",
+  "displayName": "PHP-Analyzer",
   "description": "PHP language support powered by php-analyzer",
   "version": "0.2.2",
-  "publisher": "php-rs-local",
+  "publisher": "php-rs",
   "license": "MIT",
   "repository": {
     "type": "git",
