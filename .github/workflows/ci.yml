@@ -28,17 +28,40 @@ jobs:
   prepare:
     name: Check formatting and prepare Cargo dependencies
     runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Detect changes limited to docs
+        id: changes
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+        env:
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            pull_request:*) base=HEAD^1 ;;
+            push:refs/heads/master) base=$PUSH_BASE ;;
+            # The required check on a topic branch may be reused when pushing to master.
+            push:*) base=$(git merge-base refs/remotes/origin/master HEAD) || exit 0 ;;
+          esac
+          if git cat-file -e "$base^{commit}" 2>/dev/null &&
+             [[ -n "$(git diff --name-only "$base" HEAD -- docs/)" ]] &&
+             git diff --no-renames --quiet "$base" HEAD -- . ':(exclude)docs/**'; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.changes.outputs.docs_only != 'true'
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+        if: steps.changes.outputs.docs_only != 'true'
 
       - name: Cache shared Cargo dependency sources
         id: cargo-sources
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/cache@v6
         with: &cargo-sources-cache
           path: |
@@ -50,12 +73,12 @@ jobs:
           enableCrossOsArchive: true
 
       - name: Fetch locked dependencies for every target
-        if: steps.cargo-sources.outputs.cache-hit != 'true'
+        if: steps.changes.outputs.docs_only != 'true' && steps.cargo-sources.outputs.cache-hit != 'true'
         run: cargo fetch --locked
 
   build:
     name: Build and test (${{ matrix.target }})
-    if: ${{ !inputs.wasi_only && (github.event_name != 'push' || github.ref_name == 'master' || github.ref_type == 'tag') }}
+    if: ${{ needs.prepare.outputs.docs_only != 'true' && !inputs.wasi_only && (github.event_name != 'push' || github.ref_name == 'master' || github.ref_type == 'tag') }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
     env:
@@ -190,7 +213,7 @@ jobs:
 
   php-analyzer:
     name: Build and test php-analyzer (${{ matrix.platform }})
-    if: ${{ !inputs.wasi_only }}
+    if: ${{ needs.prepare.outputs.docs_only != 'true' && !inputs.wasi_only }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
     env:
@@ -249,10 +272,16 @@ jobs:
   wasi:
     name: Build and test Wasmtime and browser packages
     needs: prepare
+    if: ${{ always() && (needs.prepare.result != 'success' || needs.prepare.outputs.docs_only != 'true') }}
     runs-on: ubuntu-24.04
     env:
       WASI_SDK_VERSION: '27.0'
     steps:
+      - name: Require successful CI preparation
+        if: needs.prepare.result != 'success'
+        run: |
+          echo '::error::CI preparation did not succeed'
+          exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
