@@ -415,15 +415,17 @@ impl ZArray {
         }
     }
 
-    /// The caller separates the array owner before entering native code.
+    /// The caller has exclusive access or has separated the array owner.
     /// Only plain scalar/null slots can be replaced; immutable read versions
     /// remain unchanged and no PHP payload is dropped under this borrow.
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_packed_set_scalar(&self, idx: usize, value: Zval) -> bool {
+    pub(crate) fn overwrite_packed_scalar(&self, idx: usize, value: Zval) -> bool {
         if !matches!(value, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
             return false;
         }
         let mut body = self.body.borrow_mut();
+        if body.storage_flags.get() & 1 != 0 {
+            return false;
+        }
         let ArrayData::Packed(slots) = &mut body.data else {
             return false;
         };
@@ -436,7 +438,7 @@ impl ZArray {
         ) {
             return false;
         }
-        *slot.exclusive_mut() = value;
+        drop(slot.displace(value));
         true
     }
 
@@ -1221,25 +1223,25 @@ mod jit_tests {
         assert_eq!(array.jit_packed_sample_scalar(), Some(ScalarTy::Int));
         assert!(array.is_dense_packed());
         let old = array.get_int(0).unwrap();
-        assert!(array.jit_packed_set_scalar(0, Zval::Long(2)));
+        assert!(array.overwrite_packed_scalar(0, Zval::Long(2)));
         assert!(matches!(&*old, Zval::Long(1)));
         assert!(matches!(array.jit_packed_get(0), Some(Zval::Long(2))));
-        assert!(array.jit_packed_set_scalar(1, Zval::Double(1.5)));
-        assert!(!array.jit_packed_set_scalar(2, Zval::Long(8)));
-        assert!(!array.jit_packed_set_scalar(3, Zval::Bool(false)));
-        assert!(!array.jit_packed_set_scalar(5, Zval::Long(8)));
+        assert!(array.overwrite_packed_scalar(1, Zval::Double(1.5)));
+        assert!(!array.overwrite_packed_scalar(2, Zval::Long(8)));
+        assert!(!array.overwrite_packed_scalar(3, Zval::Bool(false)));
+        assert!(!array.overwrite_packed_scalar(5, Zval::Long(8)));
         assert!(array.jit_packed_get(2).is_none());
         assert_eq!(reference.refcount(), 2);
         drop(old);
         array.remove(&Key::Int(1));
         assert!(!array.is_dense_packed());
-        assert!(!array.jit_packed_set_scalar(1, Zval::Long(9)));
+        assert!(!array.overwrite_packed_scalar(1, Zval::Long(9)));
         array.remove(&Key::Int(4));
-        assert!(!array.jit_packed_set_scalar(4, Zval::Bool(false)));
+        assert!(!array.overwrite_packed_scalar(4, Zval::Bool(false)));
         assert!(array.jit_packed_get(4).is_none());
         array.set(Key::Str(crate::zval::ZStr::from("mixed")), Zval::Long(1));
         assert!(array.jit_packed_get(0).is_none());
-        assert!(!array.jit_packed_set_scalar(0, Zval::Long(3)));
+        assert!(!array.overwrite_packed_scalar(0, Zval::Long(3)));
         assert!(array.jit_packed_sample_scalar().is_none());
         #[cfg(feature = "heap-accounting-shadow")]
         {

@@ -146,6 +146,48 @@ impl Fpm {
 }
 
 #[test]
+fn warm_fpm_class_declarations_keep_request_state_and_order() {
+    let fpm = Fpm::start();
+    let ordinary = fpm.dir.join("ordinary.php");
+    let shifted = fpm.dir.join("shifted.php");
+    std::fs::write(&ordinary, "<?php require __DIR__ . '/classes.php';").unwrap();
+    std::fs::write(
+        &shifted,
+        "<?php class CachedLinkOffset {} require __DIR__ . '/classes.php';",
+    )
+    .unwrap();
+    std::fs::write(
+        fpm.dir.join("classes.php"),
+        r#"<?php
+class CachedLinkFirst { public static int $count = 0; }
+class CachedLinkSecond {
+    public function count(): int { static $count = 0; return ++$count; }
+}
+class CachedLinkString {
+    public function __toString(): string { return 'stringable'; }
+}
+$classes = array_values(array_filter(get_declared_classes(),
+    static fn(string $name): bool => str_starts_with($name, 'CachedLink')));
+echo json_encode([$classes, ++CachedLinkFirst::$count, (new CachedLinkSecond())->count(),
+    (new CachedLinkString()) instanceof Stringable]), "\n";
+"#,
+    )
+    .unwrap();
+    for (script, expected) in [
+        (&ordinary, r#"[["CachedLinkFirst","CachedLinkSecond","CachedLinkString"],1,1,true]"#),
+        (&shifted, r#"[["CachedLinkOffset","CachedLinkFirst","CachedLinkSecond","CachedLinkString"],1,1,true]"#),
+    ]
+    .into_iter()
+    .flat_map(|request| [request; 3])
+    {
+        let (output, status) = fpm.request(script);
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output.lines().last(), Some(expected), "{output}");
+    }
+}
+
+#[test]
 fn idle_fpm_worker_releases_native_cycles_and_database_locks() {
     let fpm = Fpm::start();
     let script = fpm.dir.join("cycle.php");

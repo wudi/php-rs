@@ -690,7 +690,7 @@ struct WorkerEntry {
 }
 
 struct LinkedClassEntry {
-    _decl: ClassDeclRef,
+    decl: ClassDeclRef,
     ce: std::rc::Rc<crate::class::ClassEntry>,
     parent_ptr: Option<*const crate::class::ClassEntry>,
     direct_ifaces: Vec<*const crate::class::ClassEntry>,
@@ -1004,7 +1004,7 @@ pub(crate) fn store_linked_class(
         cache.linked_classes.insert(
             key,
             LinkedClassEntry {
-                _decl: decl.clone(),
+                decl: decl.clone(),
                 ce: ce.clone(),
                 parent_ptr: parent.map(std::rc::Rc::as_ptr),
                 direct_ifaces: direct_ifaces.iter().map(std::rc::Rc::as_ptr).collect(),
@@ -1180,6 +1180,12 @@ pub(crate) fn reset_worker_request() {
                     }
                     for f in &entry.funcs_with_statics {
                         *f.statics.borrow_mut() = crate::value_buffer::ValueBuffer::new();
+                    }
+                    // A cold include runs a separate declaration graph. Once
+                    // only this entry owns its key, that key cannot be used
+                    // by a future request.
+                    if entry.decl.is_sole_owner() {
+                        cache.linked_classes.remove(&key);
                     }
                 }
             }
@@ -1371,6 +1377,35 @@ mod tests {
         let ast = php_parser::parse_with(src, short).unwrap();
         compile(env, &ast, name, src, short)
     }
+
+    #[test]
+    fn linked_class_cache_releases_declarations_from_cold_includes() {
+        let env = Env::default();
+        let name = b"cache-linked-class-lifetime.php";
+        let src = b"<?php class CachedLibraryClass {}";
+        let (cold, _) = run(&env, name, src, false).unwrap();
+        let worker = lookup_cached(&env, name, src, false).unwrap();
+        let cold_key = std::ptr::from_ref(&*cold.classes[0]);
+        assert_ne!(cold_key, std::ptr::from_ref(&*worker.classes[0]));
+
+        let link = |decl: &ClassDeclRef| {
+            let mut vm = crate::Vm::new_for("fpm-fcgi");
+            vm.fpm_fast_cache = true;
+            vm.declare_class_ref(decl, true).unwrap()
+        };
+        link(&cold.classes[0]);
+        WORKER_CACHE.with(|cell| assert!(cell.borrow().linked_classes.contains_key(&cold_key)));
+        drop(cold);
+        crate::reset_thread_state();
+        WORKER_CACHE.with(|cell| assert!(!cell.borrow().linked_classes.contains_key(&cold_key)));
+
+        let decl = &worker.classes[0];
+        let linked = link(decl);
+        crate::reset_thread_state();
+        assert!(std::rc::Rc::ptr_eq(&linked, &link(decl)));
+        crate::reset_thread_state();
+    }
+
     #[test]
     fn hit_is_fresh_and_guards_constants_and_function_declarations() {
         let env = Env::default();

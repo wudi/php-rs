@@ -140,6 +140,10 @@ impl ClassDeclRef {
     pub(crate) fn get_mut(&mut self) -> Option<&mut ClassDecl> {
         Rc::get_mut(&mut self.0).map(|owner| &mut owner.decl)
     }
+
+    pub(crate) fn is_sole_owner(&self) -> bool {
+        Rc::strong_count(&self.0) == 1
+    }
 }
 
 impl std::ops::Deref for ClassDeclRef {

@@ -104,7 +104,7 @@ pub(super) fn packed_set(word: i64, index: i64, value: Zval) -> bool {
     update(
         word,
         |array| array.is_packed() && array.query_int(index as i64, plain) == Some(true),
-        |array| array.jit_packed_set_scalar(index, value),
+        |array| array.overwrite_packed_scalar(index, value),
     )
 }
 pub(super) fn packed_push(word: i64, value: Zval) -> bool {

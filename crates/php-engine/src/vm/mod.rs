@@ -793,6 +793,7 @@ pub struct VmState {
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 impl VmState {
     #[inline(always)]
     pub(crate) fn is_jit_enabled(&self) -> bool {

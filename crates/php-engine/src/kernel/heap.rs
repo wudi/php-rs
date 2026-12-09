@@ -6,7 +6,8 @@
 //! allocator and notify the request heap model directly.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
+use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
 
 pub(crate) const NUM_BINS: usize = 29;
@@ -63,10 +64,17 @@ struct Chunk {
     cursor: usize,
 }
 
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        let layout = Layout::from_size_align(CHUNK_SIZE, CHUNK_ALIGN).expect("valid chunk layout");
+        unsafe { dealloc(self.ptr.as_ptr(), layout) };
+    }
+}
+
 struct RequestHeap {
     free_slots: [*mut FreeSlot; NUM_BINS],
     chunks: Vec<Chunk>,
-    /// Live bytes currently checked out of small bins (for diagnostics/tests).
+    /// Bytes still checked out of small bins, including values held by TLS owners.
     small_live_bytes: usize,
 }
 
@@ -155,17 +163,27 @@ impl RequestHeap {
 
 impl Drop for RequestHeap {
     fn drop(&mut self) {
-        let layout = Layout::from_size_align(CHUNK_SIZE, CHUNK_ALIGN).expect("valid chunk layout");
-        for chunk in self.chunks.drain(..) {
-            unsafe {
-                dealloc(chunk.ptr.as_ptr(), layout);
-            }
+        // A TLS cache can be initialized before the heap and then acquire
+        // slab-backed values. Its destructor still needs their headers and
+        // payloads after the heap's destructor runs.
+        if self.small_live_bytes != 0 {
+            RETIRED_CHUNKS.set(Some(RetiredChunks {
+                chunks: ManuallyDrop::new(std::mem::take(&mut self.chunks)),
+                live_bytes: self.small_live_bytes,
+            }));
         }
     }
 }
 
+struct RetiredChunks {
+    chunks: ManuallyDrop<Vec<Chunk>>,
+    live_bytes: usize,
+}
+
 thread_local! {
     static HEAP: UnsafeCell<RequestHeap> = const { UnsafeCell::new(RequestHeap::new()) };
+    // This key has no TLS destructor. The last late free releases the chunks.
+    static RETIRED_CHUNKS: Cell<Option<RetiredChunks>> = const { Cell::new(None) };
 }
 
 /// Allocate `size` bytes (8-byte aligned). Returns `(ptr, bin, actual_cap, charge)`
@@ -211,14 +229,27 @@ unsafe fn alloc_large_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
 pub(crate) unsafe fn free_bytes(ptr: NonNull<u8>, bin: u8, cap: usize) {
     if bin != LARGE_BIN {
         let b = bin as usize;
-        // `try_with` handles thread-local strings dropped after `HEAP` during
-        // thread teardown (their chunks have already been released by `Drop`).
-        let _ = HEAP.try_with(|cell| unsafe {
-            (&mut *cell.get()).free_bin(ptr.as_ptr(), b);
-        });
+        if HEAP
+            .try_with(|cell| unsafe { (&mut *cell.get()).free_bin(ptr.as_ptr(), b) })
+            .is_err()
+        {
+            free_retired_bin(b);
+        }
         return;
     }
     unsafe { free_large(ptr, cap) }
+}
+
+#[cold]
+#[inline(never)]
+fn free_retired_bin(bin: usize) {
+    let mut retired = RETIRED_CHUNKS.take().expect("live slab allocation");
+    retired.live_bytes -= BIN_SIZES[bin];
+    if retired.live_bytes == 0 {
+        drop(ManuallyDrop::into_inner(retired.chunks));
+    } else {
+        RETIRED_CHUNKS.set(Some(retired));
+    }
 }
 
 #[cold]
@@ -281,5 +312,37 @@ mod tests {
             ptr::write_bytes(p.as_ptr(), 0xCD, 8192);
             free_bytes(p, b, c);
         }
+    }
+
+    #[test]
+    fn tls_values_can_outlive_the_heap_destructor() {
+        use crate::zval::ZStr;
+        use std::cell::RefCell;
+
+        struct Cache(Vec<ZStr>);
+
+        impl Drop for Cache {
+            fn drop(&mut self) {
+                assert_eq!(self.0[0].as_bytes(), b"first");
+                assert_eq!(self.0[1].as_bytes(), b"second");
+                self.0.clear();
+                assert!(RETIRED_CHUNKS.take().is_none());
+            }
+        }
+
+        thread_local! {
+            static CACHE: RefCell<Cache> = const { RefCell::new(Cache(Vec::new())) };
+        }
+
+        std::thread::spawn(|| {
+            CACHE.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .0
+                    .extend([ZStr::from_slice(b"first"), ZStr::from_slice(b"second")]);
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

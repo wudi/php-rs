@@ -3436,6 +3436,7 @@ impl Vm<'_> {
         self.frames[fi].calls.push(c);
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     pub(crate) fn try_direct_fused_new(
         &mut self,
         fi: usize,

@@ -9,8 +9,8 @@ use crate::array::FastIndexMap as IndexMap;
 use super::errors::set_ex_prop;
 use super::{E, Vm};
 use crate::class::{
-    ClassConst, ClassEntry, ClassEntryData, Magic, PropInfo, PropInfoRef, cflags, class_by_id,
-    register_class, reserve_class_id,
+    ClassConst, ClassEntry, ClassEntryData, ClassId, Magic, PropInfo, PropInfoRef, cflags,
+    class_by_id, class_count, register_class, register_next_class, reserve_class_id,
 };
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::{CClass, CExpr};
@@ -279,6 +279,34 @@ impl Vm<'_> {
     ) -> Option<Rc<ClassEntry>> {
         // taken first: linking may recursively load builtin parents
         let own_builtin = self.pending_builtin.take();
+        let cacheable = self.fpm_fast_cache
+            && decl_ref.is_some()
+            && decl.flags & (cflags::ANON | cflags::INTERNAL) == 0
+            && own_builtin.is_none();
+        let use_direct_cache = cacheable
+            && decl.kind == php_ast::ClassKind::Class
+            && decl.parent.is_none()
+            && decl.interfaces.is_empty()
+            && decl.traits.is_empty()
+            && !decl
+                .methods
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(b"__toString"));
+        if use_direct_cache {
+            // These declarations have no dependency lookup which can observe
+            // a pending class. Install a cache hit directly in its arena slot.
+            let id = class_count() as ClassId;
+            if !self.unresolved_variance.contains(&id)
+                && let Some(ce) =
+                    crate::compiled_cache::lookup_linked_class(decl, id, None, &[], &[])
+                && register_next_class(ce.clone())
+            {
+                self.unlinked_uses.remove(&id);
+                self.linking.remove(&ce.lcname);
+                return Some(ce);
+            }
+        }
+
         let name = decl.name.clone();
         let mut flags = decl.flags;
         // `do_bind_class`/`zend_do_link_class`: the class enters the class table
@@ -620,10 +648,8 @@ impl Vm<'_> {
             ifaces.push(stringable);
         }
 
-        if self.fpm_fast_cache
-            && decl_ref.is_some()
-            && decl.flags & (cflags::ANON | cflags::INTERNAL) == 0
-            && own_builtin.is_none()
+        if cacheable
+            && !use_direct_cache
             && !self.unresolved_variance.contains(&id)
             && !parent
                 .as_ref()

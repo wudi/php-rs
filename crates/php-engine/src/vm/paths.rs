@@ -1650,6 +1650,44 @@ impl Vm<'_> {
                 FetchMode::W
             },
         );
+        if !compound
+            && op.result == Operand::Unused
+            && self.exception.is_none()
+            && let Loc::Ptr(slot) = &w.loc
+            && matches!(
+                slot,
+                Slot::Reference(_)
+                    | Slot::NativeReference(_)
+                    | Slot::Declared { .. }
+                    | Slot::NativeDeclared { .. }
+            )
+        {
+            // A defined integer CV or literal has no fetch diagnostics and
+            // leaves no temporary to consume. All other operands keep the
+            // ordinary evaluation and separation order below.
+            let frame = &self.frames[fi];
+            let long = |operand| {
+                match operand {
+                    Operand::Cv(i) => frame.slots.get(i as usize),
+                    Operand::Const(i) => frame.oa.as_ref()?.literals.get(i as usize),
+                    _ => None,
+                }
+                .and_then(|value| match value {
+                    Zval::Long(long) => Some(*long),
+                    _ => None,
+                })
+            };
+            if let Some(index) = long(op.op2).and_then(|key| usize::try_from(key).ok())
+                && let Some(value) = long(data)
+                && slot.array_update(self, |owner| {
+                    ArrayHandle::get_mut(owner).is_some_and(|array| {
+                        array.overwrite_packed_scalar(index, Zval::Long(value))
+                    })
+                }) == Some(true)
+            {
+                return;
+            }
+        }
         // FETCH_DIM_WRITE promotes false before OP2 is read. Its deprecation
         // handler may replace the owner, in which case the outer write is
         // abandoned and the offset expression is never evaluated.

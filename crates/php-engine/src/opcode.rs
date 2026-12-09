@@ -674,6 +674,7 @@ struct PropertyCacheSite {
 }
 
 /// Cached monomorphic/polymorphic property slot entry `(class, scope, offset)`.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) type PropCacheEntry = (ClassId, Option<ClassId>, u32);
 
 #[derive(Debug, Default)]
@@ -753,12 +754,14 @@ impl PropertyCache {
         previous.matches(class, scope).then_some(previous)
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[inline]
-    pub(crate) fn peek_recent(&self, site: u32) -> Option<(ClassId, Option<ClassId>, u32)> {
+    pub(crate) fn peek_recent(&self, site: u32) -> Option<PropCacheEntry> {
         let entry = self.slots.get(site as usize - 1)?.recent.get()?;
         Some((entry.class, entry.scope, entry.offset))
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[inline]
     pub(crate) fn peek_recent_write(
         &self,
@@ -771,6 +774,7 @@ impl PropertyCache {
         Some((entry.class, entry.scope, entry.offset, entry.write_mask))
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     #[inline]
     pub(crate) fn peek_two(&self, site: u32) -> (Option<PropCacheEntry>, Option<PropCacheEntry>) {
         let Some(slot) = self.slots.get(site as usize - 1) else {
