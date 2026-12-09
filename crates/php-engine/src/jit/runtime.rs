@@ -6,18 +6,43 @@ use smallvec::SmallVec;
 
 use crate::func::{FuncRef, acc};
 use crate::opcode::{OpArrayRef, Operand};
+use crate::value_buffer::ValueBuffer;
 use crate::vm::iter::FeIter;
 use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
-    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
+    CompiledFunc, CompiledLoop, Entry, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf,
+    JitRuntime, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
     STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
 /// Limit the private frame storage used by compiled recursive calls.
 const MAX_CHECKED_REC_DEPTH: i32 = 512;
+
+struct JitCallSite<'a> {
+    caller: usize,
+    ret: Operand,
+    unused: bool,
+    nested: bool,
+    func: &'a FuncRef,
+    oa: &'a OpArrayRef,
+}
+
+fn restore_function_scalars(
+    compiled: &CompiledFunc,
+    valid_mask: u64,
+    buf: &[i64; MAX_JIT_SLOTS],
+    slots: &mut ValueBuffer,
+) {
+    for (idx, &(php_slot, ty)) in compiled.slots.iter().enumerate() {
+        if (valid_mask & (1u64 << idx)) != 0
+            && let ValTy::Scalar(s) = ty
+        {
+            slots[php_slot as usize] = s.decode_zval(buf[idx]);
+        }
+    }
+}
 
 impl Vm<'_> {
     fn jit_builtin_targets(
@@ -475,12 +500,18 @@ impl Vm<'_> {
         oa: &OpArrayRef,
         call: &mut Call,
     ) -> Option<Option<Zval>> {
-        {
+        let cached = {
             let jit = oa.jit.borrow();
-            if jit.vm_id == self.jit_vm_id && matches!(jit.func, FuncJitState::Unsupported) {
-                return None;
+            if jit.vm_id == self.jit_vm_id {
+                match &jit.func {
+                    FuncJitState::Compiled(compiled) => Some(compiled.clone()),
+                    FuncJitState::Unsupported => return None,
+                    FuncJitState::Unprofiled => None,
+                }
+            } else {
+                None
             }
-        }
+        };
         if call.is_ctor
             || call.closure.is_some()
             || call.named.is_some()
@@ -504,92 +535,152 @@ impl Vm<'_> {
             return None;
         }
 
+        let cf = match cached {
+            Some(compiled) => compiled,
+            None => self.profile_jit_function(func, oa, call)?,
+        };
+        if cf.this_class_id != call.this.as_ref().map(|o| o.ce().id)
+            || cf.param_tys.len() != call.args.len()
+        {
+            return None;
+        }
+        let site = JitCallSite {
+            caller: fi,
+            ret,
+            unused,
+            nested,
+            func,
+            oa,
+        };
+        match &cf.entry {
+            Entry::Checked(code) => self.call_checked_function(site, call, &cf, code),
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Entry::Native(code) => self.call_native_leaf(site, call, &cf, code),
+        }
+    }
+
+    #[cold]
+    fn profile_jit_function(
+        &mut self,
+        func: &FuncRef,
+        oa: &OpArrayRef,
+        call: &Call,
+    ) -> Option<Rc<CompiledFunc>> {
         let mut arg_tys = SmallVec::<[ValTy; 8]>::new();
-        for a in &call.args {
-            let vt = ValTy::from_zval(a)?;
-            if matches!(vt, ValTy::FeIter(_)) {
+        for arg in &call.args {
+            let ty = ValTy::from_zval(arg)?;
+            if matches!(ty, ValTy::FeIter(_)) {
                 return None;
             }
-            arg_tys.push(vt);
+            arg_tys.push(ty);
         }
 
-        // 1. Lookup or profile in per-OpArray cache.
-        let mut compiled: Option<Rc<CompiledFunc>> = None;
-        let mut should_compile = false;
-        let mut oa_fp = 0u64;
-        {
+        let oa_fp = {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
-            match &jit.func {
-                FuncJitState::Compiled(c) => compiled = Some(c.clone()),
-                FuncJitState::Unsupported => return None,
-                FuncJitState::Unprofiled => {
-                    jit.call_count += 1;
-                    let threshold = if jit.op_array_has_backedge(oa) {
-                        1
-                    } else {
-                        FUNC_JIT_THRESHOLD
-                    };
-                    if jit.call_count >= threshold {
-                        should_compile = true;
-                        oa_fp = jit.fingerprint(oa);
-                    } else {
-                        return None;
-                    }
-                }
+            jit.call_count += 1;
+            let threshold = if jit.op_array_has_backedge(oa) {
+                1
+            } else {
+                FUNC_JIT_THRESHOLD
+            };
+            if jit.call_count < threshold {
+                return None;
             }
+            jit.fingerprint(oa)
+        };
+
+        let _pause = crate::mem::pause();
+        let allow_self_call = call.this.is_none()
+            && func.scope.is_none()
+            && !func.name.is_empty()
+            && self
+                .functions
+                .get(&func.name.to_ascii_lowercase())
+                .is_some_and(|f| FuncRef::ptr_eq(f, func));
+        let allow_persistent = self
+            .ini
+            .get(b"disable_functions".as_slice())
+            .is_none_or(|v| v.is_empty());
+        let builtin_targets = self.jit_builtin_targets();
+        let plan = super::analyze::analyze_function(
+            oa,
+            func,
+            call.this.as_ref(),
+            &arg_tys,
+            &call.args,
+            allow_self_call,
+            &self.functions,
+            &builtin_targets,
+        );
+        let res = plan.and_then(|p| {
+            self.ensure_jit_runtime()
+                .and_then(|rt| rt.compile_or_get_function(oa, oa_fp, &p, allow_persistent))
+        });
+        oa.jit.borrow_mut().func = match &res {
+            Some(compiled) => FuncJitState::Compiled(compiled.clone()),
+            None => FuncJitState::Unsupported,
+        };
+        res
+    }
+
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    fn call_native_leaf(
+        &mut self,
+        site: JitCallSite<'_>,
+        call: &mut Call,
+        cf: &CompiledFunc,
+        code: &crate::jit_native::NativeCode,
+    ) -> Option<Option<Zval>> {
+        let ret_ty = cf.ret_ty?.as_scalar()?;
+        let mut buf = [0; MAX_JIT_SLOTS];
+        for ((word, arg), &ty) in buf.iter_mut().zip(&call.args).zip(&cf.param_tys) {
+            *word = ty.as_scalar()?.encode_zval(arg)?;
         }
 
-        // 2. Analyze using the current request types, with PHP heap accounting paused.
-        if should_compile {
-            let _pause = crate::mem::pause();
-            let allow_self_call = call.this.is_none()
-                && func.scope.is_none()
-                && !func.name.is_empty()
-                && self
-                    .functions
-                    .get(&func.name.to_ascii_lowercase())
-                    .is_some_and(|f| FuncRef::ptr_eq(f, func));
-            let allow_persistent = self
-                .ini
-                .get(b"disable_functions".as_slice())
-                .is_none_or(|v| v.is_empty());
-            let builtin_targets = self.jit_builtin_targets();
-            let plan = super::analyze::analyze_function(
-                oa,
-                func,
-                call.this.as_ref(),
-                &arg_tys,
-                &call.args,
-                allow_self_call,
-                &self.functions,
-                &builtin_targets,
-            );
-            let res = plan.and_then(|p| {
-                self.ensure_jit_runtime()
-                    .and_then(|rt| rt.compile_or_get_function(oa, oa_fp, &p, allow_persistent))
-            });
-
-            let mut jit = oa.jit.borrow_mut();
-            match res {
-                Some(c) => {
-                    jit.func = FuncJitState::Compiled(c.clone());
-                    compiled = Some(c);
-                }
-                None => {
-                    jit.func = FuncJitState::Unsupported;
-                    return None;
-                }
-            }
+        // Native leaves have no calls or back edges. The return and resume
+        // paths check pending events at the same points as checked functions.
+        let outcome = code.execute(&mut buf, super::poll_native);
+        if let Some(rt) = self.jit_runtime.as_deref_mut() {
+            rt.stats.func_entries += 1;
+            rt.stats.native_func_entries += 1;
+            rt.stats.deopts += u64::from(outcome.is_err());
         }
+        let result = match outcome {
+            Ok(_) => self.finish_jit_return(&site, call, ret_ty.decode_zval(buf[0])),
+            Err(ip) => {
+                let mut slots = std::mem::take(&mut call.args);
+                slots.resize_undef(site.oa.num_slots as usize);
+                restore_function_scalars(cf, cf.valid_mask_for_ip(ip), &buf, &mut slots);
+                let frame = Frame::with_slots(site.func.clone(), Some(site.oa.clone()), slots);
+                self.resume_jit_call(&site, call, frame, ip)
+            }
+        };
+        Some(result)
+    }
 
-        let cf = compiled?;
-        if cf.this_class_id != call.this.as_ref().map(|o| o.ce().id) {
+    fn call_checked_function(
+        &mut self,
+        site: JitCallSite<'_>,
+        call: &mut Call,
+        cf: &CompiledFunc,
+        code: &super::safe_scalar::Function,
+    ) -> Option<Option<Zval>> {
+        if !call
+            .args
+            .iter()
+            .zip(&cf.param_tys)
+            .all(|(arg, &ty)| !matches!(ty, ValTy::FeIter(_)) && ValTy::from_zval(arg) == Some(ty))
+        {
             return None;
         }
-        if cf.param_tys.as_slice() != arg_tys.as_slice() {
-            return None;
-        }
+        let JitCallSite { func, oa, .. } = site;
         if cf.is_recursive {
             let still_self = func.scope.is_none()
                 && self
@@ -657,7 +748,7 @@ impl Vm<'_> {
                 ValTy::FeIter(_) => return None,
             }
         }
-        // 4. Execute native function.
+        // 4. Prepare checked execution owners.
         let mut moved_params: SmallVec<[(usize, usize); 4]> = SmallVec::new();
         for (id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
             let slot = php_slot as usize;
@@ -707,7 +798,9 @@ impl Vm<'_> {
         let mut ctx = JitCtx::new(this_word, MAX_CHECKED_REC_DEPTH);
         ctx.class_ids = cf.class_ids;
         let poll = self.timer.jit_poll_scope();
-        let raw_ret = match cf.entry.execute(&mut buf, &mut ctx) {
+        let raw_ret = match code.execute(&mut buf, &mut ctx, || {
+            super::helpers::phprs_jit_interrupt_requested() != 0
+        }) {
             Ok(value) => value,
             Err(_) if cf.is_recursive => {
                 ctx.status = STATUS_FALLBACK_ENTRY;
@@ -733,7 +826,6 @@ impl Vm<'_> {
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.func_entries += 1;
-            rt.stats.native_func_entries += u64::from(cf.entry.is_native());
             if ctx.status == STATUS_DEOPT {
                 rt.stats.deopts += 1;
             } else if ctx.status == STATUS_FALLBACK_ENTRY {
@@ -753,26 +845,7 @@ impl Vm<'_> {
                 };
                 drop(arrays);
                 drop(strings);
-                call.args.resize_undef(0);
-                call.this = None;
-                if self.timer.armed() && self.timer.expired() {
-                    self.execution_timeout();
-                    return Some(None);
-                }
-                if crate::builtins::pcntl::interrupt_pending() {
-                    crate::builtins::pcntl::dispatch_interrupt(self);
-                    if self.exception.is_some() || self.exiting || self.bailout {
-                        return Some(None);
-                    }
-                }
-                if nested {
-                    Some(Some(val))
-                } else {
-                    if !unused {
-                        self.set(fi, ret, val);
-                    }
-                    Some(None)
-                }
+                Some(self.finish_jit_return(&site, call, val))
             }
             STATUS_FALLBACK_ENTRY => {
                 for &(slot, id) in &moved_params {
@@ -807,13 +880,7 @@ impl Vm<'_> {
                         str_writes.push((php_slot as usize, value));
                     }
                 }
-                for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
-                    if (valid_mask & (1u64 << idx)) != 0
-                        && let ValTy::Scalar(s) = ty
-                    {
-                        slots[php_slot as usize] = s.decode_zval(buf[idx]);
-                    }
-                }
+                restore_function_scalars(cf, valid_mask, &buf, &mut slots);
                 for (php_slot, s) in str_writes {
                     slots[php_slot] = Zval::Str(s);
                 }
@@ -834,39 +901,76 @@ impl Vm<'_> {
                     }
                 }
                 drop(arrays);
-                f.ip = ctx.resume_ip;
-                f.num_args = cf.param_tys.len() as u32;
-                f.this = call.this.take();
-                f.ret_op = ret;
-                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
-                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
-                if unused {
-                    f.flags |= fflags::RESULT_UNUSED;
-                }
-                if self.timer.armed() && self.timer.expired() {
-                    self.frames.push(f);
-                    let _ = self.timer_tick_at(true);
-                    return Some(None);
-                }
-                if nested {
-                    f.flags |= fflags::NESTED;
-                    let base = self.frames.len();
-                    self.frames.push(f);
-                    self.execute(base);
-                    if self.exception.is_some() {
-                        let v = std::mem::take(&mut self.nested_ret);
-                        drop(v);
-                    }
-                    if self.exception.is_some() || self.exiting || self.bailout {
-                        return Some(None);
-                    }
-                    return Some(Some(std::mem::take(&mut self.nested_ret)));
-                }
-                self.frames.push(f);
-                Some(None)
+                Some(self.resume_jit_call(&site, call, f, ctx.resume_ip))
             }
             _ => None,
         }
+    }
+
+    fn finish_jit_return(
+        &mut self,
+        site: &JitCallSite<'_>,
+        call: &mut Call,
+        value: Zval,
+    ) -> Option<Zval> {
+        call.args.resize_undef(0);
+        call.this = None;
+        if self.timer.armed() && self.timer.expired() {
+            self.execution_timeout();
+            return None;
+        }
+        if crate::builtins::pcntl::interrupt_pending() {
+            crate::builtins::pcntl::dispatch_interrupt(self);
+            if self.exception.is_some() || self.exiting || self.bailout {
+                return None;
+            }
+        }
+        if site.nested {
+            return Some(value);
+        }
+        if !site.unused {
+            self.set(site.caller, site.ret, value);
+        }
+        None
+    }
+
+    fn resume_jit_call(
+        &mut self,
+        site: &JitCallSite<'_>,
+        call: &mut Call,
+        mut frame: Frame,
+        ip: u32,
+    ) -> Option<Zval> {
+        frame.ip = ip;
+        frame.num_args = site.func.params.len() as u32;
+        frame.this = call.this.take();
+        frame.ret_op = site.ret;
+        frame.call_line = self.frames.get(site.caller).map(|x| x.line()).unwrap_or(0);
+        frame.called_scope = call.called_scope.take().or_else(|| frame.scope.clone());
+        if site.unused {
+            frame.flags |= fflags::RESULT_UNUSED;
+        }
+        if self.timer.armed() && self.timer.expired() {
+            self.frames.push(frame);
+            let _ = self.timer_tick_at(true);
+            return None;
+        }
+        if site.nested {
+            frame.flags |= fflags::NESTED;
+            let base = self.frames.len();
+            self.frames.push(frame);
+            self.execute(base);
+            if self.exception.is_some() {
+                let value = std::mem::take(&mut self.nested_ret);
+                drop(value);
+            }
+            if self.exception.is_some() || self.exiting || self.bailout {
+                return None;
+            }
+            return Some(std::mem::take(&mut self.nested_ret));
+        }
+        self.frames.push(frame);
+        None
     }
 }
 

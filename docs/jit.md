@@ -86,6 +86,10 @@ analysis, slot guards, and exit masks. A native guard or interrupt returns the
 bytecode position at which the interpreter resumes. An evicted compiled entry
 keeps its code alive until the last in-flight invocation releases the entry.
 
+Native leaf calls guard and encode scalar arguments together. They use the
+same return and interpreter resume routines as checked functions. The runtime
+checks timeouts and interrupts at the call boundary for these bounded bodies.
+
 Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
 `native_func_entries` counters in `--jit-stats` count machine-code entries.
 During migration, unsupported graphs use the checked path where it applies.

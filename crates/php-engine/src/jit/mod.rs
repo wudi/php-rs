@@ -394,21 +394,8 @@ extern "C" fn poll_native() -> u8 {
     helpers::phprs_jit_interrupt_requested()
 }
 
+#[cfg(test)]
 impl Entry<safe_scalar::Function> {
-    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<i64, u32> {
-        match self {
-            Self::Checked(code) => {
-                code.execute(slots, ctx, || helpers::phprs_jit_interrupt_requested() != 0)
-            }
-            #[cfg(any(
-                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-                all(target_arch = "x86_64", target_os = "linux")
-            ))]
-            Self::Native(code) => code.execute(slots, poll_native).map(|_| slots[0]),
-        }
-    }
-
-    #[cfg(test)]
     fn checked(&self) -> &safe_scalar::Function {
         match self {
             Self::Checked(code) => code,
