@@ -16,6 +16,13 @@ use crate::compile::expr::{CAST_DOUBLE, CAST_STRING};
 use crate::opcode::{OpArray, Opcode, Operand};
 use crate::vm::paths::opcode_from_ext;
 
+#[cfg(any(
+    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+#[path = "native_loop.rs"]
+mod native_loop;
+
 const INTEGER: ValTy = ValTy::Scalar(ScalarTy::Int);
 const FLOAT: ValTy = ValTy::Scalar(ScalarTy::Float);
 const BOOLEAN: ValTy = ValTy::Scalar(ScalarTy::Bool);
@@ -2083,7 +2090,7 @@ enum Body {
     String(safe_string::Function),
 }
 
-struct BlockFunction {
+pub(crate) struct BlockFunction {
     blocks: Vec<Block>,
     poll_targets: Vec<u32>,
     branch_accumulator: Option<Box<BranchAccumulator>>,
@@ -3809,6 +3816,26 @@ impl Loop {
 
     pub(super) fn uses_string_owners(&self) -> bool {
         self.owns_strings
+    }
+
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    pub(super) fn compile_native(&self, plan: &LoopPlan) -> Option<crate::jit_native::NativeLoop> {
+        let LoopBody::Blocks(graph) = &self.body else {
+            return None;
+        };
+        if graph.branch_accumulator.is_some()
+            || !self.inlined.is_empty()
+            || !plan
+                .slots
+                .iter()
+                .all(|&(_, ty)| matches!(ty, INTEGER | BOOLEAN))
+        {
+            return None;
+        }
+        crate::jit_native::NativeLoop::compile(graph, plan.slots.len())
     }
 
     #[cfg(test)]

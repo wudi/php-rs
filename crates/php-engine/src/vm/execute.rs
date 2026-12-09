@@ -2029,15 +2029,14 @@ impl Vm<'_> {
                     return;
                 }
                 // Taken back edges already go through the checked tail above.
-                // Offer the same loop entry as the normal dispatcher on hosts
-                // without the native function entry in this dispatch loop.
-                #[cfg(all(
-                    feature = "jit",
-                    not(all(target_arch = "aarch64", target_os = "macos"))
-                ))]
+                // The shared native loop experiment also uses this entry on
+                // macOS, alongside the existing native function dispatcher.
+                #[cfg(feature = "jit")]
                 if (target_ip as usize) <= cur_ip
                     && self.jit_enabled
                     && !self.fpm_fast_cache
+                    && (!cfg!(all(target_arch = "aarch64", target_os = "macos"))
+                        || crate::jit::native_loop_enabled())
                     && self.frames[fi].flags & fflags::ATTACHED == 0
                     && self.try_jit_loop(fi, &oa, target_ip as usize, cur_ip)
                 {

@@ -349,9 +349,7 @@ impl Vm<'_> {
 
         // 4. Execute the compiled loop.
         let poll = self.timer.jit_poll_scope();
-        let target_ip = match cl.entry.execute(&mut buf, &mut ctx, || {
-            super::helpers::phprs_jit_interrupt_requested() != 0
-        }) {
+        let target_ip = match cl.entry.execute(&mut buf, &mut ctx) {
             Ok(target) => target,
             Err(resume) => {
                 ctx.status = STATUS_DEOPT;
@@ -375,6 +373,7 @@ impl Vm<'_> {
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.loop_osr_entries += 1;
+            rt.stats.native_loop_entries += u64::from(cl.entry.is_native());
             if ctx.status == STATUS_DEOPT {
                 rt.stats.deopts += 1;
             }

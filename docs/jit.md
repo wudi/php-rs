@@ -1,9 +1,10 @@
-# Checked execution of hot PHP code
+# JIT execution of hot PHP code
 
-The `jit` feature compiles frequently executed PHP functions and loop regions
-into typed instructions executed by safe Rust. The compiled plans are independent
-of the CPU instruction set. A plan that the analyzer or compiler cannot represent
-continues in the PHP interpreter.
+The `jit` feature analyzes frequently executed PHP functions and loop regions
+and builds CPU-independent plans. The checked backend executes those plans in
+safe Rust. The experimental native backend generates machine code for supported
+integer and boolean loops. Code outside the supported plans continues in the
+PHP interpreter.
 
 ## Entry and resume
 
@@ -50,6 +51,8 @@ uses request-local compilation to avoid inherited process-cache locks.
 | [`jit/analyze.rs`](../crates/php-engine/src/jit/analyze.rs) | Type inference, region analysis, definite initialization, and call-site resolution |
 | [`jit/safe_scalar.rs`](../crates/php-engine/src/jit/safe_scalar.rs) | Checked instructions, loop and call execution, and guard locations |
 | [`jit/safe_string.rs`](../crates/php-engine/src/jit/safe_string.rs) | String queries, summary leaves, and preparation of concatenation operands |
+| [`jit/native_loop.rs`](../crates/php-engine/src/jit/native_loop.rs) | Shared native lowering for integer and boolean loop blocks |
+| [`jit_native.rs`](../crates/php-engine/src/jit_native.rs) | Executable memory ownership and the native call boundary |
 | [`jit/runtime.rs`](../crates/php-engine/src/jit/runtime.rs) | Interpreter entry, request-local owner scopes, and PHP state restoration |
 | [`jit/mod.rs`](../crates/php-engine/src/jit/mod.rs) | Compiled artifact cache, feature configuration, and statistics |
 
@@ -64,7 +67,7 @@ target/release/php-rs --no-jit script.php
 target/release/php-rs --jit-stats script.php
 ```
 
-`PHPRS_JIT=0` disables checked execution and `PHPRS_JIT_STATS=1` prints counters
+`PHPRS_JIT=0` disables JIT execution and `PHPRS_JIT_STATS=1` prints counters
 to stderr. The serve metrics retain the `phprs_jit_*` names.
 
 The [CLI differential cases](../tests/cases/jit) exercise both execution modes
@@ -73,6 +76,34 @@ against the pinned PHP reference. The
 workers, preloaded helpers, and cache invalidation after a reload. The
 [migration record](safe-rust-kernel.md) contains release gates and measured
 performance.
+
+## Shared native backend migration
+
+The first native path lowers integer and boolean loop blocks on ARM64 macOS,
+ARM64 Linux, and x86-64 Linux. It uses the existing loop analysis, slot guards,
+and exit masks. A native guard or interrupt returns the bytecode position at
+which the interpreter resumes. An evicted compiled entry keeps its code alive
+until the last in-flight invocation releases the entry.
+
+Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` counter
+in `--jit-stats` confirms that a loop ran as machine code. During migration,
+unsupported graphs continue using the current checked path where it applies.
+Closed-form integer batches keep their existing execution strategy.
+
+1. Extend the shared lowering to hot scalar functions and the scalar
+   operations accelerated by the ARM64 dispatcher. Keep one interpreter
+   resume contract for all three targets.
+2. Use the existing ownership helpers for hot array, string and object
+   operations. Measure how much of each representative workload runs in
+   native code and prioritize the operations that still account for its time.
+3. Compare outputs, diagnostics and exit status with the pinned PHP reference,
+   including interrupts, overflow, fibers, reload and multiple workers. Record
+   cold compilation time, warm request latency and peak RSS using the same
+   worker count and resource limits. Check the 2× target on representative
+   end-to-end workloads within the current resource budget.
+4. Switch defaults and remove the checked executor and platform-specific
+   native tiers after the shared backend covers their measured workloads.
+   The interpreter handles operations outside the native backend's coverage.
 
 ## Historical Cranelift benchmarks
 

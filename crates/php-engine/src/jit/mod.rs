@@ -11,7 +11,7 @@ mod array_owner;
 mod helpers;
 mod object_owner;
 pub mod runtime;
-mod safe_scalar;
+pub(crate) mod safe_scalar;
 mod safe_string;
 mod string_owner;
 mod string_summary;
@@ -64,6 +64,23 @@ pub const STATUS_DEOPT: u32 = 1;
 /// Pure-function fallback: no observable side effects occurred; re-execute the
 /// function call from entry in the interpreter (used by self-recursive JIT).
 pub const STATUS_FALLBACK_ENTRY: u32 = 2;
+
+/// Opt in to native integer loops while the remaining checked plans migrate.
+pub(crate) fn native_loop_enabled() -> bool {
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("PHPRS_NATIVE_JIT").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    )))]
+    false
+}
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_JIT_COMPILES: AtomicU64 = AtomicU64::new(0);
@@ -296,7 +313,68 @@ pub struct CompiledLoop {
     pub inlined_oas: Vec<OpArrayRef>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    entry: Arc<safe_scalar::Loop>,
+    entry: LoopEntry,
+}
+
+#[derive(Clone)]
+enum LoopEntry {
+    Checked(Arc<safe_scalar::Loop>),
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    Native(Arc<crate::jit_native::NativeLoop>),
+}
+
+impl LoopEntry {
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<u32, u32> {
+        match self {
+            Self::Checked(code) => {
+                code.execute(slots, ctx, || helpers::phprs_jit_interrupt_requested() != 0)
+            }
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Native(code) => {
+                extern "C" fn poll() -> u8 {
+                    helpers::phprs_jit_interrupt_requested()
+                }
+                code.execute(slots, poll)
+            }
+        }
+    }
+
+    fn is_native(&self) -> bool {
+        match self {
+            Self::Checked(_) => false,
+            #[cfg(any(
+                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                all(target_arch = "x86_64", target_os = "linux")
+            ))]
+            Self::Native(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    fn uses_blocks(&self) -> bool {
+        self.is_native() || matches!(self, Self::Checked(code) if code.uses_blocks())
+    }
+
+    #[cfg(test)]
+    fn uses_inlines(&self) -> bool {
+        matches!(self, Self::Checked(code) if code.uses_inlines())
+    }
+
+    #[cfg(test)]
+    fn uses_counter(&self) -> bool {
+        matches!(self, Self::Checked(code) if code.uses_counter())
+    }
+
+    #[cfg(test)]
+    fn uses_accumulation(&self) -> bool {
+        matches!(self, Self::Checked(code) if code.uses_accumulation())
+    }
 }
 
 impl CompiledLoop {
@@ -509,6 +587,7 @@ pub struct JitStats {
     pub cache_hits: u64,
     pub func_entries: u64,
     pub loop_osr_entries: u64,
+    pub native_loop_entries: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
@@ -601,7 +680,7 @@ impl Drop for JitRuntime {
                 || self.stats.cache_hits > 0)
         {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={} native_loop_entries={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
                 self.stats.cache_hits,
@@ -609,6 +688,7 @@ impl Drop for JitRuntime {
                 self.stats.loop_osr_entries,
                 self.stats.deopts,
                 self.stats.fallbacks,
+                self.stats.native_loop_entries,
             );
         }
         let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
@@ -663,7 +743,7 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_loop`.
 #[derive(Clone)]
 struct SharedLoopCode {
-    entry: Arc<safe_scalar::Loop>,
+    entry: LoopEntry,
     exit_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
 }
@@ -671,9 +751,23 @@ struct SharedLoopCode {
 fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedLoopCode> {
     let code = safe_scalar::Loop::compile(oa, plan)?;
     let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
+    let exit_valid_masks = code.exit_masks(plan)?;
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    if native_loop_enabled()
+        && let Some(native) = code.compile_native(plan)
+    {
+        return Some(SharedLoopCode {
+            exit_valid_masks,
+            entry: LoopEntry::Native(Arc::new(native)),
+            uses_string_owners,
+        });
+    }
     Some(SharedLoopCode {
-        exit_valid_masks: code.exit_masks(plan)?,
-        entry: Arc::new(code),
+        exit_valid_masks,
+        entry: LoopEntry::Checked(Arc::new(code)),
         uses_string_owners,
     })
 }

@@ -1,0 +1,437 @@
+//! Integer lowering from the checked loop graph to native code on both CPU architectures.
+
+use cranelift_codegen::ir::{
+    AbiParam, Block as ClifBlock, InstBuilder, MachMemFlags, SigRef, Signature, Type, Value,
+    condcodes::IntCC, types,
+};
+use cranelift_frontend::{FunctionBuilder, Variable};
+
+use super::{
+    Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Comparison, INTEGER, Step, Truth,
+    Word,
+};
+use crate::jit::JIT_POLL_INTERVAL;
+
+impl BlockFunction {
+    pub(crate) fn lower_native(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        pointer: Type,
+        slot_count: usize,
+    ) -> Option<()> {
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let &[input, poll] = builder.block_params(entry) else {
+            return None;
+        };
+        debug_assert_eq!(builder.func.dfg.value_type(input), pointer);
+        let slots = (0..slot_count)
+            .map(|index| {
+                let slot = builder.declare_var(types::I64);
+                let value = builder.ins().load(
+                    types::I64,
+                    MachMemFlags::trusted(),
+                    input,
+                    (index * size_of::<i64>()) as i32,
+                );
+                builder.def_var(slot, value);
+                slot
+            })
+            .collect();
+        let countdown = builder.declare_var(types::I64);
+        let interval = builder.ins().iconst(types::I64, JIT_POLL_INTERVAL);
+        builder.def_var(countdown, interval);
+        let mut poll_sig = Signature::new(builder.func.signature.call_conv);
+        poll_sig.returns.push(AbiParam::new(types::I8));
+        let poll_sig = builder.import_signature(poll_sig);
+        let blocks: Vec<_> = self.blocks.iter().map(|_| builder.create_block()).collect();
+        let back_edges = self
+            .blocks
+            .iter()
+            .map(|block| {
+                self.poll_targets
+                    .binary_search(&block.start_ip)
+                    .is_ok()
+                    .then(|| builder.create_block())
+            })
+            .collect();
+        builder.ins().jump(*blocks.first()?, &[]);
+        let mut lower = Lowering {
+            builder,
+            input,
+            poll,
+            poll_sig,
+            countdown,
+            slots,
+            blocks,
+            back_edges,
+            exits: Vec::new(),
+        };
+        for (index, block) in self.blocks.iter().enumerate() {
+            lower.builder.switch_to_block(lower.blocks[index]);
+            for &step in &block.steps {
+                lower.step(step)?;
+            }
+            lower.terminate(index, &block.exit)?;
+        }
+        for (index, block) in self.blocks.iter().enumerate() {
+            if let Some(edge) = lower.back_edges[index] {
+                lower.poll_edge(edge, lower.blocks[index], block.start_ip);
+            }
+        }
+        lower.emit_exits();
+        Some(())
+    }
+}
+
+struct Lowering<'b, 'f> {
+    builder: &'b mut FunctionBuilder<'f>,
+    input: Value,
+    poll: Value,
+    poll_sig: SigRef,
+    countdown: Variable,
+    slots: Vec<Variable>,
+    blocks: Vec<ClifBlock>,
+    back_edges: Vec<Option<ClifBlock>>,
+    exits: Vec<(ClifBlock, u32, bool)>,
+}
+
+impl Lowering<'_, '_> {
+    fn word(&mut self, word: Word) -> Option<Value> {
+        match word {
+            Word::Slot(index) => Some(self.builder.use_var(*self.slots.get(index)?)),
+            Word::Literal(value) => Some(self.builder.ins().iconst(types::I64, value)),
+            Word::WidenIntSlot(_) | Word::StringLiteral(_) => None,
+        }
+    }
+
+    fn write(&mut self, index: usize, value: Value) -> Option<()> {
+        self.builder.def_var(*self.slots.get(index)?, value);
+        Some(())
+    }
+
+    fn bool_word(&mut self, value: Value) -> Value {
+        self.builder.ins().uextend(types::I64, value)
+    }
+
+    fn truth_word(&mut self, input: Truth) -> Option<Value> {
+        // Literals carry their type separately from the slot map. In
+        // particular, the bits of -0.0 are nonzero but its truth value is false.
+        if !matches!(input.ty, INTEGER | BOOLEAN) {
+            return None;
+        }
+        self.word(input.word)
+    }
+
+    fn arithmetic(
+        &mut self,
+        operator: Arithmetic,
+        left: Value,
+        right: Value,
+        resume_ip: u32,
+    ) -> Option<Value> {
+        let ins = self.builder.ins();
+        let (value, overflow) = match operator {
+            Arithmetic::Add => ins.sadd_overflow(left, right),
+            Arithmetic::Subtract => ins.ssub_overflow(left, right),
+            Arithmetic::Multiply => ins.smul_overflow(left, right),
+            Arithmetic::BitAnd => return Some(ins.band(left, right)),
+            Arithmetic::BitOr => return Some(ins.bor(left, right)),
+            Arithmetic::BitXor => return Some(ins.bxor(left, right)),
+            _ => return None,
+        };
+        // Overflow leaves the destination untouched. Only the preceding
+        // instructions are visible when PHP re-executes this opcode.
+        let success = self.builder.create_block();
+        let deopt = self.exit(resume_ip, true);
+        self.builder.ins().brif(overflow, deopt, &[], success, &[]);
+        self.builder.switch_to_block(success);
+        Some(value)
+    }
+
+    fn step(&mut self, step: Step) -> Option<()> {
+        match step {
+            Step::Assign {
+                target,
+                result,
+                source,
+            } => {
+                let value = self.word(source)?;
+                self.write(target, value)?;
+                if let Some(result) = result {
+                    self.write(result, value)?;
+                }
+            }
+            Step::Calculate {
+                target,
+                operator,
+                left,
+                right,
+                resume_ip,
+            } => {
+                let lhs = self.word(left)?;
+                let rhs = self.word(right)?;
+                let value = self.arithmetic(operator, lhs, rhs, resume_ip)?;
+                self.write(target, value)?;
+            }
+            Step::Update {
+                target,
+                result,
+                result_is_old,
+                operator,
+                right,
+                resume_ip,
+            } => {
+                let old = self.word(Word::Slot(target))?;
+                let rhs = self.word(right)?;
+                let value = self.arithmetic(operator, old, rhs, resume_ip)?;
+                self.write(target, value)?;
+                if let Some(result) = result {
+                    self.write(result, if result_is_old { old } else { value })?;
+                }
+            }
+            Step::Compare {
+                target,
+                condition,
+                left,
+                right,
+            } => {
+                let left = self.word(left)?;
+                let right = self.word(right)?;
+                let cc = match condition {
+                    Comparison::Equal => IntCC::Equal,
+                    Comparison::NotEqual => IntCC::NotEqual,
+                    Comparison::Less => IntCC::SignedLessThan,
+                    Comparison::LessOrEqual => IntCC::SignedLessThanOrEqual,
+                    Comparison::ThreeWay => return None,
+                };
+                let compared = self.builder.ins().icmp(cc, left, right);
+                let value = self.bool_word(compared);
+                self.write(target, value)?;
+            }
+            Step::Truth {
+                target,
+                input,
+                invert,
+                ..
+            } => {
+                let input = self.truth_word(input)?;
+                let cc = if invert {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                let tested = self.builder.ins().icmp_imm_s(cc, input, 0);
+                let value = self.bool_word(tested);
+                self.write(target, value)?;
+            }
+            Step::BitNot { target, value } => {
+                let input = self.word(value)?;
+                let value = self.builder.ins().bnot(input);
+                self.write(target, value)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn terminate(&mut self, index: usize, exit: &BlockExit) -> Option<()> {
+        let (condition, when_zero, otherwise) = match *exit {
+            BlockExit::Jump(target) => {
+                let target = self.target(index, target)?;
+                self.builder.ins().jump(target, &[]);
+                return Some(());
+            }
+            BlockExit::Branch {
+                condition,
+                when_zero,
+                otherwise,
+            } => (self.word(condition)?, when_zero, otherwise),
+            BlockExit::TruthBranch {
+                input,
+                output,
+                when_zero,
+                otherwise,
+                ..
+            } => {
+                let condition = self.truth_word(input)?;
+                if let Some(output) = output {
+                    let truth = self.builder.ins().icmp_imm_s(IntCC::NotEqual, condition, 0);
+                    let value = self.bool_word(truth);
+                    self.write(output, value)?;
+                }
+                (condition, when_zero, otherwise)
+            }
+            _ => return None,
+        };
+        let when_zero = self.target(index, when_zero)?;
+        let otherwise = self.target(index, otherwise)?;
+        self.builder
+            .ins()
+            .brif(condition, otherwise, &[], when_zero, &[]);
+        Some(())
+    }
+
+    fn target(&mut self, index: usize, target: BlockTarget) -> Option<ClifBlock> {
+        match target {
+            BlockTarget::Internal(next) if next <= index => *self.back_edges.get(next)?,
+            BlockTarget::Internal(next) => self.blocks.get(next).copied(),
+            BlockTarget::Exit(ip) => Some(self.exit(ip, false)),
+        }
+    }
+
+    fn poll_edge(&mut self, edge: ClifBlock, target: ClifBlock, header_ip: u32) {
+        let poll = self.builder.create_block();
+        self.builder.switch_to_block(edge);
+        let remaining = self.builder.use_var(self.countdown);
+        let remaining = self.builder.ins().iadd_imm_s(remaining, -1);
+        self.builder.def_var(self.countdown, remaining);
+        self.builder.ins().brif(remaining, target, &[], poll, &[]);
+        self.builder.switch_to_block(poll);
+        let interval = self.builder.ins().iconst(types::I64, JIT_POLL_INTERVAL);
+        self.builder.def_var(self.countdown, interval);
+        let call = self
+            .builder
+            .ins()
+            .call_indirect(self.poll_sig, self.poll, &[]);
+        let interrupted = self.builder.inst_results(call)[0];
+        let deopt = self.exit(header_ip, true);
+        self.builder
+            .ins()
+            .brif(interrupted, deopt, &[], target, &[]);
+    }
+
+    fn exit(&mut self, ip: u32, deopt: bool) -> ClifBlock {
+        let block = self.builder.create_block();
+        self.exits.push((block, ip, deopt));
+        block
+    }
+
+    fn emit_exits(&mut self) {
+        for &(block, ip, deopt) in &self.exits {
+            self.builder.switch_to_block(block);
+            // The VM selects the valid PHP slots for this exit. Only the raw
+            // integer and boolean words are written here.
+            for (index, &slot) in self.slots.iter().enumerate() {
+                let value = self.builder.use_var(slot);
+                self.builder.ins().store(
+                    MachMemFlags::trusted(),
+                    value,
+                    self.input,
+                    (index * size_of::<i64>()) as i32,
+                );
+            }
+            let status = (i64::from(deopt) << 32) | i64::from(ip);
+            let result = self.builder.ins().iconst(types::I64, status);
+            self.builder.ins().return_(&[result]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit::{
+        MAX_JIT_SLOTS,
+        safe_scalar::{Block, FLOAT},
+    };
+    use crate::jit_native::NativeLoop;
+
+    extern "C" fn keep_running() -> u8 {
+        0
+    }
+
+    extern "C" fn interrupt() -> u8 {
+        1
+    }
+
+    #[test]
+    fn rejects_float_truth_literals_without_float_slots() {
+        let input = Truth {
+            word: Word::Literal((-0.0_f64).to_bits() as i64),
+            ty: FLOAT,
+            summary: false,
+        };
+        let mut graph = BlockFunction {
+            blocks: vec![Block {
+                start_ip: 17,
+                steps: vec![Step::Truth {
+                    target: 0,
+                    input,
+                    invert: false,
+                    resume_ip: 17,
+                }],
+                exit: BlockExit::Jump(BlockTarget::Exit(20)),
+            }],
+            poll_targets: vec![],
+            branch_accumulator: None,
+        };
+        assert!(NativeLoop::compile(&graph, 1).is_none());
+
+        graph.blocks[0].steps.clear();
+        graph.blocks[0].exit = BlockExit::TruthBranch {
+            input,
+            output: Some(0),
+            when_zero: BlockTarget::Exit(20),
+            otherwise: BlockTarget::Exit(21),
+            resume_ip: 17,
+        };
+        assert!(NativeLoop::compile(&graph, 1).is_none());
+    }
+
+    #[test]
+    fn exits_commit_only_completed_instructions_and_poll_on_the_back_edge() {
+        let increment = |target, resume_ip| Step::Update {
+            target,
+            result: None,
+            result_is_old: false,
+            operator: Arithmetic::Add,
+            right: Word::Literal(1),
+            resume_ip,
+        };
+        let graph = BlockFunction {
+            blocks: vec![Block {
+                start_ip: 17,
+                steps: vec![
+                    increment(2, 17),
+                    increment(0, 18),
+                    Step::Compare {
+                        target: 3,
+                        condition: Comparison::Less,
+                        left: Word::Slot(0),
+                        right: Word::Slot(1),
+                    },
+                ],
+                exit: BlockExit::Branch {
+                    condition: Word::Slot(3),
+                    when_zero: BlockTarget::Exit(21),
+                    otherwise: BlockTarget::Internal(0),
+                },
+            }],
+            poll_targets: vec![17],
+            branch_accumulator: None,
+        };
+        let code = NativeLoop::compile(&graph, 4).expect("native integer loop");
+        let mut slots = [0; MAX_JIT_SLOTS];
+        slots[..5].copy_from_slice(&[0, 4, 0, 0, 99]);
+        assert_eq!(code.execute(&mut slots, keep_running), Ok(21));
+        assert_eq!(&slots[..5], &[4, 4, 4, 0, 99]);
+
+        slots[..4].copy_from_slice(&[i64::MAX, i64::MAX, 0, 0]);
+        assert_eq!(code.execute(&mut slots, keep_running), Err(18));
+        assert_eq!(&slots[..4], &[i64::MAX, i64::MAX, 1, 0]);
+
+        slots[..4].copy_from_slice(&[0, JIT_POLL_INTERVAL + 1, 0, 0]);
+        assert_eq!(code.execute(&mut slots, interrupt), Err(17));
+        assert_eq!(
+            &slots[..4],
+            &[
+                JIT_POLL_INTERVAL,
+                JIT_POLL_INTERVAL + 1,
+                JIT_POLL_INTERVAL,
+                1
+            ]
+        );
+    }
+}
