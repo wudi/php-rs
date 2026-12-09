@@ -34,6 +34,20 @@ platform when changing platform-specific code. Fix diagnostics at their source.
 Keep any necessary lint exception at the smallest applicable scope and document
 the behavior or invariant it preserves.
 
+## WASI build check
+
+Run the WASI release build when changing shared engine code compiled for WASI
+or changing target-gated callers of shared code. Match a helper's target
+conditions to its callers and include test-only callers where applicable.
+Use the SDK version documented in the [WASI guide](docs/wasi.md).
+
+```sh
+WASI_SDK_PATH=/path/to/wasi-sdk RUSTFLAGS=-Dwarnings scripts/build_wasi.sh
+```
+
+GitHub requires **Build and test Wasmtime and browser packages** before updating
+`master`. Push a candidate commit to a topic branch to obtain the check result.
+
 ## Compatibility workflow
 
 - Compare merged stdout/stderr and exit status against PHP 8.5.14-dev

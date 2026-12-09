@@ -99,11 +99,14 @@ impl<T> OwnedVec<T> {
         }
     }
 
+    // Native fibers and frame-location tests move owned stack segments.
+    #[cfg(any(not(target_os = "wasi"), test))]
     #[inline]
     pub(crate) fn extend_owned(&mut self, source: Self) {
         self.extend_remaining(source.into_iter());
     }
 
+    #[cfg(any(not(target_os = "wasi"), test))]
     #[inline]
     pub(crate) fn extend_remaining(&mut self, source: IntoIter<T>) {
         self.values.extend_from_iter(source);

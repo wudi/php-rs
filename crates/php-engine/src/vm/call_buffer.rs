@@ -25,11 +25,14 @@ impl<T> FrameControlBuffer<T> {
         Self::new()
     }
 
+    // Native fiber switches park and restore frame buffers.
+    #[cfg(not(target_os = "wasi"))]
     #[inline(always)]
     pub(crate) fn replace_payload(&mut self, values: OwnedVec<T>) {
         self.values = values;
     }
 
+    #[cfg(not(target_os = "wasi"))]
     #[inline(always)]
     pub(crate) fn take_payload(&mut self) -> OwnedVec<T> {
         std::mem::take(&mut self.values)
