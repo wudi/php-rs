@@ -124,11 +124,6 @@ xmlparser = "0.13.6"
 indexmap = "2"
 itoa = "1"
 memchr = "2"
-cranelift-codegen = { version = "0.138.0", optional = true }
-cranelift-frontend = { version = "0.138.0", optional = true }
-cranelift-jit = { version = "0.138.0", optional = true }
-cranelift-module = { version = "0.138.0", optional = true }
-cranelift-native = { version = "0.138.0", optional = true }
 pcre2-sys = "0.2"
 regex = "1"
 serde_json = "1"
@@ -161,6 +156,14 @@ openssl-sys = { version = "0.9.117", optional = true }
 # library itself is the system one — build.rs points the linker at Homebrew's
 # so SQLite3::version() reports what the reference PHP links
 libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"], optional = true }
+
+# The Cranelift backend is compiled alongside the native ARM64 dispatcher.
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
+cranelift-codegen = { version = "0.138.0", optional = true }
+cranelift-frontend = { version = "0.138.0", optional = true }
+cranelift-jit = { version = "0.138.0", optional = true }
+cranelift-module = { version = "0.138.0", optional = true }
+cranelift-native = { version = "0.138.0", optional = true }
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 crc = { version = "3", optional = true }

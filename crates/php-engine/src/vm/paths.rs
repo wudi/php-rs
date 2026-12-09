@@ -1639,33 +1639,11 @@ impl Vm<'_> {
     pub(crate) fn op_assign_dim(&mut self, fi: usize, op: &Op, ip: usize) {
         let data = self.frames[fi].oa.as_ref().unwrap().ops[ip + 1].op1;
         let compound = op.code == Opcode::AssignDimOp;
-        // ZEND_ASSIGN_DIM reads the container (op1) first and the offset
-        // (op2) second, which is the order the undefined-variable warnings use
-        let w = self.container(
-            fi,
-            op.op1,
-            if compound {
-                FetchMode::Rw
-            } else {
-                FetchMode::W
-            },
-        );
-        if !compound
-            && op.result == Operand::Unused
-            && self.exception.is_none()
-            && let Loc::Ptr(slot) = &w.loc
-            && matches!(
-                slot,
-                Slot::Reference(_)
-                    | Slot::NativeReference(_)
-                    | Slot::Declared { .. }
-                    | Slot::NativeDeclared { .. }
-            )
-        {
-            // A defined integer CV or literal has no fetch diagnostics and
-            // leaves no temporary to consume. All other operands keep the
-            // ordinary evaluation and separation order below.
-            let frame = &self.frames[fi];
+        let plain_write = !compound && op.result == Operand::Unused;
+        // Defined integer CVs and literals have no fetch diagnostics or
+        // temporary to consume. Read them after resolving a path that can
+        // reenter PHP and change those CVs.
+        let operands = |frame: &super::Frame| {
             let long = |operand| {
                 match operand {
                     Operand::Cv(i) => frame.slots.get(i as usize),
@@ -1677,16 +1655,53 @@ impl Vm<'_> {
                     _ => None,
                 })
             };
-            if let Some(index) = long(op.op2).and_then(|key| usize::try_from(key).ok())
-                && let Some(value) = long(data)
-                && slot.array_update(self, |owner| {
-                    ArrayHandle::get_mut(owner).is_some_and(|array| {
-                        array.overwrite_packed_scalar(index, Zval::Long(value))
-                    })
-                }) == Some(true)
-            {
-                return;
+            Some((usize::try_from(long(op.op2)?).ok()?, long(data)?))
+        };
+        let overwrite = |target: &mut Zval, index, value| {
+            if let Zval::Arr(owner) = target {
+                ArrayHandle::get_mut(owner)
+                    .is_some_and(|array| array.overwrite_packed_scalar(index, Zval::Long(value)))
+            } else {
+                false
             }
+        };
+        // The frame already owns a CV reference. A guarded scalar overwrite
+        // cannot reenter PHP, so it can borrow the reference in place.
+        let frame = &self.frames[fi];
+        if plain_write
+            && self.exception.is_none()
+            && let Operand::Cv(i) = op.op1
+            && let Some(Zval::Ref(reference)) = frame.slots.get(i as usize)
+            && let Some((index, value)) = operands(frame)
+            && overwrite(&mut reference.borrow_mut(), index, value)
+        {
+            return;
+        }
+        // ZEND_ASSIGN_DIM reads the container (op1) first and the offset
+        // (op2) second, which is the order the undefined-variable warnings use
+        let w = self.container(
+            fi,
+            op.op1,
+            if compound {
+                FetchMode::Rw
+            } else {
+                FetchMode::W
+            },
+        );
+        if plain_write
+            && self.exception.is_none()
+            && let Loc::Ptr(slot) = &w.loc
+            && matches!(
+                slot,
+                Slot::Reference(_)
+                    | Slot::NativeReference(_)
+                    | Slot::Declared { .. }
+                    | Slot::NativeDeclared { .. }
+            )
+            && let Some((index, value)) = operands(&self.frames[fi])
+            && slot.update(self, |target| overwrite(target, index, value)) == Some(true)
+        {
+            return;
         }
         // FETCH_DIM_WRITE promotes false before OP2 is read. Its deprecation
         // handler may replace the owner, in which case the outer write is

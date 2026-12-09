@@ -355,9 +355,10 @@ pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
 
 pub fn is_builtin_class(vm: &Vm, lc: &[u8]) -> bool {
     vm.extension_registry().class_definition(lc).is_some()
-        || vm.extension_registry().symbol_available(lc)
+        || declarations::has_class_prefix(lc)
             && (declarations::builtin_class_kind(lc).is_some()
                 || declarations::class_alias(lc).is_some())
+            && vm.extension_registry().symbol_available(lc)
 }
 
 pub(super) fn not_implemented(vm: &mut Vm, _args: &mut CallArgs) -> Zval {

@@ -2028,6 +2028,29 @@ impl Vm<'_> {
                     self.handle_delayed_oom();
                     return;
                 }
+                // Taken back edges already go through the checked tail above.
+                // Offer the same loop entry as the normal dispatcher on hosts
+                // without the native function entry in this dispatch loop.
+                #[cfg(all(
+                    feature = "jit",
+                    not(all(target_arch = "aarch64", target_os = "macos"))
+                ))]
+                if (target_ip as usize) <= cur_ip
+                    && self.jit_enabled
+                    && !self.fpm_fast_cache
+                    && self.frames[fi].flags & fflags::ATTACHED == 0
+                    && self.try_jit_loop(fi, &oa, target_ip as usize, cur_ip)
+                {
+                    if self.exception.is_some()
+                        || self.exiting
+                        || self.bailout
+                        || self.frames.len() != depth
+                    {
+                        return;
+                    }
+                    ip = self.frames[fi].ip as usize;
+                    continue;
+                }
                 timeout_countdown -= 1;
                 if timeout_countdown == 0 {
                     timeout_countdown = crate::timer::POLL_INTERVAL;

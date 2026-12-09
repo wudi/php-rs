@@ -9,10 +9,41 @@ use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, acc};
 use crate::vm::Vm;
 use crate::zval::ZStr;
 
+const CLASS_PREFIXES: [u64; 256] = {
+    let mut prefixes = [0; 256];
+    let mut i = 0;
+    while i < CLASSES.len() {
+        if let [first, second, ..] = CLASSES[i].name.as_bytes() {
+            prefixes[*first as usize] |= prefix_bit(*second);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < CLASS_ALIASES.len() {
+        if let [first, second, ..] = CLASS_ALIASES[i].0.as_bytes() {
+            prefixes[*first as usize] |= prefix_bit(*second);
+        }
+        i += 1;
+    }
+    prefixes
+};
+
+const fn prefix_bit(second: u8) -> u64 {
+    1 << (second & 63)
+}
+
+/// A missing prefix rules out both generated tables. A hit still needs an
+/// exact lookup because prefixes can match several names.
+pub(super) fn has_class_prefix(lcname: &[u8]) -> bool {
+    match lcname {
+        [first, second, ..] => CLASS_PREFIXES[*first as usize] & prefix_bit(*second) != 0,
+        _ => true,
+    }
+}
+
 pub(super) fn class_declaration(lcname: &[u8]) -> Option<&'static ClassDeclaration> {
-    let name = std::str::from_utf8(lcname).ok()?;
     let index = CLASSES
-        .binary_search_by_key(&name, |class| class.name)
+        .binary_search_by(|class| class.name.as_bytes().cmp(lcname))
         .ok()?;
     Some(&CLASSES[index])
 }
@@ -23,8 +54,9 @@ pub(crate) fn builtin_class_kind(lcname: &[u8]) -> Option<php_ast::ClassKind> {
 
 /// The class an alias refers to (`Dom\DOMException`).
 pub fn class_alias(lcname: &[u8]) -> Option<&'static str> {
-    let k = std::str::from_utf8(lcname).ok()?;
-    let i = CLASS_ALIASES.binary_search_by(|(n, _)| (*n).cmp(k)).ok()?;
+    let i = CLASS_ALIASES
+        .binary_search_by(|(name, _)| name.as_bytes().cmp(lcname))
+        .ok()?;
     Some(CLASS_ALIASES[i].1)
 }
 

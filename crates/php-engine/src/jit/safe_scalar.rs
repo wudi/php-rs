@@ -52,6 +52,7 @@ impl Word {
         Some((Self::Slot(index), ty))
     }
 
+    #[inline(always)]
     fn read(self, slots: &[i64; MAX_JIT_SLOTS]) -> i64 {
         match self {
             Self::Slot(index) => slots[index],
@@ -2137,6 +2138,7 @@ impl BlockExit {
         }
     }
 
+    #[inline(always)]
     fn branch(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<BlockTarget, u32> {
         match *self {
             Self::Branch {
