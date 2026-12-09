@@ -217,6 +217,7 @@ const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<C
 /// The arena and all live handles keep one shared allocation per class entry.
 pub struct ClassEntry {
     data: ClassEntryData,
+    pub(crate) has_internal_property_handlers: bool,
     _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
 }
 
@@ -236,10 +237,23 @@ impl std::fmt::Debug for ClassEntry {
 
 impl ClassEntry {
     pub(crate) fn shared(data: ClassEntryData) -> Rc<Self> {
+        // PhpToken and its subclasses use ordinary declared properties.
+        let uses_token_properties = match data.builtin {
+            Some(builtin) => std::ptr::eq(builtin, &crate::builtins::tokenizer::PHP_TOKEN),
+            // Preloaded user classes can have no builtin descriptor of their own.
+            None => {
+                data.flags & cflags::INTERNAL == 0
+                    && data.parent.as_ref().is_some_and(|parent| {
+                        parent.has_internal_handlers && !parent.has_internal_property_handlers
+                    })
+            }
+        };
+        let has_internal_property_handlers = data.has_internal_handlers && !uses_token_properties;
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Rc::new(Self {
             data,
+            has_internal_property_handlers,
             _allocation: allocation,
         })
     }

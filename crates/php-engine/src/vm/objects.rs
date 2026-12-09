@@ -49,7 +49,7 @@ fn direct_property_receiver(frame: &Frame, operand: Operand) -> Option<&ZObj> {
 
 fn cacheable_property_object(o: &ZObj) -> bool {
     let ce = o.ce();
-    !ce.has_internal_handlers
+    !ce.has_internal_property_handlers
         // The FFI handlers dispatch by name before the internal-class check.
         && !matches!(ce.lcname.as_bytes(), b"ffi" | b"ffi\\cdata")
         && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0

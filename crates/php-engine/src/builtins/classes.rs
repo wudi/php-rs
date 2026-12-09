@@ -780,7 +780,7 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(value) = super::ev::read_property(vm, o, _name.as_bytes()) {
         return Some(value);
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return None;
     }
     // sxe_property_read
@@ -853,7 +853,7 @@ pub(crate) fn property_location_hook(
             }
         });
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return None;
     }
     #[cfg(feature = "ext-snmp")]
@@ -894,7 +894,7 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     if super::parallel::deny_access(vm, o, "properties") {
         return Some(());
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return None;
     }
     // sxe_property_get_adr is handled by `property_location_hook`
@@ -930,7 +930,7 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     if let Some(value) = super::ev::write_property(vm, o, _name.as_bytes(), _v) {
         return Some(value);
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return None;
     }
     // sxe_property_write
@@ -1001,7 +1001,7 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     if super::ev::preserves_data_on_unset(o, name.as_bytes()) {
         return true;
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return false;
     }
     // sxe_property_delete
@@ -1041,7 +1041,7 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
     if super::ev::has_native_property(o, name.as_bytes()) {
         return Some(true);
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return None;
     }
     #[cfg(feature = "ext-libxml")]
@@ -1083,7 +1083,7 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
     if let Some(result) = super::ev::isset_property(vm, o, _name.as_bytes(), _empty) {
         return Some(result);
     }
-    if !o.ce().has_internal_handlers {
+    if !o.ce().has_internal_property_handlers {
         return None;
     }
     // sxe_property_exists
