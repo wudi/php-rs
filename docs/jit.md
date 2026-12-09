@@ -79,16 +79,17 @@ performance.
 
 ## Shared native backend migration
 
-The native path lowers integer, boolean, and floating-point loop blocks and leaf
-functions on ARM64 macOS, ARM64 Linux, and x86-64 Linux. Leaf functions can use
-straight-line code or a conditional with two return paths. Both use the existing
-analysis, slot guards, and exit masks. A native guard or interrupt returns the
-bytecode position at which the interpreter resumes. An evicted compiled entry
-keeps its code alive until the last in-flight invocation releases the entry.
+The native path lowers integer, boolean, and floating-point loop blocks and
+functions on ARM64 macOS, ARM64 Linux, and x86-64 Linux. Functions can use
+conditional branches, multiple returns, and back edges. The native path uses
+the existing analysis, slot guards, and exit masks. A guard or interrupt
+returns the bytecode position at which the interpreter resumes. An evicted
+compiled entry keeps its code alive until the last in-flight invocation
+releases the entry.
 
-Native leaf calls guard and encode scalar arguments together. They use the
-same return and interpreter resume routines as checked functions. The runtime
-checks timeouts and interrupts at the call boundary for these bounded bodies.
+Native calls guard and encode scalar arguments together. They use the same
+return and interpreter resume routines as checked functions. The runtime checks
+timeouts and interrupts at call boundaries and polls within native loops.
 Native double operations preserve signed zero and use the original opcode to
 handle division by zero and produce PHP's observable NaN bits.
 
@@ -97,16 +98,18 @@ Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
 During migration, unsupported graphs use the checked path where it applies.
 Closed-form integer batches keep their existing execution strategy.
 
-Eligible leaf functions start as checked code. After 256 successful checked
-calls, a shared entry joins its cache generation's pending group. A worker
+Eligible functions with back edges can compile to machine code on the first
+call. Eligible loop-free functions start as checked code. After 256 successful
+checked calls, a shared entry joins its cache generation's pending group. A worker
 compiles the group when it reaches eight functions or one of its members
 completes another 32 successful checked calls. The entries share the code
 pages and those pages remain live until the last entry is released.
-`native_funcs_compiled` counts individual promotions and `native_func_batches`
-counts groups published together. After publication, existing calls can finish
+`native_funcs_compiled` counts functions published immediately or after
+promotion. `native_func_batches` counts groups published together. After
+publication, existing calls can finish
 with the checked plan, which is released as workers switch to the native entry.
 Reload starts with a fresh cache generation. A fork child can execute inherited
-code, and newly bound request-local entries promote individually at 256 calls.
+code. Its newly bound loop-free entries promote individually at 256 calls.
 
 1. Extend the shared lowering to more hot scalar functions and the scalar
    operations accelerated by the ARM64 dispatcher. Keep one interpreter

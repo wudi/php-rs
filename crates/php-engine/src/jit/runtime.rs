@@ -558,7 +558,7 @@ impl Vm<'_> {
                 all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
                 all(target_arch = "x86_64", target_os = "linux")
             ))]
-            FunctionEntry::Native(code) => self.call_native_leaf(site, call, &cf, code),
+            FunctionEntry::Native(code) => self.call_native_function(site, call, &cf, code),
             #[cfg(any(
                 all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
                 all(target_arch = "x86_64", target_os = "linux")
@@ -571,7 +571,7 @@ impl Vm<'_> {
                         promoted.entry = FunctionEntry::Native(code.clone());
                         oa.jit.borrow_mut().func = FuncJitState::Compiled(Rc::new(promoted));
                     }
-                    self.call_native_leaf(site, call, &cf, code)
+                    self.call_native_function(site, call, &cf, code)
                 } else {
                     self.call_checked_function(site, call, &cf, checked)
                 }
@@ -648,7 +648,7 @@ impl Vm<'_> {
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    fn call_native_leaf(
+    fn call_native_function(
         &mut self,
         site: JitCallSite<'_>,
         call: &mut Call,
@@ -661,9 +661,11 @@ impl Vm<'_> {
             *word = ty.as_scalar()?.encode_zval(arg)?;
         }
 
-        // Native leaves have no calls or back edges. The return and resume
-        // paths check pending events at the same points as checked functions.
+        // Native loops poll on back edges. The return and resume paths check
+        // pending events at the same points as checked functions.
+        let poll = cf.native_back_edges.then(|| self.timer.jit_poll_scope());
         let outcome = code.execute(&mut buf, super::poll_native);
+        drop(poll);
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.func_entries += 1;
             rt.stats.native_func_entries += 1;

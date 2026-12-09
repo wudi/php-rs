@@ -54,6 +54,49 @@ fn code_runs_without_script_tags() {
     check(run(&["-n", "-r", "echo 1;"]), "1", "", 0);
 }
 
+#[cfg(all(
+    feature = "jit",
+    any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    )
+))]
+#[test]
+fn native_loop_function_reports_the_soft_timeout() {
+    let code = r#"
+        function spin(int $limit, int $value): int {
+            for ($index = 0; $index < $limit; ++$index) {
+                $value = ($value * 1664525 + 1013904223) & 2147483647;
+                if ($value & 8) {
+                    $value ^= $index & 1023;
+                }
+            }
+            return $value;
+        }
+        $spin = 'spin';
+        echo $spin(5000000000, 123);
+    "#;
+    let result = Command::new(BIN)
+        .args([
+            "-n",
+            "-d",
+            "max_execution_time=1",
+            "-d",
+            "hard_timeout=1",
+            "--jit-stats",
+            "-r",
+            code,
+        ])
+        .env("PHPRS_JIT", "1")
+        .env("PHPRS_NATIVE_JIT", "1")
+        .output()
+        .expect("run a timed native loop function");
+    assert_eq!(result.status.code(), Some(255), "{result:?}");
+    let diagnostics = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
+    assert!(diagnostics.contains("Maximum execution time of 1 second exceeded"));
+    assert!(diagnostics.contains("native_func_entries=1 native_funcs_compiled=1"));
+}
+
 #[test]
 fn empty_code_is_valid() {
     check(run(&["-n", "-r", ""]), "", "", 0);

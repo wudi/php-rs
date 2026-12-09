@@ -65,6 +65,9 @@ impl Function {
         builder: &mut FunctionBuilder<'_>,
         slot_count: usize,
     ) -> Option<()> {
+        if let Body::Blocks(graph) = &self.body {
+            return graph.lower_native(builder, slot_count);
+        }
         let mut lower = Lowering::new(builder, slot_count)?;
         match &self.body {
             Body::Straight(path) => lower.return_path(path)?,
@@ -135,7 +138,11 @@ impl<'b, 'f> Lowering<'b, 'f> {
         for &step in &path.steps {
             self.step(step)?;
         }
-        let value = self.word(path.result)?;
+        self.return_word(path.result)
+    }
+
+    fn return_word(&mut self, word: Word) -> Option<()> {
+        let value = self.word(word)?;
         // On success the function uses word zero for the scalar result. Guard
         // exits preserve the slot layout so the interpreter can resume.
         self.builder
@@ -150,7 +157,12 @@ impl<'b, 'f> Lowering<'b, 'f> {
         match word {
             Word::Slot(index) => Some(self.builder.use_var(*self.slots.get(index)?)),
             Word::Literal(value) => Some(self.builder.ins().iconst(types::I64, value)),
-            Word::WidenIntSlot(_) | Word::StringLiteral(_) => None,
+            Word::WidenIntSlot(index) => {
+                let word = self.builder.use_var(*self.slots.get(index)?);
+                let float = self.float_value(word, FloatInput::Integer);
+                Some(self.float_bits(float))
+            }
+            Word::StringLiteral(_) => None,
         }
     }
 
@@ -391,6 +403,7 @@ impl<'b, 'f> Lowering<'b, 'f> {
         exit: &BlockExit,
     ) -> Option<()> {
         let (condition, when_zero, otherwise) = match *exit {
+            BlockExit::Return(word) => return self.return_word(word),
             BlockExit::Jump(target) => {
                 let target = self.target(targets, index, target)?;
                 self.builder.ins().jump(target, &[]);

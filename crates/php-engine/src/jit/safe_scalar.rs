@@ -2822,10 +2822,23 @@ impl Function {
         all(target_arch = "x86_64", target_os = "linux")
     ))]
     pub(super) fn can_lower_native(&self, plan: &FuncPlan) -> bool {
-        matches!(self.body, Body::Straight(_) | Body::Split { .. })
+        let supported_body = match &self.body {
+            Body::Straight(_) | Body::Split { .. } => true,
+            Body::Blocks(graph) => graph.branch_accumulator.is_none(),
+            _ => false,
+        };
+        supported_body
             && self.inlined.is_empty()
             && plan.ret_ty.is_some_and(ValTy::is_scalar)
             && plan.slots.iter().all(|&(_, ty)| ty.is_scalar())
+    }
+
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    pub(super) fn has_back_edge(&self) -> bool {
+        matches!(&self.body, Body::Blocks(graph) if !graph.poll_targets.is_empty())
     }
 
     pub(super) fn deopt_masks(&self, plan: &FuncPlan) -> Vec<(u32, u64)> {
