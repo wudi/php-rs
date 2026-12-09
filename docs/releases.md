@@ -77,7 +77,12 @@ Tags with a prerelease suffix, such as `v0.1.0-exp.3`, publish as prereleases.
 CI checks archive checksums, compares the extracted WASI packages, and tests the
 extracted Wasmtime command and browser API before publishing.
 
-The workflow checks formatting and runs the WASI package tests in every run.
+For pushes and pull requests limited to `docs/`, the workflow checks the changed
+paths and skips builds and tests. GitHub records a skipped WASI job to satisfy
+the required check on `master`. Topic branch pushes compare against the merge
+base with `master` so pending source changes still trigger CI.
+
+For other changes, the workflow checks formatting and runs the WASI package tests.
 The language server job verifies the VSIX on each target platform and uploads
 it on version tag pushes and manual runs with native packages enabled. Pull requests,
 pushes to `master`, version tag pushes, and manual runs with the native
