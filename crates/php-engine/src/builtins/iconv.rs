@@ -1,11 +1,13 @@
 //! ext/iconv.
 //!
-//! The codecs themselves live in `mbstring`: this module only adds iconv's own
-//! semantics on top of them — the `//IGNORE` / `//TRANSLIT` suffixes, the
+//! Most codecs live in `mbstring`. This module implements iconv's fallback
+//! mappings, the `//IGNORE` / `//TRANSLIT` suffixes, the
 //! UCS-4LE intermediate the character functions count in, the RFC 2047 MIME
 //! header functions and `ob_iconv_handler`.
 
-use super::mb_tables::Kind;
+mod codepages;
+
+use super::mb_tables::{Info, Kind};
 use super::mbstring::{self, Enc};
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
@@ -192,6 +194,9 @@ pub(crate) fn lookup_iconv(name: &[u8]) -> Option<Enc> {
     if let Some(e) = mbstring::lookup(name) {
         return Some(e);
     }
+    if let Some(e) = codepages::lookup(name) {
+        return Some(e);
+    }
     let s = std::str::from_utf8(name).ok()?;
     // libiconv's names for encodings mbstring spells differently
     for (alias, real) in [
@@ -200,11 +205,6 @@ pub(crate) fn lookup_iconv(name: &[u8]) -> Option<Enc> {
         ("ISO-IR-149", "EUC-KR"),
         ("UNICODE-1-1-UTF-7", "UTF-7"),
         ("csUnicode11UTF7", "UTF-7"),
-        // shortcut: Windows-1258 differs from Windows-1252 only in the
-        // 0xC0..0xFF range; the iconv tests only use its ASCII subset, so map
-        // the whole thing onto Windows-1252 until a Vietnamese test needs it
-        ("WINDOWS-1258", "WINDOWS-1252"),
-        ("CP1258", "WINDOWS-1252"),
     ] {
         if s.eq_ignore_ascii_case(alias) {
             return mbstring::lookup(real.as_bytes());
@@ -232,12 +232,30 @@ const BAD: u32 = 0xFFFF_FFFF;
 /// Decode `input` in `enc`, splitting an invalid unit into EINVAL (a short
 /// trailing sequence) and EILSEQ (anything else).
 fn decode(enc: Enc, input: &[u8]) -> Vec<Ch> {
+    decode_units(enc, input, false)
+}
+
+fn decode_units(enc: Enc, input: &[u8], ignore: bool) -> Vec<Ch> {
     let units = mbstring::units(enc, input);
+    let page = codepages::for_encoding(enc);
     let mut out: Vec<Ch> = Vec::with_capacity(units.len());
     let n = units.len();
     for (i, u) in units.iter().enumerate() {
         let bad = u.cp == BAD;
         let incomplete = bad && i + 1 == n && short_tail(enc, &input[u.start..]);
+        if let Some(page) = page {
+            if bad && ignore {
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && last.len == 1
+                && let Some(point) = page.compose(last.cp, u.cp)
+            {
+                last.cp = point;
+                last.len += u.len;
+                continue;
+            }
+        }
         out.push(Ch {
             cp: u.cp,
             len: u.len,
@@ -255,6 +273,9 @@ fn short_tail(enc: Enc, tail: &[u8]) -> bool {
     };
     let need = match enc.kind {
         Kind::Utf8 => match first {
+            // The libiconv platform treats an isolated C0/C1 as incomplete.
+            // glibc, selected by the Linux constant table, rejects the lead.
+            0xC0..=0xC1 if !cfg!(target_os = "linux") => 2,
             0xC2..=0xDF => 2,
             0xE0..=0xEF => 3,
             0xF0..=0xF4 => 4,
@@ -281,7 +302,7 @@ pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Ve
     // incomplete sequence at the end is still an error (iconv.c's EINVAL arm)
     let mut pos = 0;
     while pos < input.len() {
-        let chs = decode(fenc, &input[pos..]);
+        let chs = decode_units(fenc, &input[pos..], out.ignore);
         let mut off = 0;
         let mut skipped = false;
         for c in &chs {
@@ -306,6 +327,14 @@ pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Ve
         if !skipped {
             break;
         }
+    }
+    if let Some(page) = codepages::for_encoding(tenc) {
+        let (bytes, errors) = page.encode(&cps, out.translit, out.ignore);
+        return if errors == 0 {
+            (Some(bytes), IErr::Success)
+        } else {
+            (None, IErr::IllegalSeq)
+        };
     }
     // `//IGNORE` also drops characters the target cannot represent
     let cps: Vec<u32> = if out.ignore {
@@ -340,6 +369,25 @@ pub(crate) fn convert_string(input: &[u8], to: &[u8], from: &[u8]) -> (Option<Ve
 /// `-` only when the next byte would read back as Base64 data, so it needs its
 /// own encoder (`utf7_word`). Everything else goes through the shared one.
 fn encode_iconv(enc: Enc, cps: &[u32]) -> (Vec<u8>, usize) {
+    if let Some(page) = codepages::for_encoding(enc) {
+        return page.encode(cps, false, false);
+    }
+    if let Some(repertoire) = repertoire(enc)
+        && let Some(start) = cps
+            .iter()
+            .position(|&cp| lookup_replacement(repertoire.fallback, cp).is_some())
+    {
+        let mut text = Vec::with_capacity(cps.len());
+        text.extend_from_slice(&cps[..start]);
+        for &cp in &cps[start..] {
+            if let Some(replacement) = lookup_replacement(repertoire.fallback, cp) {
+                text.extend_from_slice(replacement);
+            } else {
+                text.push(cp);
+            }
+        }
+        return mbstring::encode_cps_counted(enc, &text, mbstring::Mode::None);
+    }
     match utf7_word(enc, cps) {
         Some(Some(w)) => (w.0, 0),
         Some(None) => (Vec::new(), 1),
@@ -389,9 +437,13 @@ fn transliterate(enc: Enc, cp: u32) -> Option<Vec<u32>> {
     if mbstring::encode_cps_counted(enc, &[cp], mbstring::Mode::None).1 == 0 {
         return Some(vec![cp]);
     }
-    // shortcut: libiconv prefers the target's own repertoire (a Latin-1
-    // target gets 0xB4 for U+2019), but only ASCII//TRANSLIT is exercised;
-    // add per-charset tables when a Latin-1 translit test needs them
+    if let Some(repertoire) = repertoire(enc) {
+        // Some converters apply fallback mappings even without //TRANSLIT.
+        return lookup_replacement(repertoire.transliteration, cp)
+            .unwrap_or_else(|| lookup_replacement(repertoire.fallback, cp))
+            .map(<[u32]>::to_vec);
+    }
+    // Use the portable ASCII repertoire when the target has no data table.
     let ascii = translit_ascii(cp)?;
     // a transliteration the target cannot represent is not usable
     if mbstring::encode_cps_counted(enc, &ascii, mbstring::Mode::None).1 > 0 {
@@ -410,6 +462,31 @@ fn translit_ascii(cp: u32) -> Option<Vec<u32>> {
 }
 
 include!("iconv_translit.rs");
+
+struct Repertoire {
+    fallback: &'static [(u32, &'static [u32])],
+    transliteration: &'static [(u32, Option<&'static [u32]>)],
+}
+
+#[cfg(target_os = "macos")]
+include!("iconv_fallbacks_macos.rs");
+#[cfg(not(target_os = "macos"))]
+const REPERTOIRES: &[(&str, Repertoire)] = &[];
+
+fn repertoire(enc: Enc) -> Option<&'static Repertoire> {
+    REPERTOIRES
+        .iter()
+        .find_map(|(name, mappings)| (*name == enc.name).then_some(mappings))
+}
+
+fn lookup_replacement<T: Copy>(table: &[(u32, T)], cp: u32) -> Option<T> {
+    let (first, _) = table.first()?;
+    if cp < *first {
+        return None;
+    }
+    let index = table.binary_search_by_key(&cp, |&(key, _)| key).ok()?;
+    Some(table[index].1)
+}
 
 // ------------------------------------------------------------ user functions
 
@@ -489,14 +566,27 @@ fn decode_ok(enc: &[u8], input: &[u8]) -> Result<(Enc, Vec<Ch>), IErr> {
 /// Counting real characters is the sane answer; the three tests that pin the
 /// quirk stay red until someone models libiconv's buffer boundaries
 fn strlen_impl(input: &[u8], enc: &[u8]) -> Result<usize, IErr> {
-    Ok(decode_ok(enc, input)?.1.len())
+    let (e, chars) = decode_ok(enc, input)?;
+    Ok(char_count(e, &chars))
+}
+
+fn char_count(enc: Enc, chars: &[Ch]) -> usize {
+    // The character APIs stop when the first conversion produces no output.
+    // A lone base byte can be waiting for a combining mark in glibc.
+    if let [ch] = chars
+        && ch.len == 1
+        && codepages::for_encoding(enc).is_some_and(|page| page.can_defer(ch.cp))
+    {
+        return 0;
+    }
+    chars.len()
 }
 
 /// `_php_iconv_substr`: the slice is re-encoded, so a stateful target gets
 /// its shift sequences back
 fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8>, IErr> {
     let (e, chs) = decode_ok(enc, input)?;
-    let total = chs.len() as i64;
+    let total = char_count(e, &chs) as i64;
     let offset = if offset < 0 {
         (offset + total).max(0)
     } else {
@@ -513,10 +603,21 @@ fn substr_impl(input: &[u8], offset: i64, len: i64, enc: &[u8]) -> Result<Vec<u8
     if len == 0 {
         return Ok(Vec::new());
     }
-    let cps: Vec<u32> = chs[offset as usize..(offset + len) as usize]
-        .iter()
-        .map(|c| c.cp)
-        .collect();
+    let end = (offset + len) as usize;
+    let mut cps: Vec<u32> = chs[offset as usize..end].iter().map(|c| c.cp).collect();
+    if end < chs.len()
+        && let Some(page) = codepages::for_encoding(e)
+    {
+        let next = chs[..end].iter().map(|c| c.len).sum::<usize>();
+        let previous = chs[end - 1];
+        // Substring flushes after filling its output, including a base
+        // byte the converter consumed while emitting the previous unit.
+        if (next + 1 == input.len() || previous.len == 1 && page.can_defer(previous.cp))
+            && let Some(point) = page.deferred_byte(input[next])
+        {
+            cps.push(point);
+        }
+    }
     let (out, ok) = encode_cps(e, &cps, false);
     if !ok {
         return Err(IErr::IllegalSeq);
@@ -532,9 +633,9 @@ fn strpos_impl(
     enc: &[u8],
     reverse: bool,
 ) -> Result<Option<usize>, IErr> {
-    let (_, hc) = decode_ok(enc, haystack)?;
+    let (e, hc) = decode_ok(enc, haystack)?;
     let (_, nc) = decode_ok(enc, needle)?;
-    let hay: Vec<u32> = hc.iter().map(|c| c.cp).collect();
+    let hay: Vec<u32> = hc[..char_count(e, &hc)].iter().map(|c| c.cp).collect();
     let ndl: Vec<u32> = nc.iter().map(|c| c.cp).collect();
     if offset > hay.len() {
         return Err(IErr::OutByBounds);
@@ -727,7 +828,7 @@ const ST_NON_ENCODED: u32 = 12;
 /// a non-ASCII byte is EILSEQ and appends nothing.
 fn mime_append(out: &mut Vec<u8>, enc: Enc, bytes: &[u8]) -> Result<(), IErr> {
     let cps: Vec<u32> = bytes.iter().map(|&b| b as u32).collect();
-    let (o, e) = mbstring::encode_cps_counted(enc, &cps, mbstring::Mode::None);
+    let (o, e) = encode_iconv(enc, &cps);
     if e > 0 || bytes.iter().any(|&b| b >= 0x80) {
         return Err(IErr::IllegalSeq);
     }
@@ -1289,7 +1390,7 @@ fn encode_word(enc: Enc, cps: &[u32]) -> Option<(Vec<u8>, usize)> {
     if let Some(w) = utf7_word(enc, cps) {
         return w;
     }
-    let (b, e) = mbstring::encode_cps_counted(enc, cps, mbstring::Mode::None);
+    let (b, e) = encode_iconv(enc, cps);
     if e > 0 {
         return None;
     }
@@ -1658,6 +1759,12 @@ impl StreamFilter {
 /// bad unit that reaches the end of the buffer is the EINVAL stub libiconv
 /// would leave for the next bucket.
 fn incomplete_tail(enc: Enc, input: &[u8]) -> usize {
+    if let Some(page) = codepages::for_encoding(enc)
+        && let Some(&last) = input.last()
+        && page.deferred_byte(last).is_some()
+    {
+        return 1;
+    }
     let units = mbstring::units(enc, input);
     let Some(last) = units.last() else {
         return 0;
