@@ -470,7 +470,27 @@ impl Vm<'_> {
                 // consecutive pure opcodes without per-op `self.frames[fi]`
                 // indexing or `Option<Box<ArgumentValues>>` indirection.
                 {
-                    let frame = &mut self.frames[fi];
+                    let state = &mut **self;
+                    #[cfg(feature = "jit")]
+                    let jit_enabled = state.jit_enabled;
+                    #[cfg(not(feature = "jit"))]
+                    let jit_enabled = false;
+                    // Leave the dispatch loop when the opcode tail must service events,
+                    // poll a timeout, or consider entering a native loop.
+                    macro_rules! can_take_backedge {
+                        () => {
+                            !jit_enabled
+                                && timeout_countdown > 1
+                                && state.safepoint.get() == 0
+                                && state.exception.is_none()
+                                && !state.exiting
+                                && !state.bailout
+                                && !state.abandoning
+                                && state.delayed_oom.is_none()
+                                && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+                        };
+                    }
+                    let frame = &mut state.frames[fi];
                     let scope_id = frame.scope.as_ref().map(|s| s.id);
                     let this_ref = frame.this.as_ref();
                     let num_args = frame.num_args as usize;
@@ -952,10 +972,14 @@ impl Vm<'_> {
                             }
                             Opcode::Jmp => {
                                 let target = op.jmp as usize;
-                                if target > ip {
-                                    ip = target;
-                                    continue;
+                                if target <= ip {
+                                    if !can_take_backedge!() {
+                                        break;
+                                    }
+                                    timeout_countdown -= 1;
                                 }
+                                ip = target;
+                                continue;
                             }
                             Opcode::JmpZ | Opcode::JmpNz => {
                                 let nz = op.code == Opcode::JmpNz;
@@ -993,13 +1017,17 @@ impl Vm<'_> {
                                         continue;
                                     }
                                     let target = op.jmp as usize;
-                                    if target > ip {
-                                        if let Some(idx) = clear_tmp_str {
-                                            slots[idx] = Zval::Undef;
+                                    if target <= ip {
+                                        if !can_take_backedge!() {
+                                            break;
                                         }
-                                        ip = target;
-                                        continue;
+                                        timeout_countdown -= 1;
                                     }
+                                    if let Some(idx) = clear_tmp_str {
+                                        slots[idx] = Zval::Undef;
+                                    }
+                                    ip = target;
+                                    continue;
                                 }
                             }
                             Opcode::IsIdentical | Opcode::IsNotIdentical => {
