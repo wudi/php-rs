@@ -10,11 +10,12 @@
 use crate::args::Arguments as CallArgs;
 use std::sync::{Arc, LazyLock, Weak};
 
-use super::signatures;
+use super::classes::ObjectHandlers;
+use super::{BuiltinClass, signatures};
 use crate::extension::{
     ClassDefinition, ConstantDefinition, FunctionDefinition, IniDefinition, IniStage,
 };
-use crate::func::BuiltinFn;
+use crate::func::{BuiltinFn, ParamInfo, acc};
 use crate::vm::Vm;
 
 pub type FunctionTable = &'static [(&'static str, BuiltinFn)];
@@ -112,6 +113,9 @@ impl std::fmt::Display for RequestStartError {
 impl std::error::Error for RequestStartError {}
 
 type FallibleRequestStart = fn(&mut Vm) -> Result<(), String>;
+type ClassHandlers = (&'static BuiltinClass, &'static ObjectHandlers);
+/// Returns true when the native handler checks this parameter's type.
+type CustomArgumentCheck = fn(&ParamInfo) -> bool;
 
 /// Immutable metadata and native handlers for one PHP extension.
 ///
@@ -124,6 +128,8 @@ pub struct ExtensionDefinition {
     pub name: &'static str,
     pub function_tables: &'static [FunctionTable],
     rust_functions: &'static [&'static [signatures::Function]],
+    object_handlers: &'static [ClassHandlers],
+    custom_argument_check: Option<CustomArgumentCheck>,
     pub function_definitions: &'static [FunctionDefinition],
     pub constants: &'static [ConstantDefinition],
     pub classes: &'static [ClassDefinition],
@@ -166,6 +172,8 @@ impl ExtensionDefinition {
             module_number_explicit: false,
             function_tables: &[],
             rust_functions: &[],
+            object_handlers: &[],
+            custom_argument_check: None,
             function_definitions: &[],
             constants: &[],
             classes: &[],
@@ -182,7 +190,7 @@ impl ExtensionDefinition {
         }
     }
 
-    const fn builtin(name: &'static str) -> Self {
+    pub(super) const fn builtin(name: &'static str) -> Self {
         let mut definition = Self::new(name);
         definition.builtin = true;
         definition
@@ -193,11 +201,21 @@ impl ExtensionDefinition {
         self
     }
 
-    const fn with_rust_functions(
+    pub(super) const fn with_rust_functions(
         mut self,
         functions: &'static [&'static [signatures::Function]],
     ) -> Self {
         self.rust_functions = functions;
+        self
+    }
+
+    pub(super) const fn with_object_handlers(mut self, handlers: &'static [ClassHandlers]) -> Self {
+        self.object_handlers = handlers;
+        self
+    }
+
+    pub(super) const fn with_custom_argument_check(mut self, check: CustomArgumentCheck) -> Self {
+        self.custom_argument_check = Some(check);
         self
     }
 
@@ -361,7 +379,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
         .with_rust_functions(&[super::gd::FUNCS]),
     #[cfg(feature = "ext-gettext")]
     ExtensionDefinition::builtin("gettext").with_rust_functions(&[super::gettext::FUNCS]),
-    ExtensionDefinition::builtin("gmp").with_rust_functions(&[super::gmp::FUNCS]),
+    super::gmp::EXTENSION,
     ExtensionDefinition::builtin("hash")
         .with_rust_functions(&[super::hash::FUNCS, super::hashext::FUNCS]),
     ExtensionDefinition::builtin("iconv").with_rust_functions(&[super::iconv::FUNCS]),
@@ -626,6 +644,7 @@ pub struct NativeFunction {
     pub handler: BuiltinFn,
     pub declaration: Option<&'static str>,
     signature: Option<fn() -> signatures::Signature>,
+    custom_argument_check: Option<CustomArgumentCheck>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -886,6 +905,7 @@ impl ExtensionRegistry {
                                 handler,
                                 declaration: None,
                                 signature: None,
+                                custom_argument_check: None,
                             },
                         )?;
                     }
@@ -906,6 +926,7 @@ impl ExtensionRegistry {
                             handler: definition.handler,
                             declaration: Some(definition.declaration),
                             signature: None,
+                            custom_argument_check: None,
                         },
                     )?;
                 }
@@ -1258,7 +1279,18 @@ impl ExtensionRegistry {
 
     pub(super) fn materialize_rust_function(&self, name: &[u8]) -> Option<crate::func::FuncRef> {
         let function = self.registered_function(name)?;
-        Some((function.signature?)().materialize(function.name.as_bytes(), function.handler))
+        let mut signature = (function.signature?)();
+        if function
+            .custom_argument_check
+            .is_some_and(|check| signature.params.iter().any(check))
+        {
+            signature.flags |= acc::CUSTOM_ARGUMENT_CHECK;
+        }
+        Some(signature.materialize(function.name.as_bytes(), function.handler))
+    }
+
+    pub(crate) fn custom_argument_check(&self, name: &[u8]) -> Option<CustomArgumentCheck> {
+        self.registered_function(name)?.custom_argument_check
     }
 
     fn registered_function(&self, name: &[u8]) -> Option<&NativeFunction> {
@@ -1731,12 +1763,12 @@ fn builtin_functions() -> Result<&'static [NativeFunction], RegistryError> {
         for module in DEFINITIONS {
             for table in module.rust_functions {
                 for function in *table {
-                    if !DEFINITIONS
+                    let Some(owner) = DEFINITIONS
                         .iter()
-                        .any(|definition| definition.name == function.module)
-                    {
+                        .find(|definition| definition.name == function.module)
+                    else {
                         continue;
-                    }
+                    };
                     add_function(
                         &mut functions,
                         &mut names,
@@ -1746,6 +1778,7 @@ fn builtin_functions() -> Result<&'static [NativeFunction], RegistryError> {
                             handler: function.handler,
                             declaration: None,
                             signature: function.signature,
+                            custom_argument_check: owner.custom_argument_check,
                         },
                     )?;
                 }
@@ -1771,6 +1804,29 @@ fn reference_class_owner(lowercase: &[u8]) -> Option<&'static str> {
                 .collect()
         });
     OWNERS.get(lowercase).copied()
+}
+
+fn class_handlers() -> &'static [ClassHandlers] {
+    static HANDLERS: LazyLock<Vec<ClassHandlers>> = LazyLock::new(|| {
+        let _persistent = crate::mem::pause();
+        DEFINITIONS
+            .iter()
+            .flat_map(|definition| definition.object_handlers.iter().copied())
+            .collect()
+    });
+    &HANDLERS
+}
+
+pub(super) fn class_with_object_handlers(name: &[u8]) -> Option<&'static BuiltinClass> {
+    class_handlers()
+        .iter()
+        .find_map(|&(class, _)| (class.name.as_bytes() == name).then_some(class))
+}
+
+pub(crate) fn registered_object_handlers(class: &BuiltinClass) -> Option<&'static ObjectHandlers> {
+    class_handlers()
+        .iter()
+        .find_map(|&(registered, handlers)| std::ptr::eq(class, registered).then_some(handlers))
 }
 
 #[cfg(test)]

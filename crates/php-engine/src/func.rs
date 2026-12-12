@@ -63,6 +63,8 @@ pub mod acc {
     pub const TENTATIVE_RETURN_TYPE: u32 = 1 << 29;
     /// Bundled string query that can run on exact arguments without a frame.
     pub(crate) const FAST_STRING_QUERY: u32 = 1 << 30;
+    /// The owning extension supplies parameter checks for this builtin.
+    pub(crate) const CUSTOM_ARGUMENT_CHECK: u32 = 1 << 31;
 }
 
 /// A declared attribute (`#[Name(args)]`), arguments as constant exprs.

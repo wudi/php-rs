@@ -218,6 +218,7 @@ const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<C
 pub struct ClassEntry {
     data: ClassEntryData,
     pub(crate) has_internal_property_handlers: bool,
+    pub(crate) object_handlers: Option<&'static crate::builtins::classes::ObjectHandlers>,
     _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
 }
 
@@ -249,11 +250,15 @@ impl ClassEntry {
             }
         };
         let has_internal_property_handlers = data.has_internal_handlers && !uses_token_properties;
+        let object_handlers = data
+            .builtin
+            .and_then(crate::builtins::extensions::registered_object_handlers);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Rc::new(Self {
             data,
             has_internal_property_handlers,
+            object_handlers,
             _allocation: allocation,
         })
     }

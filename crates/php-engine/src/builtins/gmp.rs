@@ -20,6 +20,8 @@ use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+use super::classes::{NumWant, ObjectHandlers};
+use super::extensions::ExtensionDefinition;
 use super::{BuiltinClass, arg};
 
 // ---- digit tables (`mp_dv_tab.c`) ---------------------------------------------------------
@@ -1308,23 +1310,20 @@ pub struct GmpData {
 
 fn is_gmp(o: &ZObj) -> bool {
     // IS_GMP: the exact class, not a subclass
-    o.ce().lcname.as_bytes() == b"gmp"
+    o.ce()
+        .builtin
+        .is_some_and(|builtin| std::ptr::eq(builtin, &GMP))
 }
 
-pub fn gmp_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+fn gmp_create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(GmpData {
         num: BigInt::zero(),
     }))
 }
 
-pub fn gmp_clone(o: &ZObj) -> Option<Extra> {
-    if !is_gmp(o) {
-        return None;
-    }
-    Some(
-        o.native(|d: &mut GmpData| Extra::Native(Box::new(GmpData { num: d.num.clone() })))
-            .unwrap_or(Extra::None),
-    )
+fn gmp_clone(o: &ZObj) -> Extra {
+    o.native(|d: &mut GmpData| Extra::Native(Box::new(GmpData { num: d.num.clone() })))
+        .unwrap_or(Extra::None)
 }
 
 fn gmp_num(o: &ZObj) -> BigInt {
@@ -1446,6 +1445,16 @@ fn parse_into_mpz(vm: &mut Vm, v: &Zval, argno: u32, is_operator: bool) -> Optio
             }
         }
     }
+}
+
+/// The GMP number parser handles declared `GMP|string|int` arguments.
+fn checks_number_argument(param: &crate::func::ParamInfo) -> bool {
+    use crate::types::{TypeClass, mask};
+    param.ty.as_ref().is_some_and(|ty| {
+        ty.mask == (mask::STRING | mask::LONG)
+            && matches!(ty.classes.as_slice(), [TypeClass::Name(class)]
+                if class.as_bytes().eq_ignore_ascii_case(GMP.name.as_bytes()))
+    })
 }
 
 /// One `GMP|string|int` parameter (ZPP argument `i + 1`).
@@ -2324,59 +2333,39 @@ fn gmp_random_range(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 // ---- the GMP object handlers ----------------------------------------------------------------
 
-/// `gmp_cast_object`: STRING/LONG/DOUBLE/_IS_NUMBER/_IS_BOOL; `double` is the
-/// `_IS_DOUBLE` request, `number` the `_IS_NUMBER` one.
-pub fn cast_object(o: &ZObj, want: CastWant) -> Option<Zval> {
-    if !is_gmp(o) {
-        return None;
-    }
-    let n = gmp_num(o);
-    Some(match want {
-        CastWant::String => Zval::Str(strval_str(&n, 10)),
-        CastWant::Long => Zval::Long(mpz_get_si(&n)),
-        CastWant::Double => Zval::Double(mpz_get_d(&n)),
-        CastWant::Number => {
+fn cast_number(o: &ZObj, want: NumWant) -> Zval {
+    match want {
+        NumWant::Long => Zval::Long(mpz_get_si(&gmp_num(o))),
+        NumWant::Double => Zval::Double(mpz_get_d(&gmp_num(o))),
+        NumWant::Number => {
+            let n = gmp_num(o);
             if fits_si(&n) {
                 Zval::Long(mpz_get_si(&n))
             } else {
                 Zval::Double(mpz_get_d(&n))
             }
         }
-        CastWant::Bool => Zval::Bool(!n.is_zero()),
-    })
+        NumWant::Bool => Zval::Bool(!gmp_num(o).is_zero()),
+    }
 }
 
-/// The `_IS_BOOL` half alone (function-pointer safe for `truthy`).
-pub fn cast_bool(o: &ZObj) -> bool {
+fn cast_bool(o: &ZObj) -> bool {
     o.native(|d: &mut GmpData| !d.num.is_zero()).unwrap_or(true)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum CastWant {
-    String,
-    Long,
-    Double,
-    Number,
-    Bool,
+fn cast_string(o: &ZObj) -> ZStr {
+    strval_str(&gmp_num(o), 10)
 }
 
 /// `gmp_get_debug_info`: the object's properties plus "num".
-pub fn debug_info(o: &ZObj, props: ZArray) -> Option<ZArray> {
-    if !is_gmp(o) {
-        return None;
-    }
-    let mut a = props;
-    a.set(Key::from("num"), Zval::Str(strval_str(&gmp_num(o), 10)));
-    Some(a)
+fn debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
+    let mut props = vm.object_std_props(o, true);
+    props.set(Key::from("num"), Zval::Str(cast_string(o)));
+    props
 }
 
 /// `gmp_compare`: ZEND_UNCOMPARABLE (1) + TypeError on a bad operand.
-pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
-    let a_is = matches!(a.deref(), Zval::Obj(o) if is_gmp(&o));
-    let b_is = matches!(b.deref(), Zval::Obj(o) if is_gmp(&o));
-    if !a_is && !b_is {
-        return None;
-    }
+fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     let Some(x) = parse_into_mpz(vm, a, 1, true) else {
         if vm.exception.is_none() {
             vm.type_error(format!(
@@ -2403,7 +2392,7 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
 }
 
 /// `gmp_do_operation` (binop + shift + bitwise helpers).
-pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
+fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
     use crate::opcode::Opcode;
     let handled = matches!(
         code,
@@ -2420,11 +2409,6 @@ pub fn do_operation(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval
             | Opcode::BwXor
     );
     if !handled {
-        return None;
-    }
-    let a_is = matches!(a.deref(), Zval::Obj(o) if is_gmp(&o));
-    let b_is = matches!(b.deref(), Zval::Obj(o) if is_gmp(&o));
-    if !a_is && !b_is {
         return None;
     }
     match code {
@@ -2558,14 +2542,8 @@ fn shift_op(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Opt
 }
 
 /// `gmp_do_operation_ex(ZEND_BW_NOT, ...)`.
-pub fn bw_not(vm: &mut Vm, a: &Zval) -> Option<Zval> {
-    match a.deref() {
-        Zval::Obj(o) if is_gmp(&o) => {
-            let n = gmp_num(&o);
-            Some(new_gmp(vm, -n - 1u32))
-        }
-        _ => None,
-    }
+fn bw_not(vm: &mut Vm, o: &ZObj) -> Zval {
+    new_gmp(vm, -gmp_num(o) - 1u32)
 }
 
 /// `GMP::__serialize`: index 0 is the base-16 value, index 1 the properties.
@@ -2649,24 +2627,26 @@ fn load_props(o: &ZObj, props: &ArrayHandle) {
     }
 }
 
-/// `object_properties_load` (zend_API.c:1744): the deprecation fires per key,
-/// with the raw integer for a numeric key.
+/// `object_properties_load`: dynamic properties use string keys, including
+/// names read from integer keys in the input array.
 fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &ArrayHandle) {
-    let mut items = Vec::new();
-    for (k, v) in props.iter() {
-        let name = match &*k {
-            Key::Int(i) => i.to_string(),
-            Key::Str(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
-        };
-        items.push((k.clone(), v.clone(), name));
-    }
-    for (k, v, name) in items {
+    let items: Vec<_> = props
+        .iter()
+        .map(|(key, value)| {
+            let name = match &*key {
+                Key::Int(i) => ZStr::from(i.to_string()),
+                Key::Str(s) => s.clone(),
+            };
+            (name, value.clone())
+        })
+        .collect();
+    for (name, value) in items {
         if vm.check_dynamic_creation_unser(o, name.as_bytes()) != Some(true) {
             return;
         }
         let mut d = o.dyn_props.borrow_mut();
         let slot = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
-        slot.set(k, v);
+        slot.set(Key::Str(name), value);
     }
 }
 
@@ -2746,7 +2726,7 @@ fn gmp_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `gmp_serialize`: the decimal value then the property array, both through
 /// the caller's var_hash.
-pub fn c_serialize(vm: &mut Vm, o: &ZObj) -> Vec<u8> {
+fn c_serialize(vm: &mut Vm, o: &ZObj) -> Vec<u8> {
     let num = Zval::Str(strval_str(&gmp_num(o), 10));
     let mut props = ZArray::new();
     for (k, v) in crate::builtins::serialize::object_props(o) {
@@ -2759,7 +2739,7 @@ pub fn c_serialize(vm: &mut Vm, o: &ZObj) -> Vec<u8> {
 }
 
 /// `gmp_unserialize`: true on success.
-pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> bool {
+fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> bool {
     use crate::builtins::serialize::SeqUnser;
     let mut u = SeqUnser::new(vm, buf);
     let num = u.value(vm);
@@ -2795,7 +2775,20 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> bool {
     true
 }
 
-pub static GMP: BuiltinClass = BuiltinClass {
+static OBJECT_HANDLERS: ObjectHandlers = ObjectHandlers {
+    cast_number: Some(cast_number),
+    cast_bool: Some(cast_bool),
+    cast_string: Some(cast_string),
+    operation: Some(do_operation),
+    bitwise_not: Some(bw_not),
+    compare: Some(compare),
+    debug_info: Some(debug_info),
+    clone: Some(gmp_clone),
+    serialize: Some(c_serialize),
+    unserialize: Some(c_unserialize),
+};
+
+static GMP: BuiltinClass = BuiltinClass {
     name: "gmp",
     methods: &[
         ("__construct", gmp_construct),
@@ -2810,7 +2803,17 @@ pub static GMP: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-pub static FUNCS: &[crate::builtins::signatures::Function] = &[
+pub(super) const EXTENSION: ExtensionDefinition = {
+    static FUNCTIONS: &[&[super::signatures::Function]] = &[FUNCS];
+    static CLASSES: &[(&BuiltinClass, &ObjectHandlers)] = &[(&GMP, &OBJECT_HANDLERS)];
+
+    ExtensionDefinition::builtin("gmp")
+        .with_rust_functions(FUNCTIONS)
+        .with_object_handlers(CLASSES)
+        .with_custom_argument_check(checks_number_argument)
+};
+
+static FUNCS: &[crate::builtins::signatures::Function] = &[
     php_function!("gmp", gmp_init(
         php_param!(num: (int|string)),
         php_param!(base: int = php_default!(0))

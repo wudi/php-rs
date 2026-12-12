@@ -702,8 +702,7 @@ impl Vm<'_> {
                 self.exception.is_none().then(|| ZStr::from("Array"))
             }
             Input::Object(object) => {
-                // The current special casts (GMP/SimpleXML) are native-only,
-                // with no PHP calls or diagnostics while this pin is held.
+                // Try the native cast before invoking a user-defined __toString.
                 if let Some(result) = crate::builtins::classes::object_cast_string(self, &object) {
                     return result;
                 }
@@ -945,7 +944,6 @@ impl Vm<'_> {
             }
             Opcode::Sl | Opcode::Sr => {
                 let opname = if code == Opcode::Sl { "<<" } else { ">>" };
-                // GMP handles shifts itself (gmp_do_operation)
                 if let Some(v) = crate::builtins::classes::object_do_operation(self, code, a, b) {
                     return v;
                 }
@@ -984,7 +982,6 @@ impl Vm<'_> {
                     };
                     return Str(ZStr::from_buffer(op.apply(x, y)));
                 }
-                // GMP handles & | ^ itself (gmp_do_operation)
                 if let Some(v) = crate::builtins::classes::object_do_operation(self, code, a, b) {
                     return v;
                 }
@@ -1163,7 +1160,6 @@ impl Vm<'_> {
     }
 
     pub fn bw_not(&mut self, a: &Zval) -> Zval {
-        // GMP handles ZEND_BW_NOT itself (gmp_do_operation_ex)
         if let Some(v) = crate::builtins::classes::object_bw_not(self, a) {
             return v;
         }
