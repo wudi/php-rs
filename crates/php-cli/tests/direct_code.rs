@@ -75,41 +75,54 @@ fn native_loop_function_reports_the_soft_timeout() {
         }
         $spin = 'spin';
     "#;
-    let cold = Command::new(BIN)
-        .args([
-            "-n",
-            "--jit-stats",
-            "-r",
-            &format!("{code} echo $spin(3, 123);"),
-        ])
-        .env("PHPRS_JIT", "1")
-        .env("PHPRS_NATIVE_JIT", "1")
+    let jit_command = || {
+        let mut command = Command::new(BIN);
+        // Coverage collection disables the opcode paths this test exercises.
+        command
+            .args([
+                "-n",
+                "-d",
+                "pcov.enabled=0",
+                "-d",
+                "xdebug.mode=off",
+                "--jit-stats",
+            ])
+            .env_remove("PCOV_ENABLED")
+            .env_remove("XDEBUG_MODE")
+            .env("PHPRS_JIT", "1")
+            .env("PHPRS_NATIVE_JIT", "1");
+        command
+    };
+    let cold = jit_command()
+        .args(["-r", &format!("{code} echo $spin(3, 123);")])
         .output()
         .expect("run a short loop function");
     assert!(cold.status.success(), "{cold:?}");
     let diagnostics = String::from_utf8(cold.stderr).unwrap();
-    assert!(diagnostics.contains("func_entries=1"));
-    assert!(diagnostics.contains("native_func_entries=0 native_funcs_compiled=0"));
+    assert!(diagnostics.contains("func_entries=1"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("native_func_entries=0 native_funcs_compiled=0"),
+        "{diagnostics}"
+    );
 
-    let result = Command::new(BIN)
+    let result = jit_command()
         .args([
-            "-n",
             "-d",
             "max_execution_time=1",
             "-d",
             "hard_timeout=1",
-            "--jit-stats",
             "-r",
             &format!("{code} $spin(5000, 123); echo $spin(5000000000, 123);"),
         ])
-        .env("PHPRS_JIT", "1")
-        .env("PHPRS_NATIVE_JIT", "1")
         .output()
         .expect("run a timed native loop function");
     assert_eq!(result.status.code(), Some(255), "{result:?}");
     let diagnostics = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
     assert!(diagnostics.contains("Maximum execution time of 1 second exceeded"));
-    assert!(diagnostics.contains("native_func_entries=1 native_funcs_compiled=1"));
+    assert!(
+        diagnostics.contains("native_func_entries=1 native_funcs_compiled=1"),
+        "{diagnostics}"
+    );
 }
 
 #[test]
