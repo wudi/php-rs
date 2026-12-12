@@ -18,6 +18,27 @@ fn execute(registry: Arc<ExtensionRegistry>, source: &str) -> String {
 }
 
 #[test]
+fn user_class_with_disabled_native_namesake_keeps_standard_handlers() {
+    let registry = Arc::new(ExtensionRegistry::select_builtins(&["standard"]).unwrap());
+    let source = r#"
+        class GMP {
+            public function __construct(public int $value) {}
+            public function __toString(): string { return "user-$this->value"; }
+        }
+        $left = new GMP(2);
+        $right = new GMP(3);
+        echo (string) $left, ':', (int) (bool) $left, ':', $left <=> $right, "\n";
+        echo (clone $left)->value, ':', unserialize(serialize($right))->value, "\n";
+        try { ~$left; } catch (TypeError $error) { echo "bitwise\n"; }
+        try { $left + 1; } catch (TypeError $error) { echo "arithmetic\n"; }
+    "#;
+    assert_eq!(
+        execute(registry, source),
+        "user-2:1:-1\n2:3\nbitwise\narithmetic\n"
+    );
+}
+
+#[test]
 fn startup_templates_follow_registry_identity_when_its_storage_is_reused() {
     let mut registry = Arc::new(ExtensionRegistry::select_builtins(&["json"]).unwrap());
     let query = "echo (int) function_exists('json_encode'), (int) function_exists('array_map');";

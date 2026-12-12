@@ -217,6 +217,7 @@ const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<C
 /// The arena and all live handles keep one shared allocation per class entry.
 pub struct ClassEntry {
     data: ClassEntryData,
+    pub(crate) object_handlers: Option<&'static crate::builtins::classes::ObjectHandlers>,
     _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
 }
 
@@ -236,10 +237,14 @@ impl std::fmt::Debug for ClassEntry {
 
 impl ClassEntry {
     pub(crate) fn shared(data: ClassEntryData) -> Rc<Self> {
+        let object_handlers = data
+            .builtin
+            .and_then(crate::builtins::extensions::registered_object_handlers);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Rc::new(Self {
             data,
+            object_handlers,
             _allocation: allocation,
         })
     }

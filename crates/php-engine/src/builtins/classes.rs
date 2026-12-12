@@ -13,6 +13,45 @@ use crate::vm::Vm;
 use crate::vm::ops::Num;
 use crate::zval::{ZStr, Zval};
 
+type ObjectOperation = fn(&mut Vm, crate::opcode::Opcode, &Zval, &Zval) -> Option<Zval>;
+type ObjectComparison = fn(&mut Vm, &Zval, &Zval) -> Option<i32>;
+type LegacyUnserialize = fn(&mut Vm, &ZObj, &[u8]) -> bool;
+
+/// Optional callbacks supplied by a native class.
+pub(crate) struct ObjectHandlers {
+    pub cast_number: Option<fn(&ZObj, NumWant) -> Zval>,
+    pub cast_bool: Option<fn(&ZObj) -> bool>,
+    pub cast_string: Option<fn(&ZObj) -> ZStr>,
+    pub operation: Option<ObjectOperation>,
+    pub bitwise_not: Option<fn(&mut Vm, &ZObj) -> Zval>,
+    pub compare: Option<ObjectComparison>,
+    pub debug_info: Option<fn(&mut Vm, &ZObj) -> ZArray>,
+    pub clone: Option<fn(&ZObj) -> Extra>,
+    pub serialize: Option<fn(&mut Vm, &ZObj) -> Vec<u8>>,
+    pub unserialize: Option<LegacyUnserialize>,
+}
+
+fn operand_object_handlers(operand: &Zval) -> Option<&'static ObjectHandlers> {
+    match operand {
+        Zval::Obj(object) => object.ce().object_handlers,
+        Zval::Ref(reference) => match &*reference.borrow() {
+            Zval::Obj(object) => object.ce().object_handlers,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn binary_object_handlers(
+    left: &Zval,
+    right: &Zval,
+) -> impl Iterator<Item = &'static ObjectHandlers> {
+    let left = operand_object_handlers(left);
+    let right = operand_object_handlers(right)
+        .filter(|right| !left.is_some_and(|left| std::ptr::eq(left, *right)));
+    left.into_iter().chain(right)
+}
+
 /// All builtin classes with native behavior.
 static REGISTRY: &[&BuiltinClass] = &[
     &super::exceptions::EXCEPTION,
@@ -137,7 +176,6 @@ static REGISTRY: &[&BuiltinClass] = &[
     #[cfg(feature = "ext-zlib")]
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
-    &super::gmp::GMP,
     #[cfg(not(target_os = "wasi"))]
     &super::ffi::FFI,
     #[cfg(not(target_os = "wasi"))]
@@ -347,7 +385,11 @@ fn registry() -> &'static [&'static BuiltinClass] {
 }
 
 pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
-    let found = registry().iter().copied().find(|b| b.name.as_bytes() == lc);
+    let found = registry()
+        .iter()
+        .copied()
+        .find(|b| b.name.as_bytes() == lc)
+        .or_else(|| super::extensions::class_with_object_handlers(lc));
     #[cfg(feature = "ext-intl")]
     let found = found.or_else(|| super::intl::classes::find(lc));
     found
@@ -1175,14 +1217,12 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
     {
         return Some(Zval::Long(n));
     }
-    if lc == b"gmp" {
-        let g = match want {
-            NumWant::Long => super::gmp::CastWant::Long,
-            NumWant::Double => super::gmp::CastWant::Double,
-            NumWant::Number => super::gmp::CastWant::Number,
-            NumWant::Bool => super::gmp::CastWant::Bool,
-        };
-        return super::gmp::cast_object(o, g);
+    if let Some(cast) = o
+        .ce()
+        .object_handlers
+        .and_then(|handlers| handlers.cast_number)
+    {
+        return Some(cast(o, want));
     }
     // bcmath_number_cast_object: _IS_BOOL succeeds, otherwise std tostring
     if lc == b"bcmath\\number" && want == NumWant::Bool {
@@ -1200,8 +1240,12 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
 /// `cast_object(_IS_BOOL)` without a Vm, for `truthy_vm`.
 pub fn object_bool_cast(o: &ZObj) -> bool {
     let lc = o.ce().lcname.as_bytes();
-    if lc == b"gmp" {
-        return super::gmp::cast_bool(o);
+    if let Some(cast) = o
+        .ce()
+        .object_handlers
+        .and_then(|handlers| handlers.cast_bool)
+    {
+        return cast(o);
     }
     if lc == b"bcmath\\number" {
         return super::bcmath::number_cast_bool(o);
@@ -1223,12 +1267,10 @@ pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
             _ => None,
         };
     }
-    // gmp has no do_operation_number path: only the full operator hook
     None
 }
 
-/// GMP and BcMath\Number participate in the arithmetic/bitwise operators
-/// through their own `do_operation` handlers.
+/// Give native objects a chance to implement the binary operator.
 pub fn object_do_operation(
     vm: &mut Vm,
     code: crate::opcode::Opcode,
@@ -1239,8 +1281,11 @@ pub fn object_do_operation(
     if let Some(v) = super::ffi::operation(vm, code, a, b) {
         return Some(v);
     }
-    if let Some(v) = super::gmp::do_operation(vm, code, a, b) {
-        return Some(v);
+    for operation in binary_object_handlers(a, b).filter_map(|handlers| handlers.operation) {
+        let value = operation(vm, code, a, b);
+        if value.is_some() || vm.exception.is_some() {
+            return value;
+        }
     }
     if vm.exception.is_some() {
         return None;
@@ -1248,9 +1293,13 @@ pub fn object_do_operation(
     super::bcmath::do_operation(vm, code, a, b)
 }
 
-/// `ZEND_BW_NOT` for GMP (the operand is always the GMP object).
+/// Give a native object a chance to implement the bitwise complement.
 pub fn object_bw_not(vm: &mut Vm, a: &Zval) -> Option<Zval> {
-    super::gmp::bw_not(vm, a)
+    let operation = operand_object_handlers(a)?.bitwise_not?;
+    let Zval::Obj(object) = a.deref() else {
+        return None;
+    };
+    Some(operation(vm, &object))
 }
 
 /// `zend_closure_compare`: two fake closures are equal when they wrap the same
@@ -1318,8 +1367,11 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     if let Some(result) = super::parallel::compare(a, b) {
         return Some(result);
     }
-    if let Some(r) = super::gmp::compare(vm, a, b) {
-        return Some(r);
+    for compare in binary_object_handlers(a, b).filter_map(|handlers| handlers.compare) {
+        let result = compare(vm, a, b);
+        if result.is_some() || vm.exception.is_some() {
+            return result;
+        }
     }
     if vm.exception.is_some() {
         return None;
@@ -1396,22 +1448,19 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
 
 /// `ce->serialize` for a native class (the C serialization format).
 pub fn c_serialize(vm: &mut Vm, o: &ZObj) -> Option<Vec<u8>> {
-    if o.ce().lcname.as_bytes() == b"gmp" {
-        return Some(super::gmp::c_serialize(vm, o));
-    }
-    None
+    let serialize = o.ce().object_handlers?.serialize?;
+    Some(serialize(vm, o))
 }
 
 pub fn has_c_serialize(ce: &ClassEntry) -> bool {
-    ce.lcname.as_bytes() == b"gmp"
+    ce.object_handlers
+        .is_some_and(|handlers| handlers.serialize.is_some())
 }
 
 /// `ce->unserialize`: false on failure (the exception is already set).
 pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
-    if o.ce().lcname.as_bytes() == b"gmp" {
-        return Some(super::gmp::c_unserialize(vm, o, buf));
-    }
-    None
+    let unserialize = o.ce().object_handlers?.unserialize?;
+    Some(unserialize(vm, o, buf))
 }
 
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
@@ -1435,14 +1484,8 @@ pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
         return super::simplexml::properties::cast_string(_vm, _o)
             .map(|b| Some(ZStr::from_slice(&b)));
     }
-    // gmp_cast_object(IS_STRING): the decimal value
-    if _o.ce().lcname.as_bytes() == b"gmp" {
-        return super::gmp::cast_object(_o, super::gmp::CastWant::String).map(|v| match v {
-            Zval::Str(s) => Some(s),
-            _ => None,
-        });
-    }
-    None
+    let cast = _o.ce().object_handlers?.cast_string?;
+    Some(Some(cast(_o)))
 }
 
 pub fn has_string_cast(o: &ZObj) -> bool {
@@ -1451,7 +1494,11 @@ pub fn has_string_cast(o: &ZObj) -> bool {
         return true;
     }
     let lc = o.ce().lcname.as_bytes();
-    lc == b"gmp" || lc == b"simplexmlelement" || lc == b"simplexmliterator"
+    o.ce()
+        .object_handlers
+        .is_some_and(|handlers| handlers.cast_string.is_some())
+        || lc == b"simplexmlelement"
+        || lc == b"simplexmliterator"
 }
 
 pub fn object_properties_hook(
@@ -1518,10 +1565,13 @@ pub fn object_properties_hook(
     if o.ce().lcname.as_bytes() == b"weakreference" && for_debug {
         return Some(super::classobj::debug_props_weakref(o));
     }
-    if o.ce().lcname.as_bytes() == b"gmp" && for_debug {
-        // gmp_get_debug_info: zend_std_get_properties plus "num"
-        let props = vm.object_std_props(o, true);
-        return super::gmp::debug_info(o, props);
+    if for_debug
+        && let Some(debug_info) = o
+            .ce()
+            .object_handlers
+            .and_then(|handlers| handlers.debug_info)
+    {
+        return Some(debug_info(vm, o));
     }
     if let Some(a) = super::pdo::object_properties(vm, o, for_debug) {
         return Some(a);
@@ -2110,8 +2160,8 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::classobj::clone_data(o) {
         return Some(e);
     }
-    if let Some(e) = super::gmp::gmp_clone(o) {
-        return Some(e);
+    if let Some(clone) = o.ce().object_handlers.and_then(|handlers| handlers.clone) {
+        return Some(clone(o));
     }
     if let Some(e) = super::uri::clone_data(o) {
         return Some(e);

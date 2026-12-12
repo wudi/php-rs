@@ -5175,6 +5175,11 @@ impl Vm<'_> {
                 }
             }
         }
+        let custom_argument_check = if func.flags & acc::CUSTOM_ARGUMENT_CHECK != 0 {
+            self.extensions.custom_argument_check(func.name.as_bytes())
+        } else {
+            None
+        };
         // coercion
         for i in 0..n {
             let p = if i < nparams {
@@ -5187,7 +5192,7 @@ impl Vm<'_> {
             // by-ref args are still type-checked (ZPP derefs them), but the
             // coerced value must not replace the referenced slot
             let by_ref = p.by_ref;
-            if own_zpp {
+            if own_zpp || custom_argument_check.is_some_and(|check| check(p)) {
                 continue;
             }
             // ZPP's NUL check runs after the coercion, before the native body

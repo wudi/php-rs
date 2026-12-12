@@ -804,7 +804,6 @@ fn zpp_arg_override_slow(
         {
             mask::MIXED
         }
-        n if gmp_mpz_arg(name, n) => return Some(TypeDecl::simple(mask::MIXED)),
         // `mysqli_fetch_object` parses "O|Ch": `C` runs `try_convert_to_string`,
         // so an object reaches the handler and raises the conversion Error
         // instead of the registered `string` TypeError
@@ -894,37 +893,6 @@ pub(crate) fn redis_zpp_arity(
     (scope.lcname.as_bytes() == b"rediscluster"
         && vm.extension_registry().class_owner(scope.lcname.as_bytes()) == Some("redis"))
     .then_some(arity)
-}
-
-/// ext/gmp's `GMP_Z_PARAM_INTO_MPZ_PTR` parses `GMP|string|int` itself
-/// (gmp.c:163), including the null-to-int deprecation it produces.
-fn gmp_mpz_arg(name: &[u8], argno: usize) -> bool {
-    let (lo, hi) = match name {
-        b"gmp_add" | b"gmp_sub" | b"gmp_mul" | b"gmp_div_qr" | b"gmp_div_q" | b"gmp_div_r"
-        | b"gmp_div" | b"gmp_mod" | b"gmp_divexact" | b"gmp_gcd" | b"gmp_gcdext" | b"gmp_lcm"
-        | b"gmp_invert" | b"gmp_jacobi" | b"gmp_legendre" | b"gmp_kronecker" | b"gmp_cmp"
-        | b"gmp_and" | b"gmp_or" | b"gmp_xor" | b"gmp_hamdist" | b"gmp_random_range" => (1, 2),
-        b"gmp_powm" => (1, 3),
-        b"gmp_neg"
-        | b"gmp_abs"
-        | b"gmp_fact"
-        | b"gmp_sqrt"
-        | b"gmp_sqrtrem"
-        | b"gmp_perfect_square"
-        | b"gmp_perfect_power"
-        | b"gmp_sign"
-        | b"gmp_random_seed"
-        | b"gmp_com"
-        | b"gmp_popcount"
-        | b"gmp_nextprime" => (1, 1),
-        b"gmp_root" | b"gmp_rootrem" | b"gmp_pow" | b"gmp_testbit" | b"gmp_scan0"
-        | b"gmp_scan1" | b"gmp_binomial" => (1, 1),
-        b"gmp_import" | b"gmp_export" => (1, 1),
-        b"gmp_intval" => (1, 1),
-        b"gmp_strval" | b"gmp_prob_prime" => (1, 1),
-        _ => return false,
-    };
-    (lo..=hi).contains(&argno)
 }
 
 /// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
