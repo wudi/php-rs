@@ -33,5 +33,7 @@ set_token_id($derived, 20);
 var_dump($ref, token_properties($token), token_properties($derived), $derived->missing, $derived->observed);
 $ref = 21;
 var_dump(token_properties($derived));
+$derived->text = 'rewritten';
+token_properties($derived);
 unset($derived->text);
-var_dump(isset($derived->text), $derived->text);
+var_dump(isset($derived->text), token_properties($derived));
