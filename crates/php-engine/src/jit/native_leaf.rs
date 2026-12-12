@@ -114,19 +114,30 @@ impl NativeLeaf {
     }
 
     /// Returns the number of published functions and shared code batches.
-    pub(super) fn record_completion(self: &Arc<Self>, code: &Function) -> (u64, u64) {
+    pub(super) fn record_completion(
+        self: &Arc<Self>,
+        code: &Function,
+        polled_back_edge: bool,
+    ) -> (u64, u64) {
         let limit = if self.batch.is_some() {
             BATCH_DEADLINE
         } else {
             NATIVE_LEAF_THRESHOLD
         };
-        let previous = self
+        // A completed back-edge poll already accounts for thousands of
+        // iterations in this call. It can advance directly to promotion.
+        let credit = if polled_back_edge { limit } else { 1 };
+        let Ok(previous) = self
             .completed
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < limit).then_some(n + 1)
-            });
-        let first = previous == Ok(NATIVE_LEAF_THRESHOLD - 1);
-        if first || previous == Ok(BATCH_DEADLINE - 1) {
+                (n < limit).then_some((n + credit).min(limit))
+            })
+        else {
+            return (0, 0);
+        };
+        let completed = (previous + credit).min(limit);
+        let first = previous < NATIVE_LEAF_THRESHOLD && completed >= NATIVE_LEAF_THRESHOLD;
+        if first || completed == BATCH_DEADLINE {
             return self.promote(code, first);
         }
         (0, 0)

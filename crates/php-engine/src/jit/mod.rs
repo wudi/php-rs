@@ -683,25 +683,14 @@ impl JitRuntime {
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
-                    self.record_function_compile(&shared);
+                    self.stats.funcs_compiled += 1;
                 }
                 return Some(bind_shared_func(shared, plan));
             }
         }
         let compiled = compile_scalar_function(oa, plan, None)?;
-        self.record_function_compile(&compiled);
-        Some(bind_shared_func(compiled, plan))
-    }
-
-    fn record_function_compile(&mut self, _compiled: &SharedFuncCode) {
         self.stats.funcs_compiled += 1;
-        #[cfg(any(
-            all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-            all(target_arch = "x86_64", target_os = "linux")
-        ))]
-        if matches!(_compiled.entry, SharedFunctionEntry::Native(_)) {
-            self.stats.native_funcs_compiled += 1;
-        }
+        Some(bind_shared_func(compiled, plan))
     }
 
     /// Compile a checked loop region or bind a shared plan to the current request.
@@ -792,6 +781,11 @@ struct SharedFuncCode {
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    native_back_edges: bool,
 }
 
 #[derive(Clone)]
@@ -802,11 +796,6 @@ enum SharedFunctionEntry {
         all(target_arch = "x86_64", target_os = "linux")
     ))]
     Tiered(Arc<native_leaf::NativeLeaf>),
-    #[cfg(any(
-        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-        all(target_arch = "x86_64", target_os = "linux")
-    ))]
-    Native(crate::jit_native::NativeCode),
 }
 
 impl SharedFunctionEntry {
@@ -818,11 +807,6 @@ impl SharedFunctionEntry {
                 all(target_arch = "x86_64", target_os = "linux")
             ))]
             Self::Tiered(leaf) => leaf.bind(),
-            #[cfg(any(
-                all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-                all(target_arch = "x86_64", target_os = "linux")
-            ))]
-            Self::Native(code) => FunctionEntry::Native(code),
         }
     }
 }
@@ -835,25 +819,23 @@ fn compile_scalar_function(
     let code = safe_scalar::Function::compile(oa, plan)?;
     let deopt_valid_masks = code.deopt_masks(plan);
     let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
+    #[cfg(any(
+        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+        all(target_arch = "x86_64", target_os = "linux")
+    ))]
+    let native_back_edges = code.has_back_edge();
     let entry = match code {
         #[cfg(any(
             all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
             all(target_arch = "x86_64", target_os = "linux")
         ))]
         code if native_enabled() && code.can_lower_native(plan) => {
-            if code.has_back_edge() {
-                crate::jit_native::NativeCode::compile_function(&code, plan.slots.len())
-                    .map(SharedFunctionEntry::Native)
-                    .unwrap_or_else(|| SharedFunctionEntry::Checked(Arc::new(code)))
-            } else {
-                SharedFunctionEntry::Tiered(Arc::new(native_leaf::NativeLeaf::new(
-                    code,
-                    plan.slots.len(),
-                    _generation.map(|generation| {
-                        generation.native_batch.get_or_init(Arc::default).clone()
-                    }),
-                )))
-            }
+            SharedFunctionEntry::Tiered(Arc::new(native_leaf::NativeLeaf::new(
+                code,
+                plan.slots.len(),
+                _generation
+                    .map(|generation| generation.native_batch.get_or_init(Arc::default).clone()),
+            )))
         }
         code => SharedFunctionEntry::Checked(Arc::new(code)),
     };
@@ -862,6 +844,11 @@ fn compile_scalar_function(
         is_recursive: !plan.self_calls.is_empty(),
         deopt_valid_masks,
         uses_string_owners,
+        #[cfg(any(
+            all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+            all(target_arch = "x86_64", target_os = "linux")
+        ))]
+        native_back_edges,
     })
 }
 
@@ -915,13 +902,11 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Rc<Comp
         inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         uses_string_owners: shared.uses_string_owners,
-        // Only functions with back edges are published directly. Tiered
-        // functions have no poll sites, even after promotion.
         #[cfg(any(
             all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
             all(target_arch = "x86_64", target_os = "linux")
         ))]
-        native_back_edges: matches!(shared.entry, SharedFunctionEntry::Native(_)),
+        native_back_edges: shared.native_back_edges,
         entry: shared.entry.bind(),
     })
 }

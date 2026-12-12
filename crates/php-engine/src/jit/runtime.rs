@@ -817,7 +817,9 @@ impl Vm<'_> {
         let mut ctx = JitCtx::new(this_word, MAX_CHECKED_REC_DEPTH);
         ctx.class_ids = cf.class_ids;
         let poll = self.timer.jit_poll_scope();
+        let polled = std::cell::Cell::new(false);
         let raw_ret = match code.execute(&mut buf, &mut ctx, || {
+            polled.set(true);
             super::helpers::phprs_jit_interrupt_requested() != 0
         }) {
             Ok(value) => value,
@@ -875,7 +877,8 @@ impl Vm<'_> {
                     && !self.bailout
                     && let Some(rt) = self.jit_runtime.as_deref_mut()
                 {
-                    let (compiled, batches) = leaf.record_completion(code);
+                    let (compiled, batches) =
+                        leaf.record_completion(code, cf.native_back_edges && polled.get());
                     rt.stats.native_funcs_compiled += compiled;
                     rt.stats.native_func_batches += batches;
                 }

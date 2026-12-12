@@ -728,12 +728,12 @@ mod tests {
         };
         let weak = Arc::downgrade(&checked);
         for _ in 1..BATCH_DEADLINE {
-            assert_eq!(leaf.record_completion(&checked), (0, 0));
+            assert_eq!(leaf.record_completion(&checked, false), (0, 0));
         }
         assert!(leaf.native().is_none());
         let compiled = std::thread::scope(|scope| {
             let workers = std::array::from_fn::<_, 4, _>(|_| {
-                scope.spawn(|| leaf.record_completion(&checked))
+                scope.spawn(|| leaf.record_completion(&checked, false))
             });
             workers
                 .into_iter()
@@ -782,9 +782,9 @@ mod tests {
                 panic!("new leaf must start checked");
             };
             for _ in 1..NATIVE_LEAF_THRESHOLD {
-                assert_eq!(leaf.record_completion(&checked), (0, 0));
+                assert_eq!(leaf.record_completion(&checked, false), (0, 0));
             }
-            let promotions = leaf.record_completion(&checked);
+            let promotions = leaf.record_completion(&checked, false);
             if index + 1 == BATCH_SIZE {
                 assert_eq!(promotions, ((BATCH_SIZE - 1) as u64, 1));
             } else {

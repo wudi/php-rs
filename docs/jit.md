@@ -102,18 +102,17 @@ Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
 During migration, unsupported graphs use the checked path where it applies.
 Closed-form integer batches keep their existing execution strategy.
 
-Eligible functions with back edges can compile to machine code on the first
-call. Eligible loop-free functions start as checked code. After 256 successful
-checked calls, a shared entry joins its cache generation's pending group. A worker
-compiles the group when it reaches eight functions or one of its members
-completes another 32 successful checked calls. The entries share the code
-pages and those pages remain live until the last entry is released.
-`native_funcs_compiled` counts functions published immediately or after
-promotion. `native_func_batches` counts groups published together. After
-publication, existing calls can finish
-with the checked plan, which is released as workers switch to the native entry.
+Eligible functions start as checked code. After 256 successful checked calls,
+a shared entry joins its cache generation's pending group. A worker compiles
+the group when it reaches eight functions or one of its members completes
+another 32 successful checked calls. A function that reaches a back-edge poll
+in a successful call can trigger compilation immediately after that call.
+Grouped entries share code pages until the last entry is released.
+`native_funcs_compiled` counts published functions. `native_func_batches` counts
+groups published together. After publication, existing calls can finish with
+the checked plan, which is released as workers switch to the native entry.
 Reload starts with a fresh cache generation. A fork child can execute inherited
-code. Its newly bound loop-free entries promote individually at 256 calls.
+code. Its newly bound entries promote individually.
 
 1. Extend the shared lowering to more hot scalar functions and the scalar
    operations accelerated by the ARM64 dispatcher. Keep one interpreter

@@ -74,8 +74,23 @@ fn native_loop_function_reports_the_soft_timeout() {
             return $value;
         }
         $spin = 'spin';
-        echo $spin(5000000000, 123);
     "#;
+    let cold = Command::new(BIN)
+        .args([
+            "-n",
+            "--jit-stats",
+            "-r",
+            &format!("{code} echo $spin(3, 123);"),
+        ])
+        .env("PHPRS_JIT", "1")
+        .env("PHPRS_NATIVE_JIT", "1")
+        .output()
+        .expect("run a short loop function");
+    assert!(cold.status.success(), "{cold:?}");
+    let diagnostics = String::from_utf8(cold.stderr).unwrap();
+    assert!(diagnostics.contains("func_entries=1"));
+    assert!(diagnostics.contains("native_func_entries=0 native_funcs_compiled=0"));
+
     let result = Command::new(BIN)
         .args([
             "-n",
@@ -85,7 +100,7 @@ fn native_loop_function_reports_the_soft_timeout() {
             "hard_timeout=1",
             "--jit-stats",
             "-r",
-            code,
+            &format!("{code} $spin(5000, 123); echo $spin(5000000000, 123);"),
         ])
         .env("PHPRS_JIT", "1")
         .env("PHPRS_NATIVE_JIT", "1")

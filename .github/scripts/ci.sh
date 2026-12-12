@@ -14,7 +14,7 @@ case "${1:-}" in
         shift
         cargo "${cargo_config[@]}" build --release --locked -p php-cli "$@"
         cargo "${cargo_config[@]}" test --release --locked -p php-lexer -p php-parser
-        cargo "${cargo_config[@]}" test --release --locked -p php-cli --test server "$@"
+        cargo "${cargo_config[@]}" test --release --locked -p php-cli --test direct_code --test server "$@"
         binaries="${CARGO_TARGET_DIR:-target}/release"
         "$binaries/php-rs" -v
         "$binaries/php-fpm" -v
