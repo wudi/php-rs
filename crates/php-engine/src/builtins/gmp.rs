@@ -2627,8 +2627,8 @@ fn load_props(o: &ZObj, props: &ArrayHandle) {
     }
 }
 
-/// `object_properties_load`: dynamic properties use string keys, including
-/// names read from integer keys in the input array.
+/// `object_properties_load` preserves integer keys and uses their decimal
+/// spelling in dynamic-property diagnostics.
 fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &ArrayHandle) {
     let items: Vec<_> = props
         .iter()
@@ -2637,16 +2637,16 @@ fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &ArrayHandle) {
                 Key::Int(i) => ZStr::from(i.to_string()),
                 Key::Str(s) => s.clone(),
             };
-            (name, value.clone())
+            (key.clone(), name, value.clone())
         })
         .collect();
-    for (name, value) in items {
+    for (key, name, value) in items {
         if vm.check_dynamic_creation_unser(o, name.as_bytes()) != Some(true) {
             return;
         }
         let mut d = o.dyn_props.borrow_mut();
         let slot = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
-        slot.set(Key::Str(name), value);
+        slot.set(key, value);
     }
 }
 
