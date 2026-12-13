@@ -8,11 +8,28 @@ The framework runner checks each workload's result against the reference:
 ```sh
 python3 -I tests/bench/frameworks.py -r 5
 python3 -I tests/bench/frameworks.py --no-jit-only
+python3 -I tests/bench/frameworks.py --interpreter-only -r 9 --trials trials.json
+python3 -I tests/bench/run.py --interpreter-only -r 9
 PHPRS_CORPORA=/path/to/corpora python3 -I tests/bench/frameworks.py
 ```
 
+Use `--interpreter-only` for an interpreter comparison. It requires every
+selected corpus, runs fresh CLI processes with `-n`, disables OPcache and
+PCRE JIT on both sides and probes the effective INI settings before timing.
+It passes `--no-jit` to php-rs and sets `PHPRS_JIT`, `PHPRS_NATIVE_JIT` and
+`PHP_RS_TIER2` to zero. This also disables algebraic integer loop batching
+in current php-rs builds. Older executables supplied with `--baseline`
+can still batch those loops. Keep that in mind when comparing revisions.
+The interpreter executes ordinary bytecode handlers, including specialized
+handlers for adjacent instructions. CLI runs do not use the server's
+cross-request source or compilation caches.
+The microbenchmark runner uses the same settings, alternates process
+order and reports medians after one discarded warmup. Its timing scripts
+isolate individual operations. Use the framework checksums and differential
+tests to verify program behavior.
+
 Optional third-party workloads use corpora under `target/lsp-corpora` or
-`PHPRS_CORPORA`. Missing corpora are skipped. Use `tests/bench/run.py` for
+`PHPRS_CORPORA`. The default mode skips missing corpora. Use `tests/bench/run.py` for
 opcode microbenchmarks. The `property`, `trivial`, `alternating` and
 `function` modes of `tests/bench/method_call.php` exercise dispatch controls.
 
@@ -1009,3 +1026,95 @@ median throughput was 10,195 and 10,213 requests/s. Median summed RSS
 was 39,120 and 33,768 KiB. The throughput difference was too small to
 establish a speedup. These measurements include the local FastCGI
 client and describe only the catalog fixture.
+
+## Interpreter dispatch with accelerators disabled
+
+Use the pinned PHP 8.5.14-dev CLI and a release build of php-rs. The
+following comparison used ARM64 macOS and the default workload sizes.
+Each process ran one measured loop. After one discarded warmup per binary,
+the runner alternated order for nine trials. All checksums matched PHP.
+
+```sh
+python3 -I tests/bench/frameworks.py --interpreter-only -r 9 \
+  --baseline /path/to/php-rs-001b55ea --trials trials.json
+```
+
+The table shows median script timings in milliseconds. The main frame now
+uses the same interpreter loop as user functions when JIT is off. Numeric
+branches can consume the comparison directly. Array iteration, temporary
+length queries and plain property writes stay in that loop when they can
+complete without a conversion, diagnostic or destructor.
+
+| Workload | PHP | php-rs at `001b55ea` | php-rs after |
+|---|---:|---:|---:|
+| CommonMark | 33.64 | 177.56 | 174.41 |
+| Doctrine DBAL SQLite | 15.20 | 31.55 | 30.93 |
+| Laravel Collections | 8.30 | 45.71 | 44.18 |
+| PHP Parser | 25.69 | 151.89 | 144.87 |
+| Symfony ExpressionLanguage and String | 13.24 | 53.61 | 52.64 |
+| Symfony Routing and HTTP | 9.09 | 41.61 | 40.75 |
+| Symfony YAML | 71.30 | 353.30 | 343.24 |
+| Twig | 20.28 | 120.25 | 119.21 |
+| WordPress HTML and hooks | 19.75 | 131.17 | 116.21 |
+
+Across nine workloads the geometric mean of the median elapsed time
+ratios was 0.9654 to the saved build and 4.610 to PHP. Using the entire
+child process wall time, including startup and file loading, the ratios
+were 0.9741 and 2.016 respectively. The geometric mean peak RSS ratio to
+PHP was 1.352. No framework ran faster than PHP.
+
+Separate measurements rotated three executables for nine trials after
+warmup. Median nanoseconds per iteration for `prop_write.php` went from
+28.06 to 12.27, `array_access.php` from 45.03 to 23.51 and
+`foreach_loop.php` from 26.41 to 15.04. With integer batching disabled,
+`empty_loop.php` went from 0.08 to 5.46 and `arith_loop.php` from 0.22
+to 15.09. PHP took 1.88 and 2.58 respectively. The previous two loop
+timings included the algebraic shortcut even with `--no-jit`.
+
+With `--warm` and the same nine-trial protocol, the second loop took
+3.22% less time than the saved build and 5.025 times as long as PHP by
+geometric mean. All checksums matched. The separate 19-case
+`run.py --interpreter-only -r 9` comparison measured 6.044 times PHP's
+time. Static property writes took 95.32 ns against 3.52 ns in PHP.
+Creating and collecting pairs of cyclic objects took 1,229.60 ns per
+pair against 62.57 ns.
+
+Separate four-second samples of the plain interpreter put `run_ops_fast`
+at the top of 1,323 of 3,311 main-thread stacks for WordPress, 940 of
+3,331 for PHP Parser and 954 of 3,336 for Symfony YAML. The loop includes
+inlined handlers, so these counts do not isolate the cost of dispatch.
+The three profiles used 7,000, 100 and 7,000 iterations respectively.
+
+### Static properties and frame storage
+
+The next build reuses a resolved static property offset at literal access
+sites. Each hit checks the active class and visibility scope and reads the
+current request's cell. Reference writes, type conversions, trait diagnostics
+and overwrites that could run a destructor still use the general handler.
+The compiler also drops slots for discarded results that no longer occur
+in any operand. Only generators need the temporary definition index used
+during forced close.
+
+For a storage check, compare the `slots=` lines from `--opcodes` on all nine
+framework scripts and the WordPress `wp-includes` files `formatting.php`,
+`functions.php`, `plugin.php`, `blocks.php`, `post.php` and `class-wp-hook.php`.
+Of 623 op arrays, 241 shrank and none grew. Total slots fell from 10,792 to
+10,055. This counts each declaration once, regardless of invocation count.
+
+Using the previous interpreter build as the baseline, with batching off in
+both builds, the nine-trial comparison measured the following medians in
+nanoseconds per iteration.
+
+| Workload | PHP | Before | After |
+|---|---:|---:|---:|
+| Static property write | 3.52 | 95.19 | 12.49 |
+| Function with a local write | 15.29 | 60.60 | 59.65 |
+| Two-argument function | 12.30 | 54.31 | 54.52 |
+
+All framework checksums matched. The geometric mean change in script time
+was −0.20% for the first loop and −0.02% for the warm loop. These small
+differences do not establish a framework speedup. The new build took 4.630
+times PHP's time in the first loop and 5.012 times in the warm loop. The
+first-loop process wall time ratio was 2.013 and the peak RSS ratio was
+1.344. The 19 microbenchmarks took 5.432 times PHP's time by geometric
+mean. PHP remained faster on every workload.

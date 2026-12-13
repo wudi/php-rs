@@ -203,12 +203,30 @@ pub(crate) fn scalar_case_matches(a: &Zval, b: &Zval, strict: bool) -> Option<bo
     })
 }
 
+/// Only borrow inputs that do not have to be consumed by the comparison.
+#[inline(always)]
+fn local_or_literal_int(slots: &[Zval], literals: &[Zval], operand: Operand) -> Option<i64> {
+    let value = match operand {
+        Operand::Cv(i) => &slots[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        _ => return None,
+    };
+    match value {
+        Zval::Long(n) => Some(*n),
+        _ => None,
+    }
+}
+
 /// Validate both inputs before retiring any temporary. References and
 /// user conversions need the ordinary read and assignment handlers.
-#[inline]
+#[inline(always)]
 fn try_numeric(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
-    let Some((code, dst)) = op.numeric_target() else {
-        return false;
+    let (code, dst) = match (op.code, op.result) {
+        (Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor, Operand::Tmp(dst)) => (op.code, dst),
+        _ => match op.numeric_target() {
+            Some(target) => target,
+            None => return false,
+        },
     };
     let read = |operand| match operand {
         Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
@@ -221,7 +239,18 @@ fn try_numeric(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
     if !slot_is_safe_overwrite(&slots[dst as usize]) {
         return false;
     }
-    let Some(value) = super::ops::plain_numeric_result(code, a, b) else {
+    let value = if matches!(code, Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor) {
+        let (Zval::Long(x), Zval::Long(y)) = (a, b) else {
+            return false;
+        };
+        Zval::Long(match code {
+            Opcode::BwAnd => x & y,
+            Opcode::BwOr => x | y,
+            _ => x ^ y,
+        })
+    } else if let Some(value) = super::ops::plain_numeric_result(code, a, b) {
+        value
+    } else {
         return false;
     };
     for operand in [op.op1, op.op2] {
@@ -253,6 +282,35 @@ fn write_slot_fast(slot: &mut Zval, val: Zval) {
     } else {
         *slot = val;
     }
+}
+
+/// Look up a previously resolved literal property. Late static binding and
+/// closure rebinding can change the receiver and visibility independently.
+#[inline]
+fn cached_static_property(
+    frame: &super::Frame,
+    op: &Op,
+) -> Option<(Rc<std::cell::RefCell<Zval>>, u32)> {
+    let cache = &frame.oa.as_ref()?.property_cache;
+    let scope = frame.scope.as_deref();
+    let scope_id = scope.map(|s| s.id);
+    let cell = |class: &crate::class::ClassEntry, index: usize, mask: u32| {
+        if !class.statics_ready.get() {
+            return None;
+        }
+        Some((class.statics.get(index)?.clone(), mask))
+    };
+    if matches!(op.op1, Operand::Const(_)) {
+        let (id, index, mask) = cache.named_static(op.jmp, scope_id)?;
+        return crate::class::query_class_by_id(id, |class| cell(class, index, mask))?;
+    }
+    let class = match op.ext & 0xff {
+        fetch_class::SELF => scope?,
+        fetch_class::PARENT => scope?.parent.as_deref()?,
+        _ => frame.called_scope.as_deref()?,
+    };
+    let (index, mask) = cache.get_write(op.jmp, class.id, scope_id)?;
+    cell(class, index, mask)
 }
 
 impl Vm<'_> {
@@ -565,7 +623,9 @@ impl Vm<'_> {
                 Some(o) => o.clone(),
                 None => break,
             };
-            let batch_loops = oa.has_integer_loops;
+            // The plain interpreter must visit each iteration, even for
+            // loops that the accelerated mode can sum algebraically.
+            let batch_loops = oa.has_integer_loops && self.is_jit_enabled();
             #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
             let batch_loops = batch_loops && self.can_skip_dispatch_for_coverage();
             #[cfg(all(test, feature = "jit"))]
@@ -580,7 +640,7 @@ impl Vm<'_> {
             if batch_loops {
                 self.run_ops::<true>(fi, &oa);
             } else if !profile_calls
-                && self.frames[fi].flags & fflags::MAIN == 0
+                && (self.frames[fi].flags & fflags::MAIN == 0 || !self.is_jit_enabled())
                 && self.const_expr_loc.is_none()
                 && self.delayed_oom.is_none()
             {
@@ -599,9 +659,10 @@ impl Vm<'_> {
             return;
         }
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
+        let jit_enabled = self.is_jit_enabled();
         'frame: loop {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            if self.is_jit_enabled() && self.frames[fi].flags & fflags::MAIN == 0 {
+            if jit_enabled && self.frames[fi].flags & fflags::MAIN == 0 {
                 let mut code_ptr = oa.fast_jit_code.get();
                 let hits = oa.fast_jit_hits.get().wrapping_add(1);
                 oa.fast_jit_hits.set(hits);
@@ -675,10 +736,6 @@ impl Vm<'_> {
                 // indexing or `Option<Box<ArgumentValues>>` indirection.
                 {
                     let state = &mut **self;
-                    #[cfg(feature = "jit")]
-                    let jit_enabled = state.jit_enabled;
-                    #[cfg(not(feature = "jit"))]
-                    let jit_enabled = false;
                     // Leave the dispatch loop when the opcode tail must service events,
                     // poll a timeout, or consider entering a native loop.
                     macro_rules! can_take_backedge {
@@ -704,7 +761,49 @@ impl Vm<'_> {
                     loop {
                         let op = &ops[ip];
                         match op.code {
+                            Opcode::IsSmaller | Opcode::IsSmallerOrEqual
+                                if op.ext == crate::opcode::FUSE_NEXT_BRANCH
+                                    && let Some(x) =
+                                        local_or_literal_int(slots, literals, op.op1)
+                                    && let Some(y) =
+                                        local_or_literal_int(slots, literals, op.op2)
+                                    && let Operand::Tmp(dst) = op.result
+                                    && matches!(
+                                        slots[dst as usize],
+                                        Zval::Undef
+                                            | Zval::Bool(_)
+                                            | Zval::Long(_)
+                                            | Zval::Double(_)
+                                            | Zval::Null
+                                    ) =>
+                            {
+                                // No temporary ownership changes on this path.
+                                // Fall back before the comparison when the
+                                // branch must poll or enter compiled code.
+                                let branch = &ops[ip + 1];
+                                let test = if op.code == Opcode::IsSmaller {
+                                    x < y
+                                } else {
+                                    x <= y
+                                };
+                                if test == (branch.code == Opcode::JmpNz) {
+                                    let target = branch.jmp as usize;
+                                    if target <= ip + 1 {
+                                        if !can_take_backedge!() {
+                                            break;
+                                        }
+                                        timeout_countdown -= 1;
+                                    }
+                                    ip = target;
+                                } else {
+                                    ip += 2;
+                                }
+                                continue;
+                            }
                             Opcode::Add
+                            | Opcode::BwAnd
+                            | Opcode::BwOr
+                            | Opcode::BwXor
                             | Opcode::Sub
                             | Opcode::Mul
                             | Opcode::AssignOp
@@ -741,16 +840,56 @@ impl Vm<'_> {
                                     continue;
                                 }
                             }
+                            Opcode::OpData | Opcode::Nop => {
+                                ip += 1;
+                                continue;
+                            }
+                            Opcode::FeFetchR
+                                if let (Operand::Tmp(iter), Operand::Cv(dst)) =
+                                    (op.op1, op.op2)
+                                    && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && (op.result.is_unused()
+                                        || matches!(op.result, Operand::Tmp(key) if slot_is_safe_overwrite(&slots[key as usize])))
+                                    && let Some(cold) = frame.cold.as_deref_mut()
+                                    && let Some((id, super::iter::FeIter::Arr { arr, pos })) =
+                                        cold.iters.last_mut()
+                                    && *id == iter =>
+                            {
+                                // Validate both destinations before advancing the
+                                // snapshot. Aliases and destructors use op_fe_fetch.
+                                let Some((next, key, value)) =
+                                    arr.next_valid_entry(*pos, !op.result.is_unused())
+                                else {
+                                    ip = op.jmp as usize;
+                                    continue;
+                                };
+                                *pos = next;
+                                write_slot_fast(&mut slots[dst as usize], value.unref());
+                                if let Operand::Tmp(i) = op.result {
+                                    write_slot_fast(&mut slots[i as usize], key);
+                                }
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::Strlen | Opcode::Count
-                                if let Operand::Cv(src) = op.op1
+                                if let Operand::Cv(src) | Operand::Tmp(src) = op.op1
                                     && let Operand::Tmp(dst) = op.result
-                                    && slot_is_safe_overwrite(&slots[dst as usize]) =>
+                                    && (src == dst
+                                        || slot_is_safe_overwrite(&slots[dst as usize])) =>
                             {
                                 let size = match (op.code, &slots[src as usize]) {
                                     (Opcode::Strlen, Zval::Str(s)) => s.len(),
-                                    (Opcode::Count, Zval::Arr(a)) => a.len(),
+                                    (Opcode::Count, Zval::Arr(a))
+                                        if matches!(op.op1, Operand::Cv(_))
+                                            || ArrayHandle::strong_count(a) > 1 =>
+                                    {
+                                        a.len()
+                                    }
                                     _ => break,
                                 };
+                                if matches!(op.op1, Operand::Tmp(_)) && src != dst {
+                                    slots[src as usize] = Zval::Undef;
+                                }
                                 write_slot_fast(&mut slots[dst as usize], Zval::Long(size as i64));
                                 ip += 1;
                                 continue;
@@ -1160,7 +1299,8 @@ impl Vm<'_> {
                             }
                             Opcode::Assign => {
                                 if let Operand::Cv(dst) = op.op1
-                                    && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && (slot_is_safe_overwrite(&slots[dst as usize])
+                                        || matches!(&slots[dst as usize], Zval::Arr(a) if ArrayHandle::strong_count(a) > 1))
                                 {
                                     let res_safe = match op.result {
                                         Operand::Unused => true,
@@ -1546,6 +1686,8 @@ impl Vm<'_> {
                                     _ => None,
                                 };
                                 if let Some(v) = src_plain
+                                    // PHP 8.5 reports conversions of NAN, including casts to array.
+                                    && !matches!(v, Zval::Double(d) if d.is_nan())
                                     && let Operand::Tmp(dst) | Operand::Cv(dst) = op.result
                                     && slot_is_safe_overwrite(&slots[dst as usize])
                                 {
@@ -1771,6 +1913,67 @@ impl Vm<'_> {
                         ip += 1;
                         continue;
                     }
+                    Opcode::FetchStaticPropR | Opcode::FetchStaticPropIs
+                        if op.jmp != 0
+                            && let Operand::Tmp(dst) = op.result =>
+                    {
+                        let frame = &mut self.frames[fi];
+                        if slot_is_safe_overwrite(&frame.slots[dst as usize])
+                            && let Some((cell, _)) = cached_static_property(frame, op)
+                        {
+                            let value = cell.borrow().deref();
+                            if !value.is_undef() {
+                                write_slot_fast(&mut frame.slots[dst as usize], value);
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::AssignStaticProp if op.jmp != 0 => {
+                        let frame = &self.frames[fi];
+                        let rhs = match ops[ip + 1].op1 {
+                            Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                            Operand::Const(i) => Some(&literals[i as usize]),
+                            _ => None,
+                        };
+                        if let Some(value) = rhs
+                            && !value.is_undef()
+                            && slot_is_safe_overwrite(value)
+                            && let Some((cell, accepted)) = cached_static_property(frame, op)
+                            && super::objects::accepts_cached_write(accepted, value)
+                        {
+                            let mut slot = cell.borrow_mut();
+                            if slot_is_safe_overwrite(&slot) {
+                                write_slot_fast(&mut slot, value.clone());
+                                ip += 2;
+                                continue;
+                            }
+                        }
+                    }
+                    Opcode::AssignObj if op.jmp != 0 => {
+                        // A cached plain assignment has no expression result.
+                        // Borrow the RHS until all checks pass. The general
+                        // handler owns conversion, aliasing and destruction.
+                        let frame = &self.frames[fi];
+                        let rhs = match ops[ip + 1].op1 {
+                            Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                            Operand::Const(i) => Some(&literals[i as usize]),
+                            _ => None,
+                        };
+                        if let Some(value) = rhs
+                            && !matches!(value, Zval::Undef | Zval::Ref(_))
+                            && let Some((object, slot, accepted)) =
+                                super::objects::cached_write_target(frame, op)
+                            && super::objects::accepts_cached_write(accepted, value)
+                        {
+                            let mut props = object.props.borrow_mut();
+                            if slot_is_safe_overwrite(&props[slot]) {
+                                write_slot_fast(&mut props[slot], value.clone());
+                                ip += 2;
+                                continue;
+                            }
+                        }
+                    }
                     Opcode::AssignDim
                         if op.result.is_unused()
                             && let Operand::Cv(arr_slot) = op.op1
@@ -1926,7 +2129,7 @@ impl Vm<'_> {
                                         if self.frames.len() > depth {
                                             let next_fi = self.frames.len() - 1;
                                             if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                                && !next_oa.has_integer_loops
+                                                && !(jit_enabled && next_oa.has_integer_loops)
                                             {
                                                 fi = next_fi;
                                                 oa = next_oa;
@@ -2011,7 +2214,7 @@ impl Vm<'_> {
                             if self.frames.len() > depth {
                                 let next_fi = self.frames.len() - 1;
                                 if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !next_oa.has_integer_loops
+                                    && !(jit_enabled && next_oa.has_integer_loops)
                                 {
                                     fi = next_fi;
                                     oa = next_oa;
@@ -2041,7 +2244,7 @@ impl Vm<'_> {
                             if self.frames.len() > depth {
                                 let next_fi = self.frames.len() - 1;
                                 if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !next_oa.has_integer_loops
+                                    && !(jit_enabled && next_oa.has_integer_loops)
                                 {
                                     fi = next_fi;
                                     oa = next_oa;
@@ -2072,7 +2275,7 @@ impl Vm<'_> {
                                 let next_fi = self.frames.len() - 1;
                                 if next_fi >= base
                                     && let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !next_oa.has_integer_loops
+                                    && !(jit_enabled && next_oa.has_integer_loops)
                                 {
                                     fi = next_fi;
                                     oa = next_oa;
@@ -2092,7 +2295,7 @@ impl Vm<'_> {
                             if self.frames.len() > depth {
                                 let next_fi = self.frames.len() - 1;
                                 if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !next_oa.has_integer_loops
+                                    && !(jit_enabled && next_oa.has_integer_loops)
                                 {
                                     fi = next_fi;
                                     oa = next_oa;
@@ -2163,9 +2366,9 @@ impl Vm<'_> {
                                 && !self.bailout
                                 && !self.abandoning
                                 && self.frames.len() == fi
-                                && self.frames[fi - 1].flags & fflags::MAIN == 0
+                                && (!jit_enabled || self.frames[fi - 1].flags & fflags::MAIN == 0)
                                 && let Some(caller_oa) = self.frames[fi - 1].oa.clone()
-                                && !caller_oa.has_integer_loops
+                                && !(jit_enabled && caller_oa.has_integer_loops)
                             {
                                 fi -= 1;
                                 oa = caller_oa;
@@ -2209,15 +2412,19 @@ impl Vm<'_> {
                         && self.frames.len() > base
                     {
                         let next_fi = self.frames.len() - 1;
-                        if self.frames[next_fi].flags & fflags::MAIN == 0
+                        if (!jit_enabled || self.frames[next_fi].flags & fflags::MAIN == 0)
                             && let Some(next_oa) = self.frames[next_fi].oa.clone()
-                            && !next_oa.has_integer_loops
+                            && !(jit_enabled && next_oa.has_integer_loops)
                         {
                             fi = next_fi;
                             oa = next_oa;
                             continue 'frame;
                         }
                     }
+                    return;
+                }
+                // A top-level return leaves its frame installed for shutdown.
+                if self.main_finished && self.frames[fi].flags & fflags::MAIN != 0 {
                     return;
                 }
                 let pending_heap_work = self.safepoint.get() != 0;
@@ -3536,9 +3743,7 @@ impl Vm<'_> {
             }
             FetchStaticPropR | FetchStaticPropIs | FetchStaticPropFuncArg => {
                 let is = op.code == FetchStaticPropIs;
-                if let Some((cell, info)) =
-                    self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, is)
-                {
+                if let Some((cell, info)) = self.static_prop_cell(fi, op, op.ext & 0xff, is) {
                     let v = cell.borrow().deref();
                     if v.is_undef() && !is && info.ty.is_some() {
                         // uninitialized typed static property
@@ -3700,8 +3905,7 @@ impl Vm<'_> {
             }
             IssetIsEmptyStaticProp => {
                 let is_empty = op.ext & 1 != 0;
-                let r = match self.static_prop_cell(fi, op.op1, op.op2, (op.ext >> 8) & 0xff, true)
-                {
+                let r = match self.static_prop_cell(fi, op, (op.ext >> 8) & 0xff, true) {
                     Some((cell, _)) => {
                         let v = cell.borrow().deref();
                         if is_empty {
@@ -4758,7 +4962,7 @@ impl Vm<'_> {
             },
             path_base::THIS => PathBase::This,
             path_base::STATIC_PROP => {
-                match self.static_prop_cell(fi, op.op1, op.op2, (op.ext >> 8) & 0xff, false) {
+                match self.static_prop_cell(fi, op, (op.ext >> 8) & 0xff, false) {
                     Some((cell, info)) => PathBase::Static(cell, info),
                     None => PathBase::None,
                 }

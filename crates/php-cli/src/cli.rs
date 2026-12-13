@@ -225,7 +225,7 @@ pub struct Cli {
     #[arg(long = "pdo-pool", action = ArgAction::SetTrue)]
     pub pdo_pool: bool,
 
-    /// Disable the checked compilation of hot PHP code
+    /// Disable JIT compilation and integer loop batching
     #[arg(long = "no-jit", action = ArgAction::SetTrue)]
     pub no_jit: bool,
 

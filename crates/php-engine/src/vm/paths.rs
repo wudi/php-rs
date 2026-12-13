@@ -2194,7 +2194,7 @@ impl Vm<'_> {
             op.ext & 0xff
         };
         let v = self.rd(fi, data);
-        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, cext, false) else {
+        let Some((cell, info)) = self.static_prop_cell(fi, op, cext, false) else {
             return;
         };
         let scope = self.scope_of(fi);
@@ -2458,8 +2458,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_incdec_static_prop(&mut self, fi: usize, op: &Op) {
-        let Some((cell, info)) = self.static_prop_cell(fi, op.op1, op.op2, op.ext & 0xff, false)
-        else {
+        let Some((cell, info)) = self.static_prop_cell(fi, op, op.ext & 0xff, false) else {
             return;
         };
         let scope = self.scope_of(fi);

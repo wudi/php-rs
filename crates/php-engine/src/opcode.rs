@@ -718,7 +718,12 @@ impl PropertyCache {
             let add_sub = op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32;
             let integer_update =
                 op.code == Opcode::AssignObjOp && !(add_sub && op.result.is_unused());
+            let static_site = matches!(
+                op.code,
+                Opcode::FetchStaticPropR | Opcode::FetchStaticPropIs
+            ) || (op.code == Opcode::AssignStaticProp && op.result.is_unused());
             let marker = match op.code {
+                _ if static_site => &mut op.jmp,
                 Opcode::FetchObjR | Opcode::FetchObjIs => &mut op.ext,
                 // ext encodes references or the compound operator. The jump
                 // field is unused by these assignments and their JIT lowering.
@@ -743,7 +748,15 @@ impl PropertyCache {
                 _ => continue,
             };
             *marker = 0;
-            if matches!(op.op1, Operand::Cv(_) | Operand::Unused)
+            let fixed_receiver = match op.op1 {
+                Operand::Unused => true,
+                Operand::Cv(_) => !static_site,
+                Operand::Const(i) => {
+                    static_site && matches!(literals.get(i as usize), Some(Zval::Str(_)))
+                }
+                Operand::Tmp(_) | Operand::Path => false,
+            };
+            if fixed_receiver
                 && let Operand::Const(i) = op.op2
                 && matches!(literals.get(i as usize), Some(Zval::Str(_)))
             {
@@ -821,6 +834,18 @@ impl PropertyCache {
     pub(crate) fn get(&self, site: u32, class: ClassId, scope: Option<ClassId>) -> Option<usize> {
         self.entry(site, class, scope)
             .map(|entry| entry.offset as usize)
+    }
+
+    /// A literal class name has one binding per request. A rebound closure
+    /// can still change the visibility scope at the same instruction.
+    #[inline]
+    pub(crate) fn named_static(
+        &self,
+        site: u32,
+        scope: Option<ClassId>,
+    ) -> Option<(ClassId, usize, u32)> {
+        let entry = self.slots[site as usize - 1].recent.get()?;
+        (entry.scope == scope).then_some((entry.class, entry.offset as usize, entry.write_mask))
     }
 
     #[inline]
@@ -924,8 +949,8 @@ pub struct OpArray {
     pub(crate) static_method_cache: ClassMemberCache,
     pub(crate) class_constant_cache: ClassMemberCache,
     pub(crate) property_cache: PropertyCache,
-    /// The op that last writes each TMP slot. Zend's `live_range` is derived
-    /// from the last write the same way.
+    /// Last write per TMP slot for suspended generator cleanup. Empty for
+    /// ordinary frames, which never consult this index.
     pub tmp_def: std::collections::HashMap<u32, usize>,
     /// `ZEND_LIVE_NEW` ranges, sorted by `start`: the TMP slots that hold a
     /// half-constructed object. `start` is the op after the `NEW`, `call` the

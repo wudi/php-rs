@@ -1805,7 +1805,7 @@ impl Vm<'_> {
 
 /// Pure scalar operations. Keep comparisons in the integer domain when
 /// both operands are integers, even beyond the exact range of a double.
-#[inline]
+#[inline(always)]
 pub(super) fn plain_numeric_result(code: Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
     let comparison = matches!(code, Opcode::IsSmaller | Opcode::IsSmallerOrEqual);
     let number = |value: &Zval| match value {

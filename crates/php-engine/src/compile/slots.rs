@@ -1,8 +1,87 @@
 //! Reuse temporary storage whose lifetime ends with an explicit take.
 
-use crate::opcode::{Op, OpArray, Opcode, Operand};
+use crate::opcode::{NewLive, Op, OpArray, Opcode, Operand};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+
+/// Discarded expression results can leave holes in the temporary numbering.
+/// Compact only completely absent operands, preserving the order of owners
+/// even for generators, exception handlers and compiled regions.
+pub(super) fn number_temporaries(ops: &mut [Op], cvs: u32, count: u32) -> (u32, Vec<NewLive>) {
+    #[derive(Clone, Copy, Default)]
+    struct Usage {
+        slot: u32,
+        read_end: u32,
+        last_free: u32,
+    }
+    if count == 0 {
+        return (cvs, Vec::new());
+    }
+    let mut usage = vec![Usage::default(); count as usize];
+    for (ip, op) in ops.iter().enumerate() {
+        for operand in [op.op1, op.op2] {
+            if let Operand::Tmp(t) = operand {
+                usage[t as usize].read_end = ip as u32 + 1;
+            }
+        }
+        if let Operand::Tmp(t) = op.result {
+            // Mark even write-only operands before assigning physical slots.
+            usage[t as usize].slot = 1;
+        }
+        if matches!(op.code, Opcode::Free | Opcode::FeFree)
+            && let Operand::Tmp(t) = op.op1
+        {
+            usage[t as usize].last_free = ip as u32;
+        }
+    }
+    let mut next = cvs;
+    for temp in &mut usage {
+        if temp.slot != 0 || temp.read_end != 0 {
+            temp.slot = next;
+            next += 1;
+        }
+    }
+    let mut new_live = Vec::new();
+    for ip in 0..ops.len() {
+        let op = &ops[ip];
+        // ZEND_FREE_ON_RETURN attributes exceptions to the loop's own free.
+        // A nested loop's tail may itself have a forwarding distance.
+        if matches!(op.code, Opcode::Free | Opcode::FeFree)
+            && op.ext & 1 != 0
+            && let Operand::Tmp(t) = op.op1
+        {
+            let last = usage[t as usize].last_free as usize;
+            if last > ip {
+                let tail = &ops[last];
+                let extra = if tail.ext & 1 != 0 { tail.jmp } else { 0 };
+                ops[ip].jmp = (last - ip) as u32 + extra;
+            }
+        }
+        let op = &mut ops[ip];
+        if op.code == Opcode::New
+            && let Operand::Tmp(t) = op.result
+        {
+            let temp = usage[t as usize];
+            let start = ip as u32 + 1;
+            new_live.push(NewLive {
+                start,
+                call: op.jmp,
+                end: if temp.read_end == 0 {
+                    start
+                } else {
+                    temp.read_end
+                },
+                slot: temp.slot,
+            });
+        }
+        for operand in [&mut op.op1, &mut op.op2, &mut op.result] {
+            if let Operand::Tmp(t) = operand {
+                *t = usage[*t as usize].slot;
+            }
+        }
+    }
+    (next, new_live)
+}
 
 #[derive(Default)]
 struct Temp {
@@ -279,6 +358,34 @@ mod tests {
             jmp: 0,
             line: 1,
         }
+    }
+
+    #[test]
+    fn discarded_results_leave_no_slot_or_gap_in_cleanup_ranges() {
+        use Operand::{Cv, Tmp, Unused};
+        let mut ops = [
+            op(Opcode::PostInc, Cv(0), Unused, Unused),
+            op(Opcode::New, Unused, Unused, Tmp(2)),
+            op(Opcode::DoFcall, Unused, Unused, Unused),
+            op(Opcode::Assign, Cv(0), Tmp(2), Unused),
+            op(Opcode::FeFree, Tmp(3), Unused, Unused),
+            op(Opcode::FeFree, Tmp(3), Unused, Unused),
+        ];
+        ops[1].jmp = 2;
+        ops[4].ext = 1;
+        let (count, ranges) = number_temporaries(&mut ops, 1, 5);
+        assert_eq!(count, 3);
+        assert_eq!(ops[1].result, Tmp(1));
+        assert_eq!(ops[3].op2, Tmp(1));
+        assert_eq!(ops[4].op1, Tmp(2));
+        assert_eq!(ops[4].jmp, 1);
+        let [range] = ranges.as_slice() else {
+            panic!("missing NEW range")
+        };
+        assert_eq!(
+            (range.slot, range.start, range.call, range.end),
+            (1, 2, 2, 4)
+        );
     }
 
     #[test]

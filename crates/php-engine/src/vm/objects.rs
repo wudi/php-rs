@@ -47,6 +47,22 @@ fn direct_property_receiver(frame: &Frame, operand: Operand) -> Option<&ZObj> {
     }
 }
 
+/// Only sites marked for ordinary writes carry an unflagged cache index.
+#[inline]
+pub(super) fn cached_write_target<'a>(frame: &'a Frame, op: &Op) -> Option<(&'a ZObj, usize, u32)> {
+    let o = direct_property_receiver(frame, op.op1)?;
+    if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
+        return None;
+    }
+    let scope = frame.scope.as_ref().map(|scope| scope.id);
+    let (slot, accepted) = frame
+        .oa
+        .as_ref()?
+        .property_cache
+        .get_write(op.jmp, o.ce().id, scope)?;
+    (o.slot_flags.borrow()[slot] == 0).then_some((o, slot, accepted))
+}
+
 fn cacheable_property_object(o: &ZObj) -> bool {
     let ce = o.ce();
     !ce.has_internal_property_handlers
@@ -83,6 +99,14 @@ pub(super) fn query_argument_property<R>(
     }
     let props = object.props.borrow();
     query(props.get(index)?)
+}
+
+fn property_write_mask(info: &PropInfo) -> u32 {
+    match &info.ty {
+        None => u32::MAX,
+        Some(ty) if ty.is_mixed() => u32::MAX,
+        Some(ty) => ty.mask & (mask::ANY | mask::RESOURCE),
+    }
 }
 
 #[inline]
@@ -1011,25 +1035,10 @@ impl Vm<'_> {
         op: &Op,
         rhs: Zval,
     ) -> Result<(), Zval> {
-        let frame = &self.frames[fi];
-        let Some(o) = direct_property_receiver(frame, op.op1) else {
+        let Some((o, slot, accepted)) = cached_write_target(&self.frames[fi], op) else {
             return Err(rhs);
         };
-        if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 || rhs.is_ref() {
-            return Err(rhs);
-        }
-        let scope = frame.scope.as_ref().map(|scope| scope.id);
-        let Some((slot, accepted)) =
-            frame
-                .oa
-                .as_ref()
-                .unwrap()
-                .property_cache
-                .get_write(op.jmp, o.ce().id, scope)
-        else {
-            return Err(rhs);
-        };
-        if o.slot_flags.borrow()[slot] != 0 {
+        if rhs.is_ref() {
             return Err(rhs);
         }
         let mut props = o.props.borrow_mut();
@@ -1141,11 +1150,7 @@ impl Vm<'_> {
         {
             return;
         }
-        let accepted = match &info.ty {
-            None => u32::MAX,
-            Some(ty) if ty.is_mixed() => u32::MAX,
-            Some(ty) => ty.mask & (mask::ANY | mask::RESOURCE),
-        };
+        let accepted = property_write_mask(info);
         if accepted != 0 {
             self.frames[fi]
                 .oa
@@ -2968,16 +2973,42 @@ impl Vm<'_> {
     pub(crate) fn static_prop_cell(
         &mut self,
         fi: usize,
-        class: crate::opcode::Operand,
-        name: crate::opcode::Operand,
+        op: &Op,
         kind: u32,
         silent: bool,
     ) -> Option<(Rc<std::cell::RefCell<Zval>>, PropInfoRef)> {
-        let ce = self.resolve_class_operand(fi, class, kind)?;
-        let n = self.rd(fi, name);
+        let ce = self.resolve_class_operand(fi, op.op1, kind)?;
+        let n = self.rd(fi, op.op2);
         let name = self.to_zstr(&n)?;
         let scope = self.scope_of(fi);
-        self.find_static_prop(&ce, &name, scope.as_ref(), silent)
+        let (cell, info) = self.find_static_prop(&ce, &name, scope.as_ref(), silent)?;
+        // Trait access emits a diagnostic every time. Keep the cache free
+        // of request-owned cells and resolve the live slot on every hit.
+        if op.jmp != 0
+            && matches!(
+                op.code,
+                Opcode::FetchStaticPropR | Opcode::FetchStaticPropIs | Opcode::AssignStaticProp
+            )
+            && ce.flags & cflags::TRAIT == 0
+            && !self.unresolved_variance.contains(&ce.id)
+            && !info.has_hooks()
+            && (op.code != Opcode::AssignStaticProp
+                || (!info.is_readonly() && Self::has_set_access(&info, scope.as_ref())))
+        {
+            self.frames[fi]
+                .oa
+                .as_ref()
+                .unwrap()
+                .property_cache
+                .insert_write(
+                    op.jmp,
+                    ce.id,
+                    scope.as_ref().map(|s| s.id),
+                    info.slot,
+                    property_write_mask(&info),
+                );
+        }
+        Some((cell, info))
     }
 
     pub fn find_static_prop(

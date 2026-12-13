@@ -350,8 +350,6 @@ pub(crate) struct FnCtx {
     pub active_prop: Option<ZStr>,
     /// `CG(context).active_property_hook_kind`: 0 get, 1 set, None outside
     pub active_hook: Option<u32>,
-    /// result temps some op defines (`last_live_range` in Zend terms)
-    pub defined_tmps: std::collections::HashSet<u32>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -397,7 +395,6 @@ impl FnCtx {
             has_assigned_to_http_response_header: false,
             active_prop: None,
             active_hook: None,
-            defined_tmps: Default::default(),
         }
     }
 }
@@ -664,11 +661,6 @@ impl<'e> Compiler<'e> {
         let line = self.line;
         let f = self.cur();
         f.ops.push(Op::new(code, op1, op2, result, line));
-        // A result temp is born defined: a statement that later drops it
-        // frees it, and a suspended frame's cleanup releases it either way
-        if let Operand::Tmp(t) = result {
-            f.defined_tmps.insert(t);
-        }
         f.ops.len() - 1
     }
 
@@ -910,57 +902,8 @@ impl<'e> Compiler<'e> {
     /// Resolve TMP numbering into slots and goto targets; build the OpArray.
     pub(crate) fn finish_op_array(&mut self, mut f: FnCtx) -> CResult<OpArray> {
         Self::resolve_jumps(&mut f)?;
-        // `pass_two`'s ZEND_FREE_ON_RETURN tail (zend_opcode.c:1009): an
-        // exception from a loop var freed on return is logically thrown at the
-        // loop's own FE_FREE, so record that distance for HANDLE_EXCEPTION
-        let mut last_use: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-        for i in 0..f.ops.len() {
-            let op = &f.ops[i];
-            if !matches!(
-                op.code,
-                crate::opcode::Opcode::Free | crate::opcode::Opcode::FeFree
-            ) {
-                continue;
-            }
-            let crate::opcode::Operand::Tmp(t) = op.op1 else {
-                continue;
-            };
-            last_use.insert(t, i);
-        }
-        for i in 0..f.ops.len() {
-            let op = &f.ops[i];
-            let crate::opcode::Operand::Tmp(t) = op.op1 else {
-                continue;
-            };
-            if op.ext & 1 == 0
-                || !matches!(
-                    op.code,
-                    crate::opcode::Opcode::Free | crate::opcode::Opcode::FeFree
-                )
-            {
-                continue;
-            }
-            let Some(&last) = last_use.get(&t) else {
-                continue;
-            };
-            if last > i {
-                // a nested loop's own free-on-return chains on top of this one
-                let tail = f.ops[last].ext & 1;
-                let extra = f.ops[last].jmp as usize;
-                f.ops[i].jmp = (last - i + if tail != 0 { extra } else { 0 }) as u32;
-            }
-        }
-        let ncv = f.vars.len() as u32;
-        let fix = |o: &mut Operand| {
-            if let Operand::Tmp(t) = o {
-                *t += ncv;
-            }
-        };
-        for op in &mut f.ops {
-            fix(&mut op.op1);
-            fix(&mut op.op2);
-            fix(&mut op.result);
-        }
+        let (num_slots, new_live) =
+            slots::number_temporaries(&mut f.ops, f.vars.len() as u32, f.num_tmps);
         let auto_globals = f
             .vars
             .iter()
@@ -994,40 +937,12 @@ impl<'e> Compiler<'e> {
             class_constant_cache: Default::default(),
             property_cache: Default::default(),
             has_integer_loops: false,
-            new_live: {
-                // `zend_add_live_range`: an exception at op N releases the
-                // NEW results whose range covers N
-                let mut last_use: std::collections::HashMap<u32, u32> = Default::default();
-                for (i, op) in f.ops.iter().enumerate() {
-                    for o in [op.op1, op.op2] {
-                        if let Operand::Tmp(t) = o {
-                            last_use.insert(t, i as u32);
-                        }
-                    }
-                }
-                let mut v = Vec::new();
-                for (i, op) in f.ops.iter().enumerate() {
-                    if op.code != crate::opcode::Opcode::New {
-                        continue;
-                    }
-                    let Operand::Tmp(slot) = op.result else {
-                        continue;
-                    };
-                    let end = last_use.get(&slot).map_or(i as u32 + 1, |&l| l + 1);
-                    v.push(crate::opcode::NewLive {
-                        start: i as u32 + 1,
-                        call: op.jmp,
-                        end,
-                        slot,
-                    });
-                }
-                v
-            },
+            new_live,
             tmp_def: Default::default(),
             ops: f.ops,
             literals: f.literals,
             vars: f.vars,
-            num_slots: ncv + f.num_tmps,
+            num_slots,
             filename: self.filename.clone(),
             line_start: f.line_start,
             line_end: self.line,
@@ -1046,9 +961,12 @@ impl<'e> Compiler<'e> {
         if f.kind != FnKind::Main {
             slots::reuse_temporaries(&mut oa);
         }
-        for (i, op) in oa.ops.iter().enumerate() {
-            if let Operand::Tmp(t) = op.result {
-                oa.tmp_def.insert(t, i);
+        // Only a suspended generator uses this index during forced close.
+        if oa.is_generator {
+            for (i, op) in oa.ops.iter().enumerate() {
+                if let Operand::Tmp(t) = op.result {
+                    oa.tmp_def.insert(t, i);
+                }
             }
         }
         Ok(oa)

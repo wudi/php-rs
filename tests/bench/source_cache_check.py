@@ -58,7 +58,7 @@ CORPUS = (
     'oop/borrowed_string_property_consumers.php',
     'oop/borrowed_array_property_consumers.php',
     'oop/cached_integer_property_reads.php',
-    'oop/declared_property_write_cache.php',
+    'oop/declared_property_write_cache.php', 'oop/static_property_cache.php',
     'oop/static_cell_location_reentry.php', 'oop/temporary_location_cleanup.php',
     'oop/declared_location_reentry.php', 'oop/dynamic_location_reentry.php',
     'oop/closure_binding.php', 'closures/bind.php', 'functions/closures.php',
