@@ -83,6 +83,9 @@ fn parse_metric(metrics: &str, name: &str) -> u64 {
 
 fn spawn_serve(args: &[&str]) -> (Child, String) {
     let mut child = Command::new(php_rs_bin())
+        // These counts include standalone functions. Route calls through
+        // the whole-function profiler before frame fusion can bypass it.
+        .env("PHPRS_NATIVE_JIT", "1")
         .arg("serve")
         .args(args)
         .stdout(Stdio::null())

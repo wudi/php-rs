@@ -425,3 +425,59 @@ Workload per request: `$body->integrate(5000, 0.001)` (4× `$this->prop` float l
 | `make_key_200k` (inlined rope builder + `strlen`, **11.5×** vs JIT7) | 10.14 ms | 123.93 ms | **9.10 ms** | **1.11× faster** | **13.62×** |
 | `decorate_200k` (inlined COW `$s .= ":#" . $n` + `strlen`) | 9.76 ms | 99.50 ms | **6.88 ms** | **1.42× faster** | **14.47×** |
 | `func_route_500k` (inlined 7-key assoc `classify_route(array $req)`) | 54.52 ms | 658.22 ms | **32.20 ms** | **1.69× faster** | **20.44×** |
+
+## Borrowed property reads on ARM64 macOS
+
+The frame compiler and Cranelift recognize a declared property followed by
+an ordinary packed-array read with a local integer or nonnegative literal
+key. The ARM64 frame compiler also recognizes the result of an inlined
+zero-argument property getter after its method, property and return-type
+guards. The receiver must be a local or the current object.
+
+Both compilers check that the scratch and result slots contain only
+non-owning scalar values before writing either one. A hit keeps the
+array address in a register, copies the defined scalar element and
+continues after the dimension read. The array never acquires a temporary
+owner. A failed check continues with the original property copy. The
+dimension instruction remains a valid entry point, including for
+diagnostics, references, array holes and non-scalar elements. Set
+`PHPRS_PROPERTY_INDEX=0` before startup to disable this optimization.
+
+After a thread has completed a compiled request, its ARM64 code arena
+can reuse an installed entry when every generated instruction and
+embedded operand matches. The compiler still resolves the current
+request's dependencies and emits the code. The index saves executable
+space and installation work. It owns a copy of the instruction words,
+bounded by the 4 MiB arena plus map overhead. A cache generation change
+discards the index at the request boundary. Existing executable pages
+remain valid until thread shutdown. A full arena can serve indexed hits
+and declines new entries. Set `PHPRS_REUSE_CODE=0` to disable reuse.
+
+## VM event counts
+
+Build a separate executable for counting. Keep timing runs on the normal
+release build. For example, run the following from the workspace root.
+
+```sh
+cargo build --locked -p php-cli --bin php-rs --features php-engine/vm-profile
+PHPRS_VM_PROFILE=1 target/debug/php-rs -n tests/bench/frameworks/nikic_php_parser.php
+PHPRS_VM_PROFILE=1 PHPRS_PROPERTY_INDEX=0 target/debug/php-rs -n tests/bench/frameworks/nikic_php_parser.php
+```
+
+The feature compiles in thread-local counters. The environment variable
+prints a line to stderr at thread exit. Totals span all requests on
+that thread. The default build contains no counter updates.
+
+| Counter | Counted event |
+|---|---|
+| `frames`, `tmp_writes` | Frame construction through `with_slots_and_scope` and temporary writes through `Vm::set` |
+| `rc_clones`, `rc_drops`, `string_clones`, `string_drops` | Rust strong handle and string clone/drop operations, excluding instructions emitted directly by the JIT |
+| `direct_calls`, `direct_hits` | Entries and successful fusions in the direct function call helper |
+| `dispatch` | Entries to the general branching opcode helper |
+| `dimensions`, `tmp_arrays`, `integer_keys` | Dimension helper calls, the subset with temporary arrays, and the subset of those with integer keys |
+| `dim_fallback` | Dimension helper calls that continue into general dispatch |
+| `code_hits`, `compile_ns` | Identical code installations avoided and time spent in the two frame compilation entry points |
+
+The frame compiler counters are specific to ARM64 macOS. Interpreting
+a reduction in helper counts requires independent timing and output
+checks. Use `--jit-stats` for the checked JIT's separate statistics.

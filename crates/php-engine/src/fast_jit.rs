@@ -535,6 +535,10 @@ struct CodeArena {
     base: *mut u8,
     used: usize,
     cap: usize,
+    // Only used on a thread that has already finished a compiled request.
+    // Keys own machine words, never PHP handles or declaration pointers.
+    installed: Option<crate::array::FastHashMap<Box<[u32]>, usize>>,
+    epoch: u64,
 }
 
 impl CodeArena {
@@ -556,7 +560,36 @@ impl CodeArena {
             base,
             used: 0,
             cap: ARENA_SIZE,
+            installed: None,
+            epoch: 0,
         })
+    }
+
+    fn begin_worker_generation(&mut self, epoch: u64) {
+        if self.installed.is_none() || self.epoch != epoch {
+            let _pause = crate::mem::pause();
+            self.installed = Some(Default::default());
+            self.epoch = epoch;
+        }
+    }
+
+    // Both emitters resolve local branches relative to the code itself.
+    // Generate against the current request first, then compare every word,
+    // including any embedded literal address, class ID and call target.
+    fn install(&mut self, code: &[u32]) -> Option<usize> {
+        if let Some(&entry) = self.installed.as_ref().and_then(|map| map.get(code)) {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.code_hits);
+            return Some(entry);
+        }
+        let entry = self.alloc_and_write(code)?;
+        if let Some(map) = self.installed.as_mut() {
+            // Each key corresponds to a distinct allocation in the bounded
+            // arena, so all copied code together fits within ARENA_SIZE.
+            let _pause = crate::mem::pause();
+            map.insert(code.into(), entry);
+        }
+        Some(entry)
     }
 
     fn alloc_and_write(&mut self, code: &[u32]) -> Option<usize> {
@@ -582,13 +615,26 @@ thread_local! {
     static ARENA: RefCell<Option<CodeArena>> = const { RefCell::new(None) };
 }
 
+pub(crate) fn reset_worker_code() {
+    ARENA.with(|cell| {
+        if let Some(arena) = cell.borrow_mut().as_mut() {
+            static ENABLED: OnceLock<bool> = OnceLock::new();
+            if *ENABLED
+                .get_or_init(|| std::env::var_os("PHPRS_REUSE_CODE").is_none_or(|v| v != "0"))
+            {
+                arena.begin_worker_generation(crate::code_cache_epoch());
+            }
+        }
+    });
+}
+
 fn alloc_code(code: &[u32]) -> Option<usize> {
     ARENA.with(|cell| {
         let mut guard = cell.borrow_mut();
         if guard.is_none() {
             *guard = CodeArena::new();
         }
-        guard.as_mut()?.alloc_and_write(code)
+        guard.as_mut()?.install(code)
     })
 }
 
@@ -1103,6 +1149,8 @@ unsafe extern "C" fn helper_fused_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 {
         let fi = c.fi;
         let ip = op_idx as usize;
         let op = &oa.ops[ip];
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.direct_calls);
         let end = ip + op.jmp as usize;
         if end < oa.ops.len()
             && let Some(func) = oa.cached_function(ip)
@@ -1110,6 +1158,8 @@ unsafe extern "C" fn helper_fused_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 {
             && let Some(next_ip) =
                 try_call_fast_abi_fused(ctx, vm, oa, fi, ip, end, &func, callee_oa, ptr::null())
         {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.direct_hits);
             return next_ip;
         }
         vm.frames[fi].ip = op_idx + 1;
@@ -1123,6 +1173,8 @@ unsafe extern "C" fn helper_fused_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 {
             direct_fuse_tried: true,
         };
         if vm.try_direct_fused_fcall(fi, &mut cursor) {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.direct_hits);
             c.timeout_countdown = cursor.timeout_countdown as i64;
             if vm.frames.len() != c.depth {
                 return u64::MAX;
@@ -1299,6 +1351,24 @@ unsafe extern "C" fn helper_fetch_dim(ctx: *mut JitCtx, op_idx: u32) -> u64 {
         let ip = op_idx as usize;
         let op = &oa.ops[ip];
         let slots = &mut vm.frames[fi].slots;
+        #[cfg(feature = "vm-profile")]
+        {
+            use crate::vm_profile::count;
+            count(|c| &c.dimensions);
+            if let Operand::Tmp(t) = op.op1
+                && matches!(slots[t as usize], Zval::Arr(_))
+            {
+                count(|c| &c.tmp_arrays);
+                let key = match op.op2 {
+                    Operand::Const(i) => Some(&oa.literals[i as usize]),
+                    Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
+                    _ => None,
+                };
+                if matches!(key, Some(Zval::Long(_))) {
+                    count(|c| &c.integer_keys);
+                }
+            }
+        }
         if let Operand::Tmp(dst) = op.result
             && (is_scalar_slot(&slots[dst as usize]) || matches!(slots[dst as usize], Zval::Str(_)))
             && let Some(value) = read_dimension_slots(slots, &oa.literals, op)
@@ -1319,6 +1389,8 @@ unsafe extern "C" fn helper_fetch_dim(ctx: *mut JitCtx, op_idx: u32) -> u64 {
             write_slot_scalar_checked(&mut slots[dst as usize], value);
             return (ip + 1) as u64;
         }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.dim_fallback);
         helper_exec_op(ctx, op_idx)
     }
 }
@@ -2959,6 +3031,8 @@ unsafe extern "C" fn helper_exec_op(ctx: *mut JitCtx, op_idx: u32) -> u64 {
         let fi = c.fi;
         let ip = op_idx as usize;
         let op = &oa.ops[ip];
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.dispatch);
         vm.frames[fi].ip = op_idx + 1;
         let mut cursor = DispatchCursor {
             ops: &oa.ops,
@@ -3799,6 +3873,131 @@ fn emit_size_query(
     emit_inline_pure_builtin_1(a, l, builtin, op.op1, Some(dst), ip + 1, slow)
 }
 
+/// A borrowed property and its only consumer. Both frame compilers keep the
+/// array address and element address in registers. A guard miss resumes at
+/// the property copy, with the original operands still live.
+pub(crate) struct PropertyIndex {
+    pub(crate) array_tmp: u32,
+    pub(crate) key: Operand,
+    pub(crate) result: u32,
+    pub(crate) resume: usize,
+}
+
+impl PropertyIndex {
+    pub(crate) fn analyze(oa: &OpArray, ip: usize, l: &Layout) -> Option<Self> {
+        let read = &oa.ops[ip];
+        if read.code != Opcode::FetchObjR || !matches!(read.op1, Operand::Unused | Operand::Cv(_)) {
+            return None;
+        }
+        Self::after_guarded_read(oa, ip, l)
+    }
+
+    // A checked, inlined GetThisProp has the same result lifetime as a
+    // direct read. Use the caller's DoFcall result and continuation.
+    fn after_guarded_read(oa: &OpArray, ip: usize, l: &Layout) -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let read = &oa.ops[ip];
+        let index = oa.ops.get(ip + 1)?;
+        if index.code != Opcode::FetchDimR
+            || index.op1 != read.result
+            || !l.packed_arr_ok
+            || !l.inline_rc_ok
+            || !l.scalars_contiguous
+            || !*ENABLED
+                .get_or_init(|| std::env::var_os("PHPRS_PROPERTY_INDEX").is_none_or(|v| v != "0"))
+        {
+            return None;
+        }
+        let (Operand::Tmp(array_tmp), Operand::Tmp(result)) = (read.result, index.result) else {
+            return None;
+        };
+        match index.op2 {
+            Operand::Cv(_) => {}
+            Operand::Const(k) if matches!(oa.literals[k as usize], Zval::Long(0..)) => {}
+            _ => return None,
+        }
+        Some(Self {
+            array_tmp,
+            key: index.op2,
+            result,
+            resume: ip + 2,
+        })
+    }
+}
+
+/// x3 and w4 hold the guarded property address and tag. Preserve both on
+/// every miss so the regular property read can continue without a reload.
+fn emit_property_index(
+    a: &mut Asm,
+    l: &Layout,
+    oa: &OpArray,
+    plan: PropertyIndex,
+    prop_off: usize,
+) {
+    let miss = a.new_local();
+    a.cmp_w_imm(4, l.arr_tag as u32);
+    a.b_cond_local(COND_NE, miss);
+    emit_check_slot_scalar(a, l, plan.array_tmp, 0, miss);
+    if plan.result != plan.array_tmp {
+        emit_check_slot_scalar(a, l, plan.result, 0, miss);
+    }
+    match plan.key {
+        Operand::Cv(i) => {
+            a.ldrb(0, X_SLOTS, i as usize * 16 + l.tag_off);
+            a.cmp_w_imm(0, l.long_tag as u32);
+            a.b_cond_local(COND_NE, miss);
+            a.ldr_x(6, X_SLOTS, i as usize * 16 + l.long_off);
+        }
+        Operand::Const(i) => {
+            let Zval::Long(key) = oa.literals[i as usize] else {
+                unreachable!()
+            };
+            a.mov_u64(6, key as u64);
+        }
+        _ => unreachable!(),
+    }
+    a.ldr_x(2, 3, prop_off + 8);
+    if l.rc_box_bias != 0 {
+        a.add_imm(2, 2, l.rc_box_bias as u32);
+    }
+    emit_array_guards(a, l, 0, miss);
+    a.ldr_x(0, 2, l.arr_disc_off);
+    a.cbnz_x_local(0, miss);
+    a.ldr_x(0, 2, l.arr_packed_len_off);
+    a.cmp_x_reg(6, 0);
+    a.b_cond_local(COND_HS, miss);
+    a.ldr_x(5, 2, l.arr_packed_ptr_off);
+    // ADD x5, x5, x6, LSL #4
+    a.emit(0x8B00_0000 | (4 << 10) | (6 << 16) | (5 << 5) | 5);
+    a.ldrb(0, 5, l.tag_off);
+    a.cmp_w_imm(0, l.undef_tag as u32);
+    a.b_cond_local(COND_EQ, miss);
+    a.sub_imm(0, 0, l.scalar_min as u32);
+    a.cmp_w_imm(0, (l.scalar_max - l.scalar_min) as u32);
+    a.b_cond_local(COND_HI, miss);
+    // No calls or observable writes before this point.
+    a.ldp_x(0, 1, 5, 0);
+    if plan.result != plan.array_tmp {
+        emit_store_undef(a, l, plan.array_tmp);
+    }
+    a.stp_x(0, 1, X_SLOTS, plan.result as usize * 16);
+    a.b_op(plan.resume);
+    a.bind_local(miss);
+}
+
+/// x2 addresses a ZArray. Only inline, readable storage with a current
+/// index can be accessed without the dimension helper.
+fn emit_array_guards(a: &mut Asm, l: &Layout, scratch: u32, slow: usize) {
+    a.ldr_x(scratch, 2, l.arr_shared_off);
+    a.cbnz_x_local(scratch, slow);
+    a.ldr_x(scratch, 2, l.arr_borrow_off);
+    a.cmp_x_imm(scratch, 0);
+    a.b_cond_local(COND_LT, slow);
+    a.ldrb(scratch, 2, l.arr_flags_off);
+    a.emit(0x7200_001F | (scratch << 5)); // TST flags, #1 (hash_reset)
+    a.b_cond_local(COND_NE, slow);
+}
+
 fn emit_check_slot_scalar(a: &mut Asm, l: &Layout, slot_idx: u32, scratch_w: u32, slow: usize) {
     a.ldrb(scratch_w, X_SLOTS, slot_idx as usize * 16 + l.tag_off);
     a.sub_imm(scratch_w, scratch_w, l.scalar_min as u32);
@@ -3965,6 +4164,13 @@ pub(crate) fn compile_op_array(
     func: &crate::func::Func,
     caller_scope: Option<u32>,
 ) -> usize {
+    #[cfg(feature = "vm-profile")]
+    return crate::vm_profile::compilation(|| compile_frame(oa, func, caller_scope));
+    #[cfg(not(feature = "vm-profile"))]
+    compile_frame(oa, func, caller_scope)
+}
+
+fn compile_frame(oa: &OpArray, func: &crate::func::Func, caller_scope: Option<u32>) -> usize {
     let l = layout();
     if !l.valid || oa.ops.is_empty() || oa.ops.len() > 4096 || oa.num_slots > 1024 {
         return 1; // permanently skip
@@ -4462,6 +4668,9 @@ pub(crate) fn compile_op_array(
                     a.b_cond_local(COND_EQ, slow);
                     a.cmp_w_imm(4, l.ref_tag as u32);
                     a.b_cond_local(COND_EQ, slow);
+                    if let Some(plan) = PropertyIndex::analyze(oa, ip, l) {
+                        emit_property_index(&mut a, l, oa, plan, 0);
+                    }
                     // All bailout checks on receiver & property have passed.
                     // Now validate & prepare `dst` (scalar OR shared Str/Arr/Obj with strong > 1).
                     if tmp_recv != Some(dst) {
@@ -5529,16 +5738,7 @@ pub(crate) fn compile_op_array(
                         if l.rc_box_bias != 0 {
                             a.add_imm(2, 2, l.rc_box_bias as u32);
                         }
-                        // Guard 3: inline (shared == 0), unborrowed (borrow >= 0), !hash_reset.
-                        a.ldr_x(4, 2, l.arr_shared_off);
-                        a.cbnz_x_local(4, slow);
-                        a.ldr_x(4, 2, l.arr_borrow_off);
-                        a.cmp_x_imm(4, 0);
-                        a.b_cond_local(COND_LT, slow);
-                        a.ldrb(4, 2, l.arr_flags_off);
-                        // TST W4, #1 (bit 0 = hash_reset)
-                        a.emit(0x7200_001F | (4 << 5));
-                        a.b_cond_local(COND_NE, slow);
+                        emit_array_guards(&mut a, l, 4, slow);
 
                         // Helper closure to emit the HashIndex probe once x6 = key_hdr_ptr,
                         // w7 = hash32, and x2 = *const ZArray are loaded.
@@ -7139,6 +7339,11 @@ pub(crate) fn compile_op_array(
                                 if let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result
                                     && !unused
                                 {
+                                    if let Some(plan) =
+                                        PropertyIndex::after_guarded_read(oa, end, l)
+                                    {
+                                        emit_property_index(&mut a, l, oa, plan, prop_off);
+                                    }
                                     let non_scalar = a.new_local();
                                     a.sub_imm(5, 4, l.scalar_min as u32);
                                     a.cmp_w_imm(5, (l.scalar_max - l.scalar_min) as u32);
@@ -10110,6 +10315,25 @@ pub(crate) fn try_array_filter_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_code_reuse_requires_identical_instructions_and_epoch() {
+        let mut arena = CodeArena::new().expect("JIT arena");
+        arena.begin_worker_generation(1);
+        let code = [0xd503201f, 0xd65f03c0]; // nop, ret
+        let first = arena.install(&code).unwrap();
+        let used = arena.used;
+        arena.begin_worker_generation(1);
+        assert_eq!(arena.install(&code), Some(first));
+        assert_eq!(arena.used, used);
+        assert_ne!(arena.install(&[code[1], code[1]]).unwrap(), first);
+        assert_ne!(arena.install(&code[..1]).unwrap(), first);
+        arena.begin_worker_generation(2);
+        assert_ne!(arena.install(&code).unwrap(), first);
+        arena.used = arena.cap;
+        assert!(arena.install(&code).is_some());
+        assert!(arena.install(&code[..1]).is_none());
+    }
 
     #[test]
     fn fused_predicate_polls_only_the_taken_back_edge() {

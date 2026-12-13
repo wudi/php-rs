@@ -23,6 +23,7 @@ ext-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_de
 ext-pdo-sqlsrv = ["dep:tiberius", "dep:tokio-util", "dep:futures-util", "dep:rust_decimal"]
 ext-mongodb = []
 heap-accounting-shadow = []
+vm-profile = []
 default = [
     "ext-openssl",
     "ftp-tls",

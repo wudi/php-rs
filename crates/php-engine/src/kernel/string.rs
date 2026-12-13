@@ -98,6 +98,8 @@ const _: () = {
 impl Clone for StringHandle {
     #[inline(always)]
     fn clone(&self) -> Self {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.string_clones);
         let header = self.header();
         header.rc.set(header.rc.get().wrapping_add(1));
         Self {
@@ -111,6 +113,8 @@ impl Clone for StringHandle {
 impl Drop for StringHandle {
     #[inline(always)]
     fn drop(&mut self) {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.string_drops);
         let header = self.header();
         let rc = header.rc.get();
         if rc == 1 {

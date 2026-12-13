@@ -11,8 +11,7 @@ reference, so a speedup that changes output is never reported as a win.
 
 Workloads load third-party code from PHPRS_CORPORA (default
 target/lsp-corpora): composer-demo/vendor (Symfony demo dependencies),
-laravel/src and wordpress/wp-includes. A workload whose corpus is missing is
-reported as skipped. PHP_RS and REF_PHP override the executables.
+laravel/src and wordpress/wp-includes. Missing corpora skip workloads and fail a full --matrix run. PHP_RS and REF_PHP override the executables.
 """
 import argparse
 import json
@@ -41,7 +40,12 @@ def parse_result(cmd, status, stdout, stderr):
     if status != 0 or not lines:
         raise RuntimeError(f"{' '.join(cmd)} exited {status}\n{stdout[-2000:]}{stderr[-2000:]}")
     data = json.loads(lines[-1])
-    if not math.isfinite(data["ms"]) or data["ms"] <= 0:
+    if not isinstance(data, dict) or "ms" not in data or "check" not in data:
+        raise RuntimeError(f"incomplete result from {cmd[0]}: {data!r}")
+    passes = data.get("passes_ms", [data["ms"]])
+    if len(passes) != (2 if os.getenv("PHPRS_BENCH_WARM") == "1" else 1) or passes[-1] != data["ms"]:
+        raise RuntimeError(f"unexpected timing passes from {cmd[0]}: {passes}")
+    if any(not math.isfinite(ms) or ms <= 0 for ms in passes):
         raise RuntimeError(f"invalid elapsed time from {cmd[0]}: {data['ms']}")
     return data["ms"], data["check"]
 
@@ -49,6 +53,40 @@ def parse_result(cmd, status, stdout, stderr):
 def run_once(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PHPRS_CORPORA": CORPORA})
     return parse_result(cmd, p.returncode, p.stdout, p.stderr)
+
+
+def reference_modes():
+    modes = {"php": ["-n"]}
+    for mode, jit in (("opcache", "off"), ("tracing", "tracing")):
+        flags = ["-n", "-d", "opcache.enable=1", "-d", "opcache.enable_cli=1",
+                 "-d", "opcache.jit_buffer_size=64M", "-d", f"opcache.jit={jit}"]
+        probe = subprocess.run([REF_PHP, *flags, "-r",
+                                "echo json_encode(opcache_get_status(false));"],
+                               capture_output=True, text=True, check=True)
+        status = json.loads(probe.stdout)
+        if not status or not status["opcache_enabled"] or (
+                bool(status.get("jit", {}).get("on")) != (mode == "tracing")):
+            raise RuntimeError(f"reference did not enable requested {mode} settings")
+        modes[mode] = flags
+    return modes
+
+
+def run_detailed(cmd):
+    """Measure a single child, including startup, separately from its PHP loop."""
+    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        start = time.perf_counter_ns()
+        with subprocess.Popen(cmd, stdout=out, stderr=err,
+                              env={**os.environ, "PHPRS_CORPORA": CORPORA}) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+        wall_ms = (time.perf_counter_ns() - start) / 1e6
+        out.seek(0)
+        err.seek(0)
+        stdout = out.read()
+        ms, check = parse_result(cmd, child.returncode, stdout, err.read())
+        passes = json.loads(stdout.strip().splitlines()[-1]).get("passes_ms", [ms])
+    rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return ms, check, {"ms": ms, "passes_ms": passes, "wall_ms": wall_ms, "peak_rss_bytes": rss}
 
 
 def profile(name, commands, directory):
@@ -86,12 +124,16 @@ def profile(name, commands, directory):
     print(f"{name} profiles checked against PHP in {directory}", flush=True)
 
 
-def measure(commands, reps):
+def measure(commands, reps, details=None):
     samples = {name: [] for name in commands}
     expected = None
     for iteration in range(reps + 1):
         for name in reversed(commands) if iteration % 2 else commands:
-            ms, check = run_once(commands[name])
+            if details is None:
+                ms, check = run_once(commands[name])
+            else:
+                ms, check, trial = run_detailed(commands[name])
+                details.setdefault(name, []).append(dict(trial, warmup=iteration == 0, check=check))
             encoded = json.dumps(check)
             if iteration == 0 and name == "php":
                 expected = encoded
@@ -110,6 +152,11 @@ def main(argv):
     parser.add_argument("--iterations", type=int, help="override the loop count inside each workload")
     parser.add_argument("--baseline", help="saved php-rs executable")
     parser.add_argument("--json", help="write per-workload medians in milliseconds")
+    parser.add_argument("--warm", action="store_true",
+                        help="time a second identical loop in the same process and verify both results")
+    parser.add_argument("--matrix", action="store_true",
+                        help="include verified PHP OPcache and tracing modes and php-rs Tier 2")
+    parser.add_argument("--trials", help="save warmup and each measured run with wall time, RSS and checksum")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--no-jit-only", action="store_true")
     selection.add_argument("--jit-only", action="store_true")
@@ -126,12 +173,28 @@ def main(argv):
     if args.names:
         cases = [c for c in cases if c in args.names]
 
+    if args.warm and args.profile_dir:
+        parser.error("profile a single long loop separately from --warm")
+    os.environ["PHPRS_BENCH_WARM"] = "1" if args.warm else "0"
+    if args.profile_dir and (args.matrix or args.trials):
+        parser.error("sample separately from --matrix and --trials")
+    if args.trials and args.json and os.path.abspath(args.json) == os.path.abspath(args.trials):
+        parser.error("--trials and --json require different files")
+    if args.trials and not hasattr(os, "wait4"):
+        parser.error("--trials requires wait4")
+    if args.matrix and (sys.platform != "darwin" or os.uname().machine != "arm64"):
+        parser.error("the Tier 2 comparison requires ARM64 macOS")
+    refs = reference_modes() if args.matrix else {"php": ["-n"]}
+    trials = {}
     modes = []
     if not args.jit_only:
         modes.append("no-jit")
     if not args.no_jit_only:
         modes.append("jit")
+        if args.matrix:
+            modes.append("tier2")
     head = f"{'workload (ms)':30}{'php':>9}"
+    head += "".join(f"{ref:>10}" for ref in list(refs)[1:])
     for mode in modes:
         if args.baseline:
             head += f"{'old ' + mode:>13}"
@@ -153,25 +216,36 @@ def main(argv):
         need = NEEDS.get(name, "composer-demo/vendor")
         if not os.path.isdir(os.path.join(CORPORA, need)):
             print(f"{name:30} skipped: missing {os.path.join(CORPORA, need)}")
+            failed |= args.matrix
             continue
         path = os.path.join(DIR, name + ".php")
         workload = [path]
         if args.iterations is not None:
             workload.append(str(args.iterations))
-        commands = {"php": [REF_PHP, "-n", *workload]}
+        commands = {key: [REF_PHP, *flags, *workload] for key, flags in refs.items()}
         for mode in modes:
             flags = ["-n", "--no-jit"] if mode == "no-jit" else ["-n"]
+            prefix = []
+            if args.matrix:
+                prefix = ["env", f"PHP_RS_TIER2={int(mode == 'tier2')}", "PHPRS_JIT=1"]
             if args.baseline:
-                commands["baseline-" + mode] = [args.baseline, *flags, *workload]
-            commands[mode] = [PHP_RS, *flags, *workload]
+                commands["baseline-" + mode] = [*prefix, args.baseline, *flags, *workload]
+            commands[mode] = [*prefix, PHP_RS, *flags, *workload]
         try:
             if args.profile_dir:
                 profile(name, commands, args.profile_dir)
                 profiled = True
                 continue
-            row = measure(commands, args.r or 3)
+            details = {} if args.trials else None
+            row = measure(commands, args.r or (9 if args.matrix else 3), details)
+            if details is not None:
+                mad = {key: statistics.median(abs(trial["ms"] - row[key]) for trial in entries
+                                              if not trial["warmup"])
+                       for key, entries in details.items()}
+                trials[name] = {"commands": commands, "runs": details, "median_ms": row, "mad_ms": mad}
             results[name] = row
             line = f"{name:30}{row['php']:9.2f}"
+            line += "".join(f"{row[ref]:10.2f}" for ref in list(refs)[1:])
             for mode in modes:
                 if args.baseline:
                     line += f"{row['baseline-' + mode]:13.2f}"
@@ -194,7 +268,13 @@ def main(argv):
                     r[mode] / r["baseline-" + mode] for r in results.values()
                 ) - 1
                 summary += f", {change:+.2%} vs baseline"
+            for ref in list(refs)[1:]:
+                ratio = statistics.geometric_mean(r[mode] / r[ref] for r in results.values())
+                summary += f", {ratio:.3f}x {ref}"
             print(summary)
+    if args.trials:
+        with open(args.trials, "w") as f:
+            json.dump({"corpora": CORPORA, "warm": args.warm, "workloads": trials}, f, indent=2)
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=2, sort_keys=True)

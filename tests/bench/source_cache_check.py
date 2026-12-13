@@ -79,7 +79,7 @@ CORPUS = (
     'arrays/path_segment_unset.php',
     'arrays/borrowed_dimension_read.php',
     'jit/checked_array_key_exists.php', 'jit/checked_function_method_calls.php',
-    'jit/inferred_method_returns.php',
+    'jit/inferred_method_returns.php', 'jit/property_index.php',
     'jit/native_inline_resume.php', 'jit/branch_and_dimension_send.php',
     'jit/wide_call_resume.php', 'jit/fast_abi_integer_chain.php',
     'jit/assignment_values.php', 'jit/argument_paths.php', 'jit/referenced_offsets.php',

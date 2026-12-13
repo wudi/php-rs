@@ -16,13 +16,15 @@ for ($k = 1; $k <= 30; $k++) {
 // Compile template once, then measure steady-state renders.
 $tpl = $twig->load('orders.html.twig');
 $iterations = max(1, (int)($argv[1] ?? 500));
-$t0 = hrtime(true);
-$bytes = 0;
-$last_hash = '';
-for ($i = 0; $i < $iterations; $i++) {
-    $html = $tpl->render(['title' => "Report #$i", 'heading' => "Orders Batch $i", 'items' => $items]);
-    $bytes += strlen($html);
-    if ($i === $iterations - 1) $last_hash = substr(sha1($html), 0, 12);
-}
-$ms = (hrtime(true) - $t0) / 1e6;
-echo json_encode(['ms' => $ms, 'check' => "$bytes:$last_hash"]);
+require dirname(__DIR__) . '/framework_pass.php';
+do {
+    $t0 = hrtime(true);
+    $bytes = 0;
+    $last_hash = '';
+    for ($i = 0; $i < $iterations; $i++) {
+        $html = $tpl->render(['title' => "Report #$i", 'heading' => "Orders Batch $i", 'items' => $items]);
+        $bytes += strlen($html);
+        if ($i === $iterations - 1) $last_hash = substr(sha1($html), 0, 12);
+    }
+    $ms = (hrtime(true) - $t0) / 1e6;
+} while (finishFrameworkPass($ms, "$bytes:$last_hash"));

@@ -21,19 +21,21 @@ $hook->add_filter('the_content', fn(string $s) => str_replace('Read more', 'Cont
 $hook->add_filter('the_content', fn(string $s) => $s . '<!-- rendered -->', 20, 1);
 
 $iterations = max(1, (int)($argv[1] ?? 150));
-$t0 = hrtime(true);
-$tag_count = 0;
-$out_len = 0;
-for ($i = 0; $i < $iterations; $i++) {
-    $p = new WP_HTML_Tag_Processor($html);
-    while ($p->next_tag()) {
-        $tag_count++;
-        if ($p->get_tag() === 'A') {
-            $p->set_attribute('rel', 'noopener noreferrer');
+require dirname(__DIR__) . '/framework_pass.php';
+do {
+    $t0 = hrtime(true);
+    $tag_count = 0;
+    $out_len = 0;
+    for ($i = 0; $i < $iterations; $i++) {
+        $p = new WP_HTML_Tag_Processor($html);
+        while ($p->next_tag()) {
+            $tag_count++;
+            if ($p->get_tag() === 'A') {
+                $p->set_attribute('rel', 'noopener noreferrer');
+            }
         }
+        $updated = $hook->apply_filters($p->get_updated_html(), []);
+        $out_len += strlen($updated);
     }
-    $updated = $hook->apply_filters($p->get_updated_html(), []);
-    $out_len += strlen($updated);
-}
-$ms = (hrtime(true) - $t0) / 1e6;
-echo json_encode(['ms' => $ms, 'check' => "$tag_count:$out_len"]);
+    $ms = (hrtime(true) - $t0) / 1e6;
+} while (finishFrameworkPass($ms, "$tag_count:$out_len"));

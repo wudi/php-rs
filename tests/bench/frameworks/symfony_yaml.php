@@ -35,12 +35,14 @@ services:
 YAML;
 
 $iterations = max(1, (int)($argv[1] ?? 400));
-$t0 = hrtime(true);
-$acc = 0;
-for ($i = 0; $i < $iterations; $i++) {
-    $parsed = Yaml::parse($yaml);
-    $dumped = Yaml::dump($parsed, 4);
-    $acc += strlen($dumped) + count($parsed['services']);
-}
-$ms = (hrtime(true) - $t0) / 1e6;
-echo json_encode(['ms' => $ms, 'check' => $acc]);
+require dirname(__DIR__) . '/framework_pass.php';
+do {
+    $t0 = hrtime(true);
+    $acc = 0;
+    for ($i = 0; $i < $iterations; $i++) {
+        $parsed = Yaml::parse($yaml);
+        $dumped = Yaml::dump($parsed, 4);
+        $acc += strlen($dumped) + count($parsed['services']);
+    }
+    $ms = (hrtime(true) - $t0) / 1e6;
+} while (finishFrameworkPass($ms, $acc));

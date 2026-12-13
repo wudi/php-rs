@@ -211,6 +211,8 @@ impl<T> KernelRc<T> {
 impl<T> Clone for KernelRc<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.rc_clones);
         let inner = self.inner();
         inner.strong.set(inner.strong.get() + 1);
         Self {
@@ -231,6 +233,8 @@ impl<T> Deref for KernelRc<T> {
 impl<T> Drop for KernelRc<T> {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.rc_drops);
         let inner = self.inner();
         let s = inner.strong.get() - 1;
         inner.strong.set(s);

@@ -61,6 +61,8 @@ pub mod timer;
 pub mod types;
 pub mod value_buffer;
 pub mod vm;
+#[cfg(feature = "vm-profile")]
+mod vm_profile;
 pub mod zval;
 
 pub use vm::{ServerRequest, Vm};
@@ -109,6 +111,8 @@ impl Drop for RequestGuard {
 /// tokio runtime.
 pub fn reset_thread_state() {
     compiled_cache::reset_worker_request();
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fast_jit::reset_worker_code();
     object::reset_store();
     builtins::pdo::close_request_connections();
     resource::reset_stream_dtors();

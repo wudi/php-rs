@@ -24,16 +24,18 @@ $paths = [
 ];
 
 $iterations = max(1, (int)($argv[1] ?? 400));
-$t0 = hrtime(true);
-$hash_acc = 0;
-for ($i = 0; $i < $iterations; $i++) {
-    $p = $paths[$i % 5];
-    $req = Request::create($p . '?page=' . ($i % 10), 'GET');
-    $ctx = (new RequestContext())->fromRequest($req);
-    $matcher = new UrlMatcher($routes, $ctx);
-    $params = $matcher->match($req->getPathInfo());
-    $resp = new JsonResponse(['route' => $params['_route'], 'ctrl' => $params['_controller'], 'page' => $req->query->get('page')]);
-    $hash_acc += strlen($resp->getContent());
-}
-$ms = (hrtime(true) - $t0) / 1e6;
-echo json_encode(['ms' => $ms, 'check' => $hash_acc]);
+require dirname(__DIR__) . '/framework_pass.php';
+do {
+    $t0 = hrtime(true);
+    $hash_acc = 0;
+    for ($i = 0; $i < $iterations; $i++) {
+        $p = $paths[$i % 5];
+        $req = Request::create($p . '?page=' . ($i % 10), 'GET');
+        $ctx = (new RequestContext())->fromRequest($req);
+        $matcher = new UrlMatcher($routes, $ctx);
+        $params = $matcher->match($req->getPathInfo());
+        $resp = new JsonResponse(['route' => $params['_route'], 'ctrl' => $params['_controller'], 'page' => $req->query->get('page')]);
+        $hash_acc += strlen($resp->getContent());
+    }
+    $ms = (hrtime(true) - $t0) / 1e6;
+} while (finishFrameworkPass($ms, $hash_acc));

@@ -896,3 +896,116 @@ All 1,320 cases matched PHP when the diagnostic handler only logged the
 message. With a handler that changed both the key and container, 44
 cases differed from PHP in both builds. Changing only the key reproduced
 12 of those differences and changing only the container reproduced 32.
+
+## Warm framework comparisons and property array reads
+
+The traditional CLI comparison measures a single loop in each new process.
+Use `--warm` to repeat the same loop in that process, verify the two
+checksums and report the second time. This removes much of the first
+loop's compilation and setup cost. It does not guarantee that every
+function has been compiled. Compare matching protocols only.
+
+On ARM64 macOS, `--matrix` adds PHP CLI OPcache without JIT and with
+tracing JIT, plus php-rs with Tier 2 enabled. The runner verifies OPcache
+and JIT activation, fails if a requested corpus is absent and uses nine
+measured runs by default. Each workload must match PHP with `-n` during
+warmup and every trial. `--trials` records each loop time, process wall
+time, peak RSS, checksum, command, median and median absolute deviation.
+The wall time includes both loops in warm mode. Use a separate profiling
+build for [VM event counts](jit.md#vm-event-counts).
+
+```sh
+run_dir=$(mktemp -d)
+python3 -I tests/bench/frameworks.py --matrix --warm -r 9 \
+  --baseline /path/to/saved/php-rs --trials "$run_dir/trials.json"
+target/release/php-rs -n tests/bench/property_index.php direct
+target/release/php-rs -n tests/bench/property_index.php getter
+PHPRS_PROPERTY_INDEX=0 target/release/php-rs -n tests/bench/property_index.php direct
+python3 -I tests/bench/fpm.py --reference-fpm /path/to/reference/php-fpm
+```
+
+The FPM comparison uses a separate Unix socket and static pool for each
+mode, four workers, four clients and 1,000 measured requests by default.
+Use `--script` for a deterministic PHP entry point. Each response body
+must match the reference CLI, including the first request and warmup.
+The default catalog fixture also checks that function statics start fresh.
+The output separates first-request latency, startup through the first
+response, throughput and warm latency percentiles. Summed RSS is a
+post-run sample of the master and its direct children. It can count shared
+pages more than once.
+
+The diagnostic probe `tests/bench/dimension_diagnostics.php` takes
+`log`, `key`, `container` or `both`. Compare its 1,320 output lines
+per mode against PHP and a saved php-rs build. The first comparison
+against `ffb17c7d` reproduced 0, 12, 32 and 44 differences from PHP
+respectively, with identical old and new output in default, Tier 2,
+interpreter and unfused configurations.
+
+### First measurement
+
+On ARM64 macOS the property read optimization was compared with
+`ffb17c7d` using the pinned PHP 8.5.14-dev CLI and nine alternating
+warm trials. The table gives geometric means of the nine per-workload
+median time ratios. All checksums matched. The worker code index was
+added after this comparison.
+
+| php-rs mode | Relative to the saved build | PHP -n | PHP OPcache | PHP tracing |
+|---|---:|---:|---:|---:|
+| Interpreter | 1.000 | 5.376 | 5.701 | 7.407 |
+| Default JIT | 0.990 | 3.675 | 3.897 | 5.064 |
+| Tier 2 enabled | 0.996 | 4.508 | 4.781 | 6.212 |
+
+PHP Parser showed the clearest default JIT improvement, from 84.68 ms
+to 77.08 ms. Median absolute deviations were 0.75 and 1.11 ms.
+Symfony ExpressionLanguage and String went from 30.12 to 30.47 ms.
+These timings describe the measured loops. They do not establish an
+end-to-end application speedup.
+
+### Final release and controls
+
+After adding the worker code index, nine alternating warm runs against
+the same baseline measured 1.33% less default JIT time across the nine
+frameworks, or 3.653 times PHP with `-n`. PHP Parser fell from 83.24 to
+74.85 ms. Symfony ExpressionLanguage and String rose from 29.62 to
+30.08 ms. A separate 15-run comparison toggling only
+`PHPRS_PROPERTY_INDEX` in the same executable measured 9.47% less time
+for PHP Parser and 0.14% more time for ExpressionLanguage and String.
+
+A separate `vm-profile` build ran PHP Parser with the default loop count.
+Toggling property fusion reduced dimension helper entries from 730,615 to
+221,723. Temporary arrays with integer keys accounted for the full
+difference. Rust strong handle drops fell by the same 508,892 events.
+Frame construction remained at 132,168 and general branching dispatch
+remained at 231,838. Both runs produced the checksum `4:140004`.
+
+The following medians measure one million reads in milliseconds after
+160 warmup calls. Eight configurations rotated through each position
+twice. Both workloads returned 14,000,000 in every run.
+
+| Access | PHP -n | OPcache | Tracing | Saved php-rs | Default JIT | Fusion disabled | Tier 2 | Tier 2 disabled fusion |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Direct property | 7.037 | 5.391 | 1.059 | 15.707 | 3.540 | 15.657 | 17.645 | 29.628 |
+| Through a getter | 13.669 | 13.971 | 4.102 | 15.674 | 3.851 | 15.673 | 92.064 | 92.271 |
+
+The getter optimization applies to the ARM64 frame compiler. Cranelift
+lowers the direct read and keeps the original call path for the getter.
+
+### FPM catalog fixture
+
+Nine local runs with four static workers, four clients and 1,000 measured
+requests per pool produced identical bodies in all three modes. The
+reference FPM was built from the pinned PHP revision. Each cell is the
+median of the corresponding statistic across runs.
+
+| Mode | Requests/s | First request ms | Warm P95 ms | Warm P99 ms | Summed RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| PHP OPcache | 18,664 | 0.631 | 0.279 | 0.327 | 50,848 |
+| PHP tracing | 18,961 | 1.024 | 0.279 | 0.332 | 52,704 |
+| php-rs | 11,246 | 2.185 | 0.422 | 0.481 | 33,712 |
+
+A separate control alternated ten pairs of php-rs pools with 2,000
+measured requests each. With `PHPRS_REUSE_CODE=0` and `1` respectively,
+median throughput was 10,195 and 10,213 requests/s. Median summed RSS
+was 39,120 and 33,768 KiB. The throughput difference was too small to
+establish a speedup. These measurements include the local FastCGI
+client and describe only the catalog fixture.

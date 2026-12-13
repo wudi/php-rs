@@ -261,6 +261,8 @@ impl Frame {
         slots: crate::value_buffer::ValueBuffer,
         scope: Option<Rc<ClassEntry>>,
     ) -> Frame {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.frames);
         debug_assert!(slots.len() >= oa.as_ref().map_or(0, |o| o.num_slots as usize));
         Frame {
             func,

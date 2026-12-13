@@ -390,6 +390,10 @@ impl Vm<'_> {
 
     #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
+        #[cfg(feature = "vm-profile")]
+        if matches!(o, Operand::Tmp(_)) {
+            crate::vm_profile::count(|c| &c.tmp_writes);
+        }
         match o {
             Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
             _ => {}

@@ -102,6 +102,13 @@ thread_local! {
 /// Compile a hot `OpArray` into Tier-2 Cranelift native code.
 /// Returns `0` on failure (caller keeps Tier-1 code).
 pub(crate) fn compile_op_array(oa: &OpArray, func: &Func, caller_scope: Option<u32>) -> usize {
+    #[cfg(feature = "vm-profile")]
+    return crate::vm_profile::compilation(|| compile_frame(oa, func, caller_scope));
+    #[cfg(not(feature = "vm-profile"))]
+    compile_frame(oa, func, caller_scope)
+}
+
+fn compile_frame(oa: &OpArray, func: &Func, caller_scope: Option<u32>) -> usize {
     ENGINE.with(|cell| {
         let mut slot = cell.borrow_mut();
         let engine = slot.get_or_insert_with(|| {
@@ -1411,6 +1418,76 @@ impl LowerEnv<'_> {
         true
     }
 
+    /// Lower the same borrowed read as the ARM64 frame compiler. The miss
+    /// block materializes the property and leaves FetchDimR reachable.
+    fn emit_property_index(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        plan: crate::fast_jit::PropertyIndex,
+        property: Value,
+        tag: Value,
+        miss: cranelift_codegen::ir::Block,
+    ) {
+        let guard = |b: &mut FunctionBuilder<'_>, ok| {
+            let cont = b.create_block();
+            b.ins().brif(ok, cont, &[], miss, &[]);
+            b.switch_to_block(cont);
+        };
+        let l = self.l;
+        let is_array = b.ins().icmp_imm_s(IntCC::Equal, tag, l.arr_tag as i64);
+        guard(b, is_array);
+        for slot in [plan.array_tmp, plan.result] {
+            let addr = self.slot_addr(b, slot);
+            let old = b.ins().load(types::I8, self.mem, addr, l.tag_off as i32);
+            let scalar = self.is_scalar_tag(b, old);
+            guard(b, scalar);
+        }
+        let key = self.operand_addr(b, plan.key).unwrap();
+        let kind = b.ins().load(types::I8, self.mem, key, l.tag_off as i32);
+        let integer = b.ins().icmp_imm_s(IntCC::Equal, kind, l.long_tag as i64);
+        guard(b, integer);
+        let index = b.ins().load(types::I64, self.mem, key, l.long_off as i32);
+        let raw = b.ins().load(self.ptr_ty, self.mem, property, 8);
+        let array = b.ins().iadd_imm_s(raw, l.rc_box_bias as i64);
+        for offset in [l.arr_shared_off, l.arr_borrow_off, l.arr_disc_off] {
+            let word = b.ins().load(types::I64, self.mem, array, offset as i32);
+            let zero = b.ins().icmp_imm_s(IntCC::Equal, word, 0);
+            guard(b, zero);
+        }
+        let flags = b
+            .ins()
+            .load(types::I8, self.mem, array, l.arr_flags_off as i32);
+        let reset = b.ins().band_imm_s(flags, 1);
+        let ready = b.ins().icmp_imm_s(IntCC::Equal, reset, 0);
+        guard(b, ready);
+        let len = b
+            .ins()
+            .load(types::I64, self.mem, array, l.arr_packed_len_off as i32);
+        let inside = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        guard(b, inside);
+        let values = b
+            .ins()
+            .load(self.ptr_ty, self.mem, array, l.arr_packed_ptr_off as i32);
+        let offset = b.ins().ishl_imm_u(index, 4);
+        let element = b.ins().iadd(values, offset);
+        let kind = b.ins().load(types::I8, self.mem, element, l.tag_off as i32);
+        let scalar = self.is_scalar_tag(b, kind);
+        guard(b, scalar);
+        let defined = b
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, kind, l.undef_tag as i64);
+        guard(b, defined);
+        let dst = self.slot_addr(b, plan.result);
+        if plan.result != plan.array_tmp {
+            self.store_undef_raw(b, plan.array_tmp);
+        }
+        for off in [0, 8] {
+            let word = b.ins().load(types::I64, self.mem, element, off);
+            b.ins().store(self.mem, word, dst, off);
+        }
+        b.ins().jump(self.op_blks[plan.resume], &[]);
+    }
+
     fn emit_fetch_obj_r(
         &self,
         b: &mut FunctionBuilder<'_>,
@@ -1531,6 +1608,11 @@ impl LowerEnv<'_> {
         b.ins().brif(v_bad, slow, &[], copy_blk, &[]);
 
         b.switch_to_block(copy_blk);
+        if let Some(plan) = crate::fast_jit::PropertyIndex::analyze(self.oa, ip, self.l) {
+            let miss = b.create_block();
+            self.emit_property_index(b, plan, val_addr, vtag, miss);
+            b.switch_to_block(miss);
+        }
         self.clone_addr_to_slot(b, val_addr, dst);
         b.ins().jump(next_blk, &[]);
         true
