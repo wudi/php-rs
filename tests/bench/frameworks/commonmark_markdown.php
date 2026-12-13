@@ -28,13 +28,14 @@ function fib(int $n): int {
 MD;
 
 $converter = new CommonMarkConverter(['html_input' => 'strip', 'allow_unsafe_links' => false]);
+$iterations = max(1, (int)($argv[1] ?? 100));
 $t0 = hrtime(true);
 $bytes = 0;
 $last_hash = '';
-for ($i = 0; $i < 100; $i++) {
+for ($i = 0; $i < $iterations; $i++) {
     $html = (string)$converter->convert($md);
     $bytes += strlen($html);
-    if ($i === 99) $last_hash = substr(sha1($html), 0, 12);
+    if ($i === $iterations - 1) $last_hash = substr(sha1($html), 0, 12);
 }
 $ms = (hrtime(true) - $t0) / 1e6;
 echo json_encode(['ms' => $ms, 'check' => "$bytes:$last_hash"]);

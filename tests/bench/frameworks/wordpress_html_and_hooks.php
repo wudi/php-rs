@@ -20,10 +20,11 @@ $hook = new WP_Hook();
 $hook->add_filter('the_content', fn(string $s) => str_replace('Read more', 'Continue', $s), 10, 1);
 $hook->add_filter('the_content', fn(string $s) => $s . '<!-- rendered -->', 20, 1);
 
+$iterations = max(1, (int)($argv[1] ?? 150));
 $t0 = hrtime(true);
 $tag_count = 0;
 $out_len = 0;
-for ($i = 0; $i < 150; $i++) {
+for ($i = 0; $i < $iterations; $i++) {
     $p = new WP_HTML_Tag_Processor($html);
     while ($p->next_tag()) {
         $tag_count++;

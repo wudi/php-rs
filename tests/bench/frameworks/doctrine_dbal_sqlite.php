@@ -11,9 +11,10 @@ for ($i = 1; $i <= 500; $i++) {
 }
 $conn->commit();
 
+$iterations = max(1, (int)($argv[1] ?? 400));
 $t0 = hrtime(true);
 $total = 0.0;
-for ($i = 0; $i < 400; $i++) {
+for ($i = 0; $i < $iterations; $i++) {
     $qb = $conn->createQueryBuilder();
     $rows = $qb->select('id', 'sku', 'price', 'stock')
         ->from('products')

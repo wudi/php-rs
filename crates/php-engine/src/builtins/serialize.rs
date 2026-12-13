@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use super::arg;
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, PropInfoRef, cflags};
+use crate::class::{ClassEntry, cflags};
 use crate::identity_set::IdentitySet;
 use crate::object::{SLOT_RO_INIT, ZObj, oflags};
 use crate::vm::Vm;
@@ -934,14 +934,8 @@ impl<'a> Fixup<'a> {
                     if let Zval::Ref(r) = &x
                         && let Some(info) = ce.slots.iter().find(|s| s.slot as usize == i)
                         && info.ty.is_some()
-                        && !r
-                            .0
-                            .sources
-                            .borrow()
-                            .iter()
-                            .any(|s| PropInfoRef::ptr_eq(s, info))
                     {
-                        r.0.sources.borrow_mut().push(info.clone());
+                        r.bind_property_source(info);
                     }
                     o.props.borrow_mut()[i] = x;
                 }
@@ -1476,7 +1470,7 @@ impl<'a> Parser<'a> {
                                 st.ref_props.get(&rc_ptr(&target)).cloned()
                             };
                             if let Some(info) = info {
-                                add_source(&target, &info);
+                                target.bind_property_source(&info);
                             }
                             rval.set(Zval::Ref(target));
                         }
@@ -1967,7 +1961,7 @@ impl<'a> Parser<'a> {
                     }
                     None => return false,
                 }
-                add_source(&r, info);
+                r.bind_property_source(info);
                 true
             }
             v => match vm.coerce_prop_value_strict(info, &t, v.clone(), true) {
@@ -2180,19 +2174,6 @@ impl<'a> Parser<'a> {
         })();
         self.depth_leave();
         ok
-    }
-}
-
-/// `ZEND_REF_ADD_TYPE_SOURCE` (once per property).
-fn add_source(r: &ZRef, info: &crate::class::PropInfoRef) {
-    if !r
-        .0
-        .sources
-        .borrow()
-        .iter()
-        .any(|s| PropInfoRef::ptr_eq(s, info))
-    {
-        r.0.sources.borrow_mut().push(info.clone());
     }
 }
 

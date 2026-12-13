@@ -477,22 +477,27 @@ fn str_repeat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::from_buffer(ByteBuffer::repeat(&st, n as usize)))
 }
 
-/// Normalize (offset, length) like substr().
-fn substr_range(len: usize, start: i64, length: Option<i64>) -> (usize, usize) {
-    let len = len as i64;
-    let mut start = start;
+/// Shared by the ordinary handler and the positional call fast path.
+pub(crate) fn substr_value(st: &ZStr, start: i64, length: Option<i64>) -> Zval {
+    let len = st.len() as i64;
     if start > len {
-        return (len as usize, len as usize);
+        return Zval::Str(ZStr::interned_empty());
     }
-    if start < 0 {
-        start = (len + start).max(0);
-    }
+    let start = if start < 0 {
+        (len + start).max(0)
+    } else {
+        start
+    };
     let end = match length {
         None => len,
         Some(l) if l < 0 => (len + l).max(start),
-        Some(l) => (start + l).min(len),
+        Some(l) => start.saturating_add(l).min(len),
     };
-    (start as usize, end.max(start) as usize)
+    if start == 0 && end == len {
+        Zval::Str(st.clone())
+    } else {
+        Zval::Str(ZStr::from_slice_fast(&st[start as usize..end as usize]))
+    }
 }
 
 fn substr(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -503,12 +508,7 @@ fn substr(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         None
     };
-    let (a, e) = substr_range(st.len(), start, length);
-    match e - a {
-        0 => Zval::Str(ZStr::interned_empty()),
-        1 => Zval::Str(ZStr::one_byte(st[a])),
-        _ => zs(st[a..e].to_vec()),
-    }
+    substr_value(&st, start, length)
 }
 
 fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
@@ -669,16 +669,10 @@ fn str_ends_with(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn strtolower(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let source = s(args, 0);
-    let mut bytes = ByteBuffer::from_slice(&source);
-    bytes.make_ascii_lowercase();
-    Zval::Str(ZStr::from_buffer(bytes))
+    Zval::Str(s(args, 0).to_ascii_lowercase())
 }
 fn strtoupper(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let source = s(args, 0);
-    let mut bytes = ByteBuffer::from_slice(&source);
-    bytes.make_ascii_uppercase();
-    Zval::Str(ZStr::from_buffer(bytes))
+    Zval::Str(s(args, 0).ascii_uppercase())
 }
 fn ucfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = ByteBuffer::from_slice(&s(args, 0));
@@ -776,7 +770,7 @@ fn trim_impl(vm: &mut Vm, args: &CallArgs, left: bool, right: bool) -> Zval {
             e -= 1;
         }
     }
-    zs(st[a..e].to_vec())
+    Zval::Str(ZStr::from_slice(&st[a..e]))
 }
 
 fn trim(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1011,36 +1005,62 @@ fn explode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let mut parts: Vec<Vec<u8>> = Vec::new();
-    let mut i = 0;
+    explode_value(&sep, &st, limit)
+}
+
+/// The caller has already validated the delimiter. Stop scanning at the
+/// limit so the final piece can be taken directly from the input.
+pub(crate) fn explode_value(sep: &[u8], st: &ZStr, limit: i64) -> Zval {
+    debug_assert!(!sep.is_empty());
+    if limit < 0 {
+        let mut out = ZArray::new();
+        let mut start = 0;
+        // A negative limit discards complete trailing pieces. Count matches
+        // without constructing any strings for the discarded suffix.
+        let count = memchr::memmem::find_iter(st, sep).count() as i64 + 1;
+        let keep = (count + limit).max(0) as usize;
+        for end in memchr::memmem::find_iter(st, sep).take(keep) {
+            if crate::mem::overflow_pending() {
+                break;
+            }
+            out.push(Zval::Str(ZStr::from_slice(&st[start..end])));
+            start = end + sep.len();
+        }
+        return Zval::arr(out);
+    }
+    let splits = usize::try_from(limit.max(1) - 1).unwrap_or(usize::MAX);
+    if let [byte] = sep {
+        explode_parts(st, 1, memchr::memchr_iter(*byte, st).take(splits))
+    } else {
+        explode_parts(
+            st,
+            sep.len(),
+            memchr::memmem::find_iter(st, sep).take(splits),
+        )
+    }
+}
+
+fn explode_parts(st: &ZStr, width: usize, mut matches: impl Iterator<Item = usize>) -> Zval {
+    let Some(first) = matches.next() else {
+        // No split: retain the input and write the sole bucket directly.
+        let value = if st.is_empty() {
+            ZStr::from_slice_fast(st)
+        } else {
+            st.clone()
+        };
+        return Zval::arr(ZArray::from_exact_values(std::iter::once(Zval::Str(value))));
+    };
     let mut start = 0;
-    while i + sep.len() <= st.len() {
-        if &st[i..i + sep.len()] == sep.as_bytes() {
-            parts.push(st[start..i].to_vec());
-            i += sep.len();
-            start = i;
-        } else {
-            i += 1;
+    let mut out = ZArray::new();
+    for end in std::iter::once(first).chain(matches) {
+        if crate::mem::overflow_pending() {
+            return Zval::arr(out);
         }
+        out.push(Zval::Str(ZStr::from_slice_fast(&st[start..end])));
+        start = end + width;
     }
-    parts.push(st[start..].to_vec());
-    if limit > 0 && (parts.len() as i64) > limit {
-        let keep = limit as usize;
-        let rest = parts[keep - 1..].join(sep.as_bytes());
-        parts.truncate(keep - 1);
-        parts.push(rest);
-    } else if limit < 0 {
-        let drop_n = (-limit) as usize;
-        if drop_n >= parts.len() {
-            parts.clear();
-        } else {
-            parts.truncate(parts.len() - drop_n);
-        }
-    } else if limit == 0 && parts.len() > 1 {
-        let all = parts.join(sep.as_bytes());
-        parts = vec![all];
-    }
-    Zval::arr(parts.into_iter().map(zs).collect())
+    out.push(Zval::Str(ZStr::from_slice_fast(&st[start..])));
+    Zval::arr(out)
 }
 
 fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1757,62 +1777,10 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
 }
 
 fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    const DOCTYPE_MASK: i64 = 48;
-    let st = s(args, 0);
-    let flags = l(args, 1, 3 | 8);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < st.len() {
-        if st[i] == b'&' {
-            let rest = &st[i..];
-            // the basic set, plus numeric entities for the same characters
-            let mut hit = None;
-            for (cp, ent) in [
-                (0x22, "quot"),
-                (0x26, "amp"),
-                (0x27, "apos"),
-                (0x3C, "lt"),
-                (0x3E, "gt"),
-            ] {
-                // &apos; is not in the HTML 4.01 basic set
-                if rest.len() > ent.len() + 1
-                    && &rest[1..ent.len() + 1] == ent.as_bytes()
-                    && rest[ent.len() + 1] == b';'
-                    && !(cp == 0x27 && flags & DOCTYPE_MASK == 0)
-                {
-                    hit = Some((cp, ent.len() + 2));
-                    break;
-                }
-                let (start, radix) = match rest.get(2) {
-                    Some(b'x' | b'X') => (3, 16),
-                    _ => (2, 10),
-                };
-                let digits = &rest[start..];
-                let end = digits.iter().position(|&c| c == b';').unwrap_or(0);
-                if end > 0
-                    && digits[..end]
-                        .iter()
-                        .all(|c| c.is_ascii_digit() || radix == 16 && c.is_ascii_hexdigit())
-                    && u32::from_str_radix(std::str::from_utf8(&digits[..end]).unwrap_or(""), radix)
-                        .is_ok_and(|v| v == cp)
-                {
-                    hit = Some((cp, start + end + 1));
-                    break;
-                }
-            }
-            if let Some((cp, used)) = hit
-                && (cp != 0x22 || flags & 2 != 0)
-                && (cp != 0x27 || flags & 1 != 0)
-            {
-                out.push(cp as u8);
-                i += used;
-                continue;
-            }
-        }
-        out.push(st[i]);
-        i += 1;
-    }
-    zs(out)
+    Zval::Str(super::html::decode_specialchars(
+        s(args, 0),
+        l(args, 1, 3 | 8),
+    ))
 }
 
 /// `php_register_variable_ex`: the name is split on `[`/`]` and the path is

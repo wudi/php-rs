@@ -1087,18 +1087,17 @@ impl Vm<'_> {
                                 return;
                             }
                         }
-                        p.read(self, |value| {
-                            if let Zval::Ref(old) = value
-                                && let Some(info) = &self.ref_prop
-                            {
-                                old.0
-                                    .sources
-                                    .borrow_mut()
-                                    .retain(|source| !PropInfoRef::ptr_eq(source, info));
-                            }
-                        });
                         let old = p.replace(self, Zval::Ref(r.clone()));
-                        drop(old);
+                        if let Some(info) = &self.ref_prop {
+                            let old = old.into_value();
+                            if let Zval::Ref(previous) = &old
+                                && !ZRef::ptr_eq(previous, &r)
+                            {
+                                crate::object::release_property_source(previous, info);
+                            }
+                        } else {
+                            drop(old);
+                        }
                         if let Some(info) = &self.ref_prop
                             && !r
                                 .0
@@ -1571,28 +1570,13 @@ impl Vm<'_> {
                     return false;
                 }
             }
-            let known =
-                r.0.sources
-                    .borrow()
-                    .iter()
-                    .any(|s| PropInfoRef::ptr_eq(s, info));
-            if !known {
-                r.0.sources.borrow_mut().push(info.clone());
-            }
+            r.bind_property_source(info);
             return true;
         }
         match self.coerce_prop_value_strict(info, t, v, strict) {
             Some(nv) => {
                 r.set(nv);
-                if !r
-                    .0
-                    .sources
-                    .borrow()
-                    .iter()
-                    .any(|s| PropInfoRef::ptr_eq(s, info))
-                {
-                    r.0.sources.borrow_mut().push(info.clone());
-                }
+                r.bind_property_source(info);
                 true
             }
             None => false,
@@ -2556,11 +2540,10 @@ impl Vm<'_> {
                 };
                 let removed = {
                     p.array_update(self, |array| {
-                        if array.contains_key(&key) {
-                            ArrayHandle::make_mut(array).remove(&key)
-                        } else {
-                            None
-                        }
+                        // A miss must not separate the table. Copying a
+                        // nonempty table preserves positions, including holes.
+                        let pos = array.find_pos(&key)?;
+                        Some(ArrayHandle::make_mut(array).remove_at(pos))
                     })
                 }
                 .flatten();

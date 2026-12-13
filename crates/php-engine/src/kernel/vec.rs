@@ -97,9 +97,19 @@ impl<T> KernelVec<T> {
 
     #[inline(always)]
     pub(crate) fn push(&mut self, value: T) {
-        if self.len == self.cap {
+        self.push_with(|| value);
+    }
+
+    /// Reserve before moving a large value out of its current owner. A
+    /// failed allocation or initializer leaves the initialized length intact.
+    #[inline(always)]
+    pub(crate) fn push_with(&mut self, init: impl FnOnce() -> T) {
+        if self.len == self.capacity() {
             self.grow_for(1, false);
         }
+        let value = init();
+        // SAFETY: growth reserved this uninitialized slot, and init cannot
+        // access the exclusively borrowed vector. Publish only after writing.
         unsafe {
             self.ptr.as_ptr().add(self.len).write(value);
         }
@@ -117,14 +127,14 @@ impl<T> KernelVec<T> {
 
     #[inline(always)]
     pub(crate) fn reserve(&mut self, additional: usize) {
-        if additional > self.cap.saturating_sub(self.len) {
+        if additional > self.capacity().saturating_sub(self.len) {
             self.grow_for(additional, false);
         }
     }
 
     #[inline(always)]
     pub(crate) fn reserve_exact(&mut self, additional: usize) {
-        if additional > self.cap.saturating_sub(self.len) {
+        if additional > self.capacity().saturating_sub(self.len) {
             self.grow_for(additional, true);
         }
     }
@@ -153,17 +163,24 @@ impl<T> KernelVec<T> {
             .expect("allocation overflow");
         assert!(bytes <= isize::MAX as usize, "allocation overflow");
 
-        let (new_ptr, new_bin, new_cap, new_overaligned, charge) = if align_of::<T>() <= 8 {
-            let (raw, bin, actual_bytes, charge) = unsafe { alloc_bytes_deferred(bytes) };
-            let actual_cap = actual_bytes / size_of::<T>();
-            (raw.cast::<T>(), bin, actual_cap, false, charge)
+        // Keep logical capacity independent of slab rounding. An exact
+        // reservation may grow into padding without moving the allocation.
+        if let Some(&available) = super::heap::BIN_SIZES.get(self.bin as usize)
+            && bytes <= available
+        {
+            self.cap = target_cap;
+            return;
+        }
+        let (new_ptr, new_bin, new_overaligned, charge) = if align_of::<T>() <= 8 {
+            let (raw, bin, _, charge) = unsafe { alloc_bytes_deferred(bytes) };
+            (raw.cast::<T>(), bin, false, charge)
         } else {
             let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
             let raw = unsafe { alloc(layout) };
             let Some(ptr) = NonNull::new(raw) else {
                 handle_alloc_error(layout);
             };
-            (ptr.cast::<T>(), LARGE_BIN, target_cap, true, bytes)
+            (ptr.cast::<T>(), LARGE_BIN, true, bytes)
         };
 
         let old_ptr = self.ptr;
@@ -178,7 +195,7 @@ impl<T> KernelVec<T> {
         }
 
         self.ptr = new_ptr;
-        self.cap = new_cap;
+        self.cap = target_cap;
         self.bin = new_bin;
         if new_overaligned {
             self.flags |= FLAG_OVERALIGNED;
@@ -779,6 +796,21 @@ impl Drop for KernelU64Buf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_with_transfers_each_owner_once_across_growth() {
+        use std::rc::Rc;
+        let owner = Rc::new(42);
+        let mut values = KernelVec::new();
+        for _ in 0..24 {
+            let mut source = Some(owner.clone());
+            values.push_with(|| source.take().unwrap());
+            assert!(source.is_none());
+        }
+        assert_eq!(Rc::strong_count(&owner), 25);
+        drop(values);
+        assert_eq!(Rc::strong_count(&owner), 1);
+    }
 
     #[test]
     fn kernel_vec_push_pop_retain_split_and_iter() {

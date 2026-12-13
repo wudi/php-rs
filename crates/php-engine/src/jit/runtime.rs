@@ -1017,10 +1017,19 @@ mod tests {
     use crate::jit::{FuncJitState, JitStats, LoopJitState, ValTy};
     use crate::{RequestGuard, Vm};
 
-    fn run(enabled: bool) -> (Vec<u8>, JitStats) {
-        let _request = RequestGuard::begin();
+    // Exercise whole-function plans even when the host has a separate
+    // frame JIT. Keep backend selection local to this VM so tests can run
+    // concurrently without changing process environment variables.
+    fn runtime_vm(enabled: bool) -> Vm<'static> {
         let mut vm = Vm::new();
         vm.jit_enabled = enabled;
+        vm.jit_profile_calls = true;
+        vm
+    }
+
+    fn run(enabled: bool) -> (Vec<u8>, JitStats) {
+        let _request = RequestGuard::begin();
+        let mut vm = runtime_vm(enabled);
         vm.jit_print_stats = false;
         vm.capture_output();
         assert_eq!(
@@ -1079,8 +1088,7 @@ mod tests {
     fn integer_loop_uses_checked_code_for_exit_and_overflow() {
         let execute = |source: &[u8], enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.integer_batches_enabled = false;
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
@@ -1120,8 +1128,7 @@ mod tests {
             include_bytes!("../../../../tests/cases/jit/checked_integer_forward_blocks.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1149,8 +1156,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_float_functions.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1181,8 +1187,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_integer_branch_loop.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1225,8 +1230,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_mixed_numeric.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1262,8 +1266,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_read_only_strings.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1301,8 +1304,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_numeric_intrinsics.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1333,8 +1335,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_read_only_arrays.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1381,8 +1382,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_packed_array_writes.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1431,8 +1431,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_assoc_array_ops.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1478,8 +1477,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_array_key_exists.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1513,8 +1511,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_declared_properties.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1578,8 +1575,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_foreach_osr.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1614,8 +1610,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_whole_foreach.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1653,8 +1648,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_integer_operators.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1687,8 +1681,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_inlines.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1718,7 +1711,14 @@ mod tests {
                     panic!("scalar helper OSR did not compile");
                 };
                 let code = &compiled.entry;
-                assert!(code.uses_inlines());
+                #[cfg(any(
+                    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+                    all(target_arch = "x86_64", target_os = "linux")
+                ))]
+                assert_eq!(code.is_native(), super::super::native_loops_enabled());
+                if !code.is_native() {
+                    assert!(code.uses_inlines());
+                }
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.func_entries >= 2);
                 assert_eq!(stats.loop_osr_entries, 1);
@@ -1734,8 +1734,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_read_only_methods.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1767,8 +1766,7 @@ mod tests {
     #[test]
     fn checked_method_returns_are_inferred_and_guarded() {
         let _request = RequestGuard::begin();
-        let mut vm = Vm::new();
-        vm.jit_enabled = true;
+        let mut vm = runtime_vm(true);
         vm.capture_output();
         assert_eq!(
             vm.run_stdin_source(include_bytes!(
@@ -1804,8 +1802,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_recursion.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1856,8 +1853,7 @@ mod tests {
             include_bytes!("../../../../tests/cases/jit/checked_function_method_calls.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1887,8 +1883,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_method_updates.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1924,8 +1919,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_string_append.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1958,8 +1952,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_string_ropes.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2001,8 +1994,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_string_concat.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2031,8 +2023,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_nested_foreach_osr.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2060,8 +2051,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_string_queries.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2090,8 +2080,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_inline_arguments.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2121,8 +2110,7 @@ mod tests {
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2150,8 +2138,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_osr_blocks.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2188,8 +2175,7 @@ mod tests {
             }
             counted(10000);"#;
         let _request = RequestGuard::begin();
-        let mut vm = Vm::new();
-        vm.jit_enabled = true;
+        let mut vm = runtime_vm(true);
         vm.integer_batches_enabled = false;
         vm.capture_output();
         assert_eq!(vm.run_stdin_source(source), 0);
@@ -2215,8 +2201,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/checked_integer_bitwise.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2241,8 +2226,7 @@ mod tests {
         let source = include_bytes!("../../../../tests/cases/jit/owned_integer_branch.php");
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2279,8 +2263,7 @@ mod tests {
             var_dump(arithmetic_leaf(11, -9, 8));";
         let execute = |enabled| {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -2318,8 +2301,7 @@ mod tests {
         let mut expected = None;
         for enabled in [false, true] {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(
                 vm.run_stdin_source(include_bytes!(
@@ -2382,8 +2364,7 @@ var_dump($sum);
 "#;
         for enabled in [false, true] {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(SOURCE), 0);
             assert_eq!(vm.take_output(), b"int(400)\n");
@@ -2414,8 +2395,7 @@ var_dump($sum);
     fn inlined_helpers_use_current_mutable_words_and_request_literal_tables() {
         for enabled in [false, true] {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(
                 vm.run_stdin_source(include_bytes!(
@@ -2459,8 +2439,7 @@ var_dump($sum);
     fn native_mutable_strings_restore_moved_parameters_and_return_owned_handles() {
         for enabled in [false, true] {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(
                 vm.run_stdin_source(include_bytes!(
@@ -2511,8 +2490,7 @@ var_dump($sum);
     fn checked_string_summaries_cover_binary_osr_and_deopt_without_owner_views() {
         fn run_strings(enabled: bool) -> (Vec<u8>, JitStats) {
             let _request = RequestGuard::begin();
-            let mut vm = Vm::new();
-            vm.jit_enabled = enabled;
+            let mut vm = runtime_vm(enabled);
             vm.capture_output();
             assert_eq!(
                 vm.run_stdin_source(include_bytes!(
@@ -2602,8 +2580,7 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
             Fixture(dir)
         };
         let _request = RequestGuard::begin();
-        let mut vm = Vm::new();
-        vm.jit_enabled = true;
+        let mut vm = runtime_vm(true);
         vm.capture_output();
         assert_eq!(
             vm.run_main_in_request(fixture.0.join("warm.php").to_str().unwrap()),

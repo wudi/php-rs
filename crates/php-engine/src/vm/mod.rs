@@ -479,6 +479,7 @@ pub struct VmState {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
     pub frames: FrameStack,
+    parked_chain: Option<generator::ParkedChain>,
     pub functions: crate::array::FastHashMap<ZStr, FuncRef>,
     pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
@@ -602,8 +603,7 @@ pub struct VmState {
     /// Host opt-in to bounded, process-wide, request-independent AST reuse.
     pub cache_source: bool,
     pub fpm_fast_cache: bool,
-    /// Recycled `ValueBuffer`s for FPM fast mode (24B per buffer, avoids TLS `SLOTS` and `Frame` moves).
-    pub(crate) slot_pool: [Vec<crate::value_buffer::ValueBuffer>; 6],
+    pub(crate) slot_pool: crate::value_buffer::SlotPool,
     /// Recycled `Box<FrameCold>` allocations for FPM fast mode (preserves the
     /// heap `Box` allocation across frames so `Frame.cold` avoids re-boxing).
     #[allow(clippy::vec_box)]
@@ -779,6 +779,9 @@ pub struct VmState {
     /// Whether checked compilation of hot PHP code is enabled.
     #[cfg(feature = "jit")]
     pub jit_enabled: bool,
+    /// Route user calls through the whole-function profiler before frame fusion.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_profile_calls: bool,
     /// Let JIT-specific tests exercise OSR even for loops handled by the interpreter.
     #[cfg(all(test, feature = "jit"))]
     pub(crate) integer_batches_enabled: bool,
@@ -1114,6 +1117,7 @@ impl Vm<'_> {
             request_identity,
             abandoning: false,
             frames: FrameStack::new(),
+            parked_chain: None,
             functions: Default::default(),
             preload_request: None,
             user_function_order: Vec::new(),
@@ -1171,14 +1175,7 @@ impl Vm<'_> {
             sapi_name: sapi,
             cache_source: false,
             fpm_fast_cache: false,
-            slot_pool: [
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ],
+            slot_pool: Default::default(),
             cold_frame_pool: Vec::new(),
             args_pool: Vec::new(),
             closure_ce_cache: None,
@@ -1270,6 +1267,8 @@ impl Vm<'_> {
             jit_globals: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "jit")]
             jit_enabled: crate::jit::default_enabled(),
+            #[cfg(feature = "jit")]
+            jit_profile_calls: crate::jit::native_enabled(),
             #[cfg(all(test, feature = "jit"))]
             integer_batches_enabled: true,
             #[cfg(feature = "jit")]

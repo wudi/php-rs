@@ -173,7 +173,97 @@ pub struct Func {
 
 const FUNC_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<Func>());
 
+/// The operation identified by a resolved global builtin. This caches only
+/// name classification. Argument checks and VM policy still apply at each call.
+macro_rules! fast_builtins {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum FastBuiltin { $($variant),+ }
+
+        impl FastBuiltin {
+            fn from_name(name: &[u8]) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            pub(crate) fn name(self) -> &'static [u8] {
+                match self { $(Self::$variant => $name,)+ }
+            }
+        }
+    };
+}
+
+fast_builtins! {
+    PregMatch => b"preg_match",
+    Strlen => b"strlen",
+    StrContains => b"str_contains",
+    StrStartsWith => b"str_starts_with",
+    StrEndsWith => b"str_ends_with",
+    Strpos => b"strpos",
+    Strspn => b"strspn",
+    Strcspn => b"strcspn",
+    SubstrCompare => b"substr_compare",
+    Ord => b"ord",
+    Strrpos => b"strrpos",
+    Substr => b"substr",
+    Strtolower => b"strtolower",
+    Strtoupper => b"strtoupper",
+    HtmlSpecialChars => b"htmlspecialchars",
+    Trim => b"trim",
+    Ltrim => b"ltrim",
+    Rtrim => b"rtrim",
+    Count => b"count",
+    Sizeof => b"sizeof",
+    ArrayKeyExists => b"array_key_exists",
+    KeyExists => b"key_exists",
+    ArrayValues => b"array_values",
+    ArrayKeys => b"array_keys",
+    ArrayMerge => b"array_merge",
+    ArrayKeyFirst => b"array_key_first",
+    ArrayKeyLast => b"array_key_last",
+    InArray => b"in_array",
+    Explode => b"explode",
+    Implode => b"implode",
+    Join => b"join",
+    StrReplace => b"str_replace",
+    FunctionExists => b"function_exists",
+    IsCallable => b"is_callable",
+    GetClass => b"get_class",
+    ClassExists => b"class_exists",
+    InterfaceExists => b"interface_exists",
+    MethodExists => b"method_exists",
+    Rawurlencode => b"rawurlencode",
+    Urlencode => b"urlencode",
+    ArraySearch => b"array_search",
+    ArrayFirst => b"array_first",
+    ArrayLast => b"array_last",
+    IsA => b"is_a",
+    IsSubclassOf => b"is_subclass_of",
+    Strtr => b"strtr",
+    MbStrtolower => b"mb_strtolower",
+    MbStrtoupper => b"mb_strtoupper",
+    ArrayPad => b"array_pad",
+    IsScalar => b"is_scalar",
+    IsNumeric => b"is_numeric",
+    IsString => b"is_string",
+    IsArray => b"is_array",
+    IsNull => b"is_null",
+    IsInt => b"is_int",
+    IsInteger => b"is_integer",
+    IsLong => b"is_long",
+    IsBool => b"is_bool",
+    IsObject => b"is_object",
+    IsFloat => b"is_float",
+    IsDouble => b"is_double",
+}
+
 struct SharedFunc {
+    positional_values: std::cell::OnceCell<u8>,
+    fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
     func: Func,
     _allocation: FixedHeader<FUNC_REQUEST>,
 }
@@ -188,6 +278,8 @@ impl FuncRef {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedFunc {
+            positional_values: std::cell::OnceCell::new(),
+            fast_builtin: std::cell::OnceCell::new(),
             func,
             _allocation: allocation,
         }))
@@ -197,9 +289,35 @@ impl FuncRef {
         if Rc::get_mut(&mut this.0).is_none() {
             *this = Self::new((**this).clone());
         }
-        &mut Rc::get_mut(&mut this.0)
-            .expect("unique function after copying")
-            .func
+        let shared = Rc::get_mut(&mut this.0).expect("unique function after copying");
+        shared.fast_builtin.take();
+        shared.positional_values.take();
+        &mut shared.func
+    }
+
+    /// Adjacent sends are numbered consecutively from one. A single bound
+    /// therefore covers every argument, including a variadic reference.
+    #[inline]
+    pub(crate) fn accepts_positional_values(&self, count: usize) -> bool {
+        let limit = self.0.positional_values.get_or_init(|| {
+            self.params
+                .iter()
+                .position(|param| param.by_ref)
+                .and_then(|n| u8::try_from(n).ok())
+                .unwrap_or(u8::MAX)
+        });
+        count <= usize::from(*limit)
+    }
+
+    #[inline]
+    pub(crate) fn fast_builtin(&self) -> Option<FastBuiltin> {
+        *self.0.fast_builtin.get_or_init(|| {
+            if self.scope.is_none() && matches!(self.body, FuncBody::Builtin(_)) {
+                FastBuiltin::from_name(self.name.as_bytes())
+            } else {
+                None
+            }
+        })
     }
 
     pub(crate) fn as_ptr(&self) -> *const Func {

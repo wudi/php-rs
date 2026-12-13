@@ -42,14 +42,15 @@ enum Multi {
 #[derive(Clone, Copy, PartialEq)]
 enum Charset {
     Utf8,
+    Latin1,
     Single(&'static [(u8, u32)]),
     Multi(Multi),
 }
 
 /// `charset_map` in html_tables.h: exact, case-insensitive codeset names.
 const CHARSETS: &[(&str, Charset)] = &[
-    ("ISO-8859-1", Charset::Single(map_iso8859_1::MAP)),
-    ("ISO8859-1", Charset::Single(map_iso8859_1::MAP)),
+    ("ISO-8859-1", Charset::Latin1),
+    ("ISO8859-1", Charset::Latin1),
     ("ISO-8859-15", Charset::Single(map_iso8859_15::MAP)),
     ("ISO8859-15", Charset::Single(map_iso8859_15::MAP)),
     ("utf-8", Charset::Utf8),
@@ -85,29 +86,29 @@ const CHARSETS: &[(&str, Charset)] = &[
     ("MacRoman", Charset::Single(map_macroman::MAP)),
 ];
 
-fn known_charset(hint: &[u8]) -> bool {
-    let Ok(name) = std::str::from_utf8(hint) else {
-        return false;
-    };
+fn charset_of(hint: &[u8]) -> Option<Charset> {
+    if hint.eq_ignore_ascii_case(b"UTF-8") {
+        return Some(Charset::Utf8);
+    }
     CHARSETS
         .iter()
-        .any(|(n, _)| n.len() == hint.len() && n.eq_ignore_ascii_case(name))
+        .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(hint))
+        .map(|(_, c)| *c)
 }
 
-fn charset_of(hint: &[u8]) -> Charset {
-    let Ok(name) = std::str::from_utf8(hint) else {
-        return Charset::Utf8;
-    };
-    CHARSETS
-        .iter()
-        .find(|(n, _)| n.len() == hint.len() && n.eq_ignore_ascii_case(name))
-        .map(|(_, c)| *c)
-        .unwrap_or(Charset::Utf8)
-}
+// XML and htmlspecialchars_decode use only the predefined entities.
+const BASIC: &[(&str, u32, u32)] = &[
+    ("amp", 38, 0),
+    ("apos", 39, 0),
+    ("gt", 62, 0),
+    ("lt", 60, 0),
+    ("quot", 34, 0),
+];
 
 fn table(flags: i64) -> &'static [(&'static str, u32, u32)] {
     match flags & DOCTYPE_MASK {
-        16 => ents_xhtml::DECODE, // ENT_XML1 shares the XHTML set
+        16 => BASIC,
+        32 => ents_xhtml::DECODE,
         48 => ents_html5::DECODE,
         _ => ents_html401::DECODE,
     }
@@ -122,19 +123,18 @@ fn encode_table(flags: i64) -> &'static [(u32, &'static str)] {
 }
 
 /// The five characters `htmlspecialchars()` always knows about.
-fn basic(cp: u32, flags: i64) -> Option<&'static str> {
+#[inline]
+fn basic(cp: u32, flags: i64) -> Option<&'static [u8]> {
     match cp {
-        0x22 if flags & QUOTE_DOUBLE != 0 => Some("quot"),
-        0x27 if flags & QUOTE_SINGLE != 0 => {
-            if flags & (16 | 32) != 0 {
-                Some("apos")
-            } else {
-                Some("#039")
-            }
-        }
-        0x26 => Some("amp"),
-        0x3C => Some("lt"),
-        0x3E => Some("gt"),
+        0x22 if flags & QUOTE_DOUBLE != 0 => Some(b"&quot;"),
+        0x27 if flags & QUOTE_SINGLE != 0 => Some(if flags & DOCTYPE_MASK != 0 {
+            b"&apos;"
+        } else {
+            b"&#039;"
+        }),
+        0x26 => Some(b"&amp;"),
+        0x3C => Some(b"&lt;"),
+        0x3E => Some(b"&gt;"),
         _ => None,
     }
 }
@@ -164,27 +164,16 @@ fn cp_allowed(cp: u32, flags: i64) -> bool {
     }
 }
 
-fn to_uni(cs: Charset, byte: u8) -> u32 {
-    match cs {
-        Charset::Utf8 | Charset::Multi(_) => byte as u32,
-        Charset::Single(map) => map
-            .iter()
-            .find(|(b, _)| *b == byte)
-            .map(|(_, cp)| *cp)
-            .unwrap_or(0xFFFF),
-    }
-}
-
-/// `map_to_unicode` is a plain table lookup, so unmapped bytes come back as 0
-/// rather than 0xFFFF.
+/// Generated single-byte maps have one ordered entry for each byte.
 fn to_uni_exact(cs: Charset, byte: u8) -> u32 {
-    match cs {
-        Charset::Single(map) => map
-            .iter()
-            .find(|(b, _)| *b == byte)
-            .map_or(0, |(_, cp)| *cp),
-        _ => to_uni(cs, byte),
-    }
+    let map = match cs {
+        Charset::Latin1 => map_iso8859_1::MAP,
+        Charset::Single(map) => map,
+        Charset::Utf8 | Charset::Multi(_) => return byte as u32,
+    };
+    let (key, cp) = map[byte as usize];
+    debug_assert_eq!(key, byte);
+    cp
 }
 
 /// `map_from_unicode` for the multi-byte codesets: only ASCII round-trips.
@@ -197,6 +186,7 @@ fn from_multi(m: Multi, cp: u32) -> Option<u8> {
 fn from_uni(cs: Charset, cp: u32) -> Option<u8> {
     match cs {
         Charset::Utf8 => (cp < 0x80).then_some(cp as u8),
+        Charset::Latin1 => u8::try_from(cp).ok(),
         Charset::Single(map) => map.iter().find(|(_, c)| *c == cp).map(|(b, _)| *b),
         Charset::Multi(m) => from_multi(m, cp),
     }
@@ -227,13 +217,7 @@ pub fn escape_html_compat(vm: &Vm, st: &[u8]) -> Vec<u8> {
 }
 
 fn default_cs(vm: &Vm) -> Charset {
-    match default_charset(vm).as_slice() {
-        b"UTF-8" | b"utf-8" | b"" => Charset::Utf8,
-        name => CHARSETS
-            .iter()
-            .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(name))
-            .map_or(Charset::Utf8, |(_, c)| *c),
-    }
+    charset_of(default_charset(vm)).unwrap_or(Charset::Utf8)
 }
 
 /// `php_escape_html_entities_ex` with `all = 1`, `charset_hint = NULL` and
@@ -296,13 +280,23 @@ fn escape(st: &[u8], flags: i64, double_encode: bool, all: bool, cs: Charset) ->
                     return Vec::new();
                 }
             },
-            Charset::Single(_) if all => (to_uni_exact(cs, st[i]), 1),
-            Charset::Single(_) => (to_uni(cs, st[i]), 1),
+            Charset::Single(_) if all => {
+                let cp = to_uni_exact(cs, st[i]);
+                // A missing map entry preserves the original octet, even
+                // when ENT_DISALLOWED filters real Unicode code points.
+                if cp == 0xFFFF {
+                    out.push(st[i]);
+                    i += 1;
+                    continue;
+                }
+                (cp, 1)
+            }
+            Charset::Latin1 | Charset::Single(_) => (st[i] as u32, 1),
         };
         if cp == b'&' as u32 {
             // a valid entity is copied whole, not re-encoded
             match (!double_encode)
-                .then(|| valid_entity_at(st, i + 1, flags, all, cs))
+                .then(|| valid_entity_at(&st[i + 1..], flags))
                 .flatten()
             {
                 Some(n) => {
@@ -333,25 +327,20 @@ fn escape(st: &[u8], flags: i64, double_encode: bool, all: bool, cs: Charset) ->
                 continue;
             }
         }
-        let name = if all {
-            basic(cp, flags).or_else(|| {
-                enc.binary_search_by_key(&cp, |x| x.0)
-                    .ok()
-                    .map(|k| enc[k].1)
-            })
-        } else {
-            basic(cp, flags)
-        };
-        if let Some(e) = name {
+        if !all && let Some(entity) = basic(cp, flags) {
+            out.extend_from_slice(entity);
+            i += len;
+            continue;
+        }
+        if all && let Ok(k) = enc.binary_search_by_key(&cp, |x| x.0) {
             out.push(b'&');
-            out.extend_from_slice(e.as_bytes());
+            out.extend_from_slice(enc[k].1.as_bytes());
             out.push(b';');
             i += len;
             continue;
         }
-        // an unmapped byte (0) or a disallowed code point becomes U+FFFD; for
-        // a non-Unicode charset without entity lookup only ASCII is known
-        let bad = if all || cs == Charset::Utf8 {
+        // Without a Unicode mapping only ASCII control bytes can be checked.
+        let bad = if all || matches!(cs, Charset::Utf8 | Charset::Latin1) {
             !cp_allowed(cp, flags)
         } else {
             st[i] <= 0x7D && !cp_allowed(st[i] as u32, flags)
@@ -413,41 +402,38 @@ fn utf8_at(st: &[u8], i: usize) -> Option<(u32, usize)> {
 fn multi_char(m: Multi, st: &[u8], i: usize) -> Result<(u32, usize), usize> {
     let c = st[i];
     let at = |k: usize| st.get(i + k).copied();
-    // a lead byte with a valid trail, else the number of bytes to consume
-    let pair = |trail: fn(u8) -> bool, lead: fn(u8) -> bool| match at(1) {
+    // On an invalid pair keep the second byte if it can begin a character,
+    // including ASCII delimiters that must still be processed by the caller.
+    let pair = |trail: fn(u8) -> bool, restart: fn(u8) -> bool| match at(1) {
         Some(n) if trail(n) => Ok(((c as u32) << 8 | n as u32, 2)),
-        Some(n) if lead(n) => Err(1),
-        Some(_) => Err(2),
-        None => Err(1),
+        Some(n) if !restart(n) => Err(2),
+        _ => Err(1),
     };
     match m {
         Multi::Big5 | Multi::Big5Hkscs => {
-            let lead = |c: u8| (0x81..=0xFE).contains(&c);
-            let trail = |c: u8| (0x40..=0x7E).contains(&c) || (0xA1..=0xFE).contains(&c);
-            if lead(c) {
-                return pair(trail, lead);
-            }
-            // BIG5-HKSCS rejects 0x80 and 0xFF outright, BIG5 passes them
-            if m == Multi::Big5Hkscs && matches!(c, 0x80 | 0xFF) {
-                return Err(1);
+            if (0x81..=0xFE).contains(&c) {
+                let trail = |n: u8| (0x40..=0x7E).contains(&n) || (0xA1..=0xFE).contains(&n);
+                return if m == Multi::Big5 {
+                    pair(trail, |_| true)
+                } else {
+                    pair(trail, |n| !matches!(n, 0x80 | 0xFF))
+                };
             }
             Ok((c as u32, 1))
         }
         Multi::Gb2312 => {
-            let lead = |c: u8| (0xA1..=0xFE).contains(&c);
-            if lead(c) {
-                return pair(lead, lead);
+            let valid = |n: u8| !matches!(n, 0x8E | 0x8F | 0xA0 | 0xFF);
+            if (0xA1..=0xFE).contains(&c) {
+                return pair(|n| (0xA1..=0xFE).contains(&n), valid);
             }
-            if lead(c) || (c != 0x8E && c != 0x8F && c != 0xA0 && c != 0xFF) {
-                return Ok((c as u32, 1));
-            }
-            Err(1)
+            if valid(c) { Ok((c as u32, 1)) } else { Err(1) }
         }
         Multi::Sjis => {
-            let lead = |c: u8| (0x81..=0x9F).contains(&c) || (0xE0..=0xFC).contains(&c);
-            let trail = |c: u8| (0x40..=0xFC).contains(&c) && c != 0x7F;
-            if lead(c) {
-                return pair(trail, lead);
+            if (0x81..=0x9F).contains(&c) || (0xE0..=0xFC).contains(&c) {
+                return pair(
+                    |n| (0x40..=0xFC).contains(&n) && n != 0x7F,
+                    |n| n != 0x80 && n != 0xA0 && n < 0xFD,
+                );
             }
             if c < 0x80 || (0xA1..=0xDF).contains(&c) {
                 return Ok((c as u32, 1));
@@ -508,14 +494,11 @@ fn utf8_char(st: &[u8], i: usize) -> Result<(u32, usize), usize> {
         0xF0..=0xF4 => (4, 0x10000),
         _ => return Err(1),
     };
-    if avail < need {
+    if avail < need || (1..need).any(|k| !trail(st[i + k])) {
         // stop at the first byte past the end or the first lead byte
         return Err((1..need)
             .find(|&k| i + k >= st.len() || lead(st[i + k]))
             .unwrap_or(need));
-    }
-    if let Some(k) = (1..need).find(|&k| !trail(st[i + k])) {
-        return Err(if lead(st[i + k]) { k } else { need });
     }
     let mut cp = (c as u32) & (0xFF >> (need + 1));
     for k in 1..need {
@@ -527,77 +510,96 @@ fn utf8_char(st: &[u8], i: usize) -> Result<(u32, usize), usize> {
     Ok((cp, need))
 }
 
-/// `unescape_inverse_map`: the length of a valid entity starting at the `&`
-/// at `at`, or None.
-fn valid_entity_at(st: &[u8], at: usize, flags: i64, _all: bool, _cs: Charset) -> Option<usize> {
-    if at >= st.len() {
+/// Parse the bytes after '&'. Stop at the first non-name byte so a run of
+/// ampersands cannot repeatedly scan the entire remaining input. The consumed
+/// length includes the semicolon. Numeric references can have unlimited padding.
+fn parse_entity(rest: &[u8], flags: i64, all: bool) -> Option<(u32, u32, usize)> {
+    if rest.first() == Some(&b'#') {
+        let hex = matches!(rest.get(1), Some(b'x' | b'X'));
+        let start = if hex { 2 } else { 1 };
+        let mut end = start;
+        while let Some(byte) = rest.get(end) {
+            if !(byte.is_ascii_digit() || hex && byte.is_ascii_hexdigit()) {
+                break;
+            }
+            end += 1;
+        }
+        if start == end || rest.get(end) != Some(&b';') {
+            return None;
+        }
+        let digits = std::str::from_utf8(&rest[start..end]).ok()?;
+        let cp = u32::from_str_radix(digits, if hex { 16 } else { 10 }).ok()?;
+        return (cp <= 0x10ffff).then_some((cp, 0, end + 1));
+    }
+    let end = rest.iter().position(|c| !c.is_ascii_alphanumeric())?;
+    if end == 0 || rest[end] != b';' {
         return None;
     }
-    if st[at] == b'#' {
-        let mut i = at + 1;
-        let hex = matches!(st.get(i), Some(b'x' | b'X'));
-        if hex {
-            i += 1;
-        }
-        let start = i;
-        while i < st.len()
-            && (if hex {
-                st[i].is_ascii_hexdigit()
-            } else {
-                st[i].is_ascii_digit()
-            })
-        {
-            i += 1;
-        }
-        if i == start || st.get(i) != Some(&b';') {
-            return None;
-        }
-        let digits = std::str::from_utf8(&st[start..i]).ok()?;
-        let cp = u32::from_str_radix(digits, if hex { 16 } else { 10 }).ok()?;
-        // without ENT_DISALLOWED this only rejects out-of-range references
-        if cp > 0x10FFFF || flags & DISALLOWED != 0 && !numeric_allowed(cp, flags) {
-            return None;
-        }
-        return Some(i + 1 - at);
+    let name = &rest[..end];
+    let list = if all { table(flags) } else { BASIC };
+    if !all && flags & DOCTYPE_MASK == 0 && name == b"apos" {
+        return None;
     }
-    let end = st[at..].iter().position(|&c| c == b';').map(|p| at + p)?;
-    let name = std::str::from_utf8(&st[at..end]).ok()?;
-    table(flags)
-        .binary_search_by(|x| x.0.cmp(name))
-        .ok()
-        .map(|_| end + 1 - at)
+    let k = list.binary_search_by(|x| x.0.as_bytes().cmp(name)).ok()?;
+    Some((list[k].1, list[k].2, end + 1))
 }
 
-/// `html_entity_decode`.
+fn valid_entity_at(rest: &[u8], flags: i64) -> Option<usize> {
+    let (cp, _, used) = parse_entity(rest, flags, true)?;
+    if rest[0] == b'#' && flags & DISALLOWED != 0 && !numeric_allowed(cp, flags) {
+        return None;
+    }
+    Some(used)
+}
+
+/// Copy literal spans in bulk. Only a successful entity consumes more than
+/// the ampersand, so a malformed prefix never hides a later valid entity.
 fn decode(st: &[u8], flags: i64, all: bool, cs: Charset) -> Vec<u8> {
-    let list = table(flags);
     let mut out = Vec::with_capacity(st.len());
-    let mut i = 0;
-    while i < st.len() {
-        if st[i] == b'&'
-            && let Some((cp, cp2, used)) = entity_at(st, i, flags, all, list)
-        {
-            match cs {
-                Charset::Utf8 => {
-                    for cp in [cp, cp2] {
-                        if cp != 0 {
-                            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-                            out.extend_from_slice(ch.to_string().as_bytes());
-                        }
-                    }
-                }
-                Charset::Single(_) | Charset::Multi(_) => match from_uni(cs, cp) {
-                    Some(b) if cp2 == 0 => out.push(b),
-                    _ => out.extend_from_slice(&st[i..i + used]),
-                },
-            }
-            i += used;
+    let mut start = 0;
+    for i in memchr::memchr_iter(b'&', st) {
+        let rest = &st[i + 1..];
+        let Some((cp, cp2, used)) = parse_entity(rest, flags, all) else {
+            continue;
+        };
+        if !quoted_ok(cp, flags) {
             continue;
         }
-        out.push(st[i]);
-        i += 1;
+        if rest[0] == b'#'
+            && (!cp_allowed(cp, flags)
+                || flags & DOCTYPE_MASK == 48 && cp == 0xD
+                || !all && !matches!(cp, 0x27 | 0x22 | 0x26 | 0x3C | 0x3E))
+        {
+            continue;
+        }
+        if cs == Charset::Utf8 {
+            out.extend_from_slice(&st[start..i]);
+            let mut buf = [0; 4];
+            for code in [cp, cp2] {
+                if code != 0 {
+                    let ch = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        } else if cp2 == 0
+            && let Some(byte) = from_uni(cs, cp)
+        {
+            out.extend_from_slice(&st[start..i]);
+            out.push(byte);
+        } else {
+            continue;
+        }
+        start = i + 1 + used;
     }
+    out.extend_from_slice(&st[start..]);
     out
+}
+
+pub(super) fn decode_specialchars(st: ZStr, flags: i64) -> ZStr {
+    if memchr::memchr(b'&', &st).is_none() {
+        return st;
+    }
+    ZStr::new(decode(&st, flags, false, Charset::Utf8))
 }
 
 /// `numeric_entity_is_allowed`, less restrictive than `cp_allowed`.
@@ -615,87 +617,57 @@ fn numeric_allowed(cp: u32, flags: i64) -> bool {
     }
 }
 
-fn entity_at(
-    st: &[u8],
-    i: usize,
-    flags: i64,
-    all: bool,
-    list: &[(&str, u32, u32)],
-) -> Option<(u32, u32, usize)> {
-    let rest = &st[i..];
-    if rest.get(1) == Some(&b'#') {
-        let hex = matches!(rest.get(2), Some(b'x' | b'X'));
-        let start = if hex { 3 } else { 2 };
-        let mut j = start;
-        while j < rest.len()
-            && (if hex {
-                rest[j].is_ascii_hexdigit()
-            } else {
-                rest[j].is_ascii_digit()
-            })
-        {
-            j += 1;
-        }
-        if j == start || rest.get(j) != Some(&b';') {
-            return None;
-        }
-        let digits = std::str::from_utf8(&rest[start..j]).ok()?;
-        let cp = u32::from_str_radix(digits, if hex { 16 } else { 10 }).ok()?;
-        // decode uses the stricter rule; HTML5 alone rejects U+000D
-        if !cp_allowed(cp, flags)
-            || flags & DOCTYPE_MASK == 48 && cp == 0xD
-            || !all && !(cp == 0x27 || cp == 0x22 || cp == 0x26 || cp == 0x3C || cp == 0x3E)
-        {
-            return None;
-        }
-        return quoted_ok(cp, flags).then_some((cp, 0, j + 1));
-    }
-    let end = rest.iter().position(|&c| c == b';')?;
-    let name = std::str::from_utf8(&rest[1..end]).ok()?;
-    let (cp, cp2) = match list.binary_search_by(|x| x.0.cmp(name)) {
-        Ok(k) => (list[k].1, list[k].2),
-        Err(_) if name == "apos" && flags & (16 | 32) != 0 => (0x27, 0),
-        Err(_) => return None,
-    };
-    quoted_ok(cp, flags).then_some((cp, cp2, end + 1))
-}
-
 /// Entities for the quote characters respect the quote flags.
 fn quoted_ok(cp: u32, flags: i64) -> bool {
     (cp != 0x27 || flags & QUOTE_SINGLE != 0) && (cp != 0x22 || flags & QUOTE_DOUBLE != 0)
 }
 
 /// `get_default_charset`: internal_encoding, then default_charset
-fn default_charset(vm: &Vm) -> Vec<u8> {
+fn default_charset<'a>(vm: &'a Vm) -> &'a [u8] {
     for k in [b"internal_encoding".as_slice(), b"default_charset"] {
         if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
-            return v.to_vec();
+            return v.as_bytes();
         }
     }
-    b"UTF-8".to_vec()
+    b"UTF-8"
+}
+
+fn charset_hint<'a>(vm: &'a Vm, hint: &'a [u8]) -> &'a [u8] {
+    // determine_charset reads a NUL-terminated hint and defaults an empty name.
+    let hint = crate::zval::prefix_nul(hint);
+    if hint.is_empty() {
+        default_charset(vm)
+    } else {
+        hint
+    }
 }
 
 fn charset_arg(vm: &mut Vm, args: &CallArgs) -> Charset {
-    // an empty hint falls back to default_charset
-    let hint = match args.get(2).as_deref() {
-        Some(Zval::Str(s)) if !s.is_empty() => s.to_vec(),
-        Some(v) if !v.is_null() => match vm.zval_to_bytes_silent(v) {
-            b if b.is_empty() => default_charset(vm),
-            b => b,
-        },
-        _ => default_charset(vm),
+    let arg = arg(args, 2);
+    let converted;
+    let hint = match &arg {
+        Zval::Str(s) => s.as_bytes(),
+        Zval::Null | Zval::Undef => b"",
+        value => {
+            converted = vm.zval_to_bytes_silent(value);
+            &converted[..]
+        }
     };
-    let cs = charset_of(&hint);
-    if !known_charset(&hint) {
-        // php_error_docref prefixes the calling function's name
-        let m = format!(
-            "Charset \"{}\" is not supported, assuming UTF-8",
-            String::from_utf8_lossy(&hint)
-        );
-        let f = vm.current_function_name();
-        vm.warn(format!("{f}(): {m}"));
+    let hint = charset_hint(vm, hint);
+    if let Some(cs) = charset_of(hint) {
+        return cs;
     }
-    cs
+    let m = format!(
+        "Charset \"{}\" is not supported, assuming UTF-8",
+        String::from_utf8_lossy(hint)
+    );
+    let f = vm.current_function_name();
+    if vm.ini_on(b"html_errors") {
+        vm.docref_warning(&f, &escape_html_compat(vm, m.as_bytes()));
+    } else {
+        vm.docref_warning(&f, m.as_bytes());
+    }
+    Charset::Utf8
 }
 
 /// `LIMIT_ALL`: partial charsets and XML 1.0 only get the basic entities.
@@ -713,19 +685,98 @@ fn partial_notice(vm: &mut Vm, all: bool, cs: Charset) {
     }
 }
 
-fn htmlspecialchars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let st = match arg(args, 0) {
-        Zval::Str(s) => s.to_vec(),
-        v => vm.zval_to_bytes_silent(&v),
+/// No conversion or diagnostic may run while the VM lends us its operands.
+pub(crate) fn fast_specialchars(vm: &Vm, args: &[&Zval]) -> Option<Zval> {
+    let [Zval::Str(st), rest @ ..] = args else {
+        return None;
     };
+    let flags = match rest.first().copied() {
+        None => QUOTE_SINGLE | QUOTE_DOUBLE | SUBSTITUTE_ERRORS,
+        Some(Zval::Long(n)) => *n,
+        _ => return None,
+    };
+    let hint = match rest.get(1).copied() {
+        None | Some(Zval::Null) => b"".as_slice(),
+        Some(Zval::Str(s)) => s.as_bytes(),
+        _ => return None,
+    };
+    let double_encode = match rest.get(2).copied() {
+        None => true,
+        Some(Zval::Bool(b)) if rest.len() == 3 => *b,
+        _ => return None,
+    };
+    if st.is_empty() {
+        return Some(Zval::Str(ZStr::interned_empty()));
+    }
+    let cs = if hint.eq_ignore_ascii_case(b"UTF-8") {
+        Charset::Utf8
+    } else {
+        charset_of(charset_hint(vm, hint))?
+    };
+    Some(specialchars_value(st, flags, double_encode, cs))
+}
+
+fn specialchars_value(st: &[u8], flags: i64, double_encode: bool, cs: Charset) -> Zval {
+    // Only ASCII bytes can introduce an entity in valid UTF-8. Keep malformed
+    // sequences, entity recognition and code-point filtering in the decoder.
+    if cs != Charset::Utf8
+        || !double_encode
+        || flags & DISALLOWED != 0
+        || st.len() > u32::MAX as usize / 6
+        || !st.is_ascii() && std::str::from_utf8(st).is_err()
+    {
+        return Zval::Str(ZStr::new(escape(st, flags, double_encode, false, cs)));
+    }
+    let mut len = st.len();
+    let mut first = st.len();
+    for (i, &b) in st.iter().enumerate() {
+        if let Some(entity) = basic(b as u32, flags) {
+            first = first.min(i);
+            len += entity.len() - 1;
+        }
+    }
+    if crate::mem::demand_string_bytes(len) {
+        return Zval::Str(ZStr::interned_empty());
+    }
+    // PHP allocates a distinct string even when no characters change.
+    if first == st.len() {
+        return Zval::Str(ZStr::from_slice(st));
+    }
+    let mut out = ZStr::with_capacity(len);
+    let mut start = 0;
+    for i in first..st.len() {
+        if let Some(entity) = basic(st[i] as u32, flags) {
+            out.extend_from_slice(&st[start..i]);
+            out.extend_from_slice(entity);
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&st[start..]);
+    debug_assert_eq!(out.len(), len);
+    Zval::Str(out)
+}
+
+fn htmlspecialchars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let input = arg(args, 0);
+    let converted;
+    let st = match &input {
+        Zval::Str(s) => s.as_bytes(),
+        v => {
+            converted = vm.zval_to_bytes_silent(v);
+            &converted[..]
+        }
+    };
+    if st.is_empty() {
+        return Zval::Str(ZStr::interned_empty());
+    }
     let flags = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
-        3 | 8
+        QUOTE_SINGLE | QUOTE_DOUBLE | SUBSTITUTE_ERRORS
     };
     let de = !has_arg(args, 3) || crate::vm::ops::truthy(&arg(args, 3));
     let cs = charset_arg(vm, args);
-    Zval::Str(ZStr::new(escape(&st, flags, de, false, cs)))
+    specialchars_value(st, flags, de, cs)
 }
 
 fn htmlentities(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -733,6 +784,9 @@ fn htmlentities(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
     };
+    if st.is_empty() {
+        return Zval::Str(ZStr::interned_empty());
+    }
     let flags = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
@@ -755,6 +809,9 @@ fn html_entity_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         3 | 8
     };
+    if memchr::memchr(b'&', &st).is_none() {
+        return Zval::Str(st);
+    }
     let cs = charset_arg(vm, args);
     Zval::Str(ZStr::new(decode(&st, flags, true, cs)))
 }
@@ -763,7 +820,7 @@ fn html_entity_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn key_of(cs: Charset, cp: u32) -> Option<Vec<u8>> {
     match cs {
         Charset::Utf8 => char::from_u32(cp).map(|c| c.to_string().into_bytes()),
-        Charset::Single(_) => from_uni(cs, cp).map(|b| vec![b]),
+        Charset::Latin1 | Charset::Single(_) => from_uni(cs, cp).map(|b| vec![b]),
         Charset::Multi(m) => from_multi(m, cp).map(|b| vec![b]),
     }
 }
@@ -844,7 +901,7 @@ fn get_html_translation_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     put(key_of(cs, 0x27).unwrap_or_default(), e);
                 }
             }
-            Charset::Single(_) => {
+            Charset::Latin1 | Charset::Single(_) => {
                 for byte in 0..=0xFFu8 {
                     let cp = to_uni_exact(cs, byte);
                     if !quoted(cp) {

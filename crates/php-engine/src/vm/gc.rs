@@ -574,6 +574,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
     // an in-progress foreach in a suspended frame
     for (_, it) in f.iters() {
         match it {
+            crate::vm::iter::FeIter::Fetching => {}
             crate::vm::iter::FeIter::Arr { arr, .. } => arr_key(graph, arr, out),
             crate::vm::iter::FeIter::ArrRef { r, .. } => out.push(graph.reference(&r.0)),
             crate::vm::iter::FeIter::Pdo { obj, ahead, .. } => {

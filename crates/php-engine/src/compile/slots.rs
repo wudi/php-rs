@@ -1,12 +1,15 @@
 //! Reuse temporary storage whose lifetime ends with an explicit take.
 
 use crate::opcode::{Op, OpArray, Opcode, Operand};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 #[derive(Default)]
 struct Temp {
     definition: Option<usize>,
     read: Option<usize>,
-    dedicated: bool,
+    pinned: bool,
+    taken: bool,
     scalar_only: bool,
 }
 
@@ -170,24 +173,16 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
             if let Operand::Tmp(slot) = value {
                 let temp = &mut temps[(slot - cvs) as usize];
                 let multi_read = temp.read.replace(ip).is_some();
-                if multi_read || protected[ip] {
-                    temp.dedicated = true;
-                    temp.scalar_only = false;
-                } else if !takes_operand(op.code, operand, previous) {
-                    temp.dedicated = true;
-                }
+                temp.pinned |= multi_read || protected[ip];
+                temp.taken = takes_operand(op.code, operand, previous);
             }
         }
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
-            let multi_def = temp.definition.replace(ip).is_some();
-            if multi_def || protected[ip] {
-                temp.dedicated = true;
-                temp.scalar_only = false;
-            } else if produces_scalar_temporary(op.code) {
-                temp.scalar_only = true;
-            } else if !produces_temporary(op.code) {
-                temp.dedicated = true;
+            temp.pinned |= temp.definition.replace(ip).is_some() || protected[ip];
+            temp.scalar_only = produces_scalar_temporary(op.code);
+            if !temp.scalar_only && !produces_temporary(op.code) {
+                temp.pinned = true;
             }
         }
         previous = Some(op.code);
@@ -195,54 +190,63 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
 
     let mut next = cvs;
     let mut mapping = vec![0; temp_count];
-    // Pool of reusable scalar-only temp slots: `(slot, assigned_intervals)`.
-    // Because scalar values (`Bool`/`Long`/`Null`) have no destructors, any two
-    // non-overlapping single-block scalar temporaries can safely share a slot.
-    let mut scalar_pool: Vec<(u32, Vec<(usize, usize)>)> = Vec::new();
-    // Only coalesce adjacent logical slots and keep their original order for
-    // general (potentially heap-owning) temporaries.
-    // An exception can leave a temporary live before its consuming opcode.
-    // At most one owner in each group can be live, so frame drop order stays
-    // the same even when no consuming opcode runs.
-    let mut group: Option<(usize, usize)> = None;
-    for (index, temp) in temps.into_iter().enumerate() {
-        if temp.scalar_only
-            && let (Some(start), Some(end)) = (temp.definition, temp.read)
-            && start < end
-            && blocks[start] == blocks[end]
-        {
-            if let Some((slot, intervals)) = scalar_pool
-                .iter_mut()
-                .find(|(_, ivs)| ivs.iter().all(|&(s, e)| end < s || start > e))
-            {
-                mapping[index] = *slot;
-                intervals.push((start, end));
-            } else {
-                mapping[index] = next;
-                scalar_pool.push((next, vec![(start, end)]));
-                next += 1;
-            }
+    // The two pools own disjoint physical slots. An intervening scalar may
+    // allocate a slot, so the most recently allocated slot need not belong
+    // to the last heap-owning temporary.
+    let mut scalars = BinaryHeap::<Reverse<(usize, u32)>>::new();
+    let mut owners = Vec::<(u32, usize)>::new();
+    let mut depth = 0;
+    let mut last_start = 0;
+    for (dest, temp) in mapping.iter_mut().zip(temps) {
+        let interval = temp
+            .definition
+            .zip(temp.read)
+            .filter(|&(start, end)| !temp.pinned && start < end && blocks[start] == blocks[end]);
+        let Some((start, end)) = interval.filter(|_| temp.scalar_only || temp.taken) else {
+            // An owner with unknown lifetime must keep its position relative
+            // to every other owner, including on exceptional exits.
+            owners.clear();
+            depth = 0;
+            *dest = next;
+            next += 1;
             continue;
-        }
-        let interval = if !temp.dedicated
-            && let (Some(start), Some(end)) = (temp.definition, temp.read)
-            && start < end
-            && blocks[start] == blocks[end]
-        {
-            Some((start, end))
-        } else {
-            None
         };
-        if let (Some((lo, hi)), Some((start, end))) = (group, interval)
-            && (hi < start || end < lo)
-        {
-            mapping[index] = next - 1;
-            group = Some((lo.min(start), hi.max(end)));
+        if temp.scalar_only {
+            // Only the last use of each scalar slot matters. Intervals are
+            // closed because the result cannot overwrite either input.
+            *dest = if let Some(&Reverse((last, slot))) = scalars.peek()
+                && last < start
+            {
+                scalars.pop();
+                slot
+            } else {
+                let slot = next;
+                next += 1;
+                slot
+            };
+            scalars.push(Reverse((end, *dest)));
             continue;
         }
-        mapping[index] = next;
-        next += 1;
-        group = interval;
+
+        // Keep live owners ordered by logical slot. Reuse only an expired
+        // suffix, never a hole below another live owner. If allocation and
+        // definition order differ, start a fresh run.
+        if start < last_start {
+            owners.clear();
+            depth = 0;
+        }
+        last_start = start;
+        while depth > 0 && owners[depth - 1].1 < start {
+            depth -= 1;
+        }
+        if depth == owners.len() {
+            owners.push((next, end));
+            next += 1;
+        } else {
+            owners[depth].1 = end;
+        }
+        *dest = owners[depth].0;
+        depth += 1;
     }
     if next >= oa.num_slots {
         return;
@@ -309,6 +313,39 @@ mod tests {
                 _ => 3,
             };
             assert_eq!(assign.op2, Operand::Tmp(expected));
+        }
+    }
+
+    #[test]
+    fn overlapping_scalar_and_owned_values_never_alias() {
+        let mut oa = OpArray {
+            num_slots: 81,
+            vars: vec![crate::zval::ZStr::from("text")],
+            ..OpArray::default()
+        };
+        let cv = Operand::Cv(0);
+        let skip = Operand::Unused;
+        for i in (1..81).step_by(4) {
+            let [a, n, b, c] = [i, i + 1, i + 2, i + 3].map(Operand::Tmp);
+            oa.ops.push(op(Opcode::Concat, cv, cv, a));
+            oa.ops.push(op(Opcode::Assign, cv, a, skip));
+            oa.ops.push(op(Opcode::Strlen, cv, skip, n));
+            oa.ops.push(op(Opcode::Concat, cv, cv, b));
+            oa.ops.push(op(Opcode::Concat, n, b, c));
+            oa.ops.push(op(Opcode::Echo, c, skip, skip));
+        }
+        reuse_temporaries(&mut oa);
+        assert_eq!(oa.num_slots, 4);
+        let (expressions, remainder) = oa.ops.as_chunks::<6>();
+        assert!(remainder.is_empty());
+        for ops in expressions {
+            let concat = &ops[4];
+            assert_eq!(concat.op1, ops[2].result);
+            assert_eq!(concat.op2, ops[3].result);
+            assert_ne!(concat.op1, concat.op2);
+            assert_ne!(concat.result, concat.op1);
+            assert_ne!(concat.result, concat.op2);
+            assert_eq!(ops[0].result, ops[3].result);
         }
     }
 

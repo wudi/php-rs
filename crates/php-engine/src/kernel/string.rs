@@ -198,6 +198,11 @@ impl StringHandle {
     }
 
     #[inline]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::alloc_with_bytes(&[], capacity, StringViewFlags::Plain)
+    }
+
+    #[inline]
     pub(crate) fn from_buffer(bytes: crate::byte_buffer::ByteBuffer) -> Self {
         let (handle, charge) =
             Self::alloc_with_bytes_deferred(&bytes, bytes.len(), StringViewFlags::Plain);
@@ -381,16 +386,23 @@ impl StringHandle {
         }
     }
 
-    /// Lowercase ASCII bytes in place (COW if shared).
     #[inline]
-    pub(crate) fn make_ascii_lowercase_mut(&mut self) {
+    fn unique_bytes_mut(&mut self) -> &mut [u8] {
         let len = self.header().len as usize;
         self.ensure_unique_cap(len);
-        unsafe {
-            let data =
-                slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE), len);
-            data.make_ascii_lowercase();
-        }
+        // SAFETY: the initialized payload is now exclusively owned, with
+        // hash and view flags reset before its bytes can change.
+        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE), len) }
+    }
+
+    #[inline]
+    pub(crate) fn make_ascii_lowercase_mut(&mut self) {
+        self.unique_bytes_mut().make_ascii_lowercase();
+    }
+
+    #[inline]
+    pub(crate) fn make_ascii_uppercase_mut(&mut self) {
+        self.unique_bytes_mut().make_ascii_uppercase();
     }
 
     #[inline]

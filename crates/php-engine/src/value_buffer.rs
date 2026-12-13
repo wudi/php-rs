@@ -52,12 +52,19 @@ impl ValueBuffer {
         Self { values }
     }
 
+    /// Parameter CVs already occupy the leading slots. Only initialize the
+    /// remaining locals once the call has passed argument validation.
     #[inline]
-    pub(crate) fn into_frame_slots(mut self, count: usize) -> Self {
-        if self.values.len() < count {
-            self.values.resize_undef_exact(count);
+    pub(crate) fn take_frame_slots(&mut self, count: usize) -> Self {
+        if !self.is_empty() && self.capacity() >= count && self.len() <= count {
+            let mut slots = std::mem::take(self);
+            slots.resize_undef(count);
+            return slots;
         }
-        self
+        let mut slots = Self::undef(count);
+        let n = self.len().min(count);
+        slots[..n].swap_with_slice(&mut self[..n]);
+        slots
     }
 
     #[inline(always)]
@@ -80,21 +87,6 @@ impl ValueBuffer {
         self.values.push(value);
     }
 
-    #[inline(always)]
-    pub(crate) fn push_reusing_first_slots(
-        &mut self,
-        value: Zval,
-        callee_slots: impl FnOnce() -> Option<u32>,
-    ) {
-        if self.values.capacity() == 0
-            && let Some(count) = callee_slots()
-        {
-            let count = (count as usize).max(4);
-            self.values.reserve_exact(count);
-        }
-        self.values.push(value);
-    }
-
     #[inline]
     pub fn resize(&mut self, len: usize, value: Zval) {
         self.values.resize_values(len, value);
@@ -103,29 +95,6 @@ impl ValueBuffer {
     #[inline(always)]
     pub(crate) fn resize_undef(&mut self, len: usize) {
         self.values.resize_undef(len);
-    }
-
-    #[inline(always)]
-    pub(crate) fn clear_keep_capacity(&mut self) {
-        self.values.retire_slots();
-    }
-
-    /// Reset `0..used` to `Zval::Undef` in place while keeping `len` unchanged,
-    /// skipping `drop_in_place<Zval>` for scalar/undef slots.
-    #[inline]
-    pub(crate) fn reset_undef_in_place(&mut self, used: usize) {
-        let n = used.min(self.values.len());
-        for slot in &mut self.values[..n] {
-            match slot {
-                Zval::Undef => {}
-                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                    std::mem::forget(std::mem::replace(slot, Zval::Undef));
-                }
-                _ => {
-                    *slot = Zval::Undef;
-                }
-            }
-        }
     }
 
     #[inline]
@@ -208,5 +177,69 @@ impl<'a> IntoIterator for &'a mut ValueBuffer {
     #[inline(always)]
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
+    }
+}
+
+/// Request-local heap buffers for pending calls. Each bin holds empty
+/// allocations with at least 4, 8, 16, 32, 64 or 128 slots respectively.
+/// Stack storage stays with its frame, and large allocations are short lived.
+#[derive(Default)]
+pub(crate) struct SlotPool {
+    bins: [Vec<ValueBuffer>; 6],
+}
+
+impl SlotPool {
+    #[inline]
+    pub(crate) fn acquire(&mut self, count: usize) -> ValueBuffer {
+        if count > 128 {
+            return ValueBuffer::with_capacity(count);
+        }
+        let capacity = count.max(4).next_power_of_two();
+        let bin = capacity.ilog2() as usize - 2;
+        self.bins[bin]
+            .pop()
+            .unwrap_or_else(|| ValueBuffer::with_capacity(capacity))
+    }
+
+    #[inline]
+    pub(crate) fn recycle(&mut self, mut slots: ValueBuffer) {
+        debug_assert!(!slots.is_on_stack());
+        let capacity = slots.capacity();
+        if (4..=128).contains(&capacity) {
+            let bin = &mut self.bins[capacity.ilog2() as usize - 2];
+            if bin.len() < 64 {
+                slots.values.retire_slots();
+                bin.push(slots);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycled_arguments_only_initialize_live_slots() {
+        let _request = crate::RequestGuard::begin();
+        let mut pool = SlotPool::default();
+        for count in [1, 4, 5, 8, 9, 17, 32, 65, 128] {
+            let mut args = pool.acquire(count);
+            let ptr = args.as_ptr();
+            args.push(Zval::Long(13));
+            let mut frame = args.take_frame_slots(count);
+            assert_eq!(frame.as_ptr(), ptr);
+            assert_eq!(frame.len(), count);
+            assert!(matches!(frame[0], Zval::Long(13)));
+            assert!(frame[1..].iter().all(Zval::is_undef));
+            frame[count - 1] = Zval::Bool(true);
+            pool.recycle(frame);
+            let reused = pool.acquire(count);
+            assert!(reused.is_empty());
+            assert_eq!(reused.as_ptr(), ptr);
+        }
+        let large = pool.acquire(129);
+        pool.recycle(large);
+        assert!(pool.bins.iter().all(Vec::is_empty));
     }
 }

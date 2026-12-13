@@ -113,17 +113,13 @@ impl Slots<'_> {
     }
 
     fn uses_string_owners(self, oa: &OpArray, reachable: &[usize]) -> bool {
-        !self.summary_strings && (
-            self.types.iter().any(|&(_, ty)| ty == ValTy::Str)
-                || self.builtins.iter().any(|site| safe_string::query_arity(site.kind).is_some())
-                || reachable.iter().any(|&ip| {
-                    let op = &oa.ops[ip];
-                    [op.op1, op.op2].iter().any(|operand| {
-                        matches!(*operand, Operand::Const(index)
-                            if matches!(oa.literals.get(index as usize), Some(crate::zval::Zval::Str(_))))
-                    })
-                })
-        )
+        !self.summary_strings
+            && (self.types.iter().any(|&(_, ty)| ty == ValTy::Str)
+                || self
+                    .builtins
+                    .iter()
+                    .any(|site| safe_string::query_arity(site.kind).is_some())
+                || super::analyze::reads_string_literals(oa, reachable))
     }
 
     fn find(self, operand: Operand, ty: ValTy) -> Option<usize> {
@@ -707,7 +703,7 @@ fn paired_data(oa: &OpArray, ips: &mut impl Iterator<Item = usize>, ip: usize) -
     (data.code == Opcode::OpData && ips.next() == Some(data_ip)).then_some(data.op1)
 }
 
-struct InlineCall {
+pub(crate) struct InlineCall {
     body: InlineBody,
     args: Vec<Word>,
     preparation: Vec<Step>,
@@ -720,6 +716,7 @@ struct InlineCall {
 enum InlineBody {
     Function {
         code: Function,
+        slot_count: usize,
         literals: Option<u32>,
         parameters: Vec<StringTarget>,
     },
@@ -770,6 +767,7 @@ impl InlineCall {
         Some(Self {
             body: InlineBody::Function {
                 code,
+                slot_count: plan.slots.len(),
                 parameters,
                 literals: site.lit_slot.map(|slot| u32::from(slot) + 1),
             },
@@ -955,7 +953,9 @@ impl InlineCall {
                 code,
                 literals,
                 parameters,
+                slot_count,
             } => {
+                debug_assert!(*slot_count <= local.len());
                 for &target in parameters {
                     target.copy(local[target.slot], &mut local)?;
                 }
@@ -2834,7 +2834,7 @@ impl Function {
             _ => false,
         };
         supported_body
-            && self.inlined.is_empty()
+            && !self.owns_strings
             && plan.ret_ty.is_some_and(ValTy::is_scalar)
             && plan.slots.iter().all(|&(_, ty)| ty.is_scalar())
     }
@@ -3852,16 +3852,33 @@ impl Loop {
         all(target_arch = "x86_64", target_os = "linux")
     ))]
     pub(super) fn compile_native(&self, plan: &LoopPlan) -> Option<crate::jit_native::NativeCode> {
-        let LoopBody::Blocks(graph) = &self.body else {
-            return None;
-        };
-        if graph.branch_accumulator.is_some()
-            || !self.inlined.is_empty()
-            || !plan.slots.iter().all(|&(_, ty)| ty.is_scalar())
-        {
+        if self.owns_strings || !plan.slots.iter().all(|&(_, ty)| ty.is_scalar()) {
             return None;
         }
-        crate::jit_native::NativeCode::compile_loop(graph, plan.slots.len())
+        // Keep closed-form batches. All other linear regions have the same
+        // control flow and resume points as a one-block graph.
+        let linear;
+        let graph = match &self.body {
+            LoopBody::Blocks(graph) if graph.branch_accumulator.is_none() => graph,
+            LoopBody::Linear(body) if body.accumulation.is_none() && body.counter.is_none() => {
+                linear = BlockFunction {
+                    blocks: vec![Block {
+                        start_ip: body.header_ip,
+                        steps: body.steps.clone(),
+                        exit: BlockExit::Branch {
+                            condition: body.condition,
+                            when_zero: BlockTarget::Exit(body.exit_ip),
+                            otherwise: BlockTarget::Internal(0),
+                        },
+                    }],
+                    poll_targets: vec![body.header_ip],
+                    branch_accumulator: None,
+                };
+                &linear
+            }
+            _ => return None,
+        };
+        crate::jit_native::NativeCode::compile_loop(graph, plan.slots.len(), &self.inlined)
     }
 
     #[cfg(test)]

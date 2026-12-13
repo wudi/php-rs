@@ -5808,7 +5808,7 @@ impl Encoder {
                 if cp >= 0x110000 || (0xD800..0xE000).contains(&cp) {
                     return None;
                 }
-                self.out.extend_from_slice(&utf8_bytes(cp));
+                append_utf8(&mut self.out, cp);
                 Some(())
             }
             // the substitute character, written without the emoji lookahead
@@ -10730,15 +10730,14 @@ fn utf8_form(u: &[Unit]) -> Vec<u8> {
         } else {
             // BADUTF8 mode writes surrogates out like any other codepoint,
             // keeping them distinct from each other
-            out.extend_from_slice(&utf8_bytes(x.cp));
+            append_utf8(&mut out, x.cp);
         }
     }
     out
 }
 
 /// UTF-8 bytes for a codepoint, surrogates included.
-fn utf8_bytes(cp: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4);
+fn append_utf8(out: &mut Vec<u8>, cp: u32) {
     if cp < 0x80 {
         out.push(cp as u8);
     } else if cp < 0x800 {
@@ -10754,11 +10753,45 @@ fn utf8_bytes(cp: u32) -> Vec<u8> {
         out.push(((cp >> 6) & 0x3F) as u8 | 0x80);
         out.push((cp & 0x3F) as u8 | 0x80);
     }
-    out
+}
+
+/// An explicit encoding also updates the codec deprecation cache. Only
+/// bypass the handler when that update would leave the cache unchanged.
+pub(crate) fn fast_case(vm: &Vm, st: &ZStr, encoding: Option<&ZStr>, upper: bool) -> Option<Zval> {
+    if let Some(name) = encoding {
+        if !(name.eq_ignore_ascii_case(b"UTF-8") || name.eq_ignore_ascii_case(b"UTF8"))
+            || vm.ext.mb_last_encoding.as_deref() != Some(b"UTF-8")
+        {
+            return None;
+        }
+    } else if current(vm).kind != Kind::Utf8 {
+        return None;
+    }
+    ascii_utf8_case(st, upper)
+}
+
+/// UTF-8 case conversion on ASCII is length preserving. Keep the same
+/// memory-limit check and valid-UTF-8 result flag as the Unicode converter.
+fn ascii_utf8_case(st: &[u8], upper: bool) -> Option<Zval> {
+    if !st.is_ascii() {
+        return None;
+    }
+    if mb_convert_buf_oom(st.len().saturating_add(1), st.len()) {
+        return Some(Zval::Str(ZStr::empty()));
+    }
+    let mut bytes = crate::zval::StringHandle::from_slice(st);
+    if upper {
+        bytes.make_ascii_uppercase_mut();
+    } else {
+        bytes.make_ascii_lowercase_mut();
+    }
+    Some(Zval::Str(ZStr::from_template(bytes, true, false)))
 }
 
 fn case_with(vm: &mut Vm, a: &mut CallArgs, m: i64) -> Zval {
-    let st = bytes_arg(vm, a, 0);
+    let st = a
+        .string_value(0)
+        .unwrap_or_else(|| ZStr::new(bytes_arg(vm, a, 0)));
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Str(ZStr::empty());
     };
@@ -11046,6 +11079,13 @@ fn mb_convert_case(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn convert_case(vm: &mut Vm, st: &[u8], m: i64, e: Enc) -> Zval {
+    // Title case depends on preceding characters even for ASCII.
+    if e.kind == Kind::Utf8
+        && matches!(m, 0 | 1 | 3 | 4 | 5 | 7)
+        && let Some(value) = ascii_utf8_case(st, matches!(m, 0 | 4))
+    {
+        return value;
+    }
     let u = units(e, st);
     let mut cps: Vec<u32> = Vec::new();
     // TITLE only lowercases once the first cased letter has been seen

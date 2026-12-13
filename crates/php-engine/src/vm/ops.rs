@@ -874,41 +874,21 @@ impl Vm<'_> {
     /// Execute a binary operator opcode. Returns Undef if an exception was thrown.
     pub fn binary_op(&mut self, code: Opcode, a: &Zval, b: &Zval) -> Zval {
         use Zval::*;
-        // fast paths
-        match (code, a, b) {
-            (Opcode::Add, Long(x), Long(y)) => {
-                return match x.checked_add(*y) {
-                    Some(r) => Long(r),
-                    None => Double(*x as f64 + *y as f64),
-                };
-            }
-            (Opcode::Sub, Long(x), Long(y)) => {
-                return match x.checked_sub(*y) {
-                    Some(r) => Long(r),
-                    None => Double(*x as f64 - *y as f64),
-                };
-            }
-            (Opcode::Mul, Long(x), Long(y)) => {
-                return match x.checked_mul(*y) {
-                    Some(r) => Long(r),
-                    None => Double(*x as f64 * *y as f64),
-                };
-            }
-            (Opcode::Add, Double(x), Double(y)) => return Double(x + y),
-            (Opcode::Sub, Double(x), Double(y)) => return Double(x - y),
-            (Opcode::Mul, Double(x), Double(y)) => return Double(x * y),
-            (Opcode::Concat, Str(x), Str(y)) => {
-                let mut v = ByteBuffer::with_capacity(x.len() + y.len());
-                v.extend_from_slice(x);
-                v.extend_from_slice(y);
-                // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
-                return Str(if x.is_valid_utf8() && y.is_valid_utf8() {
-                    ZStr::from_valid_utf8_buffer(v)
-                } else {
-                    ZStr::from_buffer(v)
-                });
-            }
-            _ => {}
+        if matches!(code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+            && let Some(value) = plain_numeric_result(code, a, b)
+        {
+            return value;
+        }
+        if let (Opcode::Concat, Str(x), Str(y)) = (code, a, b) {
+            let mut v = ByteBuffer::with_capacity(x.len() + y.len());
+            v.extend_from_slice(x);
+            v.extend_from_slice(y);
+            // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
+            return Str(if x.is_valid_utf8() && y.is_valid_utf8() {
+                ZStr::from_valid_utf8_buffer(v)
+            } else {
+                ZStr::from_buffer(v)
+            });
         }
         match code {
             Opcode::Concat => self.concat(a, b),
@@ -1047,27 +1027,7 @@ impl Vm<'_> {
             return Zval::Undef;
         };
         match code {
-            Opcode::Add => match (x, y) {
-                (Num::Long(x), Num::Long(y)) => match x.checked_add(y) {
-                    Some(r) => Zval::Long(r),
-                    None => Zval::Double(x as f64 + y as f64),
-                },
-                _ => Zval::Double(numf(x) + numf(y)),
-            },
-            Opcode::Sub => match (x, y) {
-                (Num::Long(x), Num::Long(y)) => match x.checked_sub(y) {
-                    Some(r) => Zval::Long(r),
-                    None => Zval::Double(x as f64 - y as f64),
-                },
-                _ => Zval::Double(numf(x) - numf(y)),
-            },
-            Opcode::Mul => match (x, y) {
-                (Num::Long(x), Num::Long(y)) => match x.checked_mul(y) {
-                    Some(r) => Zval::Long(r),
-                    None => Zval::Double(x as f64 * y as f64),
-                },
-                _ => Zval::Double(numf(x) * numf(y)),
-            },
+            Opcode::Add | Opcode::Sub | Opcode::Mul => arithmetic(code, x, y),
             Opcode::Div => {
                 if numf(y) == 0.0 {
                     self.throw_error("DivisionByZeroError", "Division by zero");
@@ -1840,6 +1800,68 @@ impl Vm<'_> {
             CAST_OBJECT => self.to_object_cast(v),
             _ => v.clone(),
         }
+    }
+}
+
+/// Pure scalar operations. Keep comparisons in the integer domain when
+/// both operands are integers, even beyond the exact range of a double.
+#[inline]
+pub(super) fn plain_numeric_result(code: Opcode, a: &Zval, b: &Zval) -> Option<Zval> {
+    let comparison = matches!(code, Opcode::IsSmaller | Opcode::IsSmallerOrEqual);
+    let number = |value: &Zval| match value {
+        Zval::Long(n) => Some(Num::Long(*n)),
+        Zval::Double(d) => Some(Num::Double(*d)),
+        Zval::Bool(b) if !comparison => Some(Num::Long(i64::from(*b))),
+        _ => None,
+    };
+    let (x, y) = (number(a)?, number(b)?);
+    if comparison {
+        let less = code == Opcode::IsSmaller;
+        return Some(Zval::Bool(match (x, y) {
+            (Num::Long(a), Num::Long(b)) => {
+                if less {
+                    a < b
+                } else {
+                    a <= b
+                }
+            }
+            _ => {
+                if less {
+                    numf(x) < numf(y)
+                } else {
+                    numf(x) <= numf(y)
+                }
+            }
+        }));
+    }
+    Some(arithmetic(code, x, y))
+}
+
+#[inline]
+fn arithmetic(code: Opcode, x: Num, y: Num) -> Zval {
+    match code {
+        Opcode::Add => match (x, y) {
+            (Num::Long(x), Num::Long(y)) => match x.checked_add(y) {
+                Some(r) => Zval::Long(r),
+                None => Zval::Double(x as f64 + y as f64),
+            },
+            _ => Zval::Double(numf(x) + numf(y)),
+        },
+        Opcode::Sub => match (x, y) {
+            (Num::Long(x), Num::Long(y)) => match x.checked_sub(y) {
+                Some(r) => Zval::Long(r),
+                None => Zval::Double(x as f64 - y as f64),
+            },
+            _ => Zval::Double(numf(x) - numf(y)),
+        },
+        Opcode::Mul => match (x, y) {
+            (Num::Long(x), Num::Long(y)) => match x.checked_mul(y) {
+                Some(r) => Zval::Long(r),
+                None => Zval::Double(x as f64 * y as f64),
+            },
+            _ => Zval::Double(numf(x) * numf(y)),
+        },
+        _ => unreachable!(),
     }
 }
 

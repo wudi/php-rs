@@ -15,9 +15,10 @@ use std::sync::OnceLock;
 
 use crate::class::ClassEntry;
 use crate::compile::expr::{CAST_BOOL, CAST_LONG, CAST_STRING};
+use crate::func::FastBuiltin;
 use crate::object::{ZObj, ZObject};
 use crate::opcode::{FUSE_NEXT_BRANCH, OpArray, OpArrayRef, Opcode, Operand};
-use crate::vm::execute::{DispatchCursor, OpcodeContinuation};
+use crate::vm::execute::{DimensionRead, DispatchCursor, OpcodeContinuation, read_dimension_slots};
 use crate::vm::{Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
@@ -211,13 +212,16 @@ fn probe_layout() -> Layout {
     let Some(bo) = bool_off else { return l };
     l.bool_val_off = bo;
 
-    // Long payload offset (8-byte aligned)
+    // Numeric lowering shares the aligned payload offset for both tags.
     let long_target = 0x1122_3344_5566_7788_i64.to_ne_bytes();
     if b_long[8..16] == long_target {
         l.long_off = 8;
     } else if b_long[0..8] == long_target {
         l.long_off = 0;
     } else {
+        return l;
+    }
+    if b_double[l.long_off..l.long_off + 8] != 1.5_f64.to_ne_bytes() {
         return l;
     }
 
@@ -606,6 +610,9 @@ pub(crate) struct HelperTable {
     pub(crate) fast_do_fcall: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) timer_tick: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) fetch_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
+    case_branch: unsafe extern "C" fn(*const Zval, *const Zval, u64) -> u64,
+    send_dimension: unsafe extern "C" fn(*mut JitCtx, u32, u32) -> u64,
+    recv_reference: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) send_val: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) assign_dim: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) init_method_unfused: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
@@ -619,10 +626,16 @@ pub(crate) struct HelperTable {
     pub(crate) assign_obj: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) fe_fetch: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
     pub(crate) fast_cast: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
-    pub(crate) fast_builtin_raw:
-        unsafe extern "C" fn(*mut JitCtx, *const u8, usize, *const Zval, usize, *mut Zval) -> u64,
-    pub(crate) accepts_plain:
-        unsafe extern "C" fn(*const crate::types::TypeDecl, *const Zval) -> u64,
+    pub(crate) fast_builtin_raw: unsafe extern "C" fn(
+        *mut JitCtx,
+        FastBuiltin,
+        *const Zval,
+        *const Zval,
+        *const Zval,
+        *const Zval,
+        *const Zval,
+        *mut Zval,
+    ) -> u64,
     pub(crate) instanceof_raw:
         unsafe extern "C" fn(*mut JitCtx, *const OpArray, u32, *const Zval) -> u64,
     pub(crate) op_new: unsafe extern "C" fn(*mut JitCtx, u32) -> u64,
@@ -656,6 +669,9 @@ static HELPERS: HelperTable = HelperTable {
     fast_do_fcall: helper_fast_do_fcall,
     timer_tick: helper_timer_tick,
     fetch_dim: helper_fetch_dim,
+    case_branch: helper_case_branch,
+    send_dimension: helper_send_dimension,
+    recv_reference: helper_recv_reference,
     send_val: helper_send_val,
     assign_dim: helper_assign_dim,
     init_method_unfused: helper_init_method_unfused,
@@ -670,7 +686,6 @@ static HELPERS: HelperTable = HelperTable {
     fe_fetch: helper_fe_fetch,
     fast_cast: helper_fast_cast,
     fast_builtin_raw: helper_fast_builtin_raw,
-    accepts_plain: helper_accepts_plain,
     instanceof_raw: helper_instanceof_raw,
     op_new: helper_op_new,
     fe_reset: helper_fe_reset,
@@ -999,7 +1014,7 @@ unsafe fn try_call_fast_abi_fused(
             return None;
         }
         let num_slots = callee_oa.num_slots as usize;
-        if c.fast_sp.add(num_slots) > c.fast_sp_end {
+        if c.fast_sp.wrapping_add(num_slots) > c.fast_sp_end {
             return None;
         }
         let call_op = &oa.ops[end];
@@ -1029,11 +1044,17 @@ unsafe fn try_call_fast_abi_fused(
                 return None;
             }
             match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    if matches!(slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                        return None;
-                    }
-                }
+                Operand::Cv(i) | Operand::Tmp(i) => match &slots[i as usize] {
+                    // Only a plain local sent by value can be dereferenced
+                    // here. Validate every argument before copying any of them.
+                    Zval::Ref(r)
+                        if matches!(send.op1, Operand::Cv(_))
+                            && send.code == Opcode::SendVarEx
+                            && send.ext == argno as u32
+                            && !r.borrow().is_undef() => {}
+                    Zval::Undef | Zval::Ref(_) => return None,
+                    _ => {}
+                },
                 Operand::Const(_) => {}
                 _ => return None,
             }
@@ -1042,7 +1063,8 @@ unsafe fn try_call_fast_abi_fused(
         let literals = &oa.literals;
         for (k, send) in oa.ops[ip + 1..end].iter().enumerate() {
             let v = match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => slots[i as usize].clone(),
+                Operand::Cv(i) => slots[i as usize].deref(),
+                Operand::Tmp(i) => slots[i as usize].clone(),
                 Operand::Const(i) => literals[i as usize].clone(),
                 _ => unreachable!(),
             };
@@ -1215,7 +1237,7 @@ unsafe extern "C" fn helper_fast_do_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 
             && !vm.exc_handler_call
             && !vm.error_handler_call
             && let Some(call) = vm.frames[fi].calls.last()
-            && matches!(call.func.body, crate::func::FuncBody::Builtin(_))
+            && let Some(builtin) = call.func.fast_builtin()
             && call.args.len() <= 5
             && !call.has_named
             && call.named.is_none()
@@ -1234,10 +1256,7 @@ unsafe extern "C" fn helper_fast_do_fcall(ctx: *mut JitCtx, op_idx: u32) -> u64 
                 }
                 arg_refs[idx] = v;
             }
-            if all_plain
-                && let Some(val) =
-                    vm.eval_fast_fused_builtin(call.func.name.as_bytes(), &arg_refs[..n])
-            {
+            if all_plain && let Some(val) = vm.eval_fast_fused_builtin(builtin, &arg_refs[..n]) {
                 let _ = vm.frames[fi].calls.pop();
                 let unused =
                     op.ext & crate::compile::stmt::RESULT_UNUSED != 0 || op.result.is_unused();
@@ -1270,8 +1289,7 @@ fn write_slot_scalar_checked(dst: &mut Zval, val: Zval) {
 }
 
 /// Fast `FetchDimR` / `FetchDimIs` / `IssetIsEmptyDimObj` without `dispatch_cold`.
-/// Returns `0` on sequential advance, `1` on exit (`RET_DONE`), `2` on deopt,
-/// or `next_ip | (1 << 63)` when `FUSE_NEXT_BRANCH` branched!
+/// Return the next instruction index or the VM exit sentinel.
 unsafe extern "C" fn helper_fetch_dim(ctx: *mut JitCtx, op_idx: u32) -> u64 {
     unsafe {
         let c = &mut *ctx;
@@ -1281,114 +1299,62 @@ unsafe extern "C" fn helper_fetch_dim(ctx: *mut JitCtx, op_idx: u32) -> u64 {
         let ip = op_idx as usize;
         let op = &oa.ops[ip];
         let slots = &mut vm.frames[fi].slots;
-        let literals = &oa.literals;
         if let Operand::Tmp(dst) = op.result
-            && is_scalar_slot(&slots[dst as usize])
+            && (is_scalar_slot(&slots[dst as usize]) || matches!(slots[dst as usize], Zval::Str(_)))
+            && let Some(value) = read_dimension_slots(slots, &oa.literals, op)
         {
-            let arr_ref = match op.op1 {
-                Operand::Cv(i) => match &slots[i as usize] {
-                    Zval::Arr(a) => Some(a),
-                    _ => None,
-                },
-                Operand::Tmp(i) => match &slots[i as usize] {
-                    Zval::Arr(a) => Some(a),
-                    _ => None,
-                },
-                Operand::Const(i) => match &literals[i as usize] {
-                    Zval::Arr(a) => Some(a),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let key_ref = match op.op2 {
-                Operand::Const(i) => Some(&literals[i as usize]),
-                Operand::Cv(i) => match &slots[i as usize] {
-                    Zval::Undef | Zval::Ref(_) => None,
-                    v => Some(v),
-                },
-                Operand::Tmp(i) => match &slots[i as usize] {
-                    Zval::Long(_) | Zval::Str(_) => Some(&slots[i as usize]),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let (Some(a), Some(k)) = (arr_ref, key_ref) {
-                let res = if op.code == Opcode::IssetIsEmptyDimObj && (op.ext & 1 == 0) {
-                    crate::vm::execute::query_plain_dimension_isset(a, k).map(Zval::Bool)
-                } else if matches!(op.code, Opcode::FetchDimR | Opcode::FetchDimIs) {
-                    match crate::vm::execute::query_plain_dimension_get(a, k) {
-                        Some(Some(v)) => Some(v),
-                        Some(None) if op.code == Opcode::FetchDimIs => Some(Zval::Null),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(val) = res {
-                    if let Operand::Tmp(ti) = op.op1 {
-                        slots[ti as usize] = Zval::Undef;
-                    }
-                    if let Operand::Tmp(ti) = op.op2 {
-                        slots[ti as usize] = Zval::Undef;
-                    }
-                    if op.code == Opcode::IssetIsEmptyDimObj
-                        && op.ext & FUSE_NEXT_BRANCH != 0
-                        && let Zval::Bool(b) = val
-                    {
-                        let br = &oa.ops[ip + 1];
-                        let take = if br.code == Opcode::JmpZ { !b } else { b };
-                        let next = if take { br.jmp as u64 } else { (ip + 2) as u64 };
-                        return next;
-                    }
-                    write_slot_scalar_checked(&mut slots[dst as usize], val);
-                    return (ip + 1) as u64;
-                }
-            } else if matches!(op.code, Opcode::FetchDimR | Opcode::FetchDimIs)
-                && let Some(Zval::Long(idx)) = key_ref
+            if op.code == Opcode::IssetIsEmptyDimObj
+                && op.ext & FUSE_NEXT_BRANCH != 0
+                && let Zval::Bool(b) = value
             {
-                let str_byte = match op.op1 {
-                    Operand::Cv(i) | Operand::Tmp(i) => match &slots[i as usize] {
-                        Zval::Str(s) => {
-                            let b = s.as_bytes();
-                            let pos = if *idx < 0 {
-                                b.len().checked_add_signed(*idx as isize)
-                            } else {
-                                Some(*idx as usize)
-                            };
-                            pos.and_then(|p| b.get(p).copied())
-                        }
-                        _ => None,
-                    },
-                    Operand::Const(i) => match &literals[i as usize] {
-                        Zval::Str(s) => {
-                            let b = s.as_bytes();
-                            let pos = if *idx < 0 {
-                                b.len().checked_add_signed(*idx as isize)
-                            } else {
-                                Some(*idx as usize)
-                            };
-                            pos.and_then(|p| b.get(p).copied())
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(byte) = str_byte {
-                    if let Operand::Tmp(ti) = op.op1 {
-                        slots[ti as usize] = Zval::Undef;
-                    }
-                    if let Operand::Tmp(ti) = op.op2 {
-                        slots[ti as usize] = Zval::Undef;
-                    }
-                    write_slot_scalar_checked(
-                        &mut slots[dst as usize],
-                        Zval::Str(ZStr::from_slice(&[byte])),
-                    );
-                    return (ip + 1) as u64;
+                let branch = &oa.ops[ip + 1];
+                if b != (branch.code == Opcode::JmpNz) {
+                    return (ip + 2) as u64;
                 }
+                if branch.jmp as usize > ip + 1 {
+                    return branch.jmp as u64;
+                }
+                // A taken back edge must still execute the branch's timer poll.
             }
+            write_slot_scalar_checked(&mut slots[dst as usize], value);
+            return (ip + 1) as u64;
         }
         helper_exec_op(ctx, op_idx)
+    }
+}
+
+/// Return 0/1 for a completed comparison and 2 to retry at CASE.
+unsafe extern "C" fn helper_case_branch(lhs: *const Zval, rhs: *const Zval, strict: u64) -> u64 {
+    // Both callers retain the operands until this read-only comparison returns.
+    unsafe {
+        crate::vm::execute::scalar_case_matches(&*lhs, &*rhs, strict != 0).map_or(2, u64::from)
+    }
+}
+
+/// Only accept a reference whose current value already satisfies the
+/// parameter type. Coercion must update the original cell through the VM.
+unsafe extern "C" fn helper_recv_reference(ctx: *mut JitCtx, index: u32) -> u64 {
+    unsafe {
+        let c = &*ctx;
+        let vm = &*c.vm;
+        let frame = &vm.frames[c.fi];
+        let i = index as usize;
+        let Zval::Ref(r) = &frame.slots[i] else {
+            return 0;
+        };
+        let Some(ty) = frame.func.params[i].ty.as_ref() else {
+            return 0;
+        };
+        let value = r.borrow();
+        (!value.is_undef() && ty.accepts_scalar(value.ty())) as u64
+    }
+}
+
+unsafe extern "C" fn helper_send_dimension(ctx: *mut JitCtx, op_idx: u32, end: u32) -> u64 {
+    unsafe {
+        let c = &mut *ctx;
+        let vm = &mut *c.vm;
+        vm.try_send_dimension(c.fi, &(*c.oa).ops, op_idx as usize, end as usize) as u64
     }
 }
 
@@ -1579,38 +1545,21 @@ unsafe extern "C" fn helper_init_static_method(ctx: *mut JitCtx, op_idx: u32) ->
                 if func.is_static()
                     && let crate::func::FuncBody::User(callee_oa) = &func.body
                 {
-                    if callee_oa.fast_abi_code.get() > 1 {
-                        let max_k = 5usize.min(oa.ops.len().saturating_sub(ip + 1));
-                        let mut end = 0usize;
-                        for k in 1..=max_k {
-                            let no = &oa.ops[ip + k];
-                            if no.code == Opcode::DoFcall {
-                                end = ip + k;
-                                break;
-                            }
-                            if !matches!(
-                                no.code,
-                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                            ) || no.op2 != Operand::Unused
-                            {
-                                break;
-                            }
-                        }
-                        if end != 0
-                            && let Some(next_ip) = try_call_fast_abi_fused(
-                                ctx,
-                                vm,
-                                oa,
-                                fi,
-                                ip,
-                                end,
-                                func,
-                                callee_oa,
-                                ptr::null(),
-                            )
-                        {
-                            return next_ip;
-                        }
+                    if callee_oa.fast_abi_code.get() > 1
+                        && let Some(end) = crate::opcode::adjacent_call_end(&oa.ops, ip)
+                        && let Some(next_ip) = try_call_fast_abi_fused(
+                            ctx,
+                            vm,
+                            oa,
+                            fi,
+                            ip,
+                            end,
+                            func,
+                            callee_oa,
+                            ptr::null(),
+                        )
+                    {
+                        return next_ip;
                     }
                     vm.frames[fi].ip = op_idx + 1;
                     let mut cursor = DispatchCursor {
@@ -1653,6 +1602,30 @@ unsafe extern "C" fn helper_init_dynamic_call(ctx: *mut JitCtx, op_idx: u32) -> 
         let fi = c.fi;
         let ip = op_idx as usize;
         let op = &oa.ops[ip];
+        if op.jmp == 0 {
+            return helper_exec_op(ctx, op_idx);
+        }
+        // Only already compiled global leaves can skip the dynamic frame.
+        // On a guard miss the original arguments remain available to the VM.
+        if let Operand::Cv(index) = op.op2
+            && let Zval::Str(name) = &vm.frames[fi].slots[index as usize]
+            && let Some(func) = vm.cached_dynamic_leaf(fi, ip, name)
+            && op.jmp > func.required
+            && let Some(callee) = func.op_array()
+            && let Some(next) = try_call_fast_abi_fused(
+                ctx,
+                vm,
+                oa,
+                fi,
+                ip,
+                ip + op.jmp as usize,
+                &func,
+                callee,
+                ptr::null(),
+            )
+        {
+            return next;
+        }
         // Fast-ABI direct path for closures (including by-value `use` / arrow-fn captures)!
         if let Operand::Cv(ci) | Operand::Tmp(ci) = op.op2
             && let Zval::Obj(o) = &vm.frames[fi].slots[ci as usize]
@@ -1676,80 +1649,62 @@ unsafe extern "C" fn helper_init_dynamic_call(ctx: *mut JitCtx, op_idx: u32) -> 
                 }
             };
             if let Some((func, callee_oa, this_ptr, statics)) = fast_closure {
-                let max_k = 5usize.min(oa.ops.len().saturating_sub(ip + 1));
-                let mut end = 0usize;
-                for k in 1..=max_k {
-                    let no = &oa.ops[ip + k];
-                    if no.code == Opcode::DoFcall {
-                        end = ip + k;
-                        break;
-                    }
-                    if !matches!(
-                        no.code,
-                        Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                    ) || no.op2 != Operand::Unused
-                    {
-                        break;
-                    }
-                }
-                if end != 0 {
-                    // Pre-populate by-value BindStatic slots from closure statics.
-                    let mut binds_ok = true;
-                    let mut bound_cvs: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
-                    let st = statics.borrow();
-                    for cop in &callee_oa.ops {
-                        match cop.code {
-                            Opcode::Recv | Opcode::RecvInit | Opcode::Nop | Opcode::Ticks => {}
-                            Opcode::BindStatic => {
-                                if cop.ext
-                                    & (crate::compile::stmt::STATIC_BIND_REF
-                                        | crate::compile::stmt::STATIC_INIT_OR_JMP)
-                                    == 0
-                                    && let Operand::Cv(cv) = cop.op1
+                let end = ip + op.jmp as usize;
+                // Pre-populate by-value BindStatic slots from closure statics.
+                let mut binds_ok = true;
+                let mut bound_cvs: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+                let st = statics.borrow();
+                for cop in &callee_oa.ops {
+                    match cop.code {
+                        Opcode::Recv | Opcode::RecvInit | Opcode::Nop | Opcode::Ticks => {}
+                        Opcode::BindStatic => {
+                            if cop.ext
+                                & (crate::compile::stmt::STATIC_BIND_REF
+                                    | crate::compile::stmt::STATIC_INIT_OR_JMP)
+                                == 0
+                                && let Operand::Cv(cv) = cop.op1
+                            {
+                                let idx =
+                                    (cop.ext & crate::compile::stmt::STATIC_IDX_MASK) as usize;
+                                if let Some(sv) = st.get(idx)
+                                    && !matches!(sv, Zval::Undef | Zval::Ref(_))
+                                    && (cv as usize) < callee_oa.num_slots as usize
+                                    && c.fast_sp.add(callee_oa.num_slots as usize) <= c.fast_sp_end
                                 {
-                                    let idx =
-                                        (cop.ext & crate::compile::stmt::STATIC_IDX_MASK) as usize;
-                                    if let Some(sv) = st.get(idx)
-                                        && !matches!(sv, Zval::Undef | Zval::Ref(_))
-                                        && (cv as usize) < callee_oa.num_slots as usize
-                                        && c.fast_sp.add(callee_oa.num_slots as usize)
-                                            <= c.fast_sp_end
-                                    {
-                                        ptr::write(c.fast_sp.add(cv as usize), sv.clone());
-                                        bound_cvs.push(cv as usize);
-                                    } else {
-                                        binds_ok = false;
-                                        break;
-                                    }
+                                    ptr::write(c.fast_sp.add(cv as usize), sv.clone());
+                                    bound_cvs.push(cv as usize);
                                 } else {
                                     binds_ok = false;
                                     break;
                                 }
+                            } else {
+                                binds_ok = false;
+                                break;
                             }
-                            _ => break,
                         }
+                        _ => break,
                     }
-                    drop(st);
-                    if !binds_ok {
-                        for cv in bound_cvs {
+                }
+                drop(st);
+                if !binds_ok {
+                    for cv in bound_cvs {
+                        ptr::drop_in_place(c.fast_sp.add(cv));
+                        ptr::write(c.fast_sp.add(cv), Zval::Undef);
+                    }
+                } else if let Some(next_ip) =
+                    try_call_fast_abi_fused(ctx, vm, oa, fi, ip, end, &func, &callee_oa, this_ptr)
+                {
+                    if let Operand::Tmp(ti) = op.op2 {
+                        vm.frames[fi].slots[ti as usize] = Zval::Undef;
+                    }
+                    return next_ip;
+                } else {
+                    // Fast-ABI either didn't run (pre-check failed) or deopted (already cleaned).
+                    // In either case ensure no leaked non-Undef slot remains.
+                    for cv in bound_cvs {
+                        if !(*c.fast_sp.add(cv)).is_undef() {
                             ptr::drop_in_place(c.fast_sp.add(cv));
                             ptr::write(c.fast_sp.add(cv), Zval::Undef);
-                        }
-                    } else if let Some(next_ip) = try_call_fast_abi_fused(
-                        ctx, vm, oa, fi, ip, end, &func, &callee_oa, this_ptr,
-                    ) {
-                        if let Operand::Tmp(ti) = op.op2 {
-                            vm.frames[fi].slots[ti as usize] = Zval::Undef;
-                        }
-                        return next_ip;
-                    } else {
-                        // Fast-ABI either didn't run (pre-check failed) or deopted (already cleaned).
-                        // In either case ensure no leaked non-Undef slot remains.
-                        for cv in bound_cvs {
-                            if !(*c.fast_sp.add(cv)).is_undef() {
-                                ptr::drop_in_place(c.fast_sp.add(cv));
-                                ptr::write(c.fast_sp.add(cv), Zval::Undef);
-                            }
                         }
                     }
                 }
@@ -2005,29 +1960,21 @@ unsafe extern "C" fn helper_dim_raw(
     mode: u64,
 ) -> u64 {
     unsafe {
-        let Zval::Arr(a) = &*arr_ptr else {
-            return 1;
-        };
-        let k = &*key_ptr;
-        if matches!(k, Zval::Undef | Zval::Ref(_)) {
-            return 1;
-        }
+        let container = &*arr_ptr;
+        let key = &*key_ptr;
         let res = match mode {
-            3 => match k {
-                Zval::Long(i) => Some(Zval::Bool(a.contains_key(&crate::array::Key::Int(*i)))),
-                Zval::Str(s) => Some(Zval::Bool(a.contains_key(&crate::array::Key::from_zstr(s)))),
+            3 => match (container, key) {
+                (Zval::Arr(a), Zval::Long(i)) => {
+                    Some(Zval::Bool(a.contains_key(&crate::array::Key::Int(*i))))
+                }
+                (Zval::Arr(a), Zval::Str(s)) => {
+                    Some(Zval::Bool(a.contains_key(&crate::array::Key::from_zstr(s))))
+                }
                 _ => None,
             },
-            2 => crate::vm::execute::query_plain_dimension_isset(a, k).map(Zval::Bool),
-            1 => match crate::vm::execute::query_plain_dimension_get(a, k) {
-                Some(Some(v)) => Some(v),
-                Some(None) => Some(Zval::Null),
-                None => None,
-            },
-            _ => match crate::vm::execute::query_plain_dimension_get(a, k) {
-                Some(Some(v)) => Some(v),
-                _ => None,
-            },
+            2 => DimensionRead::Isset.query(container, key),
+            1 => DimensionRead::Silent.query(container, key),
+            _ => DimensionRead::Read.query(container, key),
         };
         let Some(v) = res else {
             return 1;
@@ -2559,15 +2506,6 @@ unsafe extern "C" fn helper_fe_reset(ctx: *mut JitCtx, op_idx: u32) -> u64 {
     }
 }
 
-/// Frame-free `accepts_plain_value` check for class/interface/union param & return types.
-/// Returns `1` if accepted, `0` if not.
-unsafe extern "C" fn helper_accepts_plain(
-    ty_ptr: *const crate::types::TypeDecl,
-    val_ptr: *const Zval,
-) -> u64 {
-    unsafe { crate::vm::calls::accepts_plain_value(&*ty_ptr, &*val_ptr) as u64 }
-}
-
 /// Frame-free `InstanceOf` check for Fast-ABI callees (explicit `oa_ptr`).
 unsafe extern "C" fn helper_instanceof_raw(
     ctx: *mut JitCtx,
@@ -2614,25 +2552,32 @@ unsafe extern "C" fn helper_instanceof_raw(
 /// Returns `0` on success, `1` on deopt.
 unsafe extern "C" fn helper_fast_builtin_raw(
     ctx: *mut JitCtx,
-    name_ptr: *const u8,
-    name_len: usize,
-    args_ptr: *const Zval,
-    nargs: usize,
+    builtin: FastBuiltin,
+    arg0: *const Zval,
+    arg1: *const Zval,
+    arg2: *const Zval,
+    arg3: *const Zval,
+    arg4: *const Zval,
     ret_dst: *mut Zval,
 ) -> u64 {
     unsafe {
-        let c = &*ctx;
-        let vm = &*c.vm;
-        let name = std::slice::from_raw_parts(name_ptr, name_len);
-        let args_slice = std::slice::from_raw_parts(args_ptr, nargs);
-        let mut refs: [&Zval; 5] = [&Zval::Undef; 5];
-        for (i, v) in args_slice.iter().enumerate() {
+        let vm = &*(*ctx).vm;
+        if vm.sandbox.is_some() || vm.extension_registry().is_custom_function(builtin.name()) {
+            return 1;
+        }
+        // The emitter passes a contiguous prefix of non-null slot addresses
+        // in x2..x6. The evaluator cannot invoke PHP or retain these borrows.
+        let mut refs = [&Zval::Undef; 5];
+        let mut nargs = 0;
+        for ptr in [arg0, arg1, arg2, arg3, arg4] {
+            let Some(v) = ptr.as_ref() else { break };
             if matches!(v, Zval::Undef | Zval::Ref(_)) {
                 return 1;
             }
-            refs[i] = v;
+            refs[nargs] = v;
+            nargs += 1;
         }
-        let Some(val) = vm.eval_fast_fused_builtin(name, &refs[..nargs]) else {
+        let Some(val) = vm.eval_fast_fused_builtin(builtin, &refs[..nargs]) else {
             return 1;
         };
         if !ret_dst.is_null() {
@@ -2664,7 +2609,13 @@ unsafe extern "C" fn helper_fast_builtin_span(
             return 1;
         };
         let frame = &vm.frames[fi];
-        let is_preg_match = callee.name.as_bytes() == b"preg_match";
+        let Some(builtin) = callee.fast_builtin() else {
+            return 1;
+        };
+        if vm.sandbox.is_some() || !vm.bundled_function_semantics(&callee) {
+            return 1;
+        }
+        let is_preg_match = builtin == FastBuiltin::PregMatch;
         let mut matches_cv: Option<u32> = None;
         let mut guards: [Option<std::cell::Ref<'_, crate::owned_vec::OwnedVec<Zval>>>; 5] =
             [None, None, None, None, None];
@@ -2814,9 +2765,7 @@ unsafe extern "C" fn helper_fast_builtin_span(
                 drop(guards);
                 return 1;
             };
-            if vm.sandbox.is_some()
-                || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-                || !vm.bundled_function_semantics(&callee)
+            if crate::builtins::pcntl::asynchronous_interrupts_enabled()
                 || (vm.timer.armed() && vm.timer.expired())
             {
                 drop(guards);
@@ -2861,7 +2810,7 @@ unsafe extern "C" fn helper_fast_builtin_span(
             };
             (ret_val, Some((mcv, matches_arr)))
         } else {
-            let res = vm.eval_fast_fused_builtin(callee.name.as_bytes(), &refs[..nargs]);
+            let res = vm.eval_fast_fused_builtin(builtin, &refs[..nargs]);
             drop(guards);
             let Some(val) = res else {
                 return 1;
@@ -3474,33 +3423,380 @@ impl Asm {
 // Code generation helpers
 // ---------------------------------------------------------------------------
 
-/// Emit check that slot `idx` holds a scalar (`scalar_min..=scalar_max`), else jump to `slow`.
-/// Like `emit_check_slot_scalar`, but ALSO allows overwriting a shared `Zval::Str`
-/// (`tag <= 0x0f`, `strong > 1`) by decrementing its refcount inline!
-/// Only call AFTER validating the RHS and verifying `dst != src`!
+/// Release a scalar, string or shared array before an unconditional write.
+/// All other guards must already have succeeded. A last array owner can run
+/// destructors and objects and references need their GC notifications.
 fn emit_prepare_assign_dst(a: &mut Asm, l: &Layout, slot_idx: u32, slow: usize) {
     let off = slot_idx as usize * 16;
-    let non_scalar = a.new_local();
+    if !l.inline_rc_ok {
+        emit_check_slot_scalar(a, l, slot_idx, 0, slow);
+        return;
+    }
     let ready = a.new_local();
+    let counted = a.new_local();
+    let shared = a.new_local();
     a.ldrb(0, X_SLOTS, off + l.tag_off);
     a.sub_imm(1, 0, l.scalar_min as u32);
     a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
-    a.b_cond_local(COND_HI, non_scalar);
+    a.b_cond_local(COND_LS, ready);
+    a.cmp_w_imm(0, 0x0F);
+    a.b_cond_local(COND_LS, counted);
+    a.cmp_w_imm(0, l.arr_tag as u32);
+    a.b_cond_local(COND_NE, slow);
+    a.bind_local(counted);
+    a.ldr_x(1, X_SLOTS, off + 8);
+    a.ldr_x(2, 1, 0);
+    a.cmp_x_imm(2, 1);
+    a.b_cond_local(COND_HI, shared);
+    a.cmp_w_imm(0, l.arr_tag as u32);
+    a.b_cond_local(COND_EQ, slow);
+    // A unique string needs allocator bookkeeping, but cannot invoke PHP.
+    a.add_imm(0, X_SLOTS, off as u32);
+    a.call_helper(std::mem::offset_of!(HelperTable, drop_slot));
     a.b_local(ready);
+    a.bind_local(shared);
+    a.sub_imm(2, 2, 1);
+    a.str_x(2, 1, 0);
+    a.bind_local(ready);
+}
+
+/// Copy a validated value into an empty or scalar slot.
+fn emit_copy_local(a: &mut Asm, l: &Layout, src: u32, dst: u32) {
+    let non_scalar = a.new_local();
+    let done = a.new_local();
+    let from = src as usize * 16;
+    let to = dst as usize * 16;
+    a.ldrb(1, X_SLOTS, from + l.tag_off);
+    a.sub_imm(2, 1, l.scalar_min as u32);
+    a.cmp_w_imm(2, (l.scalar_max - l.scalar_min) as u32);
+    a.b_cond_local(COND_HI, non_scalar);
+    a.ldp_x(2, 3, X_SLOTS, from);
+    a.stp_x(2, 3, X_SLOTS, to);
+    a.b_local(done);
     a.bind_local(non_scalar);
-    if l.inline_rc_ok {
-        a.cmp_w_imm(0, 0x0F);
-        a.b_cond_local(COND_HI, slow);
-        a.ldr_x(1, X_SLOTS, off + 8);
-        a.ldr_x(2, 1, 0);
-        a.cmp_x_imm(2, 1);
-        a.b_cond_local(COND_EQ, slow);
-        a.sub_imm(2, 2, 1);
-        a.str_x(2, 1, 0);
+    emit_clone_non_scalar(a, l, X_SLOTS, to, X_SLOTS, from, 1);
+    a.bind_local(done);
+}
+
+/// Full frames and frameless calls must leave all operands intact on a
+/// guard failure. A used assignment produces a second owner of the value.
+fn emit_local_assign(
+    a: &mut Asm,
+    l: &Layout,
+    oa: &OpArray,
+    op: &crate::opcode::Op,
+    slow: usize,
+) -> bool {
+    let Operand::Cv(dst) = op.op1 else {
+        return false;
+    };
+    let result = match op.result {
+        Operand::Unused => None,
+        Operand::Tmp(i) if i != dst => Some(i),
+        _ => return false,
+    };
+    match op.op2 {
+        Operand::Cv(i) | Operand::Tmp(i) if i != dst => {
+            a.ldrb(1, X_SLOTS, i as usize * 16 + l.tag_off);
+            a.cmp_w_imm(1, l.undef_tag as u32);
+            a.b_cond_local(COND_EQ, slow);
+            a.cmp_w_imm(1, l.ref_tag as u32);
+            a.b_cond_local(COND_EQ, slow);
+        }
+        Operand::Const(_) => {}
+        _ => return false,
+    }
+    if let Some(i) = result
+        && op.op2 != Operand::Tmp(i)
+    {
+        emit_check_slot_scalar(a, l, i, 0, slow);
+    }
+    emit_prepare_assign_dst(a, l, dst, slow);
+    match op.op2 {
+        Operand::Const(ci) => {
+            let literal = &oa.literals[ci as usize];
+            if matches!(
+                literal,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+            ) {
+                a.ldp_x(0, 1, X_LITS, ci as usize * 16);
+                a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+            } else if l.inline_rc_ok && matches!(literal, Zval::Str(_) | Zval::Arr(_)) {
+                a.ldp_x(0, 1, X_LITS, ci as usize * 16);
+                a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
+                a.ldr_x(2, 1, 0);
+                a.add_imm(2, 2, 1);
+                a.str_x(2, 1, 0);
+            } else {
+                a.add_imm(0, X_SLOTS, dst * 16);
+                a.add_imm(1, X_LITS, ci * 16);
+                a.call_helper(std::mem::offset_of!(HelperTable, clone_to_slot));
+            }
+        }
+        Operand::Tmp(i) if result == Some(i) => {
+            // The original temporary is already the expression result.
+            emit_copy_local(a, l, i, dst);
+            return true;
+        }
+        Operand::Tmp(i) => {
+            a.ldp_x(2, 3, X_SLOTS, i as usize * 16);
+            a.stp_x(2, 3, X_SLOTS, dst as usize * 16);
+            emit_store_undef(a, l, i);
+        }
+        Operand::Cv(i) => emit_copy_local(a, l, i, dst),
+        _ => unreachable!(),
+    }
+    if let Some(i) = result {
+        emit_copy_local(a, l, dst, i);
+    }
+    true
+}
+
+/// Normalize a non-integer pair after the common two-integer guard.
+/// Arithmetic converts booleans to 0/1. Comparisons involving a boolean
+/// stay on the generic path because PHP uses truth conversion there.
+fn emit_numeric_guard(
+    a: &mut Asm,
+    l: &Layout,
+    source: (u32, usize),
+    reg: u32,
+    arithmetic: bool,
+    slow: usize,
+) {
+    let tag = reg + 3;
+    let ready = a.new_local();
+    a.cmp_w_imm(tag, l.long_tag as u32);
+    a.b_cond_local(COND_EQ, ready);
+    a.cmp_w_imm(tag, l.double_tag as u32);
+    if arithmetic {
+        a.b_cond_local(COND_EQ, ready);
+        a.cmp_w_imm(tag, l.bool_tag as u32);
+        a.b_cond_local(COND_NE, slow);
+        a.ldrb(reg, source.0, source.1 + l.bool_val_off);
+        a.mov_u64(tag, l.long_tag as u64);
     } else {
-        a.b_local(slow);
+        a.b_cond_local(COND_NE, slow);
     }
     a.bind_local(ready);
+}
+
+/// Full frames and frameless calls use the same numeric rules. All guards
+/// precede the first write, including for a compound assignment to a CV.
+/// A fused comparison leaves its result in w1 for the following branch.
+fn emit_numeric_binary(
+    a: &mut Asm,
+    l: &Layout,
+    op: &crate::opcode::Op,
+    slow: usize,
+    fused: bool,
+) -> bool {
+    use Opcode::*;
+    let Some((code, dst)) = op.numeric_target() else {
+        return false;
+    };
+    let source = |operand| match operand {
+        Operand::Cv(i) | Operand::Tmp(i) => Some((X_SLOTS, i as usize * 16)),
+        Operand::Const(i) => Some((X_LITS, i as usize * 16)),
+        _ => None,
+    };
+    let (Some(lhs), Some(rhs)) = (source(op.op1), source(op.op2)) else {
+        return false;
+    };
+    if !fused && op.code != AssignOp && op.op1 != op.result && op.op2 != op.result {
+        emit_check_slot_scalar(a, l, dst, 0, slow);
+    }
+    let arithmetic = matches!(code, Add | Sub | Mul);
+    let mixed = a.new_local();
+    let integer = a.new_local();
+    let commit = a.new_local();
+    // A slot always spans 16 bytes. Use the payload only after validating
+    // the tag. Reading both up front also handles overlapping destinations.
+    for ((base, off), reg) in [(lhs, 1), (rhs, 2)] {
+        a.ldrb(reg + 3, base, off + l.tag_off);
+        a.ldr_x(reg, base, off + l.long_off);
+    }
+    a.cmp_w_imm(4, l.long_tag as u32);
+    a.b_cond_local(COND_NE, mixed);
+    a.cmp_w_imm(5, l.long_tag as u32);
+    a.b_cond_local(COND_NE, mixed);
+    a.bind_local(integer);
+    match code {
+        Add | Sub => {
+            if code == Add {
+                a.adds_reg(1, 1, 2);
+            } else {
+                a.subs_reg(1, 1, 2);
+            }
+            a.b_cond_local(COND_VS, slow);
+        }
+        Mul => {
+            // The high half must be the sign extension of the low half.
+            a.emit(0x9B42_7C23); // SMULH X3, X1, X2
+            a.emit(0x9B02_7C21); // MUL X1, X1, X2
+            a.emit(0xEB81_FC7F); // CMP X3, X1, ASR #63
+            a.b_cond_local(COND_NE, slow);
+        }
+        IsSmaller | IsSmallerOrEqual => {
+            a.cmp_x_reg(1, 2);
+            a.emit(if code == IsSmaller {
+                0x1A9F_A7E1
+            } else {
+                0x1A9F_C7E1
+            }); // CSET W1, LT/LE
+        }
+        _ => unreachable!(),
+    }
+    a.b_local(commit);
+
+    a.bind_local(mixed);
+    emit_numeric_guard(a, l, lhs, 1, arithmetic, slow);
+    emit_numeric_guard(a, l, rhs, 2, arithmetic, slow);
+    if arithmetic {
+        let floating = a.new_local();
+        a.cmp_w_imm(4, l.double_tag as u32);
+        a.b_cond_local(COND_EQ, floating);
+        a.cmp_w_imm(5, l.long_tag as u32);
+        a.b_cond_local(COND_EQ, integer);
+        a.bind_local(floating);
+    }
+    // Convert only mixed integer inputs. Keep the original double bits for
+    // signed zero and NaNs. Each PHP operation rounds independently.
+    for (tag, move_bits, convert) in [(4, 0x9E67_0020, 0x9E62_0020), (5, 0x9E67_0041, 0x9E62_0041)]
+    {
+        let ready = a.new_local();
+        a.emit(move_bits); // FMOV D0, X1 or FMOV D1, X2
+        a.cmp_w_imm(tag, l.double_tag as u32);
+        a.b_cond_local(COND_EQ, ready);
+        a.emit(convert); // SCVTF D0, X1 or SCVTF D1, X2
+        a.bind_local(ready);
+    }
+    if arithmetic {
+        a.emit(match code {
+            Add => 0x1E61_2800, // FADD D0, D0, D1
+            Sub => 0x1E61_3800, // FSUB D0, D0, D1
+            Mul => 0x1E61_0800, // FMUL D0, D0, D1
+            _ => unreachable!(),
+        });
+        a.emit(0x9E66_0001); // FMOV X1, D0
+        a.mov_u64(4, l.double_tag as u64);
+    } else {
+        a.emit(0x1E61_2000); // FCMP D0, D1
+        // Unordered comparisons must be false for both operators.
+        a.emit(if code == IsSmaller {
+            0x1A9F_57E1
+        } else {
+            0x1A9F_87E1
+        }); // CSET W1, MI/LS
+    }
+    a.bind_local(commit);
+    if arithmetic {
+        a.strb(4, X_SLOTS, dst as usize * 16 + l.tag_off);
+        a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
+    } else if !fused {
+        emit_store_bool(a, l, dst, 1);
+    }
+    for operand in [op.op1, op.op2] {
+        if let Operand::Tmp(i) = operand
+            && (fused || i != dst)
+        {
+            emit_store_undef(a, l, i);
+        }
+    }
+    true
+}
+
+/// Both ABIs keep their own slots and literals in pinned registers. A nested
+/// call must never consult the outer JitCtx for its operands.
+fn emit_case_branch(
+    a: &mut Asm,
+    l: &Layout,
+    ops: &[crate::opcode::Op],
+    ip: usize,
+    slow: usize,
+) -> Option<usize> {
+    let op = &ops[ip];
+    let target = crate::vm::execute::case_target(ops, ip)?;
+    let Operand::Tmp(dst) = op.result else {
+        return None;
+    };
+    let (Operand::Cv(s1) | Operand::Tmp(s1)) = op.op1 else {
+        return None;
+    };
+    if !matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) {
+        return None;
+    }
+    let (b2, o2) = match op.op2 {
+        Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
+        Operand::Const(i) => (X_LITS, i as usize * 16),
+        _ => unreachable!(),
+    };
+    let generic = a.new_local();
+    let compare_bool = a.new_local();
+    let compared = a.new_local();
+
+    emit_check_slot_scalar(a, l, dst, 0, slow);
+    a.ldrb(0, X_SLOTS, s1 as usize * 16 + l.tag_off);
+    a.ldrb(1, b2, o2 + l.tag_off);
+    a.cmp_w_reg(0, 1);
+    a.b_cond_local(COND_NE, generic);
+    a.cmp_w_imm(0, l.bool_tag as u32);
+    a.b_cond_local(COND_EQ, compare_bool);
+    a.cmp_w_imm(0, l.long_tag as u32);
+    a.b_cond_local(COND_NE, generic);
+    a.ldr_x(2, X_SLOTS, s1 as usize * 16 + l.long_off);
+    a.ldr_x(3, b2, o2 + l.long_off);
+    a.b_local(compared);
+    a.bind_local(compare_bool);
+    a.ldrb(2, X_SLOTS, s1 as usize * 16 + l.bool_val_off);
+    a.ldrb(3, b2, o2 + l.bool_val_off);
+    a.bind_local(compared);
+    // Both inputs are now known scalars. CASE retains its subject.
+    if let Operand::Tmp(i) = op.op2 {
+        emit_store_undef(a, l, i);
+    }
+    emit_store_undef(a, l, dst);
+    a.cmp_x_reg(2, 3);
+    a.b_cond_op(COND_EQ, target);
+    a.b_op(ip + 2);
+    a.bind_local(generic);
+    a.add_imm(0, X_SLOTS, s1 * 16);
+    a.add_imm(1, b2, o2 as u32);
+    a.mov_u64(2, u64::from(op.code == Opcode::CaseStrict));
+    a.call_helper(std::mem::offset_of!(HelperTable, case_branch));
+    a.cmp_w_imm(0, 2);
+    a.b_cond_local(COND_EQ, slow);
+    if let Operand::Tmp(i) = op.op2 {
+        // Releasing a temporary string can clobber the result register.
+        emit_store_bool(a, l, dst, 0);
+        emit_clear_tmp(a, l, i);
+        a.ldrb(0, X_SLOTS, dst as usize * 16 + l.bool_val_off);
+    }
+    emit_store_undef(a, l, dst);
+    a.cmp_w_imm(0, 1);
+    a.b_cond_op(COND_EQ, target);
+    a.b_op(ip + 2);
+    Some(target)
+}
+
+fn emit_size_query(
+    a: &mut Asm,
+    l: &Layout,
+    op: &crate::opcode::Op,
+    ip: usize,
+    slow: usize,
+) -> bool {
+    let Operand::Tmp(dst) = op.result else {
+        return false;
+    };
+    if !l.inline_rc_ok {
+        return false;
+    }
+    let builtin = if op.code == Opcode::Strlen {
+        FastBuiltin::Strlen
+    } else {
+        FastBuiltin::Count
+    };
+    emit_inline_pure_builtin_1(a, l, builtin, op.op1, Some(dst), ip + 1, slow)
 }
 
 fn emit_check_slot_scalar(a: &mut Asm, l: &Layout, slot_idx: u32, scratch_w: u32, slow: usize) {
@@ -3566,6 +3862,53 @@ fn emit_clone_non_scalar(
     a.add_imm(1, src_base, src_off as u32);
     a.call_helper(std::mem::offset_of!(HelperTable, clone_to_slot));
     a.bind_local(done);
+}
+
+/// Calls consume the same countdown as loop back edges. Poll on every
+/// taken backward edge, including those that bypass a fused branch opcode.
+fn emit_taken_jump(a: &mut Asm, ip: usize, target: usize, lbl_ret_done: usize) {
+    if target <= ip {
+        let ok = a.new_local();
+        a.sub_imm(X_TIMEOUT, X_TIMEOUT, 1);
+        a.cbnz_x_local(X_TIMEOUT, ok);
+        a.str_x(
+            X_TIMEOUT,
+            X_CTX,
+            std::mem::offset_of!(JitCtx, timeout_countdown),
+        );
+        a.mov_reg(0, X_CTX);
+        a.mov_u64(1, target as u64);
+        a.call_helper(std::mem::offset_of!(HelperTable, timer_tick));
+        a.cbnz_x_local(0, lbl_ret_done);
+        a.ldr_x(
+            X_TIMEOUT,
+            X_CTX,
+            std::mem::offset_of!(JitCtx, timeout_countdown),
+        );
+        a.bind_local(ok);
+    }
+    a.b_op(target);
+}
+
+/// The comparison already chose one of the two labels. Only the path
+/// taking the original branch can cross a back edge.
+fn emit_predicate_exit(
+    a: &mut Asm,
+    branch_ip: usize,
+    branch: &crate::opcode::Op,
+    is_true: usize,
+    is_false: usize,
+    lbl_ret_done: usize,
+) {
+    let (taken, fall) = if branch.code == Opcode::JmpNz {
+        (is_true, is_false)
+    } else {
+        (is_false, is_true)
+    };
+    a.bind_local(taken);
+    emit_taken_jump(a, branch_ip, branch.jmp as usize, lbl_ret_done);
+    a.bind_local(fall);
+    a.b_op(branch_ip + 1);
 }
 
 /// Emit truthiness test on 16-byte Zval at `[base + off]`.
@@ -3728,9 +4071,7 @@ pub(crate) fn compile_op_array(
                     && argno >= 1
                 {
                     let idx = (argno - 1) as usize;
-                    if let Some(p) = func.params.get(idx)
-                        && !p.by_ref
-                    {
+                    if let Some(p) = func.params.get(idx) {
                         let slow = a.new_local();
                         let missing = a.new_local();
                         let done = a.new_local();
@@ -3739,7 +4080,13 @@ pub(crate) fn compile_op_array(
                         a.ldrb(0, X_SLOTS, idx * 16 + l.tag_off);
                         a.cmp_w_imm(0, l.undef_tag as u32);
                         a.b_cond_local(COND_EQ, slow);
-                        if let Some(ty) = p.ty.as_ref() {
+                        if p.by_ref && p.ty.is_some() {
+                            a.mov_reg(0, X_CTX);
+                            a.mov_u64(1, idx as u64);
+                            a.call_helper(std::mem::offset_of!(HelperTable, recv_reference));
+                            a.cbz_x_local(0, slow);
+                            a.b_local(done);
+                        } else if let Some(ty) = p.ty.as_ref() {
                             let cached_cid = oa.param_ce_cache.get(idx).map_or(0, |c| c.get());
                             if !emit_type_check(
                                 &mut a,
@@ -3749,7 +4096,6 @@ pub(crate) fn compile_op_array(
                                 idx * 16,
                                 done,
                                 slow,
-                                false,
                                 cached_cid,
                             ) {
                                 a.b_local(slow);
@@ -3804,8 +4150,7 @@ pub(crate) fn compile_op_array(
                         emit_check_slot_scalar(&mut a, l, dst, 0, slow);
                     }
                     let cached_cid = oa.ret_ce_cache.get();
-                    if !emit_type_check(&mut a, l, ty, base, off, verified, slow, false, cached_cid)
-                    {
+                    if !emit_type_check(&mut a, l, ty, base, off, verified, slow, cached_cid) {
                         a.b_local(slow);
                     }
                     a.bind_local(verified);
@@ -3840,35 +4185,15 @@ pub(crate) fn compile_op_array(
                 }
             }
 
-            Opcode::Nop | Opcode::Ticks => {
+            // OpData is an operand of its preceding instruction.
+            Opcode::Nop | Opcode::Ticks | Opcode::OpData => {
                 ip += 1;
                 continue;
             }
 
             Opcode::Jmp => {
                 let target = op.jmp as usize;
-                if target <= ip {
-                    // Backward jump: decrement timeout_countdown
-                    let ok = a.new_local();
-                    a.sub_imm(X_TIMEOUT, X_TIMEOUT, 1);
-                    a.cbnz_x_local(X_TIMEOUT, ok);
-                    a.str_x(
-                        X_TIMEOUT,
-                        X_CTX,
-                        std::mem::offset_of!(JitCtx, timeout_countdown),
-                    );
-                    a.mov_reg(0, X_CTX);
-                    a.mov_u64(1, target as u64);
-                    a.call_helper(std::mem::offset_of!(HelperTable, timer_tick));
-                    a.cbnz_x_local(0, lbl_ret_done);
-                    a.ldr_x(
-                        X_TIMEOUT,
-                        X_CTX,
-                        std::mem::offset_of!(JitCtx, timeout_countdown),
-                    );
-                    a.bind_local(ok);
-                }
-                a.b_op(target);
+                emit_taken_jump(&mut a, ip, target, lbl_ret_done);
                 ip += 1;
                 continue;
             }
@@ -3909,27 +4234,7 @@ pub(crate) fn compile_op_array(
                         a.call_helper(std::mem::offset_of!(HelperTable, drop_slot));
                         a.bind_local(after_clear);
                     }
-                    if target <= ip {
-                        let ok = a.new_local();
-                        a.sub_imm(X_TIMEOUT, X_TIMEOUT, 1);
-                        a.cbnz_x_local(X_TIMEOUT, ok);
-                        a.str_x(
-                            X_TIMEOUT,
-                            X_CTX,
-                            std::mem::offset_of!(JitCtx, timeout_countdown),
-                        );
-                        a.mov_reg(0, X_CTX);
-                        a.mov_u64(1, target as u64);
-                        a.call_helper(std::mem::offset_of!(HelperTable, timer_tick));
-                        a.cbnz_x_local(0, lbl_ret_done);
-                        a.ldr_x(
-                            X_TIMEOUT,
-                            X_CTX,
-                            std::mem::offset_of!(JitCtx, timeout_countdown),
-                        );
-                        a.bind_local(ok);
-                    }
-                    a.b_op(target);
+                    emit_taken_jump(&mut a, ip, target, lbl_ret_done);
 
                     // Not-taken path
                     a.bind_local(not_taken);
@@ -3955,88 +4260,13 @@ pub(crate) fn compile_op_array(
                 }
             }
 
-            Opcode::Assign
-                if op.result.is_unused()
-                    && op.op2 != Operand::Path
-                    && matches!(op.op1, Operand::Cv(_)) =>
-            {
-                let Operand::Cv(dst) = op.op1 else {
-                    unreachable!()
-                };
+            Opcode::Assign => {
                 let slow = a.new_local();
-                let done = a.new_local();
-                match op.op2 {
-                    Operand::Const(ci) => {
-                        emit_prepare_assign_dst(&mut a, l, dst, slow);
-                        let src_lit = &oa.literals[ci as usize];
-                        if matches!(
-                            src_lit,
-                            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-                        ) {
-                            a.ldp_x(0, 1, X_LITS, ci as usize * 16);
-                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                        } else if l.inline_rc_ok && matches!(src_lit, Zval::Str(_) | Zval::Arr(_)) {
-                            a.ldp_x(0, 1, X_LITS, ci as usize * 16);
-                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                            a.ldr_x(2, 1, 0);
-                            a.add_imm(2, 2, 1);
-                            a.str_x(2, 1, 0);
-                        } else {
-                            a.add_imm(0, X_SLOTS, dst * 16);
-                            a.add_imm(1, X_LITS, ci * 16);
-                            a.call_helper(std::mem::offset_of!(HelperTable, clone_to_slot));
-                        }
-                        a.b_local(done);
-                    }
-                    Operand::Tmp(ti) => {
-                        a.ldrb(1, X_SLOTS, ti as usize * 16 + l.tag_off);
-                        a.cmp_w_imm(1, l.undef_tag as u32);
-                        a.b_cond_local(COND_EQ, slow);
-                        a.cmp_w_imm(1, l.ref_tag as u32);
-                        a.b_cond_local(COND_EQ, slow);
-                        emit_prepare_assign_dst(&mut a, l, dst, slow);
-                        // Move 16 bytes from Tmp to Cv, set Tmp to Undef (zero refcount!)
-                        a.ldp_x(2, 3, X_SLOTS, ti as usize * 16);
-                        a.stp_x(2, 3, X_SLOTS, dst as usize * 16);
-                        emit_store_undef(&mut a, l, ti);
-                        a.b_local(done);
-                    }
-                    Operand::Cv(si) if si != dst => {
-                        a.ldrb(1, X_SLOTS, si as usize * 16 + l.tag_off);
-                        a.cmp_w_imm(1, l.undef_tag as u32);
-                        a.b_cond_local(COND_EQ, slow);
-                        a.cmp_w_imm(1, l.ref_tag as u32);
-                        a.b_cond_local(COND_EQ, slow);
-                        emit_prepare_assign_dst(&mut a, l, dst, slow);
-                        a.ldrb(1, X_SLOTS, si as usize * 16 + l.tag_off);
-                        let non_scalar = a.new_local();
-                        a.sub_imm(2, 1, l.scalar_min as u32);
-                        a.cmp_w_imm(2, (l.scalar_max - l.scalar_min) as u32);
-                        a.b_cond_local(COND_HI, non_scalar);
-                        a.ldp_x(2, 3, X_SLOTS, si as usize * 16);
-                        a.stp_x(2, 3, X_SLOTS, dst as usize * 16);
-                        a.b_local(done);
-                        a.bind_local(non_scalar);
-                        emit_clone_non_scalar(
-                            &mut a,
-                            l,
-                            X_SLOTS,
-                            dst as usize * 16,
-                            X_SLOTS,
-                            si as usize * 16,
-                            1,
-                        );
-                        a.b_local(done);
-                    }
-                    _ => {
-                        emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
-                        ip += 1;
-                        continue;
-                    }
+                if emit_local_assign(&mut a, l, oa, op, slow) {
+                    a.b_op(ip + 1);
                 }
                 a.bind_local(slow);
                 emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
-                a.bind_local(done);
                 ip += 1;
                 continue;
             }
@@ -4115,10 +4345,7 @@ pub(crate) fn compile_op_array(
                 if let Operand::Tmp(ti) = op.op1 {
                     let need_drop = a.new_local();
                     let done = a.new_local();
-                    a.ldrb(0, X_SLOTS, ti as usize * 16 + l.tag_off);
-                    a.sub_imm(0, 0, l.scalar_min as u32);
-                    a.cmp_w_imm(0, (l.scalar_max - l.scalar_min) as u32);
-                    a.b_cond_local(COND_HI, need_drop);
+                    emit_prepare_assign_dst(&mut a, l, ti, need_drop);
                     emit_store_undef(&mut a, l, ti);
                     a.b_local(done);
                     a.bind_local(need_drop);
@@ -4347,21 +4574,14 @@ pub(crate) fn compile_op_array(
                 a.b_local(is_true);
 
                 if fused {
-                    let br = &ops[ip + 1];
-                    let target = br.jmp as usize;
-                    let fall = ip + 2;
-                    a.bind_local(is_true);
-                    if br.code == Opcode::JmpNz {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
-                    a.bind_local(is_false);
-                    if br.code == Opcode::JmpZ {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
+                    emit_predicate_exit(
+                        &mut a,
+                        ip + 1,
+                        &ops[ip + 1],
+                        is_true,
+                        is_false,
+                        lbl_ret_done,
+                    );
                     a.bind_local(slow);
                     emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
                     ip += 1;
@@ -4430,21 +4650,14 @@ pub(crate) fn compile_op_array(
                     a.b_local(is_false);
 
                     if fused {
-                        let br = &ops[ip + 1];
-                        let target = br.jmp as usize;
-                        let fall = ip + 2;
-                        a.bind_local(is_true);
-                        if br.code == Opcode::JmpNz {
-                            a.b_op(target);
-                        } else {
-                            a.b_op(fall);
-                        }
-                        a.bind_local(is_false);
-                        if br.code == Opcode::JmpZ {
-                            a.b_op(target);
-                        } else {
-                            a.b_op(fall);
-                        }
+                        emit_predicate_exit(
+                            &mut a,
+                            ip + 1,
+                            &ops[ip + 1],
+                            is_true,
+                            is_false,
+                            lbl_ret_done,
+                        );
                         a.bind_local(slow);
                         emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
                         ip += 2;
@@ -4586,21 +4799,14 @@ pub(crate) fn compile_op_array(
                     (is_eq, is_ne)
                 };
                 if fused {
-                    let br = &ops[ip + 1];
-                    let target = br.jmp as usize;
-                    let fall = ip + 2;
-                    a.bind_local(is_true);
-                    if br.code == Opcode::JmpNz {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
-                    a.bind_local(is_false);
-                    if br.code == Opcode::JmpZ {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
+                    emit_predicate_exit(
+                        &mut a,
+                        ip + 1,
+                        &ops[ip + 1],
+                        is_true,
+                        is_false,
+                        lbl_ret_done,
+                    );
                     a.bind_local(slow);
                     emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
                     ip += 1;
@@ -4682,21 +4888,14 @@ pub(crate) fn compile_op_array(
                     (is_eq, is_ne)
                 };
                 if fused {
-                    let br = &ops[ip + 1];
-                    let target = br.jmp as usize;
-                    let fall = ip + 2;
-                    a.bind_local(is_true);
-                    if br.code == Opcode::JmpNz {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
-                    a.bind_local(is_false);
-                    if br.code == Opcode::JmpZ {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
+                    emit_predicate_exit(
+                        &mut a,
+                        ip + 1,
+                        &ops[ip + 1],
+                        is_true,
+                        is_false,
+                        lbl_ret_done,
+                    );
                     a.bind_local(slow);
                     emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
                     ip += 1;
@@ -4751,206 +4950,45 @@ pub(crate) fn compile_op_array(
                 continue;
             }
 
-            Opcode::Add | Opcode::Sub
-                if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
-            {
-                let Operand::Tmp(dst) = op.result else {
-                    unreachable!()
-                };
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::AssignOp
+            | Opcode::IsSmaller
+            | Opcode::IsSmallerOrEqual => {
+                let branch = ops.get(ip + 1).filter(|br| {
+                    matches!(op.code, Opcode::IsSmaller | Opcode::IsSmallerOrEqual)
+                        && op.ext & FUSE_NEXT_BRANCH != 0
+                        && matches!(br.code, Opcode::JmpZ | Opcode::JmpNz)
+                        && br.op1 == op.result
+                });
                 let slow = a.new_local();
-                let done = a.new_local();
-                let tmp1 = match op.op1 {
-                    Operand::Tmp(i) => Some(i),
-                    _ => None,
-                };
-                let tmp2 = match op.op2 {
-                    Operand::Tmp(i) => Some(i),
-                    _ => None,
-                };
-                if tmp1 != Some(dst) && tmp2 != Some(dst) {
-                    emit_check_slot_scalar(&mut a, l, dst, 0, slow);
-                }
-                let (b1, o1) = match op.op1 {
-                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                a.ldrb(0, b1, o1 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, slow);
-                a.ldrb(0, b2, o2 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, slow);
-                a.ldr_x(1, b1, o1 + l.long_off);
-                a.ldr_x(2, b2, o2 + l.long_off);
-                if op.code == Opcode::Add {
-                    a.adds_reg(1, 1, 2);
-                } else {
-                    a.subs_reg(1, 1, 2);
-                }
-                a.b_cond_local(COND_VS, slow);
-                if let Some(ti) = tmp1
-                    && ti != dst
-                {
-                    emit_store_undef(&mut a, l, ti);
-                }
-                if let Some(ti) = tmp2
-                    && ti != dst
-                    && tmp2 != tmp1
-                {
-                    emit_store_undef(&mut a, l, ti);
-                }
-                a.mov_u64(0, l.long_tag as u64);
-                a.strb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
-                a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
-                a.b_local(done);
-                a.bind_local(slow);
-                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
-                a.bind_local(done);
-                ip += 1;
-                continue;
-            }
-
-            Opcode::AssignOp
-                if op.result.is_unused()
-                    && (op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32)
-                    && matches!(op.op1, Operand::Cv(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
-            {
-                let Operand::Cv(dst) = op.op1 else {
-                    unreachable!()
-                };
-                let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                let slow = a.new_local();
-                let done = a.new_local();
-                a.ldrb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, slow);
-                a.ldrb(0, b2, o2 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, slow);
-                a.ldr_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
-                a.ldr_x(2, b2, o2 + l.long_off);
-                if op.ext == Opcode::Add as u32 {
-                    a.adds_reg(1, 1, 2);
-                } else {
-                    a.subs_reg(1, 1, 2);
-                }
-                a.b_cond_local(COND_VS, slow);
-                if let Operand::Tmp(ti) = op.op2 {
-                    emit_store_undef(&mut a, l, ti);
-                }
-                a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
-                a.b_local(done);
-                a.bind_local(slow);
-                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
-                a.bind_local(done);
-                ip += 1;
-                continue;
-            }
-
-            Opcode::IsSmaller | Opcode::IsSmallerOrEqual
-                if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)) =>
-            {
-                let Operand::Tmp(dst) = op.result else {
-                    unreachable!()
-                };
-                let cond = if op.code == Opcode::IsSmaller {
-                    COND_LT
-                } else {
-                    COND_LE
-                };
-                let tmp1 = match op.op1 {
-                    Operand::Tmp(i) => Some(i),
-                    _ => None,
-                };
-                let tmp2 = match op.op2 {
-                    Operand::Tmp(i) => Some(i),
-                    _ => None,
-                };
-                let fused = op.ext & FUSE_NEXT_BRANCH != 0 && ip + 1 < nops;
-                let slow = a.new_local();
-                let is_true = a.new_local();
-                let is_false = a.new_local();
-                if !fused && tmp1 != Some(dst) && tmp2 != Some(dst) {
-                    emit_check_slot_scalar(&mut a, l, dst, 0, slow);
-                }
-                let (b1, o1) = match op.op1 {
-                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) | Operand::Tmp(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                a.ldrb(0, b1, o1 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, slow);
-                a.ldrb(0, b2, o2 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, slow);
-                a.ldr_x(1, b1, o1 + l.long_off);
-                a.ldr_x(2, b2, o2 + l.long_off);
-                if let Some(ti) = tmp1 {
-                    emit_store_undef(&mut a, l, ti);
-                }
-                if let Some(ti) = tmp2
-                    && tmp2 != tmp1
-                {
-                    emit_store_undef(&mut a, l, ti);
-                }
-                a.cmp_x_reg(1, 2);
-                a.b_cond_local(cond, is_true);
-                a.b_local(is_false);
-
-                if fused {
-                    let br = &ops[ip + 1];
-                    let target = br.jmp as usize;
-                    let fall = ip + 2;
-                    a.bind_local(is_true);
-                    if br.code == Opcode::JmpNz {
-                        a.b_op(target);
+                if emit_numeric_binary(&mut a, l, op, slow, branch.is_some()) {
+                    if let Some(br) = branch {
+                        a.cmp_w_imm(1, 0);
+                        let cond = if br.code == Opcode::JmpNz {
+                            COND_NE
+                        } else {
+                            COND_EQ
+                        };
+                        let target = br.jmp as usize;
+                        if target <= ip + 1 {
+                            let fall = if cond == COND_NE { COND_EQ } else { COND_NE };
+                            a.b_cond_op(fall, ip + 2);
+                            emit_taken_jump(&mut a, ip + 1, target, lbl_ret_done);
+                        } else {
+                            a.b_cond_op(cond, target);
+                            a.b_op(ip + 2);
+                        }
+                        a.bind_local(slow);
+                        emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
                     } else {
-                        a.b_op(fall);
+                        let done = a.new_local();
+                        a.b_local(done);
+                        a.bind_local(slow);
+                        emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                        a.bind_local(done);
                     }
-                    a.bind_local(is_false);
-                    if br.code == Opcode::JmpZ {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
-                    a.bind_local(slow);
-                    emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
-                    ip += 1;
-                    continue;
-                } else {
-                    let done = a.new_local();
-                    a.bind_local(is_true);
-                    a.mov_u64(1, 1);
-                    emit_store_bool(&mut a, l, dst, 1);
-                    a.b_local(done);
-                    a.bind_local(is_false);
-                    a.mov_u64(1, 0);
-                    emit_store_bool(&mut a, l, dst, 1);
-                    a.b_local(done);
-                    a.bind_local(slow);
-                    emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
-                    a.bind_local(done);
                     ip += 1;
                     continue;
                 }
@@ -5110,80 +5148,11 @@ pub(crate) fn compile_op_array(
                 continue;
             }
 
-            Opcode::Case | Opcode::CaseStrict
-                if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Const(_)) =>
-            {
-                let Operand::Tmp(dst) = op.result else {
-                    unreachable!()
-                };
-                let (Operand::Cv(s1) | Operand::Tmp(s1)) = op.op1 else {
-                    unreachable!()
-                };
-                let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
+            Opcode::Case | Opcode::CaseStrict => {
                 let slow = a.new_local();
-                let is_eq = a.new_local();
-                let is_ne = a.new_local();
-                let done = a.new_local();
-                emit_check_slot_scalar(&mut a, l, dst, 0, slow);
-                a.ldrb(0, X_SLOTS, s1 as usize * 16 + l.tag_off);
-                a.ldrb(1, b2, o2 + l.tag_off);
-                let same_tag = a.new_local();
-                a.cmp_w_reg(0, 1);
-                a.b_cond_local(COND_EQ, same_tag);
-                if op.code == Opcode::CaseStrict {
-                    a.cmp_w_imm(0, l.undef_tag as u32);
-                    a.b_cond_local(COND_EQ, slow);
-                    a.cmp_w_imm(0, l.ref_tag as u32);
-                    a.b_cond_local(COND_EQ, slow);
-                    a.cmp_w_imm(1, l.undef_tag as u32);
-                    a.b_cond_local(COND_EQ, slow);
-                    a.cmp_w_imm(1, l.ref_tag as u32);
-                    a.b_cond_local(COND_EQ, slow);
-                    a.cmp_w_imm(0, 0x0F);
-                    a.b_cond_local(COND_HI, is_ne);
-                    a.cmp_w_imm(1, 0x0F);
-                    a.b_cond_local(COND_HI, is_ne);
-                }
-                a.b_local(slow);
-                a.bind_local(same_tag);
-                let not_long = a.new_local();
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, not_long);
-                a.ldr_x(2, X_SLOTS, s1 as usize * 16 + l.long_off);
-                a.ldr_x(3, b2, o2 + l.long_off);
-                a.cmp_x_reg(2, 3);
-                a.b_cond_local(COND_EQ, is_eq);
-                a.b_local(is_ne);
-                a.bind_local(not_long);
-                let not_bool = a.new_local();
-                a.cmp_w_imm(0, l.bool_tag as u32);
-                a.b_cond_local(COND_NE, not_bool);
-                a.ldrb(2, X_SLOTS, s1 as usize * 16 + l.bool_val_off);
-                a.ldrb(3, b2, o2 + l.bool_val_off);
-                a.cmp_w_reg(2, 3);
-                a.b_cond_local(COND_EQ, is_eq);
-                a.b_local(is_ne);
-                a.bind_local(not_bool);
-                a.cmp_w_imm(0, l.null_tag as u32);
-                a.b_cond_local(COND_EQ, is_eq);
-                a.b_local(slow);
-                a.bind_local(is_eq);
-                a.mov_u64(1, 1);
-                emit_store_bool(&mut a, l, dst, 1);
-                a.b_local(done);
-                a.bind_local(is_ne);
-                a.mov_u64(1, 0);
-                emit_store_bool(&mut a, l, dst, 1);
-                a.b_local(done);
+                emit_case_branch(&mut a, l, ops, ip, slow);
                 a.bind_local(slow);
                 emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
-                a.bind_local(done);
                 ip += 1;
                 continue;
             }
@@ -5435,21 +5404,14 @@ pub(crate) fn compile_op_array(
                 }
 
                 if fused {
-                    let br = &ops[ip + 1];
-                    let target = br.jmp as usize;
-                    let fall = ip + 2;
-                    a.bind_local(is_true);
-                    if br.code == Opcode::JmpNz {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
-                    a.bind_local(is_false);
-                    if br.code == Opcode::JmpZ {
-                        a.b_op(target);
-                    } else {
-                        a.b_op(fall);
-                    }
+                    emit_predicate_exit(
+                        &mut a,
+                        ip + 1,
+                        &ops[ip + 1],
+                        is_true,
+                        is_false,
+                        lbl_ret_done,
+                    );
                     a.bind_local(slow);
                     emit_fallback_branching(&mut a, ip as u32, lbl_ret_done, lbl_dispatch_ip);
                     ip += 1;
@@ -5537,11 +5499,14 @@ pub(crate) fn compile_op_array(
                     } else {
                         None
                     };
-                    let cv_idx = match op.op2 {
+                    let index_slot = match op.op2 {
                         Operand::Cv(si) => Some(si),
+                        // A temporary integer has no destructor. Keep it live
+                        // for the helper until the packed lookup succeeds.
+                        Operand::Tmp(si) if !is_isset_fused => Some(si),
                         _ => None,
                     };
-                    if const_idx.is_some() || const_str_key.is_some() || cv_idx.is_some() {
+                    if const_idx.is_some() || const_str_key.is_some() || index_slot.is_some() {
                         let slow = a.new_local();
                         let done = a.new_local();
                         let found_val = a.new_local();
@@ -5699,22 +5664,22 @@ pub(crate) fn compile_op_array(
                             emit_hash_probe(&mut a, Some(const_bytes));
                         } else {
                             // Packed int-index path (and for Cv key, also dispatch Str -> Hash).
-                            let try_hash_cv = if cv_idx.is_some() && l.hash_arr_ok {
+                            let try_hash_cv = if matches!(op.op2, Operand::Cv(_)) && l.hash_arr_ok {
                                 Some(a.new_local())
                             } else {
                                 None
                             };
                             if let Some(k) = const_idx {
                                 a.mov_u64(3, k);
-                            } else if let Some(idx_cv) = cv_idx {
-                                a.ldrb(0, X_SLOTS, idx_cv as usize * 16 + l.tag_off);
+                            } else if let Some(index) = index_slot {
+                                a.ldrb(0, X_SLOTS, index as usize * 16 + l.tag_off);
                                 if let Some(hash_lbl) = try_hash_cv {
                                     a.cmp_w_imm(0, 0x0F);
                                     a.b_cond_local(COND_LS, hash_lbl);
                                 }
                                 a.cmp_w_imm(0, l.long_tag as u32);
                                 a.b_cond_local(COND_NE, slow);
-                                a.ldr_x(3, X_SLOTS, idx_cv as usize * 16 + l.long_off);
+                                a.ldr_x(3, X_SLOTS, index as usize * 16 + l.long_off);
                             }
                             // Packed check (disc == 0) + unsigned bounds check.
                             a.ldr_x(4, 2, l.arr_disc_off);
@@ -5727,7 +5692,7 @@ pub(crate) fn compile_op_array(
                             a.emit(0x8B00_0000 | (4 << 10) | (3 << 16) | (5 << 5) | 5);
                             a.b_local(found_val);
 
-                            if let (Some(idx_cv), Some(hash_lbl)) = (cv_idx, try_hash_cv) {
+                            if let (Some(idx_cv), Some(hash_lbl)) = (index_slot, try_hash_cv) {
                                 a.bind_local(hash_lbl);
                                 // x6 = key PhpStringHeader ptr
                                 a.ldr_x(6, X_SLOTS, idx_cv as usize * 16 + 8);
@@ -5822,8 +5787,16 @@ pub(crate) fn compile_op_array(
                                 a.b_local(done);
                             }
                         }
+                        if let Operand::Tmp(index) = op.op2
+                            && index != dst
+                        {
+                            a.bind_local(done);
+                            emit_store_undef(&mut a, l, index);
+                            a.b_op(ip + 1);
+                        } else {
+                            done_inline = Some(done);
+                        }
                         a.bind_local(slow);
-                        done_inline = Some(done);
                     }
                 }
                 a.str_x(
@@ -5854,6 +5827,29 @@ pub(crate) fn compile_op_array(
                 if let Some(done) = done_inline {
                     a.bind_local(done);
                 }
+                ip += 1;
+                continue;
+            }
+
+            Opcode::Strlen | Opcode::Count => {
+                let slow = a.new_local();
+                emit_size_query(&mut a, l, op, ip, slow);
+                a.bind_local(slow);
+                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
+                ip += 1;
+                continue;
+            }
+
+            Opcode::PathBegin if let Some(end) = Vm::dimension_send_end(ops, ip) => {
+                let slow = a.new_local();
+                a.mov_reg(0, X_CTX);
+                a.mov_u64(1, ip as u64);
+                a.mov_u64(2, end as u64);
+                a.call_helper(std::mem::offset_of!(HelperTable, send_dimension));
+                a.cbz_x_local(0, slow);
+                a.b_op(end + 1);
+                a.bind_local(slow);
+                emit_fallback_seq(&mut a, ip as u32, lbl_ret_done, lbl_ret_deopt);
                 ip += 1;
                 continue;
             }
@@ -6378,8 +6374,7 @@ pub(crate) fn compile_op_array(
 
             Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp == 0 => {
                 if let Some(callee_func) = oa.cached_function(ip)
-                    && matches!(&callee_func.body, crate::func::FuncBody::Builtin(_))
-                    && is_fast_pure_builtin_name(callee_func.name.as_bytes())
+                    && let Some(builtin) = jit_builtin(&callee_func)
                 {
                     // Scan 1..=5 args (direct sends or `PathBegin(THIS|VAR) + PathObj(Const) + SendVarEx(Path)`)
                     // terminated by `DoFcall`.
@@ -6389,9 +6384,22 @@ pub(crate) fn compile_op_array(
                     let mut packed_slots: u64 = 0x0FFF_FFFF_FFFF_FFFF;
                     let expected_ce_id = caller_scope.unwrap_or(0);
                     let scope_ce = caller_scope.map(crate::class::class_by_id);
-                    let is_preg_match = callee_func.name.as_bytes() == b"preg_match";
+                    let is_preg_match = builtin == FastBuiltin::PregMatch;
                     while k < nops && ops[k].code != Opcode::DoFcall {
                         if nargs >= 5 {
+                            span_ok = false;
+                            break;
+                        }
+                        let send_ip = if ops[k].code == Opcode::PathBegin {
+                            k + 2
+                        } else {
+                            k
+                        };
+                        if !ops.get(send_ip).is_some_and(|send| {
+                            send.op2.is_unused()
+                                && (send.ext & crate::compile::expr::SEND_ARGS) as usize
+                                    == nargs + 1
+                        }) {
                             span_ok = false;
                             break;
                         }
@@ -6916,52 +6924,33 @@ pub(crate) fn compile_op_array(
             Opcode::InitStaticMethodCall
                 if op.jmp != 0 && op.ext & crate::opcode::PARENT_HOOK == 0 =>
             {
-                let mut emitted_direct = false;
                 if let Some((cid, midx)) = oa.static_method_cache.get_named(op.jmp) {
                     let ce = crate::class::class_by_id(cid);
                     if let Some((_, callee_func)) = ce.methods.get_index(midx)
                         && callee_func.is_static()
                         && let crate::func::FuncBody::User(callee_oa) = &callee_func.body
+                        && let Some(end) = crate::opcode::adjacent_call_end(ops, ip)
+                        && end - ip - 1 <= callee_func.num_params()
                     {
-                        // Scan up to 4 positional Send* ops followed by DoFcall
-                        let mut end = 0usize;
-                        let max_k = 5usize.min(nops.saturating_sub(ip + 1));
-                        for k in 1..=max_k {
-                            let o2 = &ops[ip + k];
-                            if o2.code == Opcode::DoFcall {
-                                end = ip + k;
-                                break;
-                            }
-                            if !matches!(o2.code, Opcode::SendVal | Opcode::SendVarEx) {
-                                break;
-                            }
-                        }
-                        if end > ip {
-                            let nargs = end - ip - 1;
-                            if nargs <= callee_func.num_params() {
-                                let fast_entry =
-                                    get_or_compile_fast_abi(callee_oa, callee_func, Some(cid));
-                                if fast_entry > 1 {
-                                    let slow_call = a.new_local();
-                                    emit_direct_fast_abi_call(
-                                        &mut a,
-                                        l,
-                                        ops,
-                                        ip,
-                                        end,
-                                        None,
-                                        fast_entry,
-                                        callee_oa.num_slots as usize,
-                                        slow_call,
-                                    );
-                                    a.bind_local(slow_call);
-                                    emitted_direct = true;
-                                }
-                            }
+                        let fast_entry = get_or_compile_fast_abi(callee_oa, callee_func, Some(cid));
+                        if fast_entry > 1 {
+                            let slow_call = a.new_local();
+                            emit_fast_abi_call(
+                                &mut a,
+                                FastCaller::Frame,
+                                l,
+                                oa,
+                                ip,
+                                end,
+                                None,
+                                fast_entry,
+                                callee_oa.num_slots as usize,
+                                slow_call,
+                            );
+                            a.bind_local(slow_call);
                         }
                     }
                 }
-                let _ = emitted_direct;
                 emit_branching_helper_call(
                     &mut a,
                     ip as u32,
@@ -7174,7 +7163,6 @@ pub(crate) fn compile_op_array(
                             }
                         }
                         if !inlined_leaf
-                            && nargs <= 4
                             && nargs <= callee_func.num_params()
                             && ops[ip + 1..end].iter().all(|s| {
                                 matches!(
@@ -7191,10 +7179,11 @@ pub(crate) fn compile_op_array(
                                 get_or_compile_fast_abi(callee_oa, callee_func, callee_scope);
                             if fast_entry > 1 {
                                 let slow_call = a.new_local();
-                                emit_direct_fast_abi_call(
+                                emit_fast_abi_call(
                                     &mut a,
+                                    FastCaller::Frame,
                                     l,
-                                    ops,
+                                    oa,
                                     ip,
                                     end,
                                     Some((op.op1, cid)),
@@ -7235,29 +7224,26 @@ pub(crate) fn compile_op_array(
                     && let Some(callee_func) = oa.cached_function(ip)
                 {
                     let nargs = end - ip - 1;
-                    let sends_ok = nargs <= 5
-                        && ops[ip + 1..end].iter().all(|s| {
-                            matches!(
-                                s.code,
-                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                            ) && matches!(
-                                s.op1,
-                                Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
-                            )
-                        });
+                    let sends_ok = ops[ip + 1..end].iter().all(|s| {
+                        matches!(
+                            s.code,
+                            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                        ) && matches!(s.op1, Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_))
+                    });
                     if sends_ok {
                         match &callee_func.body {
                             crate::func::FuncBody::User(callee_oa)
-                                if nargs <= 4 && nargs <= callee_func.num_params() =>
+                                if nargs <= callee_func.num_params() =>
                             {
                                 let fast_entry =
                                     get_or_compile_fast_abi(callee_oa, &callee_func, None);
                                 if fast_entry > 1 {
                                     let slow_call = a.new_local();
-                                    emit_direct_fast_abi_call(
+                                    emit_fast_abi_call(
                                         &mut a,
+                                        FastCaller::Frame,
                                         l,
-                                        ops,
+                                        oa,
                                         ip,
                                         end,
                                         None,
@@ -7269,85 +7255,13 @@ pub(crate) fn compile_op_array(
                                 }
                             }
                             crate::func::FuncBody::Builtin(_)
-                                if is_fast_pure_builtin_name(callee_func.name.as_bytes())
-                                    && !(callee_func.name.as_bytes() == b"preg_match"
-                                        && nargs >= 3) =>
+                                if nargs <= 5
+                                    && let Some(builtin) = jit_builtin(&callee_func)
+                                    && !(builtin == FastBuiltin::PregMatch && nargs >= 3) =>
                             {
-                                let slow_call = a.new_local();
-                                let name_bytes = callee_func.name.as_bytes();
-                                let call_op = &ops[end];
-                                let result_unused =
-                                    call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0
-                                        || call_op.result.is_unused();
-                                let ret_dst_slot = if result_unused {
-                                    None
-                                } else if let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result
-                                {
-                                    Some(dst)
-                                } else {
-                                    None
-                                };
-                                if nargs == 1
-                                    && (result_unused || ret_dst_slot.is_some())
-                                    && emit_inline_pure_builtin_1(
-                                        &mut a,
-                                        l,
-                                        name_bytes,
-                                        ops[ip + 1].op1,
-                                        ret_dst_slot,
-                                        end + 1,
-                                        slow_call,
-                                    )
-                                {
-                                    a.bind_local(slow_call);
-                                } else {
-                                    a.ldr_x(26, X_CTX, std::mem::offset_of!(JitCtx, fast_sp));
-                                    a.ldr_x(7, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end));
-                                    a.add_imm(8, 26, (nargs * 16) as u32);
-                                    a.cmp_x_reg(8, 7);
-                                    a.b_cond_local(COND_HI, slow_call);
-                                    if result_unused || ret_dst_slot.is_some() {
-                                        if let Some(dst) = ret_dst_slot {
-                                            emit_check_slot_scalar(&mut a, l, dst, 0, slow_call);
-                                        }
-                                        for (k, send) in ops[ip + 1..end].iter().enumerate() {
-                                            let (b, o) = match send.op1 {
-                                                Operand::Const(ci) => (X_LITS, ci as usize * 16),
-                                                Operand::Cv(si) | Operand::Tmp(si) => {
-                                                    (X_SLOTS, si as usize * 16)
-                                                }
-                                                _ => unreachable!(),
-                                            };
-                                            a.ldp_x(2, 3, b, o);
-                                            a.stp_x(2, 3, 26, k * 16);
-                                        }
-                                        a.mov_reg(0, X_CTX);
-                                        a.mov_u64(1, name_bytes.as_ptr() as u64);
-                                        a.mov_u64(2, name_bytes.len() as u64);
-                                        a.mov_reg(3, 26);
-                                        a.mov_u64(4, nargs as u64);
-                                        match ret_dst_slot {
-                                            Some(dst) => a.add_imm(5, X_SLOTS, dst * 16),
-                                            None => a.mov_u64(5, 0),
-                                        }
-                                        a.call_helper(std::mem::offset_of!(
-                                            HelperTable,
-                                            fast_builtin_raw
-                                        ));
-                                        a.mov_u64(14, l.undef_tag as u64);
-                                        for k in 0..nargs {
-                                            a.strb(14, 26, k * 16 + l.tag_off);
-                                        }
-                                        a.cbnz_x_local(0, slow_call);
-                                        for send in &ops[ip + 1..end] {
-                                            if let Operand::Tmp(ti) = send.op1 {
-                                                emit_clear_tmp(&mut a, l, ti);
-                                            }
-                                        }
-                                        a.b_op(end + 1);
-                                    }
-                                    a.bind_local(slow_call);
-                                }
+                                let slow = a.new_local();
+                                emit_fast_builtin_call(&mut a, l, ops, ip, end, builtin, slow);
+                                a.bind_local(slow);
                             }
                             _ => {}
                         }
@@ -7624,10 +7538,17 @@ fn get_or_compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option
     code
 }
 
-fn emit_direct_fast_abi_call(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastCaller {
+    Frame,
+    Nested,
+}
+
+fn emit_fast_abi_call(
     a: &mut Asm,
+    caller: FastCaller,
     l: &Layout,
-    ops: &[crate::opcode::Op],
+    oa: &OpArray,
     ip: usize,
     end: usize,
     recv: Option<(Operand, u32)>,
@@ -7635,6 +7556,7 @@ fn emit_direct_fast_abi_call(
     callee_num_slots: usize,
     slow_call: usize,
 ) {
+    let ops = &oa.ops;
     let call_op = &ops[end];
     let result_unused =
         call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0 || call_op.result.is_unused();
@@ -7731,16 +7653,23 @@ fn emit_direct_fast_abi_call(
     }
 
     // Guard 4: check flat fast_stack has enough room for callee_num_slots.
-    a.ldr_x(26, X_CTX, std::mem::offset_of!(JitCtx, fast_sp));
-    a.ldr_x(7, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end));
+    // Nested calls inherit x26 (first child slot) and x27 (stack end).
+    if caller == FastCaller::Frame {
+        a.ldr_x(26, X_CTX, std::mem::offset_of!(JitCtx, fast_sp));
+        a.ldr_x(7, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end));
+    }
     a.add_imm(8, 26, (callee_num_slots * 16) as u32);
-    a.cmp_x_reg(8, 7);
+    a.cmp_x_reg(8, if caller == FastCaller::Frame { 7 } else { 27 });
     a.b_cond_local(COND_HI, slow_call);
 
     // Copy args into fast_sp[0..nargs] (leaving caller Tmp args intact in case of deopt).
     for (k, send) in ops[ip + 1..end].iter().enumerate() {
         let dst_off = k * 16;
         match send.op1 {
+            Operand::Const(ci) if is_scalar_slot(&oa.literals[ci as usize]) => {
+                a.ldp_x(2, 3, X_LITS, ci as usize * 16);
+                a.stp_x(2, 3, 26, dst_off);
+            }
             Operand::Const(ci) => {
                 a.add_imm(0, 26, dst_off as u32);
                 a.add_imm(1, X_LITS, ci * 16);
@@ -7785,7 +7714,10 @@ fn emit_direct_fast_abi_call(
         None => a.mov_u64(3, 0),
     }
     a.mov_reg(4, X_HELPERS);
-    a.ldr_x(5, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end));
+    match caller {
+        FastCaller::Frame => a.ldr_x(5, X_CTX, std::mem::offset_of!(JitCtx, fast_sp_end)),
+        FastCaller::Nested => a.mov_reg(5, 27),
+    }
     a.mov_reg(6, X_CTX);
     a.mov_u64(16, fast_entry as u64);
     a.blr(16);
@@ -7807,7 +7739,9 @@ fn emit_direct_fast_abi_call(
             emit_clear_tmp(a, l, ti);
         }
     }
-    a.b_op(end + 1);
+    if caller == FastCaller::Frame {
+        a.b_op(end + 1);
+    }
 }
 
 fn emit_type_check(
@@ -7818,7 +7752,6 @@ fn emit_type_check(
     off: usize,
     ok_lbl: usize,
     fail_lbl: usize,
-    allow_raw_ty_ptr: bool,
     cached_ce_id: u32,
 ) -> bool {
     // `mixed` accepts any defined non-ref value.
@@ -7848,18 +7781,13 @@ fn emit_type_check(
         return true;
     }
     if !ty.classes.is_empty() && cached_ce_id != 0 && l.ce_id_off.is_multiple_of(4) {
-        let miss_lbl = if allow_raw_ty_ptr {
-            a.new_local()
-        } else {
-            fail_lbl
-        };
         a.ldrb(0, base, off + l.tag_off);
         if ty.allows_null() {
             a.cmp_w_imm(0, l.null_tag as u32);
             a.b_cond_local(COND_EQ, ok_lbl);
         }
         a.cmp_w_imm(0, l.obj_tag as u32);
-        a.b_cond_local(COND_NE, miss_lbl);
+        a.b_cond_local(COND_NE, fail_lbl);
         if ty.mask & crate::types::mask::OBJECT != 0 {
             a.b_local(ok_lbl);
         } else {
@@ -7875,22 +7803,20 @@ fn emit_type_check(
             a.emit(0x6B00_001F | (2 << 16) | (1 << 5));
             a.b_cond_local(COND_EQ, ok_lbl);
         }
-        if !allow_raw_ty_ptr {
-            a.b_local(fail_lbl);
-            return true;
-        }
-        a.bind_local(miss_lbl);
+        a.b_local(fail_lbl);
+        return true;
     }
-    if !allow_raw_ty_ptr {
-        return false;
-    }
-    // Permanent class/function method only: check via frame-free `helper_accepts_plain`.
-    a.mov_u64(0, ty as *const crate::types::TypeDecl as u64);
-    a.add_imm(1, base, off as u32);
-    a.call_helper(std::mem::offset_of!(HelperTable, accepts_plain));
-    a.cbz_x_local(0, fail_lbl);
-    a.b_local(ok_lbl);
-    true
+    // The op array may outlive the closure that triggered compilation.
+    // Embed only value guards. A signature requiring a declaration lookup
+    // must run against the current function in the VM.
+    false
+}
+
+/// A failing parent restarts with the original arguments. A setter may be
+/// called directly, but must not commit a property write inside that parent.
+/// Every nested edge performs this check, including indirect descendants.
+fn replayable_child(oa: &OpArray) -> bool {
+    !oa.ops.iter().any(|op| op.code == Opcode::AssignObj)
 }
 
 fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) -> usize {
@@ -7984,10 +7910,9 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                             idx * 16,
                             done,
                             mat_lbl,
-                            true,
                             cached_cid,
                         ) {
-                            a.b_local(mat_lbl);
+                            return 1;
                         }
                     } else {
                         a.b_local(done);
@@ -8051,10 +7976,8 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                         emit_check_slot_scalar(&mut a, l, dst, 0, mat_lbl);
                     }
                     let cached_cid = oa.ret_ce_cache.get();
-                    if !emit_type_check(
-                        &mut a, l, ty, base, off, verified, mat_lbl, true, cached_cid,
-                    ) {
-                        a.b_local(mat_lbl);
+                    if !emit_type_check(&mut a, l, ty, base, off, verified, mat_lbl, cached_cid) {
+                        return 1;
                     }
                     a.bind_local(verified);
                     if let Operand::Tmp(dst) = op.result
@@ -8082,6 +8005,19 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                 } else {
                     handled = false;
                 }
+            }
+            Opcode::Case | Opcode::CaseStrict => {
+                if let Some(target) = emit_case_branch(&mut a, l, ops, ip, lbl_deopt) {
+                    fast_edges.push((ip, target));
+                    fast_edges.push((ip, ip + 2));
+                    // Keep the following JmpNz addressable for other entries.
+                    ip += 1;
+                    continue;
+                }
+                handled = false;
+            }
+            Opcode::Strlen | Opcode::Count => {
+                handled = emit_size_query(&mut a, l, op, ip, lbl_deopt);
             }
             Opcode::Jmp if (op.jmp as usize) > ip => {
                 a.b_op(op.jmp as usize);
@@ -8118,69 +8054,8 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                 }
                 a.b_op(next);
             }
-            Opcode::Assign
-                if op.result.is_unused()
-                    && op.op2 != Operand::Path
-                    && matches!(op.op1, Operand::Cv(_))
-                    && matches!(op.op2, Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)) =>
-            {
-                let Operand::Cv(dst) = op.op1 else {
-                    unreachable!()
-                };
-                let mat_lbl = get_mat(&mut a);
-                emit_check_slot_scalar(&mut a, l, dst, 0, mat_lbl);
-                match op.op2 {
-                    Operand::Const(ci) => {
-                        if matches!(
-                            oa.literals[ci as usize],
-                            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-                        ) {
-                            a.ldp_x(0, 1, X_LITS, ci as usize * 16);
-                            a.stp_x(0, 1, X_SLOTS, dst as usize * 16);
-                        } else {
-                            a.add_imm(0, X_SLOTS, dst * 16);
-                            a.add_imm(1, X_LITS, ci * 16);
-                            a.call_helper(std::mem::offset_of!(HelperTable, clone_to_slot));
-                        }
-                    }
-                    Operand::Tmp(ti) => {
-                        a.ldrb(1, X_SLOTS, ti as usize * 16 + l.tag_off);
-                        a.cmp_w_imm(1, l.undef_tag as u32);
-                        a.b_cond_local(COND_EQ, mat_lbl);
-                        a.cmp_w_imm(1, l.ref_tag as u32);
-                        a.b_cond_local(COND_EQ, mat_lbl);
-                        a.ldp_x(2, 3, X_SLOTS, ti as usize * 16);
-                        a.stp_x(2, 3, X_SLOTS, dst as usize * 16);
-                        emit_store_undef(&mut a, l, ti);
-                    }
-                    Operand::Cv(si) => {
-                        a.ldrb(1, X_SLOTS, si as usize * 16 + l.tag_off);
-                        a.cmp_w_imm(1, l.undef_tag as u32);
-                        a.b_cond_local(COND_EQ, mat_lbl);
-                        a.cmp_w_imm(1, l.ref_tag as u32);
-                        a.b_cond_local(COND_EQ, mat_lbl);
-                        let non_scalar = a.new_local();
-                        let adone = a.new_local();
-                        a.sub_imm(2, 1, l.scalar_min as u32);
-                        a.cmp_w_imm(2, (l.scalar_max - l.scalar_min) as u32);
-                        a.b_cond_local(COND_HI, non_scalar);
-                        a.ldp_x(2, 3, X_SLOTS, si as usize * 16);
-                        a.stp_x(2, 3, X_SLOTS, dst as usize * 16);
-                        a.b_local(adone);
-                        a.bind_local(non_scalar);
-                        emit_clone_non_scalar(
-                            &mut a,
-                            l,
-                            X_SLOTS,
-                            dst as usize * 16,
-                            X_SLOTS,
-                            si as usize * 16,
-                            1,
-                        );
-                        a.bind_local(adone);
-                    }
-                    _ => unreachable!(),
-                }
+            Opcode::Assign => {
+                handled = emit_local_assign(&mut a, l, oa, op, lbl_deopt);
             }
             Opcode::QmAssign
                 if matches!(op.result, Operand::Tmp(_) | Operand::Cv(_))
@@ -8792,88 +8667,13 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                 emit_store_bool(&mut a, l, dst, 1);
                 a.bind_local(idone);
             }
-            Opcode::Add | Opcode::Sub
-                if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Const(_)) =>
-            {
-                let Operand::Tmp(dst) = op.result else {
-                    unreachable!()
-                };
-                let mat_lbl = get_mat(&mut a);
-                emit_check_slot_scalar(&mut a, l, dst, 0, mat_lbl);
-                let (b1, o1) = match op.op1 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                a.ldrb(0, b1, o1 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, mat_lbl);
-                a.ldrb(0, b2, o2 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, mat_lbl);
-                a.ldr_x(1, b1, o1 + l.long_off);
-                a.ldr_x(2, b2, o2 + l.long_off);
-                if op.code == Opcode::Add {
-                    a.adds_reg(1, 1, 2);
-                } else {
-                    a.subs_reg(1, 1, 2);
-                }
-                a.b_cond_local(COND_VS, mat_lbl);
-                a.mov_u64(0, l.long_tag as u64);
-                a.strb(0, X_SLOTS, dst as usize * 16 + l.tag_off);
-                a.str_x(1, X_SLOTS, dst as usize * 16 + l.long_off);
-            }
-            Opcode::IsSmaller | Opcode::IsSmallerOrEqual
-                if matches!(op.result, Operand::Tmp(_))
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-                    && matches!(op.op2, Operand::Cv(_) | Operand::Const(_)) =>
-            {
-                let Operand::Tmp(dst) = op.result else {
-                    unreachable!()
-                };
-                let cond = if op.code == Opcode::IsSmaller {
-                    COND_LT
-                } else {
-                    COND_LE
-                };
-                let mat_lbl = get_mat(&mut a);
-                emit_check_slot_scalar(&mut a, l, dst, 0, mat_lbl);
-                let (b1, o1) = match op.op1 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                let (b2, o2) = match op.op2 {
-                    Operand::Cv(i) => (X_SLOTS, i as usize * 16),
-                    Operand::Const(i) => (X_LITS, i as usize * 16),
-                    _ => unreachable!(),
-                };
-                let is_t = a.new_local();
-                let sdone = a.new_local();
-                a.ldrb(0, b1, o1 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, mat_lbl);
-                a.ldrb(0, b2, o2 + l.tag_off);
-                a.cmp_w_imm(0, l.long_tag as u32);
-                a.b_cond_local(COND_NE, mat_lbl);
-                a.ldr_x(1, b1, o1 + l.long_off);
-                a.ldr_x(2, b2, o2 + l.long_off);
-                a.cmp_x_reg(1, 2);
-                a.b_cond_local(cond, is_t);
-                a.mov_u64(1, 0);
-                emit_store_bool(&mut a, l, dst, 1);
-                a.b_local(sdone);
-                a.bind_local(is_t);
-                a.mov_u64(1, 1);
-                emit_store_bool(&mut a, l, dst, 1);
-                a.bind_local(sdone);
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::IsSmaller
+            | Opcode::IsSmallerOrEqual
+            | Opcode::AssignOp => {
+                handled = emit_numeric_binary(&mut a, l, op, lbl_deopt, false);
             }
             Opcode::PreInc if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) => {
                 let Operand::Cv(si) = op.op1 else {
@@ -8898,51 +8698,34 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                     if let Some((_, callee_func)) = ce.methods.get_index(midx)
                         && callee_func.is_static()
                         && let crate::func::FuncBody::User(callee_oa) = &callee_func.body
+                        && let Some(end) = crate::opcode::adjacent_call_end(ops, ip)
+                        && end - ip - 1 <= callee_func.num_params()
+                        && replayable_child(callee_oa)
                     {
-                        let mut end = 0usize;
-                        let max_k = 5usize.min(nops.saturating_sub(ip + 1));
-                        for k in 1..=max_k {
-                            let o2 = &ops[ip + k];
-                            if o2.code == Opcode::DoFcall {
-                                end = ip + k;
-                                break;
+                        let fast_entry = get_or_compile_fast_abi(callee_oa, callee_func, Some(cid));
+                        if fast_entry > 1 {
+                            let mat_lbl = get_mat(&mut a);
+                            emit_fast_abi_call(
+                                &mut a,
+                                FastCaller::Nested,
+                                l,
+                                oa,
+                                ip,
+                                end,
+                                None,
+                                fast_entry,
+                                callee_oa.num_slots as usize,
+                                mat_lbl,
+                            );
+                            op_offsets[ip + 1..=end].fill(a.pos());
+                            fast_edges.push((ip, end + 1));
+                            if let Operand::Tmp(d) | Operand::Cv(d) = ops[end].result
+                                && d < 64
+                            {
+                                used_mask |= 1u64 << d;
                             }
-                            if !matches!(
-                                o2.code,
-                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                            ) || !matches!(
-                                o2.op1,
-                                Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
-                            ) {
-                                break;
-                            }
-                        }
-                        if end > ip && (end - ip - 1) <= callee_func.num_params() {
-                            let fast_entry =
-                                get_or_compile_fast_abi(callee_oa, callee_func, Some(cid));
-                            if fast_entry > 1 {
-                                let mat_lbl = get_mat(&mut a);
-                                emit_nested_fast_abi_call(
-                                    &mut a,
-                                    l,
-                                    ops,
-                                    ip,
-                                    end,
-                                    None,
-                                    fast_entry,
-                                    callee_oa.num_slots as usize,
-                                    mat_lbl,
-                                );
-                                op_offsets[ip + 1..=end].fill(a.pos());
-                                fast_edges.push((ip, end + 1));
-                                if let Operand::Tmp(d) | Operand::Cv(d) = ops[end].result
-                                    && d < 64
-                                {
-                                    used_mask |= 1u64 << d;
-                                }
-                                ip = end + 1;
-                                emitted = true;
-                            }
+                            ip = end + 1;
+                            emitted = true;
                         }
                     }
                 }
@@ -8967,7 +8750,7 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                         && let crate::func::FuncBody::User(callee_oa) = &callee_func.body
                     {
                         let nargs = end - ip - 1;
-                        if nargs <= 4
+                        if replayable_child(callee_oa)
                             && nargs <= callee_func.num_params()
                             && ops[ip + 1..end].iter().all(|s| {
                                 matches!(s.code, Opcode::SendVal | Opcode::SendVarEx)
@@ -8998,10 +8781,11 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                                 emitted = true;
                             } else if fast_entry > 1 {
                                 let mat_lbl = get_mat(&mut a);
-                                emit_nested_fast_abi_call(
+                                emit_fast_abi_call(
                                     &mut a,
+                                    FastCaller::Nested,
                                     l,
-                                    ops,
+                                    oa,
                                     ip,
                                     end,
                                     Some((op.op1, cid)),
@@ -9035,29 +8819,27 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                     && let Some(callee_func) = oa.cached_function(ip)
                 {
                     let nargs = end - ip - 1;
-                    let sends_ok = nargs <= 5
-                        && ops[ip + 1..end].iter().all(|s| {
-                            matches!(
-                                s.code,
-                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                            ) && matches!(
-                                s.op1,
-                                Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
-                            )
-                        });
+                    let sends_ok = ops[ip + 1..end].iter().all(|s| {
+                        matches!(
+                            s.code,
+                            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                        ) && matches!(s.op1, Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_))
+                    });
                     if sends_ok {
                         match &callee_func.body {
                             crate::func::FuncBody::User(callee_oa)
-                                if nargs <= 4 && nargs <= callee_func.num_params() =>
+                                if nargs <= callee_func.num_params()
+                                    && replayable_child(callee_oa) =>
                             {
                                 let fast_entry =
                                     get_or_compile_fast_abi(callee_oa, &callee_func, None);
                                 if fast_entry > 1 {
                                     let mat_lbl = get_mat(&mut a);
-                                    emit_nested_fast_abi_call(
+                                    emit_fast_abi_call(
                                         &mut a,
+                                        FastCaller::Nested,
                                         l,
-                                        ops,
+                                        oa,
                                         ip,
                                         end,
                                         None,
@@ -9077,47 +8859,12 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
                                 }
                             }
                             crate::func::FuncBody::Builtin(_)
-                                if is_fast_pure_builtin_name(callee_func.name.as_bytes())
-                                    && !(callee_func.name.as_bytes() == b"preg_match"
-                                        && nargs >= 3) =>
+                                if nargs <= 5
+                                    && let Some(builtin) = jit_builtin(&callee_func)
+                                    && !(builtin == FastBuiltin::PregMatch && nargs >= 3) =>
                             {
-                                let name_bytes = callee_func.name.as_bytes();
-                                let mat_lbl = get_mat(&mut a);
-                                let call_op = &ops[end];
-                                let result_unused =
-                                    call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0
-                                        || call_op.result.is_unused();
-                                let ret_dst_slot = if result_unused {
-                                    None
-                                } else if let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result
-                                {
-                                    Some(dst)
-                                } else {
-                                    None
-                                };
-                                let inlined = nargs == 1
-                                    && (result_unused || ret_dst_slot.is_some())
-                                    && emit_inline_pure_builtin_1(
-                                        &mut a,
-                                        l,
-                                        name_bytes,
-                                        ops[ip + 1].op1,
-                                        ret_dst_slot,
-                                        end + 1,
-                                        mat_lbl,
-                                    );
-                                if !inlined {
-                                    emit_nested_fast_builtin_call(
-                                        &mut a,
-                                        l,
-                                        ops,
-                                        ip,
-                                        end,
-                                        name_bytes.as_ptr(),
-                                        name_bytes.len(),
-                                        mat_lbl,
-                                    );
-                                }
+                                let slow = get_mat(&mut a);
+                                emit_fast_builtin_call(&mut a, l, ops, ip, end, builtin, slow);
                                 op_offsets[ip + 1..=end].fill(a.pos());
                                 fast_edges.push((ip, end + 1));
                                 if let Operand::Tmp(d) | Operand::Cv(d) = ops[end].result
@@ -9313,7 +9060,7 @@ fn compile_fast_abi(oa: &OpArray, func: &crate::func::Func, scope: Option<u32>) 
             {
                 used_mask |= 1u64 << d;
             }
-            if op.code == Opcode::Assign
+            if matches!(op.code, Opcode::Assign | Opcode::AssignOp)
                 && let Operand::Cv(d) = op.op1
                 && d < 64
             {
@@ -9669,7 +9416,7 @@ fn emit_store_long(a: &mut Asm, l: &Layout, dst: u32, val_reg: u32) {
 fn emit_inline_pure_builtin_1(
     a: &mut Asm,
     l: &Layout,
-    name: &[u8],
+    builtin: FastBuiltin,
     arg: Operand,
     ret_dst: Option<u32>,
     next_op: usize,
@@ -9681,8 +9428,8 @@ fn emit_inline_pure_builtin_1(
         Operand::Tmp(si) if ret_dst != Some(si) => (X_SLOTS, si as usize * 16, Some(si)),
         _ => return false,
     };
-    match name {
-        b"strlen" => {
+    match builtin {
+        FastBuiltin::Strlen => {
             if let Some(dst) = ret_dst {
                 emit_check_slot_scalar(a, l, dst, 0, slow_lbl);
             }
@@ -9701,7 +9448,7 @@ fn emit_inline_pure_builtin_1(
             a.b_op(next_op);
             true
         }
-        b"ord" => {
+        FastBuiltin::Ord => {
             if let Some(dst) = ret_dst {
                 emit_check_slot_scalar(a, l, dst, 0, slow_lbl);
             }
@@ -9723,7 +9470,7 @@ fn emit_inline_pure_builtin_1(
             a.b_op(next_op);
             true
         }
-        b"count" | b"sizeof" if l.packed_arr_ok => {
+        FastBuiltin::Count | FastBuiltin::Sizeof if l.packed_arr_ok => {
             if let Some(dst) = ret_dst {
                 emit_check_slot_scalar(a, l, dst, 0, slow_lbl);
             }
@@ -9731,6 +9478,12 @@ fn emit_inline_pure_builtin_1(
             a.cmp_w_imm(0, l.arr_tag as u32);
             a.b_cond_local(COND_NE, slow_lbl);
             a.ldr_x(1, arg_base, arg_off + 8);
+            if tmp_arg.is_some() {
+                // A last owner may run PHP destructors after publishing the count.
+                a.ldr_x(2, 1, 0);
+                a.cmp_x_imm(2, 1);
+                a.b_cond_local(COND_LS, slow_lbl);
+            }
             if l.rc_box_bias != 0 {
                 a.add_imm(1, 1, l.rc_box_bias as u32);
             }
@@ -9754,274 +9507,72 @@ fn emit_inline_pure_builtin_1(
     }
 }
 
-fn is_fast_pure_builtin_name(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"strlen"
-            | b"str_contains"
-            | b"str_starts_with"
-            | b"str_ends_with"
-            | b"strpos"
-            | b"strrpos"
-            | b"strspn"
-            | b"strcspn"
-            | b"substr_compare"
-            | b"ord"
-            | b"substr"
-            | b"strtolower"
-            | b"strtoupper"
-            | b"trim"
-            | b"ltrim"
-            | b"rtrim"
-            | b"count"
-            | b"sizeof"
-            | b"array_key_exists"
-            | b"key_exists"
-            | b"array_values"
-            | b"array_keys"
-            | b"array_merge"
-            | b"array_key_first"
-            | b"array_key_last"
-            | b"in_array"
-            | b"explode"
-            | b"implode"
-            | b"join"
-            | b"str_replace"
-            | b"strtr"
-            | b"array_pad"
-            | b"mb_strtolower"
-            | b"is_scalar"
-            | b"is_numeric"
-            | b"function_exists"
-            | b"is_callable"
-            | b"get_class"
-            | b"class_exists"
-            | b"interface_exists"
-            | b"method_exists"
-            | b"rawurlencode"
-            | b"urlencode"
-            | b"array_search"
-            | b"preg_match"
-    )
+/// Only the operations supported in both native call paths can bypass a
+/// frame. Other specializations still run through the VM's call handler.
+fn jit_builtin(func: &crate::func::FuncRef) -> Option<FastBuiltin> {
+    use FastBuiltin::*;
+    let builtin = func.fast_builtin()?;
+    match builtin {
+        ArrayFirst | ArrayLast | IsA | IsSubclassOf | IsString | IsArray | IsNull | IsInt
+        | IsInteger | IsLong | IsBool | IsObject | IsFloat | IsDouble => None,
+        _ => Some(builtin),
+    }
 }
 
-fn emit_nested_fast_abi_call(
+/// Both frame kinds pass borrowed slots directly in the eight integer ABI
+/// registers. No scratch range is reserved and a failed guard leaves all
+/// arguments in place for normal dispatch.
+fn emit_fast_builtin_call(
     a: &mut Asm,
     l: &Layout,
     ops: &[crate::opcode::Op],
     ip: usize,
     end: usize,
-    recv: Option<(Operand, u32)>,
-    fast_entry: usize,
-    callee_num_slots: usize,
-    lbl_deopt: usize,
+    builtin: FastBuiltin,
+    slow: usize,
 ) {
-    let call_op = &ops[end];
-    let result_unused =
-        call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0 || call_op.result.is_unused();
-    let ret_dst_slot = if result_unused {
+    let call = &ops[end];
+    let dst = if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 || call.result.is_unused() {
         None
-    } else if let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result {
+    } else if let Operand::Tmp(dst) | Operand::Cv(dst) = call.result {
         Some(dst)
     } else {
-        a.b_local(lbl_deopt);
+        a.b_local(slow);
         return;
     };
-    let tmp_recv = match recv {
-        Some((Operand::Tmp(ti), _)) => Some(ti),
-        _ => None,
-    };
-    if let Some(dst) = ret_dst_slot {
-        if tmp_recv == Some(dst) {
-            a.b_local(lbl_deopt);
-            return;
-        }
-        emit_check_slot_scalar(a, l, dst, 0, lbl_deopt);
-    }
-    if let Some((recv_op, expected_ce_id)) = recv {
-        match recv_op {
-            Operand::Unused => {
-                a.cbz_x_local(X_THIS, lbl_deopt);
-                a.ldr_x(3, X_THIS, l.zobj_ce_off);
-                a.ldr_w(4, 3, l.ce_id_off);
-                a.cmp_w_imm(4, expected_ce_id);
-                a.b_cond_local(COND_NE, lbl_deopt);
-            }
-            Operand::Cv(si) => {
-                a.ldrb(0, X_SLOTS, si as usize * 16 + l.tag_off);
-                a.cmp_w_imm(0, l.obj_tag as u32);
-                a.b_cond_local(COND_NE, lbl_deopt);
-                a.ldr_x(2, X_SLOTS, si as usize * 16 + l.obj_ptr_off);
-                if l.rc_box_bias != 0 {
-                    a.add_imm(2, 2, l.rc_box_bias as u32);
-                }
-                a.ldr_x(3, 2, l.zobj_ce_off);
-                a.ldr_w(4, 3, l.ce_id_off);
-                a.cmp_w_imm(4, expected_ce_id);
-                a.b_cond_local(COND_NE, lbl_deopt);
-            }
-            Operand::Tmp(ti) => {
-                if !l.inline_rc_ok {
-                    a.b_local(lbl_deopt);
-                    return;
-                }
-                a.ldrb(0, X_SLOTS, ti as usize * 16 + l.tag_off);
-                a.cmp_w_imm(0, l.obj_tag as u32);
-                a.b_cond_local(COND_NE, lbl_deopt);
-                a.ldr_x(2, X_SLOTS, ti as usize * 16 + l.obj_ptr_off);
-                a.ldr_x(3, 2, 0);
-                a.cmp_x_imm(3, 1);
-                a.b_cond_local(COND_EQ, lbl_deopt);
-                if l.rc_box_bias != 0 {
-                    a.add_imm(2, 2, l.rc_box_bias as u32);
-                }
-                a.ldr_x(3, 2, l.zobj_ce_off);
-                a.ldr_w(4, 3, l.ce_id_off);
-                a.cmp_w_imm(4, expected_ce_id);
-                a.b_cond_local(COND_NE, lbl_deopt);
-            }
-            _ => {
-                a.b_local(lbl_deopt);
-                return;
-            }
-        }
-    }
-    let nargs = end - ip - 1;
-    for send in &ops[ip + 1..end] {
-        if let Operand::Cv(si) | Operand::Tmp(si) = send.op1 {
-            a.ldrb(0, X_SLOTS, si as usize * 16 + l.tag_off);
-            a.cmp_w_imm(0, l.undef_tag as u32);
-            a.b_cond_local(COND_EQ, lbl_deopt);
-            a.cmp_w_imm(0, l.ref_tag as u32);
-            a.b_cond_local(COND_EQ, lbl_deopt);
-        }
-    }
-    // Check x26 + callee_num_slots * 16 <= x27 (fast_sp_end)
-    a.add_imm(8, 26, (callee_num_slots * 16) as u32);
-    a.cmp_x_reg(8, 27);
-    a.b_cond_local(COND_HI, lbl_deopt);
-
-    for (k, send) in ops[ip + 1..end].iter().enumerate() {
-        let dst_off = k * 16;
-        match send.op1 {
-            Operand::Const(ci) => {
-                a.add_imm(0, 26, dst_off as u32);
-                a.add_imm(1, X_LITS, ci * 16);
-                a.call_helper(std::mem::offset_of!(HelperTable, clone_to_slot));
-            }
-            Operand::Cv(si) | Operand::Tmp(si) => {
-                let non_scalar = a.new_local();
-                let arg_done = a.new_local();
-                a.ldrb(0, X_SLOTS, si as usize * 16 + l.tag_off);
-                a.sub_imm(1, 0, l.scalar_min as u32);
-                a.cmp_w_imm(1, (l.scalar_max - l.scalar_min) as u32);
-                a.b_cond_local(COND_HI, non_scalar);
-                a.ldp_x(2, 3, X_SLOTS, si as usize * 16);
-                a.stp_x(2, 3, 26, dst_off);
-                a.b_local(arg_done);
-                a.bind_local(non_scalar);
-                emit_clone_non_scalar(a, l, 26, dst_off, X_SLOTS, si as usize * 16, 0);
-                a.bind_local(arg_done);
-            }
-            _ => unreachable!(),
-        }
-    }
-    a.mov_reg(0, 26);
-    match recv {
-        None => a.mov_u64(1, 0),
-        Some((Operand::Unused, _)) => a.mov_reg(1, X_THIS),
-        Some((Operand::Cv(si) | Operand::Tmp(si), _)) => {
-            a.ldr_x(1, X_SLOTS, si as usize * 16 + l.obj_ptr_off);
-            if l.rc_box_bias != 0 {
-                a.add_imm(1, 1, l.rc_box_bias as u32);
-            }
-        }
-        _ => unreachable!(),
-    }
-    a.mov_u64(2, nargs as u64);
-    match ret_dst_slot {
-        Some(dst) => a.add_imm(3, X_SLOTS, dst * 16),
-        None => a.mov_u64(3, 0),
-    }
-    a.mov_reg(4, X_HELPERS);
-    a.mov_reg(5, 27);
-    a.mov_reg(6, X_CTX);
-    a.mov_u64(16, fast_entry as u64);
-    a.blr(16);
-    a.cbnz_x_local(0, lbl_deopt);
-    if let Some(ti) = tmp_recv {
-        a.ldr_x(1, X_SLOTS, ti as usize * 16 + l.obj_ptr_off);
-        a.ldr_x(2, 1, 0);
-        a.sub_imm(2, 2, 1);
-        a.str_x(2, 1, 0);
-        emit_store_undef(a, l, ti);
-    }
-    for send in &ops[ip + 1..end] {
-        if let Operand::Tmp(ti) = send.op1 {
-            emit_clear_tmp(a, l, ti);
-        }
-    }
-}
-
-fn emit_nested_fast_builtin_call(
-    a: &mut Asm,
-    l: &Layout,
-    ops: &[crate::opcode::Op],
-    ip: usize,
-    end: usize,
-    name_ptr: *const u8,
-    name_len: usize,
-    lbl_deopt: usize,
-) {
-    let call_op = &ops[end];
-    let result_unused =
-        call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0 || call_op.result.is_unused();
-    let ret_dst_slot = if result_unused {
-        None
-    } else if let Operand::Tmp(dst) | Operand::Cv(dst) = call_op.result {
-        Some(dst)
-    } else {
-        a.b_local(lbl_deopt);
+    let sends = &ops[ip + 1..end];
+    if sends.len() == 1
+        && emit_inline_pure_builtin_1(a, l, builtin, sends[0].op1, dst, end + 1, slow)
+    {
         return;
-    };
-    if let Some(dst) = ret_dst_slot {
-        emit_check_slot_scalar(a, l, dst, 0, lbl_deopt);
     }
-    let nargs = end - ip - 1;
-    a.add_imm(8, 26, (nargs * 16) as u32);
-    a.cmp_x_reg(8, 27);
-    a.b_cond_local(COND_HI, lbl_deopt);
-    // Copy raw 16-byte arg views into x26[0..nargs] (helper_fast_builtin_raw only reads them!)
-    for (k, send) in ops[ip + 1..end].iter().enumerate() {
-        let (b, o) = match send.op1 {
-            Operand::Const(ci) => (X_LITS, ci as usize * 16),
-            Operand::Cv(si) | Operand::Tmp(si) => (X_SLOTS, si as usize * 16),
-            _ => unreachable!(),
-        };
-        a.ldp_x(2, 3, b, o);
-        a.stp_x(2, 3, 26, k * 16);
+    if let Some(dst) = dst {
+        emit_check_slot_scalar(a, l, dst, 0, slow);
     }
+    debug_assert!(sends.len() <= 5);
     a.mov_reg(0, X_CTX);
-    a.mov_u64(1, name_ptr as u64);
-    a.mov_u64(2, name_len as u64);
-    a.mov_reg(3, 26);
-    a.mov_u64(4, nargs as u64);
-    match ret_dst_slot {
-        Some(dst) => a.add_imm(5, X_SLOTS, dst * 16),
-        None => a.mov_u64(5, 0),
+    a.mov_u64(1, builtin as u64);
+    for i in 0..5 {
+        let reg = 2 + i as u32;
+        match sends.get(i).map(|send| send.op1) {
+            Some(Operand::Const(k)) => a.add_imm(reg, X_LITS, k * 16),
+            Some(Operand::Cv(k) | Operand::Tmp(k)) => a.add_imm(reg, X_SLOTS, k * 16),
+            None => a.mov_u64(reg, 0),
+            _ => unreachable!(),
+        }
+    }
+    match dst {
+        Some(dst) => a.add_imm(7, X_SLOTS, dst * 16),
+        None => a.mov_u64(7, 0),
     }
     a.call_helper(std::mem::offset_of!(HelperTable, fast_builtin_raw));
-    // Reset temporary borrowed copies in x26[0..nargs] back to Undef (without dropping!)
-    a.mov_u64(14, l.undef_tag as u64);
-    for k in 0..nargs {
-        a.strb(14, 26, k * 16 + l.tag_off);
-    }
-    a.cbnz_x_local(0, lbl_deopt);
-    for send in &ops[ip + 1..end] {
+    a.cbnz_x_local(0, slow);
+    for send in sends {
         if let Operand::Tmp(ti) = send.op1 {
             emit_clear_tmp(a, l, ti);
         }
     }
+    a.b_op(end + 1);
 }
 
 fn emit_fast_abi_epilogue(a: &mut Asm) {
@@ -10559,6 +10110,40 @@ pub(crate) fn try_array_filter_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_predicate_polls_only_the_taken_back_edge() {
+        for code in [Opcode::JmpZ, Opcode::JmpNz] {
+            for target in [2, 5, 8] {
+                let mut a = Asm::new();
+                let done = a.new_local();
+                let yes = a.new_local();
+                let no = a.new_local();
+                let mut branch = crate::opcode::Op::new(
+                    code,
+                    Operand::Tmp(0),
+                    Operand::Unused,
+                    Operand::Unused,
+                    1,
+                );
+                branch.jmp = target;
+                emit_predicate_exit(&mut a, 5, &branch, yes, no, done);
+                let (taken, fall) = if code == Opcode::JmpNz {
+                    (yes, no)
+                } else {
+                    (no, yes)
+                };
+                assert_eq!(a.local_labels[taken], Some(0));
+                assert_eq!(a.fixups[0].1, target as usize);
+                assert_eq!(a.fixups[1].1, 6);
+                assert_eq!(a.local_labels[fall], Some(a.fixups[1].0));
+                assert_eq!(
+                    a.local_fixups.iter().any(|&(_, label, _)| label == done),
+                    target <= 5
+                );
+            }
+        }
+    }
 
     #[test]
     fn probe_layout_succeeds() {

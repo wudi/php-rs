@@ -977,6 +977,7 @@ impl<'e> Compiler<'e> {
             auto_globals,
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             fn_cache_dirty: std::cell::Cell::new(false),
+            dynamic_call_fallback: Default::default(),
             instanceof_cache: std::cell::RefCell::new(Vec::new()),
             fast_jit_hits: std::cell::Cell::new(0),
             fast_jit_code: std::cell::Cell::new(0),

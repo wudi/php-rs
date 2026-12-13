@@ -11,7 +11,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::jit::MAX_JIT_SLOTS;
-use crate::jit::safe_scalar::{BlockFunction, Function};
+use crate::jit::safe_scalar::{BlockFunction, Function, InlineCall};
 
 type Poll = extern "C" fn() -> u8;
 type Entry = unsafe extern "C" fn(*mut i64, Poll) -> u64;
@@ -37,9 +37,13 @@ pub(crate) struct NativeCode {
 }
 
 impl NativeCode {
-    pub(crate) fn compile_loop(graph: &BlockFunction, slot_count: usize) -> Option<Self> {
+    pub(crate) fn compile_loop(
+        graph: &BlockFunction,
+        slot_count: usize,
+        inlined: &[InlineCall],
+    ) -> Option<Self> {
         Self::compile(slot_count, |builder| {
-            graph.lower_native(builder, slot_count)
+            graph.lower_native(builder, slot_count, inlined)
         })
     }
 

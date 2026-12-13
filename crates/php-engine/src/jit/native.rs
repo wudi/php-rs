@@ -10,7 +10,8 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::{
     Arithmetic, BOOLEAN, BlockExit, BlockFunction, BlockTarget, Body, Builtin, Comparison, FLOAT,
-    FloatArithmetic, FloatInput, Function, INTEGER, ReturnPath, Step, Truth, Word,
+    FloatArithmetic, FloatInput, Function, INTEGER, InlineBody, InlineCall, InlineTarget,
+    ReturnPath, Step, Truth, Word,
 };
 use crate::jit::{JIT_POLL_INTERVAL, analyze::BuiltinIntrinsicKind};
 
@@ -19,6 +20,7 @@ impl BlockFunction {
         &self,
         builder: &mut FunctionBuilder<'_>,
         slot_count: usize,
+        inlined: &[InlineCall],
     ) -> Option<()> {
         let mut lower = Lowering::new(builder, slot_count)?;
         let builder = &mut *lower.builder;
@@ -44,9 +46,7 @@ impl BlockFunction {
         builder.ins().jump(targets.first()?.0, &[]);
         for (index, block) in self.blocks.iter().enumerate() {
             lower.builder.switch_to_block(targets[index].0);
-            for &step in &block.steps {
-                lower.step(step)?;
-            }
+            lower.steps(&block.steps, inlined)?;
             lower.terminate(&targets, index, &block.exit)?;
         }
         for (&(target, edge), block) in targets.iter().zip(&self.blocks) {
@@ -66,31 +66,11 @@ impl Function {
         slot_count: usize,
     ) -> Option<()> {
         if let Body::Blocks(graph) = &self.body {
-            return graph.lower_native(builder, slot_count);
+            return graph.lower_native(builder, slot_count, &self.inlined);
         }
         let mut lower = Lowering::new(builder, slot_count)?;
-        match &self.body {
-            Body::Straight(path) => lower.return_path(path)?,
-            Body::Split {
-                prefix,
-                condition,
-                when_zero,
-                otherwise,
-            } => {
-                for &step in prefix {
-                    lower.step(step)?;
-                }
-                let condition = lower.word(*condition)?;
-                let zero = lower.builder.create_block();
-                let nonzero = lower.builder.create_block();
-                lower.builder.ins().brif(condition, nonzero, &[], zero, &[]);
-                lower.builder.switch_to_block(zero);
-                lower.return_path(when_zero)?;
-                lower.builder.switch_to_block(nonzero);
-                lower.return_path(otherwise)?;
-            }
-            _ => return None,
-        }
+        let value = lower.function_value(self)?;
+        lower.return_value(value);
         lower.emit_exits();
         Some(())
     }
@@ -102,6 +82,7 @@ struct Lowering<'b, 'f> {
     poll: Value,
     slots: Vec<Variable>,
     exits: Vec<(ClifBlock, u32, bool)>,
+    inline_resume: Option<u32>,
 }
 
 impl<'b, 'f> Lowering<'b, 'f> {
@@ -131,18 +112,116 @@ impl<'b, 'f> Lowering<'b, 'f> {
             poll,
             slots,
             exits: Vec::new(),
+            inline_resume: None,
         })
     }
 
-    fn return_path(&mut self, path: &ReturnPath) -> Option<()> {
-        for &step in &path.steps {
-            self.step(step)?;
+    fn steps(&mut self, steps: &[Step], inlined: &[InlineCall]) -> Option<()> {
+        for &step in steps {
+            if let Step::Inline {
+                target,
+                index,
+                resume_ip,
+            } = step
+            {
+                let value = self.inline(inlined.get(index)?, resume_ip)?;
+                match target {
+                    InlineTarget::Scalar(slot) => self.write(slot, value)?,
+                    InlineTarget::Discard => {}
+                    InlineTarget::String(_) => return None,
+                }
+            } else {
+                self.step(step)?;
+            }
         }
-        self.return_word(path.result)
+        Some(())
     }
 
-    fn return_word(&mut self, word: Word) -> Option<()> {
-        let value = self.word(word)?;
+    fn inline(&mut self, call: &InlineCall, resume_ip: u32) -> Option<Value> {
+        let InlineBody::Function {
+            code,
+            slot_count,
+            parameters,
+            literals: None,
+        } = &call.body
+        else {
+            return None;
+        };
+        if !parameters.is_empty() || code.owns_strings || call.args.len() > *slot_count {
+            return None;
+        }
+        // All guards inside an inline tree replay the outer INIT_CALL.
+        // Keep the caller variables intact until the helper has returned.
+        let outer = self.inline_resume;
+        self.inline_resume = Some(outer.unwrap_or(resume_ip));
+        let caller = self.slots.clone();
+        if !call.preparation.is_empty() {
+            for slot in &mut self.slots {
+                let value = self.builder.use_var(*slot);
+                *slot = self.builder.declare_var(types::I64);
+                self.builder.def_var(*slot, value);
+            }
+            self.steps(&call.preparation, &[])?;
+        }
+        let mut locals = Vec::with_capacity(*slot_count);
+        for index in 0..*slot_count {
+            let slot = self.builder.declare_var(types::I64);
+            let value = match call.args.get(index) {
+                Some(&arg) => self.word(arg)?,
+                None => self.builder.ins().iconst(types::I64, 0),
+            };
+            self.builder.def_var(slot, value);
+            locals.push(slot);
+        }
+        let prepared = std::mem::replace(&mut self.slots, locals);
+        let result = self.function_value(code)?;
+        self.slots = caller;
+        if !call.preparation.is_empty() {
+            for (&slot, temp) in self.slots.iter().zip(prepared) {
+                let value = self.builder.use_var(temp);
+                self.builder.def_var(slot, value);
+            }
+        }
+        self.inline_resume = outer;
+        Some(result)
+    }
+
+    fn function_value(&mut self, function: &Function) -> Option<Value> {
+        let inlined = &function.inlined;
+        match &function.body {
+            Body::Straight(path) => self.path_value(path, inlined),
+            Body::Split {
+                prefix,
+                condition,
+                when_zero,
+                otherwise,
+            } => {
+                self.steps(prefix, inlined)?;
+                let condition = self.word(*condition)?;
+                let zero = self.builder.create_block();
+                let nonzero = self.builder.create_block();
+                let join = self.builder.create_block();
+                let result = self.builder.declare_var(types::I64);
+                self.builder.ins().brif(condition, nonzero, &[], zero, &[]);
+                for (block, path) in [(zero, when_zero), (nonzero, otherwise)] {
+                    self.builder.switch_to_block(block);
+                    let value = self.path_value(path, inlined)?;
+                    self.builder.def_var(result, value);
+                    self.builder.ins().jump(join, &[]);
+                }
+                self.builder.switch_to_block(join);
+                Some(self.builder.use_var(result))
+            }
+            _ => None,
+        }
+    }
+
+    fn path_value(&mut self, path: &ReturnPath, inlined: &[InlineCall]) -> Option<Value> {
+        self.steps(&path.steps, inlined)?;
+        self.word(path.result)
+    }
+
+    fn return_value(&mut self, value: Value) {
         // On success the function uses word zero for the scalar result. Guard
         // exits preserve the slot layout so the interpreter can resume.
         self.builder
@@ -150,7 +229,6 @@ impl<'b, 'f> Lowering<'b, 'f> {
             .store(MachMemFlags::trusted(), value, self.input, 0);
         let status = self.builder.ins().iconst(types::I64, 0);
         self.builder.ins().return_(&[status]);
-        Some(())
     }
 
     fn word(&mut self, word: Word) -> Option<Value> {
@@ -430,7 +508,7 @@ impl<'b, 'f> Lowering<'b, 'f> {
 
     fn deopt_if(&mut self, condition: Value, resume_ip: u32) {
         let success = self.builder.create_block();
-        let deopt = self.exit(resume_ip, true);
+        let deopt = self.exit(self.inline_resume.unwrap_or(resume_ip), true);
         self.builder.ins().brif(condition, deopt, &[], success, &[]);
         self.builder.switch_to_block(success);
     }
@@ -547,7 +625,11 @@ impl<'b, 'f> Lowering<'b, 'f> {
         exit: &BlockExit,
     ) -> Option<()> {
         let (condition, when_zero, otherwise) = match *exit {
-            BlockExit::Return(word) => return self.return_word(word),
+            BlockExit::Return(word) => {
+                let value = self.word(word)?;
+                self.return_value(value);
+                return Some(());
+            }
             BlockExit::Jump(target) => {
                 let target = self.target(targets, index, target)?;
                 self.builder.ins().jump(target, &[]);
@@ -660,6 +742,65 @@ mod tests {
 
     extern "C" fn interrupt() -> u8 {
         1
+    }
+
+    #[test]
+    fn nested_guards_resume_before_argument_preparation_with_caller_slots() {
+        let helper = |steps, inlined, argument, preparation| InlineCall {
+            body: InlineBody::Function {
+                code: Function {
+                    body: Body::Straight(ReturnPath {
+                        steps,
+                        result: Word::Slot(1),
+                    }),
+                    inlined,
+                    owns_strings: false,
+                },
+                slot_count: 2,
+                literals: None,
+                parameters: vec![],
+            },
+            args: vec![argument],
+            preparation,
+        };
+        let add = |left, target, resume_ip| Step::Calculate {
+            target,
+            operator: Arithmetic::Add,
+            left: Word::Slot(left),
+            right: Word::Literal(1),
+            resume_ip,
+        };
+        let call = |target, resume_ip| Step::Inline {
+            target: InlineTarget::Scalar(target),
+            index: 0,
+            resume_ip,
+        };
+        let inner = helper(vec![add(0, 1, 2)], vec![], Word::Slot(0), vec![]);
+        let outer = helper(
+            vec![call(1, 5)],
+            vec![inner],
+            Word::Slot(3),
+            vec![add(0, 3, 19)],
+        );
+        let graph = BlockFunction {
+            blocks: vec![Block {
+                start_ip: 16,
+                steps: vec![add(1, 1, 16), call(2, 18)],
+                exit: BlockExit::Jump(BlockTarget::Exit(24)),
+            }],
+            poll_targets: vec![],
+            branch_accumulator: None,
+        };
+        let code = NativeCode::compile_loop(&graph, 4, &[outer]).expect("nested inlines");
+        let mut slots = [0; MAX_JIT_SLOTS];
+        for input in [i64::MAX, i64::MAX - 1] {
+            slots[..5].copy_from_slice(&[input, 10, 99, 88, 77]);
+            assert_eq!(code.execute(&mut slots, keep_running), Err(18));
+            assert_eq!(&slots[..5], &[input, 11, 99, 88, 77]);
+        }
+        slots[..5].copy_from_slice(&[3, 10, 99, 88, 77]);
+        assert_eq!(code.execute(&mut slots, keep_running), Ok(24));
+        assert_eq!(&slots[..5], &[3, 11, 5, 4, 77]);
     }
 
     #[test]
@@ -823,7 +964,7 @@ mod tests {
             poll_targets: vec![],
             branch_accumulator: None,
         };
-        let code = NativeCode::compile_loop(&graph, 1).expect("native float truth");
+        let code = NativeCode::compile_loop(&graph, 1, &[]).expect("native float truth");
         let mut slots = [1; MAX_JIT_SLOTS];
         assert_eq!(code.execute(&mut slots, keep_running), Ok(20));
         assert_eq!(slots[0], 0);
@@ -839,7 +980,7 @@ mod tests {
             otherwise: BlockTarget::Exit(21),
             resume_ip: 17,
         };
-        let code = NativeCode::compile_loop(&graph, 2).expect("native float truth branch");
+        let code = NativeCode::compile_loop(&graph, 2, &[]).expect("native float truth branch");
         for (value, outcome, truth) in [
             (-0.0, Ok(20), 0),
             (f64::INFINITY, Ok(21), 1),
@@ -883,7 +1024,7 @@ mod tests {
             poll_targets: vec![17],
             branch_accumulator: None,
         };
-        let code = NativeCode::compile_loop(&graph, 4).expect("native integer loop");
+        let code = NativeCode::compile_loop(&graph, 4, &[]).expect("native integer loop");
         let mut slots = [0; MAX_JIT_SLOTS];
         slots[..5].copy_from_slice(&[0, 4, 0, 0, 99]);
         assert_eq!(code.execute(&mut slots, keep_running), Ok(21));

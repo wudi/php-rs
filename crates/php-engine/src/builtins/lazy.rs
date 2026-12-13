@@ -546,15 +546,8 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
             if info.ty.is_none() {
                 continue;
             }
-            if let Zval::Ref(r) = p
-                && !r
-                    .0
-                    .sources
-                    .borrow()
-                    .iter()
-                    .any(|s| crate::class::PropInfoRef::ptr_eq(s, info))
-            {
-                r.0.sources.borrow_mut().push(info.clone());
+            if let Zval::Ref(r) = p {
+                r.bind_property_source(info);
             }
         }
     };

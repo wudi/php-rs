@@ -30,9 +30,10 @@ for ($i = 1; $i <= 200; $i++) {
     ];
 }
 
+$iterations = max(1, (int)($argv[1] ?? 100));
 $t0 = hrtime(true);
 $sum = 0.0;
-for ($iter = 0; $iter < 100; $iter++) {
+for ($iter = 0; $iter < $iterations; $iter++) {
     $res = Collection::make($orders)
         ->filter(fn($o) => $o['active'] && $o['amount'] >= 15.0)
         ->groupBy('tier')

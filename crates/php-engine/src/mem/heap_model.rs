@@ -62,13 +62,16 @@ pub(super) struct Model {
 impl Model {
     pub(super) const fn new() -> Self {
         let mut values = [0; N];
-        values[LIMIT_I] = usize::MAX;
         values[BASE_I] = REF_BASE;
         values[BASE_REAL_I] = CHUNK;
-        Self {
+        let mut model = Self {
             values,
             tail: AllocationIdentity::None,
-        }
+        };
+        // real_usage already includes one chunk. Its pages must be available
+        // even if the CLI sets memory_limit before the first tracked allocation.
+        model.reset_request_model();
+        model
     }
 
     fn add(&mut self, index: usize, bytes: usize) {
@@ -458,7 +461,7 @@ impl Model {
         }
     }
 
-    pub(super) fn reset_request_model(&mut self) {
+    pub(super) const fn reset_request_model(&mut self) {
         self.values[SMALL_BYTES_I] = 0;
         self.values[LARGE_PAGES_I] = 0;
         self.values[HUGE_BYTES_I] = 0;
@@ -507,6 +510,22 @@ mod tests {
 
     fn logical(id: u64) -> AllocationIdentity {
         AllocationIdentity::Logical(NonZeroU64::new(id).unwrap())
+    }
+
+    #[test]
+    fn first_request_and_reused_worker_can_spend_the_initial_chunk() {
+        let mut model = Model::new();
+        for _ in 0..2 {
+            assert!(model.set_limit_model(CHUNK));
+            model.note_alloc_kind(32, true, 1.into());
+            assert_eq!(model.take_overflow(), None);
+            assert_eq!(model.real_usage(), CHUNK);
+            model.take_pages(CHUNK_PAGES - 1);
+            assert_eq!(model.take_overflow(), None);
+            model.take_pages(1);
+            assert_eq!(model.take_overflow(), Some(CHUNK));
+            model.reset_request_model();
+        }
     }
 
     #[test]

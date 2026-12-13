@@ -685,7 +685,7 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let Some(value) = entry.query(|_, value| value.deref()) else {
                 continue;
             };
-            let r = vm.invoke_call_values(c, ArgumentValues::from([value]));
+            let r = vm.invoke_call_fixed(c, [value]);
             let Some(r) = r else { return Zval::Null };
             out.set(key.clone(), r);
         }
@@ -712,7 +712,7 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         // The input handles keep the tables alive across callbacks. Read the
         // next live value in each table, retaining PHP references in the row.
-        let row = arrays.iter().zip(&mut positions).map(|(array, position)| {
+        let mut row = arrays.iter().zip(&mut positions).map(|(array, position)| {
             let current = array.valid_pos(*position);
             array
                 .query_entry_at(current, |_, value| {
@@ -724,22 +724,22 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     Zval::Null
                 })
         });
-        match &call {
-            None => {
-                let mut values = ZArray::with_capacity(arrays.len());
-                for value in row {
-                    values.push(value);
-                }
-                out.push(Zval::arr(values));
-            }
+        let value = match &call {
+            None => Zval::arr(ZArray::from_exact_values(row)),
             Some(c) => {
-                let Some(r) = vm.invoke_call_values(clone_call(c), OwnedVec::from_exact_iter(row))
-                else {
+                let call = clone_call(c);
+                let result = if row.len() == 2 {
+                    vm.invoke_call_fixed(call, [row.next().unwrap(), row.next().unwrap()])
+                } else {
+                    vm.invoke_call_values(call, OwnedVec::from_exact_iter(row))
+                };
+                let Some(value) = result else {
                     return Zval::Null;
                 };
-                out.push(r);
+                value
             }
-        }
+        };
+        out.push(value);
     }
     Zval::arr(out)
 }

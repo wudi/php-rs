@@ -664,7 +664,6 @@ pub(crate) fn fast_preg_match_matches(
     if ov[1] < ov[0] {
         return None;
     }
-    let mut result = ZArray::new();
     let num_subpats = pce.capture_count as usize + 1;
     let names = if pce.name_count > 0 {
         Some(pce.subpats_table())
@@ -672,8 +671,7 @@ pub(crate) fn fast_preg_match_matches(
         None
     };
     let names_ref = names.as_deref().map(|v| v.as_slice());
-    populate_subpat_array(
-        &mut result,
+    let result = subpat_array(
         subject,
         ov,
         names_ref,
@@ -827,39 +825,14 @@ fn add_named(ht: &mut ZArray, name: &ZStr, val: Zval, unmatched: bool) {
 }
 
 fn offset_pair(s: &[u8], a: usize, b: usize, unmatched_as_null: bool) -> Zval {
-    if a == PCRE2_UNSET {
-        let v = if unmatched_as_null {
-            Zval::Null
-        } else {
-            Zval::empty_str()
-        };
-        Zval::arr(ZArray::from_list(vec![v, Zval::Long(-1)]))
-    } else {
-        Zval::arr(ZArray::from_list(vec![
-            substr(s, a, b),
-            Zval::Long(a as i64),
-        ]))
-    }
+    let value = match_value(s, a, b, unmatched_as_null);
+    let offset = if a == PCRE2_UNSET { -1 } else { a as i64 };
+    Zval::arr(ZArray::from_exact_values(
+        [value, Zval::Long(offset)].into_iter(),
+    ))
 }
 
-fn add_offset_pair(
-    ht: &mut ZArray,
-    s: &[u8],
-    a: usize,
-    b: usize,
-    name: Option<&ZStr>,
-    unmatched_as_null: bool,
-) {
-    let pair = offset_pair(s, a, b, unmatched_as_null);
-    if let Some(n) = name {
-        add_named(ht, n, pair.clone(), a == PCRE2_UNSET);
-    }
-    ht.push(pair);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn populate_subpat_array(
-    ht: &mut ZArray,
+fn subpat_array(
     s: &[u8],
     ov: &[usize],
     names: Option<&[Option<ZStr>]>,
@@ -867,42 +840,46 @@ fn populate_subpat_array(
     count: usize,
     mark: Option<Vec<u8>>,
     flags: i64,
-) {
+) -> ZArray {
     let offset_capture = flags & PREG_OFFSET_CAPTURE != 0;
     let unmatched_as_null = flags & PREG_UNMATCHED_AS_NULL != 0;
-    let name = |i: usize| names.and_then(|n| n.get(i).and_then(|x| x.as_ref()));
-    if offset_capture {
-        for i in 0..count {
-            add_offset_pair(ht, s, ov[2 * i], ov[2 * i + 1], name(i), unmatched_as_null);
-        }
-        if unmatched_as_null {
-            for i in count..num_subpats {
-                add_offset_pair(ht, s, PCRE2_UNSET, PCRE2_UNSET, name(i), true);
-            }
-        }
+    let len = if unmatched_as_null {
+        num_subpats
     } else {
-        for i in 0..count {
-            let v = match_value(s, ov[2 * i], ov[2 * i + 1], unmatched_as_null);
-            if let Some(n) = name(i) {
-                add_named(ht, n, v.clone(), ov[2 * i] == PCRE2_UNSET);
-            }
-            ht.push(v);
+        count
+    };
+    let offsets = |i: usize| {
+        if i < count {
+            (ov[2 * i], ov[2 * i + 1])
+        } else {
+            (PCRE2_UNSET, PCRE2_UNSET)
         }
-        if unmatched_as_null {
-            for i in count..num_subpats {
-                if let Some(n) = name(i) {
-                    let k = Key::from_zstr(n);
-                    if !ht.contains_key(&k) {
-                        ht.set(k, Zval::Null);
-                    }
-                }
-                ht.push(Zval::Null);
-            }
+    };
+    let value = |(a, b)| {
+        if offset_capture {
+            offset_pair(s, a, b, unmatched_as_null)
+        } else {
+            match_value(s, a, b, unmatched_as_null)
         }
+    };
+    if names.is_none() && mark.is_none() {
+        return ZArray::from_exact_values((0..len).map(offsets).map(value));
+    }
+    // Named entries precede their numeric aliases. Duplicate names keep
+    // the participating capture if a later alternative did not match.
+    let mut ht = ZArray::new();
+    for i in 0..len {
+        let pair = offsets(i);
+        let v = value(pair);
+        if let Some(n) = names.and_then(|n| n.get(i)).and_then(Option::as_ref) {
+            add_named(&mut ht, n, v.clone(), pair.0 == PCRE2_UNSET);
+        }
+        ht.push(v);
     }
     if let Some(m) = mark {
         ht.set(Key::Str(ZStr::from("MARK")), Zval::Str(ZStr::new(m)));
     }
+    ht
 }
 
 fn set_ref(v: &Zval, val: Zval) {
@@ -1053,14 +1030,12 @@ fn match_impl(
                             let sets = match_sets.as_mut().unwrap();
                             for i in 0..cnt {
                                 if offset_capture {
-                                    add_offset_pair(
-                                        &mut sets[i],
+                                    sets[i].push(offset_pair(
                                         subject,
                                         ov[2 * i],
                                         ov[2 * i + 1],
-                                        None,
                                         unmatched_as_null,
-                                    );
+                                    ));
                                 } else {
                                     sets[i].push(match_value(
                                         subject,
@@ -1077,14 +1052,12 @@ fn match_impl(
                             }
                             for set in sets.iter_mut().take(num_subpats).skip(cnt) {
                                 if offset_capture {
-                                    add_offset_pair(
-                                        set,
+                                    set.push(offset_pair(
                                         subject,
                                         PCRE2_UNSET,
                                         PCRE2_UNSET,
-                                        None,
                                         unmatched_as_null,
-                                    );
+                                    ));
                                 } else if unmatched_as_null {
                                     set.push(Zval::Null);
                                 } else {
@@ -1092,9 +1065,7 @@ fn match_impl(
                                 }
                             }
                         } else {
-                            let mut rs = ZArray::new();
-                            populate_subpat_array(
-                                &mut rs,
+                            let rs = subpat_array(
                                 subject,
                                 ov,
                                 names_ref,
@@ -1106,8 +1077,7 @@ fn match_impl(
                             result.push(Zval::arr(rs));
                         }
                     } else {
-                        populate_subpat_array(
-                            &mut result,
+                        result = subpat_array(
                             subject,
                             ov,
                             names_ref,
@@ -1312,9 +1282,7 @@ fn replace_impl(
                         }
                     }
                     Repl::Func(call, flags) => {
-                        let mut a = ZArray::new();
-                        populate_subpat_array(
-                            &mut a,
+                        let a = subpat_array(
                             s,
                             ov,
                             names.as_deref().map(|v| v.as_slice()),
@@ -1677,7 +1645,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let add_piece = |out: &mut ZArray, a: usize, b: usize| {
         if offset_capture {
-            add_offset_pair(out, s, a, b, None, false);
+            out.push(offset_pair(s, a, b, false));
         } else {
             out.push(substr(s, a, b));
         }
@@ -1720,14 +1688,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
                         for i in 1..count as usize {
                             if !no_empty || ov[2 * i] != ov[2 * i + 1] {
                                 if offset_capture {
-                                    add_offset_pair(
-                                        &mut out,
-                                        s,
-                                        ov[2 * i],
-                                        ov[2 * i + 1],
-                                        None,
-                                        false,
-                                    );
+                                    out.push(offset_pair(s, ov[2 * i], ov[2 * i + 1], false));
                                 } else {
                                     out.push(match_value(s, ov[2 * i], ov[2 * i + 1], false));
                                 }
@@ -1774,7 +1735,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
     let start_offset = last_match_offset;
     if !no_empty || start_offset < slen {
         if offset_capture {
-            add_offset_pair(&mut out, s, start_offset, slen, None, false);
+            out.push(offset_pair(s, start_offset, slen, false));
         } else if start_offset == 0 {
             out.push(Zval::Str(subject.clone()));
         } else {

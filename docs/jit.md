@@ -2,8 +2,9 @@
 
 The `jit` feature analyzes frequently executed PHP functions and loop regions
 and builds CPU-independent plans. The checked backend executes those plans in
-safe Rust. The experimental native backend generates machine code for supported
-scalar loops and leaf functions. Code outside the supported plans
+safe Rust. The native backend generates machine code for supported scalar loops by
+default on ARM64 macOS, ARM64 Linux and x86-64 Linux. Native function
+promotion remains opt-in. Code outside the supported plans
 continues in the PHP interpreter.
 
 ## Entry and resume
@@ -97,10 +98,32 @@ comparison, and the numeric intrinsics for absolute value, integer division,
 integer minimum and maximum, square root, floor, ceiling, and floating-point
 classification.
 
-Enable this path with `PHPRS_NATIVE_JIT=1`. The `native_loop_entries` and
-`native_func_entries` counters in `--jit-stats` count machine-code entries.
-During migration, unsupported graphs use the checked path where it applies.
-Closed-form integer batches keep their existing execution strategy.
+A linear loop with no closed-form batch uses the same machine-code lowering
+as a graph with one block and a backward branch. A call to a scalar helper can
+become part of that graph, including argument calculations, nested helpers and
+helpers with a conditional return. Each helper gets private compiler variables.
+A failed guard writes back the caller state at the outer call setup. The VM
+can then repeat the argument calculations and produce the PHP diagnostic or
+promoted result. Resolved function names do not require runtime string owners.
+
+Set `PHPRS_NATIVE_JIT=0` to use checked plans for loop regions, or
+`PHPRS_NATIVE_JIT=1` to also enable native function promotion. The
+`native_loop_entries` and `native_func_entries` counters in `--jit-stats`
+count machine-code entries. Unsupported graphs use the checked path where it
+applies. Closed-form integer batches keep their existing execution strategy.
+
+With function promotion enabled, each VM routes calls through the
+whole-function profiler before a direct frame push can bypass it.
+Adjacent sends and builtin dispatch can still run together. The
+`jit::runtime` tests select this path on their own VM, independently of
+the host's frame compiler. This lets the same assertions exercise checked
+plans on ARM64 macOS and other hosts without process-wide test settings.
+
+Run `python3 -I tests/bench/scalar_regions.py --baseline /path/to/old/php-rs`
+to compare the current release with a previous build and the pinned PHP CLI.
+The runner warms each binary, alternates execution order, checks every result
+and reports median timings. Each measured region includes the cost of entering
+and compiling the loop in a fresh process.
 
 Eligible functions start as checked code. After 256 successful checked calls,
 a shared entry joins its cache generation's pending group. A worker compiles
@@ -128,6 +151,161 @@ code. Its newly bound entries promote individually.
 4. Switch defaults and remove the checked executor and platform-specific
    native tiers after the shared backend covers their measured workloads.
    The interpreter handles operations outside the native backend's coverage.
+
+## Direct calls on ARM64 macOS
+
+The VM recognizes a complete sequence of up to eight consecutive positional
+sends from CVs or literals. Named arguments, arguments requiring evaluation,
+and longer sequences keep their ordinary instructions. The compiler records
+the span for named functions, instance methods and dynamic calls, including
+closures. Static methods and constructors use the same scan at runtime.
+Static calls reserve the jump field for their method-cache index.
+
+The resolved function records the number of positional arguments before
+its first by-reference parameter, capped at 255. A call with up to eight
+consecutive sends can check that bound once. Editing the function clears
+the cached bound. The VM still checks each live local for an undefined
+value or a reference before copying arguments.
+
+For an individual positional argument, the interpreter and full-frame
+ARM64 code can read an array element or a string byte directly from a
+local or a declared property. They check the resolved parameter first.
+A by-reference parameter needs the writable path. An ambiguous property,
+a hook, a missing offset or a key requiring conversion also keeps the
+original instructions. A temporary key is consumed only after a successful
+read. The interpreter charges the entire sequence to its timer budget.
+
+`DimensionRead` shares the rules for ordinary reads, quiet reads, `isset`
+and `empty` across the interpreter and the ARM64 helpers. An array can
+use an integer or string key. A string can use a signed integer offset.
+The lookup borrows the current values of referenced operands without
+retaining either borrow across diagnostics. An out-of-range ordinary
+read falls back with the original operands. Quiet reads return null.
+For a present byte, only ASCII `0` makes `empty` true.
+
+The packed array emitter also accepts a computed integer index. Its
+type, bounds and element checks precede any write. On success the
+temporary index is cleared unless its slot now holds the result.
+Temporary string keys still use the helper so their storage is released.
+
+When a local already holds a reference, an individual send can copy the
+handle for a by-reference parameter or copy the current value for a
+by-value parameter. Full-frame code checks an exact type match inside
+the reference and can initialize an omitted argument from a literal.
+The VM handles conversions that may write back to the caller. Frameless
+calls still exclude by-reference parameters. Their Rust helper can accept
+a referenced local for a by-value parameter. It validates every argument
+before copying the current values and leaves the caller's slots intact
+if the callee needs to restart with a frame.
+
+A string call to a cached global user function may enter an existing
+native entry directly. The VM checks the current name and the argument
+count. The span includes the final call instruction, so its length must
+exceed the required parameter count. The eligible body can receive
+arguments, assign local values, add, subtract, multiply, check the return
+type and return. These operations cannot inspect a dynamic caller or
+publish a write outside the frame. A failed guard leaves argument
+evaluation intact for a normal dynamic frame. Calls that can inspect the
+stack or invoke PHP code keep that frame throughout.
+
+Full-frame ARM64 code shares a polling countdown between adjacent calls
+and loop back edges. A fused predicate bypasses its branch instruction,
+so the predicate emits the same check on the taken backward edge.
+Reaching zero polls the timer at the target instruction and reloads the
+budget. Forward jumps and fallthrough leave the counter unchanged.
+
+The ARM64 compiler uses one call emitter for a full frame and a nested
+frameless caller. A full frame takes its child slot range from the JIT
+context. A frameless caller starts the next range after its own slots and
+passes down the same upper bound. Both paths check capacity before copying
+arguments and retain the original inputs until the callee succeeds. A nested
+callee that can write an object property keeps a normal call boundary so
+restarting its parent cannot repeat the write.
+
+Case comparisons and length queries read the current callee's operands.
+The interpreter and both ARM64 call paths use `Op::numeric_target` to
+identify single-destination operations. Addition, subtraction, multiplication
+and their compound forms can consume integer, double and boolean inputs.
+References and PHP conversions retain the normal handlers.
+
+Both ARM64 call paths use `emit_local_assign` for local assignment.
+Before changing either slot, it verifies the source, the optional result
+slot and the old destination. An assignment expression needs two owners.
+If its result reuses the source temporary, the temporary stays live and
+the local receives a copy. Otherwise the temporary moves into the local
+and a used result receives its own copy.
+
+Overwriting a local and freeing a temporary share a release check. A
+shared string or array can lose one owner directly. A unique string uses
+the normal allocator release. A last array owner can run destructors,
+so the VM handles that case as well as objects and references. Counting
+a temporary array also checks for another owner before reading its size
+and releasing the temporary.
+
+Integer pairs stay in the integer domain, including comparisons above
+2⁵³. For multiplication, the high half of the signed product must match
+the sign extension of the low half. An overflow guard returns to the VM
+before either input is changed. A mixed pair converts the integer to
+double. Each floating-point operation rounds independently. Both `<`
+and `<=` reject unordered comparisons, and boolean comparisons keep PHP
+truth conversion. The full-frame compiler can branch on the comparison
+result directly without writing a temporary.
+
+### Builtin arguments
+
+The first lookup on a resolved global builtin records its operation in
+`FuncRef`. Editing the declaration clears that classification. The
+interpreter and ARM64 compiler use the same operation identifiers. Named
+arguments and nonconsecutive sends keep the VM's parameter binding order,
+including when a property read forms part of the argument sequence.
+
+For eligible calls, both ARM64 frame kinds pass the context in `x0`, the
+operation in `x1`, up to five borrowed argument addresses in `x2` through
+`x6`, and a nullable result address in `x7`. Unused argument registers are
+zero. Only helpers that cannot invoke user code may borrow these slots.
+The helper finishes reading the inputs before writing the result. If it
+declines a call, the original operands are still available to the VM.
+
+For `htmlspecialchars`, the borrowed evaluator accepts a string and up to
+three correctly typed positional arguments. A charset that would raise a
+warning returns control to normal dispatch before any output allocation.
+After parameter validation, an empty input returns the interned empty
+string without resolving the charset. The interpreter and compiled calls
+share the same conversion and entity rules.
+
+### Sequential helper exits
+
+On ARM64 macOS both compiler tiers distinguish sequential helpers from
+helpers that return a bytecode position. Sequential status 0 advances one
+instruction, 1 exits the compiled frame and 2 resumes the interpreter at
+the position stored by the helper. The helper has already executed the
+instruction, including any callbacks. A branching helper returns the next
+position or `u64::MAX` to exit. The compiled function translates these
+results to its own `RET_DONE` or `RET_DEOPT` convention.
+
+Run `tests/cases/jit/sequential_exception_exit.php` with
+`PHP_RS_TIER2=1` to check that throwing assignments, conversions and
+argument reads stop at the correct instruction after promotion.
+
+### Type guards for reusable code
+
+Different closure instances can execute the same compiled op array. The
+ARM64 compiler embeds scalar tags and cached class IDs in the generated
+checks. A closure's parameter and return declarations belong to its
+function and may be destroyed before the next invocation. When a check
+requires reading one of these declarations, use the active function's
+VM frame. The frameless compiler declines signatures it cannot check
+using the available value guards.
+
+### Temporary slots
+
+The compiler keeps scalar results and potentially owning values in separate
+slots. A scalar slot becomes available after its last read. For values that
+can run destructors, the compiler only reuses a suffix of expired slots in
+logical creation order. A value with an unknown lifetime ends the run.
+Inputs and outputs of the same instruction have overlapping lifetimes.
+Generators, exception regions and slots needed by native plans retain their
+original identities.
 
 ## Historical Cranelift benchmarks
 

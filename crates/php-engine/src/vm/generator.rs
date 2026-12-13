@@ -6,7 +6,7 @@ use crate::array::ArrayHandle;
 
 use super::{Frame, Vm, fflags};
 use crate::array::Key;
-use crate::object::{Extra, IterHandle, ZObj};
+use crate::object::{Extra, IterHandle, WeakZObj, ZObj, ZObject};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
 
@@ -71,10 +71,257 @@ pub fn mark_frames_forced_close(frames: &[Frame]) {
     }
 }
 
-fn with_gen<R>(o: &ZObj, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
+fn with_gen<R>(o: &ZObject, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
     match &mut *o.extra.borrow_mut() {
         Extra::Generator(g) => Some(f(g)),
         _ => None,
+    }
+}
+
+/// A single request-local shortcut for a fully parked delegation chain.
+/// Both identities are weak. A resume that can run PHP, a promotion or a
+/// destructor invalidates the shortcut before changing any links.
+pub(super) struct ParkedChain {
+    root: WeakZObj,
+    leaf: WeakZObj,
+}
+
+// Keep short template delegation chains inline. Deep chains can still spill.
+type Parents = smallvec::SmallVec<[ZObj; 8]>;
+
+fn plain(v: &Zval) -> bool {
+    matches!(
+        v,
+        Zval::Null | Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Str(_)
+    )
+}
+
+/// Inspect an array snapshot without moving its cursor or cloning an object
+/// on a failed guard. A reference must go through the ordinary fetch.
+fn plain_entry(arr: &ArrayHandle, pos: usize, keyed: bool) -> Option<(usize, Zval, Zval)> {
+    let next = arr.valid_pos(pos);
+    arr.query_entry_at(next, |key, value| {
+        plain(value).then(|| {
+            (
+                next + 1,
+                if keyed { key.to_zval() } else { Zval::Undef },
+                value.clone(),
+            )
+        })
+    })?
+}
+
+impl GeneratorData {
+    fn publish_yield(&mut self, key: Option<Zval>, value: Zval, target: Operand) {
+        match key {
+            Some(k) => {
+                if let Zval::Long(l) = k
+                    && l > self.largest_int_key
+                {
+                    self.largest_int_key = l;
+                }
+                self.key = k;
+            }
+            None => {
+                self.largest_int_key += 1;
+                self.key = Zval::Long(self.largest_int_key);
+            }
+        }
+        self.value = value;
+        self.send_target = target;
+        self.state = GenState::Suspended;
+    }
+
+    /// Read an immediately available yield without running PHP. Neither the
+    /// read nor replacing the previous key/value may invoke user code.
+    fn yield_parked(&mut self) -> bool {
+        if self.forced_close
+            || self.pending_throw.is_some()
+            || !plain(&self.value)
+            || !plain(&self.key)
+        {
+            return false;
+        }
+        let Some(frame) = self.frame.as_mut() else {
+            return false;
+        };
+        if let Some(Delegate::Array { arr, pos }) = &mut self.delegate {
+            // YIELD_FROM leaves ip at the following instruction until the
+            // delegate is exhausted. Keep its snapshot and cursor in place.
+            let Some((next, key, value)) = plain_entry(arr, *pos, true) else {
+                return false;
+            };
+            self.key = key;
+            self.value = value;
+            *pos = next;
+            return true;
+        }
+        if self.delegate.is_some() {
+            return false;
+        }
+        let Some(oa) = &frame.oa else { return false };
+        let mut ip = frame.ip as usize;
+        // A discarded yield expression has a FREE for its null send slot.
+        // Validate the whole sequence before changing either slot or ip.
+        let free = match oa.ops.get(ip) {
+            Some(op) if op.code == Opcode::Free => {
+                let Operand::Tmp(i) = op.op1 else {
+                    return false;
+                };
+                if !matches!(frame.slots[i as usize], Zval::Null) {
+                    return false;
+                }
+                ip += 1;
+                Some(i as usize)
+            }
+            _ => None,
+        };
+        let Some(op) = oa.ops.get(ip) else {
+            return false;
+        };
+        if op.code == Opcode::Jmp {
+            let target = op.jmp as usize;
+            return self.yield_array_loop(target, free);
+        }
+        if op.code != Opcode::Yield || op.ext & 1 != 0 {
+            return false;
+        }
+        let result = match op.result {
+            Operand::Unused => None,
+            Operand::Tmp(i) if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) => {
+                Some(i as usize)
+            }
+            _ => return false,
+        };
+        let read = |operand| {
+            match operand {
+                Operand::Const(i) => Some(&oa.literals[i as usize]),
+                Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                _ => None,
+            }
+            .filter(|v| plain(v))
+        };
+        let value = match op.op1 {
+            Operand::Unused => Zval::Null,
+            operand => {
+                let Some(v) = read(operand) else { return false };
+                v.clone()
+            }
+        };
+        let key = match op.op2 {
+            Operand::Unused => None,
+            operand => {
+                let Some(k) = read(operand) else { return false };
+                Some(k.clone())
+            }
+        };
+        if let Some(i) = free {
+            frame.slots[i] = Zval::Undef;
+        }
+        if let Some(i) = result {
+            frame.slots[i] = Zval::Null;
+        }
+        frame.ip = ip as u32 + 1;
+        let target = op.result;
+        self.publish_yield(key, value, target);
+        true
+    }
+
+    /// Recognize a back edge to a by-value array fetch followed immediately
+    /// by a yield of its value and optional key. Validate the entire step
+    /// before committing the iterator position, CVs or suspension point.
+    fn yield_array_loop(&mut self, fetch_ip: usize, free: Option<usize>) -> bool {
+        let frame = self.frame.as_mut().unwrap();
+        let ops = &frame.oa.as_ref().unwrap().ops;
+        let Some(fetch) = ops.get(fetch_ip) else {
+            return false;
+        };
+        let (Opcode::FeFetchR, Operand::Tmp(iter), Operand::Cv(value_cv)) =
+            (fetch.code, fetch.op1, fetch.op2)
+        else {
+            return false;
+        };
+        if !plain(&frame.slots[value_cv as usize]) {
+            return false;
+        }
+        let mut ip = fetch_ip + 1;
+        let key_cv = match fetch.result {
+            Operand::Unused => Operand::Unused,
+            Operand::Tmp(key) => {
+                let Some(assign) = ops.get(ip) else {
+                    return false;
+                };
+                let Operand::Cv(dest) = assign.op1 else {
+                    return false;
+                };
+                if assign.code != Opcode::Assign
+                    || assign.op2 != fetch.result
+                    || !assign.result.is_unused()
+                    || dest == value_cv
+                    || !frame.slots[key as usize].is_undef()
+                    || !plain(&frame.slots[dest as usize])
+                {
+                    return false;
+                }
+                ip += 1;
+                assign.op1
+            }
+            _ => return false,
+        };
+        let Some(op) = ops.get(ip) else { return false };
+        if op.code != Opcode::Yield || op.ext & 1 != 0 || op.op1 != fetch.op2 || op.op2 != key_cv {
+            return false;
+        }
+        let result = match op.result {
+            Operand::Unused => None,
+            Operand::Tmp(i) if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) => {
+                Some(i as usize)
+            }
+            _ => return false,
+        };
+        let Some((slot, super::iter::FeIter::Arr { arr, pos })) =
+            frame.cold.as_deref_mut().and_then(|c| c.iters.last_mut())
+        else {
+            return false;
+        };
+        if *slot != iter {
+            return false;
+        }
+        let Some((next, key, value)) = plain_entry(arr, *pos, !key_cv.is_unused()) else {
+            return false;
+        };
+        *pos = next;
+        if let Some(i) = free {
+            frame.slots[i] = Zval::Undef;
+        }
+        frame.slots[value_cv as usize] = value.clone();
+        let key = if let Operand::Cv(i) = key_cv {
+            frame.slots[i as usize] = key.clone();
+            Some(key)
+        } else {
+            None
+        };
+        if let Some(i) = result {
+            frame.slots[i] = Zval::Null;
+        }
+        frame.ip = ip as u32 + 1;
+        let target = op.result;
+        self.publish_yield(key, value, target);
+        true
+    }
+
+    fn next_plain(&mut self, want_key: bool) -> Option<(Zval, Zval)> {
+        if self.state != GenState::Suspended || !self.yield_parked() {
+            return None;
+        }
+        Some((
+            if want_key {
+                self.key.clone()
+            } else {
+                Zval::Null
+            },
+            self.value.clone(),
+        ))
     }
 }
 
@@ -137,6 +384,7 @@ impl Vm<'_> {
     /// `yield from` once the delegate has finished. `fi` is the parent's frame
     /// on the VM stack (`None` while it is parked in the generator).
     fn promote_delegate(&mut self, parent: &ZObj, inner: &ZObj, fi: Option<usize>) {
+        self.parked_chain = None;
         let (returned, retval) =
             with_gen(inner, |g| (g.returned, g.retval.clone())).unwrap_or((true, Zval::Null));
         let target = with_gen(parent, |p| {
@@ -173,29 +421,84 @@ impl Vm<'_> {
         with_gen(parent, |p| p.value = value);
     }
 
-    /// Keep the delegating frames for this resume on the VM stack. If the
-    /// fiber suspends, it owns these frames for GC and forced unwinding.
-    /// Backtraces also use this chain, which can differ from the generator
-    /// tree when several generators share a delegate.
-    fn lift_frame(&mut self, g: &ZObj, stacked: &mut smallvec::SmallVec<[ZObj; 4]>) -> bool {
-        if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, g)) {
-            return true;
-        }
-        let Some(mut f) = with_gen(g, |gd| gd.frame.take()).flatten() else {
+    /// Preserve the parked instruction pointer until the leaf knows whether
+    /// it will continue execution or handle an injected exception.
+    fn lift_frame(&mut self, owner: &ZObj) -> bool {
+        let frames = &mut self.frames;
+        with_gen(owner, |g| {
+            let Some(frame) = g.frame.as_mut() else {
+                return false;
+            };
+            frame.flags |= fflags::NESTED | fflags::GENERATOR;
+            frames.push_with(|| g.frame.take().unwrap());
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    fn can_yield_parked(&self) -> bool {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        if !self.can_skip_dispatch_for_coverage() {
             return false;
-        };
-        f.flags |= fflags::NESTED | fflags::GENERATOR;
-        self.frames.push(f);
-        stacked.push(g.clone());
-        true
+        }
+        self.safepoint.get() == 0
+            && self.exception.is_none()
+            && !self.bailout
+            && !self.exiting
+            && !self.abandoning
+            && self.delayed_oom.is_none()
+            && self.const_expr_loc.is_none()
+            && (!self.timer.armed() || !self.timer.expired())
+            && !crate::builtins::pcntl::interrupt_requested()
+    }
+
+    /// FE_FETCH_R can keep its iterator in place while no PHP can run.
+    /// Only the outer generator advances for rewind checks. A shared leaf
+    /// still owns its current value and cursor, never a cached copy of them.
+    pub(super) fn gen_fetch_parked(&self, root: &ZObj, want_key: bool) -> Option<(Zval, Zval)> {
+        if !self.can_yield_parked() {
+            return None;
+        }
+        with_gen(root, |g| {
+            if g.state != GenState::Suspended || g.frame.is_none() || g.do_init {
+                return None;
+            }
+            let item = if matches!(g.delegate, Some(Delegate::Gen(_))) {
+                let chain = self.parked_chain.as_ref()?;
+                if chain.root.as_ptr() != root.as_ptr() {
+                    return None;
+                }
+                let leaf = chain.leaf.upgrade()?;
+                with_gen(&leaf, |inner| inner.next_plain(want_key))??
+            } else {
+                g.next_plain(want_key)?
+            };
+            g.advanced = true;
+            Some(item)
+        })?
     }
 
     /// Put lifted frames back into their generators before returning to the
     /// caller, which must only see its own frames.
-    fn unlift_frames(&mut self, stacked: &mut smallvec::SmallVec<[ZObj; 4]>) {
+    fn unlift_frames(&mut self, stacked: &mut Parents) {
+        let frames = &mut self.frames;
         while let Some(g) = stacked.pop() {
-            let Some(f) = self.frames.pop() else { break };
-            with_gen(&g, |gd| gd.frame = Some(f));
+            with_gen(&g, |gd| {
+                assert!(gd.frame.is_none(), "lifted parent already owns a frame");
+                gd.frame = frames.pop();
+            });
+        }
+    }
+
+    /// A regular YIELD can also precede a plain yield. Remember the
+    /// delegation only after all parents have parked their frames again.
+    fn park_yield(&mut self, stacked: &mut Parents, root: &ZObj, leaf: &ZObj) {
+        self.unlift_frames(stacked);
+        if !ZObj::ptr_eq(root, leaf) {
+            self.parked_chain = Some(ParkedChain {
+                root: root.downgrade(),
+                leaf: leaf.downgrade(),
+            });
         }
     }
 
@@ -213,152 +516,125 @@ impl Vm<'_> {
         mut send: Option<Zval>,
         mut throw: Option<ZObj>,
     ) -> Option<ZObj> {
+        self.parked_chain = None;
         let mut cur = o.clone();
-        // generators whose frames this call lifted onto the VM stack
-        // (outer to inner; the last one is the delegator of `cur`)
-        let mut stacked: smallvec::SmallVec<[ZObj; 4]> = smallvec::SmallVec::new();
-        loop {
-            let mut already = stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur));
-            // Single borrow to step into a suspended `yield from` generator delegate
-            // (or promote it once finished) without redundant RefCell borrows or clones.
-            enum DelegateStep {
-                None,
+        // Only the prefix [..lifted] is on the VM stack. A plain yield can
+        // leave the rest parked. Before callbacks, diagnostics or execution,
+        // restore the actual caller chain for traces, GC and fiber suspension.
+        let mut stacked = Parents::new();
+        let mut lifted = 0;
+        'resume: loop {
+            let already = stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur));
+            enum Step {
+                Descend(ZObj),
                 Promote(ZObj),
-                RunningErr,
-                DoInitStop,
-                StepInto(ZObj, Option<Frame>),
+                Running,
+                Finished,
+                Stop,
+                Yielded,
+                Enter,
             }
             let step = with_gen(&cur, |g| {
-                let Some(Delegate::Gen(inner)) = &g.delegate else {
-                    return DelegateStep::None;
-                };
-                if g.state != GenState::Suspended {
-                    return DelegateStep::None;
-                }
-                let inner_state = Self::gen_state(inner);
-                if inner_state == GenState::Finished {
-                    return DelegateStep::Promote(inner.clone());
-                }
-                if inner_state == GenState::Running {
-                    return DelegateStep::RunningErr;
-                }
-                let do_init = std::mem::take(&mut g.do_init);
-                if do_init && inner_state != GenState::Created {
-                    return DelegateStep::DoInitStop;
-                }
-                let frame = if already { None } else { g.frame.take() };
-                DelegateStep::StepInto(inner.clone(), frame)
-            })
-            .unwrap_or(DelegateStep::None);
-            match step {
-                DelegateStep::None => {}
-                DelegateStep::Promote(inner) => {
-                    if !already {
-                        if !self.lift_frame(&cur, &mut stacked) {
-                            break;
+                match g.state {
+                    GenState::Finished => return Step::Finished,
+                    GenState::Running => return Step::Running,
+                    GenState::Suspended if let Some(Delegate::Gen(inner)) = &g.delegate => {
+                        let state = Self::gen_state(inner);
+                        match state {
+                            GenState::Finished => return Step::Promote(inner.clone()),
+                            GenState::Running => return Step::Running,
+                            _ => {}
                         }
-                        already = true;
+                        if std::mem::take(&mut g.do_init) && state != GenState::Created {
+                            return Step::Stop;
+                        }
+                        if !already && g.frame.is_none() {
+                            return Step::Stop;
+                        }
+                        return Step::Descend(inner.clone());
                     }
-                    let fi = Some(self.frames.len() - 1);
-                    self.promote_delegate(&cur, &inner, fi);
+                    _ => {}
                 }
-                DelegateStep::RunningErr => {
-                    self.plain_error("Cannot resume an already running generator");
-                    break;
+                if !already
+                    && send.is_none()
+                    && throw.is_none()
+                    && self.can_yield_parked()
+                    && g.yield_parked()
+                {
+                    return Step::Yielded;
                 }
-                DelegateStep::DoInitStop => break,
-                DelegateStep::StepInto(inner, opt_frame) => {
+                Step::Enter
+            })
+            .unwrap_or(Step::Finished);
+            match step {
+                Step::Descend(inner) => {
                     if !already {
-                        let Some(mut f) = opt_frame else {
-                            break;
-                        };
-                        f.flags |= fflags::NESTED | fflags::GENERATOR;
-                        self.frames.push(f);
                         stacked.push(cur);
                     }
                     cur = inner;
                     continue;
                 }
-            }
-            // Single borrow to validate state, mark Running, take frame + pending_throw + metadata.
-            enum ResumePrep {
-                Finished,
-                Running,
-                Ready {
-                    target: Operand,
-                    frame: Option<Frame>,
-                    array_delegate: bool,
-                    pending: Option<ZObj>,
-                },
-            }
-            let prep = with_gen(&cur, |g| match g.state {
-                GenState::Finished => ResumePrep::Finished,
-                GenState::Running => ResumePrep::Running,
-                _ => {
-                    g.state = GenState::Running;
-                    let target = g.send_target;
-                    let frame = if already { None } else { g.frame.take() };
-                    let array_delegate = !already
-                        && g.delegate
-                            .as_ref()
-                            .is_some_and(|d| !matches!(d, Delegate::Gen(_)));
-                    let pending = g.pending_throw.take();
-                    ResumePrep::Ready {
-                        target,
-                        frame,
-                        array_delegate,
-                        pending,
-                    }
+                Step::Yielded => {
+                    stacked.truncate(lifted);
+                    self.park_yield(&mut stacked, o, &cur);
+                    return Some(cur);
                 }
-            })
-            .unwrap_or(ResumePrep::Finished);
-            let (target, opt_frame, array_delegate, pending) = match prep {
-                ResumePrep::Finished => {
+                Step::Stop => break,
+                _ => {}
+            }
+            while lifted < stacked.len() {
+                if !self.lift_frame(&stacked[lifted]) {
+                    break 'resume;
+                }
+                lifted += 1;
+            }
+            match step {
+                Step::Running => {
+                    self.plain_error("Cannot resume an already running generator");
+                    break;
+                }
+                Step::Finished => {
                     if let Some(ex) = throw.take() {
                         self.throw(ex);
                     }
                     break;
                 }
-                ResumePrep::Running => {
-                    self.plain_error("Cannot resume an already running generator");
-                    break;
-                }
-                ResumePrep::Ready {
-                    target,
-                    frame,
-                    array_delegate,
-                    pending,
-                } => (target, frame, array_delegate, pending),
-            };
-            let (fi, lifted) = if already {
-                (self.frames.len() - 1, false)
-            } else {
-                let Some(mut frame) = opt_frame else {
-                    break;
-                };
-                // suspended on an array / iterator delegate: the stored ip is
-                // the next op, but Zend's opline points at the YIELD_FROM
-                // itself and resumes by re-polling the delegate
-                if array_delegate {
-                    let at = frame.ip as usize;
-                    if let Some(oa) = &frame.oa
-                        && at > 0
-                        && matches!(oa.ops[at - 1].code, Opcode::YieldFrom)
-                    {
-                        frame.ip = at as u32 - 1;
+                Step::Promote(inner) => {
+                    if !already {
+                        if !self.lift_frame(&cur) {
+                            break;
+                        }
+                        stacked.push(cur.clone());
+                        lifted += 1;
                     }
+                    self.promote_delegate(&cur, &inner, Some(self.frames.len() - 1));
+                    continue;
                 }
-                frame.flags |= fflags::NESTED | fflags::GENERATOR;
-                self.frames.push(frame);
-                (self.frames.len() - 1, true)
-            };
+                Step::Enter => {}
+                _ => unreachable!(),
+            }
+            if !already && !self.lift_frame(&cur) {
+                break;
+            }
+            let (target, pending, repoll) = with_gen(&cur, |g| {
+                g.state = GenState::Running;
+                let repoll = matches!(
+                    g.delegate,
+                    Some(Delegate::Array { .. } | Delegate::Iter { .. })
+                );
+                (g.send_target, g.pending_throw.take(), repoll)
+            })
+            .expect("generator being resumed");
+            let fi = self.frames.len() - 1;
             if let Some(v) = send.take()
                 && let Operand::Tmp(i) | Operand::Cv(i) = target
             {
                 self.frames[fi].slots[i as usize] = v;
             }
-            if lifted {
-                stacked.push(cur.clone());
+            // The executing leaf is already owned by cur. Keep only its
+            // parents in stacked while PHP runs.
+            if already {
+                stacked.pop();
             }
             if let Some(ex) = throw.take().or(pending) {
                 self.throw(ex);
@@ -366,12 +642,19 @@ impl Vm<'_> {
                 // delegate while the generator frame is current, so a destructor
                 // it runs is attributed to the `yield from` (GH-14387)
                 self.discard_yield_values(&cur);
+            } else if repoll {
+                // Only normal iteration re-executes YIELD_FROM. Both line()
+                // and exception dispatch identify the throwing op as ip - 1.
+                let frame = &mut self.frames[fi];
+                debug_assert_eq!(
+                    frame.oa.as_ref().unwrap().ops[frame.ip as usize - 1].code,
+                    Opcode::YieldFrom
+                );
+                frame.ip -= 1;
             }
             self.execute(fi);
-            // the frame is popped on yield and on return alike
-            if stacked.last().is_some_and(|s| ZObj::ptr_eq(s, &cur)) {
-                stacked.pop();
-            }
+            // The frame is popped on yield and on return alike.
+            lifted = stacked.len();
             // Single borrow to finalize state and check for a fresh yield-from delegate.
             let (finished, has_gen_delegate) = with_gen(&cur, |g| {
                 if g.state == GenState::Running {
@@ -396,7 +679,7 @@ impl Vm<'_> {
                 if has_gen_delegate {
                     continue;
                 }
-                self.unlift_frames(&mut stacked);
+                self.park_yield(&mut stacked, o, &cur);
                 return Some(cur);
             }
             // the delegate returned (or unwound with an exception, which
@@ -411,6 +694,7 @@ impl Vm<'_> {
             send = None;
             throw = None;
         }
+        stacked.truncate(lifted);
         self.unlift_frames(&mut stacked);
         None
     }
@@ -426,17 +710,8 @@ impl Vm<'_> {
         if values.is_none() {
             return;
         }
-        // `line()` is `ops[ip - 1]`. The resume ip points at YIELD_FROM, so
-        // step once while the destructors run and then restore it.
-        let ip = self.frames.last().map(|f| f.ip);
-        if let Some(f) = self.frames.last_mut() {
-            f.ip = f.ip.saturating_add(1);
-        }
         drop(values);
         self.run_dtors();
-        if let (Some(ip), Some(f)) = (ip, self.frames.last_mut()) {
-            f.ip = ip;
-        }
     }
 
     /// Run the generator to its first yield if it hasn't started.
@@ -710,37 +985,22 @@ impl Vm<'_> {
             self.plain_error("Cannot yield from finally in a force-closed generator");
             return;
         }
-        let mut f = self.frames.pop().unwrap();
-        f.flags &= !fflags::NESTED;
-        // the yield expression evaluates to null unless a value is sent
+        let frame = &mut self.frames[fi];
+        frame.flags &= !fflags::NESTED;
+        // The yield expression evaluates to null unless a value is sent.
         if let Operand::Tmp(i) | Operand::Cv(i) = op.result {
-            f.slots[i as usize] = Zval::Null;
+            frame.slots[i as usize] = Zval::Null;
         }
         with_gen(&g, |gd| {
-            match key {
-                Some(k) => {
-                    if let Zval::Long(l) = k
-                        && l > gd.largest_int_key
-                    {
-                        gd.largest_int_key = l;
-                    }
-                    gd.key = k;
-                }
-                None => {
-                    gd.largest_int_key += 1;
-                    gd.key = Zval::Long(gd.largest_int_key);
-                }
-            }
-            gd.value = value;
-            gd.send_target = op.result;
-            gd.state = GenState::Suspended;
-            gd.frame = Some(f);
+            gd.frame = self.frames.pop();
+            gd.publish_yield(key, value, op.result);
         });
     }
 
     /// `zend_generator_dtor_storage`: a suspended generator being destroyed
     /// runs the finally block enclosing its current position.
     pub(crate) fn generator_dtor(&mut self, o: &ZObj) {
+        self.parked_chain = None;
         // A suspended generator whose frame is not parked in it is running on
         // a (fiber) stack: that stack's unwinding closes it, and its `finally`
         // must still run (gh15275). The shutdown dtor pass reaches the
@@ -1063,12 +1323,6 @@ impl Vm<'_> {
             let d = match v {
                 Zval::Arr(a) => Delegate::Array { arr: a, pos: 0 },
                 Zval::Obj(o) if Self::is_generator(&o) => {
-                    if crate::object::ZObj::ptr_eq(&o, &g) {
-                        self.plain_error(
-                            "Impossible to yield from the Generator being currently run",
-                        );
-                        return;
-                    }
                     if Self::gen_state(&o) == GenState::Finished && Self::gen_retval(&o).is_none() {
                         self.plain_error("Generator passed to yield from was aborted without proper return and is unable to continue");
                         return;
@@ -1098,6 +1352,15 @@ impl Vm<'_> {
                 }
             };
             if let Delegate::Gen(inner) = &d {
+                // Reject indirect cycles before publishing either link. A
+                // suspended delegate can already lead to the running frame.
+                if ZObj::ptr_eq(inner, &g)
+                    || (Self::gen_state(inner) == GenState::Suspended
+                        && ZObj::ptr_eq(&Self::gen_innermost(inner), &g))
+                {
+                    self.plain_error("Impossible to yield from the Generator being currently run");
+                    return;
+                }
                 with_gen(inner, |gd| gd.parent = Some(g.downgrade()));
                 with_gen(&g, |gd| gd.child = Some(inner.downgrade()));
             }

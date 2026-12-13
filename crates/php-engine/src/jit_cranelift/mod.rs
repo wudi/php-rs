@@ -693,12 +693,12 @@ impl LowerEnv<'_> {
         let slow = b.create_block();
         b.ins().brif(ok, next_blk, &[], slow, &[]);
         b.switch_to_block(slow);
-        self.emit_fallback(
-            b,
-            ip,
-            can_change_ip(self.oa.ops[ip as usize].code),
-            next_blk,
-        );
+        // Sequential helpers have already executed the opcode. Status 1
+        // leaves the compiled frame and 2 resumes at the VM's updated IP.
+        // Replaying the instruction can repeat side effects after a throw.
+        let done = b.ins().icmp_imm_s(IntCC::Equal, rv, 1);
+        b.ins()
+            .brif(done, self.blk_ret_done, &[], self.blk_ret_deopt, &[]);
     }
 
     fn emit_branch_helper(&self, b: &mut FunctionBuilder<'_>, ip: u32, helper_off: usize) {
@@ -833,36 +833,15 @@ impl LowerEnv<'_> {
         branching: bool,
         next_blk: cranelift_codegen::ir::Block,
     ) {
-        self.sync_timeout(b);
-        let off = if branching {
-            std::mem::offset_of!(HelperTable, exec_op)
-        } else {
-            std::mem::offset_of!(HelperTable, exec_op_seq)
-        };
-        let fptr = self.load_helper(b, off);
-        let ip_val = b.ins().iconst(types::I32, ip as i64);
-        let call = b
-            .ins()
-            .call_indirect(self.sigs.exec_op, fptr, &[self.ctx_ptr, ip_val]);
-        let rv = b.inst_results(call)[0];
-        self.reload_timeout(b);
         if branching {
-            let neg1 = b.ins().iconst(types::I64, -1);
-            let is_done = b.ins().icmp(IntCC::Equal, rv, neg1);
-            let disp = b.create_block();
-            b.ins().brif(is_done, self.blk_ret_done, &[], disp, &[]);
-            b.switch_to_block(disp);
-            let next_ip = b.ins().ireduce(types::I32, rv);
-            b.ins().jump(self.blk_dispatch, &[next_ip.into()]);
+            self.emit_branch_helper(b, ip, std::mem::offset_of!(HelperTable, exec_op));
         } else {
-            let is_zero = b.ins().icmp_imm_s(IntCC::Equal, rv, 0);
-            let not_zero = b.create_block();
-            b.ins().brif(is_zero, next_blk, &[], not_zero, &[]);
-            b.switch_to_block(not_zero);
-            let neg1 = b.ins().iconst(types::I64, -1);
-            let is_done = b.ins().icmp(IntCC::Equal, rv, neg1);
-            b.ins()
-                .brif(is_done, self.blk_ret_done, &[], self.blk_ret_deopt, &[]);
+            self.emit_seq_helper(
+                b,
+                ip,
+                std::mem::offset_of!(HelperTable, exec_op_seq),
+                next_blk,
+            );
         }
     }
 

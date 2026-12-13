@@ -63,6 +63,11 @@ impl<T> OwnedVec<T> {
     }
 
     #[inline(always)]
+    pub(crate) fn push_with(&mut self, init: impl FnOnce() -> T) {
+        self.values.push_with(init);
+    }
+
+    #[inline(always)]
     pub(crate) fn push_retained(&mut self, value: T) {
         self.values.push(value);
     }
@@ -189,11 +194,6 @@ impl OwnedVec<crate::zval::Zval> {
     #[inline]
     pub(crate) fn resize_undef(&mut self, len: usize) {
         self.values.resize_undef(len, false);
-    }
-
-    #[inline]
-    pub(crate) fn resize_undef_exact(&mut self, len: usize) {
-        self.values.resize_undef(len, true);
     }
 }
 

@@ -68,8 +68,22 @@ impl ZStr {
     pub fn new_valid_utf8(v: Vec<u8>) -> ZStr {
         Self::with_flags(v, true, false)
     }
+    #[inline]
     pub fn from_slice(b: &[u8]) -> ZStr {
-        Self::from_buffer(ByteBuffer::from_slice(b))
+        Self::from_template(StringHandle::from_slice(b), b.is_empty(), false)
+    }
+    /// Empty, uniquely owned storage for a result with a known byte length.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(StringHandle::with_capacity(capacity))
+    }
+    /// zend_string_init_fast reuses the empty and single-byte strings.
+    #[inline]
+    pub(crate) fn from_slice_fast(bytes: &[u8]) -> Self {
+        match bytes {
+            [] => Self::interned_empty(),
+            [byte] => Self::one_byte(*byte),
+            _ => Self::from_slice(bytes),
+        }
     }
     pub(crate) fn try_from_slice(bytes: &[u8]) -> Option<Self> {
         if crate::mem::overflow_pending() || crate::mem::demand_string_bytes(bytes.len()) {
@@ -201,11 +215,20 @@ impl ZStr {
         let end = self.iter().position(|&c| c == 0).unwrap_or(self.len());
         String::from_utf8_lossy(&self[..end]).into_owned()
     }
+    pub(crate) fn ascii_uppercase(&self) -> ZStr {
+        if self.iter().any(u8::is_ascii_lowercase) {
+            let mut result = Self::from_slice(self);
+            result.0.make_ascii_uppercase_mut();
+            result
+        } else {
+            self.clone()
+        }
+    }
     pub fn to_ascii_lowercase(&self) -> ZStr {
         if self.iter().any(|c| c.is_ascii_uppercase()) {
-            let mut bytes = ByteBuffer::from_slice(self);
-            bytes.make_ascii_lowercase();
-            Self::from_buffer(bytes)
+            let mut result = Self::from_slice(self);
+            result.make_ascii_lowercase_mut();
+            result
         } else {
             self.clone()
         }
@@ -271,6 +294,9 @@ pub struct Reference {
     pub val: RefCell<Zval>,
     /// Typed properties this reference is bound to (`ZEND_REF_TYPE_SOURCES`).
     pub sources: RefCell<Vec<crate::class::PropInfoRef>>,
+    /// A declaration may belong to multiple object slots after a clone
+    /// or a second binding. Ordinary external aliases do not set this bit.
+    pub(crate) may_share_source: std::cell::Cell<bool>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: std::cell::Cell<u32>,
 }
@@ -326,6 +352,7 @@ impl ZRef {
         Self::from_rc(KernelRc::new(Reference {
             val: RefCell::new(v),
             sources: RefCell::new(Vec::new()),
+            may_share_source: std::cell::Cell::new(false),
             gc_idx: std::cell::Cell::new(0),
         }))
     }
@@ -355,6 +382,21 @@ impl ZRef {
     pub fn id(&self) -> usize {
         KernelRc::as_ptr(&self.0) as usize
     }
+    /// Install an existing reference in a typed property. Rebinding an
+    /// already recorded declaration can add another owner. Repeated reads
+    /// of a slot do not install it again and need no ownership check.
+    pub(crate) fn bind_property_source(&self, info: &crate::class::PropInfoRef) {
+        let mut sources = self.0.sources.borrow_mut();
+        if sources
+            .iter()
+            .any(|s| crate::class::PropInfoRef::ptr_eq(s, info))
+        {
+            self.0.may_share_source.set(true);
+        } else {
+            sources.push(info.clone());
+        }
+    }
+
     pub fn has_sources(&self) -> bool {
         !self.0.sources.borrow().is_empty()
     }
@@ -704,6 +746,23 @@ mod string_storage_tests {
         assert_eq!(crate::mem::usage_now(), charged);
         drop(second);
         assert_eq!(crate::mem::usage_now(), before);
+    }
+
+    #[test]
+    fn slice_copies_and_ascii_conversions_preserve_the_source() {
+        let source = ZStr::from_slice(b"A\0z\xff");
+        let lower = source.to_ascii_lowercase();
+        let upper = source.ascii_uppercase();
+        assert_eq!(source.as_bytes(), b"A\0z\xff");
+        assert_eq!(lower.as_bytes(), b"a\0z\xff");
+        assert_eq!(upper.as_bytes(), b"A\0Z\xff");
+        assert!(ZStr::ptr_eq(&lower, &lower.to_ascii_lowercase()));
+        assert!(ZStr::ptr_eq(&upper, &upper.ascii_uppercase()));
+        assert!(ZStr::from_slice(b"").is_valid_utf8());
+        assert!(!source.is_valid_utf8());
+        assert!(!source.is_interned());
+        assert!(ZStr::from_slice_fast(b"\xff").is_interned());
+        assert!(!ZStr::from_slice_fast(b"\xff").is_valid_utf8());
     }
 
     #[test]

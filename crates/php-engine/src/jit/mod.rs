@@ -861,6 +861,15 @@ struct SharedLoopCode {
     uses_string_owners: bool,
 }
 
+#[cfg(any(
+    all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+fn native_loops_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PHPRS_NATIVE_JIT").is_none_or(|v| v == "1"))
+}
+
 fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedLoopCode> {
     let code = safe_scalar::Loop::compile(oa, plan)?;
     let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
@@ -869,7 +878,7 @@ fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedL
         all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
         all(target_arch = "x86_64", target_os = "linux")
     ))]
-    if native_enabled()
+    if native_loops_enabled()
         && let Some(native) = code.compile_native(plan)
     {
         return Some(SharedLoopCode {

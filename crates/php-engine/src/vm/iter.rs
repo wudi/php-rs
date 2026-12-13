@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::Vm;
 use super::generator::GenState;
-use crate::array::{Key, ZArray};
+use crate::array::Key;
 use crate::object::{IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -48,6 +48,9 @@ pub struct EvForeachCursor(crate::builtins::ev::PropertyWalk);
 
 #[derive(Clone)]
 pub enum FeIter {
+    /// The fetch owns the cursor while callbacks can reenter the VM. Keep
+    /// its slot reserved without constructing a PHP array for each element.
+    Fetching,
     /// by-value over an array snapshot
     Arr { arr: ArrayHandle, pos: usize },
     /// by-reference over the array held in `r`
@@ -780,7 +783,7 @@ impl Vm<'_> {
         let _ = self.op_fe_fetch_fast(fi, op);
     }
 
-    /// Returns `true` when `FeFetchR` completed on a plain array without
+    /// Returns `true` when `FeFetchR` completed without
     /// running any destructor or error path (so callers can skip slow-event checks).
     #[inline]
     pub(crate) fn op_fe_fetch_fast(&mut self, fi: usize, op: &Op) -> bool {
@@ -798,89 +801,29 @@ impl Vm<'_> {
                 return true;
             }
         };
-        // Fast path: plain by-value array iteration without heap-allocating a dummy ArrayHandle.
-        if op.code == Opcode::FeFetchR
-            && let Some(cold) = self.frames[fi].cold.as_deref_mut()
-            && let FeIter::Arr { arr, pos: idx } = &mut cold.iters[pos].1
-        {
-            let key_unused = op.result.is_unused();
-            let item = arr.next_valid_entry(*idx, !key_unused).map(|(next, k, v)| {
-                *idx = next;
-                (k, v)
-            });
-            match item {
-                Some((k, v)) => {
-                    let mut pure = true;
-                    match op.op2 {
-                        Operand::Cv(i) => {
-                            let is_ref = matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
-                            if !is_ref {
-                                let old =
-                                    std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
-                                if !matches!(
-                                    old,
-                                    Zval::Undef
-                                        | Zval::Null
-                                        | Zval::Bool(_)
-                                        | Zval::Long(_)
-                                        | Zval::Double(_)
-                                        | Zval::Str(_)
-                                ) {
-                                    pure = false;
-                                }
-                                drop(old);
-                            } else {
-                                pure = false;
-                                let slot = super::location::Slot::frame(self, fi, i as usize);
-                                self.assign_to_slot(slot, v);
-                            }
-                        }
-                        Operand::Tmp(i) => {
-                            let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
-                            if !matches!(
-                                old,
-                                Zval::Undef
-                                    | Zval::Null
-                                    | Zval::Bool(_)
-                                    | Zval::Long(_)
-                                    | Zval::Double(_)
-                                    | Zval::Str(_)
-                            ) {
-                                pure = false;
-                            }
-                            drop(old);
-                        }
-                        _ => {}
-                    }
-                    if let Operand::Tmp(ki) = op.result {
-                        let old_k = std::mem::replace(&mut self.frames[fi].slots[ki as usize], k);
-                        if !matches!(
-                            old_k,
-                            Zval::Undef
-                                | Zval::Null
-                                | Zval::Bool(_)
-                                | Zval::Long(_)
-                                | Zval::Double(_)
-                                | Zval::Str(_)
-                        ) {
-                            pure = false;
-                        }
-                        drop(old_k);
-                    }
-                    return pure;
-                }
-                None => {
+        if op.code == Opcode::FeFetchR {
+            let want_key = !op.result.is_unused();
+            if let Some(cold) = self.frames[fi].cold.as_deref_mut()
+                && let FeIter::Arr { arr, pos: idx } = &mut cold.iters[pos].1
+            {
+                let Some((next, key, value)) = arr.next_valid_entry(*idx, want_key) else {
                     self.frames[fi].ip = op.jmp;
                     return true;
-                }
+                };
+                *idx = next;
+                return self.store_foreach_value(fi, op, key, value);
+            }
+            if let FeIter::Gen {
+                obj, first: false, ..
+            } = &self.frames[fi].iters()[pos].1
+                && let Some((key, value)) = self.gen_fetch_parked(obj, want_key)
+            {
+                return self.store_foreach_value(fi, op, key, value);
             }
         }
         let mut it = std::mem::replace(
             &mut self.frames[fi].cold_mut().iters[pos].1,
-            FeIter::Arr {
-                arr: ArrayHandle::new(ZArray::new()),
-                pos: 0,
-            },
+            FeIter::Fetching,
         );
         // FE_FETCH_RW re-reads the array/object held by FE_RESET_RW's result.
         // A body that replaced it with a scalar must warn once and end the loop;
@@ -927,29 +870,52 @@ impl Vm<'_> {
             }
             return false;
         };
-        // value
-        match op.op2 {
-            Operand::Cv(i) => {
-                if op.code == Opcode::FeFetchRw {
-                    let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
-                    drop(old);
-                } else {
-                    let slot = super::location::Slot::frame(self, fi, i as usize);
-                    self.assign_to_slot(slot, v);
-                }
-            }
-            Operand::Tmp(i) => self.frames[fi].slots[i as usize] = v,
-            _ => {}
-        }
-        if let Operand::Tmp(_) = op.result {
+        if op.code == Opcode::FeFetchR {
+            self.store_foreach_value(fi, op, k, v);
+        } else {
+            self.set(fi, op.op2, v);
             self.set(fi, op.result, k);
         }
         false
     }
 
+    /// FE_FETCH_R assigns a dereferenced value. A plain destination can
+    /// take ownership directly. A reference may require a type check and
+    /// must go through ordinary assignment before the key is stored.
+    #[inline]
+    fn store_foreach_value(&mut self, fi: usize, op: &Op, key: Zval, value: Zval) -> bool {
+        fn replace(slot: &mut Zval, value: Zval) -> bool {
+            let old = std::mem::replace(slot, value);
+            matches!(
+                old,
+                Zval::Undef
+                    | Zval::Null
+                    | Zval::Bool(_)
+                    | Zval::Long(_)
+                    | Zval::Double(_)
+                    | Zval::Str(_)
+            )
+        }
+        let mut pure = match op.op2 {
+            Operand::Cv(i) if matches!(self.frames[fi].slots[i as usize], Zval::Ref(_)) => {
+                let slot = super::location::Slot::frame(self, fi, i as usize);
+                self.assign_to_slot(slot, value);
+                false
+            }
+            Operand::Cv(i) => replace(&mut self.frames[fi].slots[i as usize], value.unref()),
+            Operand::Tmp(i) => replace(&mut self.frames[fi].slots[i as usize], value),
+            _ => false,
+        };
+        if let Operand::Tmp(i) = op.result {
+            pure &= replace(&mut self.frames[fi].slots[i as usize], key);
+        }
+        pure
+    }
+
     /// Advance an iterator: Some((key, value)) or None at the end.
     fn fe_next(&mut self, fi: usize, it: &mut FeIter, _no_key: bool) -> Option<(Zval, Zval)> {
         match it {
+            FeIter::Fetching => None,
             #[cfg(not(target_os = "wasi"))]
             FeIter::CData {
                 obj,

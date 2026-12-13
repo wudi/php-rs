@@ -76,6 +76,7 @@ mod ownership_tests {
         let weak = function.downgrade();
         let mut ops = OpArray {
             fn_cache: vec![RefCell::new(Some(function.clone()))],
+            dynamic_call_fallback: RefCell::new(vec![Some(function.clone())]),
             ..OpArray::default()
         };
         ops.fn_cache_dirty.set(true);
@@ -122,6 +123,7 @@ mod ownership_tests {
         drop(vm);
         assert!(weak.upgrade().is_none());
         assert!(ops.fn_cache[0].borrow().is_none());
+        assert!(ops.dynamic_call_fallback.borrow().is_empty());
         assert!(!ops.method_cache.is_dirty());
         assert_eq!(ops.class_constant_cache.get(1, 0), None);
         assert!(!ops.property_cache.is_dirty());

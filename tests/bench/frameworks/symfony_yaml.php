@@ -34,9 +34,10 @@ services:
             $regions: { us: 'us-east-1', eu: 'eu-west-1', ap: 'ap-northeast-1' }
 YAML;
 
+$iterations = max(1, (int)($argv[1] ?? 400));
 $t0 = hrtime(true);
 $acc = 0;
-for ($i = 0; $i < 400; $i++) {
+for ($i = 0; $i < $iterations; $i++) {
     $parsed = Yaml::parse($yaml);
     $dumped = Yaml::dump($parsed, 4);
     $acc += strlen($dumped) + count($parsed['services']);

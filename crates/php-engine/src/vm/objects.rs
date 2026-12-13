@@ -55,6 +55,36 @@ fn cacheable_property_object(o: &ZObj) -> bool {
         && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0
 }
 
+/// Read a literal property for a fused argument path. Only use declarations
+/// whose visibility is unambiguous without a lookup or a PHP callback.
+pub(super) fn query_argument_property<R>(
+    object: &ZObj,
+    scope: Option<ClassId>,
+    name: &ZStr,
+    query: impl FnOnce(&Zval) -> Option<R>,
+) -> Option<R> {
+    if !cacheable_property_object(object) {
+        return None;
+    }
+    let ce = object.ce();
+    let info = ce.props.get(name)?;
+    if info.flags & (acc::STATIC | acc::CHANGED) != 0 || info.has_hooks() {
+        return None;
+    }
+    if info.flags & acc::PUBLIC == 0
+        && scope != Some(info.ce)
+        && !(info.flags & acc::PROTECTED != 0 && scope == Some(ce.id))
+    {
+        return None;
+    }
+    let index = info.slot as usize;
+    if object.slot_flags.borrow().get(index).copied() != Some(0) {
+        return None;
+    }
+    let props = object.props.borrow();
+    query(props.get(index)?)
+}
+
 #[inline]
 pub(super) fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
     if mask == u32::MAX {
@@ -1538,12 +1568,17 @@ impl Vm<'_> {
                     let v = r.get();
                     let nv = self.coerce_prop_value_strict(&info, t, v, self.frame_strict(fi))?;
                     r.set(nv);
-                    r.0.sources.borrow_mut().push(info.clone());
+                    r.bind_property_source(&info);
                 }
                 if info.is_readonly() {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
                 let old = std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));
+                if let Zval::Ref(previous) = &old
+                    && !ZRef::ptr_eq(previous, &r)
+                {
+                    crate::object::release_property_source(previous, &info);
+                }
                 drop(old);
                 Some(r.get())
             }
@@ -1933,6 +1968,7 @@ impl Vm<'_> {
                         return Loc::Err;
                     }
                     if let Zval::Ref(r) = &v {
+                        r.0.may_share_source.set(true);
                         let i = info.slot as usize;
                         let old =
                             std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));
@@ -2647,12 +2683,8 @@ impl Vm<'_> {
                     return;
                 }
                 let old = std::mem::take(&mut o.props.borrow_mut()[i]);
-                // `zend_std_unset_property` drops this property's type source,
-                // so an outside reference is no longer type-checked
                 if let Zval::Ref(r) = &old {
-                    r.0.sources
-                        .borrow_mut()
-                        .retain(|s| !PropInfoRef::ptr_eq(s, &info));
+                    crate::object::release_property_source(r, &info);
                 }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
                 o.set_flag(crate::object::oflags::HAS_UNSET_PROP);

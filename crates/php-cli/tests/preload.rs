@@ -223,7 +223,12 @@ function preloaded_counter(): int {
 }
 
 function call_request_local_hook(): string {
-    return req_local_hook();
+    $result = req_local_hook();
+    // Exercise both cached names at the same dynamic call site.
+    foreach (['req_local_hook', 'req_other_hook', 'req_local_hook', 'req_other_hook'] as $hook) {
+        $result .= $hook();
+    }
+    return $result;
 }
 
 function hot_sum(int $n): int {
@@ -258,6 +263,10 @@ require_once __DIR__ . '/lib.php';
 
 function req_local_hook(): string {
     return 'HOOK_A';
+}
+
+function req_other_hook(): string {
+    return 'a';
 }
 
 // Check static isolation & parent-child shared static cell topology within request
@@ -310,6 +319,10 @@ function req_local_hook(): string {
     return 'HOOK_B';
 }
 
+function req_other_hook(): string {
+    return 'b';
+}
+
 $s0 = BaseCounter::$shared;
 BaseCounter::$shared += 2;
 $s1 = ChildCounter::$shared;
@@ -353,9 +366,8 @@ echo implode('|', [
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let expected_a =
-        "A|10,15,15,107|1,2,1,2|PRE:base:77|3|1.2.3|42|super-preload|60|red|Blue|ex_ok|HOOK_A|5050";
-    let expected_b = "B|10,12,100|1,1|PRE:base:77|4|HOOK_B|5050";
+    let expected_a = "A|10,15,15,107|1,2,1,2|PRE:base:77|3|1.2.3|42|super-preload|60|red|Blue|ex_ok|HOOK_AHOOK_AaHOOK_Aa|5050";
+    let expected_b = "B|10,12,100|1,1|PRE:base:77|4|HOOK_BHOOK_BbHOOK_Bb|5050";
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();

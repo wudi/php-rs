@@ -355,34 +355,62 @@ fn mark_adjacent_property_consumers(ops: &mut [Op]) {
     }
 }
 
+/// Bound per-site scanning and generated argument copies. The call opcode
+/// follows the last send. Stop before any operand that may require evaluation.
+pub(crate) fn adjacent_call_end(ops: &[Op], ip: usize) -> Option<usize> {
+    const MAX_POSITIONAL: usize = 8;
+    for (index, op) in ops[ip + 1..].iter().take(MAX_POSITIONAL + 1).enumerate() {
+        if op.code == Opcode::DoFcall {
+            return Some(ip + index + 1);
+        }
+        if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
+            || !matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
+            || op.op2 != Operand::Unused
+            || op.ext & crate::compile::expr::SEND_FROM_CALL != 0
+            || (op.ext & crate::compile::expr::SEND_ARGS) as usize != index + 1
+        {
+            break;
+        }
+    }
+    None
+}
+
 /// Keep the original instructions so the VM can resume at any send/call
 /// boundary, and JIT analysis sees the same call sequence.
 fn mark_adjacent_calls(ops: &mut [Op]) {
     for ip in 0..ops.len() {
-        if !matches!(
+        if matches!(
             ops[ip].code,
-            Opcode::InitFcallByName | Opcode::InitNsFcallByName | Opcode::InitMethodCall
+            Opcode::InitFcallByName
+                | Opcode::InitNsFcallByName
+                | Opcode::InitMethodCall
+                | Opcode::InitDynamicCall
         ) {
-            continue;
-        }
-        ops[ip].jmp = 0;
-        for (index, op) in ops[ip + 1..].iter().take(4).enumerate() {
-            if op.code == Opcode::DoFcall {
-                ops[ip].jmp = index as u32 + 1;
-                break;
-            }
-            if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
-                || !matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-                || op.op2 != Operand::Unused
-                || op.ext & crate::compile::expr::SEND_FROM_CALL != 0
-            {
-                break;
-            }
+            ops[ip].jmp = adjacent_call_end(ops, ip).map_or(0, |end| (end - ip) as u32);
         }
     }
 }
 
 impl Op {
+    /// Numeric operations that write one scalar slot. A used compound
+    /// assignment also needs a result copy and takes the normal path.
+    #[inline]
+    pub(crate) fn numeric_target(&self) -> Option<(Opcode, u32)> {
+        use Opcode::*;
+        match (self.code, self.result) {
+            (AssignOp, Operand::Unused) if let Operand::Cv(dst) = self.op1 => {
+                let code = [Add, Sub, Mul]
+                    .into_iter()
+                    .find(|&c| c as u32 == self.ext)?;
+                Some((code, dst))
+            }
+            (Add | Sub | Mul | IsSmaller | IsSmallerOrEqual, Operand::Tmp(dst)) => {
+                Some((self.code, dst))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_branch_predicate(&self) -> bool {
         matches!(
             self.code,
@@ -875,6 +903,9 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
     pub fn_cache: Vec<std::cell::RefCell<Option<FuncRef>>>,
+    /// Second global target per dynamic site. Allocate only when a site
+    /// resolves a different user function in the same request.
+    pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<FuncRef>>>,
     /// Lazily allocated per-op cache for `Opcode::Instanceof` literal class targets.
     pub instanceof_cache: std::cell::RefCell<Vec<Option<Rc<crate::class::ClassEntry>>>>,
     /// Execution counter and compiled native entry pointer for FPM ARM64 FastJit.
@@ -1363,6 +1394,8 @@ pub(crate) struct OpArrayMetadata {
 
 struct SharedOpArray {
     payload: OpArray,
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    dynamic_leaf: std::cell::OnceCell<bool>,
     constant_return: Option<std::num::NonZeroU32>,
     leaf_plan: LeafPlan,
     _allocation: FixedHeader<OP_ARRAY_REQUEST>,
@@ -1440,6 +1473,8 @@ impl OpArrayRef {
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedOpArray {
             payload,
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            dynamic_leaf: std::cell::OnceCell::new(),
             constant_return,
             leaf_plan,
             _allocation: allocation,
@@ -1450,6 +1485,30 @@ impl OpArrayRef {
     pub(crate) fn constant_return(&self) -> Option<&Zval> {
         let index = self.0.constant_return?.get() as usize - 1;
         self.literals.get(index)
+    }
+
+    /// A dynamic call without a VM frame cannot expose its dynamic flag or
+    /// commit a side effect before an arithmetic or type guard falls back.
+    /// Cache only the instruction classification, independent of the request.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    pub(crate) fn is_dynamic_leaf(&self) -> bool {
+        *self.0.dynamic_leaf.get_or_init(|| {
+            self.ops.iter().all(|op| {
+                matches!(
+                    op.code,
+                    Opcode::Recv
+                        | Opcode::RecvInit
+                        | Opcode::Nop
+                        | Opcode::Assign
+                        | Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Mul
+                        | Opcode::VerifyReturnType
+                        | Opcode::Return
+                )
+            })
+        })
     }
 
     #[inline(always)]
@@ -1516,6 +1575,7 @@ impl OpArray {
         self.class_constant_cache.clear_if_dirty();
         self.property_cache.clear_if_dirty();
         if self.fn_cache_dirty.replace(false) {
+            self.dynamic_call_fallback.take();
             for slot in &self.fn_cache {
                 let old = slot.borrow_mut().take();
                 drop(old);
@@ -1597,6 +1657,46 @@ pub fn dump(oa: &OpArray, name: &str, out: &mut String) {
                     &format!("{}::{}", c.name.to_string_lossy(), m.name.to_string_lossy()),
                     out,
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_span_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_positional_calls_are_marked() {
+        let op = |code| Op::new(code, Operand::Unused, Operand::Unused, Operand::Unused, 1);
+        for count in 0..=9 {
+            let mut ops = vec![op(Opcode::InitFcallByName)];
+            for i in 0..count {
+                let mut send = op(Opcode::SendVarEx);
+                send.op1 = Operand::Cv(i);
+                send.ext = i + 1;
+                ops.push(send);
+            }
+            ops.push(op(Opcode::DoFcall));
+            for code in [
+                Opcode::InitFcallByName,
+                Opcode::InitMethodCall,
+                Opcode::InitDynamicCall,
+            ] {
+                ops[0].code = code;
+                mark_adjacent_calls(&mut ops);
+                assert_eq!(ops[0].jmp, if count <= 8 { count + 1 } else { 0 });
+            }
+            if count > 0 {
+                let last = count as usize;
+                ops[last].op2 = Operand::Const(0);
+                mark_adjacent_calls(&mut ops);
+                assert_eq!(ops[0].jmp, 0);
+                ops[last].op2 = Operand::Unused;
+                ops[last].ext |= crate::compile::expr::SEND_FROM_CALL;
+                assert_eq!(adjacent_call_end(&ops, 0), None);
+                ops[last].ext = count + 1;
+                assert_eq!(adjacent_call_end(&ops, 0), None);
             }
         }
     }

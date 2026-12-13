@@ -23,9 +23,10 @@ $paths = [
     '/health',
 ];
 
+$iterations = max(1, (int)($argv[1] ?? 400));
 $t0 = hrtime(true);
 $hash_acc = 0;
-for ($i = 0; $i < 400; $i++) {
+for ($i = 0; $i < $iterations; $i++) {
     $p = $paths[$i % 5];
     $req = Request::create($p . '?page=' . ($i % 10), 'GET');
     $ctx = (new RequestContext())->fromRequest($req);

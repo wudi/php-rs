@@ -260,6 +260,11 @@ impl ZArray {
         Self::from_body(ArrayBody::from_list(values))
     }
 
+    /// Write fixed-size results directly into their final packed buckets.
+    pub(crate) fn from_exact_values(values: impl ExactSizeIterator<Item = Zval>) -> Self {
+        Self::from_body(ArrayBody::from_values(values))
+    }
+
     pub(crate) fn filled_packed(start: usize, count: usize, value: Zval) -> Self {
         Self::from_body(ArrayBody::from_packed_values(
             start,
@@ -529,9 +534,9 @@ impl ZArray {
         mut project: impl FnMut(&Key, &Zval) -> R,
     ) -> ArraySnapshot<R> {
         let mut out = ArraySnapshot::default();
-        self.body
-            .borrow()
-            .for_each_entry(|key, value| out.push(project(key, value)));
+        let body = self.body.borrow();
+        out.reserve(body.len());
+        body.for_each_entry(|key, value| out.push(project(key, value)));
         out
     }
 

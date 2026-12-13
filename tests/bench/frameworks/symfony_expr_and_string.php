@@ -6,9 +6,10 @@ use Symfony\Component\String\ByteString;
 use Symfony\Component\String\UnicodeString;
 
 $expr = new ExpressionLanguage();
+$iterations = max(1, (int)($argv[1] ?? 400));
 $t0 = hrtime(true);
 $acc = 0;
-for ($i = 0; $i < 400; $i++) {
+for ($i = 0; $i < $iterations; $i++) {
     $ok = $expr->evaluate('user.age >= 18 and (user.tier == "gold" or order.total > 100)', [
         'user' => (object)['age' => 15 + ($i % 15), 'tier' => ($i % 2 === 0) ? 'gold' : 'silver'],
         'order' => (object)['total' => 50 + ($i % 120)],

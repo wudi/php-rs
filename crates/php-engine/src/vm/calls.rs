@@ -10,14 +10,75 @@ use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
 use crate::args::ArgumentValues;
 use crate::array::{ArraySnapshot, Key, ZArray};
+use crate::builtins::string::{explode_value, substr_value};
 use crate::class::ClassEntry;
 use crate::compile::expr::{
     SEND_ARGS, SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_THIS, SEND_USER, SEND_VAL_EX,
 };
-use crate::func::{Func, FuncBody, FuncRef, acc};
+use crate::func::{FastBuiltin, Func, FuncBody, FuncRef, acc};
 use crate::object::ZObj;
 use crate::opcode::{METHOD_NAME_LOWERCASE, Op, Opcode, Operand, fetch_class};
 use crate::zval::{ZRef, ZStr, Zval};
+
+/// A validated user call whose adjacent SENDs can fill the callee's
+/// parameter slots directly. No pending Call owns these operands.
+struct FusedCallee {
+    func: FuncRef,
+    oa: super::OpArrayRef,
+    scope: Option<Rc<ClassEntry>>,
+    called_scope: Option<Rc<ClassEntry>>,
+    this: Option<ZObj>,
+    closure: Option<ZObj>,
+}
+
+/// `adjacent_call_end` has proved the send kinds, positions and absence
+/// of argument expressions. Only the resolved signature and live locals
+/// can still require ordinary SEND processing.
+#[inline]
+fn plain_arguments(frame: &Frame, func: &FuncRef, sends: &[Op]) -> bool {
+    func.accepts_positional_values(sends.len())
+        && sends.iter().all(|send| match send.op1 {
+            Operand::Cv(i) => !matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)),
+            Operand::Const(_) => true,
+            _ => false,
+        })
+}
+
+/// A frame is fresh and each destination is visited exactly once. Discard
+/// only the initial Undef, never a previously installed PHP value.
+#[inline]
+fn positional_slots(
+    caller: &Frame,
+    sends: &[Op],
+    count: usize,
+) -> crate::value_buffer::ValueBuffer {
+    let mut slots = crate::value_buffer::ValueBuffer::undef(count);
+    let literals = &caller.oa.as_ref().unwrap().literals;
+    for (dst, send) in slots[..sends.len()].iter_mut().zip(sends) {
+        let value = match send.op1 {
+            Operand::Cv(i) => &caller.slots[i as usize],
+            Operand::Const(i) => &literals[i as usize],
+            _ => unreachable!(),
+        };
+        debug_assert!(dst.is_undef());
+        std::mem::forget(std::mem::replace(dst, value.clone()));
+    }
+    slots
+}
+
+impl Call {
+    #[inline(always)]
+    fn push_positional(&mut self, pool: &mut crate::value_buffer::SlotPool, value: Zval) {
+        if self.args.capacity() == 0
+            && let FuncBody::User(oa) = &self.func.body
+            && oa.auto_globals.is_empty()
+            && !self.func.is_variadic()
+        {
+            self.args = pool.acquire(oa.num_slots as usize);
+        }
+        self.args.push(value);
+    }
+}
 
 /// Maximum frame depth before "Maximum call stack size" (approximation of
 /// zend.max_allowed_stack_size).
@@ -148,34 +209,6 @@ fn fast_substr_compare(
         }
     };
     Some(Zval::Long(v))
-}
-
-fn fast_substr(s: &ZStr, off: i64, len: Option<i64>) -> Zval {
-    let bytes = s.as_bytes();
-    let slen = bytes.len() as i64;
-    let start = if off < 0 { (slen + off).max(0) } else { off };
-    if start >= slen {
-        return Zval::Str(ZStr::interned_empty());
-    }
-    let start_u = start as usize;
-    let end_u = match len {
-        None => bytes.len(),
-        Some(l) if l < 0 => {
-            let e = slen + l;
-            if e <= start {
-                return Zval::Str(ZStr::interned_empty());
-            }
-            e as usize
-        }
-        Some(l) => start.saturating_add(l).min(slen) as usize,
-    };
-    let slice = &bytes[start_u..end_u];
-    match slice {
-        [] => Zval::Str(ZStr::interned_empty()),
-        [b] => Zval::Str(ZStr::one_byte(*b)),
-        _ if start_u == 0 && end_u == bytes.len() => Zval::Str(s.clone()),
-        _ => Zval::Str(ZStr::from_slice(slice)),
-    }
 }
 
 #[inline]
@@ -415,7 +448,56 @@ impl Vm<'_> {
         self.frames[fi].calls.push(call);
     }
 
+    /// A successful global user-function lookup is stable for the request.
+    /// Check the current string on every hit. The cache owns no PHP string
+    /// and is cleared with the other per-op function resolutions.
+    #[inline]
+    fn cached_dynamic_function(frame: &Frame, ip: usize, name: &ZStr) -> Option<FuncRef> {
+        let oa = frame.oa.as_ref()?;
+        let cache = oa.fn_cache[ip].borrow();
+        let func = cache.as_ref()?;
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        if func.name.as_bytes() == name || func.name.eq_ignore_ascii_case(name) {
+            return Some(func.clone());
+        }
+        let fallback = oa.dynamic_call_fallback.borrow();
+        let other = fallback.get(ip)?.as_ref()?;
+        other.name.eq_ignore_ascii_case(name).then(|| other.clone())
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[inline]
+    pub(crate) fn cached_dynamic_leaf(&self, fi: usize, ip: usize, name: &ZStr) -> Option<FuncRef> {
+        #[cfg(feature = "jit")]
+        if self.jit_profile_calls {
+            return None;
+        }
+        let func = Self::cached_dynamic_function(&self.frames[fi], ip, name)?;
+        let oa = func.op_array()?;
+        if oa.fast_abi_code.get() <= 1
+            || !oa.is_dynamic_leaf()
+            || self.frames.len() >= MAX_FRAMES
+            || crate::builtins::pcntl::interrupt_requested()
+            || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
+        {
+            return None;
+        }
+        Some(func)
+    }
+
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
+        let frame = &self.frames[fi];
+        let ip = frame.ip as usize - 1;
+        if let Operand::Cv(i) = op.op2
+            && let Zval::Str(name) = &frame.slots[i as usize]
+            && self.exception.is_none()
+            && let Some(func) = Self::cached_dynamic_function(frame, ip, name)
+        {
+            let mut call = Call::new(func);
+            call.dynamic = true;
+            self.push_call(fi, call);
+            return;
+        }
         let v = self.rd(fi, op.op2);
         // ZEND_INIT_DYNAMIC_CALL checks EG(exception) right after resolving an
         // undefined CV: a throwing __get/error handler wins over "not callable"
@@ -423,6 +505,23 @@ impl Vm<'_> {
             return;
         }
         if let Some(mut call) = self.callable_to_call(fi, &v, true) {
+            if matches!(op.op2, Operand::Cv(_))
+                && matches!(&v, Zval::Str(_))
+                && call.func.scope.is_none()
+                && matches!(call.func.body, FuncBody::User(_))
+                && call.magic_name.is_none()
+                && call.called_scope.is_none()
+                && let Some(oa) = &self.frames[fi].oa
+            {
+                if let Some(previous) = oa.fn_cache[ip].replace(Some(call.func.clone())) {
+                    let mut fallback = oa.dynamic_call_fallback.borrow_mut();
+                    if fallback.is_empty() {
+                        fallback.resize(oa.ops.len(), None);
+                    }
+                    fallback[ip] = Some(previous);
+                }
+                oa.fn_cache_dirty.set(true);
+            }
             // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
             self.push_call(fi, call);
@@ -1115,6 +1214,10 @@ impl Vm<'_> {
         if callee_oa.constant_return().is_some() {
             return false;
         }
+        #[cfg(feature = "jit")]
+        if self.jit_enabled && self.jit_profile_calls {
+            return false;
+        }
         // Zero-frame execution for compile-time classified trivial leaf methods.
         let recv_is_safe_tmp = match op.op1 {
             Operand::Tmp(_) => {
@@ -1470,28 +1573,8 @@ impl Vm<'_> {
         if self.jit_enabled && callee_oa.has_integer_loops {
             return false;
         }
-        // Pre-validate all Send* ops before mutating caller or allocating frame.
-        for send in &cursor.ops[cursor.ip + 1..end] {
-            if !matches!(
-                send.code,
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-            ) || send.op2 != Operand::Unused
-            {
-                return false;
-            }
-            let argno = (send.ext & SEND_ARGS) as usize;
-            if argno == 0 || func.arg_by_ref(argno - 1) {
-                return false;
-            }
-            match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    if matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                        return false;
-                    }
-                }
-                Operand::Const(_) => {}
-                _ => return false,
-            }
+        if !plain_arguments(frame, func, &cursor.ops[cursor.ip + 1..end]) {
+            return false;
         }
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
@@ -1504,25 +1587,8 @@ impl Vm<'_> {
         let scope = func
             .scope
             .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce_rc)));
-        let num_slots = callee_oa.num_slots as usize;
-        let call_op = &cursor.ops[end];
-        let unused = call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        let call_line = call_op.line;
-
-        let mut f = self.take_recycled_frame(
-            func,
-            callee_oa,
-            num_slots,
-            scope,
-            Some(ce_rc),
-            nargs as u32,
-            call_op.result,
-            call_line,
-            if unused { fflags::RESULT_UNUSED } else { 0 },
-        );
-
         let caller = &mut self.frames[fi];
-        f.this = Some(match op.op1 {
+        let this = Some(match op.op1 {
             Operand::Unused => caller.this.as_ref().unwrap().clone(),
             Operand::Cv(i) => match &caller.slots[i as usize] {
                 Zval::Obj(o) => o.clone(),
@@ -1536,21 +1602,19 @@ impl Vm<'_> {
             }
             _ => unreachable!(),
         });
-        let literals = &caller.oa.as_ref().unwrap().literals;
-        for (idx, s_ip) in (cursor.ip + 1..end).enumerate() {
-            let send = &cursor.ops[s_ip];
-            f.slots[idx] = match send.op1 {
-                Operand::Cv(i) => caller.slots[i as usize].clone(),
-                Operand::Tmp(i) => std::mem::replace(&mut caller.slots[i as usize], Zval::Undef),
-                Operand::Const(i) => literals[i as usize].clone(),
-                _ => unreachable!(),
-            };
-        }
-        caller.ip = end as u32 + 1;
-        cursor.op = call_op;
-        cursor.ip = end;
-        cursor.timeout_countdown -= len;
-        self.frames.push(f);
+        self.push_fused_frame(
+            fi,
+            cursor,
+            end,
+            FusedCallee {
+                func,
+                oa: callee_oa,
+                scope,
+                called_scope: Some(ce_rc),
+                this,
+                closure: None,
+            },
+        );
         true
     }
 
@@ -1586,26 +1650,9 @@ impl Vm<'_> {
         if self.jit_enabled && callee_oa.has_integer_loops {
             return false;
         }
-        // Scan up to 4 positional Send* ops followed immediately by DoFcall.
-        let mut end = 0usize;
-        let max_k = 5usize.min(cursor.ops.len().saturating_sub(cursor.ip + 1));
-        for k in 1..=max_k {
-            let next_op = &cursor.ops[cursor.ip + k];
-            if next_op.code == Opcode::DoFcall {
-                end = cursor.ip + k;
-                break;
-            }
-            if !matches!(
-                next_op.code,
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-            ) || next_op.op2 != Operand::Unused
-            {
-                return false;
-            }
-        }
-        if end == 0 {
+        let Some(end) = crate::opcode::adjacent_call_end(cursor.ops, cursor.ip) else {
             return false;
-        }
+        };
         let len = (end - cursor.ip) as u32;
         if cursor.timeout_countdown <= len {
             return false;
@@ -1633,20 +1680,8 @@ impl Vm<'_> {
             return false;
         }
         let frame = &self.frames[fi];
-        for send in &cursor.ops[cursor.ip + 1..end] {
-            let argno = (send.ext & SEND_ARGS) as usize;
-            if argno == 0 || func.arg_by_ref(argno - 1) {
-                return false;
-            }
-            match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    if matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                        return false;
-                    }
-                }
-                Operand::Const(_) => {}
-                _ => return false,
-            }
+        if !plain_arguments(frame, func, &cursor.ops[cursor.ip + 1..end]) {
+            return false;
         }
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
@@ -1658,40 +1693,19 @@ impl Vm<'_> {
         let scope = func
             .scope
             .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce_rc)));
-        let num_slots = callee_oa.num_slots as usize;
-        let call_op = &cursor.ops[end];
-        let unused = call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        let call_line = call_op.line;
-
-        let mut f = self.take_recycled_frame(
-            func,
-            callee_oa,
-            num_slots,
-            scope,
-            Some(ce_rc),
-            nargs as u32,
-            call_op.result,
-            call_line,
-            if unused { fflags::RESULT_UNUSED } else { 0 },
+        self.push_fused_frame(
+            fi,
+            cursor,
+            end,
+            FusedCallee {
+                func,
+                oa: callee_oa,
+                scope,
+                called_scope: Some(ce_rc),
+                this: None,
+                closure: None,
+            },
         );
-
-        let caller = &mut self.frames[fi];
-        let literals = &caller.oa.as_ref().unwrap().literals;
-        for (idx, s_ip) in (cursor.ip + 1..end).enumerate() {
-            let send = &cursor.ops[s_ip];
-            f.slots[idx] = match send.op1 {
-                Operand::Cv(i) => caller.slots[i as usize].clone(),
-                Operand::Tmp(i) => std::mem::replace(&mut caller.slots[i as usize], Zval::Undef),
-                Operand::Const(i) => literals[i as usize].clone(),
-                _ => unreachable!(),
-            };
-        }
-
-        caller.ip = end as u32 + 1;
-        cursor.op = call_op;
-        cursor.ip = end;
-        cursor.timeout_countdown -= len;
-        self.frames.push(f);
         true
     }
 
@@ -1713,64 +1727,49 @@ impl Vm<'_> {
         }
         let op = cursor.op;
         let frame = &self.frames[fi];
-        let obj_ref = match op.op2 {
-            Operand::Cv(i) | Operand::Tmp(i) => match &frame.slots[i as usize] {
-                Zval::Obj(o) => o,
-                _ => return false,
-            },
-            _ => return false,
-        };
-        let (func, callee_oa, scope, this, called_scope) = {
-            let extra = obj_ref.extra.borrow();
-            let crate::object::Extra::Closure(c) = &*extra else {
-                return false;
-            };
-            if c.magic_name.is_some()
-                || c.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-                || c.func.is_variadic()
-            {
-                return false;
-            }
-            let FuncBody::User(oa) = &c.func.body else {
-                return false;
-            };
-            if !oa.auto_globals.is_empty() {
-                return false;
-            }
-            #[cfg(feature = "jit")]
-            if self.jit_enabled && oa.has_integer_loops {
-                return false;
-            }
-            (
-                c.func.clone(),
-                oa.clone(),
-                c.scope.clone(),
-                c.this.clone(),
-                c.called_scope.clone(),
-            )
-        };
-        // Scan up to 4 positional Send* ops followed immediately by DoFcall.
-        let mut end = 0usize;
-        let max_k = 5usize.min(cursor.ops.len().saturating_sub(cursor.ip + 1));
-        for k in 1..=max_k {
-            let next_op = &cursor.ops[cursor.ip + k];
-            if next_op.code == Opcode::DoFcall {
-                end = cursor.ip + k;
-                break;
-            }
-            if !matches!(
-                next_op.code,
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-            ) || next_op.op2 != Operand::Unused
-            {
-                return false;
-            }
-        }
-        if end == 0 {
+        let len = op.jmp;
+        if len == 0 || cursor.timeout_countdown <= len {
             return false;
         }
-        let len = (end - cursor.ip) as u32;
-        if cursor.timeout_countdown <= len {
+        let end = cursor.ip + len as usize;
+        let (Operand::Cv(i) | Operand::Tmp(i)) = op.op2 else {
+            return false;
+        };
+        let (func, scope, this, called_scope) = match &frame.slots[i as usize] {
+            Zval::Str(name) if matches!(op.op2, Operand::Cv(_)) => {
+                let Some(func) = Self::cached_dynamic_function(frame, cursor.ip, name) else {
+                    return false;
+                };
+                (func, None, None, None)
+            }
+            Zval::Obj(obj) => {
+                let extra = obj.extra.borrow();
+                let crate::object::Extra::Closure(c) = &*extra else {
+                    return false;
+                };
+                if c.magic_name.is_some() {
+                    return false;
+                }
+                (
+                    c.func.clone(),
+                    c.scope.clone(),
+                    c.this.clone(),
+                    c.called_scope.clone(),
+                )
+            }
+            _ => return false,
+        };
+        let FuncBody::User(callee_oa) = &func.body else {
+            return false;
+        };
+        if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || func.is_variadic()
+            || !callee_oa.auto_globals.is_empty()
+        {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        if self.jit_enabled && (self.jit_profile_calls || callee_oa.has_integer_loops) {
             return false;
         }
         let nargs = (len - 1) as usize;
@@ -1780,76 +1779,40 @@ impl Vm<'_> {
         if callee_oa.constant_return().is_some() {
             return false;
         }
-        for send in &cursor.ops[cursor.ip + 1..end] {
-            let argno = (send.ext & SEND_ARGS) as usize;
-            if argno == 0 || func.arg_by_ref(argno - 1) {
-                return false;
-            }
-            match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    if matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                        return false;
-                    }
-                }
-                Operand::Const(_) => {}
-                _ => return false,
-            }
+        if !plain_arguments(frame, &func, &cursor.ops[cursor.ip + 1..end]) {
+            return false;
         }
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
         }
 
-        let num_slots = callee_oa.num_slots as usize;
-        let call_op = &cursor.ops[end];
-        let unused = call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-        let call_line = call_op.line;
-        let final_called_scope = called_scope.or_else(|| scope.clone());
-
-        let mut f = self.take_recycled_frame(
-            func,
-            callee_oa,
-            num_slots,
-            scope,
-            final_called_scope,
-            nargs as u32,
-            call_op.result,
-            call_line,
-            fflags::DYNAMIC | if unused { fflags::RESULT_UNUSED } else { 0 },
-        );
-        f.this = this;
-
+        let callee_oa = callee_oa.clone();
+        let called_scope = called_scope.or_else(|| scope.clone());
         let caller = &mut self.frames[fi];
-        let closure_obj = match op.op2 {
-            Operand::Cv(i) => match &caller.slots[i as usize] {
-                Zval::Obj(o) => o.clone(),
-                _ => unreachable!(),
-            },
-            Operand::Tmp(i) => {
-                match std::mem::replace(&mut caller.slots[i as usize], Zval::Undef) {
-                    Zval::Obj(o) => o,
-                    _ => unreachable!(),
-                }
+        let closure = match &caller.slots[i as usize] {
+            Zval::Str(_) => None,
+            Zval::Obj(o) if matches!(op.op2, Operand::Cv(_)) => Some(o.clone()),
+            Zval::Obj(_) => {
+                let Zval::Obj(o) = std::mem::take(&mut caller.slots[i as usize]) else {
+                    unreachable!()
+                };
+                Some(o)
             }
             _ => unreachable!(),
         };
-        f.closure = Some(closure_obj);
-
-        let literals = &caller.oa.as_ref().unwrap().literals;
-        for (idx, s_ip) in (cursor.ip + 1..end).enumerate() {
-            let send = &cursor.ops[s_ip];
-            f.slots[idx] = match send.op1 {
-                Operand::Cv(i) => caller.slots[i as usize].clone(),
-                Operand::Tmp(i) => std::mem::replace(&mut caller.slots[i as usize], Zval::Undef),
-                Operand::Const(i) => literals[i as usize].clone(),
-                _ => unreachable!(),
-            };
-        }
-
-        caller.ip = end as u32 + 1;
-        cursor.op = call_op;
-        cursor.ip = end;
-        cursor.timeout_countdown -= len;
-        self.frames.push(f);
+        self.push_fused_frame(
+            fi,
+            cursor,
+            end,
+            FusedCallee {
+                func,
+                oa: callee_oa,
+                scope,
+                called_scope,
+                this,
+                closure,
+            },
+        );
         true
     }
 
@@ -1888,7 +1851,7 @@ impl Vm<'_> {
         // avoids `make_ref`, `Call`, `Frame`, and `Arguments` allocation completely.
         if matches!(func.body, FuncBody::Builtin(_))
             && (3..=5).contains(&nargs)
-            && func.name.as_bytes() == b"preg_match"
+            && func.fast_builtin() == Some(FastBuiltin::PregMatch)
             && self.sandbox.is_none()
             && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
             && self.bundled_function_semantics(&func)
@@ -2003,38 +1966,18 @@ impl Vm<'_> {
                             _ => self.set(fi, call_op.result, ret_val),
                         }
                     }
+                    // The outer call may still be collecting arguments. Both
+                    // dispatchers must resume after this call's final SENDs.
                     self.frames[fi].ip = end as u32 + 1;
+                    cursor.op = call_op;
+                    cursor.ip = end;
                     cursor.timeout_countdown -= len;
-                    cursor.fast_pure = true;
                     return true;
                 }
             }
         }
         let frame = &self.frames[fi];
-        // Pre-validate all Send* ops before mutating caller.
-        for send in &cursor.ops[cursor.ip + 1..end] {
-            if !matches!(
-                send.code,
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-            ) || send.op2 != Operand::Unused
-            {
-                return false;
-            }
-            let argno = (send.ext & SEND_ARGS) as usize;
-            if argno == 0 || func.arg_by_ref(argno - 1) {
-                return false;
-            }
-            match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    if matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                        return false;
-                    }
-                }
-                Operand::Const(_) => {}
-                _ => return false,
-            }
-        }
-
+        let sends = &cursor.ops[cursor.ip + 1..end];
         let call_op = &cursor.ops[end];
         let unused = call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
 
@@ -2043,82 +1986,63 @@ impl Vm<'_> {
                 if !callee_oa.auto_globals.is_empty()
                     || func.is_variadic()
                     || nargs > func.num_params()
+                    || !plain_arguments(frame, &func, sends)
                     || callee_oa.constant_return().is_some()
                 {
                     return false;
                 }
                 #[cfg(feature = "jit")]
-                if self.jit_enabled && callee_oa.has_integer_loops {
+                if self.jit_enabled && (self.jit_profile_calls || callee_oa.has_integer_loops) {
                     return false;
                 }
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
                     return false;
                 }
                 let callee_oa = callee_oa.clone();
-                let num_slots = callee_oa.num_slots as usize;
                 let scope = func.scope.map(crate::class::class_by_id);
                 let called_scope = scope.clone();
-                let mut f = self.take_recycled_frame(
-                    func,
-                    callee_oa,
-                    num_slots,
-                    scope,
-                    called_scope,
-                    nargs as u32,
-                    call_op.result,
-                    call_op.line,
-                    if unused { fflags::RESULT_UNUSED } else { 0 },
+                self.push_fused_frame(
+                    fi,
+                    cursor,
+                    end,
+                    FusedCallee {
+                        func,
+                        oa: callee_oa,
+                        scope,
+                        called_scope,
+                        this: None,
+                        closure: None,
+                    },
                 );
-                let caller = &mut self.frames[fi];
-                let literals = &caller.oa.as_ref().unwrap().literals;
-                for (idx, s_ip) in (cursor.ip + 1..end).enumerate() {
-                    let send = &cursor.ops[s_ip];
-                    f.slots[idx] = match send.op1 {
-                        Operand::Cv(i) => caller.slots[i as usize].clone(),
-                        Operand::Tmp(i) => {
-                            std::mem::replace(&mut caller.slots[i as usize], Zval::Undef)
-                        }
-                        Operand::Const(i) => literals[i as usize].clone(),
-                        _ => unreachable!(),
-                    };
-                }
-                caller.ip = end as u32 + 1;
-                cursor.op = call_op;
-                cursor.ip = end;
-                cursor.timeout_countdown -= len;
-                self.frames.push(f);
                 true
             }
             FuncBody::Builtin(_) => {
+                let Some(builtin) = func.fast_builtin() else {
+                    return false;
+                };
                 if nargs > 5
                     || self.sandbox.is_some()
+                    || !func.accepts_positional_values(nargs)
                     || !self.bundled_function_semantics(&func)
                     || (self.timer.armed() && self.timer.expired())
                 {
                     return false;
                 }
-                let caller = &self.frames[fi];
-                let literals = &caller.oa.as_ref().unwrap().literals;
+                let literals = &frame.oa.as_ref().unwrap().literals;
                 let mut arg_refs: [&Zval; 5] = [&Zval::Undef; 5];
-                for (idx, s_ip) in (cursor.ip + 1..end).enumerate() {
-                    let send = &cursor.ops[s_ip];
-                    arg_refs[idx] = match send.op1 {
-                        Operand::Cv(i) | Operand::Tmp(i) => &caller.slots[i as usize],
+                for (dst, send) in arg_refs.iter_mut().zip(sends) {
+                    *dst = match send.op1 {
+                        Operand::Cv(i) => match &frame.slots[i as usize] {
+                            Zval::Undef | Zval::Ref(_) => return false,
+                            value => value,
+                        },
                         Operand::Const(i) => &literals[i as usize],
-                        _ => unreachable!(),
+                        _ => return false,
                     };
                 }
-                let Some(val) =
-                    self.eval_fast_fused_builtin(func.name.as_bytes(), &arg_refs[..nargs])
-                else {
+                let Some(val) = self.eval_fast_fused_builtin(builtin, &arg_refs[..nargs]) else {
                     return false;
                 };
-                // Consume any Operand::Tmp arguments just like normal Send* ops.
-                for send in &cursor.ops[cursor.ip + 1..end] {
-                    if let Operand::Tmp(i) = send.op1 {
-                        self.frames[fi].slots[i as usize] = Zval::Undef;
-                    }
-                }
                 self.frames[fi].ip = end as u32 + 1;
                 cursor.op = call_op;
                 cursor.ip = end;
@@ -2133,14 +2057,17 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
-    pub(crate) fn eval_fast_fused_builtin(&self, name: &[u8], args: &[&Zval]) -> Option<Zval> {
-        let first = *name.first()?;
-        match (name.len(), first, name, args) {
-            (10, b'p', b"preg_match", [Zval::Str(pat), Zval::Str(subj)]) => {
+    pub(crate) fn eval_fast_fused_builtin(
+        &self,
+        builtin: FastBuiltin,
+        args: &[&Zval],
+    ) -> Option<Zval> {
+        match (builtin, args) {
+            (FastBuiltin::PregMatch, [Zval::Str(pat), Zval::Str(subj)]) => {
                 crate::builtins::pcre::fast_preg_match_2(self, pat, subj.as_bytes())
             }
-            (6, b's', b"strlen", [Zval::Str(s)]) => Some(Zval::Long(s.len() as i64)),
-            (12, b's', b"str_contains", [Zval::Str(h), Zval::Str(n)]) => {
+            (FastBuiltin::Strlen, [Zval::Str(s)]) => Some(Zval::Long(s.len() as i64)),
+            (FastBuiltin::StrContains, [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
                 let found = match nb {
                     [] => true,
@@ -2149,13 +2076,13 @@ impl Vm<'_> {
                 };
                 Some(Zval::Bool(found))
             }
-            (15, b's', b"str_starts_with", [Zval::Str(h), Zval::Str(n)]) => {
+            (FastBuiltin::StrStartsWith, [Zval::Str(h), Zval::Str(n)]) => {
                 Some(Zval::Bool(h.as_bytes().starts_with(n.as_bytes())))
             }
-            (13, b's', b"str_ends_with", [Zval::Str(h), Zval::Str(n)]) => {
+            (FastBuiltin::StrEndsWith, [Zval::Str(h), Zval::Str(n)]) => {
                 Some(Zval::Bool(h.as_bytes().ends_with(n.as_bytes())))
             }
-            (6, b's', b"strpos", [Zval::Str(h), Zval::Str(n)]) => {
+            (FastBuiltin::Strpos, [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
                 match nb {
                     [] => Some(Zval::Long(0)),
@@ -2169,7 +2096,7 @@ impl Vm<'_> {
                     },
                 }
             }
-            (6, b's', b"strpos", [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
+            (FastBuiltin::Strpos, [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
                 let hb = h.as_bytes();
                 let start = if *off < 0 {
                     hb.len().checked_add_signed(*off as isize)?
@@ -2193,10 +2120,10 @@ impl Vm<'_> {
                     },
                 }
             }
-            (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask)]) => Some(Zval::Long(
+            (FastBuiltin::Strspn, [Zval::Str(s), Zval::Str(mask)]) => Some(Zval::Long(
                 fast_strspn_bytes(s.as_bytes(), mask.as_bytes()) as i64,
             )),
-            (6, b's', b"strspn", [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
+            (FastBuiltin::Strspn, [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
                 let sb = s.as_bytes();
                 let start = if *off < 0 {
                     sb.len().saturating_add_signed(*off as isize)
@@ -2207,10 +2134,10 @@ impl Vm<'_> {
                     fast_strspn_bytes(&sb[start..], mask.as_bytes()) as i64
                 ))
             }
-            (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask)]) => Some(Zval::Long(
+            (FastBuiltin::Strcspn, [Zval::Str(s), Zval::Str(mask)]) => Some(Zval::Long(
                 fast_strcspn_bytes(s.as_bytes(), mask.as_bytes()) as i64,
             )),
-            (7, b's', b"strcspn", [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
+            (FastBuiltin::Strcspn, [Zval::Str(s), Zval::Str(mask), Zval::Long(off)]) => {
                 let sb = s.as_bytes();
                 let start = if *off < 0 {
                     sb.len().saturating_add_signed(*off as isize)
@@ -2222,9 +2149,7 @@ impl Vm<'_> {
                 ))
             }
             (
-                6,
-                b's',
-                b"strspn",
+                FastBuiltin::Strspn,
                 [
                     Zval::Str(s),
                     Zval::Str(mask),
@@ -2248,9 +2173,7 @@ impl Vm<'_> {
                 ))
             }
             (
-                7,
-                b's',
-                b"strcspn",
+                FastBuiltin::Strcspn,
                 [
                     Zval::Str(s),
                     Zval::Str(mask),
@@ -2273,19 +2196,15 @@ impl Vm<'_> {
                     fast_strcspn_bytes(&sb[start..end], mask.as_bytes()) as i64,
                 ))
             }
-            (14, b's', b"substr_compare", [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
+            (FastBuiltin::SubstrCompare, [Zval::Str(h), Zval::Str(n), Zval::Long(off)]) => {
                 fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, None, false)
             }
             (
-                14,
-                b's',
-                b"substr_compare",
+                FastBuiltin::SubstrCompare,
                 [Zval::Str(h), Zval::Str(n), Zval::Long(off), Zval::Long(len)],
             ) => fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, Some(*len), false),
             (
-                14,
-                b's',
-                b"substr_compare",
+                FastBuiltin::SubstrCompare,
                 [
                     Zval::Str(h),
                     Zval::Str(n),
@@ -2295,9 +2214,7 @@ impl Vm<'_> {
                 ],
             ) => fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, None, *ci),
             (
-                14,
-                b's',
-                b"substr_compare",
+                FastBuiltin::SubstrCompare,
                 [
                     Zval::Str(h),
                     Zval::Str(n),
@@ -2306,10 +2223,10 @@ impl Vm<'_> {
                     Zval::Bool(ci),
                 ],
             ) => fast_substr_compare(h.as_bytes(), n.as_bytes(), *off, Some(*len), *ci),
-            (3, b'o', b"ord", [Zval::Str(s)]) if s.len() == 1 => {
+            (FastBuiltin::Ord, [Zval::Str(s)]) if s.len() == 1 => {
                 Some(Zval::Long(s.as_bytes()[0] as i64))
             }
-            (7, b's', b"strrpos", [Zval::Str(h), Zval::Str(n)]) => {
+            (FastBuiltin::Strrpos, [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
                 let hb = h.as_bytes();
                 match nb {
@@ -2324,32 +2241,21 @@ impl Vm<'_> {
                     },
                 }
             }
-            (6, b's', b"substr", [Zval::Str(s), Zval::Long(off)]) => {
-                Some(fast_substr(s, *off, None))
+            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off)]) => {
+                Some(substr_value(s, *off, None))
             }
-            (6, b's', b"substr", [Zval::Str(s), Zval::Long(off), Zval::Null]) => {
-                Some(fast_substr(s, *off, None))
+            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off), Zval::Null]) => {
+                Some(substr_value(s, *off, None))
             }
-            (6, b's', b"substr", [Zval::Str(s), Zval::Long(off), Zval::Long(len)]) => {
-                Some(fast_substr(s, *off, Some(*len)))
+            (FastBuiltin::Substr, [Zval::Str(s), Zval::Long(off), Zval::Long(len)]) => {
+                Some(substr_value(s, *off, Some(*len)))
             }
-            (10, b's', b"strtolower", [Zval::Str(s)]) => {
-                let b = s.as_bytes();
-                if !b.iter().any(u8::is_ascii_uppercase) {
-                    Some(Zval::Str(s.clone()))
-                } else {
-                    Some(Zval::Str(ZStr::from(b.to_ascii_lowercase())))
-                }
+            (FastBuiltin::Strtolower, [Zval::Str(s)]) => Some(Zval::Str(s.to_ascii_lowercase())),
+            (FastBuiltin::Strtoupper, [Zval::Str(s)]) => Some(Zval::Str(s.ascii_uppercase())),
+            (FastBuiltin::HtmlSpecialChars, args) => {
+                crate::builtins::html::fast_specialchars(self, args)
             }
-            (10, b's', b"strtoupper", [Zval::Str(s)]) => {
-                let b = s.as_bytes();
-                if !b.iter().any(u8::is_ascii_lowercase) {
-                    Some(Zval::Str(s.clone()))
-                } else {
-                    Some(Zval::Str(ZStr::from(b.to_ascii_uppercase())))
-                }
-            }
-            (4, b't', b"trim", [Zval::Str(s)]) => {
+            (FastBuiltin::Trim, [Zval::Str(s)]) => {
                 let b = s.as_bytes();
                 let start = b
                     .iter()
@@ -2365,7 +2271,7 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[start..end])))
                 }
             }
-            (5, b'l', b"ltrim", [Zval::Str(s)]) => {
+            (FastBuiltin::Ltrim, [Zval::Str(s)]) => {
                 let b = s.as_bytes();
                 let start = b
                     .iter()
@@ -2377,7 +2283,7 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[start..])))
                 }
             }
-            (5, b'r', b"rtrim", [Zval::Str(s)]) => {
+            (FastBuiltin::Rtrim, [Zval::Str(s)]) => {
                 let b = s.as_bytes();
                 let end = b
                     .iter()
@@ -2389,21 +2295,21 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[..end])))
                 }
             }
-            (5, b'c', b"count", [Zval::Arr(a)]) | (6, b's', b"sizeof", [Zval::Arr(a)]) => {
+            (FastBuiltin::Count, [Zval::Arr(a)]) | (FastBuiltin::Sizeof, [Zval::Arr(a)]) => {
                 Some(Zval::Long(a.len() as i64))
             }
-            (16, b'a', b"array_key_exists", [Zval::Long(i), Zval::Arr(a)])
-            | (10, b'k', b"key_exists", [Zval::Long(i), Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayKeyExists, [Zval::Long(i), Zval::Arr(a)])
+            | (FastBuiltin::KeyExists, [Zval::Long(i), Zval::Arr(a)]) => {
                 Some(Zval::Bool(a.contains_key(&Key::Int(*i))))
             }
-            (16, b'a', b"array_key_exists", [Zval::Str(s), Zval::Arr(a)])
-            | (10, b'k', b"key_exists", [Zval::Str(s), Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayKeyExists, [Zval::Str(s), Zval::Arr(a)])
+            | (FastBuiltin::KeyExists, [Zval::Str(s), Zval::Arr(a)]) => {
                 Some(Zval::Bool(a.contains_key(&Key::from_zstr(s))))
             }
-            (12, b'a', b"array_values", [Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayValues, [Zval::Arr(a)]) => {
                 Some(crate::builtins::array::array_values_from(a.clone()))
             }
-            (10, b'a', b"array_keys", [Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayKeys, [Zval::Arr(a)]) => {
                 let mut out = ZArray::with_capacity(a.len());
                 a.for_each_entry(|k, _| match k {
                     Key::Int(i) => {
@@ -2415,7 +2321,7 @@ impl Vm<'_> {
                 });
                 Some(Zval::arr(out))
             }
-            (11, b'a', b"array_merge", [Zval::Arr(a), Zval::Arr(b)])
+            (FastBuiltin::ArrayMerge, [Zval::Arr(a), Zval::Arr(b)])
                 if !a.is_empty() && !b.is_empty() =>
             {
                 let mut out = ZArray::with_capacity(a.len() + b.len());
@@ -2433,7 +2339,7 @@ impl Vm<'_> {
                 });
                 Some(Zval::arr(out))
             }
-            (15, b'a', b"array_key_first", [Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayKeyFirst, [Zval::Arr(a)]) => {
                 let mut first = Zval::Null;
                 let _ = a.try_for_each_entry(|k, _| {
                     first = match k {
@@ -2444,14 +2350,14 @@ impl Vm<'_> {
                 });
                 Some(first)
             }
-            (14, b'a', b"array_key_last", [Zval::Arr(a)]) => match a.iter().next_back() {
+            (FastBuiltin::ArrayKeyLast, [Zval::Arr(a)]) => match a.iter().next_back() {
                 Some((k, _)) => match &*k {
                     Key::Int(i) => Some(Zval::Long(*i)),
                     Key::Str(s) => Some(Zval::Str(s.clone())),
                 },
                 None => Some(Zval::Null),
             },
-            (8, b'i', b"in_array", [needle, Zval::Arr(a), Zval::Bool(true)]) => {
+            (FastBuiltin::InArray, [needle, Zval::Arr(a), Zval::Bool(true)]) => {
                 let found = match needle {
                     Zval::Str(ns) => a
                         .try_for_each_entry(|_, v| {
@@ -2494,27 +2400,16 @@ impl Vm<'_> {
                 };
                 Some(Zval::Bool(found))
             }
-            (7, b'e', b"explode", [Zval::Str(sep), Zval::Str(s)]) if !sep.is_empty() => {
-                let sb = sep.as_bytes();
-                let hb = s.as_bytes();
-                let mut out = ZArray::new();
-                if sb.len() == 1 {
-                    let delim = sb[0];
-                    for part in hb.split(|&b| b == delim) {
-                        out.push(Zval::Str(ZStr::from_slice(part)));
-                    }
-                } else {
-                    let mut start = 0;
-                    while let Some(pos) = hb[start..].windows(sb.len()).position(|w| w == sb) {
-                        out.push(Zval::Str(ZStr::from_slice(&hb[start..start + pos])));
-                        start += pos + sb.len();
-                    }
-                    out.push(Zval::Str(ZStr::from_slice(&hb[start..])));
-                }
-                Some(Zval::arr(out))
+            (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s)]) if !sep.is_empty() => {
+                Some(explode_value(sep, s, i64::MAX))
             }
-            (7, b'i', b"implode", [Zval::Str(glue), Zval::Arr(a)])
-            | (4, b'j', b"join", [Zval::Str(glue), Zval::Arr(a)]) => {
+            (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s), Zval::Long(limit)])
+                if !sep.is_empty() =>
+            {
+                Some(explode_value(sep, s, *limit))
+            }
+            (FastBuiltin::Implode, [Zval::Str(glue), Zval::Arr(a)])
+            | (FastBuiltin::Join, [Zval::Str(glue), Zval::Arr(a)]) => {
                 if a.is_empty() {
                     return Some(Zval::Str(ZStr::empty()));
                 }
@@ -2546,9 +2441,7 @@ impl Vm<'_> {
                 Some(Zval::Str(ZStr::from(out)))
             }
             (
-                11,
-                b's',
-                b"str_replace",
+                FastBuiltin::StrReplace,
                 [Zval::Str(search), Zval::Str(replace), Zval::Str(subject)],
             ) if subject.len() <= 65536 && replace.len() <= 65536 => {
                 let sb = search.as_bytes();
@@ -2588,7 +2481,7 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from(out)))
                 }
             }
-            (15, b'f', b"function_exists", [Zval::Str(s)]) => {
+            (FastBuiltin::FunctionExists, [Zval::Str(s)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let lc = raw.to_ascii_lowercase();
                 Some(Zval::Bool(
@@ -2596,12 +2489,12 @@ impl Vm<'_> {
                         || self.builtin_fns.contains_key(lc.as_slice()),
                 ))
             }
-            (11, b'i', b"is_callable", [Zval::Obj(o)]) if o.ce().magic.invoke.is_some() => {
+            (FastBuiltin::IsCallable, [Zval::Obj(o)]) if o.ce().magic.invoke.is_some() => {
                 Some(Zval::Bool(true))
             }
-            (9, b'g', b"get_class", [Zval::Obj(o)]) => Some(Zval::Str(o.ce().name.clone())),
-            (12, b'c', b"class_exists", [Zval::Str(s)])
-            | (12, b'c', b"class_exists", [Zval::Str(s), Zval::Bool(_)]) => {
+            (FastBuiltin::GetClass, [Zval::Obj(o)]) => Some(Zval::Str(o.ce().name.clone())),
+            (FastBuiltin::ClassExists, [Zval::Str(s)])
+            | (FastBuiltin::ClassExists, [Zval::Str(s), Zval::Bool(_)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let lc = raw.to_ascii_lowercase();
                 self.classes.get(lc.as_slice()).map(|ce| {
@@ -2611,21 +2504,21 @@ impl Vm<'_> {
                     )
                 })
             }
-            (16, b'i', b"interface_exists", [Zval::Str(s)])
-            | (16, b'i', b"interface_exists", [Zval::Str(s), Zval::Bool(_)]) => {
+            (FastBuiltin::InterfaceExists, [Zval::Str(s)])
+            | (FastBuiltin::InterfaceExists, [Zval::Str(s), Zval::Bool(_)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let lc = raw.to_ascii_lowercase();
                 self.classes
                     .get(lc.as_slice())
                     .map(|ce| Zval::Bool(ce.flags & crate::class::cflags::INTERFACE != 0))
             }
-            (13, b'm', b"method_exists", [Zval::Obj(o), Zval::Str(m)])
+            (FastBuiltin::MethodExists, [Zval::Obj(o), Zval::Str(m)])
                 if !o.ce().has_internal_handlers && o.ce().lcname.as_bytes() != b"closure" =>
             {
                 let lc = m.as_bytes().to_ascii_lowercase();
                 Some(Zval::Bool(o.ce().methods.contains_key(lc.as_slice())))
             }
-            (13, b'm', b"method_exists", [Zval::Str(c), Zval::Str(m)]) => {
+            (FastBuiltin::MethodExists, [Zval::Str(c), Zval::Str(m)]) => {
                 let raw = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
                 let clc = raw.to_ascii_lowercase();
                 if clc.as_slice() == b"closure" {
@@ -2642,47 +2535,15 @@ impl Vm<'_> {
                     None
                 }
             }
-            (12, b'r', b"rawurlencode", [Zval::Str(s)]) => {
+            (FastBuiltin::Rawurlencode, [Zval::Str(s)]) => {
                 let enc = crate::builtins::string::url_encode(s.as_bytes(), true);
                 Some(Zval::Str(ZStr::from_slice(&enc)))
             }
-            (9, b'u', b"urlencode", [Zval::Str(s)]) => {
+            (FastBuiltin::Urlencode, [Zval::Str(s)]) => {
                 let enc = crate::builtins::string::url_encode(s.as_bytes(), false);
                 Some(Zval::Str(ZStr::from_slice(&enc)))
             }
-            (7, b'e', b"explode", [Zval::Str(sep), Zval::Str(s), Zval::Long(limit)])
-                if !sep.is_empty() && *limit > 0 =>
-            {
-                let sb = sep.as_bytes();
-                let hb = s.as_bytes();
-                let lim = *limit as usize;
-                let mut out = ZArray::new();
-                let mut start = 0usize;
-                let mut count = 1usize;
-                if sb.len() == 1 {
-                    let b = sb[0];
-                    while count < lim {
-                        let Some(rel) = hb[start..].iter().position(|&c| c == b) else {
-                            break;
-                        };
-                        out.push(Zval::Str(ZStr::from_slice(&hb[start..start + rel])));
-                        start += rel + 1;
-                        count += 1;
-                    }
-                } else {
-                    while count < lim {
-                        let Some(rel) = hb[start..].windows(sb.len()).position(|w| w == sb) else {
-                            break;
-                        };
-                        out.push(Zval::Str(ZStr::from_slice(&hb[start..start + rel])));
-                        start += rel + sb.len();
-                        count += 1;
-                    }
-                }
-                out.push(Zval::Str(ZStr::from_slice(&hb[start..])));
-                Some(Zval::arr(out))
-            }
-            (12, b'a', b"array_search", [needle, Zval::Arr(a), Zval::Bool(true)])
+            (FastBuiltin::ArraySearch, [needle, Zval::Arr(a), Zval::Bool(true)])
                 if matches!(
                     needle,
                     Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Str(_) | Zval::Obj(_)
@@ -2709,14 +2570,14 @@ impl Vm<'_> {
                 }
                 Some(res)
             }
-            (11, b'a', b"array_first", [Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayFirst, [Zval::Arr(a)]) => {
                 Some(a.first().map(|(_, v)| v.deref()).unwrap_or(Zval::Null))
             }
-            (10, b'a', b"array_last", [Zval::Arr(a)]) => {
+            (FastBuiltin::ArrayLast, [Zval::Arr(a)]) => {
                 Some(a.last().map(|(_, v)| v.deref()).unwrap_or(Zval::Null))
             }
-            (4, b'i', b"is_a", [Zval::Obj(o), Zval::Str(c)])
-            | (4, b'i', b"is_a", [Zval::Obj(o), Zval::Str(c), Zval::Bool(_)]) => {
+            (FastBuiltin::IsA, [Zval::Obj(o), Zval::Str(c)])
+            | (FastBuiltin::IsA, [Zval::Obj(o), Zval::Str(c), Zval::Bool(_)]) => {
                 let raw = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
                 let lc = raw.to_ascii_lowercase();
                 let ok = self
@@ -2725,7 +2586,7 @@ impl Vm<'_> {
                     .is_some_and(|target| o.ce().instance_of(target));
                 Some(Zval::Bool(ok))
             }
-            (4, b'i', b"is_a", [Zval::Str(obj_c), Zval::Str(c), Zval::Bool(true)]) => {
+            (FastBuiltin::IsA, [Zval::Str(obj_c), Zval::Str(c), Zval::Bool(true)]) => {
                 let raw_o = obj_c
                     .as_bytes()
                     .strip_prefix(b"\\")
@@ -2740,8 +2601,8 @@ impl Vm<'_> {
                     .is_some_and(|target| ce.instance_of(target));
                 Some(Zval::Bool(ok))
             }
-            (14, b'i', b"is_subclass_of", [Zval::Obj(o), Zval::Str(c)])
-            | (14, b'i', b"is_subclass_of", [Zval::Obj(o), Zval::Str(c), Zval::Bool(_)]) => {
+            (FastBuiltin::IsSubclassOf, [Zval::Obj(o), Zval::Str(c)])
+            | (FastBuiltin::IsSubclassOf, [Zval::Obj(o), Zval::Str(c), Zval::Bool(_)]) => {
                 let raw = c.as_bytes().strip_prefix(b"\\").unwrap_or(c.as_bytes());
                 let lc = raw.to_ascii_lowercase();
                 let ok = self
@@ -2750,7 +2611,7 @@ impl Vm<'_> {
                     .is_some_and(|target| o.ce().id != target.id && o.ce().instance_of(target));
                 Some(Zval::Bool(ok))
             }
-            (14, b'i', b"is_subclass_of", [Zval::Str(obj_c), Zval::Str(c), Zval::Bool(true)]) => {
+            (FastBuiltin::IsSubclassOf, [Zval::Str(obj_c), Zval::Str(c), Zval::Bool(true)]) => {
                 let raw_o = obj_c
                     .as_bytes()
                     .strip_prefix(b"\\")
@@ -2765,7 +2626,7 @@ impl Vm<'_> {
                     .is_some_and(|target| ce.id != target.id && ce.instance_of(target));
                 Some(Zval::Bool(ok))
             }
-            (4, b't', b"trim", [Zval::Str(s), Zval::Str(chars)]) => {
+            (FastBuiltin::Trim, [Zval::Str(s), Zval::Str(chars)]) => {
                 let cb = chars.as_bytes();
                 if cb.contains(&b'.') {
                     return None; // range syntax like "a..z"
@@ -2782,7 +2643,7 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[start..end])))
                 }
             }
-            (5, b'l', b"ltrim", [Zval::Str(s), Zval::Str(chars)]) => {
+            (FastBuiltin::Ltrim, [Zval::Str(s), Zval::Str(chars)]) => {
                 let cb = chars.as_bytes();
                 if cb.contains(&b'.') {
                     return None;
@@ -2795,7 +2656,7 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[start..])))
                 }
             }
-            (5, b'r', b"rtrim", [Zval::Str(s), Zval::Str(chars)]) => {
+            (FastBuiltin::Rtrim, [Zval::Str(s), Zval::Str(chars)]) => {
                 let cb = chars.as_bytes();
                 if cb.contains(&b'.') {
                     return None;
@@ -2808,7 +2669,7 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[..end])))
                 }
             }
-            (5, b's', b"strtr", [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
+            (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
                 let fb = from.as_bytes();
                 let tb = to.as_bytes();
                 let n = fb.len().min(tb.len());
@@ -2850,32 +2711,24 @@ impl Vm<'_> {
                 let out: Vec<u8> = sb.iter().map(|&b| map[b as usize]).collect();
                 Some(Zval::Str(ZStr::from(out)))
             }
-            (13, b'm', b"mb_strtolower", [Zval::Str(s)]) => {
-                let b = s.as_bytes();
-                if !b.is_ascii() {
-                    return None;
-                }
-                if !b.iter().any(u8::is_ascii_uppercase) {
-                    Some(Zval::Str(s.clone()))
-                } else {
-                    Some(Zval::Str(ZStr::from(b.to_ascii_lowercase())))
-                }
+            (FastBuiltin::MbStrtolower | FastBuiltin::MbStrtoupper, [Zval::Str(s)]) => {
+                crate::builtins::mbstring::fast_case(
+                    self,
+                    s,
+                    None,
+                    builtin == FastBuiltin::MbStrtoupper,
+                )
             }
-            (13, b'm', b"mb_strtolower", [Zval::Str(s), Zval::Str(enc)])
-                if enc.as_bytes().eq_ignore_ascii_case(b"utf-8")
-                    || enc.as_bytes().eq_ignore_ascii_case(b"utf8") =>
-            {
-                let b = s.as_bytes();
-                if !b.is_ascii() {
-                    return None;
-                }
-                if !b.iter().any(u8::is_ascii_uppercase) {
-                    Some(Zval::Str(s.clone()))
-                } else {
-                    Some(Zval::Str(ZStr::from(b.to_ascii_lowercase())))
-                }
-            }
-            (9, b'a', b"array_pad", [Zval::Arr(a), Zval::Long(size), val]) => {
+            (
+                FastBuiltin::MbStrtolower | FastBuiltin::MbStrtoupper,
+                [Zval::Str(s), Zval::Str(enc)],
+            ) => crate::builtins::mbstring::fast_case(
+                self,
+                s,
+                Some(enc),
+                builtin == FastBuiltin::MbStrtoupper,
+            ),
+            (FastBuiltin::ArrayPad, [Zval::Arr(a), Zval::Long(size), val]) => {
                 let len = a.len();
                 let target = size.unsigned_abs() as usize;
                 if target <= len {
@@ -2909,118 +2762,65 @@ impl Vm<'_> {
                 }
                 Some(Zval::arr(out))
             }
-            (9, b'i', b"is_scalar", [v]) => Some(Zval::Bool(matches!(
+            (FastBuiltin::IsScalar, [v]) => Some(Zval::Bool(matches!(
                 v,
                 Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
             ))),
-            (10, b'i', b"is_numeric", [v]) => match v {
+            (FastBuiltin::IsNumeric, [v]) => match v {
                 Zval::Long(_) | Zval::Double(_) => Some(Zval::Bool(true)),
                 Zval::Null | Zval::Bool(_) | Zval::Arr(_) | Zval::Obj(_) => Some(Zval::Bool(false)),
                 _ => None,
             },
-            (9, b'i', b"is_string", [v]) => Some(Zval::Bool(matches!(v, Zval::Str(_)))),
-            (8, b'i', b"is_array", [v]) => Some(Zval::Bool(matches!(v, Zval::Arr(_)))),
-            (7, b'i', b"is_null", [v]) => Some(Zval::Bool(matches!(v, Zval::Null))),
-            (6, b'i', b"is_int", [v])
-            | (10, b'i', b"is_integer", [v])
-            | (7, b'i', b"is_long", [v]) => Some(Zval::Bool(matches!(v, Zval::Long(_)))),
-            (7, b'i', b"is_bool", [v]) => Some(Zval::Bool(matches!(v, Zval::Bool(_)))),
-            (9, b'i', b"is_object", [v]) => Some(Zval::Bool(matches!(v, Zval::Obj(_)))),
-            (8, b'i', b"is_float", [v]) | (9, b'i', b"is_double", [v]) => {
+            (FastBuiltin::IsString, [v]) => Some(Zval::Bool(matches!(v, Zval::Str(_)))),
+            (FastBuiltin::IsArray, [v]) => Some(Zval::Bool(matches!(v, Zval::Arr(_)))),
+            (FastBuiltin::IsNull, [v]) => Some(Zval::Bool(matches!(v, Zval::Null))),
+            (FastBuiltin::IsInt, [v])
+            | (FastBuiltin::IsInteger, [v])
+            | (FastBuiltin::IsLong, [v]) => Some(Zval::Bool(matches!(v, Zval::Long(_)))),
+            (FastBuiltin::IsBool, [v]) => Some(Zval::Bool(matches!(v, Zval::Bool(_)))),
+            (FastBuiltin::IsObject, [v]) => Some(Zval::Bool(matches!(v, Zval::Obj(_)))),
+            (FastBuiltin::IsFloat, [v]) | (FastBuiltin::IsDouble, [v]) => {
                 Some(Zval::Bool(matches!(v, Zval::Double(_))))
             }
             _ => None,
         }
     }
 
-    #[inline(always)]
-    fn slot_pool_bucket(num_slots: usize) -> Option<(usize, usize)> {
-        if num_slots <= 8 {
-            Some((0, 8))
-        } else if num_slots <= 16 {
-            Some((1, 16))
-        } else if num_slots <= 32 {
-            Some((2, 32))
-        } else if num_slots <= 64 {
-            Some((3, 64))
-        } else if num_slots <= 128 {
-            Some((4, 128))
-        } else if num_slots <= 512 {
-            Some((5, 512))
-        } else {
-            None
-        }
-    }
-
-    #[inline(always)]
-    fn acquire_pooled_empty_buffer(&mut self, min_cap: usize) -> crate::value_buffer::ValueBuffer {
-        if let Some((bucket, cap)) = Self::slot_pool_bucket(min_cap) {
-            if let Some(mut s) = self.slot_pool[bucket].pop() {
-                s.clear_keep_capacity();
-                return s;
-            }
-            return crate::value_buffer::ValueBuffer::with_capacity(cap);
-        }
-        crate::value_buffer::ValueBuffer::with_capacity(min_cap)
-    }
-
-    #[inline(always)]
-    pub(super) fn recycle_buffer_used(
+    /// All fallback checks precede this point. Fill the final slot buffer
+    /// before reserving the frame so no borrow of the caller spans growth.
+    fn push_fused_frame(
         &mut self,
-        mut buf: crate::value_buffer::ValueBuffer,
-        used: usize,
+        fi: usize,
+        cursor: &mut super::execute::DispatchCursor<'_>,
+        end: usize,
+        callee: FusedCallee,
     ) {
-        let cap = buf.capacity();
-        let bucket = match cap {
-            8..=15 => Some((0, 8)),
-            16..=31 => Some((1, 16)),
-            32..=63 => Some((2, 32)),
-            64..=127 => Some((3, 64)),
-            128..=255 => Some((4, 128)),
-            256..=512 => Some((5, 512)),
-            _ => None,
-        };
-        if let Some((b, bcap)) = bucket
-            && self.slot_pool[b].len() < 64
-        {
-            buf.reset_undef_in_place(used);
-            if buf.len() < bcap {
-                buf.resize_undef(bcap);
+        let dynamic = cursor.op.code == Opcode::InitDynamicCall;
+        let sends = &cursor.ops[cursor.ip + 1..end];
+        let call = &cursor.ops[end];
+        let slots = positional_slots(&self.frames[fi], sends, callee.oa.num_slots as usize);
+        self.frames[fi].ip = end as u32 + 1;
+        cursor.timeout_countdown -= (end - cursor.ip) as u32;
+        cursor.op = call;
+        cursor.ip = end;
+
+        self.frames.push_with(|| {
+            let mut f =
+                Frame::with_slots_and_scope(callee.func, Some(callee.oa), slots, callee.scope);
+            f.called_scope = callee.called_scope;
+            f.this = callee.this;
+            f.num_args = sends.len() as u32;
+            f.ret_op = call.result;
+            f.call_line = call.line;
+            if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                f.flags |= fflags::RESULT_UNUSED;
             }
-            self.slot_pool[b].push(buf);
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn acquire_pooled_slots(
-        &mut self,
-        num_slots: usize,
-    ) -> crate::value_buffer::ValueBuffer {
-        crate::value_buffer::ValueBuffer::undef(num_slots)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn take_recycled_frame(
-        &mut self,
-        func: FuncRef,
-        oa: super::OpArrayRef,
-        num_slots: usize,
-        scope: Option<Rc<ClassEntry>>,
-        called_scope: Option<Rc<ClassEntry>>,
-        num_args: u32,
-        ret_op: Operand,
-        call_line: u32,
-        flags: u32,
-    ) -> Frame {
-        let slots = self.acquire_pooled_slots(num_slots);
-        let mut f = Frame::with_slots_and_scope(func, Some(oa), slots, scope);
-        f.called_scope = called_scope;
-        f.num_args = num_args;
-        f.ret_op = ret_op;
-        f.call_line = call_line;
-        f.flags = flags;
-        f
+            if dynamic {
+                f.flags |= fflags::DYNAMIC;
+            }
+            f.closure = callee.closure;
+            f
+        });
     }
 
     #[inline]
@@ -3052,6 +2852,10 @@ impl Vm<'_> {
 
     #[inline]
     pub(crate) fn try_fast_do_fcall_user(&mut self, fi: usize, op: &Op) -> bool {
+        #[cfg(feature = "jit")]
+        if self.jit_enabled && self.jit_profile_calls {
+            return false;
+        }
         if self.delayed_oom.is_some()
             || self.exception.is_some()
             || self.exc_handler_call
@@ -3097,21 +2901,10 @@ impl Vm<'_> {
             .scope
             .map(|sid| self.resolve_scope_ce(fi, sid, called_scope.as_ref()));
         let mut extra_args = None;
-        let slots = if n == 0 {
-            self.acquire_pooled_slots(num_slots)
-        } else if n <= nparams {
-            if call.args.capacity() >= num_slots.max(8) {
-                std::mem::take(&mut call.args).into_frame_slots(num_slots)
-            } else {
-                let mut s = self.acquire_pooled_slots(num_slots);
-                for (dst, src) in s.iter_mut().take(n).zip(call.args.iter_mut()) {
-                    let v = std::mem::replace(src, Zval::Undef);
-                    std::mem::forget(std::mem::replace(dst, v));
-                }
-                s
-            }
+        let slots = if n <= nparams {
+            call.args.take_frame_slots(num_slots)
         } else {
-            let mut s = self.acquire_pooled_slots(num_slots);
+            let mut s = crate::value_buffer::ValueBuffer::undef(num_slots);
             let mut args = std::mem::take(&mut call.args).into_iter();
             for i in 0..nparams {
                 s[i] = args.next().unwrap();
@@ -3198,20 +2991,12 @@ impl Vm<'_> {
         }
         if self.frames[fi].slots.is_on_stack() {
             self.frames[fi].slots.clamp_stack_len(used);
-            if fi + 1 == self.frames.len() {
-                let _ = self.frames.pop();
-            } else {
-                self.frames.truncate(fi);
-            }
+            self.frames.truncate(fi);
             return;
         }
         let slots = std::mem::take(&mut self.frames[fi].slots);
-        if fi + 1 == self.frames.len() {
-            let _ = self.frames.pop();
-        } else {
-            self.frames.truncate(fi);
-        }
-        self.recycle_buffer_used(slots, used);
+        self.frames.truncate(fi);
+        self.slot_pool.recycle(slots);
     }
 
     pub(crate) fn op_init_method_call(&mut self, fi: usize, op: &Op) {
@@ -3480,26 +3265,9 @@ impl Vm<'_> {
         if !callee_oa.auto_globals.is_empty() || callee_oa.constant_return().is_some() {
             return false;
         }
-        // Scan up to 4 positional Send* ops followed immediately by DoFcall.
-        let mut end = 0usize;
-        let max_k = 5usize.min(cursor.ops.len().saturating_sub(ip + 1));
-        for k in 1..=max_k {
-            let next_op = &cursor.ops[ip + k];
-            if next_op.code == Opcode::DoFcall {
-                end = ip + k;
-                break;
-            }
-            if !matches!(
-                next_op.code,
-                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-            ) || next_op.op2 != Operand::Unused
-            {
-                return false;
-            }
-        }
-        if end == 0 {
+        let Some(end) = crate::opcode::adjacent_call_end(cursor.ops, ip) else {
             return false;
-        }
+        };
         let len = (end - ip) as u32;
         if cursor.timeout_countdown <= len {
             return false;
@@ -3509,20 +3277,8 @@ impl Vm<'_> {
             return false;
         }
         let frame = &self.frames[fi];
-        for send in &cursor.ops[ip + 1..end] {
-            let argno = (send.ext & SEND_ARGS) as usize;
-            if argno == 0 || ctor.arg_by_ref(argno - 1) {
-                return false;
-            }
-            match send.op1 {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    if matches!(frame.slots[i as usize], Zval::Undef | Zval::Ref(_)) {
-                        return false;
-                    }
-                }
-                Operand::Const(_) => {}
-                _ => return false,
-            }
+        if !plain_arguments(frame, ctor, &cursor.ops[ip + 1..end]) {
+            return false;
         }
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
@@ -3532,24 +3288,11 @@ impl Vm<'_> {
         let Some(o) = self.instantiate(&ce) else {
             return false;
         };
-        let num_slots = callee_oa.num_slots as usize;
-        let mut slots = self.acquire_pooled_slots(num_slots);
-        {
-            let caller = &mut self.frames[fi];
-            let literals = &caller.oa.as_ref().unwrap().literals;
-            for (idx, s_ip) in (ip + 1..end).enumerate() {
-                let send = &cursor.ops[s_ip];
-                let val = match send.op1 {
-                    Operand::Cv(i) => caller.slots[i as usize].clone(),
-                    Operand::Tmp(i) => {
-                        std::mem::replace(&mut caller.slots[i as usize], Zval::Undef)
-                    }
-                    Operand::Const(i) => literals[i as usize].clone(),
-                    _ => unreachable!(),
-                };
-                std::mem::forget(std::mem::replace(&mut slots[idx], val));
-            }
-        }
+        let slots = positional_slots(
+            &self.frames[fi],
+            &cursor.ops[ip + 1..end],
+            callee_oa.num_slots as usize,
+        );
         self.set(fi, op.result, Zval::Obj(o.clone()));
         let call_op = &cursor.ops[end];
         let unused = call_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
@@ -3679,28 +3422,149 @@ impl Vm<'_> {
             .position(|p| !p.variadic && p.name.as_bytes() == name)
     }
 
-    /// Common positional, by-value sends need neither name resolution nor a
-    /// retained callee handle: cloning an initialized CV/literal cannot reenter
-    /// PHP. References, undefined CVs and temporary/path operands use op_send.
+    /// Return the SEND index for a local offset or a declared property
+    /// followed by an offset. The original instructions remain valid entries.
+    #[inline]
+    pub(crate) fn dimension_send_end(ops: &[Op], ip: usize) -> Option<usize> {
+        use crate::opcode::path_base;
+        let begin = &ops[ip];
+        let local = begin.ext == path_base::VAR && matches!(begin.op1, Operand::Cv(_));
+        let next = ops.get(ip + 1)?;
+        let end = if next.code == Opcode::PathObj
+            && matches!(next.op2, Operand::Const(_))
+            && (local || begin.ext == path_base::THIS)
+        {
+            ip + 3
+        } else if local {
+            ip + 2
+        } else {
+            return None;
+        };
+        let send = ops.get(end)?;
+        let dim = &ops[end - 1];
+        (dim.code == Opcode::PathDim
+            && matches!(
+                dim.op2,
+                Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
+            )
+            && send.code == Opcode::SendVarEx
+            && send.op1 == Operand::Path
+            && send.op2 == Operand::Unused
+            && send.ext & SEND_FROM_CALL == 0)
+            .then_some(end)
+    }
+
+    /// A successful read cannot issue a diagnostic or invoke user code.
+    /// Keep a temporary key live until every guard has passed.
+    #[inline]
+    pub(crate) fn try_send_dimension(
+        &mut self,
+        fi: usize,
+        ops: &[Op],
+        ip: usize,
+        end: usize,
+    ) -> bool {
+        debug_assert_eq!(Self::dimension_send_end(ops, ip), Some(end));
+        let state = &mut **self;
+        if state.exception.is_some() || state.safepoint.get() != 0 || state.delayed_oom.is_some() {
+            return false;
+        }
+        let frame = &mut state.frames[fi];
+        if let Some(cold) = &frame.cold
+            && (!matches!(cold.path.base, super::PathBase::None) || !cold.path.segs.is_empty())
+        {
+            return false;
+        }
+        let Some(call) = frame.calls.last_mut() else {
+            return false;
+        };
+        let argno = (ops[end].ext & SEND_ARGS) as usize;
+        if argno == 0 || call.magic_name.is_some() || call.func.arg_by_ref(argno - 1) {
+            return false;
+        }
+        let key_op = ops[end - 1].op2;
+        let key = match key_op {
+            Operand::Const(i) => &frame.oa.as_ref().unwrap().literals[i as usize],
+            Operand::Cv(i) => &frame.slots[i as usize],
+            Operand::Tmp(i) => match &frame.slots[i as usize] {
+                v @ (Zval::Long(_) | Zval::Str(_)) => v,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let value = if end == ip + 2 {
+            let Operand::Cv(src) = ops[ip].op1 else {
+                return false;
+            };
+            super::execute::DimensionRead::Read.query(&frame.slots[src as usize], key)
+        } else {
+            let object = match ops[ip].op1 {
+                Operand::Cv(i) => match &frame.slots[i as usize] {
+                    Zval::Obj(o) => o,
+                    _ => return false,
+                },
+                Operand::Unused => match &frame.this {
+                    Some(o) => o,
+                    None => return false,
+                },
+                _ => return false,
+            };
+            let Operand::Const(ci) = ops[ip + 1].op2 else {
+                return false;
+            };
+            let Zval::Str(name) = &frame.oa.as_ref().unwrap().literals[ci as usize] else {
+                return false;
+            };
+            super::objects::query_argument_property(
+                object,
+                frame.scope.as_ref().map(|s| s.id),
+                name,
+                |value| super::execute::DimensionRead::Read.query(value, key),
+            )
+        };
+        let Some(value) = value else { return false };
+        if let Operand::Tmp(i) = key_op {
+            frame.slots[i as usize] = Zval::Undef;
+        }
+        call.push_positional(&mut state.slot_pool, value);
+        true
+    }
+
+    /// An existing CV reference can supply either its value or its handle.
+    /// Leave creating a reference and diagnosing invalid sends to op_send.
     #[inline(always)]
     pub(crate) fn try_send_value(&mut self, fi: usize, op: &Op) -> bool {
         if op.op2 != Operand::Unused || self.exception.is_some() {
             return false;
         }
-        let fast_cache = self.fpm_fast_cache;
-        let frame = &mut self.frames[fi];
+        let state = &mut **self;
+        let frame = &mut state.frames[fi];
         let Some(call) = frame.calls.last_mut() else {
             return false;
         };
         let argno = (op.ext & SEND_ARGS) as usize;
-        if call.magic_name.is_some() || call.func.arg_by_ref(argno - 1) {
+        if argno == 0 || call.magic_name.is_some() {
             return false;
         }
+        let by_ref = call.func.arg_by_ref(argno - 1);
         let value = match op.op1 {
             Operand::Cv(i) => match &frame.slots[i as usize] {
+                Zval::Ref(r) if op.code == Opcode::SendVarEx && op.ext == argno as u32 => {
+                    if by_ref {
+                        Zval::Ref(r.clone())
+                    } else {
+                        let inner = r.borrow();
+                        if inner.is_undef() {
+                            return false;
+                        }
+                        inner.clone()
+                    }
+                }
                 Zval::Undef | Zval::Ref(_) => return false,
-                v => v.clone(),
+                v if !by_ref => v.clone(),
+                _ => return false,
             },
+            _ if by_ref => return false,
             Operand::Tmp(i) => match &frame.slots[i as usize] {
                 Zval::Undef | Zval::Ref(_) => return false,
                 _ => std::mem::replace(&mut frame.slots[i as usize], Zval::Undef),
@@ -3708,28 +3572,7 @@ impl Vm<'_> {
             Operand::Const(i) => frame.oa.as_ref().unwrap().literals[i as usize].clone(),
             _ => return false,
         };
-        if fast_cache
-            && call.args.is_empty()
-            && call.args.capacity() == 0
-            && let FuncBody::User(oa) = &call.func.body
-            && oa.auto_globals.is_empty()
-            && !call.func.is_variadic()
-        {
-            let target_cap = (oa.num_slots as usize).max(1);
-            let mut buf = self.acquire_pooled_empty_buffer(target_cap);
-            buf.push(value);
-            self.frames[fi].calls.last_mut().unwrap().args = buf;
-            return true;
-        }
-        // Only the small user frames can take these slots without growing
-        // the allocation. Internal handlers and larger frames use regular sends.
-        call.args
-            .push_reusing_first_slots(value, || match &call.func.body {
-                FuncBody::User(oa) if oa.auto_globals.is_empty() && !call.func.is_variadic() => {
-                    Some(oa.num_slots)
-                }
-                _ => None,
-            });
+        call.push_positional(&mut state.slot_pool, value);
         true
     }
 
@@ -3878,18 +3721,10 @@ impl Vm<'_> {
     }
 
     fn push_arg(&mut self, fi: usize, named: Option<ZStr>, pidx: Option<usize>, v: Zval) {
-        let call = self.frames[fi].calls.last_mut().unwrap();
+        let state = &mut **self;
+        let call = state.frames[fi].calls.last_mut().unwrap();
         match named {
-            None => call
-                .args
-                .push_reusing_first_slots(v, || match &call.func.body {
-                    FuncBody::User(oa)
-                        if oa.auto_globals.is_empty() && !call.func.is_variadic() =>
-                    {
-                        Some(oa.num_slots)
-                    }
-                    _ => None,
-                }),
+            None => call.push_positional(&mut state.slot_pool, v),
             Some(n) => {
                 call.has_named = true;
                 match pidx {
@@ -4067,6 +3902,28 @@ impl Vm<'_> {
         }
     }
 
+    /// A list has no named keys. If every destination takes a value, copy
+    /// directly into the pending call without a key or argument snapshot.
+    fn unpack_value_list(&mut self, fi: usize, array: &ZArray) -> bool {
+        let state = &mut **self;
+        let Some(call) = state.frames[fi].calls.last_mut() else {
+            return false;
+        };
+        if call.has_named
+            || !array.is_list()
+            || !call
+                .func
+                .accepts_positional_values(call.args.len() + array.len())
+        {
+            return false;
+        }
+        // push_positional only grows argument storage. It cannot invoke PHP.
+        array.for_each_entry(|_, value| {
+            call.push_positional(&mut state.slot_pool, value.deref());
+        });
+        true
+    }
+
     /// Unpack a CV array, turning by-ref arguments into references to the
     /// elements (`SEPARATE_ARRAY` + `ZVAL_MAKE_REF`). Returns false when the
     /// slot is not an array so the caller uses the ordinary read.
@@ -4081,6 +3938,9 @@ impl Vm<'_> {
                 },
                 _ => return false,
             };
+            if self.unpack_value_list(fi, &arr) {
+                return true;
+            }
             arr.map_entries_owned(|k, _| k.clone())
         };
         let Some(call) = self.frames[fi].calls.last() else {
@@ -4091,8 +3951,8 @@ impl Vm<'_> {
         let mut next_pos = call.args.len();
         let mut seen_named = call.has_named;
         let mut prepared = ArraySnapshot::new();
-        for idx in 0..keys.len() {
-            let name = match &keys[idx] {
+        for key in keys {
+            let name = match &key {
                 Key::Int(_) => None,
                 Key::Str(s) => Some(s.clone()),
             };
@@ -4107,7 +3967,7 @@ impl Vm<'_> {
                 None => Some(next_pos),
             };
             let by_ref = !magic && pidx.is_some_and(|i| func.arg_by_ref(i));
-            let v = self.cv_unpack_value(fi, slot, idx, by_ref);
+            let v = self.cv_unpack_value(fi, slot, &key, by_ref);
             if name.is_some() {
                 seen_named = true;
             } else {
@@ -4124,32 +3984,29 @@ impl Vm<'_> {
         true
     }
 
-    fn cv_unpack_value(&mut self, fi: usize, slot: u32, idx: usize, by_ref: bool) -> Zval {
+    fn cv_unpack_value(&mut self, fi: usize, slot: u32, key: &Key, by_ref: bool) -> Zval {
+        // The ordinal in the key snapshot is not a bucket position after
+        // unset. Resolve the key in the current array, including after COW.
         let z = &mut self.frames[fi].slots[slot as usize];
-        if let Zval::Ref(r) = z {
-            let mut inner = r.borrow_mut();
-            if let Zval::Arr(a) = &mut *inner {
-                if by_ref {
-                    let a = ArrayHandle::make_mut(a);
-                    return Zval::Ref(a.update_at(idx, super::make_ref));
-                }
-                return a
-                    .entry_at(idx)
-                    .map(|(_, v)| v.deref())
-                    .unwrap_or(Zval::Null);
-            }
+        if !by_ref {
+            return match z.deref() {
+                Zval::Arr(a) => a.query(key, Zval::deref).unwrap_or(Zval::Null),
+                _ => Zval::Null,
+            };
         }
-        if let Zval::Arr(a) = z {
-            if by_ref {
-                let a = ArrayHandle::make_mut(a);
-                return Zval::Ref(a.update_at(idx, super::make_ref));
-            }
-            return a
-                .entry_at(idx)
-                .map(|(_, v)| v.deref())
-                .unwrap_or(Zval::Null);
-        }
-        Zval::Null
+        let mut inner;
+        let value = if let Zval::Ref(r) = z {
+            inner = r.borrow_mut();
+            &mut *inner
+        } else {
+            z
+        };
+        let Zval::Arr(a) = value else {
+            return Zval::Null;
+        };
+        ArrayHandle::make_mut(a)
+            .update(key, super::make_ref)
+            .map_or(Zval::Null, Zval::Ref)
     }
 
     pub(crate) fn op_send_unpack(&mut self, fi: usize, op: &Op) {
@@ -4165,12 +4022,17 @@ impl Vm<'_> {
         let mut from_traversable = false;
         match &v {
             Zval::Arr(a) => {
-                for (k, v) in a.iter() {
-                    match &*k {
-                        Key::Int(_) => items.push((None, v.deref())),
-                        Key::Str(s) => items.push((Some(s.clone()), v.deref())),
-                    }
+                if self.unpack_value_list(fi, a) {
+                    return;
                 }
+                // Keep reference wrappers until the parameter mode is known.
+                items = a.map_entries_owned(|key, value| {
+                    let name = match key {
+                        Key::Int(_) => None,
+                        Key::Str(s) => Some(s.clone()),
+                    };
+                    (name, value.clone())
+                });
             }
             Zval::Obj(o) if o.ce().is_subclass_of_name(b"traversable") => {
                 from_traversable = true;
@@ -4233,8 +4095,14 @@ impl Vm<'_> {
                     super::errors::func_display_name(&func)
                 ));
             }
-            let v = if by_ref { Zval::Ref(ZRef::new(v)) } else { v };
-            self.push_arg(fi, name, pidx, v);
+            let value = if !by_ref {
+                v.unref()
+            } else if !from_traversable && v.is_ref() {
+                v
+            } else {
+                Zval::Ref(ZRef::new(v.unref()))
+            };
+            self.push_arg(fi, name, pidx, value);
             if self.exception.is_some() {
                 return;
             }
@@ -4389,7 +4257,7 @@ impl Vm<'_> {
                     && (!cfg!(all(target_arch = "aarch64", target_os = "macos"))
                         || oa.has_integer_loops
                         || self.jit_print_stats
-                        || crate::jit::native_enabled())
+                        || self.jit_profile_calls)
                     && let Some(outcome) =
                         self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
                 {
@@ -4407,16 +4275,7 @@ impl Vm<'_> {
                 // instead of allocating a second vector and moving each zval.
                 // Extra arguments and auto-global binding keep the general path.
                 let mut f = if n <= nparams && oa.auto_globals.is_empty() {
-                    let slots = if call.args.capacity() < (oa.num_slots as usize).max(8) {
-                        let mut s = self.acquire_pooled_slots(oa.num_slots as usize);
-                        for (dst, src) in s.iter_mut().take(n).zip(call.args.iter_mut()) {
-                            let v = std::mem::replace(src, Zval::Undef);
-                            std::mem::forget(std::mem::replace(dst, v));
-                        }
-                        s
-                    } else {
-                        std::mem::take(&mut call.args).into_frame_slots(oa.num_slots as usize)
-                    };
+                    let slots = call.args.take_frame_slots(oa.num_slots as usize);
                     Frame::with_slots_and_scope(func.clone(), Some(oa), slots, scope)
                 } else {
                     let mut f = Frame::with_slots_and_scope(
@@ -4490,25 +4349,7 @@ impl Vm<'_> {
                     && call.closure.is_none()
                     && call.this.is_none()
                     && !call.is_ctor
-                    && matches!(
-                        func.name.as_bytes().first(),
-                        Some(
-                            b'a' | b'c'
-                                | b'e'
-                                | b'f'
-                                | b'g'
-                                | b'i'
-                                | b'j'
-                                | b'l'
-                                | b'm'
-                                | b'o'
-                                | b'p'
-                                | b'r'
-                                | b's'
-                                | b't'
-                                | b'u'
-                        )
-                    )
+                    && let Some(builtin) = func.fast_builtin()
                     && !self.exc_handler_call
                     && !self.error_handler_call
                     && self.exception.is_none()
@@ -4532,8 +4373,7 @@ impl Vm<'_> {
                         arg_refs[idx] = v;
                     }
                     if all_plain
-                        && let Some(value) =
-                            self.eval_fast_fused_builtin(func.name.as_bytes(), &arg_refs[..n])
+                        && let Some(value) = self.eval_fast_fused_builtin(builtin, &arg_refs[..n])
                     {
                         drop(call);
                         if nested {
@@ -5817,6 +5657,16 @@ impl Vm<'_> {
 
     /// Keep an explicitly owned snapshot alive through positional preparation.
     pub(crate) fn invoke_call_values(&mut self, call: Call, args: ArgumentValues) -> Option<Zval> {
+        self.invoke_call_args(call, args)
+    }
+
+    /// Fixed-size callback rows are already complete before any parameter
+    /// warning can reenter PHP. Move their values straight into the call.
+    pub(crate) fn invoke_call_fixed<const N: usize>(
+        &mut self,
+        call: Call,
+        args: [Zval; N],
+    ) -> Option<Zval> {
         self.invoke_call_args(call, args)
     }
 

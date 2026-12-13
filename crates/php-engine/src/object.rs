@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
-use crate::class::ClassEntry;
+use crate::class::{ClassEntry, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
@@ -457,6 +457,57 @@ impl ZObj {
     }
 }
 
+/// The slot has been detached, or its owner can no longer be upgraded.
+/// Sources are stored once per declaration. A clone can keep that source
+/// alive, but another property aliasing the same reference cannot.
+pub(crate) fn release_property_source(r: &ZRef, info: &PropInfoRef) {
+    if info.ty.is_none() {
+        return;
+    }
+    if r.0.may_share_source.get() && !info.is_static() && r.refcount() > 1 {
+        if !r
+            .0
+            .sources
+            .borrow()
+            .iter()
+            .any(|s| PropInfoRef::ptr_eq(s, info))
+        {
+            return;
+        }
+        let slot = info.slot as usize;
+        let held = STORE
+            .try_with(|store| {
+                let Ok(store) = store.try_borrow() else {
+                    return true;
+                };
+                store.objects.iter().flatten().any(|weak| {
+                    let Some(other) = weak.upgrade() else {
+                        return false;
+                    };
+                    if !other
+                        .ce
+                        .slots
+                        .get(slot)
+                        .is_some_and(|s| PropInfoRef::ptr_eq(s, info))
+                    {
+                        return false;
+                    }
+                    let Ok(props) = other.props.try_borrow() else {
+                        return true;
+                    };
+                    matches!(props.get(slot), Some(Zval::Ref(other)) if ZRef::ptr_eq(r, other))
+                })
+            })
+            .unwrap_or(true);
+        if held {
+            return;
+        }
+    }
+    r.0.sources
+        .borrow_mut()
+        .retain(|s| !PropInfoRef::ptr_eq(s, info));
+}
+
 impl Drop for ZObject {
     fn drop(&mut self) {
         let self_ptr = self as *const ZObject;
@@ -558,35 +609,10 @@ impl Drop for ZObject {
         // `zend_objects_store_del`: free_obj (releasing the properties, and
         // with them nested objects) runs before the handle is put on the
         // free list.
-        // Typed references that outlive the object must lose this property as
-        // a type source when no other live object still holds the same ref in
-        // a property slot. A clone shares the ref (`typed_properties_081`),
-        // so clearing unconditionally would drop typing for the survivor;
-        // with only an external `$r` left (`typed_properties_094`), clear.
         if has_ref {
-            for (i, v) in self.props.get_mut().iter().enumerate() {
-                if let crate::zval::Zval::Ref(r) = v
-                    && let Some(info) = self.ce.slots.get(i)
-                {
-                    let held_elsewhere = STORE
-                        .try_with(|s| {
-                            s.try_borrow().ok().is_some_and(|s| {
-                                s.objects.iter().flatten().any(|weak| {
-                                    weak.upgrade().is_some_and(|other| {
-                                        !std::ptr::eq(KernelRc::as_ptr(&other), self_ptr)
-                                            && other.props.borrow().iter().any(|pv| {
-                                                matches!(pv, Zval::Ref(r2) if ZRef::ptr_eq(r, r2))
-                                            })
-                                    })
-                                })
-                            })
-                        })
-                        .unwrap_or(true);
-                    if !held_elsewhere {
-                        r.0.sources
-                            .borrow_mut()
-                            .retain(|s| !crate::class::PropInfoRef::ptr_eq(s, info));
-                    }
+            for (v, info) in self.props.get_mut().iter().zip(&self.ce.slots) {
+                if let Zval::Ref(r) = v {
+                    release_property_source(r, info);
                 }
             }
         }
@@ -633,6 +659,13 @@ impl ZObj {
 
     pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
         let n = props.len();
+        // A clone can carry references directly into a new property table
+        // without going through ASSIGN_REF. This also covers native clones.
+        for value in props.iter() {
+            if let Zval::Ref(r) = value {
+                r.0.may_share_source.set(true);
+            }
+        }
         let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();

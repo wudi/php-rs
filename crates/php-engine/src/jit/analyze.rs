@@ -371,10 +371,16 @@ fn callee_needs_literals(oa: &OpArray, plan: &FuncPlan) -> bool {
     if !plan.assoc_accesses.is_empty() {
         return true;
     }
+    reads_string_literals(oa, &plan.reachable)
+}
+
+/// Resolved call names are compiler metadata. Only runtime operands need
+/// a request-local literal table and string owners.
+pub(super) fn reads_string_literals(oa: &OpArray, reachable: &[usize]) -> bool {
     let is_str_const = |o: Operand| -> bool {
         matches!(o, Operand::Const(c) if matches!(oa.literals.get(c as usize), Some(Zval::Str(_))))
     };
-    plan.reachable.iter().any(|&ip| {
+    reachable.iter().any(|&ip| {
         let op = &oa.ops[ip];
         if matches!(
             op.code,
