@@ -300,6 +300,7 @@ unsafe extern "C" {
     icu!(utext_openUTF8(ut: *mut UText, s: *const c_char, length: i64, status: *mut UErrorCode) -> *mut UText);
     icu_v!(utext_close(ut: *mut UText));
     icu!(usearch_open(pattern: *const UChar, patternlength: i32, text: *const UChar, textlength: i32, locale: *const c_char, breakiter: *mut UBreakIterator, status: *mut UErrorCode) -> *mut UStringSearch);
+    icu!(usearch_openFromCollator(pattern: *const UChar, patternlength: i32, text: *const UChar, textlength: i32, collator: *const UCollator, breakiter: *mut UBreakIterator, status: *mut UErrorCode) -> *mut UStringSearch);
     icu_v!(usearch_close(searchiter: *mut UStringSearch));
     icu_v!(usearch_setOffset(strsrch: *mut UStringSearch, position: i32, status: *mut UErrorCode));
     icu!(usearch_next(strsrch: *mut UStringSearch, status: *mut UErrorCode) -> i32);
@@ -520,6 +521,7 @@ unsafe extern "C" {
     ) -> i32;
     // ---- RuleBasedBreakIterator (shim/intl_shim.cpp) ----
     pub fn phprs_rbbi_get_rules(bi: *const UBreakIterator, out: *mut UChar, cap: i32) -> i32;
+    pub fn phprs_locale_is_bogus(locale: *const c_char) -> i32;
     pub fn phprs_biter_get_locale(
         bi: *const UBreakIterator,
         kind: i32,

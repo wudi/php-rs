@@ -1096,6 +1096,18 @@ fn proc_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = process_arg(vm, &arg(args, 0)) else {
         return Zval::Long(-1);
     };
+    let pipe_busy = match &*r.kind.borrow() {
+        ResourceKind::Process(p) => p.pipes.iter().any(|pipe| {
+            !pipe.is_closed() && (pipe.no_fclose.get() || pipe.kind.try_borrow().is_err())
+        }),
+        _ => return Zval::Long(-1),
+    };
+    if pipe_busy {
+        vm.warn(
+            "proc_close(): Cannot close the process, as one of its pipes must not be manually closed",
+        );
+        return Zval::Long(-1);
+    }
     let prev = std::mem::replace(&mut *r.kind.borrow_mut(), ResourceKind::Closed);
     let ResourceKind::Process(p) = prev else {
         return Zval::Long(-1);
@@ -1108,10 +1120,18 @@ pub(crate) fn close_process(vm: &mut Vm, mut p: crate::resource::ProcessData) ->
     drop(p.child.stdin.take());
     drop(p.child.stdout.take());
     drop(p.child.stderr.take());
+    let mut kept_pipe = false;
     for r in std::mem::take(&mut p.pipes) {
         if !r.is_closed() {
-            crate::builtins::streams::close_stream(vm, &r, false);
+            if r.no_fclose.get() || r.kind.try_borrow().is_err() {
+                kept_pipe = true;
+            } else {
+                crate::builtins::streams::close_stream(vm, &r, false);
+            }
         }
+    }
+    if kept_pipe {
+        return Zval::Long(-1);
     }
     // proc_open.c waitpid_cached stores the status only for a clean exit.
     // A signaled status seen by proc_get_status is not cached, so the waitpid
@@ -1232,9 +1252,10 @@ fn pclose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Resource(r) = &v else {
         unreachable!()
     };
+    super::streams::flush_stream_on_close(vm, r, false);
     let prev = std::mem::replace(&mut *r.kind.borrow_mut(), ResourceKind::Closed);
     let ResourceKind::Stream(s) = prev else {
-        unreachable!()
+        return Zval::Long(0);
     };
     // close our pipe end first so the child sees EOF, then reap it
     match s.data {

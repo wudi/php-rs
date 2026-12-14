@@ -1320,7 +1320,10 @@ impl Stream {
         };
         match &mut self.data {
             #[cfg(feature = "ext-zlib")]
-            StreamData::Gz(g) => g.write(data),
+            StreamData::Gz(g) => match g.write(data) {
+                Ok(n) => Some(n),
+                Err(e) => os_write(Err(e), vm),
+            },
             #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
             StreamData::SqliteBlob(b) => b.write(data, vm),
             #[cfg(feature = "ext-pdo-pgsql")]
@@ -1866,13 +1869,18 @@ impl Stream {
             resource: &resource,
             previous_position: resource.filter_position.replace(Some(self.position)),
             previous_eof: resource.nested_eof.replace(self.at_eof()),
+            previous_chunk_size: resource.filter_chunk_size.replace(Some(self.chunk_size)),
         };
         #[cfg(all(unix, feature = "ext-ev"))]
         if matches!(self.data, StreamData::EvFd { .. }) {
             let _stream = FilterStreamGuard::new(&resource, self);
             return run();
         }
-        run()
+        let out = run();
+        if let Some(cs) = resource.filter_chunk_size.get() {
+            self.chunk_size = cs;
+        }
+        out
     }
 
     pub fn flush(&mut self, vm: &mut Vm) -> bool {
@@ -2057,8 +2065,7 @@ fn suppress_read_notice(d: &StreamData) -> bool {
 }
 
 fn suppress_write_notice(d: &StreamData) -> bool {
-    d.is_gzip()
-        || d.is_bzip2()
+    d.is_bzip2()
         || matches!(
             d,
             StreamData::Memory { .. } | StreamData::User(_) | StreamData::Phar(_)
@@ -2144,6 +2151,7 @@ pub struct Resource {
     /// stream is borrowed by the read that is running the callback
     pub nested_eof: Cell<bool>,
     filter_position: Cell<Option<i64>>,
+    pub filter_chunk_size: Cell<Option<usize>>,
     /// The live EvIo stream is available here while its filter is running.
     #[cfg(all(unix, feature = "ext-ev"))]
     filter_stream: RefCell<Option<Box<Stream>>>,
@@ -2162,12 +2170,16 @@ struct FilterCallbackGuard<'a> {
     resource: &'a Resource,
     previous_position: Option<i64>,
     previous_eof: bool,
+    previous_chunk_size: Option<usize>,
 }
 
 impl Drop for FilterCallbackGuard<'_> {
     fn drop(&mut self) {
         self.resource.filter_position.set(self.previous_position);
         self.resource.nested_eof.set(self.previous_eof);
+        self.resource
+            .filter_chunk_size
+            .set(self.previous_chunk_size);
     }
 }
 
@@ -2245,6 +2257,7 @@ impl Resource {
             kind: RefCell::new(kind),
             nested_eof: Cell::new(false),
             filter_position: Cell::new(None),
+            filter_chunk_size: Cell::new(None),
             #[cfg(all(unix, feature = "ext-ev"))]
             filter_stream: RefCell::new(None),
             pending_close: std::cell::Cell::new(false),

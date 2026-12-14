@@ -260,6 +260,7 @@ pub(crate) fn tls_options(vm: &mut Vm, ctx: &Option<Zval>, server: bool) -> net:
     o.cafile = s("cafile");
     o.capath = s("capath");
     o.alpn_protocols = s("alpn_protocols");
+    o.dh_param = s("dh_param");
     o.ciphers = s("ciphers");
     o.security_level = crate::builtins::context::get_option(vm, c, "ssl", "security_level")
         .map(|v| crate::vm::ops::to_long(&v));

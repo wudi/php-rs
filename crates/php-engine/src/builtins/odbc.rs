@@ -149,7 +149,7 @@ pub struct ConnectionShared {
     pub hdbc: Cell<*mut c_void>,
     pub laststate: RefCell<[u8; 6]>,
     pub lasterrormsg: RefCell<Vec<u8>>,
-    pub results: RefCell<Vec<(usize, ZObj)>>,
+    pub results: RefCell<Vec<(usize, Weak<ResultShared>)>>,
     pub next_result_index: Cell<usize>,
     pub persistent: Cell<bool>,
 }
@@ -483,8 +483,8 @@ fn disconnect(sh: &ConnectionShared) {
 
 fn close_results(sh: &ConnectionShared) {
     let items = std::mem::take(&mut *sh.results.borrow_mut());
-    for (_, o) in items {
-        if let Some(rsh) = result_of(&o) {
+    for (_, w) in items {
+        if let Some(rsh) = w.upgrade() {
             free_stmt_only(&rsh);
             *rsh.conn.borrow_mut() = None;
             rsh.closed.set(true);
@@ -518,11 +518,11 @@ fn result_free(sh: &ResultShared) {
     sh.closed.set(true);
 }
 
-fn insert_result(conn: &ConnectionShared, o: &ZObj, sh: &ResultShared) {
+fn insert_result(conn: &ConnectionShared, sh: &Rc<ResultShared>) {
     let idx = conn.next_result_index.get();
     conn.next_result_index.set(idx + 1);
     sh.index.set(idx);
-    conn.results.borrow_mut().push((idx, o.clone()));
+    conn.results.borrow_mut().push((idx, Rc::downgrade(sh)));
 }
 
 fn link_free(vm: &mut Vm, o: &ZObj) {
@@ -771,7 +771,7 @@ fn finish_result(
     o.native::<ResultObj, _>(|r| {
         r.shared = sh.clone();
     })?;
-    insert_result(conn, &o, &sh);
+    insert_result(conn, &sh);
     Some(Zval::Obj(o))
 }
 

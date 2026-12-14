@@ -23,6 +23,8 @@ const UCOL_EQUAL: i32 = 0;
 const UCOL_SECONDARY: i32 = 1;
 /// `UCOL_STRENGTH`
 const UCOL_ATTRIBUTE_STRENGTH: i32 = 5;
+const UCOL_NUMERIC_COLLATION: i32 = 7;
+const UCOL_OFF: i32 = 16;
 
 // ---- shared conversions ---------------------------------------------------------------
 
@@ -208,6 +210,7 @@ fn set_error(vm: &mut Vm, msg: &str) {
 // ---- strlen ---------------------------------------------------------------------------
 
 fn strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    super::error_reset(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     if ascii_check(&s).is_some() {
         return Zval::Long(s.len() as i64);
@@ -235,6 +238,30 @@ fn strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 /// search offset counts graphemes.
 fn outside_string(v: i64, len: usize) -> bool {
     v > len as i64 || (v < 0 && (-v) as usize > len) || v == i64::MIN
+}
+
+/// Find the next match that starts at or after `from`. When `from` falls inside
+/// a contraction (such as a Thai prevowel and its consonant), ICU returns the
+/// match that starts at the contraction before `from`. Advance across grapheme
+/// boundaries so overlapping matches are not missed and negative-offset loops
+/// cannot stall.
+fn usearch_next_from(
+    src: *mut icu::UStringSearch,
+    bi: *mut icu::UBreakIterator,
+    from: i32,
+    status: &mut i32,
+) -> i32 {
+    let mut pos = unsafe { icu::usearch_next(src, status) };
+    let mut boundary = from;
+    while !icu::u_failure(*status) && pos != USEARCH_DONE && pos < from {
+        boundary = unsafe { icu::ubrk_following(bi, boundary) };
+        if boundary == UBRK_DONE {
+            return USEARCH_DONE;
+        }
+        unsafe { icu::usearch_setOffset(src, boundary, status) };
+        pos = unsafe { icu::usearch_next(src, status) };
+    }
+    pos
 }
 
 /// `grapheme_strpos_utf16` (grapheme_util.c:95). `last` searches backwards,
@@ -297,26 +324,25 @@ fn strpos_utf16(
     }
     status = U_ZERO_ERROR;
     let cl = icu::cstring(locale);
-    let src = unsafe {
-        icu::usearch_open(
-            un.as_ptr(),
-            un.len() as i32,
-            uh.as_ptr(),
-            uh.len() as i32,
-            cl.as_ptr(),
-            bi,
-            &mut status,
-        )
-    };
-    if icu::u_failure(status) || src.is_null() {
+    let coll = unsafe { icu::ucol_open(cl.as_ptr(), &mut status) };
+    if icu::u_failure(status) || coll.is_null() {
         super::set_error_code(vm, status);
         set_error(vm, "Error creating search object");
         unsafe { icu::ubrk_close(bi) };
         return -1;
     }
+    // ICU string search does not support numeric collation (e.g. en-u-kn-true).
+    unsafe { icu::ucol_setAttribute(coll, UCOL_NUMERIC_COLLATION, UCOL_OFF, &mut status) };
+    if icu::u_failure(status) {
+        super::set_error_code(vm, status);
+        set_error(vm, "Error creating search object");
+        unsafe {
+            icu::ucol_close(coll);
+            icu::ubrk_close(bi);
+        }
+        return -1;
+    }
     if ignore_case {
-        let coll = unsafe { icu::usearch_getCollator(src) };
-        status = U_ZERO_ERROR;
         unsafe {
             icu::ucol_setAttribute(coll, UCOL_ATTRIBUTE_STRENGTH, UCOL_SECONDARY, &mut status)
         };
@@ -324,12 +350,34 @@ fn strpos_utf16(
             super::set_error_code(vm, status);
             set_error(vm, "Error setting collation strength");
             unsafe {
-                icu::usearch_close(src);
+                icu::ucol_close(coll);
                 icu::ubrk_close(bi);
             }
             return -1;
         }
-        unsafe { icu::usearch_reset(src) };
+    }
+    let src = unsafe {
+        icu::usearch_openFromCollator(
+            un.as_ptr(),
+            un.len() as i32,
+            uh.as_ptr(),
+            uh.len() as i32,
+            coll,
+            bi,
+            &mut status,
+        )
+    };
+    if icu::u_failure(status) || src.is_null() {
+        super::set_error_code(vm, status);
+        set_error(vm, "Error creating search object");
+        unsafe {
+            if !src.is_null() {
+                icu::usearch_close(src);
+            }
+            icu::ucol_close(coll);
+            icu::ubrk_close(bi);
+        }
+        return -1;
     }
     if offset != 0 {
         offset_pos = haystack_offset(bi, offset);
@@ -337,6 +385,7 @@ fn strpos_utf16(
             vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
             unsafe {
                 icu::usearch_close(src);
+                icu::ucol_close(coll);
                 icu::ubrk_close(bi);
             }
             return -1;
@@ -348,6 +397,7 @@ fn strpos_utf16(
             set_error(vm, "Invalid search offset");
             unsafe {
                 icu::usearch_close(src);
+                icu::ucol_close(coll);
                 icu::ubrk_close(bi);
             }
             return -1;
@@ -363,14 +413,15 @@ fn strpos_utf16(
         } else {
             // searching backwards is unreliable, so walk forwards
             let mut prev = USEARCH_DONE;
+            let mut next = 0;
             loop {
-                char_pos = unsafe { icu::usearch_next(src, &mut status) };
+                char_pos = usearch_next_from(src, bi, next, &mut status);
                 if char_pos == USEARCH_DONE || char_pos > offset_pos {
                     char_pos = prev;
                     break;
                 }
                 prev = char_pos;
-                let next = unsafe { icu::ubrk_following(bi, char_pos) };
+                next = unsafe { icu::ubrk_following(bi, char_pos) };
                 if next == UBRK_DONE {
                     break;
                 }
@@ -380,6 +431,7 @@ fn strpos_utf16(
                     set_error(vm, "Invalid search offset");
                     unsafe {
                         icu::usearch_close(src);
+                        icu::ucol_close(coll);
                         icu::ubrk_close(bi);
                     }
                     return -1;
@@ -387,13 +439,14 @@ fn strpos_utf16(
             }
         }
     } else {
-        char_pos = unsafe { icu::usearch_next(src, &mut status) };
+        char_pos = usearch_next_from(src, bi, offset_pos, &mut status);
     }
     if icu::u_failure(status) {
         super::set_error_code(vm, status);
         set_error(vm, "Error looking up string");
         unsafe {
             icu::usearch_close(src);
+            icu::ucol_close(coll);
             icu::ubrk_close(bi);
         }
         return -1;
@@ -408,6 +461,7 @@ fn strpos_utf16(
     };
     unsafe {
         icu::usearch_close(src);
+        icu::ucol_close(coll);
         icu::ubrk_close(bi);
     }
     ret
@@ -473,15 +527,18 @@ fn strripos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn do_strpos(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool, last: bool) -> Zval {
+    super::error_reset(vm);
     let haystack = vm.zval_to_bytes_silent(&arg(a, 0));
     let needle = vm.zval_to_bytes_silent(&arg(a, 1));
     let Some(l) = parse_offset(vm, a, haystack.len()) else {
         return Zval::Null;
     };
     let offset = l as i32;
+    let explicit_locale =
+        has_arg(a, 3) && !arg(a, 3).is_null() && !vm.zval_to_bytes_silent(&arg(a, 3)).is_empty();
     let locale = locale_arg(vm, a);
-    let hay_ascii = ascii_check(&haystack).is_some();
-    let needle_ascii = ascii_check(&needle).is_some();
+    let hay_ascii = !explicit_locale && ascii_check(&haystack).is_some();
+    let needle_ascii = !explicit_locale && ascii_check(&needle).is_some();
     let noffset = if offset >= 0 {
         offset as usize
     } else {
@@ -573,6 +630,7 @@ fn strrpos_ascii(haystack: &[u8], needle: &[u8], offset: i32) -> i64 {
 // ---- substr ---------------------------------------------------------------------------
 
 fn substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    super::error_reset(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let lstart = to_long(&arg(a, 1));
     let no_length = !has_arg(a, 2) || arg(a, 2).is_null();
@@ -730,11 +788,18 @@ fn stristr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn do_strstr(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool) -> Zval {
+    super::error_reset(vm);
     let haystack = vm.zval_to_bytes_silent(&arg(a, 0));
     let needle = vm.zval_to_bytes_silent(&arg(a, 1));
     let part = crate::vm::ops::truthy(&arg(a, 2));
+    let explicit_locale =
+        has_arg(a, 3) && !arg(a, 3).is_null() && !vm.zval_to_bytes_silent(&arg(a, 3)).is_empty();
     let locale = locale_arg(vm, a);
-    if !ignore_case && ascii_check(&haystack).is_some() && ascii_check(&needle).is_some() {
+    if !explicit_locale
+        && !ignore_case
+        && ascii_check(&haystack).is_some()
+        && ascii_check(&needle).is_some()
+    {
         return match find(&haystack, &needle, 0) {
             Some(off) => {
                 if part {
@@ -784,6 +849,7 @@ fn do_strstr(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool) -> Zval {
 // ---- extract / str_split --------------------------------------------------------------
 
 fn extract(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    super::error_reset(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let size = to_long(&arg(a, 1));
     let etype = if has_arg(a, 2) {
@@ -959,6 +1025,7 @@ fn extract_iter(etype: i64, bi: *mut icu::UBreakIterator, size: i32, pstr: &[u8]
 }
 
 fn str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    super::error_reset(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let split_len = if has_arg(a, 1) {
         to_long(&arg(a, 1))

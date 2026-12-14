@@ -55,6 +55,8 @@ pub struct TlsOptions {
     pub capture_peer_cert_chain: bool,
     /// `alpn_protocols`, comma separated.
     pub alpn_protocols: Option<String>,
+    /// `dh_param`, path to PEM DH parameters file for TLS servers.
+    pub dh_param: Option<String>,
     /// `SNI_server_certs`: (host name, resolved cert path, resolved key
     /// path) in declaration order.
     pub sni_server_certs: Vec<(String, String, String)>,
@@ -690,6 +692,13 @@ fn server_ssl(o: &TlsOptions) -> Result<openssl::ssl::Ssl, String> {
         // certificate path it just resolved
         let key = o.local_pk.as_deref().unwrap_or(cert);
         set_local_cert(&mut ctx, cert, key)?;
+    }
+    if let Some(dh_path) = &o.dh_param {
+        let pem = std::fs::read(dh_path).map_err(|_| "Invalid dh_param".to_string())?;
+        let dh = openssl::dh::Dh::params_from_pem(&pem)
+            .map_err(|_| "Failed reading DH params".to_string())?;
+        ctx.set_tmp_dh(&dh)
+            .map_err(|_| "Failed assigning DH params".to_string())?;
     }
     ctx.set_options(ctx_options(o));
     let (min, max) = proto_range(o);

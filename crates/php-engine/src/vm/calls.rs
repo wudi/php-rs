@@ -294,7 +294,11 @@ fn fast_substr_compare(
             }
         }
         if diff == 0 {
-            (a.len() as i64) - (b.len() as i64)
+            match a.len().cmp(&b.len()) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
         } else {
             diff
         }
@@ -307,7 +311,11 @@ fn fast_substr_compare(
             }
         }
         if diff == 0 {
-            (a.len() as i64) - (b.len() as i64)
+            match a.len().cmp(&b.len()) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
         } else {
             diff
         }
@@ -2161,17 +2169,23 @@ impl Vm<'_> {
                 if !a.is_empty() && !b.is_empty() =>
             {
                 let mut out = ZArray::with_capacity(a.len() + b.len());
-                a.for_each_entry(|k, v| match k {
-                    Key::Int(_) => {
-                        out.push(v.clone());
+                a.for_each_entry(|k, v| {
+                    let v = crate::array::unref_copy(v);
+                    match k {
+                        Key::Int(_) => {
+                            out.push(v);
+                        }
+                        Key::Str(_) => out.set(k.clone(), v),
                     }
-                    Key::Str(_) => out.set(k.clone(), v.clone()),
                 });
-                b.for_each_entry(|k, v| match k {
-                    Key::Int(_) => {
-                        out.push(v.clone());
+                b.for_each_entry(|k, v| {
+                    let v = crate::array::unref_copy(v);
+                    match k {
+                        Key::Int(_) => {
+                            out.push(v);
+                        }
+                        Key::Str(_) => out.set(k.clone(), v),
                     }
-                    Key::Str(_) => out.set(k.clone(), v.clone()),
                 });
                 Some(Zval::arr(out))
             }

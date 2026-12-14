@@ -672,6 +672,7 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
     match ce.magic.ctor.clone() {
         Some(f) => {
             if f.flags & acc::PUBLIC == 0 {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
                 vm.throw_error(
                     "ReflectionException",
                     format!(
@@ -698,6 +699,7 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
             }
         }
         None if !params.is_empty() => {
+            o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
             vm.throw_error(
                 "ReflectionException",
                 format!(
@@ -733,6 +735,7 @@ fn rc_new_instance_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         if let Some(f) = ce.magic.ctor.clone() {
             if f.flags & acc::PUBLIC == 0 {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
                 vm.throw_error(
                     "ReflectionException",
                     format!(
@@ -747,6 +750,7 @@ fn rc_new_instance_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
             }
         } else if !params.is_empty() {
+            o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
             vm.throw_error(
                 "ReflectionException",
                 format!(
@@ -2080,6 +2084,21 @@ fn rm_get_closure(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
+    if f.flags & acc::ABSTRACT != 0 {
+        let cname = f
+            .scope
+            .map(|id| crate::class::class_by_id(id).name.to_string_lossy())
+            .unwrap_or_default();
+        vm.throw_error(
+            "ReflectionException",
+            format!(
+                "Trying to create a closure from abstract method {}::{}()",
+                cname,
+                f.name.to_string_lossy()
+            ),
+        );
+        return Zval::Null;
+    }
     let obj = match arg(args, 0) {
         Zval::Obj(o) => Some(o),
         Zval::Null => None,
@@ -5470,22 +5489,22 @@ fn rc_set_static_property_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let Some(c) = owner.statics.get(p.slot as usize) else {
                 return Zval::Null;
             };
-            // `zend_std_get_static_property_with_info(BP_VAR_W)` returns the
-            // cell (a reference when one is bound), which is then written
-            // through with the property's type checked first
+            // Coerce typed property values before reading the static slot so
+            // side effects in __toString() (such as rebinding the static
+            // property to a new reference) are observed by the write (GH-24729).
+            let value = match &p.ty {
+                Some(t) => match vm.coerce_prop_value_strict(&p, t, value, false) {
+                    Some(v) => v,
+                    None => return Zval::Null,
+                },
+                None => value,
+            };
             let target = c.borrow().clone();
             match target {
                 Zval::Ref(r) => {
                     vm.assign_to_typed_ref(&r, value);
                 }
                 _ => {
-                    let value = match &p.ty {
-                        Some(t) => match vm.coerce_prop_value_strict(&p, t, value, false) {
-                            Some(v) => v,
-                            None => return Zval::Null,
-                        },
-                        None => value,
-                    };
                     *c.borrow_mut() = value;
                 }
             }

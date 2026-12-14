@@ -417,17 +417,27 @@ impl Address {
         }
         let start = usize::try_from(self.offset).ok()?;
         let pointers = self.storage.pointers.borrow();
-        let pointer = pointers.get(&start)?;
-        let target = Self {
-            storage: pointer.storage.upgrade()?,
-            offset: pointer.offset,
-        };
-        if matches!(self.storage.backing, Backing::Global { .. })
-            && self.pointer_bits() != Some(target.address_bits())
-        {
-            return None;
+        if let Some(pointer) = pointers.get(&start) {
+            let target = Self {
+                storage: pointer.storage.upgrade()?,
+                offset: pointer.offset,
+            };
+            if !matches!(self.storage.backing, Backing::Global { .. })
+                || self.pointer_bits() == Some(target.address_bits())
+            {
+                return Some(target);
+            }
         }
-        Some(target)
+        drop(pointers);
+        if matches!(
+            self.storage.backing,
+            Backing::Global { .. } | Backing::External { .. }
+        ) {
+            let bits = self.pointer_bits()?;
+            let base = NonNull::new(bits as *mut u8)?;
+            return Some(Self::external(base));
+        }
+        None
     }
 
     pub(super) fn pointer_bits(&self) -> Option<usize> {

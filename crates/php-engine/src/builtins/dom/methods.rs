@@ -660,6 +660,17 @@ fn pre_insert_valid(
     node: *mut ffi::xmlNode,
     child: *mut ffi::xmlNode,
 ) -> bool {
+    pre_insert_valid_ex(vm, o, parent, node, child, true)
+}
+
+fn pre_insert_valid_ex(
+    vm: &mut Vm,
+    o: &ZObj,
+    parent: *mut ffi::xmlNode,
+    node: *mut ffi::xmlNode,
+    child: *mut ffi::xmlNode,
+    check_doc: bool,
+) -> bool {
     let pt = node_type(parent);
     if !matches!(
         pt,
@@ -674,7 +685,7 @@ fn pre_insert_valid(
     } else {
         unsafe { ffi::php_dom_shim_node_doc(parent) }
     };
-    if unsafe { ffi::php_dom_shim_node_doc(node) } != docnode {
+    if check_doc && unsafe { ffi::php_dom_shim_node_doc(node) } != docnode {
         throw_err(vm, o, DomErr::WrongDocument);
         return false;
     }
@@ -1291,8 +1302,16 @@ pub fn m_replace_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         let replaced_doctype = !dp.is_null()
             && unsafe { ffi::php_dom_shim_doc_int_subset(dp) }.cast::<ffi::xmlNode>() == old;
         unsafe { ffi::xmlReplaceNode(old, new) };
-        if replaced_doctype {
-            unsafe { ffi::php_dom_shim_doc_set_int_subset(dp, new.cast()) };
+        if nt == XML_DTD_NODE {
+            if !dp.is_null()
+                && (replaced_doctype
+                    || (n == dp.cast::<ffi::xmlNode>()
+                        && unsafe { ffi::php_dom_shim_doc_int_subset(dp) }.is_null()))
+            {
+                unsafe { ffi::php_dom_shim_doc_set_int_subset(dp, new.cast()) };
+            }
+        } else if replaced_doctype {
+            unsafe { ffi::php_dom_shim_doc_set_int_subset(dp, std::ptr::null_mut()) };
         }
         if !dp.is_null() && !follows_spec(&o) {
             unsafe { ffi::php_dom_shim_reconcile_ns(dp, new) };
@@ -2570,6 +2589,9 @@ pub fn doc_adopt_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             | XML_DOCUMENT_TYPE_NODE
             | XML_DTD_NODE
             | XML_ENTITY_NODE
+            | XML_ELEMENT_DECL
+            | XML_ATTRIBUTE_DECL
+            | XML_ENTITY_DECL
             | XML_NOTATION_NODE
             | XML_NAMESPACE_DECL
     ) {
@@ -4025,11 +4047,11 @@ fn set_id_impl(vm: &mut Vm, attr_name: &[u8], ns: Option<&[u8]>, enabled: bool) 
     };
     let cname = cstr(attr_name);
     let attr = match ns {
-        Some(u) => {
+        Some(u) if !(u.is_empty() && follows_spec(&o)) => {
             let href = cstr(u);
             unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), href.as_ptr()) }
         }
-        None => unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), std::ptr::null()) },
+        _ => unsafe { ffi::xmlHasNsProp(n, cname.as_ptr(), std::ptr::null()) },
     };
     if attr.is_null() || node_type(attr.cast()) == XML_ATTRIBUTE_DECL {
         throw_err(vm, &o, DomErr::NotFound);
@@ -4152,9 +4174,11 @@ fn insert_adjacent_at(
             return None;
         }
     };
-    adopt_adjacent(o, other_obj, other);
-    if !pre_insert_valid(vm, o, parent, other, before) {
+    if !pre_insert_valid_ex(vm, o, parent, other, before, false) {
         return None;
+    }
+    if other != n {
+        adopt_adjacent(o, other_obj, other);
     }
     splice_node(o, parent, other, before);
     if let Some(d) = docref_of(o) {
@@ -4601,13 +4625,22 @@ pub fn fragment_append_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(docp) = parsed else {
         return Zval::Bool(false);
     };
+    let target_doc = doc_of(&o);
     let root = unsafe { ffi::xmlDocGetRootElement(docp) };
     if !root.is_null() {
         let mut c = node_children(root);
         while !c.is_null() {
             let next = node_next(c);
-            unsafe { ffi::xmlUnlinkNode(c) };
-            unsafe { ffi::xmlAddChild(n, c) };
+            let copied = unsafe {
+                if !target_doc.is_null() {
+                    ffi::xmlDocCopyNode(c, target_doc, 1)
+                } else {
+                    ffi::xmlCopyNode(c, 1)
+                }
+            };
+            if !copied.is_null() {
+                unsafe { ffi::xmlAddChild(n, copied) };
+            }
             c = next;
         }
     }
@@ -5059,7 +5092,7 @@ fn emit_html_diagnostics(vm: &mut Vm, func: &str, name: &str, diags: Vec<html5::
 
 /// `php_libxml_sniff_charset_from_stream` (ext/libxml/mime_sniff.c): walk the
 /// wrapper's header lines backwards and parse the `Content-Type` charset.
-fn sniff_charset(meta: Option<&[(ZStr, Zval)]>) -> Option<Vec<u8>> {
+pub(super) fn sniff_charset(meta: Option<&[(ZStr, Zval)]>) -> Option<Vec<u8>> {
     let (_, headers) = meta?
         .iter()
         .find(|(k, _)| k.as_bytes() == b"wrapper_data")?;

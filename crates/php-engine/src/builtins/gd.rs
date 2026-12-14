@@ -454,6 +454,8 @@ const GD_ANTI_ALIASED: c_int = -7;
 
 pub struct GdImageData {
     pub ptr: *mut gdImage,
+    pub brush: Option<Zval>,
+    pub tile: Option<Zval>,
 }
 
 impl Drop for GdImageData {
@@ -517,7 +519,11 @@ pub(crate) fn wrap_image(vm: &mut Vm, im: *mut gdImage) -> Zval {
         return Zval::Bool(false);
     };
     let obj = vm.instantiate_raw(&ce);
-    *obj.extra.borrow_mut() = Extra::Native(Box::new(GdImageData { ptr: im }));
+    *obj.extra.borrow_mut() = Extra::Native(Box::new(GdImageData {
+        ptr: im,
+        brush: None,
+        tile: None,
+    }));
     Zval::Obj(obj)
 }
 
@@ -1414,7 +1420,11 @@ fn helper_imagepolygon(vm: &mut Vm, args: &mut CallArgs, fn_name: &str, filled: 
 
     let nelem = arr.len() as i64;
     if npoints < 3 {
-        vm.arg_value_error(3, "must be greater than or equal to 3");
+        if has_arg(args, 3) && !arg(args, 3).is_null() {
+            vm.arg_value_error(3, "must be greater than or equal to 3");
+        } else {
+            vm.arg_value_error(2, "must have at least 3 points");
+        }
         return Zval::Null;
     }
     if nelem < npoints * 2 {
@@ -1502,24 +1512,38 @@ fn imagesetthickness(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn imagesetbrush(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+    let a0 = arg(args, 0);
+    let a1 = arg(args, 1);
+    let Some(im) = get_image(vm, &a0, 1) else {
         return Zval::Null;
     };
-    let Some(brush) = get_image(vm, &arg(args, 1), 2) else {
+    let Some(brush) = get_image(vm, &a1, 2) else {
         return Zval::Null;
     };
     unsafe { gdImageSetBrush(im, brush) };
+    if let Zval::Obj(obj) = a0.deref() {
+        obj.native(|d: &mut GdImageData| {
+            d.brush = Some(a1.deref());
+        });
+    }
     Zval::Bool(true)
 }
 
 fn imagesettile(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let Some(im) = get_image(vm, &arg(args, 0), 1) else {
+    let a0 = arg(args, 0);
+    let a1 = arg(args, 1);
+    let Some(im) = get_image(vm, &a0, 1) else {
         return Zval::Null;
     };
-    let Some(tile) = get_image(vm, &arg(args, 1), 2) else {
+    let Some(tile) = get_image(vm, &a1, 2) else {
         return Zval::Null;
     };
     unsafe { gdImageSetTile(im, tile) };
+    if let Zval::Obj(obj) = a0.deref() {
+        obj.native(|d: &mut GdImageData| {
+            d.tile = Some(a1.deref());
+        });
+    }
     Zval::Bool(true)
 }
 
@@ -2924,7 +2948,7 @@ fn imageaffine(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 *cell = v;
             }
             _ => {
-                vm.arg_type_error(3, &format!("contains invalid type for element {}", i));
+                vm.arg_type_error(2, &format!("contains invalid type for element {}", i));
                 return Zval::Null;
             }
         }
@@ -9682,7 +9706,16 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
 ];
 
 // Owns native handles/scalars only; no collectable PHP references.
-crate::native_leaf!(GdImageData, GdImageData { ptr: _ });
+impl crate::object::NativeData for GdImageData {
+    fn trace(&self, f: &mut dyn FnMut(&Zval)) {
+        if let Some(brush) = &self.brush {
+            f(brush);
+        }
+        if let Some(tile) = &self.tile {
+            f(tile);
+        }
+    }
+}
 
 // Owns native handles/scalars only; no collectable PHP references.
 crate::native_leaf!(GdFontData, GdFontData { ptr: _, custom: _ });

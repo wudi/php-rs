@@ -59,11 +59,12 @@ pub fn parse(
     // sized "tried to allocate" values while lexbor is still held).
     let result = {
         let _pause = crate::mem::pause();
+        let xmloxide_source = normalize_non_uppercase_cdata(&source, &diagnostics);
         let parse_options = xmloxide::html5::Html5ParseOptions {
             scripting: false,
             fragment_context: None,
         };
-        xmloxide::html5::parse_html5_full_with_options(&source, &parse_options)
+        xmloxide::html5::parse_html5_full_with_options(&xmloxide_source, &parse_options)
     };
     let parsed = &result.document;
 
@@ -106,6 +107,73 @@ pub fn parse(
         }
     }
     (Some(doc), diagnostics)
+}
+
+/// Work around xmloxide 0.5.0 matching `<![cdata[` case-insensitively in
+/// foreign content: Lexbor already emits `incorrectly-opened-comment` at the
+/// exact `[` of every non-uppercase bogus CDATA declaration, so rewrite only
+/// those verified bogus comments to `<!--...-->` before passing to xmloxide.
+fn normalize_non_uppercase_cdata<'a>(
+    source: &'a str,
+    diagnostics: &[HtmlDiagnostic],
+) -> std::borrow::Cow<'a, str> {
+    let mut positions: Vec<usize> = Vec::new();
+    let bytes = source.as_bytes();
+    for d in diagnostics {
+        if d.tree || d.code != "incorrectly-opened-comment" || d.line == 0 || d.column == 0 {
+            continue;
+        }
+        let mut line = 1u32;
+        let mut idx = 0usize;
+        while line < d.line && idx < bytes.len() {
+            if bytes[idx] == b'\n' {
+                line += 1;
+            }
+            idx += 1;
+        }
+        if line != d.line {
+            continue;
+        }
+        let offset = idx + (d.column as usize).saturating_sub(1);
+        if offset >= 2
+            && offset + 7 <= bytes.len()
+            && &bytes[offset - 2..offset] == b"<!"
+            && bytes[offset] == b'['
+            && bytes[offset + 6] == b'['
+            && bytes[offset + 1..offset + 6].eq_ignore_ascii_case(b"CDATA")
+            && &bytes[offset + 1..offset + 6] != b"CDATA"
+        {
+            positions.push(offset);
+        }
+    }
+    if positions.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    let mut out = String::with_capacity(source.len() + positions.len() * 4);
+    let mut cursor = 0usize;
+    for offset in positions {
+        if offset < cursor + 2 {
+            continue;
+        }
+        let start = offset - 2;
+        out.push_str(&source[cursor..start]);
+        if let Some(rel_end) = bytes[offset..].iter().position(|&b| b == b'>') {
+            let end = offset + rel_end;
+            out.push_str("<!--");
+            out.push_str(&source[offset..end]);
+            out.push_str("-->");
+            cursor = end + 1;
+        } else {
+            out.push_str("<!--");
+            out.push_str(&source[offset..]);
+            out.push_str("-->");
+            cursor = bytes.len();
+        }
+    }
+    out.push_str(&source[cursor..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Owns a live lexbor HTML document until dropped (charges stay stacked).

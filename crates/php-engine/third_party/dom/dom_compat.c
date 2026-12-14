@@ -450,7 +450,7 @@ static int php_dom_shim_mem_close(void *context);
  * which is what makes stream wrappers, the stream context and open_basedir
  * apply. The Rust side reads the whole resource and hands back an owned copy;
  * returning 0 means "not handled", -1 means "failed". */
-typedef int (*php_dom_shim_io_read_cb)(const char *url, char **data, int *len);
+typedef int (*php_dom_shim_io_read_cb)(const char *url, char **data, int *len, char **charset);
 
 static _Thread_local php_dom_shim_io_read_cb php_dom_shim_io_reader = NULL;
 static _Thread_local xmlParserInputBufferPtr (*php_dom_shim_orig_ib_create)(const char *,
@@ -461,24 +461,34 @@ static xmlParserInputBufferPtr php_dom_shim_ib_create(const char *URI, xmlCharEn
 	php_dom_shim_mem_input *in;
 	xmlParserInputBufferPtr pib;
 	char *data = NULL;
+	char *charset = NULL;
 	int len = 0;
 	int rc;
 
 	if (php_dom_shim_io_reader == NULL) {
 		return php_dom_shim_orig_ib_create(URI, enc);
 	}
-	rc = php_dom_shim_io_reader(URI, &data, &len);
+	rc = php_dom_shim_io_reader(URI, &data, &len, &charset);
 	if (rc == 0) {
+		free(charset);
 		/* not a URL PHP should serve: libxml2's own file loader */
 		return php_dom_shim_orig_ib_create(URI, enc);
 	}
 	if (rc < 0) {
+		free(charset);
 		/* ext/libxml returns NULL here too; xmlNewInputFromFile then raises
 		 * the "failed to load external entity" error. Falling back to
 		 * libxml2's loader would read the file without PHP's streams, which
 		 * is exactly the open_basedir and entity-loader bypass PHP blocks. */
 		return NULL;
 	}
+	if (enc == XML_CHAR_ENCODING_NONE && charset != NULL) {
+		enc = xmlParseCharEncoding(charset);
+		if (enc <= XML_CHAR_ENCODING_NONE) {
+			enc = XML_CHAR_ENCODING_NONE;
+		}
+	}
+	free(charset);
 	in = malloc(sizeof(*in));
 	if (in == NULL) {
 		free(data);
@@ -2099,8 +2109,48 @@ static void php_dom_shim_unlink_wrapped_entity(void *payload, void *table, const
 	}
 }
 
+static void php_dom_shim_sync_entity_references(xmlDocPtr doc)
+{
+	xmlNodePtr node = doc->children;
+
+	while (node != NULL) {
+		if (node->type == XML_ENTITY_REF_NODE) {
+			xmlEntityPtr entity = xmlGetDocEntity(doc, node->name);
+			node->children = (xmlNodePtr) entity;
+			node->last = (xmlNodePtr) entity;
+			node->content = entity ? entity->content : NULL;
+		} else if (node->type == XML_ELEMENT_NODE) {
+			for (xmlAttrPtr attr = node->properties; attr != NULL; attr = attr->next) {
+				for (xmlNodePtr child = attr->children; child != NULL; child = child->next) {
+					if (child->type == XML_ENTITY_REF_NODE) {
+						xmlEntityPtr entity = xmlGetDocEntity(doc, child->name);
+						child->children = (xmlNodePtr) entity;
+						child->last = (xmlNodePtr) entity;
+						child->content = entity ? entity->content : NULL;
+					}
+				}
+			}
+			if (node->children != NULL) {
+				node = node->children;
+				continue;
+			}
+		}
+
+		while (node->next == NULL) {
+			node = node->parent;
+			if (node == NULL || node == (xmlNodePtr) doc) {
+				return;
+			}
+		}
+		node = node->next;
+	}
+}
+
 void php_dom_shim_dtd_unlink_entities(xmlDtdPtr dtd)
 {
+	if (dtd->doc != NULL) {
+		php_dom_shim_sync_entity_references(dtd->doc);
+	}
 	if (dtd->entities != NULL) {
 		xmlHashScan(dtd->entities, php_dom_shim_unlink_wrapped_entity, dtd->entities);
 	}

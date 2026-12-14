@@ -276,7 +276,7 @@ pub const INI_DEFAULTS: &[(&str, &str)] = &[
     ("session.sid_length", "32"),
     ("session.sid_bits_per_character", "4"),
     ("session.lazy_write", "1"),
-    ("session.upload_progress.enabled", "1"),
+    ("session.upload_progress.enabled", "0"),
     ("session.upload_progress.cleanup", "1"),
     ("session.upload_progress.prefix", "upload_progress_"),
     (
@@ -335,14 +335,26 @@ pub fn is_session_ini(name: &[u8]) -> bool {
     name.starts_with(b"session.")
 }
 
-/// `SESSION_CHECK_ACTIVE_STATE` / `SESSION_CHECK_OUTPUT_STATE`, shared by every
-/// session INI handler; returns false when the change is refused.
-fn check_states(vm: &mut Vm) -> bool {
+/// `SESSION_CHECK_ACTIVE_STATE` / `SESSION_CHECK_OUTPUT_STATE` /
+/// `SESSION_CHECK_UPLOAD_PROGRESS_STATE`, shared by every session INI handler;
+/// returns false when the change is refused.
+fn check_states(vm: &mut Vm, startup: bool) -> bool {
     if vm.ext.session.status == Status::Active {
         already_started_error(
             vm,
             crate::vm::errors::E::WARNING,
             "Session ini settings cannot be changed when a session is active",
+        );
+        return false;
+    }
+    if !startup
+        && vm
+            .ini
+            .get(b"session.upload_progress.enabled".as_slice())
+            .is_some_and(|v| ini_bool(v.as_bytes()))
+    {
+        vm.plain_error(
+            "Session ini settings cannot be changed at runtime when session.upload_progress.enabled is On",
         );
         return false;
     }
@@ -427,7 +439,7 @@ fn strtol_c(v: &[u8], radix: i64) -> (i64, bool) {
 /// A session directive's `on_modify` handler (session.c:605-910). Returns
 /// false when the handler returns FAILURE, so the caller keeps the old value.
 pub fn ini_handler(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool {
-    if !check_states(vm) {
+    if !check_states(vm, startup) {
         return false;
     }
     // the message a handler raises is prefixed per stage; `-d`/the ini file

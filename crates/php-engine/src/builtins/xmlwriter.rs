@@ -174,8 +174,13 @@ fn name_chk(vm: &mut Vm, argno: usize, subject: &str, name: &[u8]) -> bool {
     if super::xml_names::name(name) {
         return true;
     }
+    let reported = if vm.this().is_some() {
+        argno.saturating_sub(1)
+    } else {
+        argno
+    };
     vm.arg_value_error(
-        argno,
+        reported,
         &format!(
             "must be a valid {subject}, \"{}\" given",
             String::from_utf8_lossy(name)

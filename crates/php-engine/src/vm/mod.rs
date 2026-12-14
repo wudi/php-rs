@@ -3331,6 +3331,9 @@ impl Vm<'_> {
     /// `stream_close()` that bails does not stop it: Zend catches the bailout
     /// and retries the list, so the remaining streams still close.
     fn close_resources(&mut self) {
+        // Release BG(last_http_headers) before closing open streams so a
+        // user-space stream_close() at shutdown sees NULL (GH-25693).
+        self.ext.last_http_headers = None;
         let had = self.bailout;
         let had_exiting = self.exiting;
         let mut bailed = false;

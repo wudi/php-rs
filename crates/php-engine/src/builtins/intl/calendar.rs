@@ -885,6 +885,10 @@ fn set_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
+    if !t.is_finite() {
+        set_obj(&o, icu::U_ILLEGAL_ARGUMENT_ERROR, None);
+        return Zval::Bool(check(vm, &o, "Call to underlying method failed"));
+    }
     let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::ucal_setMillis(cal, t, &mut status) };

@@ -454,14 +454,9 @@ fn mknod(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 fn access_impl(vm: &mut Vm, a: &CallArgs, eaccess: bool) -> Zval {
     let path = vm.zval_to_bytes_silent(a.first().as_deref().unwrap_or(&Zval::Null));
-    if path.is_empty() {
-        if eaccess {
-            // posix.c: zend_argument_must_not_be_empty_error(1)
-            vm.arg_value_error(1, "must not be empty");
-        } else {
-            last_error(vm, libc::EIO);
-            return Zval::Bool(false);
-        }
+    if path.is_empty() || path.len() >= libc::PATH_MAX as usize {
+        // posix.c: expand_filepath() returns NULL for empty or >= MAXPATHLEN paths
+        vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
     let mode = a

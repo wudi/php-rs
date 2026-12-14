@@ -226,12 +226,29 @@ fn set_encoding(vm: &mut Vm, obj: &ZObj, is_src: bool, name: &[u8]) -> bool {
     true
 }
 
+fn is_converting(obj: &ZObj) -> bool {
+    obj.native(|data: &mut ConvData| {
+        data.src.as_ref().is_some_and(|c| c.0.active.get())
+            || data.dest.as_ref().is_some_and(|c| c.0.active.get())
+    })
+    .unwrap_or(false)
+}
+
 /// `UConverter::__construct` (converter.c:522): the source converter first,
 /// then the destination; a failure throws `IntlException`.
 fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
+    if is_converting(&o) {
+        throw_failure(
+            vm,
+            &o,
+            U_INVALID_STATE_ERROR,
+            "Cannot reinitialize converter while conversion is in progress",
+        );
+        return Zval::Null;
+    }
     let dest = if has_arg(a, 0) && !arg(a, 0).is_null() {
         vm.zval_to_bytes_silent(&arg(a, 0))
     } else {
@@ -261,6 +278,15 @@ fn do_set_encoding(vm: &mut Vm, a: &mut CallArgs, is_src: bool) -> Zval {
         return Zval::Null;
     };
     reset_obj(vm, &o);
+    if is_converting(&o) {
+        throw_failure(
+            vm,
+            &o,
+            U_INVALID_STATE_ERROR,
+            "Cannot change encoding while conversion is in progress",
+        );
+        return Zval::Bool(false);
+    }
     let enc = vm.zval_to_bytes_silent(&arg(a, 0));
     Zval::Bool(set_encoding(vm, &o, is_src, &enc))
 }

@@ -427,6 +427,32 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         handle_exec_error(vm, PCRE2_ERROR_INTERNAL);
         return None;
     }
+    // In-pattern (*UTF) / (*UTF8) enables UTF mode without the /u modifier,
+    // so PCRE2_NEVER_BACKSLASH_C was not set at compile time. Reject \C in
+    // UTF mode here to match php_pcre.c.
+    let mut all_options: u32 = 0;
+    let mut has_backslash_c: u32 = 0;
+    unsafe {
+        pcre2_pattern_info_8(
+            re,
+            PCRE2_INFO_ALLOPTIONS,
+            &mut all_options as *mut _ as *mut libc::c_void,
+        );
+        pcre2_pattern_info_8(
+            re,
+            PCRE2_INFO_HASBACKSLASHC,
+            &mut has_backslash_c as *mut _ as *mut libc::c_void,
+        );
+    }
+    if all_options & PCRE2_UTF != 0 && has_backslash_c != 0 {
+        unsafe { pcre2_code_free_8(re) };
+        fwarn(
+            vm,
+            b"Compilation failed: using \\C is incompatible with UTF-8 mode",
+        );
+        handle_exec_error(vm, PCRE2_ERROR_INTERNAL);
+        return None;
+    }
     let mut jit = false;
     if jit_on {
         let rc = unsafe { pcre2_jit_compile_8(re, PCRE2_JIT_COMPLETE) };

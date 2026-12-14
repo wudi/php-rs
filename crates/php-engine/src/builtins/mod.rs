@@ -635,22 +635,27 @@ pub fn zpp_arg_override(
     let candidate = match (b0, b1) {
         (b'_', b'_') => name.len() == 11,              // __construct
         (b'a', b'd') => name.len() == 3,               // add
-        (b'c', b'o') => name.len() == 5,               // count
+        (b'c', b'o') => matches!(name.len(), 5 | 7),   // count / compare
         (b'c', b'r') => name.len() == 14,              // createinstance
+        (b'd', b'i') => matches!(name.len(), 3 | 6),   // div / divmod
         (b'f', b'e') => name.len() == 12,              // fetch_object
         (b'f', b'p') => name.len() == 7,               // fputcsv
         (b'f', b'r') => name.len() == 12,              // fromcallable
         (b'g', b'e') => matches!(name.len(), 16 | 17), // get_parent_class / get_class_methods
         (b'h', b'a') => name.len() == 11,              // hash_equals
         (b'i', b'n') => matches!(name.len(), 7 | 9 | 21 | 23), // ini_set/ini_alter/intlcal_*
+        (b'm', b'o') => name.len() == 3,               // mod
+        (b'm', b'u') => name.len() == 3,               // mul
         (b'm', b'y') => name.len() == 19,              // mysqli_fetch_object
         (b'n', b'u') => name.len() == 13,              // number_format
         (b'o', b'f') => matches!(name.len(), 9 | 11 | 12), // offsetget/set/unset/exists
+        (b'p', b'o') => matches!(name.len(), 3 | 6),   // pow / powmod
         (b'r', b'e') => name.len() == 6,               // remove
         (b's', b'e') => name.len() == 11,              // settimezone
         (b's', b'i') => name.len() == 6,               // sizeof
         (b's', b'o') => name.len() >= 10,              // sodium_*
         (b's', b't') => name.len() == 5,               // strtr
+        (b's', b'u') => name.len() == 3,               // sub
         (b'x', b'm') => name.len() >= 23,              // xml_set_*_handler
         _ => false,
     };

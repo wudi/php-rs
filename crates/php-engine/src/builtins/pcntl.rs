@@ -18,8 +18,10 @@ use crate::zval::{ZStr, Zval};
 
 use super::{arg, has_arg};
 
-/// `PCNTL_G(num_signals)`: NSIG. macOS has no realtime signals, so SIGRTMAX
-/// does not raise it (pcntl.c:216's SIGRTMAX branch is compiled out).
+/// `PCNTL_G(num_signals)`: NSIG (65 on Linux with realtime signals, 32 on macOS).
+#[cfg(target_os = "linux")]
+pub const NSIG: i64 = 65;
+#[cfg(not(target_os = "linux"))]
 pub const NSIG: i64 = 32;
 
 /// `PCNTL_G(...)`: per-request state. The signal table maps a signal number to
@@ -307,7 +309,10 @@ fn siginfo_to_zval(signo: i64, s: &SigInfo) -> ZArray {
             a.set(Key::from_bytes(b"pid"), zl(s.pid));
             a.set(Key::from_bytes(b"uid"), zl(s.uid));
         }
-        x if x == libc::SIGUSR1 as i64 || x == libc::SIGUSR2 as i64 => {
+        x if x == libc::SIGUSR1 as i64
+            || x == libc::SIGUSR2 as i64
+            || (cfg!(target_os = "linux") && (34..=64).contains(&x)) =>
+        {
             a.set(Key::from_bytes(b"pid"), zl(s.pid));
             a.set(Key::from_bytes(b"uid"), zl(s.uid));
         }
@@ -631,27 +636,55 @@ fn waitid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     clear_errno();
-    // SAFETY: `info` is a full siginfo_t the kernel fills.
-    let r = unsafe {
-        libc::waitid(
-            idtype as libc::idtype_t,
-            id as libc::id_t,
-            &mut info,
-            options as libc::c_int,
-        )
+    #[cfg(target_os = "linux")]
+    let (r, ru) = {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        let has_ru = nargs(vm) > 4;
+        if has_ru {
+            set_ref(a.get(4).as_deref(), Zval::arr(ZArray::new()));
+        }
+        let ru_ptr = if has_ru {
+            &mut ru as *mut libc::rusage
+        } else {
+            std::ptr::null_mut()
+        };
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                idtype as libc::c_long,
+                id as libc::c_long,
+                &mut info as *mut libc::siginfo_t,
+                options as libc::c_long,
+                ru_ptr,
+            ) as libc::c_int
+        };
+        (r, has_ru.then_some(ru))
     };
+    #[cfg(not(target_os = "linux"))]
+    let (r, ru): (libc::c_int, Option<libc::rusage>) = (
+        unsafe {
+            libc::waitid(
+                idtype as libc::idtype_t,
+                id as libc::id_t,
+                &mut info,
+                options as libc::c_int,
+            )
+        },
+        None,
+    );
     if r == -1 {
         set_last_error(vm, errno());
         return Zval::Bool(false);
     }
-    // macOS has neither HAVE_WAIT6 nor a raw-syscall waitid, so the POSIX
-    // branch runs: $resource_usage is never touched (pcntl.c:457).
     if info.si_signo > 0 {
         let s = SigInfo::from_native(libc::SIGCHLD, &info);
         set_ref(
             a.get(2).as_deref(),
             Zval::arr(siginfo_to_zval(libc::SIGCHLD as i64, &s)),
         );
+        if let Some(ru) = ru {
+            set_ref(a.get(4).as_deref(), Zval::arr(rusage_to_array(&ru)));
+        }
     }
     Zval::Bool(true)
 }

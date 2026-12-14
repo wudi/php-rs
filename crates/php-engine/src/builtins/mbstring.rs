@@ -5094,10 +5094,149 @@ struct Encoder {
 /// The `mb_convert_buf` side of `mb_decode_mimeheader`: a codec output is
 /// collected and encoded by the `end` pass at finish. UUEncode still opens
 /// its stream there, so even empty input produces the `begin` line.
+#[derive(Default)]
+struct UuencodeStream {
+    out: Vec<u8>,
+    started: bool,
+    bytes_encoded: usize,
+    n_cached_bits: u8,
+    cached_bits: u32,
+}
+
+impl UuencodeStream {
+    fn feed(&mut self, input: &[u32], end: bool) {
+        let mut idx = 0usize;
+        let mut len = input.len();
+        if !self.started {
+            self.out.extend_from_slice(b"begin 0644 filename\n");
+            self.out.push((len.min(45) as u8) + 32);
+            self.started = true;
+        } else if len == 0 && end && self.bytes_encoded == 0 && self.n_cached_bits == 0 {
+            self.out.pop();
+            return;
+        } else {
+            let mut back = (self.bytes_encoded * 4 / 3) + 1;
+            if self.n_cached_bits != 0 {
+                back += if self.n_cached_bits == 2 { 1 } else { 2 };
+            }
+            let pos = self.out.len() - back;
+            let cached_bytes = match self.n_cached_bits {
+                0 => 0,
+                2 => 1,
+                _ => 2,
+            };
+            self.out[pos] = ((self.bytes_encoded + len + cached_bytes).min(45) as u8) + 32;
+
+            if self.n_cached_bits != 0 {
+                if self.n_cached_bits == 2 {
+                    let w = self.cached_bits;
+                    let w2 = if len > 0 {
+                        len -= 1;
+                        let v = input[idx];
+                        idx += 1;
+                        v
+                    } else {
+                        0
+                    };
+                    let w3 = if len > 0 {
+                        len -= 1;
+                        let v = input[idx];
+                        idx += 1;
+                        v
+                    } else {
+                        0
+                    };
+                    self.out.push(uuenc(((w << 4) + ((w2 >> 4) & 0xF)) as u8));
+                    self.out
+                        .push(uuenc((((w2 & 0xF) << 2) + ((w3 >> 6) & 0x3)) as u8));
+                    self.out.push(uuenc((w3 & 0x3F) as u8));
+                } else {
+                    let w2 = self.cached_bits;
+                    let w3 = if len > 0 {
+                        len -= 1;
+                        let v = input[idx];
+                        idx += 1;
+                        v
+                    } else {
+                        0
+                    };
+                    self.out.push(uuenc(((w2 << 2) + ((w3 >> 6) & 0x3)) as u8));
+                    self.out.push(uuenc((w3 & 0x3F) as u8));
+                }
+                self.n_cached_bits = 0;
+                self.cached_bits = 0;
+                self.bytes_encoded += 3;
+                if self.bytes_encoded >= 45 {
+                    self.out.push(b'\n');
+                    if len > 0 || !end {
+                        self.out.push((len.min(45) as u8) + 32);
+                    }
+                    self.bytes_encoded = 0;
+                }
+            }
+        }
+
+        while len > 0 {
+            let w = input[idx];
+            idx += 1;
+            len -= 1;
+            if len == 0 && !end {
+                self.out.push(uuenc(((w >> 2) & 0x3F) as u8));
+                self.cached_bits = w & 0x3;
+                self.n_cached_bits = 2;
+                break;
+            }
+            let w2 = if len > 0 {
+                len -= 1;
+                let v = input[idx];
+                idx += 1;
+                v
+            } else {
+                0
+            };
+            if len == 0 && !end {
+                self.out.push(uuenc(((w >> 2) & 0x3F) as u8));
+                self.out
+                    .push(uuenc((((w & 0x3) << 4) + ((w2 >> 4) & 0xF)) as u8));
+                self.cached_bits = w2 & 0xF;
+                self.n_cached_bits = 4;
+                break;
+            }
+            let w3 = if len > 0 {
+                len -= 1;
+                let v = input[idx];
+                idx += 1;
+                v
+            } else {
+                0
+            };
+            self.out.push(uuenc(((w >> 2) & 0x3F) as u8));
+            self.out
+                .push(uuenc((((w & 0x3) << 4) + ((w2 >> 4) & 0xF)) as u8));
+            self.out
+                .push(uuenc((((w2 & 0xF) << 2) + ((w3 >> 6) & 0x3)) as u8));
+            self.out.push(uuenc((w3 & 0x3F) as u8));
+            self.bytes_encoded += 3;
+            if self.bytes_encoded >= 45 {
+                self.out.push(b'\n');
+                if len > 0 || !end {
+                    self.out.push((len.min(45) as u8) + 32);
+                }
+                self.bytes_encoded = 0;
+            }
+        }
+
+        if self.bytes_encoded > 0 && end {
+            self.out.push(b'\n');
+        }
+    }
+}
+
 struct CodecOut {
     inner: Encoder,
-    /// the bytes (base64/qprint/uuencode) or codepoints (entities) to encode
+    /// the bytes (base64/qprint) or codepoints (entities) to encode
     pend: Vec<u32>,
+    uu: UuencodeStream,
 }
 
 impl CodecOut {
@@ -5105,13 +5244,19 @@ impl CodecOut {
         CodecOut {
             inner: Encoder::new(enc, mode),
             pend: Vec::new(),
+            uu: UuencodeStream::default(),
         }
     }
 
-    fn push(&mut self, cp: u32) {
+    fn push_chunk(&mut self, cps: &[u32]) {
         match self.inner.enc.kind {
-            Kind::Uuencode | Kind::Base64 | Kind::QPrint | Kind::HtmlEntities => self.pend.push(cp),
-            _ => self.inner.push(cp),
+            Kind::Uuencode => self.uu.feed(cps, false),
+            Kind::Base64 | Kind::QPrint | Kind::HtmlEntities => self.pend.extend_from_slice(cps),
+            _ => {
+                for &cp in cps {
+                    self.inner.push(cp);
+                }
+            }
         }
     }
 
@@ -5120,12 +5265,14 @@ impl CodecOut {
         if !is_codec(kind) {
             return self.inner.finish();
         }
-        let CodecOut { mut inner, pend } = self;
-        if kind == Kind::Uuencode && pend.is_empty() {
-            // `!buf->state`: the `end` pass writes the header and a zero
-            // length byte, and there is no group left to close the line
-            inner.out.extend_from_slice(b"begin 0644 filename\n ");
-            return inner.out;
+        let CodecOut {
+            mut inner,
+            pend,
+            mut uu,
+        } = self;
+        if kind == Kind::Uuencode {
+            uu.feed(&[], true);
+            return uu.out;
         }
         inner.out.extend_from_slice(&codec_encode(kind, &pend));
         inner.finish()
@@ -8726,7 +8873,7 @@ impl Scut {
             Kind::Iso2022Jp2004 => {
                 let k = self.f.ecache as usize;
                 self.f.ecache = 0;
-                if self.f.est == 1 && k <= mb_tables::JISX0213_U2_FB_TBL.len() {
+                if (self.f.est & 0xf) == 1 && k < mb_tables::JISX0213_U2_FB_TBL.len() {
                     let s = mb_tables::JISX0213_U2_FB_TBL[k] as u32;
                     if self.f.est & 0xff00 != 0x200 {
                         self.esc4(b'$', b'(', b'Q');
@@ -9226,10 +9373,10 @@ impl Scut {
                     let s2 = s1 & 0xff;
                     let k = (((s1 >> 8) & 0xff) - 0x7f) as usize;
                     let s1 = mb_tables::JISX0213_P2_OFS[k] as u32 + 0x21;
-                    if self.f.est & 0xff00 != 0x200 {
+                    if self.f.est & 0xff00 != 0x300 {
                         self.esc4(b'$', b'(', b'P');
                     }
-                    self.f.est = 0x200;
+                    self.f.est = 0x300;
                     self.out.push(s1 as u8);
                     self.out.push(s2 as u8);
                 }
@@ -12524,8 +12671,9 @@ fn decode_encoded_word(src: &[u8], p: usize, enc: &mut CodecOut) -> Option<usize
         return None;
     };
 
-    for u in units(incode, &bytes) {
-        enc.push(u.cp);
+    let cps: Vec<u32> = units(incode, &bytes).into_iter().map(|u| u.cp).collect();
+    for chunk in cps.chunks(128) {
+        enc.push_chunk(chunk);
     }
     // the word is terminated by `?=` when it was found, otherwise by e
     Some(if end + 2 <= e { end + 2 } else { e })
@@ -12575,7 +12723,7 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             continue;
         }
         if space_pending {
-            out.push(b' ' as u32);
+            out.push_chunk(&[b' ' as u32]);
             space_pending = false;
         }
         if c != b'\n' && c != b'\r' {
@@ -12584,8 +12732,12 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 end += 1;
             }
             // a run of ASCII; bytes >= 0x80 are not
-            for &b in &st[p..end] {
-                out.push(if b < 0x80 { b as u32 } else { BAD });
+            let run: Vec<u32> = st[p..end]
+                .iter()
+                .map(|&b| if b < 0x80 { b as u32 } else { BAD })
+                .collect();
+            for chunk in run.chunks(128) {
+                out.push_chunk(chunk);
             }
             p = end;
         }
@@ -12595,7 +12747,7 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             }
             // a whitespace run at the very end is dropped
             if p < e {
-                out.push(b' ' as u32);
+                out.push_chunk(&[b' ' as u32]);
             }
         }
     }

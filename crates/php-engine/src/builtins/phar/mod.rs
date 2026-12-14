@@ -951,7 +951,15 @@ pub fn verify_signature(
             openssl_verify_bytes(flags, body, sig, &pubkey)?;
             return Ok(hex_upper(sig));
         }
-        _ => {}
+        _ => {
+            let mut pubkey_path = fname.to_vec();
+            pubkey_path.extend_from_slice(b".pubkey");
+            if std::fs::metadata(bytes_to_str(&pubkey_path)).is_ok() {
+                return Err(
+                    "openssl public key found, but the signature does not use openssl".into(),
+                );
+            }
+        }
     }
     let digest = match flags {
         PHAR_SIG_MD5 => crate::builtins::hash::md5_digest(body).to_vec(),
@@ -1421,32 +1429,15 @@ fn read_signature(all: &[u8], fname: &[u8]) -> Result<(u32, Vec<u8>), String> {
     Ok((sig_flags, digest))
 }
 
-/// `phar_set_inode` (phar_internal.h:413): the low 16 bits of Zend's string
-/// hash over `archive +` a `memcpy` from the `zend_string*` object itself
-/// (not `ZSTR_VAL`). For a 1-byte name that copies the refcount byte (`1`),
-/// which is what 020/021.phpt observe.
+/// `phar_set_inode`: low 16 bits of Zend's string hash over `archive + name`
+/// (up to MAXPATHLEN = 1024 bytes).
 pub fn inode_of(fname: &[u8], name: &[u8]) -> u16 {
-    // Layout of `zend_string` on 64-bit: gc(8) + h(8) + len(8) + val[].
-    let mut header = [0u8; 24];
-    header[0] = 1; // refcount
-    // IS_STRING type_info low byte; remaining GC bits stay 0 for this probe.
-    header[4] = 6;
-    let len = name.len() as u64;
-    header[16..24].copy_from_slice(&len.to_ne_bytes());
     let total = fname.len().saturating_add(name.len()).min(1024); // MAXPATHLEN
     let mut tmp = Vec::with_capacity(total);
     let take_fname = fname.len().min(total);
     tmp.extend_from_slice(&fname[..take_fname]);
     let remain = total - tmp.len();
-    if remain > 0 {
-        let from_header = remain.min(header.len());
-        tmp.extend_from_slice(&header[..from_header]);
-        if remain > from_header {
-            // Past the header: bytes come from val[], i.e. the name itself.
-            let from_val = remain - from_header;
-            tmp.extend_from_slice(&name[..from_val.min(name.len())]);
-        }
-    }
+    tmp.extend_from_slice(&name[..remain.min(name.len())]);
     zend_hash_func(&tmp) as u16
 }
 

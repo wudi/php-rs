@@ -580,7 +580,7 @@ unsafe extern "C" fn on_end(user: *mut c_void, name: *const u8) {
         call_handler(vm, d, &h, args);
     }
 
-    if !d.data.is_undef() && vm.exception.is_none() {
+    if !d.data.is_undef() && vm.exception.is_none() && d.level > 0 {
         if d.lastwasopen {
             let data = d.data.clone();
             let idx = d.ctag_index;
@@ -608,7 +608,9 @@ unsafe extern "C" fn on_end(user: *mut c_void, name: *const u8) {
             *slot = None;
         }
     }
-    d.level -= 1;
+    if d.level > 0 {
+        d.level -= 1;
+    }
 }
 
 unsafe extern "C" fn on_cdata(user: *mut c_void, s: *const u8, len: c_int) {
@@ -1150,11 +1152,11 @@ fn xml_set_element_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                     }
                 };
             }
-            // neither parse matched: "Ozz", then the argument that is neither
-            // null nor a string names the type error
+            // neither parse matched: "Ozz", then the first invalid argument
+            // names the type error
             _ => {
-                let argno = match start_v.deref() {
-                    Zval::Null | Zval::Str(_) => 3,
+                let argno = match s {
+                    HArg::Clear | HArg::Callable(_) | HArg::Str(_) => 3,
                     _ => 2,
                 };
                 vm.arg_type_error(argno, "must be of type callable|string|null");

@@ -801,10 +801,16 @@ impl CData {
         }
         let mut bytes = [0; 8];
         match self.ty.scalar() {
-            Some(Scalar::Char) => match value {
-                Zval::Str(v) if v.len() == 1 => bytes[0] = v.as_bytes()[0],
-                _ => return false,
-            },
+            Some(Scalar::Char) => {
+                let Some(v) = vm.to_zstr(value) else {
+                    return false;
+                };
+                if v.len() == 1 {
+                    bytes[0] = v.as_bytes()[0];
+                } else {
+                    return false;
+                }
+            }
             Some(Scalar::Bool) => bytes[0] = u8::from(vm.is_true(value)),
             Some(Scalar::Float) => {
                 bytes[..4].copy_from_slice(&(vm.to_double_cast(value) as f32).to_ne_bytes())
@@ -1524,6 +1530,38 @@ fn read_buffer(vm: &mut Vm, value: &Zval, size: usize, parameter: usize) -> Opti
     }
 }
 
+fn check_read_bounds(vm: &mut Vm, value: &Zval, size: usize, parameter: usize) -> bool {
+    let attempt = if parameter == 1 { "attempt" } else { "Attempt" };
+    match value {
+        Zval::Str(text) => {
+            if size > text.len() {
+                error(vm, format!("{attempt} to read over string boundary"));
+                return false;
+            }
+            true
+        }
+        value => match data(value) {
+            Some(data) => {
+                if !data.check_size(size) {
+                    error(vm, format!("{attempt} to read over data boundary"));
+                    return false;
+                }
+                true
+            }
+            None => {
+                vm.arg_type_error(
+                    parameter,
+                    &format!(
+                        "must be of type FFI\\CData or string, {} given",
+                        value.value_name()
+                    ),
+                );
+                false
+            }
+        },
+    }
+}
+
 fn memcpy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !api_allowed(vm) {
         return Zval::Null;
@@ -1534,13 +1572,15 @@ fn memcpy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(size) = length(vm, &arg(args, 2), 3) else {
         return Zval::Null;
     };
+    if !data.check_size(size) {
+        return error(vm, "Attempt to write over data boundary");
+    }
     let Some(source) = read_buffer(vm, &arg(args, 1), size, 2) else {
         return Zval::Null;
     };
-    if !data.check_size(size)
-        || !data
-            .memory()
-            .is_ok_and(|address| address.copy_from(&source))
+    if !data
+        .memory()
+        .is_ok_and(|address| address.copy_from(&source))
     {
         return error(vm, "Attempt to write over data boundary");
     }
@@ -1554,10 +1594,15 @@ fn memcmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(size) = length(vm, &arg(args, 2), 3) else {
         return Zval::Null;
     };
-    let Some(left) = read_buffer(vm, &arg(args, 0), size, 1) else {
+    let a0 = arg(args, 0);
+    let a1 = arg(args, 1);
+    if !check_read_bounds(vm, &a0, size, 1) || !check_read_bounds(vm, &a1, size, 2) {
+        return Zval::Null;
+    }
+    let Some(left) = read_buffer(vm, &a0, size, 1) else {
         return Zval::Null;
     };
-    let Some(right) = read_buffer(vm, &arg(args, 1), size, 2) else {
+    let Some(right) = read_buffer(vm, &a1, size, 2) else {
         return Zval::Null;
     };
     Zval::Long(left.bytes.cmp(&right.bytes) as i64)

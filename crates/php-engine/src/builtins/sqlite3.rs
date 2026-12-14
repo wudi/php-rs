@@ -1616,7 +1616,7 @@ fn backup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ffi::sqlite3_backup_init(dest.db.get(), cdst.as_ptr(), source.db.get(), csrc.as_ptr())
     };
     let rc = if bk.is_null() {
-        unsafe { ffi::sqlite3_errcode(source.db.get()) }
+        unsafe { ffi::sqlite3_errcode(dest.db.get()) }
     } else {
         // the last step reports SQLITE_DONE on success; finish carries the
         // real verdict, as in ext/sqlite3
@@ -1629,7 +1629,7 @@ fn backup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         } else if rc == ffi::SQLITE_LOCKED {
             b"Backup failed: source database is locked".to_vec()
         } else {
-            with_prefix(b"Backup failed: ", &errmsg(source.db.get()))
+            with_prefix(b"Backup failed: ", &errmsg(dest.db.get()))
         };
         db_error(vm, &source, rc, &msg);
         return Zval::Bool(false);

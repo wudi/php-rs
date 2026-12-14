@@ -57,6 +57,8 @@ static int32_t copy_c(const char *s, char *out, int32_t cap) {
 // pattern through two private MessageFormat members. ICU keeps the
 // (otherwise unused) friend class MessageFormatAdapter for exactly this, so
 // redeclare it under the same name, as php-src does.
+U_CAPI void *U_EXPORT2 uhash_iget(const UHashtable *hash, int32_t key);
+
 U_NAMESPACE_BEGIN
 
 class MessageFormatAdapter {
@@ -67,6 +69,47 @@ public:
     }
     static const MessagePattern phpGetMessagePattern(MessageFormat *m) {
         return m->msgPattern;
+    }
+    static bool phpHasDateFormat(MessageFormat *m) {
+        if (m->cachedFormatters == nullptr) {
+            return false;
+        }
+        const MessagePattern &pattern = m->msgPattern;
+        int32_t count = pattern.countParts();
+        for (int32_t i = 0; i < count; i++) {
+            const MessagePattern::Part &part = pattern.getPart(i);
+            if (part.getType() != UMSGPAT_PART_TYPE_ARG_START
+                || part.getArgType() != UMSGPAT_ARG_TYPE_SIMPLE) {
+                continue;
+            }
+            icu::Format *fmt = static_cast<icu::Format *>(
+                uhash_iget(m->cachedFormatters, i));
+            if (dynamic_cast<icu::DateFormat *>(fmt) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static void phpSetTimeZone(MessageFormat *m, const TimeZone &tz) {
+        if (m->cachedFormatters == nullptr) {
+            return;
+        }
+        const MessagePattern &pattern = m->msgPattern;
+        int32_t count = pattern.countParts();
+        for (int32_t i = 0; i < count; i++) {
+            const MessagePattern::Part &part = pattern.getPart(i);
+            if (part.getType() != UMSGPAT_PART_TYPE_ARG_START
+                || part.getArgType() != UMSGPAT_ARG_TYPE_SIMPLE) {
+                continue;
+            }
+            icu::Format *fmt = static_cast<icu::Format *>(
+                uhash_iget(m->cachedFormatters, i));
+            icu::DateFormat *df = dynamic_cast<icu::DateFormat *>(fmt);
+            if (df != nullptr) {
+                df->setTimeZone(tz);
+            }
+        }
     }
 };
 
@@ -307,28 +350,25 @@ void phprs_msgfmt_types_free(void *tp) {
     delete reinterpret_cast<MsgTypes *>(tp);
 }
 
-// umsg_set_timezone(): put date.timezone on every cached DateFormat subformat.
+// umsg_set_timezone(): put date.timezone on every cached DateFormat subformat,
+// including date/time arguments nested inside plural/select/choice/selectordinal
+// and date skeletons.
 void phprs_msgfmt_set_timezone(void *mfp, const UChar *id, int32_t len,
                                UErrorCode *status) {
     icu::MessageFormat *mf = reinterpret_cast<icu::MessageFormat *>(mfp);
-    int32_t count = 0;
-    const icu::Format **formats = mf->getFormats(count);
-    if (formats == nullptr) {
+    if (!icu::MessageFormatAdapter::phpHasDateFormat(mf)) {
+        return;
+    }
+    std::unique_ptr<TimeZone> tz(TimeZone::createTimeZone(UnicodeString(id, len)));
+    if (!tz) {
         *status = U_MEMORY_ALLOCATION_ERROR;
         return;
     }
-    std::unique_ptr<TimeZone> used;
-    for (int32_t i = 0; i < count && U_SUCCESS(*status); i++) {
-        icu::DateFormat *df = dynamic_cast<icu::DateFormat *>(
-            const_cast<icu::Format *>(formats[i]));
-        if (df == nullptr) {
-            continue;
-        }
-        if (!used) {
-            used.reset(TimeZone::createTimeZone(UnicodeString(id, len)));
-        }
-        df->adoptTimeZone(used->clone());
+    if (*tz == TimeZone::getUnknown()) {
+        *status = U_ILLEGAL_ARGUMENT_ERROR;
+        return;
     }
+    icu::MessageFormatAdapter::phpSetTimeZone(mf, *tz);
 }
 
 int32_t phprs_msgfmt_format(void *mfp, const phprs_msgarg *args, int32_t n,
@@ -490,6 +530,13 @@ int32_t phprs_rbbi_get_rules(const void *bi, UChar *out, int32_t cap) {
         return 0;
     }
     return copy_u(rbbi->getRules(), out, cap);
+}
+
+int32_t phprs_locale_is_bogus(const char *locale) {
+    if (locale == nullptr) {
+        return 1;
+    }
+    return icu::Locale::createFromName(locale).isBogus() ? 1 : 0;
 }
 
 } // extern "C"

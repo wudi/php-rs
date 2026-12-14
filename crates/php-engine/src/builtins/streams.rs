@@ -1284,27 +1284,32 @@ fn open_wrapper_with_options(
     // the compress.bzip2 wrapper (bz2.c:281, php_stream_bzip2_wrapper)
     #[cfg(feature = "ext-bz2")]
     if registered && lower.starts_with(b"compress.bzip2://") {
-        // the wrapper's own opener returns NULL without logging on a bad mode,
-        // so the display layer falls back to "operation failed"
-        if super::bz2::bz2_mode_rejected(mode) {
+        // The wrapper opener runs without REPORT_ERRORS and returns NULL on
+        // failure without logging, so the display layer reports "operation failed".
+        let opened = (!super::bz2::bz2_mode_rejected(mode))
+            .then(|| {
+                super::bz2::bz_open(
+                    vm,
+                    path,
+                    mode,
+                    mode.first() == Some(&b'r'),
+                    mode.first() == Some(&b'w'),
+                    fname,
+                    ctx,
+                    false,
+                )
+            })
+            .flatten();
+        if let Some(mut o) = opened {
+            o.wrapper_type = Some("BZip2");
+            return Some(o);
+        }
+        if report_errors {
             vm.warn(format!(
                 "{fname}({shown}): Failed to open stream: operation failed"
             ));
-            return None;
         }
-        return super::bz2::bz_open(
-            vm,
-            path,
-            mode,
-            mode.first() == Some(&b'r'),
-            mode.first() == Some(&b'w'),
-            fname,
-            ctx,
-        )
-        .map(|mut o| {
-            o.wrapper_type = Some("BZip2");
-            o
-        });
+        return None;
     }
     // the compress.zlib wrapper (zlib_fopen_wrapper.c:281)
     #[cfg(feature = "ext-zlib")]
@@ -2543,10 +2548,7 @@ pub(crate) fn fclose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-/// The free half of `fclose`. `from_list` is the resource-list destructor,
-/// where `zend_resource_dtor` already set `res->type = -1` (zend_list.c:66),
-/// so a filter callback of the closing flush sees `$this->stream === null`.
-pub(crate) fn close_stream(
+pub(crate) fn flush_stream_on_close(
     vm: &mut Vm,
     r: &std::rc::Rc<crate::resource::Resource>,
     from_list: bool,
@@ -2596,6 +2598,17 @@ pub(crate) fn close_stream(
             }
         }
     }
+}
+
+/// The free half of `fclose`. `from_list` is the resource-list destructor,
+/// where `zend_resource_dtor` already set `res->type = -1` (zend_list.c:66),
+/// so a filter callback of the closing flush sees `$this->stream === null`.
+pub(crate) fn close_stream(
+    vm: &mut Vm,
+    r: &std::rc::Rc<crate::resource::Resource>,
+    from_list: bool,
+) {
+    flush_stream_on_close(vm, r, from_list);
     // a user-space stream runs the wrapper's stream_close first
     // (userspace.c:694); dropping the File closes the fd
     let mut kind = r.kind.borrow_mut();
@@ -3907,6 +3920,21 @@ fn stream_get_wrappers(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 /// `stream_set_chunk_size` (streamsfuncs.c:1424): the previous chunk size.
 fn stream_set_chunk_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
+    if let Zval::Resource(r) = &v
+        && let Some(old) = r.filter_chunk_size.get()
+    {
+        let size = crate::vm::ops::to_long(&arg(args, 1));
+        if size <= 0 {
+            vm.arg_value_error(2, "must be greater than 0");
+            return Zval::Bool(false);
+        }
+        if size > i32::MAX as i64 {
+            vm.arg_value_error(2, "is too large");
+            return Zval::Bool(false);
+        }
+        r.filter_chunk_size.set(Some(size as usize));
+        return Zval::Long(old as i64);
+    }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };

@@ -77,7 +77,7 @@ fn parse_url(url: &[u8]) -> Option<Url> {
     let ssl = u
         .scheme
         .as_deref()
-        .is_some_and(|s| s.len() > 3 && s[3] == b's');
+        .is_some_and(|s| s.len() > 3 && s[3].eq_ignore_ascii_case(&b's'));
     Some(Url {
         host,
         port: u.port.filter(|&p| p != 0).unwrap_or(21),

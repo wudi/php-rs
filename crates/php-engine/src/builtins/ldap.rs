@@ -2328,12 +2328,13 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         let modtype = match m.get(&modtype_key).map(|v| v.deref()) {
             Some(Zval::Long(n)) => n,
-            Some(_) => {
-                // php-src passes the `attrib` zval to zend_zval_value_name here
-                // (ldap.c:2691), so the message names that value's type
+            Some(other) => {
                 vm.arg_type_error(
                     3,
-                    "the value for option \"modtype\" must be of type int, string given",
+                    &format!(
+                        "the value for option \"modtype\" must be of type int, {} given",
+                        other.value_name()
+                    ),
                 );
                 return Zval::Null;
             }
@@ -3487,10 +3488,15 @@ fn ldap_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else if option == 18 || option == 19 {
         let dv = newval.deref();
         let Zval::Arr(a) = &dv else {
+            let opt_name = if option == 18 {
+                "LDAP_OPT_SERVER_CONTROLS"
+            } else {
+                "LDAP_OPT_CLIENT_CONTROLS"
+            };
             vm.arg_type_error(
                 3,
                 &format!(
-                    "must be of type array for the LDAP_OPT_CLIENT_CONTROLS option, {} given",
+                    "must be of type array for the {opt_name} option, {} given",
                     dv.value_name()
                 ),
             );

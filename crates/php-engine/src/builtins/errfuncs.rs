@@ -2222,7 +2222,7 @@ fn ini_restore(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
         return Zval::Null;
     }
-    vm.ini.remove(n.as_slice());
+    let prev = vm.ini.remove(n.as_slice());
     // zend_restore_ini_entry puts the startup value back — what `-d` and the
     // ini file set (`PG(configuration_hash)`) — and a directive nothing
     // configured reverts to its built-in default. The handler then runs with
@@ -2239,7 +2239,12 @@ fn ini_restore(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.ext.intl.default_locale = None;
     }
     let mut args = CallArgs::from([Zval::from(n.clone()), Zval::Str(startup.clone())]);
-    ini_set_impl(vm, &mut args, true);
+    if matches!(ini_set_impl(vm, &mut args, false), Zval::Bool(false)) || vm.exception.is_some() {
+        if let Some(prev) = prev {
+            vm.ini.insert(ZStr::from_slice(&n), prev);
+        }
+        return Zval::Null;
+    }
     // restoring is a runtime-stage change, so OnUpdateTimeout re-arms the
     // timer (zend_restore_ini_entry_cb passes ZEND_INI_STAGE_RUNTIME)
     if n == b"max_execution_time" {

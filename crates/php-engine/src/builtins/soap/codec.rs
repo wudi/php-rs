@@ -2255,6 +2255,12 @@ pub(super) fn parse_xml(xml: &[u8]) -> Result<Document, &'static str> {
     parse_document(xml, true, true).map_err(XmlError::message)
 }
 
+/// Typemap `to_xml()` fragments: `soap_xmlParseMemory` allows a DOCTYPE or PI
+/// before the root element, which `CallbackXml::parse` skips via `root_element()`.
+pub(super) fn parse_callback_xml(xml: &[u8]) -> Result<Document, &'static str> {
+    parse_document(xml, false, true).map_err(XmlError::message)
+}
+
 /// WSDL may carry an internal DTD subset for entity expansion (GHSA-rgrp entity
 /// fixture). SOAP envelopes still reject DTD outright.
 ///
@@ -2271,15 +2277,10 @@ fn parse_document(xml: &[u8], reject_dtd: bool, recover: bool) -> Result<Documen
     let mut tokens = xmlparser::Tokenizer::from(text.as_ref());
     while let Some(token) = tokens.next() {
         match token.map_err(|_| XmlError::Invalid)? {
-            xmlparser::Token::DtdStart { name, .. } | xmlparser::Token::EmptyDtd { name, .. } => {
+            xmlparser::Token::DtdStart { .. } | xmlparser::Token::EmptyDtd { .. } => {
                 if reject_dtd {
-                    // libxml's DTD node also participates in PHP's search for an Envelope.
-                    // Inspect the root's namespace declaration without loading the DTD.
-                    let version = if name.as_str() == "Envelope" {
-                        None
-                    } else {
-                        rejected_envelope_version(tokens)
-                    };
+                    // Inspect the root Envelope element's namespace declaration without loading the DTD.
+                    let version = rejected_envelope_version(tokens);
                     return Err(XmlError::Dtd(version));
                 }
                 break;

@@ -502,6 +502,11 @@ pub(super) fn scalar_type(words: &[&str]) -> Option<Type> {
     } else {
         Scalar::U32
     };
+    if words == ["__builtin_va_list"] {
+        return Some(Type::new(Kind::Pointer(Type::new(Kind::Scalar(
+            Scalar::Void,
+        )))));
+    }
     let scalar = match words {
         ["void"] => Scalar::Void,
         ["bool"] => Scalar::Bool,
@@ -529,9 +534,7 @@ pub(super) fn scalar_type(words: &[&str]) -> Option<Type> {
         ["uintptr_t" | "size_t"] => ulong_kind,
         ["float"] => Scalar::Float,
         ["double"] => Scalar::Double,
-        ["long", "double"] if cfg!(all(target_arch = "aarch64", target_os = "macos")) => {
-            Scalar::LongDouble
-        }
+        ["long", "double"] => Scalar::LongDouble,
         _ => return None,
     };
     Some(Type::new(Kind::Scalar(scalar)))

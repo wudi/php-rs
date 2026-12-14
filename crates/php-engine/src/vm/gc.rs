@@ -245,6 +245,23 @@ pub(crate) fn possible_ref_root(r: &KernelRc<Reference>) {
     );
 }
 
+/// Re-root collectable references/objects held inside an array whose refcount
+/// drops while remaining > 0 (for example, when a foreach loop tmpvar is freed
+/// after a mid-loop GC removed the cycle's reference from the root buffer).
+pub(crate) fn possible_array_roots(arr: &ArrayHandle) {
+    let Ok(flags) = GC_FLAGS.try_with(Cell::get) else {
+        return;
+    };
+    if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
+        return;
+    }
+    arr.for_each_entry(|_, v| {
+        if let Zval::Ref(r) = v {
+            possible_ref_root(&r.0);
+        }
+    });
+}
+
 /// After the collection a full buffer triggered, insert roots that survived
 /// and were not already buffered by a destructor (`GC_INFO` still clear).
 fn drain_overflow() {

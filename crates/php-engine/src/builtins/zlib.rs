@@ -863,7 +863,7 @@ impl GzHandle {
     }
 
     /// php_gziop_write: `gzwrite` the whole buffer.
-    pub fn write(&mut self, data: &[u8]) -> Option<usize> {
+    pub fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         self.written = true;
         let mut total = 0usize;
         let mut left = data.len();
@@ -876,16 +876,20 @@ impl GzHandle {
                     chunk as u32,
                 )
             };
-            if n < 0 {
-                return None;
+            if n <= 0 {
+                let mut errnum: std::ffi::c_int = 0;
+                unsafe { z::gzerror(self.gz, &mut errnum) };
+                let err = if errnum == z::Z_ERRNO {
+                    std::io::Error::last_os_error()
+                } else {
+                    std::io::Error::from_raw_os_error(libc::EIO)
+                };
+                return Err(err);
             }
             total += n as usize;
             left -= chunk;
-            if n == 0 {
-                break;
-            }
         }
-        Some(total)
+        Ok(total)
     }
 
     pub fn flush(&mut self) -> bool {

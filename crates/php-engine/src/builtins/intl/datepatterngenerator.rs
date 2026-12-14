@@ -182,6 +182,13 @@ fn ctor(vm: &mut Vm, o: &ZObj, locale: Option<&[u8]>) -> bool {
         _ => super::default_locale(&vm.ext.intl),
     };
     let loc_c = icu::cstring(loc.as_bytes());
+    if unsafe { icu::phprs_locale_is_bogus(loc_c.as_ptr()) } != 0 {
+        let code = icu::U_ILLEGAL_ARGUMENT_ERROR;
+        set_obj(o, code, Some("Invalid locale".to_string()));
+        set_error_code(vm, code);
+        set_custom_msg(vm, "Invalid locale");
+        return false;
+    }
     let mut status: i32 = U_ZERO_ERROR;
     let dtpg = unsafe { icu::udatpg_open(loc_c.as_ptr(), &mut status) };
     if icu::u_failure(status) {

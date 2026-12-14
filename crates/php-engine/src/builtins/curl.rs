@@ -1540,9 +1540,30 @@ fn dispatch_by_type(
             setopt_str(e, opt, &cs)
         }
         TYPE_OFF_T => setopt_off(e, opt, vm.to_long_cast(value)),
-        TYPE_FUNCTION | TYPE_BLOB => {
-            // shortcut: slist/blob options beyond HTTPHEADER and the
-            // callbacks handled above are not implemented; upgrade when one is hit
+        TYPE_BLOB => {
+            #[repr(C)]
+            struct CurlBlob {
+                data: *const c_void,
+                len: usize,
+                flags: std::ffi::c_uint,
+            }
+            const CURL_BLOB_COPY: std::ffi::c_uint = 1;
+            if value.is_null() {
+                unsafe { curl_sys::curl_easy_setopt(e.raw(), opt, std::ptr::null::<c_void>()) }
+            } else {
+                let Some(bytes) = vm.to_zstr(value) else {
+                    return curl_sys::CURLE_BAD_FUNCTION_ARGUMENT;
+                };
+                let blob = CurlBlob {
+                    data: bytes.as_bytes().as_ptr().cast(),
+                    len: bytes.as_bytes().len(),
+                    flags: CURL_BLOB_COPY,
+                };
+                unsafe { curl_sys::curl_easy_setopt(e.raw(), opt, &blob as *const CurlBlob) }
+            }
+        }
+        TYPE_FUNCTION => {
+            // shortcut: callback options beyond those handled above are not implemented
             curl_sys::CURLE_UNKNOWN_OPTION
         }
         _ => curl_sys::CURLE_UNKNOWN_OPTION,
@@ -3063,7 +3084,7 @@ fn curl_multi_setopt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 _ => "no array or string given".to_string(),
             };
             vm.arg_type_error(
-                2,
+                3,
                 &format!("must be a valid callback for option CURLMOPT_PUSHFUNCTION, {what}"),
             );
             return Zval::Bool(false);

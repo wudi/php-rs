@@ -659,6 +659,10 @@ fn socket_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 unsafe { libc::bind(st.fd, &sa as *const _ as *const libc::sockaddr, len) }
             }
             libc::AF_INET => {
+                if addr.contains(&0) {
+                    vm.arg_value_error(2, "must not contain any null bytes");
+                    return Zval::Null;
+                }
                 let Some(a) = set_inet_addr(vm, st, &addr) else {
                     return Zval::Bool(false);
                 };
@@ -672,6 +676,10 @@ fn socket_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
             }
             libc::AF_INET6 => {
+                if addr.contains(&0) {
+                    vm.arg_value_error(2, "must not contain any null bytes");
+                    return Zval::Null;
+                }
                 let Some((a, scope)) = set_inet6_addr(vm, st, &addr) else {
                     return Zval::Bool(false);
                 };
@@ -747,6 +755,10 @@ fn socket_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     vm.arg_value_error(3, "cannot be null when the socket type is AF_INET");
                     return Zval::Null;
                 }
+                if addr.contains(&0) {
+                    vm.arg_value_error(2, "must not contain any null bytes");
+                    return Zval::Null;
+                }
                 let Some(a) = set_inet_addr(vm, st, &addr) else {
                     return Zval::Bool(false);
                 };
@@ -762,6 +774,10 @@ fn socket_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             libc::AF_INET6 => {
                 if port_is_null {
                     vm.arg_value_error(3, "cannot be null when the socket type is AF_INET6");
+                    return Zval::Null;
+                }
+                if addr.contains(&0) {
+                    vm.arg_value_error(2, "must not contain any null bytes");
                     return Zval::Null;
                 }
                 let Some((a, scope)) = set_inet6_addr(vm, st, &addr) else {
@@ -1218,6 +1234,10 @@ fn socket_sendto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     vm.arg_value_error(6, "cannot be null when the socket type is AF_INET");
                     return Zval::Null;
                 }
+                if addr.contains(&0) {
+                    vm.arg_value_error(5, "must not contain any null bytes");
+                    return Zval::Null;
+                }
                 let Some(a) = set_inet_addr(vm, st, &addr) else {
                     return Zval::Bool(false);
                 };
@@ -1230,6 +1250,10 @@ fn socket_sendto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             libc::AF_INET6 => {
                 if !has_port {
                     vm.arg_value_error(6, "cannot be null when the socket type is AF_INET6");
+                    return Zval::Null;
+                }
+                if addr.contains(&0) {
+                    vm.arg_value_error(5, "must not contain any null bytes");
                     return Zval::Null;
                 }
                 let Some((a, scope)) = set_inet6_addr(vm, st, &addr) else {
@@ -1511,11 +1535,13 @@ fn mcast_rfc3678(
         Zval::Arr(a) => (**a).clone(),
         Zval::Obj(o) => props_of(o),
         other => {
-            // php hardcodes the LEAVE spelling for both group directions
-            let opt = if source_op {
-                "MCAST_LEAVE_SOURCE_GROUP"
-            } else {
-                "MCAST_LEAVE_GROUP"
+            let opt = match optname {
+                libc::MCAST_JOIN_GROUP => "MCAST_JOIN_GROUP",
+                libc::MCAST_LEAVE_GROUP => "MCAST_LEAVE_GROUP",
+                libc::MCAST_BLOCK_SOURCE => "MCAST_BLOCK_SOURCE",
+                libc::MCAST_UNBLOCK_SOURCE => "MCAST_UNBLOCK_SOURCE",
+                libc::MCAST_JOIN_SOURCE_GROUP => "MCAST_JOIN_SOURCE_GROUP",
+                _ => "MCAST_LEAVE_SOURCE_GROUP",
             };
             vm.arg_type_error(
                 4,
@@ -2676,7 +2702,7 @@ fn socket_addrinfo_lookup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
     if let Zval::Arr(h) = arg(args, 2) {
-        if h.is_packed() {
+        if !h.is_empty() && h.is_packed() {
             vm.arg_value_error(
                 3,
                 "must only contain array keys \"ai_flags\", \"ai_socktype\", \"ai_protocol\", \
@@ -3201,6 +3227,10 @@ fn agg_walk(
 /// the socket (`php_set_inet_addr`).
 fn conv_sin_addr(c: &mut Conv, vm: &mut Vm, sock: &ZObj, v: &Zval) -> Option<[u8; 4]> {
     let s = vm.to_zstr(&v.deref())?;
+    if s.as_bytes().contains(&0) {
+        c.fail("must not contain any null bytes".to_string());
+        return None;
+    }
     let r = with_sock(sock, |st| set_inet_addr(vm, st, s.as_bytes()))?;
     if r.is_none() {
         c.fail(format!(
@@ -3213,6 +3243,10 @@ fn conv_sin_addr(c: &mut Conv, vm: &mut Vm, sock: &ZObj, v: &Zval) -> Option<[u8
 
 fn conv_sin6_addr(c: &mut Conv, vm: &mut Vm, sock: &ZObj, v: &Zval) -> Option<[u8; 16]> {
     let s = vm.to_zstr(&v.deref())?;
+    if s.as_bytes().contains(&0) {
+        c.fail("must not contain any null bytes".to_string());
+        return None;
+    }
     let r = with_sock(sock, |st| set_inet6_addr(vm, st, s.as_bytes()))?;
     if r.is_none() {
         c.fail(format!(

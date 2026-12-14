@@ -1690,7 +1690,11 @@ fn spl_autoload(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         lc = &lc[1..];
     }
     let lc = lc.to_ascii_lowercase();
-    let fi = vm.frames.len().saturating_sub(1);
+    let fi = vm
+        .frames
+        .iter()
+        .rposition(|f| f.func.op_array().is_some())
+        .unwrap_or(0);
     for ext in exts.as_bytes().split(|&c| c == b',') {
         let mut file = lc.clone();
         file.extend_from_slice(ext);

@@ -1542,7 +1542,7 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
                 b"systemId",
                 b"internalSubset",
             ],
-            M::Notation => &[],
+            M::Notation => &[b"publicId", b"systemId"],
             M::Entity => &[b"publicId", b"systemId", b"notationName"],
             M::PI => &[b"target", b"data"],
             M::Node | M::EntityRef => &[],

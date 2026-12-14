@@ -802,7 +802,7 @@ fn wrap(
     }
     let u = super::string::url_parse(path)?;
     let scheme = u.scheme.as_deref().unwrap_or_default();
-    let use_ssl = scheme.len() > 4 && scheme[4] == b's';
+    let use_ssl = scheme.len() > 4 && scheme[4].eq_ignore_ascii_case(&b's');
     if mode.iter().any(|c| b"awx+".contains(c)) {
         errors.push("HTTP wrapper does not support writeable connections".into());
         return None;
@@ -1656,7 +1656,11 @@ fn soap_redirect_path(u: &super::string::UrlParts<'_>, port: u16, loc: &[u8]) ->
     }
     let host = u.host.as_deref()?;
     let mut path = [scheme, b"://", host].concat();
-    let default_port = if scheme == b"https" { 443 } else { 80 };
+    let default_port = if scheme.eq_ignore_ascii_case(b"https") {
+        443
+    } else {
+        80
+    };
     if port != default_port {
         path.extend_from_slice(format!(":{port}").as_bytes());
     }

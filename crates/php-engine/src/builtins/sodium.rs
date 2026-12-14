@@ -1669,7 +1669,7 @@ fn sodium_crypto_stream_xchacha20_xor_ic(vm: &mut Vm, a: &mut CallArgs) -> Zval 
         "SODIUM_CRYPTO_STREAM_XCHACHA20_NONCEBYTES",
     ) || !need_len(
         vm,
-        3,
+        4,
         key.len(),
         STREAM_XCHACHA_KEYBYTES,
         "SODIUM_CRYPTO_STREAM_XCHACHA20_KEYBYTES",

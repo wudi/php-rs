@@ -437,15 +437,35 @@ pub fn configure_ini(seq: &[(char, Option<String>)]) {
         .and_then(|(_, v)| v.clone())
         .or_else(|| (!ignore).then(|| std::env::var("PHPRC").ok()).flatten());
     if let Some(path) = requested {
-        let mut path = PathBuf::from(path);
+        let single = PathBuf::from(&path);
         // `expand_filepath` fails when the path does not fit in
         // `MAXPATHLEN - 1`, including `cwd + relative` (GH-24139). The
         // kernel would still open a `./`-heavy path, so reject it here.
-        if !ini_path_exceeds_maxpathlen(&path) {
-            if path.is_dir() {
-                path.push("php.ini");
+        if !ini_path_exceeds_maxpathlen(&single) && single.is_file() {
+            loaded = single.canonicalize().ok().filter(|p| p.is_file());
+        } else {
+            // `-c` / `PHPRC` can be a PATH_SEPARATOR-delimited search path of
+            // directories; search php-cli.ini then php.ini across entries,
+            // skipping any entry whose resolved path exceeds MAXPATHLEN.
+            for name in ["php-cli.ini", "php.ini"] {
+                for entry in std::env::split_paths(&path) {
+                    if entry.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let mut candidate = entry;
+                    candidate.push(name);
+                    if ini_path_exceeds_maxpathlen(&candidate) {
+                        continue;
+                    }
+                    if let Some(found) = candidate.canonicalize().ok().filter(|p| p.is_file()) {
+                        loaded = Some(found);
+                        break;
+                    }
+                }
+                if loaded.is_some() {
+                    break;
+                }
             }
-            loaded = path.canonicalize().ok().filter(|p| p.is_file());
         }
     }
     if !ignore && let Some(dirs) = std::env::var_os("PHP_INI_SCAN_DIR") {

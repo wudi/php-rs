@@ -1342,6 +1342,9 @@ fn zval_filter(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) {
 
 /// `php_zval_filter_recursive`
 fn zval_filter_recursive(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) {
+    if vm.exception.is_some() || vm.stack_overflow() {
+        return;
+    }
     // ZVAL_DEREF: a reference element is followed and its target mutated, so
     // the variable the reference came from sees the filtered value
     if let Zval::Ref(r) = value {
@@ -1353,7 +1356,9 @@ fn zval_filter_recursive(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) 
     if let Zval::Arr(a) = value {
         let arr = ArrayHandle::make_mut(a);
         arr.edit_private_values(|el| {
-            zval_filter_recursive(vm, el, filter, ctx);
+            if vm.exception.is_none() {
+                zval_filter_recursive(vm, el, filter, ctx);
+            }
             false
         });
         return;

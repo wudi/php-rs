@@ -302,19 +302,6 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
         return false;
     }
     // `if (orig_format) msgformat_data_free(&mf_data);`
-    o.native(|d: &mut MsgFmtData| {
-        if !d.mf.is_null() {
-            unsafe { icu::umsg_close(d.mf) };
-            d.mf = std::ptr::null_mut();
-        }
-        if !d.types.is_null() {
-            unsafe { icu::phprs_msgfmt_types_free(d.types) };
-            d.types = std::ptr::null_mut();
-        }
-        d.orig_format = None;
-        d.tz_set = false;
-        d.error = Default::default();
-    });
     let spattern = match utf16_res(&pattern) {
         Ok(u) => u,
         Err(code) => {
@@ -344,19 +331,36 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
             &mut status,
         )
     };
-    o.native(|d: &mut MsgFmtData| {
-        d.mf = mf;
-        d.orig_format = Some(pattern.clone());
-        d.error.code = status;
-    });
-    if status == icu::U_PATTERN_SYNTAX_ERROR {
-        let msg = format!("pattern syntax error ({})", parse_error_string(&pe));
-        set_error_code(vm, status);
-        errors_custom_msg(vm, o, &msg);
+    if icu::u_failure(status) {
+        if !mf.is_null() {
+            unsafe { icu::umsg_close(mf) };
+        }
+        set_obj(o, status, None);
+        if status == icu::U_PATTERN_SYNTAX_ERROR {
+            let msg = format!("pattern syntax error ({})", parse_error_string(&pe));
+            set_error_code(vm, status);
+            errors_custom_msg(vm, o, &msg);
+            return false;
+        }
+        ctor_check(vm, o, "message formatter creation failed");
         return false;
     }
+    o.native(|d: &mut MsgFmtData| {
+        if !d.mf.is_null() {
+            unsafe { icu::umsg_close(d.mf) };
+        }
+        if !d.types.is_null() {
+            unsafe { icu::phprs_msgfmt_types_free(d.types) };
+            d.types = std::ptr::null_mut();
+        }
+        d.mf = mf;
+        d.orig_format = Some(pattern.clone());
+        d.tz_set = false;
+        d.error = Default::default();
+        d.error.code = status;
+    });
     ctor_check(vm, o, "message formatter creation failed");
-    icu::u_success(status)
+    true
 }
 
 /// `INTL_CTOR_CHECK_STATUS`.
@@ -410,6 +414,12 @@ fn temp_formatter(
     let o = vm.instantiate(&ce)?;
     let c = icu::cstring(loc.as_bytes());
     let mut pe = icu::UParseError::default();
+    if !loc.is_empty() && unsafe { icu::phprs_locale_is_bogus(c.as_ptr()) } != 0 {
+        o.native(|d: &mut MsgFmtData| {
+            d.error.code = super::U_ILLEGAL_ARGUMENT_ERROR;
+        });
+        return Some((o, pe));
+    }
     let mut status: i32 = U_ZERO_ERROR;
     let mf = unsafe {
         icu::umsg_open(
@@ -488,6 +498,14 @@ fn ensure_tz(vm: &mut Vm, o: &ZObj) -> bool {
         )
     };
     if icu::u_failure(status) {
+        if status == icu::U_ILLEGAL_ARGUMENT_ERROR {
+            let fname = vm.current_function_name();
+            let tz_str = String::from_utf8_lossy(&tz);
+            let msg = format!("{fname}(): No such time zone: \"{tz_str}\"");
+            errors_set(vm, o, status, &msg);
+            vm.throw_error("IntlException", msg);
+            return false;
+        }
         errors_set(vm, o, status, "Out of memory retrieving subformats");
         return false;
     }
@@ -524,7 +542,7 @@ enum Built {
 
 /// `umsg_format_helper` + `msgfmt_do_format`.
 fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
-    let Some(types) = ensure_types(vm, o) else {
+    let Some(_) = ensure_types(vm, o) else {
         return Zval::Bool(false);
     };
     if !ensure_tz(vm, o) {
@@ -566,6 +584,11 @@ fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
                     }
                 }
             }
+        };
+        // Re-fetch cached argument types on every iteration in case a previous
+        // argument's __toString() called setPattern() and freed the old table.
+        let Some(types) = ensure_types(vm, o) else {
+            break 'args;
         };
         let t = match &*k {
             Key::Int(i) => unsafe { icu::phprs_msgfmt_type_index(types, *i as i32) },
@@ -681,12 +704,20 @@ fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
                 break 'args;
             }
         };
+        if vm.exception.is_some() {
+            return Zval::Bool(false);
+        }
         names.push(name);
         built.push(b);
     }
-    if icu::u_failure(obj_code(o)) {
+    if vm.exception.is_some() || icu::u_failure(obj_code(o)) {
         return Zval::Bool(false);
     }
+    // Re-fetch the formatter handle after argument conversion in case
+    // __toString() called setPattern() and replaced the underlying handle.
+    let Some(mf) = mf_of(o) else {
+        return Zval::Bool(false);
+    };
     let ins: Vec<MsgArg> = built
         .iter()
         .enumerate()
@@ -772,6 +803,7 @@ fn format(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn format_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    error_reset(vm);
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
     let pattern = vm.zval_to_bytes_silent(&arg(a, 1));
     let values = match arg(a, 2) {
@@ -807,7 +839,7 @@ fn format_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             set_error_code(vm, status);
             set_custom_msg(vm, &msg);
         } else {
-            // msgformat_format.cpp sets no code here
+            set_error_code(vm, status);
             set_custom_msg(vm, "Creating message formatter failed");
         }
         return Zval::Bool(false);
@@ -902,6 +934,7 @@ fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn parse_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    error_reset(vm);
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
     let pattern = vm.zval_to_bytes_silent(&arg(a, 1));
     let message = vm.zval_to_bytes_silent(&arg(a, 2));
@@ -956,21 +989,30 @@ fn set_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut pe = icu::UParseError::default();
     let mut status: i32 = U_ZERO_ERROR;
-    unsafe {
-        icu::umsg_applyPattern(
-            mf,
-            if spattern.is_empty() {
-                std::ptr::null()
-            } else {
-                spattern.as_ptr()
-            },
-            spattern.len() as i32,
-            &mut pe,
-            &mut status,
-        )
-    };
+    // Clone the formatter and apply the pattern on the clone so an invalid
+    // pattern preserves the previous working formatter and pattern.
+    let new_mf = unsafe { icu::umsg_clone(mf, &mut status) };
+    if icu::u_success(status) && !new_mf.is_null() {
+        unsafe {
+            icu::umsg_applyPattern(
+                new_mf,
+                if spattern.is_empty() {
+                    std::ptr::null()
+                } else {
+                    spattern.as_ptr()
+                },
+                spattern.len() as i32,
+                &mut pe,
+                &mut status,
+            )
+        };
+    }
     set_obj(&o, status, None);
     if icu::u_failure(status) {
+        if !new_mf.is_null() {
+            unsafe { icu::umsg_close(new_mf) };
+        }
+        set_error_code(vm, status);
         let msg = format!(
             "Error setting symbol value at line {}, offset {}",
             pe.line, pe.offset
@@ -979,11 +1021,16 @@ fn set_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     o.native(|d: &mut MsgFmtData| {
+        if !d.mf.is_null() {
+            unsafe { icu::umsg_close(d.mf) };
+        }
+        d.mf = new_mf;
         d.orig_format = Some(pattern.clone());
         if !d.types.is_null() {
             unsafe { icu::phprs_msgfmt_types_free(d.types) };
             d.types = std::ptr::null_mut();
         }
+        d.tz_set = false;
     });
     Zval::Bool(true)
 }

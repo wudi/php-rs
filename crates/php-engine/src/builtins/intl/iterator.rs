@@ -108,7 +108,6 @@ pub fn parts(vm: &mut Vm, bi: ZObj, key_type: i64) -> Zval {
         return Zval::Null;
     };
     let o = vm.instantiate_raw(&ce);
-    let me = Zval::Obj(o.clone());
     let bi = Zval::Obj(bi);
     o.native(|d: &mut IterData| {
         d.parts = Some(PartsData {
@@ -118,7 +117,6 @@ pub fn parts(vm: &mut Vm, bi: ZObj, key_type: i64) -> Zval {
             index_right: 0,
             current: None,
         });
-        d.self_ref = Some(me);
     });
     Zval::Obj(o)
 }

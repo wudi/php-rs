@@ -243,8 +243,9 @@ impl Scope {
 }
 
 pub(super) fn function_target(slot: &Address) -> Option<Address> {
-    if let Some(target) = slot.pointer() {
-        target.function_pointer()?;
+    if let Some(target) = slot.pointer()
+        && target.function_pointer().is_some()
+    {
         return Some(target);
     }
     // Remembered provenance covers closures, which dladdr cannot name.
@@ -471,6 +472,24 @@ fn invoke(
             Err(message) => {
                 if vm.exception.is_some() {
                     return Zval::Null;
+                }
+                if message == "Incompatible pointer argument"
+                    && let Some(param_ty) = signature.parameters.get(index)
+                {
+                    let arg_val = super::arg(args, index);
+                    let found = if let Some(d) = data(&arg_val) {
+                        format!("'{}'", d.ty.name())
+                    } else {
+                        format!("PHP '{}'", arg_val.deref().type_name())
+                    };
+                    return error(
+                        vm,
+                        format!(
+                            "Passing incompatible argument {} of C function '{name}', expecting '{}', found {found}",
+                            index + 1,
+                            param_ty.name()
+                        ),
+                    );
                 }
                 return error(vm, message);
             }

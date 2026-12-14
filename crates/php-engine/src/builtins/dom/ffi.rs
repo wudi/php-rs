@@ -276,8 +276,12 @@ pub type EntityLoaderCb = unsafe extern "C" fn(
 ) -> *mut c_void;
 
 /// `php_dom_shim_io_read_cb`: 0 = not handled, -1 = failed, 1 = filled in.
-pub type IoReadCb =
-    unsafe extern "C" fn(url: *const c_char, data: *mut *mut c_char, len: *mut c_int) -> c_int;
+pub type IoReadCb = unsafe extern "C" fn(
+    url: *const c_char,
+    data: *mut *mut c_char,
+    len: *mut c_int,
+    charset: *mut *mut c_char,
+) -> c_int;
 
 /// `php_dom_shim_io_write_cb`: 0 = done, -1 = failed.
 pub type IoWriteCb =

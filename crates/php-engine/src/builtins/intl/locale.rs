@@ -402,11 +402,13 @@ fn opt_str(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Option<Vec<u8>>> {
 
 /// `zif_locale_get_default` / `Locale::getDefault`.
 fn get_default(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
+    error_reset(vm);
     Zval::from(super::default_locale(&vm.ext.intl))
 }
 
 /// `zif_locale_set_default` / `Locale::setDefault`.
 fn set_default(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -1202,7 +1204,10 @@ fn lookup(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if arr.is_empty() {
-        return Zval::Str(ZStr::empty());
+        return match fallback {
+            Some(f) => Zval::Str(ZStr::new(f)),
+            None => Zval::Str(ZStr::empty()),
+        };
     }
     match lookup_loc_range(vm, &loc_range, &arr, canonical) {
         Ok(Some(v)) => Zval::Str(ZStr::new(v)),
@@ -1317,6 +1322,7 @@ fn lookup_loc_range(
 
 /// `locale_accept_from_http` (locale_methods.cpp:1591).
 fn accept_from_http(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    error_reset(vm);
     let header = vm.zval_to_bytes_silent(&arg(a, 0));
     if header.len() > 157 {
         // bug #72533: each comma-separated fragment must fit too
@@ -1371,6 +1377,7 @@ fn accept_from_http(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn is_right_to_left(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    error_reset(vm);
     let mut loc = match path_arg(vm, a, 0) {
         Some(l) => l,
         None => return Zval::Null,

@@ -414,6 +414,9 @@ pub struct Stmt {
     /// `stmt->database_object_handle`: keeps the PDO object alive
     pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
+    /// Set while the driver is executing or stepping a statement so a SQL
+    /// callback (e.g. SQLite collation/UDF) cannot re-enter closeCursor/execute/fetch.
+    pub in_execute: Cell<bool>,
     /// `stmt->in_param_event`: set while `dispatch_param_event` runs so a
     /// parameter `__toString()` cannot rebind/re-execute mid-FOREACH.
     pub in_param_event: Cell<bool>,
@@ -475,6 +478,7 @@ impl Stmt {
             stmt_obj: RefCell::new(None),
             db_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
+            in_execute: Cell::new(false),
             in_param_event: Cell::new(false),
             bound_param_map: RefCell::new(None),
             parse_failed: Cell::new(false),
@@ -1058,6 +1062,7 @@ fn new_stmt_object(
         stmt_obj: RefCell::new(None),
         db_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
+        in_execute: Cell::new(false),
         in_param_event: Cell::new(false),
         bound_param_map: RefCell::new(None),
         parse_failed: Cell::new(false),
@@ -2665,16 +2670,32 @@ fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64
 /// `do_fetch_common`: fetch the next row unless already pre-fetched, then
 /// refresh the bound column variables.
 fn do_fetch_common(vm: &mut Vm, st: &Rc<Stmt>) -> bool {
+    if st.in_execute.get() {
+        vm.throw_error(
+            "Error",
+            "Cannot fetch from a PDOStatement while it is executing",
+        );
+        return false;
+    }
     if !st.executed.get() {
         return false;
     }
     let Some(d) = st.driver() else {
         return false;
     };
+    struct ExecGuard<'a>(&'a Cell<bool>);
+    impl Drop for ExecGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    st.in_execute.set(true);
+    let _guard = ExecGuard(&st.in_execute);
     let row = match d.fetch(vm, st) {
         Some(r) => r,
         None => return false,
     };
+    drop(_guard);
     st.column_count
         .set(st.column_count.get().max(row.len() as i64));
     *st.current.borrow_mut() = Some(row);
@@ -3530,6 +3551,13 @@ fn close_cursor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if !st.disallow_reentrant_param_event(vm) {
         return Zval::Null;
     }
+    if st.in_execute.get() {
+        vm.throw_error(
+            "Error",
+            "Cannot close the cursor of a PDOStatement while it is executing",
+        );
+        return Zval::Bool(false);
+    }
     st.clear_err();
     let ok = match st.driver() {
         Some(d) => d.close_cursor_checked(&st),
@@ -3747,7 +3775,13 @@ fn setup_fetch_mode_values(
                     Zval::Arr(a) if a.is_empty() => {}
                     Zval::Arr(_) => {
                         if ce.magic.ctor.is_none() {
-                            vm.arg_value_error(3, "must be empty when class provided in argument #2 ($class) does not have a constructor");
+                            vm.arg_value_error(
+                                argno + 2,
+                                &format!(
+                                    "must be empty when class provided in argument #{} ($class) does not have a constructor",
+                                    argno + 1
+                                ),
+                            );
                             return false;
                         }
                         cfg.ctor_args = Some(v.clone());
@@ -4035,6 +4069,13 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !st.disallow_reentrant_param_event(vm) {
         return Zval::Null;
     }
+    if st.in_execute.get() {
+        vm.throw_error(
+            "Error",
+            "Cannot execute a PDOStatement while it is executing",
+        );
+        return Zval::Bool(false);
+    }
     if st.executed.get() {
         if let Some(d) = st.driver() {
             d.close_cursor();
@@ -4088,11 +4129,20 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     }
+    struct ExecGuard<'a>(&'a Cell<bool>);
+    impl Drop for ExecGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    st.in_execute.set(true);
+    let _exec_guard = ExecGuard(&st.in_execute);
     let ok = if d.exec_pre(vm, &st) {
         d.execute(vm, &st)
     } else {
         false
     };
+    drop(_exec_guard);
     if st.parse_failed.get() {
         return Zval::Bool(false);
     }

@@ -616,20 +616,26 @@ fn session_init(
     timeout_argument_offset: i32,
 ) -> Option<*mut PhpRsSnmpSession> {
     ensure_init();
+    let arg_off = usize::from(vm.this().is_some());
+    let host_arg = 1 + arg_off;
+    let comm_arg = 2 + arg_off;
     if hostname.contains(&0) {
-        vm.arg_value_error(2, "must not contain any null bytes");
+        vm.arg_value_error(host_arg, "must not contain any null bytes");
         return None;
     }
     if hostname.len() >= MAX_NAME_LEN {
-        vm.arg_value_error(2, &format!("length must be lower than {MAX_NAME_LEN}"));
+        vm.arg_value_error(
+            host_arg,
+            &format!("length must be lower than {MAX_NAME_LEN}"),
+        );
         return None;
     }
     if community.contains(&0) {
-        vm.arg_value_error(3, "must not contain any null bytes");
+        vm.arg_value_error(comm_arg, "must not contain any null bytes");
         return None;
     }
     if community.is_empty() {
-        vm.arg_value_error(3, "must not be empty");
+        vm.arg_value_error(comm_arg, "must not be empty");
         return None;
     }
     if timeout_argument_offset != -1 {
@@ -664,7 +670,7 @@ fn session_init(
                 let tmp_port: i32 = s.parse().unwrap_or(-1);
                 if tmp_port < 0 || tmp_port > u16::MAX as i32 {
                     vm.arg_value_error(
-                        2,
+                        host_arg,
                         &format!("remote port must be between 0 and {}", u16::MAX),
                     );
                     return None;
@@ -685,7 +691,7 @@ fn session_init(
         let tmp_port: i32 = s.parse().unwrap_or(-1);
         if tmp_port < 0 || tmp_port > u16::MAX as i32 {
             vm.arg_value_error(
-                2,
+                host_arg,
                 &format!("remote port must be between 0 and {}", u16::MAX),
             );
             return None;
@@ -884,7 +890,7 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
     let (hostname, community, security, oid, ty, val) = if session_less {
         if version == VERSION_3 {
             if st & CMD_SET != 0 {
-                timeout_argument_offset = 10;
+                timeout_argument_offset = 11;
                 if has_arg(args, 10) {
                     timeout = to_long(&arg(args, 10));
                 }

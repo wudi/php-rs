@@ -181,6 +181,16 @@ pub enum FeIter {
     },
 }
 
+impl Drop for FeIter {
+    fn drop(&mut self) {
+        if let FeIter::Arr { arr, .. } = self
+            && ArrayHandle::strong_count(arr) > 1
+        {
+            crate::vm::gc::possible_array_roots(arr);
+        }
+    }
+}
+
 impl Vm<'_> {
     fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
         let iters = &mut self.frame_cold_mut(fi).iters;

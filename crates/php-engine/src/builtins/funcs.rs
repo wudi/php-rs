@@ -1208,19 +1208,23 @@ pub fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
         let d1 = c1.first().is_some_and(u8::is_ascii_digit);
         let d2 = c2.first().is_some_and(u8::is_ascii_digit);
         if d1 && d2 {
-            // strtol saturates overflowing positive components at LONG_MAX.
-            // Compare at full width before returning a normalized result.
-            let numeric_component = |digits: &[u8]| {
-                digits
+            // Compare arbitrary-length numeric components without fixed-width
+            // saturation: strip leading zeros, compare digit count, then bytes.
+            fn numeric_digits(digits: &[u8]) -> &[u8] {
+                let end = digits
                     .iter()
-                    .take_while(|digit| digit.is_ascii_digit())
-                    .fold(0i64, |value, digit| {
-                        value
-                            .saturating_mul(10)
-                            .saturating_add(i64::from(digit - b'0'))
-                    })
-            };
-            compare = numeric_component(c1).cmp(&numeric_component(c2)) as i32;
+                    .position(|d| !d.is_ascii_digit())
+                    .unwrap_or(digits.len());
+                let digits = &digits[..end];
+                let start = digits
+                    .iter()
+                    .position(|&b| b != b'0')
+                    .unwrap_or(digits.len());
+                &digits[start..]
+            }
+            let n1 = numeric_digits(c1);
+            let n2 = numeric_digits(c2);
+            compare = n1.len().cmp(&n2.len()).then_with(|| n1.cmp(n2)) as i32;
         } else if !d1 && !d2 {
             compare = norm(special_order(c1) - special_order(c2));
         } else if d1 {

@@ -24,7 +24,11 @@ pub fn intl_is_failure(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 pub fn intl_error_name(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    Zval::from(icu::error_name(to_long(&arg(a, 0)) as i32))
+    let code = to_long(&arg(a, 0));
+    match i32::try_from(code) {
+        Ok(c) => Zval::from(icu::error_name(c)),
+        Err(_) => Zval::from("[BOGUS UErrorCode]"),
+    }
 }
 
 pub static FUNCS: &[crate::builtins::signatures::Function] = &[

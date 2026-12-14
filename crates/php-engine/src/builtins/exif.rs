@@ -5158,12 +5158,18 @@ fn handle_xbm(bytes: &[u8]) -> Option<GfxInfo> {
         };
         let typ = name.rsplit(|&b| b == b'_').next().unwrap_or(name);
         if typ == b"width" {
+            if value <= 0 || value > i64::from(i32::MAX) {
+                return None;
+            }
             width = value as u32;
             if height != 0 {
                 break;
             }
         }
         if typ == b"height" {
+            if value <= 0 || value > i64::from(i32::MAX) {
+                return None;
+            }
             height = value as u32;
             if width != 0 {
                 break;
@@ -5538,33 +5544,7 @@ fn wbmp_identify_bytes(bytes: &[u8]) -> bool {
 }
 
 fn xbm_identify_bytes(bytes: &[u8]) -> bool {
-    let mut rest = bytes;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    while !rest.is_empty() {
-        let (line, next) = match rest.iter().position(|&b| b == b'\n') {
-            Some(p) => (&rest[..=p], &rest[p + 1..]),
-            None => (rest, &rest[rest.len()..]),
-        };
-        rest = next;
-        let Some((name, value)) = sscanf_define(line) else {
-            continue;
-        };
-        let typ = name.rsplit(|&b| b == b'_').next().unwrap_or(name);
-        if typ == b"width" {
-            width = value as u32;
-            if height != 0 {
-                break;
-            }
-        }
-        if typ == b"height" {
-            height = value as u32;
-            if width != 0 {
-                break;
-            }
-        }
-    }
-    width != 0 && height != 0
+    handle_xbm(bytes).is_some()
 }
 
 fn emit_getimagesize(
@@ -5895,9 +5875,9 @@ fn sscanf_define(line: &[u8]) -> Option<(&[u8], i64)> {
     }
     let mut v: i64 = 0;
     for &d in &line[digits..p] {
-        v = v.wrapping_mul(10).wrapping_add(i64::from(d - b'0'));
+        v = v.saturating_mul(10).saturating_add(i64::from(d - b'0'));
     }
-    Some((name, if neg { -v } else { v }))
+    Some((name, if neg { v.saturating_neg() } else { v }))
 }
 
 /// `php_get_xbm` (ext/standard/image.c:994): scan lines for the width and
@@ -5915,12 +5895,18 @@ fn xbm_identify(s: &mut Stream, vm: &mut Vm) -> bool {
         // strrchr(name, '_'): the type is what follows the last underscore
         let typ = name.rsplit(|&b| b == b'_').next().unwrap_or(name);
         if typ == b"width" {
+            if value <= 0 || value > i64::from(i32::MAX) {
+                return false;
+            }
             width = value as u32;
             if height != 0 {
                 break;
             }
         }
         if typ == b"height" {
+            if value <= 0 || value > i64::from(i32::MAX) {
+                return false;
+            }
             height = value as u32;
             if width != 0 {
                 break;

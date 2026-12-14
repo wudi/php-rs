@@ -206,6 +206,7 @@ pub(crate) fn bz2_mode_rejected(mode: &[u8]) -> bool {
 /// `_php_stream_bz2open` (bz2.c:202) for `bzopen()` and the
 /// `compress.bzip2://` wrapper: open the path under the wrapper machinery and
 /// hand a dup of its descriptor to bzlib.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bz_open(
     vm: &mut Vm,
     path: &[u8],
@@ -214,6 +215,7 @@ pub(crate) fn bz_open(
     writable: bool,
     fname: &str,
     ctx: &Option<Zval>,
+    report_errors: bool,
 ) -> Option<super::streams::Opened> {
     let lower = path.to_ascii_lowercase();
     let inner: &[u8] = if lower.starts_with(b"compress.bzip2://") {
@@ -226,8 +228,20 @@ pub(crate) fn bz_open(
     if bz2_mode_rejected(mode) {
         return None;
     }
-    // REPORT_ERRORS: the inner wrapper reports its own failures under our name
-    let o = super::streams::open_wrapper_as(vm, inner, mode, readable, writable, fname, ctx)?;
+    // REPORT_ERRORS: bzopen() forwards it to the inner wrapper, while the
+    // compress.bzip2:// stream wrapper invokes its opener without REPORT_ERRORS
+    // so the outer wrapper reports "operation failed" on the full URL.
+    let o = super::streams::open_wrapper_ex(
+        vm,
+        inner,
+        mode,
+        readable,
+        writable,
+        fname,
+        ctx,
+        report_errors,
+        false,
+    )?;
     vm.next_resource_id += 1;
     let s = o.into_stream(vm, inner, readable, writable, fname);
     let Some(fd) = s.as_raw_fd() else {
@@ -288,7 +302,7 @@ fn bzopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let path = s.as_bytes().to_vec();
             let (readable, writable) = (mode[0] == b'r', mode[0] == b'w');
             let ctx = Some(super::context::default_context(vm));
-            match bz_open(vm, &path, &mode, readable, writable, "bzopen", &ctx) {
+            match bz_open(vm, &path, &mode, readable, writable, "bzopen", &ctx, true) {
                 Some(o) => {
                     let mut st = o.into_stream(vm, &path, readable, writable, "bzopen");
                     st.path = ZStr::empty();

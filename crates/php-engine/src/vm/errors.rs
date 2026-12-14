@@ -406,9 +406,14 @@ impl Vm<'_> {
             }
             self.log_err(&m);
         }
+        #[cfg(feature = "ext-soap")]
+        let soap_suppress = self.ext.soap_error_handler;
+        #[cfg(not(feature = "ext-soap"))]
+        let soap_suppress = false;
         if display
             && (self.error_reporting & level != 0 || level & (E::CORE_ERROR | E::CORE_WARNING) != 0)
             && self.ini_on(b"display_errors")
+            && !soap_suppress
         {
             let mut s = Vec::new();
             // PHP 8.4 output handlers (default: the CLI's) also format warnings

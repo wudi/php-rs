@@ -719,15 +719,39 @@ impl RpcTypes {
                 Box::new(SoapValue::Struct(fields)),
             ));
         }
-        if let Some(array) = self.arrays.get(kind)
-            && matches!(value, SoapValue::Array(_) | SoapValue::SparseArray(_))
-        {
-            return match array.item_kind.as_deref() {
-                Some(kind) => {
-                    self.decode_array_items(kind, array.size.rank(), value, single_element_arrays)
+        if let Some(array) = self.arrays.get(kind) {
+            match value {
+                SoapValue::Array(_) | SoapValue::SparseArray(_) => {
+                    return match array.item_kind.as_deref() {
+                        Some(kind) => self.decode_array_items(
+                            kind,
+                            array.size.rank(),
+                            value,
+                            single_element_arrays,
+                        ),
+                        None => Ok(value),
+                    };
                 }
-                None => Ok(value),
-            };
+                SoapValue::Struct(fields) => {
+                    let values: Vec<SoapValue> = fields.into_iter().map(|(_, v)| v).collect();
+                    let values = match array.item_kind.as_deref() {
+                        Some(kind) => values
+                            .into_iter()
+                            .map(|v| self.decode(kind, v, single_element_arrays))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        None => values,
+                    };
+                    let dimensions = match &array.size {
+                        ArraySize::Soap12(dimensions) => dimensions.as_slice(),
+                        _ => &[],
+                    };
+                    return Ok(arrays::rebuild(dimensions, values));
+                }
+                SoapValue::String(ref text) if text.is_empty() => {
+                    return Ok(SoapValue::Array(Vec::new()));
+                }
+                _ => {}
+            }
         }
         let Some(fields) = self.fields.get(kind) else {
             return Ok(literal_scalar(Some(kind), value));
@@ -2469,7 +2493,6 @@ fn load_definition(
             (import_location(&base, location), mode)
         })
         .collect::<Vec<_>>();
-    definitions.push(definition);
     for (imported, mode) in imports {
         load_definition(
             vm,
@@ -2480,6 +2503,7 @@ fn load_definition(
             depth + 1,
         )?;
     }
+    definitions.push(definition);
     Ok(())
 }
 

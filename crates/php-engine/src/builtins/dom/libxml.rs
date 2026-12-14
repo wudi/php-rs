@@ -482,6 +482,7 @@ unsafe extern "C" fn streams_io_read(
     url: *const c_char,
     out_data: *mut *mut c_char,
     out_len: *mut c_int,
+    out_charset: *mut *mut c_char,
 ) -> c_int {
     let Some(p) = crate::builtins::xmlrw::cb_vm() else {
         return 0;
@@ -535,6 +536,7 @@ unsafe extern "C" fn streams_io_read(
     };
     let mut stream = o.into_stream(vm, &path, true, false, &fname);
     crate::builtins::streams::burn_stream_id(vm, &stream);
+    let charset = super::methods::sniff_charset(stream.wrapper_data.as_deref().map(|w| &**w));
     let mut bytes = Vec::new();
     loop {
         match stream.read_exact_up_to(8192, vm) {
@@ -547,10 +549,23 @@ unsafe extern "C" fn streams_io_read(
     if buf.is_null() {
         return -1;
     }
+    let cs_buf = if let Some(cs) = charset.filter(|c| !c.contains(&0)) {
+        let p = unsafe { libc::malloc(cs.len() + 1) } as *mut c_char;
+        if !p.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(cs.as_ptr(), p.cast::<u8>(), cs.len());
+                *p.add(cs.len()) = 0;
+            }
+        }
+        p
+    } else {
+        std::ptr::null_mut()
+    };
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
         *out_data = buf;
         *out_len = bytes.len() as c_int;
+        *out_charset = cs_buf;
     }
     1
 }

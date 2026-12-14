@@ -759,6 +759,15 @@ pub(crate) fn millis_from_zval(vm: &mut Vm, v: &Zval) -> Result<f64, MillisErr> 
                     Some(Zval::Long(t)) => t,
                     _ => return Err(MillisErr::Silent),
                 };
+                if crate::builtins::datetime::datetime_zone_parts(&ob).is_none() {
+                    return Err(MillisErr::Set(
+                        U_ILLEGAL_ARGUMENT_ERROR,
+                        format!(
+                            "the {} object is not properly initialized",
+                            ob.ce().name.to_string_lossy()
+                        ),
+                    ));
+                }
                 let us = crate::builtins::datetime::datetime_micros(&ob).unwrap_or(0);
                 Ok(t as f64 * MILLIS_PER_SECOND + us as f64 / 1000.0)
             } else {
@@ -1506,6 +1515,12 @@ fn format_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if time_style != UDAT_NONE {
         time_style &= !UDAT_RELATIVE;
     }
+    if !locale.is_empty() {
+        let cl = icu::cstring(locale.as_bytes());
+        if unsafe { icu::phprs_locale_is_bogus(cl.as_ptr()) } != 0 {
+            return bad(vm, U_ILLEGAL_ARGUMENT_ERROR, "invalid locale");
+        }
+    }
     // the object: an IntlCalendar or a DateTimeInterface
     let ce = ob.ce();
     let (millis, tz_id, cal): (f64, String, *mut icu::UCalendar) =
@@ -1591,7 +1606,7 @@ fn format_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         } else {
             return bad(
                 vm,
-                U_ZERO_ERROR,
+                U_ILLEGAL_ARGUMENT_ERROR,
                 "the passed object must be an instance of either IntlCalendar or DateTimeInterface",
             );
         };

@@ -219,8 +219,8 @@ pub(crate) fn qp_encode_pub(st: &[u8]) -> Vec<u8> {
         {
             // a multi-byte character is kept whole: its continuation bytes count
             lp += 3;
-            if lp > MAXL && c <= 0x7F
-                || c > 0x7F && c <= 0xDF && lp + 3 > MAXL
+            if lp > MAXL && (c <= 0xBF || c > 0xF4)
+                || c > 0xBF && c <= 0xDF && lp + 3 > MAXL
                 || c > 0xDF && c <= 0xEF && lp + 6 > MAXL
                 || c > 0xEF && c <= 0xF4 && lp + 9 > MAXL
             {

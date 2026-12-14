@@ -149,7 +149,7 @@ impl CallbackXml {
             attributes: String::new(),
             content: None,
         };
-        let Ok(doc) = super::codec::parse_xml(bytes) else {
+        let Ok(doc) = super::codec::parse_callback_xml(bytes) else {
             return fallback;
         };
         let Some(root) = doc.root_element() else {

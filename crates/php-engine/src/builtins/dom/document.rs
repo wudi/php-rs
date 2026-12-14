@@ -342,10 +342,16 @@ pub(super) fn parse_file_with_encoding(
     // Keep a filename on the memory input so relative entities and diagnostics
     // resolve against the requested URL, just as on the file-parser path.
     let network = source.starts_with(b"http://") || source.starts_with(b"https://");
-    let bytes = if network {
-        super::super::streams::open_for_read(vm, source, "DOMDocument::load")
+    let (bytes, sniffed_charset) = if network {
+        match super::super::streams::open_for_read_meta(vm, source, "DOMDocument::load") {
+            Some((b, wd)) => {
+                let cs = super::methods::sniff_charset(wd.as_deref().map(|w| &**w));
+                (Some(b), cs)
+            }
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     let ctxt = if network {
         bytes
@@ -374,6 +380,11 @@ pub(super) fn parse_file_with_encoding(
         if let Some(handler) = encoding {
             ffi::xmlSwitchToEncoding(ctxt, handler);
             opts |= ffi::XML_PARSE_IGNORE_ENC;
+        } else if let Some(cs) = sniffed_charset {
+            let handler = ffi::xmlFindCharEncodingHandler(cstr(&cs).as_ptr().cast());
+            if !handler.is_null() {
+                ffi::xmlSwitchToEncoding(ctxt, handler);
+            }
         }
         ffi::xmlCtxtUseOptions(ctxt, opts);
         ffi::xmlParseDocument(ctxt);

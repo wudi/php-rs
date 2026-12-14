@@ -1280,7 +1280,7 @@ fn json_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if depth > i32::MAX as i64 {
-        vm.arg_value_error(3, &format!("must be less than {}", i32::MAX));
+        vm.arg_value_error(3, &format!("must be less than or equal to {}", i32::MAX));
         return Zval::Null;
     }
     match assoc {
@@ -1337,7 +1337,7 @@ fn json_validate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if depth > i32::MAX as i64 {
-        vm.arg_value_error(2, &format!("must be less than {}", i32::MAX));
+        vm.arg_value_error(2, &format!("must be less than or equal to {}", i32::MAX));
         return Zval::Null;
     }
     match decode(vm, &s, options, depth as i32, false) {

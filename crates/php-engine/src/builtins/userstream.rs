@@ -232,6 +232,7 @@ impl UserStream {
 
     /// `php_userstreamop_flush` (userspace.c:714).
     pub fn flush(&mut self, vm: &mut Vm) -> bool {
+        let _guard = self.res.upgrade().map(StreamCloseGuard::new);
         matches!(self.call(vm, "stream_flush", Vec::new()), Called::Value(v) if Self::truthy(&v))
     }
 
