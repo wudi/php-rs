@@ -125,6 +125,7 @@ CORPUS = (
     'oop/constructor_entry.php', 'oop/constructor_receiver.php',
     'destructor/constructor_return.php',
     'arrays/literal_construction.php', 'functions/cached_nested_call.php',
+    'arrays/append_and_unpack.php', 'arrays/mixed_integer_updates.php',
     'functions/pending_call_growth.php',
     'arrays/dimension_result_assignment.php', 'operators/strict_identity_values.php',
     'fileinfo/der_rules.php',

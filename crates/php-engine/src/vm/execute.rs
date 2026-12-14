@@ -313,6 +313,11 @@ fn try_array_element(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
         }
         _ => return false,
     };
+    if init && key.is_none() {
+        let array = crate::array::ZArray::from_exact_values(std::iter::once(value));
+        write_slot_fast(&mut slots[dst as usize], Zval::arr(array));
+        return true;
+    }
     if init {
         write_slot_fast(&mut slots[dst as usize], Zval::new_arr());
     }
@@ -528,6 +533,36 @@ fn integer_property_operands(
     Some((x, y, result, consumed))
 }
 
+/// An implicit append to a unique packed local has no displaced value.
+/// Resolve the destination before copying or moving the source. Self-appends
+/// need the usual separation and reference handling.
+#[inline(never)]
+fn append_dimension(slots: &mut [Zval], literals: &[Zval], target: u32, data: Operand) -> bool {
+    let target = target as usize;
+    if let Operand::Const(i) = data {
+        let Zval::Arr(owner) = &mut slots[target] else {
+            return false;
+        };
+        return ArrayHandle::get_mut(owner)
+            .is_some_and(|array| array.push_reserved(|| literals[i as usize].clone()));
+    }
+    let (Operand::Cv(i) | Operand::Tmp(i)) = data else {
+        return false;
+    };
+    let Ok([Zval::Arr(owner), source]) = slots.get_disjoint_mut([target, i as usize]) else {
+        return false;
+    };
+    if matches!(source, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+        return false;
+    }
+    ArrayHandle::get_mut(owner).is_some_and(|array| {
+        array.push_reserved(|| match data {
+            Operand::Tmp(_) => std::mem::take(source),
+            _ => source.clone(),
+        })
+    })
+}
+
 /// Overwrite an existing scalar without separating, promoting or growing
 /// the table. Leave both operands untouched if normal assignment is needed.
 #[inline]
@@ -538,6 +573,9 @@ fn overwrite_dimension(
     offset: Operand,
     data: Operand,
 ) -> bool {
+    if offset.is_unused() {
+        return append_dimension(slots, literals, target, data);
+    }
     let value = match data {
         Operand::Cv(i) | Operand::Tmp(i) => &slots[i as usize],
         Operand::Const(i) => &literals[i as usize],
@@ -556,7 +594,7 @@ fn overwrite_dimension(
         _ => return false,
     };
     let key = match key {
-        Zval::Long(i) if *i >= 0 => crate::array::Key::Int(*i),
+        Zval::Long(i) => crate::array::Key::Int(*i),
         Zval::Str(name) => crate::array::Key::from_zstr(name),
         _ => return false,
     };
@@ -568,9 +606,7 @@ fn overwrite_dimension(
             return false;
         };
         match key {
-            crate::array::Key::Int(i) => {
-                usize::try_from(i).is_ok_and(|index| array.overwrite_packed_scalar(index, value))
-            }
+            crate::array::Key::Int(i) => array.overwrite_int_scalar(i, value),
             crate::array::Key::Str(name) => array.overwrite_string_scalar(&name, value),
         }
     };
@@ -5384,21 +5420,26 @@ impl Vm<'_> {
         let mut items: Vec<(Option<crate::array::Key>, Zval)> = Vec::new();
         match &v {
             Zval::Arr(a) => {
-                for (k, v) in a.iter() {
-                    // int keys, including numeric strings, are reindexed
-                    match &*k {
-                        crate::array::Key::Int(_) => items.push((None, v.deref())),
-                        crate::array::Key::Str(s) => match crate::array::Key::from_zstr(s) {
-                            crate::array::Key::Int(_) => items.push((None, v.deref())),
-                            other => items.push((Some(other), v.deref())),
-                        },
-                    }
+                if let Zval::Arr(dest) = &mut self.frames[fi].slots[t as usize]
+                    && let Some(array) = ArrayHandle::get_mut(dest)
+                    && array.unpack_packed(a)
+                {
+                    return;
                 }
+                // Snapshot before replacing string keys, which can release
+                // objects. Array keys have already undergone normalization.
+                items = a.map_entries(|key, value| {
+                    let key = (!key.is_int()).then(|| key.clone());
+                    (key, crate::array::unref_copy(value))
+                });
             }
             Zval::Obj(o) if o.ce().is_subclass_of_name(b"traversable") => {
                 let o = o.clone();
                 let mut err = false;
                 self.iterate_object(&o, &mut |vm, k, v| {
+                    // Traversable yields are read by value before advancing
+                    // the iterator, even when a generator yields references.
+                    let v = v.unref();
                     match k {
                         Zval::Long(_) => items.push((None, v)),
                         Zval::Str(s) => match crate::array::Key::from_zstr(&s) {

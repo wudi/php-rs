@@ -469,6 +469,17 @@ impl ZArray {
             .is_some_and(|slot| Self::overwrite_scalar(slot, value))
     }
 
+    /// Integer keys can remain live after a string key converts the table
+    /// to hash storage. Do not insert missing keys or replace references.
+    #[inline]
+    pub(crate) fn overwrite_int_scalar(&mut self, index: i64, value: Zval) -> bool {
+        let mut body = self.body.borrow_mut();
+        let Some(pos) = body.find_int_pos(index) else {
+            return false;
+        };
+        Self::overwrite_scalar(body.val_slot_mut(pos), value)
+    }
+
     /// Produce the replacement only after finding a live bucket. The
     /// callback may copy or move a value but must not invoke PHP. Release
     /// the displaced owner after leaving the containing property borrow.
@@ -479,7 +490,7 @@ impl ZArray {
         replacement: impl FnOnce(&Zval) -> Option<Zval>,
     ) -> Option<crate::slot::DisplacedValue> {
         let mut body = self.body.borrow_mut();
-        let position = body.find_pos(&Key::Int(index))?;
+        let position = body.find_int_pos(index)?;
         let slot = body.val_slot_mut(position);
         let value = replacement(slot)?;
         Some(slot.displace(value))
@@ -1104,13 +1115,62 @@ impl ZArray {
         crate::slot::DisplacedValue::from_value(Zval::Null)
     }
 
-    pub(crate) fn native_push(&self, value: Zval) -> Result<usize, Zval> {
+    /// The producer may only copy or move an operand. It runs after the
+    /// capacity check and cannot reenter PHP or release a displaced owner.
+    #[inline]
+    pub(crate) fn push_reserved(&mut self, value: impl FnOnce() -> Zval) -> bool {
+        self.body.borrow_mut().push_reserved(value).is_some()
+    }
+
+    pub(crate) fn native_push(&self, mut value: Zval) -> Result<usize, Zval> {
         let mut body = self.body.borrow_mut();
+        if let Some(pos) = body.push_reserved(|| std::mem::take(&mut value)) {
+            return Ok(pos);
+        }
         let key = Key::Int(body.next_index());
         if body.find_pos(&key).is_some() {
             return Err(value);
         }
         Ok(body.insert_missing(key, value))
+    }
+
+    /// Unpack into a private literal. No bucket is displaced and no PHP
+    /// callback runs while both arrays are borrowed. Holes do not contribute
+    /// a value or consume a numeric key in the result.
+    pub(crate) fn unpack_packed(&mut self, source: &ZArray) -> bool {
+        let source = source.body.borrow();
+        let ArrayData::Packed(input) = &source.data else {
+            return false;
+        };
+        if source.is_empty() {
+            return true;
+        }
+        let mut dest = self.body.borrow_mut();
+        if !dest.is_packed() || dest.next_index() != dest.data.len() as i64 {
+            return false;
+        }
+        let Some(end) = dest.data.len().checked_add(source.len()) else {
+            return false;
+        };
+        if end > u32::MAX as usize {
+            return false;
+        }
+        dest.grow_bucket_capacity(end);
+        let ArrayData::Packed(output) = &mut dest.data else {
+            unreachable!();
+        };
+        for slot in input.iter() {
+            if !slot.is_hole() {
+                output.push(crate::array_storage::ArraySlot::new(super::unref_copy(
+                    slot,
+                )));
+            }
+        }
+        debug_assert_eq!(output.len(), end);
+        dest.storage_flags.set(dest.storage_flags.get() | 0x80);
+        dest.n_live += source.n_live;
+        dest.set_next_free(end as i64);
+        true
     }
 
     pub(crate) fn native_remove(&self, key: &Key) -> Option<crate::slot::DisplacedValue> {

@@ -2977,3 +2977,83 @@ build reduced geometric mean script time by 24.23% and wall time by
 WordPress 39.13% less and Twig 36.85% less. Script time was 3.528
 times PHP's and wall time was 1.657 times PHP's. PHP remained faster
 on every framework.
+
+### Packed appends, array unpacking and mixed integer keys
+
+An implicit append can fill the next bucket of a unique packed array
+when both its logical capacity and its physical vector have room.
+The interpreter checks the next numeric key against the length before
+moving a temporary. A trailing deletion can leave a gap between those
+two numbers. Growth still goes through the normal capacity check that
+retires old bucket tokens. Self-appends and shared arrays still use
+copy-on-write. A dynamic array literal with an implicit first key can
+initialize its first bucket directly.
+
+Unpacking a packed array into a private packed literal reserves room
+for the live values once and skips deleted positions. Other array
+sources use a snapshot so that replacing a string key can release the
+old owner outside the source borrow. Array unpacking keeps a reference
+when another owner exists. A generator yielding a reference contributes
+the value at the time of each yield. Comparing the two forms separately
+exposed both differences in the previous build.
+
+Integer keys in mixed arrays now use an integer hash probe. Updating
+an existing scalar can use this lookup even when the key is negative.
+Writes through typed references and inserts still need the general
+assignment handler.
+
+Forcing the integer query into the dispatch loop increased the time
+for four-element destructuring by 36.97% in 12 trials. Another build
+kept the hash probe out of line and skipped a redundant temporary
+release after destructuring. It improved that test by 2.20%, but
+geometric mean framework time rose 0.47% in nine trials and 0.13% in
+15 more. The selected build keeps the existing destructuring path.
+
+The table shows median nanoseconds per iteration on ARM64 macOS over
+12 trials after one warmup. PHP, php-rs at `3882f5da` and the current
+build rotated through all six orders with acceleration disabled.
+Each `array_append.php` iteration builds a whole array. The packed
+input has 32 values, the sparse input has 28 and the mixed input has
+four. Each `array_integer_keys.php` iteration reads or writes one key.
+
+| Workload | PHP | Previous | Current |
+| --- | ---: | ---: | ---: |
+| `array_append.php packed` | 50.71 | 756.89 | 161.88 |
+| `array_append.php prefix` | 56.59 | 797.95 | 185.45 |
+| `array_append.php holes` | 49.31 | 696.57 | 149.23 |
+| `array_append.php mixed` | 31.98 | 169.14 | 137.51 |
+| `array_append.php local` | 193.75 | 885.12 | 583.07 |
+| `array_append.php temporary` | 215.52 | 953.43 | 630.99 |
+| `array_construction.php packed` | 23.37 | 98.31 | 77.02 |
+| `array_construction.php mixed` | 26.24 | 114.31 | 116.77 |
+| `array_construction.php list` | 16.76 | 46.05 | 48.60 |
+| `array_write.php` | 3.01 | 10.23 | 10.64 |
+| `dimension_reads.php hash` | 9.14 | 19.36 | 19.67 |
+| `dimension_reads.php nested` | 10.13 | 30.76 | 31.11 |
+| `dimension_reads.php packed` | 5.32 | 15.28 | 15.62 |
+| `array_integer_keys.php indexed` | 5.79 | 34.35 | 20.23 |
+| `array_integer_keys.php lookup` | 5.65 | 23.45 | 23.47 |
+
+All six array append and unpack workloads improved in every pair.
+Unpacking 32 values took 78.61% less time and integer updates in a
+mixed array took 41.11% less. Integer lookup time changed by 0.07%.
+Four-element destructuring took 5.54% longer.
+
+The 19 standard microbenchmarks do not include the new append and
+mixed integer key tests. All 19 medians increased in a separate
+12-trial run, with the largest increase in array writes at 5.34%.
+Geometric mean time rose 2.47% to 2.758 times PHP's. Only string
+concatenation was faster than PHP.
+
+All nine framework checksums matched. Geometric mean script time
+fell 0.27% in nine trials and 0.41% in 15 additional trials. Six
+workloads improved in the longer run, led by WordPress at 2.10%.
+Wall time rose 0.07% and peak RSS fell 0.25%. The ratios to PHP
+were 3.506 for script time, 1.661 for wall time and 1.340 for peak
+RSS. PHP remained faster on every framework.
+
+All 653 HTTP responses matched PHP byte for byte. A separate probe
+found an existing difference when a missing key during destructuring
+causes an error handler to throw. PHP releases the unread object in
+the temporary array before entering the catch block. Both php-rs
+builds released it later.

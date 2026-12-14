@@ -974,26 +974,33 @@ impl ArrayBody {
 
     #[inline]
     pub fn find_pos(&self, k: &Key) -> Option<usize> {
+        match k {
+            Key::Int(i) => self.find_int_pos(*i),
+            Key::Str(s) => self.find_zstr_pos(s),
+        }
+    }
+
+    #[inline]
+    fn find_int_pos(&self, key: i64) -> Option<usize> {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
         match &self.data {
-            ArrayData::Packed(slots) => match k {
-                Key::Int(i) if *i >= 0 && (*i as usize) < slots.len() => {
-                    let p = *i as usize;
-                    if slots[p].is_undef() { None } else { Some(p) }
-                }
-                _ => None,
-            },
+            ArrayData::Packed(slots) => {
+                let pos = usize::try_from(key).ok()?;
+                (!slots.get(pos)?.is_undef()).then_some(pos)
+            }
             ArrayData::Hash(buckets, ix) => {
                 if self.has_duplicate_keys {
-                    return buckets
-                        .iter()
-                        .rposition(|b| !b.val.is_undef() && *b.key == *k);
+                    return buckets.iter().rposition(|b| {
+                        !b.val.is_undef() && matches!(*b.key, Key::Int(i) if i == key)
+                    });
                 }
-                let h = hash_key(k);
-                ix.find(h, |&p| *buckets[p as usize].key == *k)
-                    .map(|p| p as usize)
+                ix.find(
+                    hash_int(key),
+                    |&p| matches!(*buckets[p as usize].key, Key::Int(i) if i == key),
+                )
+                .map(|p| p as usize)
             }
         }
     }
@@ -1057,7 +1064,7 @@ impl ArrayBody {
             let value: &Zval = slots.get(usize::try_from(i).ok()?)?;
             return (!value.is_undef()).then_some(value);
         }
-        self.get(&Key::Int(i))
+        self.find_int_pos(i).map(|p| &**self.val_slot(p))
     }
     /// Exact string-key lookup (no numeric normalization).
     pub fn get_str(&self, k: &[u8]) -> Option<&Zval> {
@@ -1234,6 +1241,29 @@ impl ArrayBody {
             return (p, false);
         }
         (self.insert_missing(k, default), true)
+    }
+
+    /// Append at the physical end only when both the logical bucket storage
+    /// and the backing vector have room. Growth retires bucket tokens and
+    /// must go through grow_bucket_capacity. A trailing unset can also leave
+    /// the next numeric key beyond the physical end.
+    #[inline]
+    fn push_reserved(&mut self, value: impl FnOnce() -> Zval) -> Option<usize> {
+        let index = self.next_index();
+        let capacity = self.bucket_capacity();
+        let ArrayData::Packed(slots) = &mut self.data else {
+            return None;
+        };
+        let pos = slots.len();
+        if index != pos as i64 || pos >= capacity || pos == slots.capacity() {
+            return None;
+        }
+        slots.push(ArraySlot::new(value()));
+        self.storage_flags.set(self.storage_flags.get() | 0x80);
+        self.n_live += 1;
+        self.next_free = index + 1;
+        self.next_free_present = true;
+        Some(pos)
     }
 
     /// The caller has checked that the key is absent under this same borrow.
@@ -2109,6 +2139,48 @@ mod escaping_bucket_tests {
         drop(table.native_remove(&Key::Int(0)));
         assert!(token.query(|_| ()).is_none());
         assert_eq!(table.native_push(Zval::Long(3)).unwrap(), 1);
+    }
+
+    #[test]
+    fn reserved_append_leaves_the_operand_and_bucket_tokens_intact_on_miss() {
+        let mut table = ZArray::with_capacity(8);
+        assert!(table.push_reserved(|| Zval::Long(0)));
+        assert!(table.has_bucket_allocation());
+        let token = table.escaping_bucket_token(0);
+        for i in 1..8 {
+            assert!(table.push_reserved(|| Zval::Long(i)));
+        }
+        assert!(!table.push_reserved(|| panic!("full buffer consumed the operand")));
+        assert_eq!(token.query(|v| matches!(v, Zval::Long(0))), Some(true));
+        assert_eq!(table.push(Zval::Long(8)), Some(8));
+        assert!(token.query(|_| ()).is_none());
+        drop(table.remove(&Key::Int(8)));
+        assert!(!table.push_reserved(|| panic!("skipped key consumed the operand")));
+        assert_eq!(table.push(Zval::Long(9)), Some(9));
+        assert!(table.get_int(8).is_none());
+    }
+
+    #[test]
+    fn packed_unpack_keeps_shared_references_and_skips_deleted_buckets() {
+        let shared = crate::zval::ZRef::new(Zval::Long(11));
+        let mut source = ZArray::from_list(vec![
+            Zval::Ref(shared.clone()),
+            Zval::Long(12),
+            Zval::Ref(crate::zval::ZRef::new(Zval::Long(13))),
+        ]);
+        drop(source.remove(&Key::Int(1)));
+        let read = source.get_int(0).unwrap();
+        let mut dest = ZArray::from_list(vec![Zval::Null; 7]);
+        let token = dest.escaping_bucket_token(0);
+        assert!(dest.unpack_packed(&source));
+        assert!(token.query(|_| ()).is_none());
+        assert_eq!(dest.next_index(), 9);
+        assert_eq!(dest.len(), 9);
+        assert!(matches!(&*read, Zval::Ref(r) if crate::zval::ZRef::ptr_eq(r, &shared)));
+        assert!(
+            matches!(&*dest.get_int(7).unwrap(), Zval::Ref(r) if crate::zval::ZRef::ptr_eq(r, &shared))
+        );
+        assert!(matches!(&*dest.get_int(8).unwrap(), Zval::Long(13)));
     }
 
     #[test]
