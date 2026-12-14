@@ -12,7 +12,7 @@ use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, ClassId, PropInfo, PropInfoRef, cflags};
 use crate::func::{Func, FuncRef, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj, oflags};
-use crate::opcode::{Op, Opcode, Operand};
+use crate::opcode::{Op, Opcode, Operand, PropertyWrite};
 use crate::types::mask;
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -35,11 +35,37 @@ pub(crate) fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
     }
 }
 
+/// The cached offset remains valid if the property is unset or bound to
+/// a reference. In either case the ordinary read must resolve the value.
+#[inline(always)]
+pub(super) fn strict_property_identity(o: &ZObj, slot: usize, other: &Zval) -> Option<bool> {
+    let props = o.props.borrow();
+    match (&props[slot], other) {
+        (Zval::Undef | Zval::Ref(_), _) | (_, Zval::Undef | Zval::Ref(_)) => None,
+        (Zval::Null, Zval::Null) => Some(true),
+        (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
+        (Zval::Long(x), Zval::Long(y)) => Some(x == y),
+        (Zval::Str(x), Zval::Str(y)) => Some(x == y),
+        (Zval::Null | Zval::Bool(_), _) | (_, Zval::Null | Zval::Bool(_)) => Some(false),
+        (Zval::Long(_), Zval::Str(_)) | (Zval::Str(_), Zval::Long(_)) => Some(false),
+        _ => None,
+    }
+}
+
 #[inline]
 fn direct_property_receiver(frame: &Frame, operand: Operand) -> Option<&ZObj> {
+    property_receiver(frame.this.as_ref(), &frame.slots, operand)
+}
+
+#[inline]
+pub(super) fn property_receiver<'a>(
+    this: Option<&'a ZObj>,
+    slots: &'a [Zval],
+    operand: Operand,
+) -> Option<&'a ZObj> {
     match operand {
-        Operand::Unused => frame.this.as_ref(),
-        Operand::Cv(cv) => match &frame.slots[cv as usize] {
+        Operand::Unused => this,
+        Operand::Cv(cv) => match slots.get(cv as usize)? {
             Zval::Obj(o) => Some(o),
             _ => None,
         },
@@ -47,20 +73,64 @@ fn direct_property_receiver(frame: &Frame, operand: Operand) -> Option<&ZObj> {
     }
 }
 
-/// Only sites marked for ordinary writes carry an unflagged cache index.
+/// Compound assignments can also carry the result-handling flag.
 #[inline]
-pub(super) fn cached_write_target<'a>(frame: &'a Frame, op: &Op) -> Option<(&'a ZObj, usize, u32)> {
-    let o = direct_property_receiver(frame, op.op1)?;
+pub(super) fn cached_write_target<'a>(
+    oa: &crate::opcode::OpArray,
+    scope: Option<ClassId>,
+    this: Option<&'a ZObj>,
+    locals: &'a [Zval],
+    op: &Op,
+) -> Option<(&'a ZObj, usize, PropertyWrite)> {
+    let o = property_receiver(this, locals, op.op1)?;
     if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
         return None;
     }
-    let scope = frame.scope.as_ref().map(|scope| scope.id);
-    let (slot, accepted) = frame
-        .oa
-        .as_ref()?
-        .property_cache
-        .get_write(op.jmp, o.ce().id, scope)?;
+    let site = op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE;
+    let (slot, accepted) = oa.property_cache.get_write(site, o.ce().id, scope)?;
     (o.slot_flags.borrow()[slot] == 0).then_some((o, slot, accepted))
+}
+
+/// Update a declared integer only after validating the receiver and the
+/// entire calculation. Overflow and references leave the property untouched.
+pub(super) fn update_integer_property(
+    oa: &crate::opcode::OpArray,
+    scope: Option<ClassId>,
+    this: Option<&ZObj>,
+    slots: &[Zval],
+    op: &Op,
+    rhs: i64,
+) -> Option<i64> {
+    let (object, slot, accepted) = cached_write_target(oa, scope, this, slots, op)?;
+    if accepted.mask & mask::LONG == 0 {
+        return None;
+    }
+    let mut props = object.props.borrow_mut();
+    let Zval::Long(left) = &mut props[slot] else {
+        return None;
+    };
+    let before = *left;
+    *left = match op.code {
+        Opcode::PreIncObj | Opcode::PostIncObj => before.checked_add(1)?,
+        Opcode::PreDecObj | Opcode::PostDecObj => before.checked_sub(1)?,
+        Opcode::AssignObjOp => match super::paths::opcode_from_ext(op.ext) {
+            Opcode::Add => before.checked_add(rhs)?,
+            Opcode::Sub => before.checked_sub(rhs)?,
+            Opcode::Mul => before.checked_mul(rhs)?,
+            Opcode::BwAnd => before & rhs,
+            Opcode::BwOr => before | rhs,
+            Opcode::BwXor => before ^ rhs,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(
+        if matches!(op.code, Opcode::PostIncObj | Opcode::PostDecObj) {
+            before
+        } else {
+            *left
+        },
+    )
 }
 
 fn cacheable_property_object(o: &ZObj) -> bool {
@@ -71,14 +141,122 @@ fn cacheable_property_object(o: &ZObj) -> bool {
         && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0
 }
 
-/// Read a literal property for a fused argument path. Only use declarations
-/// whose visibility is unambiguous without a lookup or a PHP callback.
-pub(super) fn query_argument_property<R>(
+/// Only ordinary objects and stdClass expose their dynamic table directly.
+/// Declared names (including inherited private and static properties) need
+/// scope resolution. Never reuse a bucket position across objects or unsets.
+#[inline]
+fn dynamic_name<'a>(o: &ZObj, op: &Op, literals: &'a [Zval]) -> Option<&'a ZStr> {
+    let Operand::Const(i) = op.op2 else {
+        return None;
+    };
+    let Zval::Str(name) = &literals[i as usize] else {
+        return None;
+    };
+    let ce = o.ce();
+    (ce.plain_dynamic_properties
+        && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0
+        && name.first() != Some(&0)
+        && (ce.props.is_empty() || !ce.props.contains_key(name)))
+    .then_some(name)
+}
+
+/// A hit returns an owned value before the caller replaces any slot.
+/// A miss still has to run the normal magic method and diagnostic paths.
+#[inline(never)]
+pub(super) fn read_dynamic_property(o: &ZObj, op: &Op, literals: &[Zval]) -> Option<Zval> {
+    let props = o.dyn_props.borrow();
+    let table = props.as_ref()?;
+    let name = dynamic_name(o, op, literals)?;
+    table.query_zstr(name, Zval::deref)
+}
+
+/// Move a temporary only after checking the existing bucket. Release the
+/// previous value after both the table and object borrows have ended.
+#[inline(never)]
+pub(super) fn overwrite_dynamic_property(
+    this: Option<&ZObj>,
+    locals: &[Zval],
+    op: &Op,
+    literals: &[Zval],
+    data: Operand,
+    temps: &mut [Zval],
+) -> Option<()> {
+    let o = property_receiver(this, locals, op.op1)?;
+    let name = dynamic_name(o, op, literals)?;
+    let value = match data {
+        Operand::Cv(i) => &locals[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        Operand::Tmp(_) => &temps[0],
+        _ => return None,
+    };
+    let mut props = o.dyn_props.borrow_mut();
+    let table = props.as_mut()?;
+    match value {
+        Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return None,
+        Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null => {
+            if !table.overwrite_string_scalar(name, value.clone()) {
+                return None;
+            }
+            if matches!(data, Operand::Tmp(_)) {
+                std::mem::forget(std::mem::take(&mut temps[0]));
+            }
+        }
+        _ => {
+            let displaced = table.replace_existing_zstr(name, |old| {
+                if !super::execute::can_release_slot(old) {
+                    return None;
+                }
+                Some(match data {
+                    Operand::Tmp(_) => std::mem::take(&mut temps[0]),
+                    Operand::Cv(i) => locals[i as usize].clone(),
+                    Operand::Const(i) => literals[i as usize].clone(),
+                    _ => unreachable!(),
+                })
+            })?;
+            drop(props);
+            drop(displaced);
+        }
+    }
+    Some(())
+}
+
+/// PathObj has a fixed consumer, so a read site cannot authorize a write.
+/// Only reuse the declaration offset. Object state can change between hits.
+#[inline]
+pub(super) fn path_property_slot(
+    object: &ZObj,
+    scope: Option<ClassId>,
+    oa: &crate::opcode::OpArray,
+    property: &Op,
+    write: bool,
+) -> Option<usize> {
+    if property.jmp == 0 || object.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
+        return None;
+    }
+    let class = object.ce().id;
+    let index = match oa.property_cache.get(property.jmp, class, scope) {
+        Some(index) => index,
+        None => {
+            let Operand::Const(i) = property.op2 else {
+                return None;
+            };
+            let Zval::Str(name) = &oa.literals[i as usize] else {
+                return None;
+            };
+            let index = resolve_path_property(object, scope, name, write)?;
+            oa.property_cache.insert(property.jmp, class, scope, index);
+            index as usize
+        }
+    };
+    (object.slot_flags.borrow().get(index).copied() == Some(0)).then_some(index)
+}
+
+fn resolve_path_property(
     object: &ZObj,
     scope: Option<ClassId>,
     name: &ZStr,
-    query: impl FnOnce(&Zval) -> Option<R>,
-) -> Option<R> {
+    write: bool,
+) -> Option<u32> {
     if !cacheable_property_object(object) {
         return None;
     }
@@ -93,12 +271,15 @@ pub(super) fn query_argument_property<R>(
     {
         return None;
     }
-    let index = info.slot as usize;
-    if object.slot_flags.borrow().get(index).copied() != Some(0) {
+    if info.is_virtual()
+        || (write
+            && (info.is_readonly()
+                || info.flags & (acc::PROTECTED_SET | acc::PRIVATE_SET) != 0
+                || ce.is_internal()))
+    {
         return None;
     }
-    let props = object.props.borrow();
-    query(props.get(index)?)
+    Some(info.slot)
 }
 
 fn property_write_mask(info: &PropInfo) -> u32 {
@@ -114,19 +295,15 @@ pub(super) fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
     if mask == u32::MAX {
         return true;
     }
-    let kind = match value {
-        Zval::Undef | Zval::Null => mask::NULL,
-        Zval::Bool(false) => mask::FALSE,
-        Zval::Bool(true) => mask::TRUE,
-        Zval::Long(_) => mask::LONG,
-        Zval::Double(_) => mask::DOUBLE,
-        Zval::Str(_) => mask::STRING,
-        Zval::Arr(_) => mask::ARRAY,
-        Zval::Obj(_) => mask::OBJECT,
-        Zval::Resource(_) => mask::RESOURCE,
-        Zval::Ref(_) | Zval::Indirect(_) => return false,
-    };
-    mask & kind != 0
+    mask & super::typecheck::plain_type_mask(value) != 0
+}
+
+impl PropertyWrite {
+    #[inline]
+    pub(super) fn accepts(self, value: &Zval) -> bool {
+        accepts_cached_write(self.mask, value)
+            || matches!((value, self.classes), (Zval::Obj(o), Some(ids)) if ids.contains(&o.ce().id))
+    }
 }
 
 /// Result of `zend_get_property_offset`.
@@ -1010,21 +1187,16 @@ impl Vm<'_> {
 
     // ---- write -------------------------------------------------------------------------------
 
-    #[inline(always)]
-    fn cached_integer_property_slot(&self, fi: usize, op: &Op) -> Option<(&ZObj, usize)> {
+    pub(super) fn try_cached_integer_update(&self, fi: usize, op: &Op, rhs: i64) -> Option<i64> {
         let frame = &self.frames[fi];
-        let object = direct_property_receiver(frame, op.op1)?;
-        if object.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
-            return None;
-        }
-        let scope = frame.scope.as_ref().map(|scope| scope.id);
-        let (slot, accepted) = frame.oa.as_ref().unwrap().property_cache.get_write(
-            op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE,
-            object.ce().id,
-            scope,
-        )?;
-        (accepted & mask::LONG != 0 && object.slot_flags.borrow()[slot] == 0)
-            .then_some((object, slot))
+        update_integer_property(
+            frame.oa.as_ref()?,
+            frame.scope.as_ref().map(|scope| scope.id),
+            frame.this.as_ref(),
+            &frame.slots,
+            op,
+            rhs,
+        )
     }
 
     /// Literal assignment after OP_DATA evaluation. A miss returns the
@@ -1035,7 +1207,14 @@ impl Vm<'_> {
         op: &Op,
         rhs: Zval,
     ) -> Result<(), Zval> {
-        let Some((o, slot, accepted)) = cached_write_target(&self.frames[fi], op) else {
+        let frame = &self.frames[fi];
+        let Some((o, slot, accepted)) = cached_write_target(
+            frame.oa.as_ref().unwrap(),
+            frame.scope.as_ref().map(|scope| scope.id),
+            frame.this.as_ref(),
+            &frame.slots,
+            op,
+        ) else {
             return Err(rhs);
         };
         if rhs.is_ref() {
@@ -1043,25 +1222,11 @@ impl Vm<'_> {
         }
         let mut props = o.props.borrow_mut();
         let current = &mut props[slot];
-        if op.code == Opcode::AssignObjOp {
-            let (Zval::Long(left), Zval::Long(right)) = (&*current, &rhs) else {
-                return Err(rhs);
-            };
-            if accepted & mask::LONG == 0 {
-                return Err(rhs);
-            }
-            let next = if op.ext == Opcode::Add as u32 {
-                left.checked_add(*right)
-            } else {
-                left.checked_sub(*right)
-            };
-            let Some(next) = next else {
-                return Err(rhs);
-            };
-            *current = Zval::Long(next);
-            return Ok(());
-        }
-        if current.is_ref() || !accepts_cached_write(accepted, &rhs) {
+        // A reference without type sources can use the resolved offset.
+        // assign_to_declared_slot updates the cell and keeps aliases alive.
+        if !accepted.accepts(&rhs)
+            || matches!(current, Zval::Ref(reference) if reference.has_sources())
+        {
             return Err(rhs);
         }
         if matches!(
@@ -1094,46 +1259,6 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn try_cached_integer_compound(&self, fi: usize, op: &Op, rhs: i64) -> Option<i64> {
-        let (object, slot) = self.cached_integer_property_slot(fi, op)?;
-        let mut props = object.props.borrow_mut();
-        let Zval::Long(left) = &mut props[slot] else {
-            return None;
-        };
-        let next = match super::paths::opcode_from_ext(op.ext) {
-            Opcode::Add => left.checked_add(rhs),
-            Opcode::Sub => left.checked_sub(rhs),
-            Opcode::Mul => left.checked_mul(rhs),
-            Opcode::BwAnd => Some(*left & rhs),
-            Opcode::BwOr => Some(*left | rhs),
-            Opcode::BwXor => Some(*left ^ rhs),
-            _ => None,
-        }?;
-        *left = next;
-        Some(next)
-    }
-
-    pub(super) fn try_cached_property_incdec(
-        &self,
-        fi: usize,
-        op: &Op,
-        inc: bool,
-        pre: bool,
-    ) -> Option<i64> {
-        if self.exception.is_some() {
-            return None;
-        }
-        let (object, slot) = self.cached_integer_property_slot(fi, op)?;
-        let mut props = object.props.borrow_mut();
-        let Zval::Long(old) = &mut props[slot] else {
-            return None;
-        };
-        let before = *old;
-        let after = before.checked_add(if inc { 1 } else { -1 })?;
-        *old = after;
-        Some(if pre { after } else { before })
-    }
-
     fn cache_property_write(
         &self,
         fi: usize,
@@ -1141,6 +1266,7 @@ impl Vm<'_> {
         o: &ZObj,
         scope: Option<&Rc<ClassEntry>>,
         info: &PropInfo,
+        verified_class: Option<ClassId>,
     ) {
         if site == 0
             || info.is_readonly()
@@ -1150,8 +1276,8 @@ impl Vm<'_> {
         {
             return;
         }
-        let accepted = property_write_mask(info);
-        if accepted != 0 {
+        let mask = property_write_mask(info);
+        if mask != 0 || verified_class.is_some() {
             self.frames[fi]
                 .oa
                 .as_ref()
@@ -1162,7 +1288,10 @@ impl Vm<'_> {
                     o.ce().id,
                     scope.map(|scope| scope.id),
                     info.slot,
-                    accepted,
+                    PropertyWrite {
+                        mask,
+                        classes: verified_class.map(|id| [id; 2]),
+                    },
                 );
         }
     }
@@ -1260,9 +1389,6 @@ impl Vm<'_> {
                 if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
                     return None;
                 }
-                if let Some((fi, site)) = site {
-                    self.cache_property_write(fi, site, o, scope, &info);
-                }
                 let v = match &info.ty {
                     Some(t) => {
                         // `zend_std_write_property` ADDREFs across type
@@ -1283,6 +1409,15 @@ impl Vm<'_> {
                     }
                     None => v,
                 };
+                if let Some((fi, site)) = site {
+                    // Only a successful type check can authorize this exact
+                    // class. A failed write leaves the previous proof intact.
+                    let verified_class = match &v {
+                        Zval::Obj(value) => Some(value.ce().id),
+                        _ => None,
+                    };
+                    self.cache_property_write(fi, site, o, scope, &info, verified_class);
+                }
                 if info.is_readonly() {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
@@ -2199,7 +2334,7 @@ impl Vm<'_> {
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
             PropLookup::Slot(_, i) => {
-                self.cache_property_write(fi, site, o, scope.as_ref(), &i);
+                self.cache_property_write(fi, site, o, scope.as_ref(), &i, None);
                 Some(i)
             }
             _ => None,
@@ -2289,7 +2424,7 @@ impl Vm<'_> {
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
             PropLookup::Slot(_, i) => {
-                self.cache_property_write(fi, site, o, scope.as_ref(), &i);
+                self.cache_property_write(fi, site, o, scope.as_ref(), &i, None);
                 Some(i)
             }
             _ => None,
@@ -3005,7 +3140,10 @@ impl Vm<'_> {
                     ce.id,
                     scope.as_ref().map(|s| s.id),
                     info.slot,
-                    property_write_mask(&info),
+                    PropertyWrite {
+                        mask: property_write_mask(&info),
+                        classes: None,
+                    },
                 );
         }
         Some((cell, info))
@@ -3303,7 +3441,11 @@ impl Vm<'_> {
         }
         let props = {
             let defaults = ce.defaults.borrow();
-            crate::owned_vec::OwnedVec::from_exact_iter(defaults.iter().cloned())
+            if defaults.is_empty() {
+                crate::owned_vec::OwnedVec::new()
+            } else {
+                crate::owned_vec::OwnedVec::from_exact_iter(defaults.iter().cloned())
+            }
         };
         let mut create = ce.builtin.and_then(|b| b.create);
         if create.is_none()
@@ -3349,14 +3491,11 @@ impl Vm<'_> {
 
     /// `object_init_ex` checks + allocation.
     pub fn instantiate(&mut self, ce: &Rc<ClassEntry>) -> Option<ZObj> {
-        if ce.flags
-            & (crate::class::cflags::INTERFACE
-                | crate::class::cflags::TRAIT
-                | crate::class::cflags::ENUM
-                | crate::class::cflags::ABSTRACT
-                | crate::class::cflags::IMPLICIT_ABSTRACT)
-            != 0
-        {
+        if ce.plain_instantiation && ce.defaults_ready.get() && ce.statics_ready.get() {
+            let object = ZObj::from_defaults(ce);
+            return self.exception.is_none().then_some(object);
+        }
+        if ce.flags & cflags::NOT_INSTANTIABLE != 0 {
             let what = if ce.is_interface() {
                 "interface"
             } else if ce.is_trait() {

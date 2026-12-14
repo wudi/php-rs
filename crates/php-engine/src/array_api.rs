@@ -338,14 +338,13 @@ impl ZArray {
         result
     }
 
+    #[inline]
     pub fn query_int<R>(&self, key: i64, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        let mut query = Some(query);
-        let result = self
-            .body
-            .borrow()
-            .query_int(key, |value| query.take().unwrap()(value));
-        drop(query);
-        result
+        // On a miss, release this local borrow before dropping the unused
+        // projection. Its captures may reenter the same array.
+        let body = self.body.borrow();
+        let value = body.get_int(key)?;
+        Some(query(value))
     }
 
     /// Dense packed iteration requires every used position to be live.
@@ -420,13 +419,44 @@ impl ZArray {
         }
     }
 
+    /// Update only a live bucket without a retained read version. The
+    /// callback cannot invoke PHP and must leave the value intact on a miss.
+    #[inline]
+    pub(crate) fn try_update_unshared<R>(
+        &mut self,
+        key: &Key,
+        update: impl FnOnce(&mut Zval) -> Option<R>,
+    ) -> Option<R> {
+        let mut body = self.body.borrow_mut();
+        let position = body.find_pos(key)?;
+        update(body.val_slot_mut(position).unshared_mut()?)
+    }
+
     /// The caller has exclusive access or has separated the array owner.
-    /// Only plain scalar/null slots can be replaced; immutable read versions
+    /// Only plain scalar/null slots can be replaced. Immutable read versions
     /// remain unchanged and no PHP payload is dropped under this borrow.
-    pub(crate) fn overwrite_packed_scalar(&self, idx: usize, value: Zval) -> bool {
-        if !matches!(value, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+    #[inline]
+    fn overwrite_scalar(slot: &mut crate::array_storage::ArraySlot<Zval>, value: Zval) -> bool {
+        if !matches!(
+            value,
+            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        ) || !matches!(
+            &**slot,
+            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        ) {
             return false;
         }
+        if let Some(current) = slot.unshared_mut() {
+            // Both values are scalars. There is no displaced owner to retire.
+            std::mem::forget(std::mem::replace(current, value));
+        } else {
+            drop(slot.displace(value));
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn overwrite_packed_scalar(&self, idx: usize, value: Zval) -> bool {
         let mut body = self.body.borrow_mut();
         if body.storage_flags.get() & 1 != 0 {
             return false;
@@ -434,17 +464,51 @@ impl ZArray {
         let ArrayData::Packed(slots) = &mut body.data else {
             return false;
         };
-        let Some(slot) = slots.get_mut(idx) else {
+        slots
+            .get_mut(idx)
+            .is_some_and(|slot| Self::overwrite_scalar(slot, value))
+    }
+
+    /// Produce the replacement only after finding a live bucket. The
+    /// callback may copy or move a value but must not invoke PHP. Release
+    /// the displaced owner after leaving the containing property borrow.
+    #[inline]
+    pub(crate) fn replace_existing_int(
+        &mut self,
+        index: i64,
+        replacement: impl FnOnce(&Zval) -> Option<Zval>,
+    ) -> Option<crate::slot::DisplacedValue> {
+        let mut body = self.body.borrow_mut();
+        let position = body.find_pos(&Key::Int(index))?;
+        let slot = body.val_slot_mut(position);
+        let value = replacement(slot)?;
+        Some(slot.displace(value))
+    }
+
+    /// Look up an exact property name. Leave the source untouched if the
+    /// bucket is absent or the caller needs the general assignment path.
+    #[inline]
+    pub(crate) fn replace_existing_zstr(
+        &mut self,
+        name: &ZStr,
+        replacement: impl FnOnce(&Zval) -> Option<Zval>,
+    ) -> Option<crate::slot::DisplacedValue> {
+        let mut body = self.body.borrow_mut();
+        let position = body.find_zstr_pos(name)?;
+        let slot = body.val_slot_mut(position);
+        let value = replacement(slot)?;
+        Some(slot.displace(value))
+    }
+
+    /// Raw string key, including numeric property names. Array callers
+    /// must apply PHP's numeric key conversion before reaching this point.
+    #[inline]
+    pub(crate) fn overwrite_string_scalar(&mut self, name: &ZStr, value: Zval) -> bool {
+        let mut body = self.body.borrow_mut();
+        let Some(position) = body.find_zstr_pos(name) else {
             return false;
         };
-        if !matches!(
-            &**slot,
-            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
-        ) {
-            return false;
-        }
-        drop(slot.displace(value));
-        true
+        Self::overwrite_scalar(body.val_slot_mut(position), value)
     }
 
     #[cfg(feature = "jit")]
@@ -493,14 +557,11 @@ impl ZArray {
         result
     }
 
+    #[inline]
     pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        let mut query = Some(query);
-        let result = self
-            .body
-            .borrow()
-            .query_zstr(key, |value| query.take().unwrap()(value));
-        drop(query);
-        result
+        let body = self.body.borrow();
+        let position = body.find_zstr_pos(key)?;
+        Some(query(body.val_slot(position)))
     }
 
     /// Collect explicit PHP copies/scalar projections without exporting
@@ -672,36 +733,70 @@ impl ZArray {
             .map(|entry| (entry.key, entry.value))
     }
 
-    /// Single-borrow iteration step for by-value `foreach` (`FeFetchR`).
+    /// Preserve a map key across the callback without adding a PHP string
+    /// owner. Only the argument value is copied, and no bucket is needed
+    /// after the callback returns.
     #[inline]
-    pub(crate) fn next_valid_entry(
-        &self,
-        position: usize,
-        need_key: bool,
-    ) -> Option<(usize, Zval, Zval)> {
-        let body = self.body.borrow();
-        let p = body.valid_pos(position);
-        match &body.data {
+    pub(crate) fn map_input_at(&self, position: usize) -> Option<(ArrayRead<'_, Key>, Zval)> {
+        let mut body = self.body.borrow_mut();
+        let (key, value) = match &mut body.data {
             ArrayData::Packed(slots) => {
-                let slot = slots.get(p).filter(|s| !s.is_undef())?;
-                let key = if need_key {
-                    Zval::Long(p as i64)
-                } else {
-                    Zval::Undef
-                };
-                let val = Zval::deref(slot);
-                Some((p + 1, key, val))
+                let slot = slots.get(position).filter(|s| !s.is_undef())?;
+                (
+                    SlotRead::inline(Key::Int(position as i64)),
+                    Zval::deref(slot),
+                )
             }
             ArrayData::Hash(buckets, _) => {
-                let bucket = buckets.get(p).filter(|b| !b.val.is_undef())?;
-                let key = if need_key {
-                    bucket.key.to_zval()
-                } else {
-                    Zval::Undef
-                };
-                let val = Zval::deref(&bucket.val);
-                Some((p + 1, key, val))
+                let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
+                (bucket.key.read(), Zval::deref(&bucket.val))
             }
+        };
+        Some((
+            ArrayRead {
+                value: key,
+                owner: PhantomData,
+            },
+            value,
+        ))
+    }
+
+    /// Single-borrow iteration step for by-value `foreach` (`FeFetchR`).
+    #[inline(always)]
+    pub(crate) fn next_valid_entry(
+        &self,
+        mut position: usize,
+        need_key: bool,
+    ) -> Option<(usize, Zval, Zval)> {
+        // Inspect the payload once while skipping holes. The snapshot can
+        // contain promoted slots as well as inline values.
+        let body = self.body.borrow();
+        match &body.data {
+            ArrayData::Packed(slots) => loop {
+                let value: &Zval = slots.get(position)?;
+                if !value.is_undef() {
+                    let key = if need_key {
+                        Zval::Long(position as i64)
+                    } else {
+                        Zval::Undef
+                    };
+                    return Some((position + 1, key, value.deref()));
+                }
+                position += 1;
+            },
+            ArrayData::Hash(buckets, _) => loop {
+                let bucket = buckets.get(position)?;
+                let value: &Zval = &bucket.val;
+                if !value.is_undef() {
+                    let key = if need_key {
+                        bucket.key.to_zval()
+                    } else {
+                        Zval::Undef
+                    };
+                    return Some((position + 1, key, value.deref()));
+                }
+                position += 1;
+            },
         }
     }
 
@@ -1001,18 +1096,21 @@ impl ZArray {
     /// PHP snapshot still shares its header. They must not introduce COW from
     /// a temporary Rust Rc. Displaced ownership leaves the borrow first.
     pub(crate) fn native_replace(&self, key: Key, value: Zval) -> crate::slot::DisplacedValue {
-        let position = self.native_lookup_or_insert(key, Zval::Null).0;
-        self.native_replace_at(position, value)
+        let mut body = self.body.borrow_mut();
+        if let Some(position) = body.find_pos(&key) {
+            return body.val_slot_mut(position).displace(value);
+        }
+        body.insert_missing(key, value);
+        crate::slot::DisplacedValue::from_value(Zval::Null)
     }
 
     pub(crate) fn native_push(&self, value: Zval) -> Result<usize, Zval> {
-        let (position, inserted) =
-            self.native_lookup_or_insert(Key::Int(self.next_index()), Zval::Null);
-        if !inserted {
+        let mut body = self.body.borrow_mut();
+        let key = Key::Int(body.next_index());
+        if body.find_pos(&key).is_some() {
             return Err(value);
         }
-        drop(self.native_replace_at(position, value));
-        Ok(position)
+        Ok(body.insert_missing(key, value))
     }
 
     pub(crate) fn native_remove(&self, key: &Key) -> Option<crate::slot::DisplacedValue> {
@@ -1055,17 +1153,11 @@ impl ZArray {
     }
 
     pub fn set(&mut self, key: Key, value: Zval) {
-        let position = self.lookup_or_insert(key, Zval::Null).0;
-        drop(self.replace_at(position, value));
+        drop(self.native_replace(key, value));
     }
 
     pub fn push(&mut self, value: Zval) -> Option<usize> {
-        let (position, inserted) = self.lookup_or_insert(Key::Int(self.next_index()), Zval::Null);
-        if !inserted {
-            return None;
-        }
-        drop(self.replace_at(position, value));
-        Some(position)
+        self.native_push(value).ok()
     }
     pub fn lookup_or_insert(&mut self, key: Key, default: Zval) -> (usize, bool) {
         self.native_lookup_or_insert(key, default)
@@ -1074,16 +1166,12 @@ impl ZArray {
     pub(crate) fn native_lookup_or_insert(&self, key: Key, default: Zval) -> (usize, bool) {
         // Keep an unused default outside the storage operation: its destructor
         // may reenter the engine even when no insertion was needed.
-        let mut pending = Some(default);
-        let result = {
-            let mut body = self.body.borrow_mut();
-            match body.find_pos(&key) {
-                Some(position) => (position, false),
-                None => body.lookup_or_insert(key, pending.take().unwrap()),
-            }
-        };
-        drop(pending);
-        result
+        let mut body = self.body.borrow_mut();
+        if let Some(position) = body.find_pos(&key) {
+            drop(body);
+            return (position, false);
+        }
+        (body.insert_missing(key, default), true)
     }
     pub(crate) fn shift(&mut self) -> Zval {
         self.body.borrow_mut().shift()
@@ -1162,6 +1250,68 @@ impl ZArray {
 
     pub fn set_hash_reset(&self, on: bool) {
         self.body.borrow().set_hash_reset(on);
+    }
+}
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+    use crate::zval::ZRef;
+
+    #[test]
+    fn property_replacement_consumes_the_source_only_on_a_live_hit() {
+        let _request = crate::RequestGuard::begin();
+        let name = ZStr::from("1");
+        let mut table = ZArray::from_entries(vec![
+            (Key::Int(1), Zval::Long(1)),
+            (Key::Str(name.clone()), Zval::Long(2)),
+        ]);
+        let mut source = Some(Zval::str("new"));
+        assert!(
+            table
+                .replace_existing_zstr(&"absent".into(), |_| source.take())
+                .is_none()
+        );
+        assert!(table.replace_existing_zstr(&name, |_| None).is_none());
+        let old = table.replace_existing_zstr(&name, |value| {
+            assert!(matches!(value, Zval::Long(2)));
+            source.take()
+        });
+        assert!(old.is_some());
+        assert!(source.is_none());
+        assert!(matches!(&*table.get_int(1).unwrap(), Zval::Long(1)));
+        assert!(matches!(&*table.get_str(b"1").unwrap(), Zval::Str(s) if s.as_bytes() == b"new"));
+        table.remove(&Key::Str(name.clone()));
+        assert!(
+            table
+                .replace_existing_zstr(&name, |_| panic!("deleted bucket"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn string_overwrites_require_live_plain_buckets_and_keep_numeric_names() {
+        let _request = crate::RequestGuard::begin();
+        let name = ZStr::from("1");
+        let reference = ZRef::new(Zval::Long(4));
+        let mut table = ZArray::from_entries(vec![
+            (Key::Int(1), Zval::Long(10)),
+            (Key::Str(name.clone()), Zval::Long(20)),
+            (Key::Str("ref".into()), Zval::Ref(reference.clone())),
+            (Key::Str("text".into()), Zval::Str("abc".into())),
+        ]);
+        assert!(table.overwrite_string_scalar(&name, Zval::Bool(true)));
+        assert!(matches!(&*table.get_int(1).unwrap(), Zval::Long(10)));
+        assert!(matches!(&*table.get_str(b"1").unwrap(), Zval::Bool(true)));
+        assert!(!table.overwrite_string_scalar(&"ref".into(), Zval::Null));
+        assert!(!table.overwrite_string_scalar(&"text".into(), Zval::Long(1)));
+        assert!(!table.overwrite_string_scalar(&name, Zval::Ref(reference.clone())));
+        assert_eq!(reference.refcount(), 2);
+        table.set_hash_reset(true);
+        assert!(!table.overwrite_string_scalar(&name, Zval::Long(1)));
+        table.set_hash_reset(false);
+        table.remove(&Key::Str(name.clone()));
+        assert!(!table.overwrite_string_scalar(&name, Zval::Long(2)));
     }
 }
 

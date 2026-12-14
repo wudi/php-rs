@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-request source-cache differential regression against PHP -n.
+"""Cross-request source-cache regression against PHP -n with OPcache off.
 
 Checks request-local constants/statics/classes/closures, identical source at
 another path, edits with unchanged length/mtime, and parse-error recovery.
@@ -50,11 +50,22 @@ echo __FILE__, "\\n";
 CORPUS = (
     'output/owned_buffer_lifecycle.php',
     'oop/traits.php', 'oop/inheritance.php', 'oop/trait_abstract_satisfied.php',
-    'oop/instance_method_cache.php',
-    'oop/property_reference_release.php',
-    'oop/property_source_owners.php',
-    'oop/lexical_class_constant_cache.php',
-    'oop/declared_property_cache.php',
+    'oop/instance_method_cache.php', 'oop/method_argument_dispatch.php',
+    'functions/property_builtin_arguments.php', 'oop/property_integer_operands.php',
+    'functions/class_constant_defaults.php', 'control_flow/foreach_recycled_snapshot.php',
+    'oop/direct_property_paths.php', 'oop/typed_property_comparisons.php',
+    'oop/typed_method_receivers.php', 'gc/leaf_method_roots.php',
+    'gc/setter_argument_roots.php',
+    'control_flow/short_circuit_values.php', 'control_flow/increment_branch.php',
+    'control_flow/boolean_consumers.php', 'destructor/frameless_call_events.php',
+    'pcre/matches_destructor.php',
+    'control_flow/foreach_snapshot_storage.php', 'oop/temporary_property_assignment.php',
+    'oop/property_reference_release.php', 'oop/property_dimension_values.php',
+    'oop/property_source_owners.php', 'oop/method_result_lifetime.php',
+    'oop/lexical_class_constant_cache.php', 'oop/property_integer_updates.php',
+    'oop/class_constant_strings.php', 'control_flow/arithmetic_backedge.php',
+    'oop/declared_property_cache.php', 'oop/property_object_types.php',
+    'oop/cached_property_references.php',
     'oop/borrowed_string_property_consumers.php',
     'oop/borrowed_array_property_consumers.php',
     'oop/cached_integer_property_reads.php',
@@ -67,17 +78,22 @@ CORPUS = (
     'functions/strlen_opcode.php', 'functions/borrowed_string_queries.php',
     'functions/adjacent_call_sends.php', 'functions/constant_return_calls.php',
     'functions/nested_match_sends.php', 'functions/recycled_call_slots.php',
-    'functions/fused_frame_transfer.php',
-    'functions/dynamic_call_cache.php',
-    'functions/positional_value_prefix.php',
-    'functions/unpack_argument_aliases.php',
+    'functions/fused_frame_transfer.php', 'functions/frame_local_reuse.php',
+    'functions/positional_sources.php',
+    'functions/return_assignment.php', 'functions/return_argument.php',
+    'functions/typed_call_values.php', 'functions/implicit_receiver.php',
+    'functions/verified_return_sources.php',
+    'functions/variadic_storage.php', 'functions/dynamic_call_cache.php',
+    'functions/wide_positional_args.php', 'functions/positional_value_prefix.php', 'functions/positional_entry.php',
+    'functions/unpack_argument_aliases.php', 'functions/pending_entry.php',
+    'functions/stack_argument_reservations.php', 'functions/prepared_builtin_results.php',
     'generators/parked_resume.php', 'generators/iterator_fetch_reentry.php',
     'generators/indirect_delegation_cycle.php', 'generators/parked_foreach.php',
     'generators/shared_parked_chain.php', 'generators/mixed_yield_resume.php',
     'arrays/array_key_exists_opcode.php',
     'arrays/string_key_hash.php',
     'arrays/path_segment_unset.php',
-    'arrays/borrowed_dimension_read.php',
+    'arrays/borrowed_dimension_read.php', 'arrays/integer_dimension_modes.php',
     'jit/checked_array_key_exists.php', 'jit/checked_function_method_calls.php',
     'jit/inferred_method_returns.php', 'jit/property_index.php',
     'jit/native_inline_resume.php', 'jit/branch_and_dimension_send.php',
@@ -88,15 +104,29 @@ CORPUS = (
     'jit/numeric_dispatch.php', 'jit/builtin_register_arguments.php',
     'operators/temporary_slot_lifetimes.php',
     'functions/builtin_argument_reentry.php', 'functions/frame_location_reentry.php',
-    'destructor/frame_retirement_reentry.php', 'destructor/binary_operand_order.php',
+    'destructor/frame_retirement_reentry.php', 'destructor/frame_slot_owners.php',
+    'destructor/binary_operand_order.php',
     'functions/reference_location_reentry.php',
     'strings/shared_storage_transfer.php', 'strings/slice_dispatch.php',
+    'strings/increment_storage.php',
     'strings/html_escape_dispatch.php', 'arrays/callback_value_transfer.php',
     'pcre/capture_storage.php', 'mbstring/ascii_case_dispatch.php',
-    'strings/buffer_capacity_growth.php',
+    'arrays/callback_frame_lifetime.php', 'mbstring/utf8_length_slice.php',
+    'strings/buffer_capacity_growth.php', 'strings/plain_concat.php',
     'strings/owned_producers.php',
     'strings/owned_operator_producers.php',
+    'destructor/shared_slot_release.php',
     'gc/typed_property_read_pin.php', 'gc/collector_array_reentry.php',
+    'gc/graph_release_order.php', 'arrays/scalar_overwrite.php', 'oop/dynamic_scalar_overwrite.php',
+    'oop/dynamic_property_reads.php', 'oop/property_branch_reads.php',
+    'arrays/dimension_counter.php',
+    'gc/identity_read_roots.php', 'gc/collection_identity.php', 'gc/root_buffer_reuse.php',
+    'weakmap/registered_map_lifetimes.php', 'arrays/temporary_write_guards.php', 'oop/instance_defaults.php',
+    'oop/constructor_entry.php', 'oop/constructor_receiver.php',
+    'destructor/constructor_return.php',
+    'arrays/literal_construction.php', 'functions/cached_nested_call.php',
+    'functions/pending_call_growth.php',
+    'arrays/dimension_result_assignment.php', 'operators/strict_identity_values.php',
     'fileinfo/der_rules.php',
     'fileinfo/cdf_master_sat.php',
     'fileinfo/cdf_short_stream.php',
@@ -116,7 +146,7 @@ CORPUS = (
     'functions/count_opcode.php', 'php_src_lang/fiber_resume_state.php',
     'operators/integer_operand_fast_paths.php',
     'operators/adjacent_predicate_branch.php',
-    'operators/integer_loop_batch.php',
+    'operators/integer_loop_batch.php', 'operators/compound_integer_lifetime.php',
     'functions/generator_manual.php', 'arrays/destructuring.php',
     'arrays/multisort.php', 'arrays/in_place.php',
     'arrays/merge_recursive_and_map_refs.php', 'reflection/property_defaults.php',
@@ -164,8 +194,11 @@ def run(binary, root, port):
     for i, case in enumerate(CORPUS):
         (root / f'case{i}.php').write_bytes((cases / case).read_bytes())
     with (root / 'server.log').open('wb') as log:
-        proc = subprocess.Popen([str(binary), '-n', '-S', f'127.0.0.1:{port}', '-t', str(root)],
-                                stdout=log, stderr=subprocess.STDOUT)
+        # PHP's cli-server ignores opcache.enable_cli. Explicitly disabling
+        # OPcache preserves CLI string interning and default value diagnostics.
+        command = [str(binary), '-n', '-d', 'opcache.enable=0', '-d', 'pcre.jit=0',
+                   '-S', f'127.0.0.1:{port}', '-t', str(root)]
+        proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(200):
                 if proc.poll() is not None:

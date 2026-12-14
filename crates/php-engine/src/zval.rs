@@ -130,6 +130,24 @@ impl ZStr {
     pub fn is_valid_utf8(&self) -> bool {
         self.0.metadata() & 1 != 0
     }
+    /// Keep validation shared by byte owners separate from the flags of
+    /// individual compiler, interned and mbstring views.
+    #[inline]
+    pub(crate) fn known_utf8(&self) -> bool {
+        self.is_valid_utf8() || self.0.checked_utf8()
+    }
+    pub(crate) fn check_utf8(&self) -> bool {
+        if self.known_utf8() {
+            return true;
+        }
+        if std::str::from_utf8(self.as_bytes()).is_err() {
+            return false;
+        }
+        if !self.is_interned() {
+            self.0.mark_checked_utf8();
+        }
+        true
+    }
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
@@ -157,6 +175,36 @@ impl ZStr {
     pub(crate) fn extend_exact(&mut self, suffix: &[u8]) {
         self.0.extend_exact(suffix);
     }
+
+    /// zend_long_to_str shares the ten digit strings.
+    #[inline]
+    pub(crate) fn from_integer(value: i64) -> Self {
+        if (0..=9).contains(&value) {
+            return Self::one_byte(b'0' + value as u8);
+        }
+        let mut buffer = itoa::Buffer::new();
+        let bytes = buffer.format(value).as_bytes();
+        Self::from_template(StringHandle::from_slice(bytes), true, false)
+    }
+
+    /// Only the final PHP string owns storage. The input spans may also
+    /// borrow integer digits in the caller's stack buffers.
+    #[inline]
+    pub(crate) fn concat_bytes(left: &[u8], right: &[u8], valid_utf8: bool) -> Self {
+        Self::from_template(StringHandle::concat(left, right), valid_utf8, false)
+    }
+
+    #[inline]
+    pub(crate) fn concat_exact(left: &Self, right: &Self) -> Self {
+        if left.is_empty() {
+            return right.clone();
+        }
+        if right.is_empty() {
+            return left.clone();
+        }
+        Self::concat_bytes(left, right, left.is_valid_utf8() && right.is_valid_utf8())
+    }
+
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn append_self(&mut self) {
@@ -170,6 +218,10 @@ impl ZStr {
     #[inline]
     pub(crate) fn set_byte_padded(&mut self, index: usize, byte: u8, pad: u8) {
         self.0.set_byte_padded(index, byte, pad);
+    }
+    #[inline]
+    pub(crate) fn unique_bytes_mut(&mut self) -> &mut [u8] {
+        self.0.unique_bytes_mut()
     }
     #[inline]
     pub(crate) fn make_ascii_lowercase_mut(&mut self) {
@@ -763,6 +815,28 @@ mod string_storage_tests {
         assert!(!source.is_interned());
         assert!(ZStr::from_slice_fast(b"\xff").is_interned());
         assert!(!ZStr::from_slice_fast(b"\xff").is_valid_utf8());
+    }
+
+    #[test]
+    fn utf8_validation_follows_unchanged_bytes() {
+        let mut s = ZStr::from_slice(b"abc");
+        let mut alias = s.clone();
+        assert!(s.check_utf8());
+        assert!(alias.known_utf8());
+        assert!(!alias.is_valid_utf8());
+        alias.set_byte_padded(0, 0xff, b' ');
+        assert!(!alias.check_utf8());
+        assert!(s.known_utf8());
+        s.set_byte_padded(0, 0xff, b' ');
+        assert!(!s.check_utf8());
+        s.set_byte_padded(0, b'a', b' ');
+        assert!(s.check_utf8());
+        s.extend_exact(b"\xff");
+        assert!(!s.check_utf8());
+
+        let interned = ZStr::interned(StringHandle::from_slice(b"abc"));
+        assert!(interned.check_utf8());
+        assert!(!interned.known_utf8());
     }
 
     #[test]

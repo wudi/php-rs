@@ -37,6 +37,8 @@ pub mod cflags {
     /// declared with `enum Foo: int|string`
     pub const BACKED_ENUM: u32 = 1 << 13;
     pub const NO_DYNAMIC_PROPERTIES: u32 = 1 << 14;
+    pub(crate) const NOT_INSTANTIABLE: u32 =
+        INTERFACE | TRAIT | ENUM | ABSTRACT | IMPLICIT_ABSTRACT;
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +220,10 @@ const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<C
 pub struct ClassEntry {
     data: ClassEntryData,
     pub(crate) has_internal_property_handlers: bool,
+    /// Existing undeclared names can use the object's dynamic table directly.
+    pub(crate) plain_dynamic_properties: bool,
+    /// Immutable eligibility only. Defaults and statics are request-local.
+    pub(crate) plain_instantiation: bool,
     pub(crate) object_handlers: Option<&'static crate::builtins::classes::ObjectHandlers>,
     _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
 }
@@ -250,17 +256,30 @@ impl ClassEntry {
             }
         };
         let has_internal_property_handlers = data.has_internal_handlers && !uses_token_properties;
+        // FFI dispatches by name even before the internal handler check.
+        let plain_dynamic_properties = if data.has_internal_handlers {
+            data.lcname.as_bytes() == b"stdclass"
+        } else {
+            !matches!(data.lcname.as_bytes(), b"ffi" | b"ffi\\cdata")
+        };
         let object_handlers = data
             .builtin
             .and_then(crate::builtins::extensions::registered_object_handlers);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        Rc::new(Self {
+        let mut entry = Self {
             data,
             has_internal_property_handlers,
+            plain_dynamic_properties,
+            plain_instantiation: false,
             object_handlers,
             _allocation: allocation,
-        })
+        };
+        entry.plain_instantiation = entry.builtin.is_none()
+            && entry.flags & cflags::NOT_INSTANTIABLE == 0
+            && entry.lcname.as_bytes() != b"pdorow"
+            && !entry.is_subclass_of_name(b"throwable");
+        Rc::new(entry)
     }
 
     pub(crate) fn placeholder(id: ClassId, name: ZStr) -> ClassEntryData {

@@ -11,12 +11,17 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
 
+use crate::zval::Zval;
+
 use super::heap::{LARGE_BIN, alloc_bytes, alloc_bytes_deferred, free_bytes};
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
 const FLAG_PACKED: u8 = 1 << 0;
 /// Buffer was allocated via global `Layout` with `align > 8`.
 const FLAG_OVERALIGNED: u8 = 1 << 1;
+/// Only fresh stack reservations have a known Undef suffix. A shortening
+/// operation may leave moved or dropped bytes outside the live prefix.
+const FLAG_UNDEF_TAIL: u8 = 1 << 2;
 
 pub(crate) struct KernelVec<T> {
     ptr: NonNull<T>,
@@ -117,11 +122,17 @@ impl<T> KernelVec<T> {
     }
 
     #[inline(always)]
+    fn shorten(&mut self, len: usize) {
+        self.flags &= !FLAG_UNDEF_TAIL;
+        self.len = len;
+    }
+
+    #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<T> {
         if self.len == 0 {
             return None;
         }
-        self.len -= 1;
+        self.shorten(self.len - 1);
         unsafe { Some(self.ptr.as_ptr().add(self.len).read()) }
     }
 
@@ -197,6 +208,7 @@ impl<T> KernelVec<T> {
         self.ptr = new_ptr;
         self.cap = target_cap;
         self.bin = new_bin;
+        self.flags &= !FLAG_UNDEF_TAIL;
         if new_overaligned {
             self.flags |= FLAG_OVERALIGNED;
         } else {
@@ -206,10 +218,10 @@ impl<T> KernelVec<T> {
         if old_cap != 0 {
             if old_bin == STACK_BIN {
                 // Values in `0..self.len` were bitwise-moved to `new_ptr`;
-                // re-seed those slots to `Zval::Undef` before returning to `VmStack`.
+                // also reset any slots vacated by shortening a pending call.
                 unsafe {
                     let base = old_ptr.as_ptr() as *mut crate::zval::Zval;
-                    for i in 0..self.len {
+                    for i in 0..old_cap {
                         base.add(i).write(crate::zval::Zval::Undef);
                     }
                     free_frame_slots(old_ptr.cast::<crate::zval::Zval>(), old_cap);
@@ -231,20 +243,35 @@ impl<T> KernelVec<T> {
             let ptr = self.ptr.as_ptr().add(index);
             let value = ptr.read();
             ptr::copy(ptr.add(1), ptr, self.len - index - 1);
-            self.len -= 1;
+            self.shorten(self.len - 1);
             value
         }
     }
 
+    #[inline]
     pub(crate) fn truncate(&mut self, new_len: usize) {
         if new_len >= self.len {
             return;
         }
         let old_len = self.len;
-        self.len = new_len;
+        self.shorten(new_len);
+        if old_len - new_len == 1 {
+            // SAFETY: the last element was initialized and has already
+            // left the live prefix, even if its destructor unwinds.
+            unsafe { ptr::drop_in_place(self.ptr.as_ptr().add(new_len)) };
+        } else if std::mem::needs_drop::<T>() {
+            // SAFETY: the entire detached suffix is still initialized.
+            unsafe { self.drop_suffix(old_len) };
+        }
+    }
+
+    /// Keep slice unwind handling off the single-frame return path.
+    /// SAFETY: len..old_len must contain exclusively owned live values.
+    #[inline(never)]
+    unsafe fn drop_suffix(&mut self, old_len: usize) {
         unsafe {
-            let tail = slice::from_raw_parts_mut(self.ptr.as_ptr().add(new_len), old_len - new_len);
-            ptr::drop_in_place(tail);
+            let first = self.ptr.as_ptr().add(self.len);
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, old_len - self.len));
         }
     }
 
@@ -255,7 +282,7 @@ impl<T> KernelVec<T> {
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let old_len = self.len;
         // Set len = 0 while scanning so a panic in `keep` never double-drops.
-        self.len = 0;
+        self.shorten(0);
         struct Guard<'a, T> {
             vec: &'a mut KernelVec<T>,
             write: usize,
@@ -314,7 +341,7 @@ impl<T> KernelVec<T> {
         unsafe {
             ptr::copy_nonoverlapping(self.ptr.as_ptr().add(at), tail.ptr.as_ptr(), tail_len);
         }
-        self.len = at;
+        self.shorten(at);
         tail.len = tail_len;
         tail
     }
@@ -379,20 +406,26 @@ impl<T: Clone> KernelVec<T> {
 }
 
 impl KernelVec<crate::zval::Zval> {
-    /// Bump-allocate `count` pre-`Undef`-initialized `Zval` slots directly on
-    /// the contiguous `VmStack` (~1 ns), falling back to `RequestHeap` if the
-    /// frame is oversized or the stack segment is full.
+    /// A pending call owns its entire stack reservation but exposes only
+    /// arguments already supplied. The remaining slots start as Undef.
+    #[inline(always)]
+    pub(crate) fn try_stack_capacity(count: usize) -> Option<Self> {
+        Some(Self {
+            ptr: alloc_frame_slots(count)?,
+            len: 0,
+            cap: count,
+            bin: STACK_BIN,
+            flags: FLAG_UNDEF_TAIL,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Use the preinitialized VM stack when the entire frame fits.
     #[inline(always)]
     pub(crate) fn frame_slots_on_stack(count: usize) -> Self {
-        if let Some(ptr) = alloc_frame_slots(count) {
-            return Self {
-                ptr,
-                len: count,
-                cap: count,
-                bin: STACK_BIN,
-                flags: 0,
-                _marker: PhantomData,
-            };
+        if let Some(mut slots) = Self::try_stack_capacity(count) {
+            slots.len = count;
+            return slots;
         }
         let mut v = Self::with_capacity(count);
         v.resize_undef(count, true);
@@ -404,7 +437,7 @@ impl KernelVec<crate::zval::Zval> {
     #[inline(always)]
     pub(crate) fn clamp_stack_len(&mut self, used: usize) {
         if self.bin == STACK_BIN && used < self.len {
-            self.len = used;
+            self.shorten(used);
         }
     }
 
@@ -413,59 +446,30 @@ impl KernelVec<crate::zval::Zval> {
         self.bin == STACK_BIN
     }
 
-    /// Fast scalar-skipping clear that avoids `drop_glue<Zval>` calls on
-    /// `Undef`/`Null`/`Bool`/`Long`/`Double` slots.
-    #[inline]
+    /// Retire only initialized slots. Heap buffers initialize every new
+    /// slot on growth, so their old scalar values need no reset.
+    #[inline(never)]
     pub(crate) fn clear_zvals_fast(&mut self) {
-        let old_len = self.len;
-        if old_len == 0 {
-            return;
-        }
-        if self.bin == STACK_BIN {
-            // Preserve `VmStack` Undef invariant if cleared before Drop.
-            let base = self.ptr.as_ptr();
-            self.len = 0;
-            for i in 0..old_len {
-                unsafe {
-                    let p = base.add(i);
-                    match *p {
-                        crate::zval::Zval::Undef => {}
-                        crate::zval::Zval::Null
-                        | crate::zval::Zval::Bool(_)
-                        | crate::zval::Zval::Long(_)
-                        | crate::zval::Zval::Double(_) => {
-                            p.write(crate::zval::Zval::Undef);
-                        }
-                        _ => {
-                            ptr::drop_in_place(p);
-                            p.write(crate::zval::Zval::Undef);
-                        }
-                    }
-                }
-            }
-            return;
+        if self.is_on_stack() {
+            reset_stack_values(self.as_mut_slice());
+        } else if self.len != 0 {
+            reset_slot_owners(self.as_mut_slice(), false);
         }
         self.len = 0;
-        let base = self.ptr.as_ptr();
-        for i in 0..old_len {
-            unsafe {
-                let p = base.add(i);
-                if !matches!(
-                    *p,
-                    crate::zval::Zval::Undef
-                        | crate::zval::Zval::Null
-                        | crate::zval::Zval::Bool(_)
-                        | crate::zval::Zval::Long(_)
-                        | crate::zval::Zval::Double(_)
-                ) {
-                    ptr::drop_in_place(p);
-                }
-            }
-        }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn resize_undef(&mut self, new_len: usize, exact: bool) {
+        if self.flags & FLAG_UNDEF_TAIL != 0 && new_len <= self.cap && new_len >= self.len {
+            // The allocator supplied Undef in every slot. Appending a
+            // parameter only touched the prefix already visible to PHP.
+            self.len = new_len;
+            return;
+        }
+        self.resize_undef_slow(new_len, exact);
+    }
+
+    fn resize_undef_slow(&mut self, new_len: usize, exact: bool) {
         if new_len <= self.len {
             self.truncate(new_len);
             return;
@@ -512,43 +516,118 @@ unsafe fn free_backing<T>(ptr: NonNull<T>, bin: u8, cap: usize, overaligned: boo
     }
 }
 
-#[inline]
-unsafe fn reset_and_free_stack_slots(ptr: NonNull<crate::zval::Zval>, len: usize, cap: usize) {
-    struct StackFreeGuard {
-        ptr: NonNull<crate::zval::Zval>,
-        cap: usize,
+#[inline(always)]
+fn scalar_slot(slot: &Zval) -> bool {
+    matches!(
+        slot,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    )
+}
+
+/// Keep the short scalar path independent of destructor and unwind handling.
+/// No owner is moved until the guarded loop takes over at the first one.
+#[inline(always)]
+fn reset_stack_values(slots: &mut [Zval]) {
+    if slots.len() < 32 {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if !scalar_slot(slot) {
+                return reset_slot_owners(&mut slots[i..], true);
+            }
+            std::mem::forget(std::mem::take(slot));
+        }
+        return;
     }
-    impl Drop for StackFreeGuard {
-        #[inline(always)]
+    reset_slot_owners(slots, true);
+}
+
+/// Clear in slot order, taking ownership before running any destructor.
+/// On unwind, release every remaining owner and restore stack slots to Undef.
+#[inline(never)]
+fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
+    struct Remaining<'a>(slice::IterMut<'a, Zval>);
+
+    impl Drop for Remaining<'_> {
         fn drop(&mut self) {
-            unsafe {
-                free_frame_slots(self.ptr, self.cap);
+            for slot in self.0.by_ref() {
+                drop(std::mem::take(slot));
             }
         }
     }
+
+    // An early return can leave most of a large frame untouched. Test a
+    // group at a time without a separate branch for each empty slot.
+    let mut used = slots.len();
+    if used >= 32 {
+        for group in slots.rchunks_exact(8) {
+            if !group
+                .iter()
+                .fold(true, |empty, slot| empty & slot.is_undef())
+            {
+                break;
+            }
+            used -= group.len();
+        }
+    }
+    let live = &mut slots[..used];
+    let start = if on_stack {
+        0
+    } else {
+        let Some(first) = live.iter().position(|slot| !scalar_slot(slot)) else {
+            return;
+        };
+        first
+    };
+    let mut remaining = Remaining(live[start..].iter_mut());
+    for slot in remaining.0.by_ref() {
+        // Match all owners so the compiler can release each handle without
+        // sending a partially moved Zval through another drop dispatch.
+        match std::mem::take(slot) {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
+            Zval::Str(text) => drop(text),
+            Zval::Arr(array) => drop(array),
+            Zval::Obj(object) => drop(object),
+            Zval::Ref(reference) => drop(reference),
+            Zval::Resource(resource) => drop(resource),
+            Zval::Indirect(property) => drop(property),
+        }
+    }
+}
+
+struct StackFreeGuard {
+    ptr: NonNull<Zval>,
+    cap: usize,
+}
+
+impl Drop for StackFreeGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // Both the live range and all moved slots have been reset.
+        unsafe { free_frame_slots(self.ptr, self.cap) };
+    }
+}
+
+/// SAFETY: the reservation is exclusively owned. Only start..end is live.
+/// A consumed iterator can leave moved values at either end.
+#[inline]
+unsafe fn reset_and_free_stack_slots(
+    ptr: NonNull<Zval>,
+    start: usize,
+    end: usize,
+    cap: usize,
+    undef_tail: bool,
+) {
     let _guard = StackFreeGuard { ptr, cap };
-    let base = ptr.as_ptr();
-    for i in 0..len {
-        unsafe {
-            let p = base.add(i);
-            match *p {
-                crate::zval::Zval::Undef => {}
-                crate::zval::Zval::Null
-                | crate::zval::Zval::Bool(_)
-                | crate::zval::Zval::Long(_)
-                | crate::zval::Zval::Double(_) => {
-                    p.write(crate::zval::Zval::Undef);
-                }
-                _ => {
-                    // Write `Undef` before dropping so unwinding never sees a
-                    // partially-dropped slot on `VmStack`.
-                    let v = p.read();
-                    p.write(crate::zval::Zval::Undef);
-                    drop(v);
-                }
-            }
+    for i in 0..start {
+        unsafe { ptr.as_ptr().add(i).write(Zval::Undef) };
+    }
+    if !undef_tail {
+        for i in end..cap {
+            unsafe { ptr.as_ptr().add(i).write(Zval::Undef) };
         }
     }
+    // SAFETY: exclude the moved bytes at both ends from the slice.
+    let live = unsafe { slice::from_raw_parts_mut(ptr.as_ptr().add(start), end - start) };
+    reset_stack_values(live);
 }
 
 impl<T> Drop for KernelVec<T> {
@@ -561,10 +640,25 @@ impl<T> Drop for KernelVec<T> {
             self.cap = 0;
             self.bin = UNALLOCATED_BIN;
             unsafe {
-                reset_and_free_stack_slots(self.ptr.cast::<crate::zval::Zval>(), len, cap);
+                reset_and_free_stack_slots(
+                    self.ptr.cast(),
+                    0,
+                    len,
+                    cap,
+                    self.flags & FLAG_UNDEF_TAIL != 0,
+                );
             }
-            return;
+        } else if self.len != 0 || self.cap != 0 {
+            self.drop_heap();
         }
+    }
+}
+
+impl<T> KernelVec<T> {
+    // Keep the heap destructor's unwind state off the VM stack return path.
+    #[inline(never)]
+    fn drop_heap(&mut self) {
+        debug_assert_ne!(self.bin, STACK_BIN);
         if self.len != 0 {
             let old_len = self.len;
             self.len = 0;
@@ -674,32 +768,9 @@ impl<T> Drop for KernelIntoIter<T> {
         self.cap = 0;
         self.bin = UNALLOCATED_BIN;
         if bin == STACK_BIN {
-            struct StackFreeGuard {
-                ptr: NonNull<crate::zval::Zval>,
-                cap: usize,
-            }
-            impl Drop for StackFreeGuard {
-                fn drop(&mut self) {
-                    unsafe {
-                        free_frame_slots(self.ptr, self.cap);
-                    }
-                }
-            }
-            let _guard = StackFreeGuard {
-                ptr: ptr.cast::<crate::zval::Zval>(),
-                cap,
-            };
+            // next_back can consume part of the original live prefix.
             unsafe {
-                let base = ptr.as_ptr() as *mut crate::zval::Zval;
-                for i in 0..start {
-                    base.add(i).write(crate::zval::Zval::Undef);
-                }
-                for i in start..(start + rem) {
-                    let p = base.add(i);
-                    let v = p.read();
-                    p.write(crate::zval::Zval::Undef);
-                    drop(v);
-                }
+                reset_and_free_stack_slots(ptr.cast(), start, start + rem, cap, false);
             }
             return;
         }
@@ -798,6 +869,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn truncation_retires_the_suffix_once_even_on_unwind() {
+        use std::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Entry<'a>(usize, &'a RefCell<Vec<usize>>);
+        impl Drop for Entry<'_> {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+                assert_ne!(self.0, 1);
+            }
+        }
+
+        let _request = crate::RequestGuard::begin();
+        for count in [2, 5] {
+            let drops = RefCell::new(Vec::new());
+            let mut values = KernelVec::new();
+            for index in 0..count {
+                values.push(Entry(index, &drops));
+            }
+            assert!(catch_unwind(AssertUnwindSafe(|| values.truncate(1))).is_err());
+            assert_eq!(values.len(), 1);
+            assert!(drops.borrow().iter().copied().eq(1..count));
+            drop(values);
+            assert!(drops.borrow().iter().copied().eq((1..count).chain([0])));
+        }
+    }
+
+    #[test]
     fn push_with_transfers_each_owner_once_across_growth() {
         use std::rc::Rc;
         let owner = Rc::new(42);
@@ -810,6 +909,132 @@ mod tests {
         assert_eq!(Rc::strong_count(&owner), 25);
         drop(values);
         assert_eq!(Rc::strong_count(&owner), 1);
+    }
+
+    #[test]
+    fn stack_suffix_is_initialized_after_moving_or_dropping_values() {
+        let _request = crate::RequestGuard::begin();
+        let owner = crate::zval::ZStr::from_slice(b"held");
+        for operation in 0..6 {
+            let mut slots = KernelVec::try_stack_capacity(12).unwrap();
+            let base = slots.as_ptr();
+            slots.push(Zval::Long(17));
+            slots.push(Zval::Str(owner.clone()));
+            slots.push(Zval::Long(9));
+            let mut moved = None;
+            match operation {
+                0 => slots.truncate(1),
+                1 => moved = Some(slots.split_off(1)),
+                2 => {
+                    slots.pop();
+                    slots.pop();
+                }
+                3 => {
+                    slots.remove(1);
+                    slots.remove(1);
+                }
+                4 => slots.retain(|v| matches!(v, Zval::Long(17))),
+                _ => {
+                    slots.truncate(2);
+                    slots.clear_zvals_fast();
+                    slots.push(Zval::Long(17));
+                }
+            }
+            slots.resize_undef(4, false);
+            slots.resize_undef(12, true);
+            assert!(matches!(slots[0], Zval::Long(17)));
+            assert!(slots[1..].iter().all(Zval::is_undef));
+            drop(slots);
+            let reused = KernelVec::frame_slots_on_stack(12);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+            assert_eq!(owner.rc_count(), 1 + usize::from(moved.is_some()));
+            drop(moved);
+            assert_eq!(owner.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn stack_reservation_can_grow_and_move_to_the_heap() {
+        let _request = crate::RequestGuard::begin();
+        for count in [1, 2, 4, 15, 16, 127, 511, 512] {
+            let mut slots = KernelVec::try_stack_capacity(count).unwrap();
+            let base = slots.as_ptr();
+            slots.push(Zval::str("first"));
+            slots.resize_undef(count, false);
+            assert_eq!(slots.as_ptr(), base);
+            assert!(slots[1..].iter().all(Zval::is_undef));
+            slots.reserve_exact(1);
+            assert!(!slots.is_on_stack());
+            slots.resize_undef(count + 1, true);
+            assert!(matches!(&slots[0], Zval::Str(s) if s.as_bytes() == b"first"));
+            assert!(slots[1..].iter().all(Zval::is_undef));
+            let reused = KernelVec::frame_slots_on_stack(count);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+        }
+    }
+
+    #[test]
+    fn clearing_heap_slots_releases_only_live_owners_and_keeps_capacity() {
+        let _request = crate::RequestGuard::begin();
+        let owner = crate::zval::ZStr::from_slice(b"held");
+        let mut slots = KernelVec::with_capacity(600);
+        let base = slots.as_ptr();
+        for count in [520, 3, 33, 1, 0, 512] {
+            slots.resize_undef(count, false);
+            assert!(slots.iter().all(Zval::is_undef));
+            if let Some(first) = slots.first_mut() {
+                *first = Zval::Long(42);
+            }
+            for slot in slots.iter_mut().skip(1).step_by(9) {
+                *slot = Zval::Str(owner.clone());
+            }
+            slots.clear_zvals_fast();
+            assert_eq!(owner.rc_count(), 1);
+            assert_eq!(slots.len(), 0);
+            assert_eq!(slots.as_ptr(), base);
+        }
+    }
+
+    #[test]
+    fn stack_reset_releases_every_owner_after_a_scalar_prefix() {
+        let _request = crate::RequestGuard::begin();
+        let owner = crate::zval::ZStr::from_slice(b"shared");
+        for count in [1, 2, 3, 4, 7, 8, 9, 15, 31, 32, 33] {
+            for prefix in 0..=count {
+                let mut slots = KernelVec::frame_slots_on_stack(count);
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    *slot = if i >= prefix && (i - prefix).is_multiple_of(2) {
+                        Zval::Str(owner.clone())
+                    } else {
+                        Zval::Long(i as i64)
+                    };
+                }
+                let base = slots.as_ptr();
+                drop(slots);
+                assert_eq!(owner.rc_count(), 1);
+                let reused = KernelVec::frame_slots_on_stack(count);
+                assert_eq!(reused.as_ptr(), base);
+                assert!(reused.iter().all(Zval::is_undef));
+            }
+        }
+    }
+
+    #[test]
+    fn stack_reset_finds_owners_next_to_undefined_suffixes() {
+        let _request = crate::RequestGuard::begin();
+        let owner = crate::zval::ZStr::from_slice(b"shared");
+        for count in [31, 32, 33, 63, 64, 65, 512] {
+            for index in 0..count {
+                let mut slots = KernelVec::frame_slots_on_stack(count);
+                slots[index] = Zval::Str(owner.clone());
+                drop(slots);
+                assert_eq!(owner.rc_count(), 1);
+                let reused = KernelVec::frame_slots_on_stack(count);
+                assert!(reused.iter().all(Zval::is_undef));
+            }
+        }
     }
 
     #[test]

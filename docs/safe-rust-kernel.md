@@ -10,7 +10,9 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
 - **Values and references.** `Zval`, `ZObj` and `ZRef` retain their compact
   64-bit-target layouts. A temporary `ReadPin` preserves a read without adding
   a PHP owner or notifying the collector when a non-final pin is released.
-  Final release follows normal destruction.
+  A non-final object read consumes exactly one strong count in
+  `release_object_read`. This leaves any existing GC entry and all weak
+  handles intact. Final release follows normal destruction.
 - **Property references.** A type source belongs to a property declaration.
   When an instance drops, a property is unset or a reference is rebound,
   another instance can retain that source only through the same declaration
@@ -26,11 +28,28 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   identity. Frame and bucket offsets remain meaningful only while their
   backing storage is live. End storage borrows before diagnostics, callbacks
   and displaced-value cleanup.
-- **Pending calls.** Each eligible positional call owns its argument buffer
-  until the frame takes it. A pending or suspended call keeps exclusive
-  ownership across reentry. On frame exit, the request-local pool retains
-  only empty heap allocations with capacity for 4 to 128 values, up to 64
-  per size class. Stack slots return directly to the VM stack.
+- **Pending calls.** The first positional send can reserve the final frame
+  on the VM stack. The reservation covers every slot, but only the supplied
+  arguments contribute to the buffer length. The pending call owns the
+  entire reservation across reentry and suspension until the frame takes it.
+  Growth moves the live prefix to the heap. Release resets the full stack
+  range to `Undef`, including slots vacated by a split or a move. Only the
+  live prefix owns values to drop. Short frames can reset leading scalars
+  directly. Start guarded cleanup at the first owning value so an unwind
+  still clears every remaining slot in order. Heap buffers use the same
+  guard, but can skip leading scalars because growth initializes each
+  slot before exposing it. Never scan spare heap capacity. The request-local
+  pool retains only empty heap allocations with capacity for 4 to 128 values,
+  up to 64 per size class.
+- **Frame retirement.** Truncation removes the suffix from the live
+  length before running any destructor. A single returning frame drops
+  in place. For multiple frames, slice drop glue also retires the rest
+  of the suffix if a destructor unwinds.
+- **Frame control buffers.** A new buffer reads as an empty slice. Its
+  first push initializes an inline vector. Popping the last entry or
+  clearing the buffer preserves its capacity. Fiber switches must transfer
+  that capacity even when the vector contains no entries. A backtrace
+  snapshot clones only the live entries.
 - **Argument unpacking.** A list can populate the pending call under a
   single array borrow when all destinations accept values. This operation
   only copies dereferenced values and grows argument storage. For a
@@ -43,8 +62,8 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   and literals into fresh undefined slots, writing each destination once.
   Constructors use the same slot initializer. Temporary arguments keep
   their ordinary send instructions. The caller borrow ends before the
-  callee reserves frame space. The frame owns its
-  receiver, late static binding scope and closure through return or unwind.
+  callee reserves frame space. The frame keeps its receiver, late static
+  binding scope and closure alive through return or unwind.
   Dynamic string calls may reuse a resolved global user function after
   comparing its name with the current local on every call. The per-op
   cache retains the function for the request and never borrows the local.
@@ -54,6 +73,26 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   and leave both empty when instantiating compiled code. Frames for string
   and closure calls carry the dynamic flag. A compiled string target can
   bypass frame creation only when its body cannot observe the frame.
+- **Method receivers.** A synchronous user method invoked on implicit
+  `$this` holds a Rust handle to the caller's receiver. Release this handle
+  as a read on both return and unwind. A generator can outlive its caller
+  and keeps an owning receiver. Calls through a local variable release a
+  PHP owner, even if the local aliases `$this`. A method that runs without
+  a frame must still notify the collector for that local. A temporary
+  transfers its existing handle to the call.
+- **Type checks.** Exact builtin types can match one member of a union
+  before looking up class names. References, missing arguments and
+  conversions still require their usual handling. Only cache object
+  matches that are independent of the declaring and called scopes.
+- **Object construction.** A class entry records whether its immutable
+  declaration permits ordinary allocation. Check the request's default
+  and static property initialization flags on each use. Copy each default
+  into an independent slot and mark any shared reference sources during
+  the copy. The caller's `NEW` result and the constructor frame each hold
+  one receiver. Failure handling borrows the frame's `this` when `CTOR`
+  is set. A discarded return temporary is released while the frame is
+  visible to its destructor. If the destructor throws, finish leaving
+  the frame and let the caller clean up its live `NEW` result.
 - **Buffer capacity.** A kernel vector tracks the requested element capacity.
   The slab bin determines the physical allocation size at release. Growth
   within that bin can use the remaining space in place. Zero-sized elements
@@ -67,11 +106,21 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   `ZStr::with_capacity` reserves an empty result and exposes only initialized
   bytes as the caller appends spans. HTML escaping returns a distinct owner
   for nonempty unchanged input. Entity decoding can retain the input when
-  it contains no ampersands.
+  it contains no ampersands. String increment reserves the carry byte
+  only when every input byte rolls over. It writes the suffix through
+  `unique_bytes_mut` on the result, leaving shared inputs and their cached
+  hashes intact.
 - **Arrays and GC.** Array owners and weak identities preserve copy-on-write
   and original bucket-offset behavior. Use scoped queries or explicitly owned
   snapshots before reentry. The collector uses weak graph handles and releases
-  temporary read owners before counting strong owners.
+  temporary read owners before counting strong owners. Clearing a local or
+  temporary in the dispatch loop requires another strong owner for an array.
+  A shared object also needs an existing GC root entry. References, final
+  releases and unsets in shared symbol tables use the general handlers.
+- **Weak handles.** The last `KernelRc` sets the strong count to zero before
+  dropping the payload. A `KernelWeak` guard takes over the implicit weak
+  count until destruction finishes or unwinds. Weak operations access the
+  counts independently of the payload, which may already have been dropped.
 - **Request memory.** `mem/heap_model.rs` tracks PHP-visible allocations, and
   typed owners retain their charges across transfers until physical release.
   Request epochs keep outstanding owners from charging or debiting a later

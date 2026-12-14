@@ -1116,7 +1116,9 @@ impl Vm<'_> {
             // args are dereferenced (`debug_backtrace_get_args`, func_get_args)
             a.push(if v.is_undef() { Zval::Null } else { v.deref() });
         }
-        if f.func.is_variadic() || n > nparams {
+        if f.flags & fflags::EXTRA_SCALAR != 0 {
+            a.push(f.slots.last().unwrap().clone());
+        } else if f.func.is_variadic() || n > nparams {
             for v in &f.args {
                 a.push(v.deref());
             }

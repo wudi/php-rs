@@ -6,7 +6,10 @@ use crate::owned_vec::OwnedVec;
 use std::ops::{Deref, DerefMut};
 
 pub struct FrameControlBuffer<T> {
-    values: OwnedVec<T>,
+    // Most user frames never have a pending call. Keep the vector inline
+    // but initialize it only on first push. An empty allocated vector still
+    // owns its capacity across pop, clear and fiber transfer.
+    values: Option<OwnedVec<T>>,
 }
 
 /// The existing name for the pending-call specialization.
@@ -15,9 +18,7 @@ pub type CallBuffer<T> = FrameControlBuffer<T>;
 impl<T> FrameControlBuffer<T> {
     #[inline(always)]
     pub const fn new() -> Self {
-        Self {
-            values: OwnedVec::new(),
-        }
+        Self { values: None }
     }
 
     #[inline(always)]
@@ -29,53 +30,65 @@ impl<T> FrameControlBuffer<T> {
     #[cfg(not(target_os = "wasi"))]
     #[inline(always)]
     pub(crate) fn replace_payload(&mut self, values: OwnedVec<T>) {
-        self.values = values;
+        self.values = Some(values);
     }
 
     #[cfg(not(target_os = "wasi"))]
     #[inline(always)]
     pub(crate) fn take_payload(&mut self) -> OwnedVec<T> {
-        std::mem::take(&mut self.values)
+        self.values.take().unwrap_or_default()
     }
 
     #[inline(always)]
     pub fn capacity(&self) -> usize {
-        self.values.capacity()
+        if size_of::<T>() == 0 {
+            usize::MAX
+        } else {
+            self.values.as_ref().map_or(0, OwnedVec::capacity)
+        }
     }
 
     #[inline(always)]
     pub fn push(&mut self, value: T) {
-        self.values.push(value);
+        self.values.get_or_insert_default().push(value);
     }
 
     #[inline(always)]
     pub fn pop(&mut self) -> Option<T> {
-        self.values.pop()
+        self.values.as_mut()?.pop()
     }
 
     #[inline(always)]
     pub fn remove(&mut self, index: usize) -> T {
-        self.values.remove(index)
+        self.values
+            .as_mut()
+            .expect("empty control buffer")
+            .remove(index)
     }
 
     #[inline(always)]
     pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
-        self.values.retain(keep);
+        if let Some(values) = &mut self.values {
+            values.retain(keep);
+        }
     }
 
     #[inline(always)]
     pub fn clear(&mut self) {
-        self.values.clear();
+        if let Some(values) = &mut self.values {
+            values.clear();
+        }
     }
 }
 
 impl<T: Clone> Clone for FrameControlBuffer<T> {
     fn clone(&self) -> Self {
-        let mut out = OwnedVec::with_capacity(self.values.len());
-        for item in self.values.iter() {
-            out.push(item.clone());
+        Self {
+            values: self
+                .values
+                .as_ref()
+                .map(|values| OwnedVec::from_exact_iter(values.iter().cloned())),
         }
-        Self { values: out }
     }
 }
 
@@ -90,14 +103,14 @@ impl<T> Deref for FrameControlBuffer<T> {
     type Target = [T];
     #[inline(always)]
     fn deref(&self) -> &[T] {
-        &self.values
+        self.values.as_deref().unwrap_or_default()
     }
 }
 
 impl<T> DerefMut for FrameControlBuffer<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.values
+        self.values.as_deref_mut().unwrap_or_default()
     }
 }
 
@@ -116,5 +129,40 @@ impl<'a, T> IntoIterator for &'a mut FrameControlBuffer<T> {
     #[inline(always)]
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameControlBuffer;
+
+    #[test]
+    fn empty_control_buffer_keeps_reserved_capacity() {
+        let _request = crate::RequestGuard::begin();
+        let mut buffer = FrameControlBuffer::<u32>::new();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), 0);
+        assert_eq!(buffer.pop(), None);
+        buffer.clear();
+        buffer.retain(|_| unreachable!());
+        buffer.push(11);
+        buffer.push(12);
+        let capacity = buffer.capacity();
+        let snapshot = buffer.clone();
+        assert_eq!(buffer.remove(0), 11);
+        assert_eq!(buffer.pop(), Some(12));
+        assert_eq!(buffer.capacity(), capacity);
+        assert_eq!(&*snapshot, &[11, 12]);
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let saved = buffer.take_payload();
+            assert_eq!(buffer.capacity(), 0);
+            buffer.replace_payload(saved);
+            assert_eq!(buffer.capacity(), capacity);
+        }
+        buffer.push(13);
+        buffer.clear();
+        assert_eq!(buffer.capacity(), capacity);
+        assert!(buffer.is_empty());
     }
 }

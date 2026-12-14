@@ -295,7 +295,9 @@ pub enum Opcode {
     ArrayKeyExists,
 }
 
+// Keep the dispatch byte at the start of each instruction.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[repr(C)]
 pub struct Op {
     pub code: Opcode,
     pub op1: Operand,
@@ -313,9 +315,48 @@ pub(crate) const FUSE_NEXT_BRANCH: u32 = 1 << 31;
 /// Compound writes handled by the integer result-producing path.
 pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
 
+/// Resolve both successors of a boolean used by a forward conditional.
+/// A short-circuit jump reaches that conditional only on its taken arm.
+fn boolean_targets(ops: &[Op], index: usize, result: Operand) -> Option<(u32, u32)> {
+    let branch = ops.get(index)?;
+    if !matches!(result, Operand::Tmp(_)) || branch.op1 != result || branch.jmp as usize <= index {
+        return None;
+    }
+    let fallthrough = index as u32 + 1;
+    match branch.code {
+        Opcode::JmpZ => Some((branch.jmp, fallthrough)),
+        Opcode::JmpNz => Some((fallthrough, branch.jmp)),
+        _ => None,
+    }
+}
+
 fn mark_adjacent_branches(ops: &mut [Op]) {
     for ip in 0..ops.len().saturating_sub(1) {
         let op = &ops[ip];
+        match op.code {
+            Opcode::Bool | Opcode::BoolNot => {
+                // ext and jmp are otherwise unused. Index by the input
+                // truth value, including the inversion for BOOL_NOT.
+                let (no, yes) = boolean_targets(ops, ip + 1, op.result).unwrap_or_default();
+                let invert = op.code == Opcode::BoolNot;
+                ops[ip].ext = if invert { yes } else { no };
+                ops[ip].jmp = if invert { no } else { yes };
+                continue;
+            }
+            Opcode::JmpZEx | Opcode::JmpNzEx => {
+                // Keep the original jump for ordinary dispatch and reentry.
+                let target = op.jmp as usize;
+                ops[ip].ext = if target > ip {
+                    boolean_targets(ops, target, op.result).map_or(0, |(no, yes)| {
+                        if op.code == Opcode::JmpZEx { no } else { yes }
+                    })
+                } else {
+                    0
+                };
+                continue;
+            }
+            _ => {}
+        }
         let branch = &ops[ip + 1];
         if op.is_branch_predicate()
             && matches!(op.ext, 0 | FUSE_NEXT_BRANCH)
@@ -375,11 +416,61 @@ pub(crate) fn adjacent_call_end(ops: &[Op], ip: usize) -> Option<usize> {
     None
 }
 
+/// A positional builtin call can also read a literal property of a local
+/// or $this. Keep this span separate from jmp, where each argument must
+/// be exactly one instruction. The runtime still checks the resolved callee.
+fn property_call_span(ops: &[Op]) -> Option<u32> {
+    let mut pos = 1;
+    let mut property = false;
+    for arg in 1..=5 {
+        let op = ops.get(pos)?;
+        let send = if op.code == Opcode::PathBegin {
+            let field = ops.get(pos + 1)?;
+            let send = ops.get(pos + 2)?;
+            if !matches!(
+                (op.ext, op.op1),
+                (path_base::THIS, Operand::Unused) | (path_base::VAR, Operand::Cv(_))
+            ) || field.code != Opcode::PathObj
+                || field.jmp == 0
+                || send.code != Opcode::SendVarEx
+                || send.op1 != Operand::Path
+            {
+                return None;
+            }
+            property = true;
+            pos += 2;
+            send
+        } else if matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
+            && matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
+        {
+            op
+        } else {
+            return None;
+        };
+        if !send.op2.is_unused() || send.ext & !crate::compile::expr::SEND_VAL_EX != arg {
+            return None;
+        }
+        pos += 1;
+        if ops.get(pos)?.code == Opcode::DoFcall {
+            return property.then_some(pos as u32);
+        }
+    }
+    None
+}
+
 /// Keep the original instructions so the VM can resume at any send/call
 /// boundary, and JIT analysis sees the same call sequence.
 fn mark_adjacent_calls(ops: &mut [Op]) {
     for ip in 0..ops.len() {
-        if matches!(
+        if matches!(ops[ip].code, Opcode::InitStaticMethodCall | Opcode::New)
+            && ops[ip].jmp != 0
+            && matches!(ops[ip].op1, Operand::Const(_))
+        {
+            // Static calls use jmp for the method cache slot and NEW uses it
+            // for the end of the live range. Preserve the class fetch flags.
+            let len = adjacent_call_end(ops, ip).map_or(0, |end| (end - ip) as u32);
+            ops[ip].ext = (ops[ip].ext & !CLASS_CALL_SPAN) | (len << CLASS_CALL_SHIFT);
+        } else if matches!(
             ops[ip].code,
             Opcode::InitFcallByName
                 | Opcode::InitNsFcallByName
@@ -387,11 +478,47 @@ fn mark_adjacent_calls(ops: &mut [Op]) {
                 | Opcode::InitDynamicCall
         ) {
             ops[ip].jmp = adjacent_call_end(ops, ip).map_or(0, |end| (end - ip) as u32);
+            if matches!(
+                ops[ip].code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            ) {
+                ops[ip].ext = if ops[ip].jmp == 0 {
+                    property_call_span(&ops[ip..]).unwrap_or(0)
+                } else {
+                    0
+                };
+            }
         }
     }
 }
 
+const CLASS_CALL_SHIFT: u32 = 16;
+const CLASS_CALL_SPAN: u32 = 0xff << CLASS_CALL_SHIFT;
+
 impl Op {
+    #[inline]
+    pub(crate) fn class_call_span(&self) -> u32 {
+        (self.ext & CLASS_CALL_SPAN) >> CLASS_CALL_SHIFT
+    }
+
+    /// A literal member of the current scope or its parent. Other defaults
+    /// can run arbitrary expressions and have no declaration index.
+    pub(crate) fn lexical_default<'a>(&self, exprs: &'a [CExpr]) -> Option<(bool, &'a ZStr)> {
+        use crate::constexpr::CClass;
+        let expr = exprs.get(self.ext.checked_sub(1)? as usize)?;
+        let CExpr::ClassConst { class, name, .. } = expr else {
+            return None;
+        };
+        let CExpr::Lit(Zval::Str(name)) = name.as_ref() else {
+            return None;
+        };
+        match class {
+            CClass::SelfRef => Some((false, name)),
+            CClass::Parent => Some((true, name)),
+            _ => None,
+        }
+    }
+
     /// Numeric operations that write one scalar slot. A used compound
     /// assignment also needs a result copy and takes the normal path.
     #[inline]
@@ -548,13 +675,20 @@ impl ClassMemberCache {
         Self::with_slots(count)
     }
 
-    fn for_class_constants(ops: &mut [Op], literals: &[Zval]) -> Self {
+    fn for_class_constants(ops: &mut [Op], literals: &[Zval], exprs: &[CExpr]) -> Self {
         let mut count = 0;
         for op in ops
             .iter_mut()
-            .filter(|op| op.code == Opcode::FetchClassConstant)
+            .filter(|op| matches!(op.code, Opcode::FetchClassConstant | Opcode::RecvInit))
         {
             op.jmp = 0;
+            if op.code == Opcode::RecvInit {
+                if op.lexical_default(exprs).is_some() {
+                    count += 1;
+                    op.jmp = count;
+                }
+                continue;
+            }
             if (op.op1.is_unused()
                 || matches!(op.op1, Operand::Const(i) if matches!(literals.get(i as usize), Some(Zval::Str(_)))))
                 && let Operand::Const(i) = op.op2
@@ -681,11 +815,19 @@ impl ClassMemberCache {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct PropertyWrite {
+    pub(crate) mask: u32,
+    /// Only classes successfully checked for this declaration in this request.
+    /// Native code uses the unconditional type bits alone.
+    pub(crate) classes: Option<[ClassId; 2]>,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct PropertyCacheEntry {
     class: ClassId,
     scope: Option<ClassId>,
     offset: u32,
-    write_mask: u32,
+    write: PropertyWrite,
 }
 
 impl PropertyCacheEntry {
@@ -714,7 +856,30 @@ pub(crate) struct PropertyCache {
 impl PropertyCache {
     fn for_ops(ops: &mut [Op], literals: &[Zval]) -> Self {
         let mut count = 0;
-        for op in ops {
+        for ip in 0..ops.len() {
+            // A direct path uses one literal property in one fixed access
+            // mode. The general path builder never consults this index.
+            if ops[ip].code == Opcode::PathObj {
+                ops[ip].jmp = 0;
+                if ip != 0
+                    && ops[ip - 1].code == Opcode::PathBegin
+                    && matches!(ops[ip - 1].op1, Operand::Unused | Operand::Cv(_))
+                    && let Operand::Const(i) = ops[ip].op2
+                    && matches!(literals.get(i as usize), Some(Zval::Str(_)))
+                    && ops.get(ip + 1).is_some_and(|next| {
+                        matches!(next.code, Opcode::AssignDim | Opcode::SendVarEx)
+                            || (next.code == Opcode::PathDim
+                                && ops
+                                    .get(ip + 2)
+                                    .is_some_and(|send| send.code == Opcode::SendVarEx))
+                    })
+                {
+                    count += 1;
+                    ops[ip].jmp = count;
+                }
+                continue;
+            }
+            let op = &mut ops[ip];
             let add_sub = op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32;
             let integer_update =
                 op.code == Opcode::AssignObjOp && !(add_sub && op.result.is_unused());
@@ -813,10 +978,10 @@ impl PropertyCache {
         site: u32,
     ) -> Option<(ClassId, Option<ClassId>, u32, u32)> {
         let entry = self.slots.get(site as usize - 1)?.recent.get()?;
-        if entry.write_mask == 0 {
+        if entry.write.mask == 0 {
             return None;
         }
-        Some((entry.class, entry.scope, entry.offset, entry.write_mask))
+        Some((entry.class, entry.scope, entry.offset, entry.write.mask))
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -845,7 +1010,7 @@ impl PropertyCache {
         scope: Option<ClassId>,
     ) -> Option<(ClassId, usize, u32)> {
         let entry = self.slots[site as usize - 1].recent.get()?;
-        (entry.scope == scope).then_some((entry.class, entry.offset as usize, entry.write_mask))
+        (entry.scope == scope).then_some((entry.class, entry.offset as usize, entry.write.mask))
     }
 
     #[inline]
@@ -854,13 +1019,22 @@ impl PropertyCache {
         site: u32,
         class: ClassId,
         scope: Option<ClassId>,
-    ) -> Option<(usize, u32)> {
+    ) -> Option<(usize, PropertyWrite)> {
         self.entry(site, class, scope)
-            .map(|entry| (entry.offset as usize, entry.write_mask))
+            .map(|entry| (entry.offset as usize, entry.write))
     }
 
     pub(crate) fn insert(&self, site: u32, class: ClassId, scope: Option<ClassId>, offset: u32) {
-        self.insert_write(site, class, scope, offset, 0);
+        self.insert_write(
+            site,
+            class,
+            scope,
+            offset,
+            PropertyWrite {
+                mask: 0,
+                classes: None,
+            },
+        );
     }
 
     pub(crate) fn insert_write(
@@ -869,14 +1043,24 @@ impl PropertyCache {
         class: ClassId,
         scope: Option<ClassId>,
         offset: u32,
-        write_mask: u32,
+        mut write: PropertyWrite,
     ) {
         let slot = &self.slots[site as usize - 1];
+        // Keep two concrete implementations of the same declared type. A
+        // change of receiver or visibility scope starts an independent pair.
+        if let Some(classes) = &mut write.classes
+            && let Some(entry) = slot.recent.get()
+            && entry.matches(class, scope)
+            && entry.offset == offset
+            && let Some(previous) = entry.write.classes
+        {
+            classes[1] = previous[0];
+        }
         let old = slot.recent.replace(Some(PropertyCacheEntry {
             class,
             scope,
             offset,
-            write_mask,
+            write,
         }));
         if old.is_some_and(|entry| !entry.matches(class, scope)) {
             slot.previous.set(old);
@@ -1437,8 +1621,11 @@ impl OpArrayRef {
         payload.method_cache = ClassMemberCache::for_methods(&mut payload.ops, &payload.literals);
         payload.static_method_cache =
             ClassMemberCache::for_static_methods(&mut payload.ops, &payload.literals);
-        payload.class_constant_cache =
-            ClassMemberCache::for_class_constants(&mut payload.ops, &payload.literals);
+        payload.class_constant_cache = ClassMemberCache::for_class_constants(
+            &mut payload.ops,
+            &payload.literals,
+            &payload.cexprs,
+        );
         payload.property_cache = PropertyCache::for_ops(&mut payload.ops, &payload.literals);
         payload.has_integer_loops =
             crate::vm::integer_loop::mark_back_edges(&mut payload.ops, &payload.literals);
@@ -1592,6 +1779,22 @@ impl OpArray {
         self.fn_cache[i].borrow().clone()
     }
 
+    /// A successful global user-function lookup is stable for the request.
+    /// Check the current string on every hit. The cache owns no PHP string
+    /// and is cleared with the other per-op function resolutions.
+    #[inline]
+    pub(crate) fn cached_dynamic_function(&self, ip: usize, name: &ZStr) -> Option<FuncRef> {
+        let cache = self.fn_cache[ip].borrow();
+        let func = cache.as_ref()?;
+        let name = name.strip_prefix(b"\\").unwrap_or(name);
+        if func.name.as_bytes() == name || func.name.eq_ignore_ascii_case(name) {
+            return Some(func.clone());
+        }
+        let fallback = self.dynamic_call_fallback.borrow();
+        let other = fallback.get(ip)?.as_ref()?;
+        other.name.eq_ignore_ascii_case(name).then(|| other.clone())
+    }
+
     /// Clear request-local resolutions from shared preload code.
     #[inline]
     pub(crate) fn clear_runtime_caches(&self) {
@@ -1688,8 +1891,173 @@ pub fn dump(oa: &OpArray, name: &str, out: &mut String) {
 }
 
 #[cfg(test)]
+mod parameter_default_tests {
+    use super::*;
+    use crate::constexpr::CClass;
+
+    #[test]
+    fn lexical_defaults_have_distinct_sites_from_constant_reads() {
+        let mut code = OpArray::default();
+        code.literals.push(Zval::Str(ZStr::from("STEP")));
+        for (i, class) in [CClass::SelfRef, CClass::Parent, CClass::Static]
+            .into_iter()
+            .enumerate()
+        {
+            code.cexprs.push(CExpr::ClassConst {
+                class,
+                src: ZStr::from("scope"),
+                line: 1,
+                name: Box::new(CExpr::Lit(code.literals[0].clone())),
+            });
+            let mut recv = Op::new(
+                Opcode::RecvInit,
+                Operand::Const(0),
+                Operand::Unused,
+                Operand::Cv(i as u32),
+                1,
+            );
+            recv.ext = i as u32 + 1;
+            code.ops.push(recv);
+        }
+        code.ops.push(Op::new(
+            Opcode::FetchClassConstant,
+            Operand::Unused,
+            Operand::Const(0),
+            Operand::Tmp(3),
+            1,
+        ));
+        let code = OpArrayRef::new(code);
+        assert_eq!(
+            code.ops.iter().map(|op| op.jmp).collect::<Vec<_>>(),
+            [1, 2, 0, 3]
+        );
+        code.class_constant_cache.insert(1, 7, 4);
+        assert_eq!(code.class_constant_cache.get(1, 7), Some(4));
+        assert_eq!(code.class_constant_cache.get(1, 8), None);
+        assert_eq!(code.class_constant_cache.get(2, 7), None);
+        code.clear_runtime_caches();
+        assert_eq!(code.class_constant_cache.get(1, 7), None);
+    }
+}
+
+#[cfg(test)]
+mod property_cache_tests {
+    use super::*;
+
+    #[test]
+    fn verified_classes_follow_the_receiver_and_scope() {
+        let cache = PropertyCache::with_slots(1);
+        let store = |class, scope, value| {
+            cache.insert_write(
+                1,
+                class,
+                scope,
+                4,
+                PropertyWrite {
+                    mask: crate::types::mask::NULL,
+                    classes: Some([value; 2]),
+                },
+            );
+        };
+        store(7, None, 0);
+        store(7, None, 3);
+        let (offset, write) = cache.get_write(1, 7, None).unwrap();
+        assert_eq!(offset, 4);
+        assert_eq!(write.classes, Some([3, 0]));
+        assert_eq!(write.mask, crate::types::mask::NULL);
+        store(7, Some(2), 4);
+        assert_eq!(
+            cache.get_write(1, 7, Some(2)).unwrap().1.classes,
+            Some([4, 4])
+        );
+        assert_eq!(cache.get_write(1, 7, None).unwrap().1.classes, Some([3, 0]));
+        store(8, Some(2), 5);
+        assert_eq!(
+            cache.get_write(1, 8, Some(2)).unwrap().1.classes,
+            Some([5, 5])
+        );
+        cache.clear_if_dirty();
+        assert!(cache.get_write(1, 8, Some(2)).is_none());
+        assert!(cache.get_write(1, 7, Some(2)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod boolean_branch_tests {
+    use super::*;
+
+    #[test]
+    fn both_arms_reach_the_forward_consumer() {
+        let tmp = Operand::Tmp(2);
+        let unused = Operand::Unused;
+        let mut ops = [
+            Op::new(Opcode::JmpZEx, Operand::Cv(0), unused, tmp, 1),
+            Op::new(Opcode::Bool, Operand::Cv(1), unused, tmp, 1),
+            Op::new(Opcode::JmpZ, tmp, unused, unused, 1),
+            Op::new(Opcode::Nop, unused, unused, unused, 1),
+            Op::new(Opcode::Return, unused, unused, unused, 1),
+        ];
+        ops[0].jmp = 2;
+        ops[2].jmp = 4;
+        for (jump, no, yes) in [(Opcode::JmpZ, 4, 3), (Opcode::JmpNz, 3, 4)] {
+            ops[2].code = jump;
+            ops[0].code = Opcode::JmpZEx;
+            ops[1].code = Opcode::Bool;
+            mark_adjacent_branches(&mut ops);
+            assert_eq!((ops[0].ext, ops[0].jmp), (no, 2));
+            assert_eq!((ops[1].ext, ops[1].jmp), (no, yes));
+            ops[0].code = Opcode::JmpNzEx;
+            ops[1].code = Opcode::BoolNot;
+            mark_adjacent_branches(&mut ops);
+            assert_eq!((ops[0].ext, ops[0].jmp), (yes, 2));
+            assert_eq!((ops[1].ext, ops[1].jmp), (yes, no));
+        }
+        for (input, target) in [(tmp, 1), (tmp, 2), (Operand::Tmp(3), 4)] {
+            ops[2].op1 = input;
+            ops[2].jmp = target;
+            mark_adjacent_branches(&mut ops);
+            assert_eq!((ops[0].ext, ops[0].jmp), (0, 2));
+            assert_eq!((ops[1].ext, ops[1].jmp), (0, 0));
+        }
+    }
+}
+
+#[cfg(test)]
 mod call_span_tests {
     use super::*;
+
+    #[test]
+    fn property_spans_require_complete_positional_sends() {
+        use Operand::{Const, Cv, Path, Unused};
+        let op = |code, a, b| Op::new(code, a, b, Unused, 1);
+        let mut ops = [
+            op(Opcode::InitNsFcallByName, Const(0), Const(1)),
+            op(Opcode::SendVal, Const(2), Unused),
+            op(Opcode::PathBegin, Cv(0), Unused),
+            op(Opcode::PathObj, Unused, Const(3)),
+            op(Opcode::SendVarEx, Path, Unused),
+            op(Opcode::DoFcall, Unused, Unused),
+        ];
+        ops[1].ext = 1;
+        ops[2].ext = path_base::VAR;
+        ops[3].jmp = 1;
+        ops[4].ext = 2;
+        mark_adjacent_calls(&mut ops);
+        assert_eq!((ops[0].jmp, ops[0].ext), (0, 5));
+        assert_eq!(property_call_span(&ops[..5]), None);
+        ops[4].op2 = Const(4);
+        mark_adjacent_calls(&mut ops);
+        assert_eq!((ops[0].jmp, ops[0].ext), (0, 0));
+        ops[4].op2 = Unused;
+        ops[4].ext = 1;
+        assert_eq!(property_call_span(&ops), None);
+        ops[4].ext = 2;
+        ops[3].jmp = 0;
+        assert_eq!(property_call_span(&ops), None);
+        ops[3].jmp = 1;
+        ops[2].ext = path_base::GLOBAL;
+        assert_eq!(property_call_span(&ops), None);
+    }
 
     #[test]
     fn only_complete_positional_calls_are_marked() {
@@ -1712,9 +2080,26 @@ mod call_span_tests {
                 mark_adjacent_calls(&mut ops);
                 assert_eq!(ops[0].jmp, if count <= 8 { count + 1 } else { 0 });
             }
+            ops[0].code = Opcode::New;
+            ops[0].op1 = Operand::Const(0);
+            ops[0].jmp = count + 2;
+            mark_adjacent_calls(&mut ops);
+            let expected = if count <= 8 { count + 1 } else { 0 };
+            assert_eq!(ops[0].jmp, count + 2);
+            assert_eq!(ops[0].class_call_span(), expected);
+            ops[0].code = Opcode::InitStaticMethodCall;
+            ops[0].jmp = 17;
+            ops[0].ext = fetch_class::DEFAULT;
+            mark_adjacent_calls(&mut ops);
+            assert_eq!(ops[0].jmp, 17);
+            assert_eq!(ops[0].class_call_span(), expected);
             if count > 0 {
                 let last = count as usize;
                 ops[last].op2 = Operand::Const(0);
+                mark_adjacent_calls(&mut ops);
+                assert_eq!(ops[0].class_call_span(), 0);
+                assert_eq!(ops[0].jmp, 17);
+                ops[0].code = Opcode::InitDynamicCall;
                 mark_adjacent_calls(&mut ops);
                 assert_eq!(ops[0].jmp, 0);
                 ops[last].op2 = Operand::Unused;

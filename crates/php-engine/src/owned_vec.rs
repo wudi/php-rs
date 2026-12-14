@@ -160,6 +160,13 @@ impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
 
 impl OwnedVec<crate::zval::Zval> {
     #[inline(always)]
+    pub(crate) fn try_stack_capacity(count: usize) -> Option<Self> {
+        Some(Self {
+            values: KernelVec::try_stack_capacity(count)?,
+        })
+    }
+
+    #[inline(always)]
     pub(crate) fn frame_slots_on_stack(count: usize) -> Self {
         Self {
             values: KernelVec::frame_slots_on_stack(count),

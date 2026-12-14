@@ -15,7 +15,6 @@ use crate::object::{Extra, WeakZObj, ZObj, ZObject, oflags};
 use crate::vm::Vm;
 use crate::zval::{Reference, ZRef, Zval};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 
 pub const THRESHOLD_DEFAULT: usize = 10001;
 const THRESHOLD_STEP: usize = 10000;
@@ -54,7 +53,7 @@ thread_local! {
     static ROOTS: RefCell<RootBuffer> = const {
         RefCell::new(RootBuffer {
             slots: Vec::new(),
-            holes: BTreeSet::new(),
+            holes: Vec::new(),
         })
     };
     static THRESHOLD: Cell<usize> = const { Cell::new(THRESHOLD_DEFAULT) };
@@ -96,8 +95,36 @@ enum Root {
 
 struct RootBuffer {
     slots: Vec<Option<Root>>,
-    /// Zero-based interior empty slots, ordered for lowest-slot reuse.
-    holes: BTreeSet<usize>,
+    /// `gc_link_unused` pushes each freed index onto the unused list.
+    holes: Vec<usize>,
+}
+
+// Persistent root slots and collector metadata are outside the request
+// heap. Only growing the backing allocation needs to pause accounting.
+#[inline]
+fn push_metadata<T>(entries: &mut Vec<T>, value: T) {
+    if entries.len() == entries.capacity() {
+        let _untracked = crate::mem::pause();
+        entries.reserve(1);
+    }
+    entries.push(value);
+}
+
+impl RootBuffer {
+    fn len(&self) -> usize {
+        self.slots.len() - self.holes.len()
+    }
+
+    /// Take a hole before growing the buffer. Index zero means unbuffered.
+    fn push(&mut self, root: Root) -> u32 {
+        if let Some(i) = self.holes.pop() {
+            debug_assert!(self.slots[i].is_none());
+            self.slots[i] = Some(root);
+            return (i + 1) as u32;
+        }
+        push_metadata(&mut self.slots, Some(root));
+        self.slots.len() as u32
+    }
 }
 
 /// A root deferred by `gc_possible_root_when_full`. The handle is the ADDREF
@@ -107,32 +134,33 @@ enum Overflow {
     Ref(ZRef),
 }
 
-/// The next root would be the one past the threshold (`first_unused >= gc_threshold`).
-/// Holes count: `first_unused` is the buffer's high-water mark, not the number
-/// of live roots.
-fn buffer_full() -> bool {
-    let n = ROOTS.with(|r| r.borrow().slots.len());
-    let t = THRESHOLD.with(|t| t.get());
-    t > 0 && n >= t - 1
+fn push_root(root: Root) -> u32 {
+    ROOTS.with(|roots| roots.borrow_mut().push(root))
 }
 
-/// Take an unused slot, or append one, and return its 1-based index (`0`
-/// means "not buffered"). A hole left by `GC_REMOVE_FROM_BUFFER` is reused
-/// before the buffer grows, matching `gc_fetch_unused`.
-fn push_root(r: Root) -> u32 {
-    // Zend allocates the persistent root buffer with pemalloc(..., 1),
-    // outside the request heap reported by memory_get_usage().
-    let _untracked = crate::mem::pause();
-    ROOTS.with(|roots| {
+/// Check the threshold and insert under one borrow. Only take the extra
+/// strong reference after releasing the buffer borrow on overflow.
+#[inline]
+fn buffer_possible_root(
+    flags: u8,
+    index: &Cell<u32>,
+    weak: impl FnOnce() -> Root,
+    strong: impl FnOnce() -> Overflow,
+) {
+    let full = ROOTS.try_with(|roots| {
         let mut roots = roots.borrow_mut();
-        if let Some(i) = roots.holes.pop_first() {
-            debug_assert!(roots.slots[i].is_none());
-            roots.slots[i] = Some(r);
-            return (i + 1) as u32;
+        if flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED && roots.holes.is_empty() {
+            let threshold = THRESHOLD.with(Cell::get);
+            if threshold > 0 && roots.slots.len() >= threshold - 1 {
+                return true;
+            }
         }
-        roots.slots.push(Some(r));
-        roots.slots.len() as u32
-    })
+        index.set(roots.push(weak()));
+        false
+    });
+    if matches!(full, Ok(true)) && OVERFLOW.try_with(|_| ()).is_ok() {
+        defer_overflow(strong());
+    }
 }
 
 fn defer_overflow(item: Overflow) {
@@ -180,20 +208,12 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
     if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
         return;
     }
-    // `gc_possible_root_when_full`: collect before this root is inserted, and
-    // keep an extra reference so the collection cannot free it.
-    if flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED && buffer_full() {
-        if OVERFLOW.try_with(|_| ()).is_err() {
-            return;
-        }
-        defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
-        return;
-    }
-    if ROOTS.try_with(|_| ()).is_err() {
-        return;
-    }
-    let idx = push_root(Root::Obj(WeakZObj::from_rc(o)));
-    o.gc_idx.set(idx);
+    buffer_possible_root(
+        flags,
+        &o.gc_idx,
+        || Root::Obj(WeakZObj::from_rc(o)),
+        || Overflow::Obj(ZObj::from_rc(o.clone())),
+    );
 }
 
 /// ... for a reference.
@@ -217,18 +237,12 @@ pub(crate) fn possible_ref_root(r: &KernelRc<Reference>) {
         return;
     }
     drop(v);
-    if flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED && buffer_full() {
-        if OVERFLOW.try_with(|_| ()).is_err() {
-            return;
-        }
-        defer_overflow(Overflow::Ref(ZRef::from_rc(r.clone())));
-        return;
-    }
-    if ROOTS.try_with(|_| ()).is_err() {
-        return;
-    }
-    let idx = push_root(Root::Ref(KernelRc::downgrade(r)));
-    r.gc_idx.set(idx);
+    buffer_possible_root(
+        flags,
+        &r.gc_idx,
+        || Root::Ref(KernelRc::downgrade(r)),
+        || Overflow::Ref(ZRef::from_rc(r.clone())),
+    );
 }
 
 /// After the collection a full buffer triggered, insert roots that survived
@@ -271,21 +285,11 @@ pub fn remove_root(idx: &Cell<u32>) {
             return;
         };
         let i = i - 1;
-        if i >= roots.slots.len() {
-            return;
-        }
-        roots.slots[i] = None;
-        if i + 1 < roots.slots.len() {
-            // The root buffer and its index live outside the request heap.
-            let _untracked = crate::mem::pause();
-            roots.holes.insert(i);
-            return;
-        }
-        roots.slots.pop();
-        while roots.slots.last().is_some_and(Option::is_none) {
-            roots.slots.pop();
-            let end = roots.slots.len();
-            roots.holes.remove(&end);
+        if let Some(slot) = roots.slots.get_mut(i)
+            && slot.take().is_some()
+        {
+            // Preserve the high-water mark and LIFO order until compaction.
+            push_metadata(&mut roots.holes, i);
         }
     });
 }
@@ -393,7 +397,7 @@ pub fn status() -> (i64, i64, usize, usize) {
         let s = s.borrow();
         (s.runs, s.collected)
     });
-    let roots = ROOTS.with(|r| r.borrow().slots.iter().flatten().count());
+    let roots = ROOTS.with(|r| r.borrow().len());
     (runs, collected, THRESHOLD.with(|t| t.get()), roots)
 }
 
@@ -413,7 +417,7 @@ pub fn buf_size() -> usize {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
+enum Identity {
     Obj(*const ZObject),
     Arr(*const ZArray),
     Ref(*const Reference),
@@ -426,8 +430,6 @@ enum Color {
     White,
     /// collected as garbage (not yet freed)
     Dead,
-    /// on the destruction-order stack
-    Visiting,
     /// already in the destruction order
     Done,
 }
@@ -435,11 +437,11 @@ enum Color {
 struct Node {
     rc: isize,
     color: Color,
-    /// position in `zend_gc_collect_cycles`'s free order
-    rank: u32,
+    /// Position in the corresponding typed hold vector during destruction.
+    hold: usize,
+    extra_root: bool,
 }
 
-#[derive(Clone)]
 enum WeakNode {
     Obj(WeakZObj),
     Arr(WeakArray),
@@ -453,14 +455,6 @@ enum StrongNode {
 }
 
 impl WeakNode {
-    fn key(&self) -> Key {
-        match self {
-            Self::Obj(value) => Key::Obj(value.as_ptr()),
-            Self::Arr(value) => Key::Arr(value.as_ptr()),
-            Self::Ref(value) => Key::Ref(value.as_ptr()),
-        }
-    }
-
     fn strong_count(&self) -> isize {
         match self {
             Self::Obj(value) => value.strong_count() as isize,
@@ -478,52 +472,107 @@ impl WeakNode {
     }
 }
 
-/// Addresses are equality keys only. Ownership is always obtained by upgrading
-/// a typed weak handle, never by recovering an Rc from an address.
-/// Keeping the weak handle also reserves its allocation identity until clear;
-/// an expired entry's address cannot be reused by another Rc in that interval.
+/// Dense indices remain valid across all passes of one collection. Only
+/// edge discovery needs an address lookup. No address supplies ownership.
+type Key = usize;
+
+#[derive(Default)]
+struct Registry {
+    indices: FastHashMap<Identity, Key>,
+    entries: Vec<(Identity, Option<WeakNode>)>,
+}
+
 #[derive(Default)]
 struct Graph {
-    handles: RefCell<FastHashMap<Key, WeakNode>>,
+    registry: RefCell<Registry>,
 }
 
 impl Graph {
-    fn remember(&self, value: WeakNode) -> Key {
-        let key = value.key();
-        let _metadata = crate::mem::pause();
-        self.handles.borrow_mut().entry(key).or_insert(value);
+    fn reserve(&self, additional: usize) {
+        let mut registry = self.registry.borrow_mut();
+        registry.indices.reserve(additional);
+        registry.entries.reserve(additional);
+    }
+
+    fn len(&self) -> usize {
+        self.registry.borrow().entries.len()
+    }
+
+    #[inline]
+    fn remember(&self, id: Identity, handle: impl FnOnce() -> WeakNode) -> Key {
+        let Registry { indices, entries } = &mut *self.registry.borrow_mut();
+        let key = *indices.entry(id).or_insert_with(|| {
+            push_metadata(entries, (id, None));
+            entries.len() - 1
+        });
+        let slot = &mut entries[key].1;
+        if slot.is_none() {
+            *slot = Some(handle());
+        }
         key
     }
 
     fn object(&self, value: &KernelRc<ZObject>) -> Key {
-        self.remember(WeakNode::Obj(WeakZObj::from_rc(value)))
+        self.remember(Identity::Obj(KernelRc::as_ptr(value)), || {
+            WeakNode::Obj(WeakZObj::from_rc(value))
+        })
     }
 
     fn array(&self, value: &ArrayHandle) -> Key {
-        self.remember(WeakNode::Arr(ArrayHandle::downgrade(value)))
+        self.remember(Identity::Arr(ArrayHandle::as_ptr(value)), || {
+            WeakNode::Arr(ArrayHandle::downgrade(value))
+        })
     }
 
     fn reference(&self, value: &KernelRc<Reference>) -> Key {
-        self.remember(WeakNode::Ref(KernelRc::downgrade(value)))
+        self.remember(Identity::Ref(KernelRc::as_ptr(value)), || {
+            WeakNode::Ref(KernelRc::downgrade(value))
+        })
     }
 
+    fn identity(&self, key: Key) -> Identity {
+        self.registry.borrow().entries[key].0
+    }
+
+    fn object_key(&self, p: *const ZObject) -> Key {
+        self.registry.borrow().indices[&Identity::Obj(p)]
+    }
+
+    #[inline]
     fn strong_count(&self, key: Key) -> isize {
-        self.handles
-            .borrow()
-            .get(&key)
+        self.registry.borrow().entries[key]
+            .1
+            .as_ref()
             .map_or(0, WeakNode::strong_count)
     }
 
+    #[inline]
     fn upgrade(&self, key: Key) -> Option<StrongNode> {
-        let weak = self.handles.borrow().get(&key).cloned()?;
-        weak.upgrade()
+        self.registry.borrow().entries[key].1.as_ref()?.upgrade()
+    }
+
+    fn holds_object(&self, object: &ZObj) -> bool {
+        self.registry
+            .borrow()
+            .indices
+            .contains_key(&Identity::Obj(object.as_ptr()))
+    }
+
+    fn before_destructors(&self, nodes: &[Option<Node>]) {
+        // Only the remaining garbage is guaranteed to stay alive under a
+        // typed hold. A callback can reuse any other allocation's address.
+        self.registry.borrow_mut().indices.retain(
+            |_, key| matches!(nodes.get(*key), Some(Some(node)) if node.color == Color::Dead),
+        );
+        self.clear();
     }
 
     fn clear(&self) {
-        // Weak array handles change Rc::make_mut's unique-owner behavior, and
-        // all weak handles can retain allocation headers after payload death.
-        // Release them before callbacks and before freeing garbage.
-        self.handles.borrow_mut().clear();
+        // Weak arrays affect Rc::make_mut. Drop all weak handles before
+        // callbacks and before freeing garbage, retaining only slot identities.
+        for (_, handle) in &mut self.registry.borrow_mut().entries {
+            *handle = None;
+        }
     }
 }
 
@@ -619,28 +668,29 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
 }
 
 /// `get_gc`: the collectable values an object holds strong references to.
-fn children(graph: &Graph, k: Key) -> Vec<Key> {
-    let mut out = Vec::new();
+/// Return whether these are also the stable release edges. Native tracers,
+/// lazy objects and separate dynamic tables require a fresh walk.
+fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
     let Some(owner) = graph.upgrade(k) else {
-        return out;
+        return false;
     };
     {
         match owner {
             StrongNode::Obj(o) => {
                 if o.flags.get() & oflags::FREE_CALLED != 0 {
-                    return out;
+                    return false;
                 }
                 // zend_lazy_object_get_gc: a lazy object's collectable values
                 // are its initializer (or an initialized proxy's instance),
                 // plus a properties table when it was materialized
                 if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0 {
                     if let Some(v) = crate::builtins::lazy::gc_extra(o.handle) {
-                        zval_key(graph, &v, &mut out);
+                        zval_key(graph, &v, out);
                     }
                     if let Some(d) = o.dyn_props.borrow().as_ref() {
-                        d.for_each_entry(|_, value| zval_key(graph, value, &mut out));
+                        d.for_each_entry(|_, value| zval_key(graph, value, out));
                     }
-                    return out;
+                    return false;
                 }
                 #[cfg(all(unix, feature = "ext-ev"))]
                 let hidden_data_slot = crate::builtins::ev::gc_hidden_data_slot(&o);
@@ -648,21 +698,28 @@ fn children(graph: &Graph, k: Key) -> Vec<Key> {
                 let hidden_data_slot: Option<usize> = None;
                 for (index, v) in o.props.borrow().iter().enumerate() {
                     if hidden_data_slot != Some(index) {
-                        zval_key(graph, v, &mut out);
+                        zval_key(graph, v, out);
                     }
                 }
-                if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    d.for_each_entry(|_, value| zval_key(graph, value, &mut out));
+                let dynamic = o.dyn_props.borrow();
+                if let Some(d) = dynamic.as_ref() {
+                    d.for_each_entry(|_, value| zval_key(graph, value, out));
                 }
-                extra_children(graph, &o, &mut out, true);
+                let stable = hidden_data_slot.is_none() && dynamic.is_none();
+                drop(dynamic);
+                if !matches!(*o.extra.borrow(), Extra::None) {
+                    extra_children(graph, &o, out, true);
+                    return false;
+                }
+                return stable;
             }
             StrongNode::Arr(array) => {
-                array.for_each_entry(|_, value| zval_key(graph, value, &mut out));
+                array.for_each_entry(|_, value| zval_key(graph, value, out));
             }
-            StrongNode::Ref(reference) => zval_key(graph, &reference.val.borrow(), &mut out),
+            StrongNode::Ref(reference) => zval_key(graph, &reference.val.borrow(), out),
         }
     }
-    out
+    true
 }
 
 /// The values a native or closure `Extra` holds.
@@ -711,26 +768,25 @@ fn extra_children(graph: &Graph, o: &ZObject, out: &mut Vec<Key>, visible: bool)
 
 /// The order `free_obj` releases an object's values: the dynamic properties
 /// table first, then the declared slots (`zend_object_std_dtor`).
-fn destroy_children(graph: &Graph, k: Key) -> Vec<Key> {
-    let mut out = Vec::new();
+fn destroy_children(graph: &Graph, k: Key, out: &mut Vec<Key>) {
     {
         if let Some(StrongNode::Obj(o)) = graph.upgrade(k) {
             if o.flags.get() & oflags::FREE_CALLED != 0 {
-                return out;
+                return;
             }
             if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0 {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    d.for_each_entry(|_, value| zval_key(graph, value, &mut out));
+                    d.for_each_entry(|_, value| zval_key(graph, value, out));
                 }
                 for v in o.props.borrow().iter() {
-                    zval_key(graph, v, &mut out);
+                    zval_key(graph, v, out);
                 }
-                extra_children(graph, &o, &mut out, false);
-                return out;
+                extra_children(graph, &o, out, false);
+                return;
             }
         }
     }
-    children(graph, k)
+    children(graph, k, out);
 }
 
 /// One WeakMap entry's trial-deletion flags (`GC_FROM_WEAKMAP_KEY` /
@@ -746,7 +802,7 @@ struct WmMark {
 
 struct Collector {
     graph: Graph,
-    nodes: FastHashMap<Key, Node>,
+    nodes: Vec<Option<Node>>,
     /// `(map ptr, key ptr)` → how this entry was marked
     wm: FastHashMap<(usize, usize), WmMark>,
     /// Grey maps/keys discovered while painting the other side black.
@@ -755,7 +811,7 @@ struct Collector {
 }
 
 fn is_weakmap_ptr(graph: &Graph, p: *const ZObject) -> bool {
-    matches!(graph.upgrade(Key::Obj(p)), Some(StrongNode::Obj(o)) if o.ce.lcname.as_bytes() == b"weakmap")
+    matches!(graph.upgrade(graph.object_key(p)), Some(StrongNode::Obj(o)) if o.ce.lcname.as_bytes() == b"weakmap")
 }
 
 /// `(map, value)` for every WeakMap that uses `p` as a key.
@@ -786,30 +842,71 @@ fn map_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
     out
 }
 
-/// Values a white WeakMap key or WeakMap must still visit (`get_object_entry_gc`
-/// and `zend_weakmap_get_gc`).
-fn weak_values(graph: &Graph, p: *const ZObject) -> Vec<Key> {
-    let mut out: Vec<Key> = key_edges(graph, p).into_iter().map(|(_, v)| v).collect();
-    if is_weakmap_ptr(graph, p) {
-        out.extend(map_edges(graph, p).into_iter().map(|(_, v)| v));
+/// Append strong children followed by the values a white WeakMap key
+/// or WeakMap must still visit.
+fn reachable(graph: &Graph, k: Key, out: &mut Vec<Key>) {
+    children(graph, k, out);
+    if crate::builtins::classobj::has_registered_maps()
+        && let Identity::Obj(p) = graph.identity(k)
+    {
+        out.extend(key_edges(graph, p).into_iter().map(|(_, v)| v));
+        if is_weakmap_ptr(graph, p) {
+            out.extend(map_edges(graph, p).into_iter().map(|(_, v)| v));
+        }
     }
-    out
 }
 
-fn reachable(graph: &Graph, k: Key) -> Vec<Key> {
-    let mut out = children(graph, k);
-    if let Key::Obj(p) = k {
-        out.extend(weak_values(graph, p));
+/// For ordinary graphs the grey pass sees all strong edges in release
+/// order. Retain only indices, never PHP owners. A single native tracer
+/// or WeakMap can make a second walk observably different, so discard
+/// the whole snapshot in that case. Limit scratch space for graphs with
+/// many duplicate edges to a linear multiple of the node count.
+struct StrongEdges {
+    ranges: Vec<std::ops::Range<usize>>,
+    targets: Vec<Key>,
+}
+
+impl StrongEdges {
+    fn record(&mut self, key: Key, edges: &[Key]) {
+        if key >= self.ranges.len() {
+            self.ranges.resize(key + 1, 0..0);
+        }
+        let start = self.targets.len();
+        self.targets.extend_from_slice(edges);
+        self.ranges[key] = start..self.targets.len();
     }
-    out
+
+    fn get(&self, key: Key) -> &[Key] {
+        &self.targets[self.ranges[key].clone()]
+    }
+}
+
+/// Reuse traversal storage across roots. The scan that restores reachable
+/// nodes needs its own stack while the white scan is suspended.
+#[derive(Default)]
+struct Traversal {
+    stack: Vec<Key>,
+    black: Vec<Key>,
+    edges: Vec<Key>,
+    strong: Option<StrongEdges>,
 }
 
 impl Collector {
+    #[inline]
+    fn get(&self, k: Key) -> Option<&Node> {
+        self.nodes.get(k)?.as_ref()
+    }
+
+    #[inline]
     fn node(&mut self, k: Key) -> &mut Node {
-        self.nodes.entry(k).or_insert_with(|| Node {
+        if self.nodes.len() <= k {
+            self.nodes.resize_with(k + 1, || None);
+        }
+        self.nodes[k].get_or_insert_with(|| Node {
             rc: self.graph.strong_count(k),
             color: Color::Black,
-            rank: u32::MAX,
+            hold: usize::MAX,
+            extra_root: false,
         })
     }
 
@@ -838,34 +935,45 @@ impl Collector {
                 true
             }
         };
-        let grey = self.node(val).color == Color::Grey;
+        let node = self.node(val);
         if first {
-            self.node(val).rc -= 1;
+            node.rc -= 1;
         }
-        if !grey {
+        if node.color != Color::Grey {
             stack.push(val);
         }
     }
 
-    fn mark_grey(&mut self, root: Key) {
-        let mut stack = vec![root];
+    fn mark_grey(&mut self, root: Key, work: &mut Traversal) {
+        let stack = &mut work.stack;
+        stack.push(root);
         while let Some(k) = stack.pop() {
             let n = self.node(k);
             if n.color == Color::Grey {
                 continue;
             }
             n.color = Color::Grey;
-            if let Key::Obj(p) = k {
+            if crate::builtins::classobj::has_registered_maps()
+                && let Identity::Obj(p) = self.graph.identity(k)
+            {
                 for (map, val) in key_edges(&self.graph, p) {
-                    self.note_edge(map, p, val, true, &mut stack);
+                    self.note_edge(map, p, val, true, stack);
                 }
                 if is_weakmap_ptr(&self.graph, p) {
                     for (key, val) in map_edges(&self.graph, p) {
-                        self.note_edge(p, key, val, false, &mut stack);
+                        self.note_edge(p, key, val, false, stack);
                     }
                 }
             }
-            for c in children(&self.graph, k) {
+            let stable = children(&self.graph, k, &mut work.edges);
+            if let Some(snapshot) = &mut work.strong {
+                if stable && snapshot.targets.len() + work.edges.len() <= self.graph.len() * 4 {
+                    snapshot.record(k, &work.edges);
+                } else {
+                    work.strong = None;
+                }
+            }
+            for c in work.edges.drain(..) {
                 let cn = self.node(c);
                 cn.rc -= 1;
                 if cn.color != Color::Grey {
@@ -876,7 +984,9 @@ impl Collector {
     }
 
     fn note_extra(&mut self, k: Key) {
-        if self.node(k).color == Color::Grey && !self.extra.contains(&k) {
+        let node = self.node(k);
+        if node.color == Color::Grey && !node.extra_root {
+            node.extra_root = true;
             self.extra.push(k);
         }
     }
@@ -915,13 +1025,12 @@ impl Collector {
                 }
                 let from_map = self.wm.get(&id).is_some_and(|m| m.from_map);
                 let map_grey = self
-                    .nodes
-                    .get(&Key::Obj(map))
+                    .get(self.graph.object_key(map))
                     .is_some_and(|n| n.color == Color::Grey);
                 (from_map, map_grey)
             };
             if map_grey {
-                self.note_extra(Key::Obj(map));
+                self.note_extra(self.graph.object_key(map));
             } else if !from_map {
                 self.restore_entry(map, p, val, stack);
             }
@@ -937,27 +1046,36 @@ impl Collector {
                 }
                 let from_key = self.wm.get(&id).is_some_and(|m| m.from_key);
                 let key_grey = self
-                    .nodes
-                    .get(&Key::Obj(key))
+                    .get(self.graph.object_key(key))
                     .is_some_and(|n| n.color == Color::Grey);
                 (from_key, key_grey)
             };
             if key_grey {
-                self.note_extra(Key::Obj(key));
+                self.note_extra(self.graph.object_key(key));
             } else if !from_key {
                 self.restore_entry(p, key, val, stack);
             }
         }
     }
 
-    fn scan_black(&mut self, root: Key) {
-        let mut stack = vec![root];
+    fn scan_black(&mut self, root: Key, work: &mut Traversal) {
+        let stack = &mut work.black;
+        stack.push(root);
         self.node(root).color = Color::Black;
         while let Some(k) = stack.pop() {
-            if let Key::Obj(p) = k {
-                self.scan_black_weak(p, &mut stack);
+            if crate::builtins::classobj::has_registered_maps()
+                && let Identity::Obj(p) = self.graph.identity(k)
+            {
+                self.scan_black_weak(p, stack);
             }
-            for c in children(&self.graph, k) {
+            let edges = if let Some(snapshot) = &work.strong {
+                snapshot.get(k)
+            } else {
+                work.edges.clear();
+                children(&self.graph, k, &mut work.edges);
+                &work.edges
+            };
+            for &c in edges {
                 let cn = self.node(c);
                 cn.rc += 1;
                 if cn.color != Color::Black {
@@ -968,19 +1086,21 @@ impl Collector {
         }
     }
 
-    fn scan(&mut self, root: Key) {
-        let mut stack = vec![root];
-        while let Some(k) = stack.pop() {
+    fn scan(&mut self, root: Key, work: &mut Traversal) {
+        work.stack.push(root);
+        while let Some(k) = work.stack.pop() {
             let n = self.node(k);
             if n.color != Color::Grey {
                 continue;
             }
             if n.rc > 0 {
-                self.scan_black(k);
+                self.scan_black(k, work);
             } else {
                 n.color = Color::White;
-                for c in reachable(&self.graph, k) {
-                    stack.push(c);
+                if let Some(snapshot) = &work.strong {
+                    work.stack.extend_from_slice(snapshot.get(k));
+                } else {
+                    reachable(&self.graph, k, &mut work.stack);
                 }
             }
         }
@@ -988,9 +1108,10 @@ impl Collector {
 
     /// Returns the number of garbage objects and arrays (references are
     /// not counted, like Zend).
-    fn collect_white(&mut self, root: Key, garbage: &mut Vec<Key>) -> usize {
+    fn collect_white(&mut self, root: Key, garbage: &mut Vec<Key>, work: &mut Traversal) -> usize {
+        let stack = &mut work.stack;
         let mut count = 0;
-        let mut stack = vec![root];
+        stack.push(root);
         while let Some(k) = stack.pop() {
             if self.graph.strong_count(k) == 0 {
                 // A native trace can have visited a temporary that was not
@@ -1003,16 +1124,87 @@ impl Collector {
                 continue;
             }
             n.color = Color::Dead;
-            if !matches!(k, Key::Ref(_)) {
+            // The trial count is no longer needed. Count actual releases
+            // separately once all temporary root holds have gone away.
+            n.rc = 0;
+            if !matches!(self.graph.identity(k), Identity::Ref(_)) {
                 count += 1;
             }
             garbage.push(k);
-            let ch = reachable(&self.graph, k);
-            for c in ch.into_iter().rev() {
-                stack.push(c);
+            if let Some(snapshot) = &work.strong {
+                stack.extend(snapshot.get(k).iter().rev().copied());
+            } else {
+                let start = stack.len();
+                reachable(&self.graph, k, stack);
+                stack[start..].reverse();
             }
         }
         count
+    }
+
+    fn object_release_order(
+        &mut self,
+        starts: &[Key],
+        garbage: &[Key],
+        object_count: usize,
+        work: &mut Traversal,
+    ) -> Vec<usize> {
+        // With frozen edges this walk only ranks object holds. Dropping the
+        // sole hold in place already releases it before arrays and references.
+        if object_count <= 1 && work.strong.is_some() {
+            return Vec::new();
+        }
+        // A garbage root is destroyed when the collector reaches its slot.
+        // A child is destroyed inline only on the last incoming release.
+        // Record the post-order without dropping any typed hold yet.
+        enum Release {
+            Root(Key),
+            Edge(Key),
+            Finish(usize),
+        }
+        let mut release_order = Vec::with_capacity(object_count);
+        let mut stack = Vec::new();
+        for &root in starts.iter().chain(garbage) {
+            stack.push(Release::Root(root));
+            while let Some(action) = stack.pop() {
+                let (key, edge) = match action {
+                    Release::Root(key) => (key, false),
+                    Release::Edge(key) => (key, true),
+                    Release::Finish(index) => {
+                        release_order.push(index);
+                        continue;
+                    }
+                };
+                let Some(Some(node)) = self.nodes.get_mut(key) else {
+                    continue;
+                };
+                if node.color != Color::Dead {
+                    continue;
+                }
+                if edge {
+                    if node.rc == 0 {
+                        // The collector owns exactly one hold per remaining
+                        // garbage node. All other references are heap edges.
+                        node.rc = self.graph.strong_count(key) - 1;
+                    }
+                    node.rc -= 1;
+                    if node.rc > 0 {
+                        continue;
+                    }
+                }
+                node.color = Color::Done;
+                if matches!(self.graph.identity(key), Identity::Obj(_)) {
+                    stack.push(Release::Finish(node.hold));
+                }
+                if let Some(snapshot) = &work.strong {
+                    stack.extend(snapshot.get(key).iter().rev().copied().map(Release::Edge));
+                } else {
+                    destroy_children(&self.graph, key, &mut work.edges);
+                    stack.extend(work.edges.drain(..).rev().map(Release::Edge));
+                }
+            }
+        }
+        release_order
     }
 }
 
@@ -1020,16 +1212,17 @@ impl Collector {
 /// `keys` is the buffer in slot order, including the unused holes removal
 /// left behind; black roots are holes too. The result is the buffer PHP walks
 /// when it calls destructors.
-fn compact_white_roots(keys: &[Option<Key>], c: &Collector) -> Vec<Key> {
-    // index 0 is unused, matching `GC_FIRST_ROOT == 1`
-    let mut buf = Vec::with_capacity(keys.len() + 1);
-    buf.push(None);
-    for k in keys {
-        let white = k.is_some_and(|k| c.nodes.get(&k).is_some_and(|n| n.color == Color::White));
-        buf.push(if white { *k } else { None });
+fn compact_white_roots(mut buf: Vec<Option<Key>>, c: &Collector) -> Vec<Key> {
+    // Keep the unused index zero from the original root buffer.
+    let mut whites = 0;
+    for slot in &mut buf {
+        if slot.is_some_and(|k| c.get(k).is_some_and(|n| n.color == Color::White)) {
+            whites += 1;
+        } else {
+            *slot = None;
+        }
     }
     let first_unused = buf.len();
-    let whites = buf.iter().filter(|s| s.is_some()).count();
     if whites > 0 && whites + 1 != first_unused {
         // `end = GC_IDX2PTR(num_roots)`: stop once `scan` enters the
         // compacted prefix
@@ -1066,7 +1259,7 @@ fn needs_dtor(o: &ZObject) -> bool {
 /// `gc_adjust_threshold`: the buffer grows with it, so a larger threshold
 /// needs a larger buffer.
 fn adjust_threshold(count: i64) {
-    let roots_now = ROOTS.with(|r| r.borrow().slots.iter().flatten().count());
+    let roots_now = ROOTS.with(|r| r.borrow().len());
     THRESHOLD.with(|t| {
         let cur = t.get();
         if count < THRESHOLD_TRIGGER as i64 || roots_now >= cur {
@@ -1140,27 +1333,43 @@ impl Vm<'_> {
         let mut roots: Vec<KernelRc<ZObject>> = Vec::new();
         let mut refs: Vec<KernelRc<Reference>> = Vec::new();
         // slot order, holes included: `gc_compact` needs them to decide
-        // which end of the buffer a white root moves to
-        let mut slots: Vec<Option<Key>> = Vec::new();
-        let mut keys: Vec<Key> = Vec::new();
-        let mut seen: std::collections::HashSet<Key> = Default::default();
+        // which end of the buffer a white root moves to. Index zero
+        // is reserved for the sentinel used by gc_compact.
+        let mut slots = Vec::new();
+        let mut root_count = 0;
         for o in &carry {
             o.gc_idx.set(0);
             let key = graph.object(o.rc());
-            if seen.insert(key) {
+            if key == root_count {
+                root_count += 1;
                 slots.push(Some(key));
-                keys.push(key);
                 roots.push(o.rc().clone());
             }
         }
         // Upgrade weak entries to the same temporary strong holds counted by
         // trial deletion below. Expired entries remain holes for compaction.
-        let buffered = ROOTS.with(|roots| {
+        let (mut buffered, live) = ROOTS.with(|roots| {
             let mut roots = roots.borrow_mut();
+            let live = roots.len();
             roots.holes.clear();
-            std::mem::take(&mut roots.slots)
+            if live == 0 {
+                roots.slots.clear();
+                (Vec::new(), 0)
+            } else {
+                (std::mem::take(&mut roots.slots), live)
+            }
         });
-        for r in buffered {
+        {
+            let _metadata = crate::mem::pause();
+            if root_count == 0 && live == 0 {
+                return (0, None);
+            }
+            graph.reserve(live);
+            slots.reserve(buffered.len() + 1);
+            slots.insert(0, None);
+            roots.reserve(live);
+        }
+        for r in buffered.drain(..) {
             let Some(r) = r else {
                 slots.push(None);
                 continue;
@@ -1174,11 +1383,9 @@ impl Vm<'_> {
                     rc.gc_idx.set(0);
                     let k = graph.object(&rc);
                     slots.push(Some(k));
-                    if seen.insert(k) {
-                        keys.push(k);
+                    if k == root_count {
+                        root_count += 1;
                         roots.push(rc);
-                    } else {
-                        drop(rc);
                     }
                 }
                 Root::Ref(weak) => {
@@ -1189,13 +1396,27 @@ impl Vm<'_> {
                     rc.gc_idx.set(0);
                     let k = graph.reference(&rc);
                     slots.push(Some(k));
-                    keys.push(k);
-                    refs.push(rc);
+                    if k == root_count {
+                        root_count += 1;
+                        refs.push(rc);
+                    }
                 }
             }
         }
+        // Reuse the persistent buffer without displacing any new roots.
+        if buffered.capacity() != 0 {
+            ROOTS.with(|roots| {
+                let mut roots = roots.borrow_mut();
+                if roots.slots.is_empty() && roots.slots.capacity() < buffered.capacity() {
+                    roots.slots = buffered;
+                }
+            });
+        }
         drop(carry);
-        if keys.is_empty() {
+        // Root discovery precedes all edge discovery, so the roots
+        // occupy a contiguous prefix even when slots contain holes.
+        debug_assert_eq!(root_count, graph.len());
+        if root_count == 0 {
             return (0, None);
         }
         set_flag(GC_FLAG_COLLECTING, true);
@@ -1205,41 +1426,50 @@ impl Vm<'_> {
         let _gc_pause = crate::mem::pause();
         let mut c = Collector {
             graph,
-            nodes: FastHashMap::default(),
+            nodes: Vec::with_capacity(root_count),
             wm: FastHashMap::default(),
             extra: Vec::new(),
         };
+        crate::builtins::classobj::prune_maps();
+        let mut work = Traversal {
+            strong: (!crate::builtins::classobj::has_registered_maps()).then(|| StrongEdges {
+                ranges: Vec::with_capacity(root_count),
+                targets: Vec::with_capacity(root_count),
+            }),
+            ..Traversal::default()
+        };
         // our own handles are not references from the heap (a carried
         // object may also hold its ZObj from the previous pass: dropped above)
-        for &k in &keys {
+        for k in 0..root_count {
             c.node(k).rc -= 1;
         }
-        for &k in &keys {
-            c.mark_grey(k);
+        for k in 0..root_count {
+            c.mark_grey(k, &mut work);
         }
-        for &k in &keys {
-            c.scan(k);
+        for k in 0..root_count {
+            c.scan(k, &mut work);
         }
         // maps or keys that were grey on the other side of a WeakMap entry
         let mut i = 0;
         while i < c.extra.len() {
             let k = c.extra[i];
             i += 1;
-            c.scan(k);
+            c.scan(k, &mut work);
         }
-        let mut garbage = Vec::new();
+        work.edges.clear();
         let mut count = 0;
         // `gc_collect_roots`: black roots come out of the buffer and
         // `gc_compact` slides the white ones into the holes from the end, so
         // destructor order is not insertion order.
-        let mut starts = compact_white_roots(&slots, &c);
+        let mut starts = compact_white_roots(slots, &c);
         for k in &c.extra {
-            if c.nodes.get(k).is_some_and(|n| n.color == Color::White) && !starts.contains(k) {
+            if *k >= root_count && c.get(*k).is_some_and(|n| n.color == Color::White) {
                 starts.push(*k);
             }
         }
+        let mut garbage = Vec::with_capacity(starts.len());
         for &k in &starts {
-            count += c.collect_white(k, &mut garbage);
+            count += c.collect_white(k, &mut garbage, &mut work);
         }
         drop(refs);
         // keep everything alive while we work
@@ -1250,10 +1480,20 @@ impl Vm<'_> {
         let mut held_arrays: Vec<ArrayHandle> = Vec::new();
         let mut held_refs: Vec<KernelRc<Reference>> = Vec::new();
         for k in &garbage {
+            let node = c.nodes[*k].as_mut().unwrap();
             match c.graph.upgrade(*k).expect("live white GC node") {
-                StrongNode::Obj(value) => held_objs.push(ZObj::from_rc(value)),
-                StrongNode::Arr(value) => held_arrays.push(value),
-                StrongNode::Ref(value) => held_refs.push(value),
+                StrongNode::Obj(value) => {
+                    node.hold = held_objs.len();
+                    held_objs.push(ZObj::from_rc(value));
+                }
+                StrongNode::Arr(value) => {
+                    node.hold = held_arrays.len();
+                    held_arrays.push(value);
+                }
+                StrongNode::Ref(value) => {
+                    node.hold = held_refs.len();
+                    held_refs.push(value);
+                }
             }
         }
         // A live WeakMap key is removed from the buffer once it scans black,
@@ -1262,17 +1502,11 @@ impl Vm<'_> {
         // invisible to the next collection (gh10043-005). Consuming `roots`
         // here also matches Zend: their handles are gone before the
         // destructors run, so a destructor sees itself at refcount 1.
-        let garbage_ptr: std::collections::HashSet<usize> = garbage
-            .iter()
-            .filter_map(|k| match k {
-                Key::Obj(p) => Some(*p as usize),
-                _ => None,
-            })
-            .collect();
         let mut weak_alive: Vec<ZObj> = Vec::new();
         for rc in roots {
             let o = ZObj::from_rc(rc);
-            if !garbage_ptr.contains(&(o.as_ptr() as usize))
+            if crate::builtins::classobj::has_registered_maps()
+                && c.get(c.graph.object_key(o.as_ptr())).unwrap().color != Color::Dead
                 && crate::builtins::classobj::has_weak_entry(&o)
             {
                 weak_alive.push(o);
@@ -1281,6 +1515,8 @@ impl Vm<'_> {
         let mut zombies: Option<Vec<ZObj>> = None;
 
         if held_objs.iter().any(|o| needs_dtor(o.inner())) {
+            // A destructor may rewrite any part of the graph.
+            work.strong = None;
             // objects with destructors (and what they reference) survive this
             // run; they are possible roots of the rerun
             let dtor_objs: Vec<WeakZObj> = held_objs
@@ -1293,15 +1529,17 @@ impl Vm<'_> {
                     o.set_flag(oflags::DESTRUCTOR_CALLED);
                 }
             }
-            let mut removed: std::collections::HashSet<Key> = Default::default();
+            let mut removed = FastHashSet::default();
             for w in &dtor_objs {
-                let mut stack = vec![Key::Obj(w.as_ptr())];
+                let stack = &mut work.stack;
+                stack.push(c.graph.object_key(w.as_ptr()));
                 while let Some(k) = stack.pop() {
                     if !removed.insert(k) {
                         continue;
                     }
-                    for ch in reachable(&c.graph, k) {
-                        if c.nodes.contains_key(&ch) {
+                    reachable(&c.graph, k, &mut work.edges);
+                    for ch in work.edges.drain(..) {
+                        if c.get(ch).is_some() {
                             stack.push(ch);
                         }
                     }
@@ -1309,22 +1547,24 @@ impl Vm<'_> {
             }
             let removed_count = garbage
                 .iter()
-                .filter(|k| removed.contains(k) && !matches!(k, Key::Ref(_)))
+                .filter(|k| {
+                    removed.contains(k) && !matches!(c.graph.identity(**k), Identity::Ref(_))
+                })
                 .count();
             garbage.retain(|k| !removed.contains(k));
             // what survives this pass is no longer garbage
             for k in &removed {
-                if let Some(n) = c.nodes.get_mut(k) {
+                if let Some(n) = c.nodes[*k].as_mut() {
                     n.color = Color::Black;
                 }
             }
             count -= removed_count;
             // Neither array COW nor callback-visible allocation lifetimes may
             // observe the collector's temporary weak graph registry.
-            c.graph.clear();
-            // release our holds on what survives this pass: destructors may
-            // free those objects normally
-            held_objs.retain(|o| !removed.contains(&Key::Obj(o.as_ptr())));
+            c.graph.before_destructors(&c.nodes);
+            // Only garbage identities remain registered. Release survivors
+            // before their destructors so their refcounts are observable.
+            held_objs.retain(|o| c.graph.holds_object(o));
             set_flag(GC_FLAG_COLLECTING, false);
             let mut next = Vec::new();
             // `EG(active_fiber)`: only then do destructors run on the
@@ -1383,8 +1623,9 @@ impl Vm<'_> {
             zombies = Some(keep);
             set_flag(GC_FLAG_COLLECTING, true);
             // Only retained nodes are needed to rank the remaining garbage.
-            for object in &held_objs {
-                c.graph.object(object.rc());
+            for (index, object) in held_objs.iter().enumerate() {
+                let key = c.graph.object(object.rc());
+                c.nodes[key].as_mut().unwrap().hold = index;
             }
             for array in &held_arrays {
                 c.graph.array(array);
@@ -1393,71 +1634,16 @@ impl Vm<'_> {
                 c.graph.reference(reference);
             }
         }
-        // `zend_gc_collect_cycles` frees a garbage root by running `free_obj`,
-        // which releases the object's values and with them the nested
-        // objects; a nested object's handle is therefore put back on the
-        // store's free list before its parent's. Rank the objects in that
-        // post-order (`free_obj`'s release order) and release the holds in it.
-        let mut next_rank = 0u32;
-        for &root in &starts {
-            let mut stack = vec![root];
-            while let Some(k) = stack.pop() {
-                match c.nodes.get(&k).map(|n| n.color) {
-                    Some(Color::Visiting) => {
-                        let n = c.nodes.get_mut(&k).unwrap();
-                        n.color = Color::Done;
-                        n.rank = next_rank;
-                        next_rank += 1;
-                    }
-                    Some(Color::Dead) => {
-                        c.nodes.get_mut(&k).unwrap().color = Color::Visiting;
-                        stack.push(k);
-                        let ch = destroy_children(&c.graph, k);
-                        // only Dead children are work: a Visiting or Done one is
-                        // a back edge or already ranked, and `Visiting` in the
-                        // match arm above is this node's own end marker
-                        for ch in ch.into_iter().rev() {
-                            if c.nodes.get(&ch).is_some_and(|n| n.color == Color::Dead) {
-                                stack.push(ch);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let rank = |o: &ZObj| {
-            c.nodes
-                .get(&Key::Obj(o.as_ptr()))
-                .map_or(u32::MAX, |n| n.rank)
-        };
-        held_objs.sort_by_key(rank);
-        let object_index: FastHashMap<_, _> = held_objs
-            .iter()
-            .enumerate()
-            .map(|(index, value)| (value.as_ptr(), index))
-            .collect();
-        let array_index: FastHashMap<_, _> = held_arrays
-            .iter()
-            .enumerate()
-            .map(|(index, value)| (ArrayHandle::as_ptr(value), index))
-            .collect();
-        let reference_index: FastHashMap<_, _> = held_refs
-            .iter()
-            .enumerate()
-            .map(|(index, value)| (KernelRc::as_ptr(value), index))
-            .collect();
+        let release_order = c.object_release_order(&starts, &garbage, held_objs.len(), &mut work);
         c.graph.clear();
-        // a WeakMap entry dies with its key
-        let dead: FastHashSet<usize> = garbage
-            .iter()
-            .filter_map(|k| match k {
-                Key::Obj(p) => Some(*p as usize),
-                _ => None,
-            })
-            .collect();
-        // hold the removed values until their storage has been dismantled
-        let held_entries = crate::builtins::classobj::purge_collected_keys(&dead);
+        // A map can be created or destroyed by a destructor during this pass.
+        let held_entries = if crate::builtins::classobj::has_registered_maps() {
+            let dead: FastHashSet<usize> = held_objs.iter().map(|o| o.as_ptr() as usize).collect();
+            crate::builtins::classobj::purge_collected_keys(&dead)
+        } else {
+            Vec::new()
+        };
+        let mut held_objs: Vec<_> = held_objs.into_iter().map(Some).collect();
         // destroy: release everything the garbage holds, then the garbage
         // itself in buffer order (handles go back to the free list in order)
         let free_start = hrtime();
@@ -1467,9 +1653,10 @@ impl Vm<'_> {
         let mut trash_extra: Vec<Extra> = Vec::new();
         crate::object::set_no_dtors(true);
         for k in &garbage {
-            match *k {
-                Key::Obj(p) => {
-                    let o = &held_objs[object_index[&p]];
+            let index = c.get(*k).unwrap().hold;
+            match c.graph.identity(*k) {
+                Identity::Obj(_) => {
+                    let o = held_objs[index].as_ref().unwrap();
                     o.flags
                         .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
                     let props = std::mem::take(&mut *o.props.borrow_mut());
@@ -1483,19 +1670,23 @@ impl Vm<'_> {
                         trash_extra.push(ex);
                     }
                 }
-                Key::Arr(p) => {
-                    let owner = &held_arrays[array_index[&p]];
+                Identity::Arr(_) => {
+                    let owner = &held_arrays[index];
                     // Release detached ownership at the original position in
                     // destruction order, after the storage borrow has ended.
                     drop(Zval::arr(owner.detach_for_gc()));
                 }
-                Key::Ref(p) => {
-                    drop(held_refs[reference_index[&p]].val.replace(Zval::Null));
+                Identity::Ref(_) => {
+                    drop(held_refs[index].val.replace(Zval::Null));
                 }
             }
         }
         drop(trash_extra);
         drop(held_entries);
+        // Unvisited objects, if any, retain their original relative order.
+        for index in release_order {
+            drop(held_objs[index].take());
+        }
         drop(held_objs);
         drop(held_arrays);
         drop(held_refs);
@@ -1544,6 +1735,29 @@ mod request_reset_tests {
         graph.clear();
         ArrayHandle::make_mut(&mut array).push(Zval::Long(1));
         assert_eq!(ArrayHandle::as_ptr(&array), original);
+    }
+
+    #[test]
+    fn callbacks_keep_only_indices_for_held_garbage() {
+        let graph = Graph::default();
+        let kept = ArrayHandle::new(ZArray::new());
+        let live = ArrayHandle::new(ZArray::new());
+        let first = graph.array(&kept);
+        let second = graph.array(&live);
+        let dead = Node {
+            color: Color::Dead,
+            rc: 0,
+            hold: 0,
+            extra_root: false,
+        };
+        graph.before_destructors(&[Some(dead), None]);
+        assert_eq!(ArrayHandle::weak_count(&kept), 0);
+        assert_eq!(ArrayHandle::weak_count(&live), 0);
+        assert!(graph.upgrade(first).is_none());
+        assert_eq!(graph.array(&kept), first);
+        assert_ne!(graph.array(&live), second);
+        assert!(graph.upgrade(second).is_none());
+        assert!(graph.upgrade(first).is_some());
     }
 
     #[test]
@@ -1608,7 +1822,7 @@ mod request_reset_tests {
     }
 
     #[test]
-    fn root_buffer_reuses_lowest_holes_and_evicts_stale_indices() {
+    fn root_buffer_reuses_last_freed_slots_and_evicts_stale_indices() {
         let mut vm = Vm::new();
         reset();
         let push = || push_root(Root::Ref(KernelWeak::new()));
@@ -1621,7 +1835,8 @@ mod request_reset_tests {
 
         remove(3);
         remove(4);
-        assert_eq!(push(), 3);
+        assert_eq!(status().3, 2);
+        assert_eq!([push(), push()], [4, 3]);
         remove(2);
         assert_eq!(vm.gc_collect_cycles(), 0);
         assert_eq!([push(), push(), push()], [1, 2, 3]);
@@ -1629,6 +1844,39 @@ mod request_reset_tests {
         remove(2);
         reset();
         assert_eq!([push(), push()], [1, 2]);
+        reset();
+    }
+
+    #[test]
+    fn holes_precede_threshold_and_collection_reuses_root_storage() {
+        let mut vm = Vm::new();
+        reset();
+        THRESHOLD.with(|t| t.set(3));
+        let register = || {
+            let reference = ZRef::new(Zval::new_arr());
+            possible_ref_root(&reference.0);
+            reference
+        };
+        let first = register();
+        let second = register();
+        drop(first);
+        let third = register();
+        assert_eq!(third.0.gc_idx.get(), 1);
+        assert!(!is_pending());
+        let capacity = ROOTS.with(|roots| roots.borrow().slots.capacity());
+        let fourth = register();
+        assert_eq!(fourth.0.gc_idx.get(), 0);
+        assert!(is_pending());
+        vm.gc_safepoint();
+        assert!(!is_pending());
+        assert_eq!(second.0.gc_idx.get(), 0);
+        assert_eq!(third.0.gc_idx.get(), 0);
+        assert_eq!(fourth.0.gc_idx.get(), 1);
+        assert_eq!(
+            ROOTS.with(|roots| roots.borrow().slots.capacity()),
+            capacity
+        );
+        drop((second, third, fourth));
         reset();
     }
 

@@ -355,6 +355,25 @@ pub fn long_to_buffer(l: i64) -> ByteBuffer {
     bytes
 }
 
+/// Concatenations that require neither PHP callbacks nor diagnostics.
+pub(super) fn plain_concat(a: &Zval, b: &Zval) -> Option<ZStr> {
+    use Zval::{Long, Str};
+    let mut left = itoa::Buffer::new();
+    let mut right = itoa::Buffer::new();
+    Some(match (a, b) {
+        (Str(x), Str(y)) => ZStr::concat_exact(x, y),
+        (Str(s), Long(n)) | (Long(n), Str(s)) if s.is_empty() => ZStr::from_integer(*n),
+        (Str(s), Long(n)) => ZStr::concat_bytes(s, right.format(*n).as_bytes(), s.is_valid_utf8()),
+        (Long(n), Str(s)) => ZStr::concat_bytes(left.format(*n).as_bytes(), s, s.is_valid_utf8()),
+        (Long(x), Long(y)) => ZStr::concat_bytes(
+            left.format(*x).as_bytes(),
+            right.format(*y).as_bytes(),
+            true,
+        ),
+        _ => return None,
+    })
+}
+
 /// The compiler and executor use the same allocation boundary for byte ops.
 #[derive(Clone, Copy)]
 pub(crate) enum StringBitwise {
@@ -467,68 +486,51 @@ pub fn smart_strcmp(s1: &[u8], s2: &[u8]) -> i32 {
     strcmp_norm(s1, s2)
 }
 
+/// Only an uninterrupted carry through the whole input adds a byte.
+fn increment_prefix(s: &[u8]) -> &'static [u8] {
+    if !s.iter().rev().all(|c| matches!(c, b'z' | b'Z' | b'9')) {
+        return b"";
+    }
+    match s.first() {
+        Some(b'z') => b"a",
+        Some(b'Z') => b"A",
+        _ => b"1",
+    }
+}
+
+/// A non-alphanumeric byte stops the carry, leaving the prefix intact.
+fn increment_suffix(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut().rev() {
+        match *byte {
+            b'z' => *byte = b'a',
+            b'Z' => *byte = b'A',
+            b'9' => *byte = b'0',
+            _ => {
+                if byte.is_ascii_alphanumeric() {
+                    *byte += 1;
+                }
+                break;
+            }
+        }
+    }
+}
+
 /// `zend_string_increment` (perl-style "a" -> "b", "Az" -> "Ba").
 pub fn str_increment(s: &[u8]) -> ByteBuffer {
-    if s.is_empty() {
-        return ByteBuffer::from_slice(b"1");
-    }
-    let mut v = ByteBuffer::from_slice(s);
-    let mut i = v.len();
-    #[derive(PartialEq)]
-    enum Last {
-        None,
-        Lower,
-        Upper,
-        Digit,
-    }
-    let mut last = Last::None;
-    loop {
-        if i == 0 {
-            break;
-        }
-        i -= 1;
-        let c = v[i];
-        if c.is_ascii_lowercase() {
-            if c == b'z' {
-                v[i] = b'a';
-                last = Last::Lower;
-            } else {
-                v[i] += 1;
-                return v;
-            }
-        } else if c.is_ascii_uppercase() {
-            if c == b'Z' {
-                v[i] = b'A';
-                last = Last::Upper;
-            } else {
-                v[i] += 1;
-                return v;
-            }
-        } else if c.is_ascii_digit() {
-            if c == b'9' {
-                v[i] = b'0';
-                last = Last::Digit;
-            } else {
-                v[i] += 1;
-                return v;
-            }
-        } else {
-            return v;
-        }
-        if i == 0 {
-            break;
-        }
-    }
-    let prefix = match last {
-        Last::Lower => b'a',
-        Last::Upper => b'A',
-        Last::Digit => b'1',
-        Last::None => return v,
-    };
-    let mut out = ByteBuffer::with_capacity(v.len() + 1);
-    out.push(prefix);
-    out.extend_from_slice(&v);
-    out
+    let prefix = increment_prefix(s);
+    let mut bytes = ByteBuffer::with_capacity(prefix.len() + s.len());
+    bytes.extend_from_slice(prefix);
+    bytes.extend_from_slice(s);
+    increment_suffix(&mut bytes[prefix.len()..]);
+    bytes
+}
+
+/// Build the result in its final PHP allocation, including any carry byte.
+pub(crate) fn increment_string(s: &[u8]) -> ZStr {
+    let prefix = increment_prefix(s);
+    let mut result = ZStr::concat_bytes(prefix, s, false);
+    increment_suffix(&mut result.unique_bytes_mut()[prefix.len()..]);
+    result
 }
 
 impl Vm<'_> {
@@ -650,7 +652,7 @@ impl Vm<'_> {
             Zval::Str(s) => s.clone(),
             Zval::Undef | Zval::Null | Zval::Bool(false) => ZStr::empty(),
             Zval::Bool(true) => ZStr::from("1"),
-            Zval::Long(l) => ZStr::from_buffer(long_to_buffer(*l)),
+            Zval::Long(l) => ZStr::from_integer(*l),
             Zval::Double(d) => {
                 if d.is_nan() {
                     self.warn("unexpected NAN value was coerced to string");
@@ -879,17 +881,6 @@ impl Vm<'_> {
         {
             return value;
         }
-        if let (Opcode::Concat, Str(x), Str(y)) = (code, a, b) {
-            let mut v = ByteBuffer::with_capacity(x.len() + y.len());
-            v.extend_from_slice(x);
-            v.extend_from_slice(y);
-            // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
-            return Str(if x.is_valid_utf8() && y.is_valid_utf8() {
-                ZStr::from_valid_utf8_buffer(v)
-            } else {
-                ZStr::from_buffer(v)
-            });
-        }
         match code {
             Opcode::Concat => self.concat(a, b),
             Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Mod | Opcode::Pow => {
@@ -1101,22 +1092,16 @@ impl Vm<'_> {
     }
 
     pub fn concat(&mut self, a: &Zval, b: &Zval) -> Zval {
+        if let Some(result) = plain_concat(a, b) {
+            return Zval::Str(result);
+        }
         let Some(x) = self.to_zstr(a) else {
             return Zval::Undef;
         };
         let Some(y) = self.to_zstr(b) else {
             return Zval::Undef;
         };
-        let mut v = ByteBuffer::with_capacity(x.len() + y.len());
-        v.extend_from_slice(&x);
-        v.extend_from_slice(&y);
-        // ZSTR_COPY_CONCAT_PROPERTIES_BOTH: a property both sides carry
-        let s = if x.is_valid_utf8() && y.is_valid_utf8() {
-            ZStr::from_valid_utf8_buffer(v)
-        } else {
-            ZStr::from_buffer(v)
-        };
-        Zval::Str(s)
+        Zval::Str(ZStr::concat_exact(&x, &y))
     }
 
     pub fn bw_not(&mut self, a: &Zval) -> Zval {
@@ -1602,7 +1587,7 @@ impl Vm<'_> {
                     }) => Zval::Double(d + 1.0),
                     None => {
                         self.deprecated(deprecation);
-                        Zval::Str(ZStr::from_buffer(str_increment(s)))
+                        Zval::Str(increment_string(s))
                     }
                 }
             }

@@ -64,8 +64,21 @@ impl DimensionRead {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn query(self, container: &Zval, key: &Zval) -> Option<Zval> {
+        // Keep integer reads in the dispatch loop. A missing ordinary key
+        // must still reach the diagnostic handler with both operands intact.
+        if matches!(self, Self::Read | Self::Silent)
+            && let (Zval::Arr(array), Zval::Long(index)) = (container, key)
+        {
+            return array
+                .query_int(*index, Zval::deref)
+                .or_else(|| (self == Self::Silent).then_some(Zval::Null));
+        }
+        self.query_general(container, key)
+    }
+
+    fn query_general(self, container: &Zval, key: &Zval) -> Option<Zval> {
         let inner;
         let container = if let Zval::Ref(r) = container {
             inner = r.borrow();
@@ -203,9 +216,267 @@ pub(crate) fn scalar_case_matches(a: &Zval, b: &Zval, strict: bool) -> Option<bo
     })
 }
 
+/// Boolean conversion that cannot warn or invoke PHP. Temporary containers
+/// still need normal destruction and NAN must report its conversion warning.
+#[inline(always)]
+fn plain_truth(slots: &[Zval], literals: &[Zval], operand: Operand) -> Option<bool> {
+    let value = match operand {
+        Operand::Tmp(i) | Operand::Cv(i) => &slots[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        _ => return None,
+    };
+    match value {
+        Zval::Bool(b) => Some(*b),
+        Zval::Null => Some(false),
+        Zval::Long(n) => Some(*n != 0),
+        Zval::Double(n) if !n.is_nan() => Some(*n != 0.0),
+        Zval::Str(s) => Some(!s.is_empty() && s.as_bytes() != b"0"),
+        Zval::Arr(a) if !matches!(operand, Operand::Tmp(_)) => Some(!a.is_empty()),
+        Zval::Obj(o) if matches!(operand, Operand::Cv(_)) && !o.ce().has_internal_handlers => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Consume a plain condition, preserving the boolean result of a
+/// short-circuit expression even when the right operand is skipped.
+#[inline(always)]
+fn store_truth(slots: &mut [Zval], ops: &[Op], ip: usize, test: bool) -> Option<usize> {
+    let op = &ops[ip];
+    let Operand::Tmp(dst) = op.result else {
+        return None;
+    };
+    let (next, target) = match op.code {
+        Opcode::JmpZEx | Opcode::JmpNzEx if test == (op.code == Opcode::JmpNzEx) => {
+            (op.jmp as usize, op.ext)
+        }
+        Opcode::JmpZEx | Opcode::JmpNzEx => (ip + 1, 0),
+        Opcode::Bool | Opcode::BoolNot => (ip + 1, if test { op.jmp } else { op.ext }),
+        _ => return None,
+    };
+    if next <= ip || !slot_is_safe_overwrite(&slots[dst as usize]) {
+        return None;
+    }
+    if let Operand::Tmp(i) = op.op1
+        && i != dst
+    {
+        write_slot_fast(&mut slots[i as usize], Zval::Undef);
+    }
+    // The prepared target consumes this temporary on a forward branch.
+    // Backedges still poll in the ordinary conditional jump handler.
+    if target != 0 {
+        write_slot_fast(&mut slots[dst as usize], Zval::Undef);
+        return Some(target as usize);
+    }
+    let value = Zval::Bool(test ^ (op.code == Opcode::BoolNot));
+    if matches!(op.code, Opcode::Bool | Opcode::BoolNot) {
+        return Some(store_temporary(slots, ops, ip, dst, value));
+    }
+    write_slot_fast(&mut slots[dst as usize], value);
+    Some(next)
+}
+
+/// Construct a by-value element without materializing the intermediate
+/// array in a second owner. Leave diagnostic and reference reads to rd().
+fn try_array_element(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
+    use crate::array::Key;
+
+    let Operand::Tmp(dst) = op.result else {
+        return false;
+    };
+    let init = op.code == Opcode::InitArray;
+    let target = &slots[dst as usize];
+    if init {
+        if !slot_is_safe_overwrite(target) {
+            return false;
+        }
+    } else if !matches!(target, Zval::Arr(_)) {
+        return false;
+    }
+    let key = match op.op2 {
+        Operand::Unused => None,
+        Operand::Const(i) => match &literals[i as usize] {
+            Zval::Long(k) => Some(Key::Int(*k)),
+            Zval::Str(k) => Some(Key::from_zstr(k)),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let value = match op.op1 {
+        Operand::Const(i) => literals[i as usize].clone(),
+        Operand::Cv(i) if !matches!(slots[i as usize], Zval::Undef | Zval::Ref(_)) => {
+            slots[i as usize].clone()
+        }
+        Operand::Tmp(i) if i != dst && !slots[i as usize].is_ref() => {
+            std::mem::take(&mut slots[i as usize])
+        }
+        _ => return false,
+    };
+    if init {
+        write_slot_fast(&mut slots[dst as usize], Zval::new_arr());
+    }
+    let Zval::Arr(array) = &mut slots[dst as usize] else {
+        unreachable!();
+    };
+    let array = ArrayHandle::make_mut(array);
+    if let Some(key) = key {
+        array.set(key, value);
+    } else if let Err(value) = array.native_push(value) {
+        // A saturated next index can still be occupied. Restore the operand
+        // before letting the ordinary handler issue the error.
+        if let Operand::Tmp(i) = op.op1 {
+            slots[i as usize] = value;
+        }
+        return false;
+    }
+    true
+}
+
+/// Interpolation evaluates each part in order. Extend the existing
+/// accumulator only for parts that cannot issue conversion diagnostics.
+fn try_rope(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
+    let Operand::Tmp(dst) = op.result else {
+        return false;
+    };
+    let init = op.code == Opcode::RopeInit;
+    let part = if init { op.op1 } else { op.op2 };
+    let (target, source) = match part {
+        Operand::Const(i) => (&mut slots[dst as usize], &literals[i as usize]),
+        Operand::Cv(i) | Operand::Tmp(i) => {
+            let Ok([target, source]) = slots.get_disjoint_mut([dst as usize, i as usize]) else {
+                return false;
+            };
+            (target, &*source)
+        }
+        _ => return false,
+    };
+    if init && slot_is_safe_overwrite(target) {
+        let value = match source {
+            Zval::Str(s) => s.clone(),
+            Zval::Long(n) => ZStr::from_integer(*n),
+            _ => return false,
+        };
+        write_slot_fast(target, Zval::Str(value));
+    } else if !init
+        && op.op1 == op.result
+        && let Zval::Str(acc) = target
+    {
+        match source {
+            Zval::Str(s) => acc.extend_from_slice(s),
+            Zval::Long(n) => acc.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes()),
+            _ => return false,
+        }
+    } else {
+        return false;
+    }
+    if let Operand::Tmp(i) = part {
+        write_slot_fast(&mut slots[i as usize], Zval::Undef);
+    }
+    true
+}
+
+/// Recycled frames retain their iterator capacity. Check for a free
+/// cursor before moving a temporary array into the snapshot.
+#[inline(never)]
+fn start_array_iteration(
+    slots: &mut [Zval],
+    literals: &[Zval],
+    op: &Op,
+    ip: usize,
+    cold: &mut Option<Box<super::FrameCold>>,
+    recycle: impl FnOnce() -> Option<Box<super::FrameCold>>,
+) -> Option<usize> {
+    let Operand::Tmp(iter) = op.result else {
+        return None;
+    };
+    let source = match op.op1 {
+        Operand::Cv(i) | Operand::Tmp(i) => &slots[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        _ => return None,
+    };
+    let Zval::Arr(arr) = source else {
+        return None;
+    };
+    if arr.is_empty() {
+        if let Operand::Tmp(i) = op.op1 {
+            if ArrayHandle::strong_count(arr) == 1 {
+                return None;
+            }
+            slots[i as usize] = Zval::Undef;
+        }
+        return Some(op.jmp as usize);
+    }
+    if !slot_is_safe_overwrite(&slots[iter as usize]) {
+        return None;
+    }
+    if cold.is_none() {
+        *cold = recycle();
+    }
+    let iters = &mut cold.as_deref_mut()?.iters;
+    if iters.len() == iters.capacity() || iters.iter().any(|(id, _)| *id == iter) {
+        return None;
+    }
+    let arr = if let Operand::Tmp(i) = op.op1 {
+        let Zval::Arr(value) = std::mem::take(&mut slots[i as usize]) else {
+            unreachable!()
+        };
+        value
+    } else {
+        arr.clone()
+    };
+    iters.push((iter, super::iter::FeIter::Arr { arr, pos: 0 }));
+    write_slot_fast(&mut slots[iter as usize], Zval::Long(0));
+    Some(ip + 1)
+}
+
+/// Only retire OP_DATA after a successful write. The ordinary handler
+/// still needs the original source if the integer operation overflows.
+#[inline(never)]
+fn try_integer_property_update(
+    oa: &OpArray,
+    scope: Option<crate::class::ClassId>,
+    this: Option<&crate::object::ZObj>,
+    slots: &mut [Zval],
+    ip: usize,
+) -> Option<usize> {
+    let op = &oa.ops[ip];
+    let result = match op.result {
+        Operand::Unused => None,
+        Operand::Tmp(i) if slot_is_safe_overwrite(&slots[i as usize]) => Some(i),
+        _ => return None,
+    };
+    let (last, source, rhs) = if op.code == Opcode::AssignObjOp {
+        let data = oa.ops[ip + 1].op1;
+        let value = match data {
+            Operand::Cv(i) | Operand::Tmp(i) => &slots[i as usize],
+            Operand::Const(i) => &oa.literals[i as usize],
+            _ => return None,
+        };
+        let Zval::Long(n) = value else {
+            return None;
+        };
+        (ip + 1, data, *n)
+    } else {
+        (ip, Operand::Unused, 1)
+    };
+    let value = super::objects::update_integer_property(oa, scope, this, slots, op, rhs)?;
+    if let Operand::Tmp(i) = source {
+        write_slot_fast(&mut slots[i as usize], Zval::Undef);
+    }
+    Some(match result {
+        Some(i) => store_temporary(slots, &oa.ops, last, i, Zval::Long(value)),
+        None => last + 1,
+    })
+}
+
 /// Only borrow inputs that do not have to be consumed by the comparison.
 #[inline(always)]
-fn local_or_literal_int(slots: &[Zval], literals: &[Zval], operand: Operand) -> Option<i64> {
+pub(super) fn local_or_literal_int(
+    slots: &[Zval],
+    literals: &[Zval],
+    operand: Operand,
+) -> Option<i64> {
     let value = match operand {
         Operand::Cv(i) => &slots[i as usize],
         Operand::Const(i) => &literals[i as usize],
@@ -217,16 +488,222 @@ fn local_or_literal_int(slots: &[Zval], literals: &[Zval], operand: Operand) -> 
     }
 }
 
+/// Borrow a declared integer for a comparison. A previous branch may
+/// leave a scalar in the result slot, which has no owner to release.
+#[inline(always)]
+fn integer_property_operands(
+    property: &Zval,
+    slots: &[Zval],
+    literals: &[Zval],
+    cmp: &Op,
+    dst: u32,
+) -> Option<(i64, i64, u32, Option<u32>)> {
+    let (Zval::Long(value), Operand::Tmp(result)) = (property, cmp.result) else {
+        return None;
+    };
+    if !matches!(slots[dst as usize], Zval::Undef | Zval::Long(_))
+        || !matches!(slots[result as usize], Zval::Undef | Zval::Bool(_))
+    {
+        return None;
+    }
+    let other = if cmp.op1 == Operand::Tmp(dst) {
+        cmp.op2
+    } else if cmp.op2 == Operand::Tmp(dst) {
+        cmp.op1
+    } else {
+        return None;
+    };
+    let (n, consumed) = match other {
+        Operand::Tmp(i) if i != dst && i != result => match slots[i as usize] {
+            Zval::Long(n) => (n, Some(i)),
+            _ => return None,
+        },
+        _ => (local_or_literal_int(slots, literals, other)?, None),
+    };
+    let (x, y) = if other == cmp.op2 {
+        (*value, n)
+    } else {
+        (n, *value)
+    };
+    Some((x, y, result, consumed))
+}
+
+/// Overwrite an existing scalar without separating, promoting or growing
+/// the table. Leave both operands untouched if normal assignment is needed.
+#[inline]
+fn overwrite_dimension(
+    slots: &mut [Zval],
+    literals: &[Zval],
+    target: u32,
+    offset: Operand,
+    data: Operand,
+) -> bool {
+    let value = match data {
+        Operand::Cv(i) | Operand::Tmp(i) => &slots[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        _ => return false,
+    };
+    if !matches!(
+        value,
+        Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+    ) {
+        return false;
+    }
+    let value = value.clone();
+    let key = match offset {
+        Operand::Cv(i) | Operand::Tmp(i) => &slots[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        _ => return false,
+    };
+    let key = match key {
+        Zval::Long(i) if *i >= 0 => crate::array::Key::Int(*i),
+        Zval::Str(name) => crate::array::Key::from_zstr(name),
+        _ => return false,
+    };
+    let replace = |slot: &mut Zval| {
+        let Zval::Arr(owner) = slot else {
+            return false;
+        };
+        let Some(array) = ArrayHandle::get_mut(owner) else {
+            return false;
+        };
+        match key {
+            crate::array::Key::Int(i) => {
+                usize::try_from(i).is_ok_and(|index| array.overwrite_packed_scalar(index, value))
+            }
+            crate::array::Key::Str(name) => array.overwrite_string_scalar(&name, value),
+        }
+    };
+    let updated = match &mut slots[target as usize] {
+        Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
+        slot => replace(slot),
+    };
+    if updated {
+        for operand in [offset, data] {
+            if let Operand::Tmp(i) = operand {
+                write_slot_fast(&mut slots[i as usize], Zval::Undef);
+            }
+        }
+    }
+    updated
+}
+
+/// Update a local array, optionally through one nested dimension. Only
+/// borrows of live, unshared slots are permitted. The general write path
+/// handles separation, key conversions, references and overflow.
+fn try_dimension_update(
+    frame: &mut super::Frame,
+    literals: &[Zval],
+    ops: &[Op],
+    ip: usize,
+) -> Option<u32> {
+    use crate::array::Key;
+    use crate::compile::expr::{DEC_POST, DEC_PRE, INC_POST, INC_PRE};
+
+    let begin = &ops[ip];
+    let Operand::Cv(target) = begin.op1 else {
+        return None;
+    };
+    let read = |operand| match operand {
+        Operand::Cv(i) => Some(&frame.slots[i as usize]),
+        Operand::Const(i) => Some(&literals[i as usize]),
+        _ => None,
+    };
+    let key = |operand| match read(operand)? {
+        Zval::Long(i) => Some(Key::Int(*i)),
+        Zval::Str(s) => Some(Key::from_zstr(s)),
+        _ => None,
+    };
+    let (outer, op, mut consumed) = if begin.code == Opcode::PathBegin {
+        let dim = ops.get(ip + 1)?;
+        let op = ops.get(ip + 2)?;
+        if begin.ext != path_base::VAR
+            || dim.code != Opcode::PathDim
+            || dim.op1 != Operand::Path
+            || op.op1 != Operand::Path
+            || !matches!(op.code, Opcode::IncDecDim | Opcode::AssignDim)
+            || frame.cold.as_ref().is_some_and(|cold| {
+                !matches!(cold.path.base, PathBase::None) || !cold.path.segs.is_empty()
+            })
+        {
+            return None;
+        }
+        (Some(key(dim.op2)?), op, 3)
+    } else {
+        (None, begin, 1)
+    };
+    let inner = key(op.op2)?;
+    let dest = match op.result {
+        Operand::Tmp(i) if slot_is_safe_overwrite(&frame.slots[i as usize]) => Some(i),
+        Operand::Unused => None,
+        _ => return None,
+    };
+    let replacement = if op.code == Opcode::AssignDim {
+        let data = ops.get(ip + 3)?;
+        if dest.is_some() || data.code != Opcode::OpData {
+            return None;
+        }
+        consumed += 1;
+        match read(data.op1)? {
+            v @ (Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null) => Some(v.clone()),
+            _ => return None,
+        }
+    } else {
+        None
+    };
+    let update = |container: &mut Zval| {
+        let Zval::Arr(owner) = container else {
+            return None;
+        };
+        let array = ArrayHandle::get_mut(owner)?;
+        if let Some(value) = replacement {
+            let written = match inner {
+                Key::Int(i) => usize::try_from(i)
+                    .is_ok_and(|index| array.overwrite_packed_scalar(index, value)),
+                Key::Str(name) => array.overwrite_string_scalar(&name, value),
+            };
+            return written.then_some(0);
+        }
+        array.try_update_unshared(&inner, |slot| {
+            let Zval::Long(current) = slot else {
+                return None;
+            };
+            let old = *current;
+            *current = match op.ext {
+                INC_PRE | INC_POST => old.checked_add(1)?,
+                DEC_PRE | DEC_POST => old.checked_sub(1)?,
+                _ => return None,
+            };
+            Some(if matches!(op.ext, INC_PRE | DEC_PRE) {
+                *current
+            } else {
+                old
+            })
+        })
+    };
+    let root = &mut frame.slots[target as usize];
+    let result = if let Some(outer) = outer {
+        let Zval::Arr(owner) = root else {
+            return None;
+        };
+        ArrayHandle::get_mut(owner)?.try_update_unshared(&outer, update)?
+    } else {
+        update(root)?
+    };
+    if let Some(i) = dest {
+        write_slot_fast(&mut frame.slots[i as usize], Zval::Long(result));
+    }
+    Some(consumed)
+}
+
 /// Validate both inputs before retiring any temporary. References and
 /// user conversions need the ordinary read and assignment handlers.
 #[inline(always)]
-fn try_numeric(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
+fn try_numeric(slots: &mut [Zval], literals: &[Zval], ops: &[Op], ip: usize) -> Option<usize> {
+    let op = &ops[ip];
     let (code, dst) = match (op.code, op.result) {
         (Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor, Operand::Tmp(dst)) => (op.code, dst),
-        _ => match op.numeric_target() {
-            Some(target) => target,
-            None => return false,
-        },
+        _ => op.numeric_target()?,
     };
     let read = |operand| match operand {
         Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
@@ -234,24 +711,51 @@ fn try_numeric(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
         _ => None,
     };
     let (Some(a), Some(b)) = (read(op.op1), read(op.op2)) else {
-        return false;
+        return None;
     };
-    if !slot_is_safe_overwrite(&slots[dst as usize]) {
-        return false;
+    // A compound assignment overwrites its integer left operand. A
+    // separate result slot must be checked before consuming either input.
+    // Overflow falls through to the usual floating-point promotion.
+    if let (Zval::Long(x), Zval::Long(y)) = (a, b)
+        && let Some(n) = (match code {
+            Opcode::Add => x.checked_add(*y),
+            Opcode::Sub => x.checked_sub(*y),
+            Opcode::Mul => x.checked_mul(*y),
+            _ => None,
+        })
+    {
+        let assign = op.code == Opcode::AssignOp;
+        if !assign && !slot_is_safe_overwrite(&slots[dst as usize]) {
+            return None;
+        }
+        for operand in [op.op1, op.op2] {
+            if let Operand::Tmp(i) = operand
+                && i != dst
+            {
+                write_slot_fast(&mut slots[i as usize], Zval::Undef);
+            }
+        }
+        if assign {
+            write_slot_fast(&mut slots[dst as usize], Zval::Long(n));
+            return Some(ip + 1);
+        }
+        return Some(store_temporary(slots, ops, ip, dst, Zval::Long(n)));
     }
-    let value = if matches!(code, Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor) {
+    if !slot_is_safe_overwrite(&slots[dst as usize]) {
+        return None;
+    }
+    let bitwise = matches!(code, Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor);
+    let value = if bitwise {
         let (Zval::Long(x), Zval::Long(y)) = (a, b) else {
-            return false;
+            return None;
         };
         Zval::Long(match code {
             Opcode::BwAnd => x & y,
             Opcode::BwOr => x | y,
             _ => x ^ y,
         })
-    } else if let Some(value) = super::ops::plain_numeric_result(code, a, b) {
-        value
     } else {
-        return false;
+        super::ops::plain_numeric_result(code, a, b)?
     };
     for operand in [op.op1, op.op2] {
         if let Operand::Tmp(i) = operand
@@ -260,16 +764,122 @@ fn try_numeric(slots: &mut [Zval], literals: &[Zval], op: &Op) -> bool {
             write_slot_fast(&mut slots[i as usize], Zval::Undef);
         }
     }
+    if bitwise {
+        // A bit test often feeds a conditional directly. Only consume a
+        // forward jump here so the backedge still polls interrupts.
+        if let Some(branch) = ops.get(ip + 1)
+            && branch.op1 == op.result
+            && let Zval::Long(bits) = value
+        {
+            if matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz) && branch.jmp as usize > ip + 1 {
+                write_slot_fast(&mut slots[dst as usize], Zval::Undef);
+                return Some(if (bits != 0) == (branch.code == Opcode::JmpNz) {
+                    branch.jmp as usize
+                } else {
+                    ip + 2
+                });
+            }
+            if let Some(next) = store_truth(slots, ops, ip + 1, bits != 0) {
+                return Some(next);
+            }
+        }
+    } else if !op.result.is_unused() {
+        return Some(store_temporary(slots, ops, ip, dst, value));
+    }
     write_slot_fast(&mut slots[dst as usize], value);
-    true
+    Some(ip + 1)
 }
 
 #[inline(always)]
-fn slot_is_safe_overwrite(slot: &Zval) -> bool {
+pub(super) fn slot_is_safe_overwrite(slot: &Zval) -> bool {
     matches!(
         slot,
         Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
     )
+}
+
+/// Shared arrays retain their elements. A shared object already in the GC
+/// buffer cannot enqueue a destructor or trigger a new root collection.
+#[inline(always)]
+pub(super) fn can_release_slot(slot: &Zval) -> bool {
+    match slot {
+        Zval::Arr(a) => ArrayHandle::strong_count(a) > 1,
+        Zval::Obj(o) => o.gc_idx.get() != 0 && o.refcount() > 1,
+        _ => slot_is_safe_overwrite(slot),
+    }
+}
+
+/// The caller has checked the incoming value and the property site. A
+/// reference can still carry type constraints from other declarations.
+/// Releasing a reference handle after a scalar write cannot add a GC root.
+#[inline(never)]
+fn overwrite_property_reference(
+    reference: &crate::zval::ZRef,
+    source: Operand,
+    locals: &[Zval],
+    literals: &[Zval],
+    temps: &mut [Zval],
+) -> bool {
+    if reference.has_sources() {
+        return false;
+    }
+    let mut current = reference.borrow_mut();
+    if !can_release_slot(&current) {
+        return false;
+    }
+    let value = match source {
+        Operand::Cv(i) => &locals[i as usize],
+        Operand::Const(i) => &literals[i as usize],
+        Operand::Tmp(_) => &temps[0],
+        _ => return false,
+    };
+    if reference.0.gc_idx.get() == 0 && !slot_is_safe_overwrite(value) {
+        return false;
+    }
+    let value = if matches!(source, Operand::Tmp(_)) {
+        std::mem::take(&mut temps[0])
+    } else {
+        value.clone()
+    };
+    write_slot_fast(&mut current, value);
+    true
+}
+
+#[inline(always)]
+fn can_return_inline(fi: usize, base: usize, flags: u32, safepoint: u8) -> bool {
+    fi > base
+        && flags & (fflags::MAIN | fflags::GENERATOR | fflags::NESTED | fflags::CTOR) == 0
+        && safepoint == 0
+}
+
+#[inline(always)]
+fn immediate_assignment(slots: &[Zval], next: &Op, tmp: u32) -> Option<u32> {
+    if next.code == Opcode::Assign
+        && next.op2 == Operand::Tmp(tmp)
+        && next.result.is_unused()
+        && let Operand::Cv(dst) = next.op1
+        && can_release_slot(&slots[dst as usize])
+    {
+        Some(dst)
+    } else {
+        None
+    }
+}
+
+/// The caller has validated the temporary and produced a non-reference value.
+/// An immediately consumed result can move straight to an ordinary local.
+#[inline(always)]
+fn store_temporary(slots: &mut [Zval], ops: &[Op], ip: usize, tmp: u32, value: Zval) -> usize {
+    if let Some(next) = ops.get(ip + 1)
+        && let Some(dst) = immediate_assignment(slots, next, tmp)
+    {
+        write_slot_fast(&mut slots[tmp as usize], Zval::Undef);
+        write_slot_fast(&mut slots[dst as usize], value);
+        ip + 2
+    } else {
+        write_slot_fast(&mut slots[tmp as usize], value);
+        ip + 1
+    }
 }
 
 #[inline(always)]
@@ -309,8 +919,8 @@ fn cached_static_property(
         fetch_class::PARENT => scope?.parent.as_deref()?,
         _ => frame.called_scope.as_deref()?,
     };
-    let (index, mask) = cache.get_write(op.jmp, class.id, scope_id)?;
-    cell(class, index, mask)
+    let (index, write) = cache.get_write(op.jmp, class.id, scope_id)?;
+    cell(class, index, write.mask)
 }
 
 impl Vm<'_> {
@@ -453,7 +1063,9 @@ impl Vm<'_> {
             crate::vm_profile::count(|c| &c.tmp_writes);
         }
         match o {
-            Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
+            Operand::Tmp(i) | Operand::Cv(i) => {
+                write_slot_fast(&mut self.frames[fi].slots[i as usize], v);
+            }
             _ => {}
         }
     }
@@ -724,41 +1336,64 @@ impl Vm<'_> {
                     }
                 }
             }
-            let ops = &oa.ops;
-            let literals = &oa.literals;
+            let ops: &[Op] = &oa.ops;
+            let literals: &[Zval] = &oa.literals;
             let depth = fi + 1;
             let mut ip = self.frames[fi].ip as usize;
             loop {
-                // Register-pinned inner loop: borrows `self.frames[fi]` ONCE so
-                // `slots: &mut [Zval]`, `scope_id`, `this_ref`, `num_args`,
-                // `func_params`, `func_ret_type` stay in CPU registers across
-                // consecutive pure opcodes without per-op `self.frames[fi]`
-                // indexing or `Option<Box<ArgumentValues>>` indirection.
+                let mut verified_source = None;
+                // Keep the frame and its slots borrowed across pure opcodes.
+                // Read signature and scope metadata only where it is used.
                 {
                     let state = &mut **self;
-                    // Leave the dispatch loop when the opcode tail must service events,
-                    // poll a timeout, or consider entering a native loop.
-                    macro_rules! can_take_backedge {
-                        () => {
-                            !jit_enabled
+                    // A reentrant helper always leaves this loop. Check stable
+                    // control state once, but poll for heap work, asynchronous
+                    // signals and the timer at each batched event boundary.
+                    let mut checked_control = false;
+                    macro_rules! can_batch_event_check {
+                        () => {{
+                            if !checked_control {
+                                checked_control = !jit_enabled
+                                    && state.exception.is_none()
+                                    && !state.exiting
+                                    && !state.bailout
+                                    && !state.abandoning
+                                    && state.delayed_oom.is_none();
+                            }
+                            checked_control
                                 && timeout_countdown > 1
                                 && state.safepoint.get() == 0
-                                && state.exception.is_none()
-                                && !state.exiting
-                                && !state.bailout
-                                && !state.abandoning
-                                && state.delayed_oom.is_none()
                                 && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-                        };
+                        }};
+                    }
+                    // Keep ip at the first unconsumed instruction until
+                    // the branch is known to be safe to consume.
+                    macro_rules! integer_branch {
+                        ($at:expr, $code:expr, $x:expr, $y:expr) => {{
+                            let at = $at;
+                            let branch = &ops[at + 1];
+                            let test = if $code == Opcode::IsSmaller {
+                                $x < $y
+                            } else {
+                                $x <= $y
+                            };
+                            if test == (branch.code == Opcode::JmpNz) {
+                                let target = branch.jmp as usize;
+                                if target <= at + 1 {
+                                    if !can_batch_event_check!() {
+                                        break;
+                                    }
+                                    timeout_countdown -= 1;
+                                }
+                                ip = target;
+                            } else {
+                                ip = at + 2;
+                            }
+                        }};
                     }
                     let frame = &mut state.frames[fi];
-                    let scope_id = frame.scope.as_ref().map(|s| s.id);
-                    let this_ref = frame.this.as_ref();
-                    let num_args = frame.num_args as usize;
-                    let func_params = &frame.func.params;
-                    let func_ret_type = frame.func.ret_type.as_ref();
                     let slots: &mut [Zval] = &mut frame.slots;
-                    loop {
+                    'pure: loop {
                         let op = &ops[ip];
                         match op.code {
                             Opcode::IsSmaller | Opcode::IsSmallerOrEqual
@@ -777,27 +1412,7 @@ impl Vm<'_> {
                                             | Zval::Null
                                     ) =>
                             {
-                                // No temporary ownership changes on this path.
-                                // Fall back before the comparison when the
-                                // branch must poll or enter compiled code.
-                                let branch = &ops[ip + 1];
-                                let test = if op.code == Opcode::IsSmaller {
-                                    x < y
-                                } else {
-                                    x <= y
-                                };
-                                if test == (branch.code == Opcode::JmpNz) {
-                                    let target = branch.jmp as usize;
-                                    if target <= ip + 1 {
-                                        if !can_take_backedge!() {
-                                            break;
-                                        }
-                                        timeout_countdown -= 1;
-                                    }
-                                    ip = target;
-                                } else {
-                                    ip += 2;
-                                }
+                                integer_branch!(ip, op.code, x, y);
                                 continue;
                             }
                             Opcode::Add
@@ -809,15 +1424,15 @@ impl Vm<'_> {
                             | Opcode::AssignOp
                             | Opcode::IsSmaller
                             | Opcode::IsSmallerOrEqual
-                                if try_numeric(slots, literals, op) =>
+                                if let Some(next) = try_numeric(slots, literals, ops, ip) =>
                             {
-                                ip += 1;
+                                ip = next;
                                 continue;
                             }
                             Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec
                                 if op.result.is_unused()
                                     && let Operand::Cv(i) = op.op1
-                                    && let Zval::Long(n) = slots[i as usize] =>
+                                    && let Zval::Long(n) = &mut slots[i as usize] =>
                             {
                                 let step = if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
                                     1
@@ -827,8 +1442,32 @@ impl Vm<'_> {
                                 let Some(next) = n.checked_add(step) else {
                                     break;
                                 };
-                                slots[i as usize] = Zval::Long(next);
+                                *n = next;
                                 ip += 1;
+                                // An unused increment often feeds a loop condition.
+                                // Commit it once and resume at the comparison if
+                                // a guard fails or a backedge needs service.
+                                if let Some(cmp) = ops.get(ip)
+                                    && cmp.ext == crate::opcode::FUSE_NEXT_BRANCH
+                                    && matches!(
+                                        cmp.code,
+                                        Opcode::IsSmaller | Opcode::IsSmallerOrEqual
+                                    )
+                                    && cmp.op1 == op.op1
+                                    && let Some(limit) =
+                                        local_or_literal_int(slots, literals, cmp.op2)
+                                    && let Operand::Tmp(dst) = cmp.result
+                                    && matches!(
+                                        slots[dst as usize],
+                                        Zval::Undef
+                                            | Zval::Bool(_)
+                                            | Zval::Long(_)
+                                            | Zval::Double(_)
+                                            | Zval::Null
+                                    )
+                                {
+                                    integer_branch!(ip, cmp.code, next, limit);
+                                }
                                 continue;
                             }
                             Opcode::Case | Opcode::CaseStrict if timeout_countdown > 1 => {
@@ -844,10 +1483,37 @@ impl Vm<'_> {
                                 ip += 1;
                                 continue;
                             }
+                            Opcode::FeResetR
+                                if let Some(next) = start_array_iteration(
+                                    slots,
+                                    literals,
+                                    op,
+                                    ip,
+                                    &mut frame.cold,
+                                    || state.cold_frame_pool.pop(),
+                                ) =>
+                            {
+                                ip = next;
+                                continue;
+                            }
+                            Opcode::FeFree
+                                if let Operand::Tmp(iter) = op.op1
+                                    && slot_is_safe_overwrite(&slots[iter as usize])
+                                    && let Some(cold) = frame.cold.as_deref_mut()
+                                    && let Some((id, super::iter::FeIter::Arr { arr, .. })) =
+                                        cold.iters.last()
+                                    && *id == iter
+                                    && ArrayHandle::strong_count(arr) > 1 =>
+                            {
+                                cold.iters.pop();
+                                write_slot_fast(&mut slots[iter as usize], Zval::Undef);
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::FeFetchR
                                 if let (Operand::Tmp(iter), Operand::Cv(dst)) =
                                     (op.op1, op.op2)
-                                    && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && can_release_slot(&slots[dst as usize])
                                     && (op.result.is_unused()
                                         || matches!(op.result, Operand::Tmp(key) if slot_is_safe_overwrite(&slots[key as usize])))
                                     && let Some(cold) = frame.cold.as_deref_mut()
@@ -865,10 +1531,10 @@ impl Vm<'_> {
                                 };
                                 *pos = next;
                                 write_slot_fast(&mut slots[dst as usize], value.unref());
-                                if let Operand::Tmp(i) = op.result {
-                                    write_slot_fast(&mut slots[i as usize], key);
-                                }
-                                ip += 1;
+                                ip = match op.result {
+                                    Operand::Tmp(i) => store_temporary(slots, ops, ip, i, key),
+                                    _ => ip + 1,
+                                };
                                 continue;
                             }
                             Opcode::Strlen | Opcode::Count
@@ -894,64 +1560,172 @@ impl Vm<'_> {
                                 ip += 1;
                                 continue;
                             }
+                            Opcode::SendVal | Opcode::SendVarEx
+                                if op.op2.is_unused()
+                                    && state.exception.is_none()
+                                    && let Some(call) = frame.calls.last_mut()
+                                    && call.try_send_positional(
+                                        &mut state.slot_pool,
+                                        slots,
+                                        literals,
+                                        op,
+                                    ) =>
+                            {
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::Recv | Opcode::RecvInit => {
-                                if let Operand::Const(li) = op.op1
-                                    && let Zval::Long(argno) = literals[li as usize]
-                                {
-                                    let i = argno as usize - 1;
-                                    if i < num_args {
-                                        let val = &slots[i];
-                                        if !val.is_undef() {
-                                            let ok = match func_params
-                                                .get(i)
-                                                .and_then(|p| p.ty.as_ref())
-                                            {
-                                                None => true,
-                                                Some(ty) => {
-                                                    super::calls::accepts_plain_value_cached(
-                                                        ty,
-                                                        val,
-                                                        oa.param_ce_cache.get(i),
-                                                    )
-                                                }
-                                            };
-                                            if ok {
-                                                ip += 1;
-                                                continue;
-                                            }
+                                // Consecutive receives only inspect their own
+                                // parameter. Stop at the exact instruction that
+                                // needs coercion, a diagnostic or a deferred default.
+                                let mut recv = op;
+                                loop {
+                                    let Operand::Cv(param) = recv.result else {
+                                        break 'pure;
+                                    };
+                                    let i = param as usize;
+                                    let val = &slots[i];
+                                    if i < frame.num_args as usize && !val.is_undef() {
+                                        if let Some(ty) =
+                                            frame.func.params.get(i).and_then(|p| p.ty.as_ref())
+                                            && !super::calls::accepts_plain_value_cached(
+                                                ty,
+                                                val,
+                                                oa.param_ce_cache.get(i),
+                                            )
+                                        {
+                                            break 'pure;
                                         }
+                                    } else if recv.code == Opcode::RecvInit && val.is_undef() {
+                                        let default = if let Operand::Const(default) = recv.op2 {
+                                            // Literal defaults were checked at compile time.
+                                            literals[default as usize].clone()
+                                        } else if recv.jmp != 0
+                                            && let Some(value) = Self::cached_parameter_default(
+                                                &oa,
+                                                frame.scope.as_deref(),
+                                                recv,
+                                            )
+                                            && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
+                                                super::calls::accepts_plain_value_cached(
+                                                    ty, &value, None,
+                                                )
+                                            })
+                                        {
+                                            value
+                                        } else {
+                                            break 'pure;
+                                        };
+                                        write_slot_fast(&mut slots[i], default);
+                                    } else {
+                                        break 'pure;
+                                    }
+                                    ip += 1;
+                                    recv = &ops[ip];
+                                    if !matches!(recv.code, Opcode::Recv | Opcode::RecvInit) {
+                                        continue 'pure;
                                     }
                                 }
                             }
-                            Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
-                                let recv = match op.op1 {
-                                    Operand::Unused => this_ref,
-                                    Operand::Cv(i) => match &slots[i as usize] {
-                                        Zval::Obj(o) => Some(o),
-                                        _ => None,
-                                    },
-                                    Operand::Tmp(i) => match &slots[i as usize] {
-                                        Zval::Obj(o)
-                                            if o.ce().magic.dtor.is_none()
-                                                && o.flags()
-                                                    & crate::object::oflags::NATIVE_DTOR
-                                                    == 0 =>
-                                        {
-                                            Some(o)
-                                        }
-                                        _ => None,
-                                    },
-                                    _ => None,
+                            Opcode::AssignDim
+                                if op.result.is_unused()
+                                    && let Operand::Cv(target) = op.op1
+                                    && overwrite_dimension(
+                                        slots,
+                                        literals,
+                                        target,
+                                        op.op2,
+                                        ops[ip + 1].op1,
+                                    ) =>
+                            {
+                                ip += 2;
+                                continue;
+                            }
+                            Opcode::PreIncObj
+                            | Opcode::PostIncObj
+                            | Opcode::PreDecObj
+                            | Opcode::PostDecObj
+                            | Opcode::AssignObjOp
+                                if op.jmp != 0
+                                    && state.exception.is_none()
+                                    && let Some(next) = try_integer_property_update(
+                                        &oa,
+                                        frame.scope.as_ref().map(|s| s.id),
+                                        frame.this.as_ref(),
+                                        slots,
+                                        ip,
+                                    ) =>
+                            {
+                                ip = next;
+                                continue;
+                            }
+                            Opcode::AssignObj if op.jmp != 0 => {
+                                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                                let this_ref = frame.this.as_ref();
+                                // The receiver can only be $this or a local. Split
+                                // off OP_DATA so a temporary can move after all
+                                // checks pass, without touching it on a miss.
+                                let data = ops[ip + 1].op1;
+                                let split = match data {
+                                    Operand::Tmp(i) => i as usize,
+                                    _ => slots.len(),
                                 };
-                                if let Some(o) = recv
-                                    && o.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0
-                                    && let Operand::Tmp(dst) = op.result
-                                    && let Some(slot) =
-                                        oa.property_cache.get(op.ext, o.ce().id, scope_id)
+                                let (locals, temps) = slots.split_at_mut(split);
+                                let rhs = match data {
+                                    Operand::Cv(i) => &locals[i as usize],
+                                    Operand::Const(i) => &literals[i as usize],
+                                    Operand::Tmp(_) => &temps[0],
+                                    _ => break,
+                                };
+                                if !matches!(rhs, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+                                    && let Some((object, slot, accepted)) =
+                                        super::objects::cached_write_target(
+                                            &oa, scope_id, this_ref, locals, op,
+                                        )
+                                    && accepted.accepts(rhs)
                                 {
-                                    // Superinstruction fusion: borrow `o.props[slot]` in place
-                                    // without cloning ZArray / ZStr / Zval into `Tmp(dst)`!
-                                    if !matches!(op.op1, Operand::Tmp(_))
+                                    let mut props = object.props.borrow_mut();
+                                    if can_release_slot(&props[slot]) {
+                                        let value = if matches!(data, Operand::Tmp(_)) {
+                                            std::mem::take(&mut temps[0])
+                                        } else {
+                                            rhs.clone()
+                                        };
+                                        write_slot_fast(&mut props[slot], value);
+                                        ip += 2;
+                                        continue;
+                                    }
+                                    if let Zval::Ref(r) = &props[slot]
+                                        && overwrite_property_reference(
+                                            r, data, locals, literals, temps,
+                                        )
+                                    {
+                                        ip += 2;
+                                        continue;
+                                    }
+                                } else if super::objects::overwrite_dynamic_property(
+                                    this_ref, locals, op, literals, data, temps,
+                                )
+                                .is_some()
+                                {
+                                    ip += 2;
+                                    continue;
+                                }
+                            }
+                            Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
+                                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                                // Only $this and CV receivers have literal property sites.
+                                if let Some(o) = super::objects::property_receiver(
+                                    frame.this.as_ref(),
+                                    slots,
+                                    op.op1,
+                                ) && o.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS
+                                    == 0
+                                    && let Operand::Tmp(dst) = op.result
+                                {
+                                    let slot = oa.property_cache.get(op.ext, o.ce().id, scope_id);
+                                    // A declared slot can feed the next instruction directly.
+                                    if let Some(slot) = slot
                                         && let Some(next) = ops.get(ip + 1)
                                     {
                                         // 1) `$this->arr[$key]` / `isset($this->arr[$key])` (+ FUSE_NEXT_BRANCH!)
@@ -1036,6 +1810,32 @@ impl Vm<'_> {
                                                     }
                                                 }
                                             }
+                                        } else if matches!(
+                                            next.code,
+                                            Opcode::Strlen | Opcode::Count
+                                        ) && next.op1 == op.result
+                                            && let Operand::Tmp(result) = next.result
+                                            && matches!(
+                                                slots[dst as usize],
+                                                Zval::Undef | Zval::Long(_)
+                                            )
+                                            && slot_is_safe_overwrite(&slots[result as usize])
+                                        {
+                                            let size = match (next.code, &o.props.borrow()[slot]) {
+                                                (Opcode::Strlen, Zval::Str(s)) => Some(s.len()),
+                                                (Opcode::Count, Zval::Arr(a)) => Some(a.len()),
+                                                _ => None,
+                                            };
+                                            if let Some(size) = size {
+                                                ip = store_temporary(
+                                                    slots,
+                                                    ops,
+                                                    ip + 1,
+                                                    result,
+                                                    Zval::Long(size as i64),
+                                                );
+                                                continue;
+                                            }
                                         } else if matches!(next.code, Opcode::JmpZ | Opcode::JmpNz)
                                             && next.op1 == op.result
                                         {
@@ -1072,6 +1872,44 @@ impl Vm<'_> {
                                             }
                                         } else if matches!(
                                             next.code,
+                                            Opcode::IsSmaller | Opcode::IsSmallerOrEqual
+                                        ) && let Some((x, y, result, consumed)) = {
+                                            let props = o.props.borrow();
+                                            integer_property_operands(
+                                                &props[slot],
+                                                slots,
+                                                literals,
+                                                next,
+                                                dst,
+                                            )
+                                        } {
+                                            if next.ext == crate::opcode::FUSE_NEXT_BRANCH {
+                                                integer_branch!(ip + 1, next.code, x, y);
+                                            } else {
+                                                let test = if next.code == Opcode::IsSmaller {
+                                                    x < y
+                                                } else {
+                                                    x <= y
+                                                };
+                                                ip = store_temporary(
+                                                    slots,
+                                                    ops,
+                                                    ip + 1,
+                                                    result,
+                                                    Zval::Bool(test),
+                                                );
+                                            }
+                                            // A backedge may have left the comparison
+                                            // pending. Retire the other input only on success.
+                                            if let Some(i) = consumed {
+                                                write_slot_fast(
+                                                    &mut slots[i as usize],
+                                                    Zval::Undef,
+                                                );
+                                            }
+                                            continue;
+                                        } else if matches!(
+                                            next.code,
                                             Opcode::IsIdentical | Opcode::IsNotIdentical
                                         ) && next.ext == crate::opcode::FUSE_NEXT_BRANCH
                                             && ((next.op1 == op.result
@@ -1098,64 +1936,41 @@ impl Vm<'_> {
                                                 },
                                                 _ => None,
                                             };
-                                            if let Some(b) = other_ref {
-                                                let same = {
-                                                    let props = o.props.borrow();
-                                                    match (&props[slot], b) {
-                                                        (Zval::Null, Zval::Null) => Some(true),
-                                                        (Zval::Null, _) | (_, Zval::Null) => {
-                                                            Some(false)
-                                                        }
-                                                        (Zval::Bool(x), Zval::Bool(y)) => {
-                                                            Some(x == y)
-                                                        }
-                                                        (Zval::Bool(_), _) | (_, Zval::Bool(_)) => {
-                                                            Some(false)
-                                                        }
-                                                        (Zval::Long(x), Zval::Long(y)) => {
-                                                            Some(x == y)
-                                                        }
-                                                        (Zval::Str(x), Zval::Str(y)) => {
-                                                            Some(x == y)
-                                                        }
-                                                        (Zval::Long(_), Zval::Str(_))
-                                                        | (Zval::Str(_), Zval::Long(_)) => {
-                                                            Some(false)
-                                                        }
-                                                        _ => None,
-                                                    }
-                                                };
-                                                if let Some(same) = same {
-                                                    let res =
-                                                        same == (next.code == Opcode::IsIdentical);
-                                                    let branch = &ops[ip + 2];
-                                                    let taken =
-                                                        res == (branch.code == Opcode::JmpNz);
-                                                    if !taken {
-                                                        ip += 3;
-                                                        continue;
-                                                    }
-                                                    let target = branch.jmp as usize;
-                                                    if target > ip + 2 {
-                                                        ip = target;
-                                                        continue;
-                                                    }
+                                            if let Some(b) = other_ref
+                                                && let Some(same) =
+                                                    super::objects::strict_property_identity(
+                                                        o, slot, b,
+                                                    )
+                                            {
+                                                let res =
+                                                    same == (next.code == Opcode::IsIdentical);
+                                                let branch = &ops[ip + 2];
+                                                let taken = res == (branch.code == Opcode::JmpNz);
+                                                if !taken {
+                                                    ip += 3;
+                                                    continue;
+                                                }
+                                                let target = branch.jmp as usize;
+                                                if target > ip + 2 {
+                                                    ip = target;
+                                                    continue;
                                                 }
                                             }
                                         }
                                     }
-                                    if slot_is_safe_overwrite(&slots[dst as usize])
-                                        && let Some(val) = super::objects::defined_property(o, slot)
-                                        && !val.is_ref()
-                                    {
-                                        if let Operand::Tmp(i) = op.op1
-                                            && i != dst
+                                    if slot_is_safe_overwrite(&slots[dst as usize]) {
+                                        let value = match slot {
+                                            Some(i) => super::objects::defined_property(o, i),
+                                            None => super::objects::read_dynamic_property(
+                                                o, op, literals,
+                                            ),
+                                        };
+                                        if let Some(val) = value
+                                            && !val.is_ref()
                                         {
-                                            slots[i as usize] = Zval::Undef;
+                                            ip = store_temporary(slots, ops, ip, dst, val);
+                                            continue;
                                         }
-                                        write_slot_fast(&mut slots[dst as usize], val);
-                                        ip += 1;
-                                        continue;
                                     }
                                 }
                             }
@@ -1171,10 +1986,113 @@ impl Vm<'_> {
                                     continue;
                                 }
                             }
+                            Opcode::InitArray | Opcode::AddArrayElement
+                                if op.ext == 0 && try_array_element(slots, literals, op) =>
+                            {
+                                if state.safepoint.get() != 0
+                                    || crate::builtins::pcntl::interrupt_requested()
+                                {
+                                    frame.ip = ip as u32 + 1;
+                                    self.service_opcode_events(depth, &oa, ip, &mut None);
+                                    return;
+                                }
+                                ip += 1;
+                                continue;
+                            }
+                            Opcode::FetchClassConstant if op.jmp != 0 => {
+                                if let Operand::Tmp(dst) = op.result
+                                    && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && let Some(value) = Self::cached_class_constant(
+                                        &oa,
+                                        frame.scope.as_deref(),
+                                        frame.called_scope.as_deref(),
+                                        op,
+                                    )
+                                {
+                                    write_slot_fast(&mut slots[dst as usize], value);
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                            Opcode::FetchThis
+                                if let Some(object) = frame.this.as_ref()
+                                    && let Operand::Tmp(dst) = op.result
+                                    && slot_is_safe_overwrite(&slots[dst as usize]) =>
+                            {
+                                write_slot_fast(
+                                    &mut slots[dst as usize],
+                                    Zval::Obj(object.clone()),
+                                );
+                                ip += 1;
+                                continue;
+                            }
+                            Opcode::InitFcallByName
+                            | Opcode::InitNsFcallByName
+                            | Opcode::InitDynamicCall
+                                if op.jmp == 0
+                                    && state.exception.is_none()
+                                    && state.safepoint.get() == 0
+                                    && !crate::builtins::pcntl::interrupt_requested() =>
+                            {
+                                let dynamic = op.code == Opcode::InitDynamicCall;
+                                let func = match (dynamic, op.op2) {
+                                    (false, Operand::Const(_)) => oa.cached_function(ip),
+                                    (true, Operand::Cv(i)) => match &slots[i as usize] {
+                                        Zval::Str(name) => oa.cached_dynamic_function(ip, name),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(func) = func {
+                                    if !dynamic && op.ext != 0 && func.fast_builtin().is_some() {
+                                        break;
+                                    }
+                                    let grow = frame.calls.len() == frame.calls.capacity();
+                                    if grow {
+                                        if timeout_countdown <= 1 || state.delayed_oom.is_some() {
+                                            break;
+                                        }
+                                        frame.ip = ip as u32 + 1;
+                                        timeout_countdown -= 1;
+                                    }
+                                    let mut call = super::Call::new(func);
+                                    call.dynamic = dynamic;
+                                    frame.calls.push(call);
+                                    // The first pending call can allocate a buffer.
+                                    // Resume after INIT even if an interrupt fired.
+                                    if grow
+                                        && (state.safepoint.get() != 0
+                                            || crate::builtins::pcntl::interrupt_requested())
+                                    {
+                                        self.service_opcode_events(depth, &oa, ip, &mut None);
+                                        return;
+                                    }
+                                    ip += 1;
+                                    continue;
+                                }
+                            }
+                            Opcode::UnsetCv
+                                if frame.flags & fflags::SHARED_SYMBOLS == 0
+                                    && let Operand::Cv(i) = op.op1
+                                    && can_release_slot(&slots[i as usize])
+                                    && can_batch_event_check!() =>
+                            {
+                                // A shared array or rooted object retains a live owner.
+                                write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                timeout_countdown -= 1;
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::Free => {
                                 if let Operand::Tmp(t) = op.op1
-                                    && slot_is_safe_overwrite(&slots[t as usize])
+                                    && can_release_slot(&slots[t as usize])
                                 {
+                                    if !slot_is_safe_overwrite(&slots[t as usize]) {
+                                        if !can_batch_event_check!() {
+                                            break;
+                                        }
+                                        timeout_countdown -= 1;
+                                    }
                                     write_slot_fast(&mut slots[t as usize], Zval::Undef);
                                     ip += 1;
                                     continue;
@@ -1299,8 +2217,7 @@ impl Vm<'_> {
                             }
                             Opcode::Assign => {
                                 if let Operand::Cv(dst) = op.op1
-                                    && (slot_is_safe_overwrite(&slots[dst as usize])
-                                        || matches!(&slots[dst as usize], Zval::Arr(a) if ArrayHandle::strong_count(a) > 1))
+                                    && can_release_slot(&slots[dst as usize])
                                 {
                                     let res_safe = match op.result {
                                         Operand::Unused => true,
@@ -1339,7 +2256,7 @@ impl Vm<'_> {
                             Opcode::Jmp => {
                                 let target = op.jmp as usize;
                                 if target <= ip {
-                                    if !can_take_backedge!() {
+                                    if !can_batch_event_check!() {
                                         break;
                                     }
                                     timeout_countdown -= 1;
@@ -1347,54 +2264,27 @@ impl Vm<'_> {
                                 ip = target;
                                 continue;
                             }
-                            Opcode::JmpZ | Opcode::JmpNz => {
-                                let nz = op.code == Opcode::JmpNz;
-                                let mut clear_tmp_str = None;
-                                let taken = match op.op1 {
-                                    Operand::Tmp(i) => match &slots[i as usize] {
-                                        Zval::Bool(b) => Some(*b == nz),
-                                        Zval::Long(l) => Some((*l != 0) == nz),
-                                        Zval::Null => Some(!nz),
-                                        Zval::Str(s) => {
-                                            clear_tmp_str = Some(i as usize);
-                                            Some((!s.is_empty() && s.as_bytes() != b"0") == nz)
-                                        }
-                                        _ => None,
-                                    },
-                                    Operand::Cv(i) => match &slots[i as usize] {
-                                        Zval::Bool(b) => Some(*b == nz),
-                                        Zval::Null => Some(!nz),
-                                        Zval::Long(l) => Some((*l != 0) == nz),
-                                        Zval::Str(s) => {
-                                            Some((!s.is_empty() && s.as_bytes() != b"0") == nz)
-                                        }
-                                        Zval::Arr(a) => Some((!a.is_empty()) == nz),
-                                        Zval::Obj(o) if !o.ce().has_internal_handlers => Some(nz),
-                                        _ => None,
-                                    },
-                                    _ => None,
+                            Opcode::JmpZ | Opcode::JmpNz
+                                if let Some(test) = plain_truth(slots, literals, op.op1) =>
+                            {
+                                let target = if test == (op.code == Opcode::JmpNz) {
+                                    op.jmp as usize
+                                } else {
+                                    ip + 1
                                 };
-                                if let Some(t) = taken {
-                                    if !t {
-                                        if let Some(idx) = clear_tmp_str {
-                                            slots[idx] = Zval::Undef;
-                                        }
-                                        ip += 1;
-                                        continue;
+                                if target <= ip {
+                                    if !can_batch_event_check!() {
+                                        break;
                                     }
-                                    let target = op.jmp as usize;
-                                    if target <= ip {
-                                        if !can_take_backedge!() {
-                                            break;
-                                        }
-                                        timeout_countdown -= 1;
-                                    }
-                                    if let Some(idx) = clear_tmp_str {
-                                        slots[idx] = Zval::Undef;
-                                    }
-                                    ip = target;
-                                    continue;
+                                    timeout_countdown -= 1;
                                 }
+                                if let Operand::Tmp(i) = op.op1
+                                    && matches!(slots[i as usize], Zval::Str(_))
+                                {
+                                    slots[i as usize] = Zval::Undef;
+                                }
+                                ip = target;
+                                continue;
                             }
                             Opcode::IsIdentical | Opcode::IsNotIdentical => {
                                 if let Operand::Tmp(dst) = op.result
@@ -1422,18 +2312,22 @@ impl Vm<'_> {
                                     if let (Some(a), Some(b)) = (borrow(op.op1), borrow(op.op2)) {
                                         let same = match (a, b) {
                                             (Zval::Null, Zval::Null) => Some(true),
-                                            (Zval::Null, _) | (_, Zval::Null) => Some(false),
                                             (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
-                                            (Zval::Bool(_), _) | (_, Zval::Bool(_)) => Some(false),
                                             (Zval::Long(x), Zval::Long(y)) => Some(x == y),
+                                            (Zval::Double(x), Zval::Double(y)) => Some(x == y),
                                             (Zval::Str(x), Zval::Str(y)) => Some(x == y),
-                                            (Zval::Long(_), Zval::Str(_))
-                                            | (Zval::Str(_), Zval::Long(_)) => Some(false),
                                             (Zval::Obj(x), Zval::Obj(y)) => {
-                                                Some(x.handle() == y.handle())
+                                                Some(crate::object::ZObj::ptr_eq(x, y))
                                             }
-                                            (Zval::Obj(_), _) | (_, Zval::Obj(_)) => Some(false),
-                                            _ => None,
+                                            (Zval::Resource(x), Zval::Resource(y)) => {
+                                                Some(Rc::ptr_eq(x, y))
+                                            }
+                                            (Zval::Arr(x), Zval::Arr(y)) => {
+                                                ArrayHandle::ptr_eq(x, y).then_some(true)
+                                            }
+                                            (Zval::Undef | Zval::Ref(_), _)
+                                            | (_, Zval::Undef | Zval::Ref(_)) => None,
+                                            _ => Some(false),
                                         };
                                         if let Some(same) = same {
                                             let res = same == (op.code == Opcode::IsIdentical);
@@ -1540,65 +2434,12 @@ impl Vm<'_> {
                                     }
                                 }
                             }
-                            Opcode::BoolNot => {
-                                if let Operand::Tmp(dst) = op.result
-                                    && (op.ext == crate::opcode::FUSE_NEXT_BRANCH
-                                        || slot_is_safe_overwrite(&slots[dst as usize]))
-                                {
-                                    let truthy = match op.op1 {
-                                        Operand::Tmp(i) => match &slots[i as usize] {
-                                            Zval::Bool(b) => Some(*b),
-                                            Zval::Long(l) => Some(*l != 0),
-                                            Zval::Null => Some(false),
-                                            Zval::Str(s) => {
-                                                Some(!s.is_empty() && s.as_bytes() != b"0")
-                                            }
-                                            _ => None,
-                                        },
-                                        Operand::Cv(i) => match &slots[i as usize] {
-                                            Zval::Bool(b) => Some(*b),
-                                            Zval::Null => Some(false),
-                                            Zval::Long(l) => Some(*l != 0),
-                                            Zval::Str(s) => {
-                                                Some(!s.is_empty() && s.as_bytes() != b"0")
-                                            }
-                                            Zval::Arr(a) => Some(!a.is_empty()),
-                                            Zval::Obj(o) if !o.ce().has_internal_handlers => {
-                                                Some(true)
-                                            }
-                                            _ => None,
-                                        },
-                                        _ => None,
-                                    };
-                                    if let Some(t) = truthy {
-                                        if let Operand::Tmp(i) = op.op1
-                                            && i != dst
-                                        {
-                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
-                                        }
-                                        let res = !t;
-                                        if op.ext == crate::opcode::FUSE_NEXT_BRANCH {
-                                            let branch = &ops[ip + 1];
-                                            let taken = res == (branch.code == Opcode::JmpNz);
-                                            if !taken {
-                                                ip += 2;
-                                                continue;
-                                            }
-                                            let target = branch.jmp as usize;
-                                            if target > ip + 1 {
-                                                ip = target;
-                                                continue;
-                                            }
-                                        } else {
-                                            write_slot_fast(
-                                                &mut slots[dst as usize],
-                                                Zval::Bool(res),
-                                            );
-                                            ip += 1;
-                                            continue;
-                                        }
-                                    }
-                                }
+                            Opcode::Bool | Opcode::BoolNot | Opcode::JmpZEx | Opcode::JmpNzEx
+                                if let Some(test) = plain_truth(slots, literals, op.op1)
+                                    && let Some(next) = store_truth(slots, ops, ip, test) =>
+                            {
+                                ip = next;
+                                continue;
                             }
                             Opcode::VerifyReturnType => {
                                 if let Operand::Tmp(dst) = op.result
@@ -1615,7 +2456,7 @@ impl Vm<'_> {
                                         _ => None,
                                     };
                                     if let Some(vref) = val_ref {
-                                        let ok = match func_ret_type {
+                                        let ok = match frame.func.ret_type.as_ref() {
                                             None => true,
                                             Some(t) => super::calls::accepts_plain_value_cached(
                                                 t,
@@ -1624,6 +2465,24 @@ impl Vm<'_> {
                                             ),
                                         };
                                         if ok {
+                                            // A plain return can consume the checked
+                                            // source itself. Keep the temporary when
+                                            // cleanup or a finally block intervenes.
+                                            if let Some(ret) = ops.get(ip + 1)
+                                                && ret.code == Opcode::Return
+                                                && ret.op1 == op.result
+                                                && slots[dst as usize].is_undef()
+                                                && can_return_inline(
+                                                    fi,
+                                                    base,
+                                                    frame.flags,
+                                                    state.safepoint.get(),
+                                                )
+                                            {
+                                                verified_source = Some(op.op1);
+                                                ip += 1;
+                                                break 'pure;
+                                            }
                                             let v = match op.op1 {
                                                 Operand::Cv(i) => slots[i as usize].clone(),
                                                 Operand::Tmp(i) => std::mem::replace(
@@ -1638,6 +2497,26 @@ impl Vm<'_> {
                                             continue;
                                         }
                                     }
+                                }
+                            }
+                            Opcode::FetchListR
+                                if op.ext == 0
+                                    && let Operand::Tmp(dst) = op.result
+                                    && let Operand::Const(key) = op.op2
+                                    && slot_is_safe_overwrite(&slots[dst as usize]) =>
+                            {
+                                // Each destructuring read retains the source for later keys.
+                                let source = match op.op1 {
+                                    Operand::Tmp(i) | Operand::Cv(i) => &slots[i as usize],
+                                    Operand::Const(i) => &literals[i as usize],
+                                    _ => break,
+                                };
+                                if let Zval::Arr(array) = source
+                                    && let Some(Some(value)) =
+                                        query_plain_dimension_get(array, &literals[key as usize])
+                                {
+                                    ip = store_temporary(slots, ops, ip, dst, value);
+                                    continue;
                                 }
                             }
                             Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::IssetIsEmptyDimObj
@@ -1664,8 +2543,12 @@ impl Vm<'_> {
                                             continue;
                                         }
                                     }
-                                    write_slot_fast(&mut slots[dst as usize], val);
-                                    ip += 1;
+                                    if !fuse_branch && !matches!(val, Zval::Ref(_) | Zval::Undef) {
+                                        ip = store_temporary(slots, ops, ip, dst, val);
+                                    } else {
+                                        write_slot_fast(&mut slots[dst as usize], val);
+                                        ip += 1;
+                                    }
                                     continue;
                                 }
                             }
@@ -1698,7 +2581,7 @@ impl Vm<'_> {
                                             Zval::Bool(true) => Some(Zval::Str(ZStr::from("1"))),
                                             Zval::Bool(false) => Some(Zval::Str(ZStr::empty())),
                                             Zval::Long(n) => {
-                                                Some(Zval::Str(ZStr::from(n.to_string())))
+                                                Some(Zval::Str(ZStr::from_integer(*n)))
                                             }
                                             _ => None,
                                         },
@@ -1759,53 +2642,44 @@ impl Vm<'_> {
                                     }
                                 }
                             }
+                            Opcode::RopeInit | Opcode::RopeAdd if try_rope(slots, literals, op) => {
+                                if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+                                    frame.ip = ip as u32 + 1;
+                                    self.service_opcode_events(depth, &oa, ip, &mut None);
+                                    return;
+                                }
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::Concat => {
-                                let lhs = match op.op1 {
-                                    Operand::Const(i) => match &literals[i as usize] {
-                                        Zval::Str(s) => Some(s.as_bytes()),
-                                        _ => None,
-                                    },
-                                    Operand::Cv(i) => match &slots[i as usize] {
-                                        Zval::Str(s) => Some(s.as_bytes()),
-                                        _ => None,
-                                    },
-                                    Operand::Tmp(i) => match &slots[i as usize] {
-                                        Zval::Str(s) => Some(s.as_bytes()),
-                                        _ => None,
-                                    },
+                                let read = |operand| match operand {
+                                    Operand::Const(i) => Some(&literals[i as usize]),
+                                    Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
                                     _ => None,
                                 };
-                                let rhs = match op.op2 {
-                                    Operand::Const(i) => match &literals[i as usize] {
-                                        Zval::Str(s) => Some(s.as_bytes()),
-                                        _ => None,
-                                    },
-                                    Operand::Cv(i) => match &slots[i as usize] {
-                                        Zval::Str(s) => Some(s.as_bytes()),
-                                        _ => None,
-                                    },
-                                    Operand::Tmp(i) => match &slots[i as usize] {
-                                        Zval::Str(s) => Some(s.as_bytes()),
-                                        _ => None,
-                                    },
-                                    _ => None,
-                                };
-                                if let (Some(a), Some(b)) = (lhs, rhs)
-                                    && let Operand::Tmp(dst) = op.result
+                                if let Operand::Tmp(dst) = op.result
                                     && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && let (Some(a), Some(b)) = (read(op.op1), read(op.op2))
+                                    && let Some(result) = super::ops::plain_concat(a, b)
                                 {
-                                    let mut out = Vec::with_capacity(a.len() + b.len());
-                                    out.extend_from_slice(a);
-                                    out.extend_from_slice(b);
-                                    let res = Zval::Str(ZStr::new(out));
-                                    if let Operand::Tmp(ti) = op.op1 {
-                                        slots[ti as usize] = Zval::Undef;
+                                    for operand in [op.op1, op.op2] {
+                                        if let Operand::Tmp(i) = operand {
+                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                        }
                                     }
-                                    if let Operand::Tmp(ti) = op.op2 {
-                                        slots[ti as usize] = Zval::Undef;
+                                    // Preserve the allocating opcode's location. The
+                                    // ordinary loop reports the queued OOM at the next
+                                    // call or taken jump, including forward jumps.
+                                    if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+                                        write_slot_fast(
+                                            &mut slots[dst as usize],
+                                            Zval::Str(result),
+                                        );
+                                        frame.ip = ip as u32 + 1;
+                                        self.service_opcode_events(depth, &oa, ip, &mut None);
+                                        return;
                                     }
-                                    write_slot_fast(&mut slots[dst as usize], res);
-                                    ip += 1;
+                                    ip = store_temporary(slots, ops, ip, dst, Zval::Str(result));
                                     continue;
                                 }
                             }
@@ -1871,6 +2745,16 @@ impl Vm<'_> {
                     }
                 }
                 let op = &ops[ip];
+                let mut cursor = DispatchCursor {
+                    ops,
+                    op,
+                    ip,
+                    timeout_countdown,
+                    can_fuse: true,
+                    fast_pure: false,
+                    direct_fuse_tried: true,
+                };
+                let mut direct_call = false;
                 match op.code {
                     Opcode::InstanceOf
                         if let Operand::Const(ci) = op.op2
@@ -1945,30 +2829,6 @@ impl Vm<'_> {
                             let mut slot = cell.borrow_mut();
                             if slot_is_safe_overwrite(&slot) {
                                 write_slot_fast(&mut slot, value.clone());
-                                ip += 2;
-                                continue;
-                            }
-                        }
-                    }
-                    Opcode::AssignObj if op.jmp != 0 => {
-                        // A cached plain assignment has no expression result.
-                        // Borrow the RHS until all checks pass. The general
-                        // handler owns conversion, aliasing and destruction.
-                        let frame = &self.frames[fi];
-                        let rhs = match ops[ip + 1].op1 {
-                            Operand::Cv(i) => Some(&frame.slots[i as usize]),
-                            Operand::Const(i) => Some(&literals[i as usize]),
-                            _ => None,
-                        };
-                        if let Some(value) = rhs
-                            && !matches!(value, Zval::Undef | Zval::Ref(_))
-                            && let Some((object, slot, accepted)) =
-                                super::objects::cached_write_target(frame, op)
-                            && super::objects::accepts_cached_write(accepted, value)
-                        {
-                            let mut props = object.props.borrow_mut();
-                            if slot_is_safe_overwrite(&props[slot]) {
-                                write_slot_fast(&mut props[slot], value.clone());
                                 ip += 2;
                                 continue;
                             }
@@ -2069,34 +2929,34 @@ impl Vm<'_> {
                             return;
                         }
                     }
-                    Opcode::FetchClassConstant if op.jmp != 0 && !op.op1.is_unused() => {
-                        if let Operand::Tmp(dst) = op.result
-                            && slot_is_safe_overwrite(&self.frames[fi].slots[dst as usize])
-                            && let Some((id, index)) = oa.class_constant_cache.get_named(op.jmp)
-                        {
-                            let frame = &self.frames[fi];
-                            if let Some(Some(val)) = crate::class::query_class_by_id(id, |class| {
-                                Self::cached_class_constant_value(frame, class, index)
-                            }) {
-                                write_slot_fast(&mut self.frames[fi].slots[dst as usize], val);
-                                ip += 1;
-                                continue;
-                            }
-                        }
+                    Opcode::IncDecDim | Opcode::PathBegin
+                        if timeout_countdown > 3
+                            && self.exception.is_none()
+                            && self.delayed_oom.is_none()
+                            && self.safepoint.get() == 0
+                            && !crate::builtins::pcntl::interrupt_requested()
+                            && let Some(consumed) =
+                                try_dimension_update(&mut self.frames[fi], literals, ops, ip) =>
+                    {
+                        timeout_countdown -= consumed - 1;
+                        ip += consumed as usize;
+                        continue;
                     }
                     Opcode::PathBegin if timeout_countdown > 2 => {
+                        if timeout_countdown > 3
+                            && ops.get(ip + 1).is_some_and(|op| op.code == Opcode::PathObj)
+                            && let Some(consumed) = self.try_property_path(fi, ops, ip)
+                        {
+                            timeout_countdown -= consumed - 1;
+                            ip += consumed as usize;
+                            continue;
+                        }
                         if let Some(end) = Self::dimension_send_end(ops, ip)
                             && timeout_countdown > (end - ip) as u32
                             && self.try_send_dimension(fi, ops, ip, end)
                         {
                             timeout_countdown -= (end - ip) as u32;
                             ip = end + 1;
-                            continue;
-                        }
-                    }
-                    Opcode::SendVal | Opcode::SendVarEx => {
-                        if self.try_send_value(fi, op) {
-                            ip += 1;
                             continue;
                         }
                     }
@@ -2110,65 +2970,29 @@ impl Vm<'_> {
                                     && matches!(func.body, crate::func::FuncBody::User(_))
                                 {
                                     self.frames[fi].ip = ip as u32 + 1;
-                                    let mut cursor = DispatchCursor {
-                                        ops,
-                                        op,
-                                        ip,
-                                        timeout_countdown,
-                                        can_fuse: true,
-                                        fast_pure: false,
-                                        direct_fuse_tried: true,
-                                    };
-                                    if self.try_direct_fused_static_method_call(
+                                    direct_call = self.try_direct_fused_static_method_call(
                                         fi,
                                         &mut cursor,
                                         &ce,
                                         func,
-                                    ) {
-                                        timeout_countdown = cursor.timeout_countdown;
-                                        if self.frames.len() > depth {
-                                            let next_fi = self.frames.len() - 1;
-                                            if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                                && !(jit_enabled && next_oa.has_integer_loops)
-                                            {
-                                                fi = next_fi;
-                                                oa = next_oa;
-                                                continue 'frame;
-                                            }
-                                            return;
-                                        }
-                                        if self.safepoint.get() == 0 {
-                                            ip = cursor.ip + 1;
-                                            continue;
-                                        }
-                                    }
+                                    );
                                 }
-                                let mut c = super::Call::new(func.clone());
-                                c.called_scope = Some(ce);
-                                self.frames[fi].calls.push(c);
-                                ip += 1;
-                                continue;
+                                if !direct_call {
+                                    let mut c = super::Call::new(func.clone());
+                                    c.called_scope = Some(ce);
+                                    self.frames[fi].calls.push(c);
+                                    ip += 1;
+                                    continue;
+                                }
                             }
                         }
                     }
                     Opcode::InitMethodCall if op.ext != 0 && op.jmp == 0 => {
                         let frame = &mut self.frames[fi];
                         let recv = match op.op1 {
-                            Operand::Unused => frame.this.clone(),
-                            Operand::Cv(i) => match &frame.slots[i as usize] {
-                                Zval::Obj(o) => Some(o.clone()),
-                                _ => None,
-                            },
-                            Operand::Tmp(i) => match &frame.slots[i as usize] {
-                                Zval::Obj(_) => {
-                                    match std::mem::replace(
-                                        &mut frame.slots[i as usize],
-                                        Zval::Undef,
-                                    ) {
-                                        Zval::Obj(o) => Some(o),
-                                        _ => unreachable!(),
-                                    }
-                                }
+                            Operand::Unused => frame.this.as_ref(),
+                            Operand::Cv(i) | Operand::Tmp(i) => match &frame.slots[i as usize] {
+                                Zval::Obj(o) => Some(o),
                                 _ => None,
                             },
                             _ => None,
@@ -2186,141 +3010,65 @@ impl Vm<'_> {
                             {
                                 let mut c = super::Call::new(func.clone());
                                 c.called_scope = Some(ce.clone());
-                                c.this = Some(o);
+                                c.implicit_this = op.op1.is_unused();
+                                // Leave the receiver untouched until lookup succeeds.
+                                c.this = Some(if let Operand::Tmp(i) = op.op1 {
+                                    let slot = &mut frame.slots[i as usize];
+                                    let Zval::Obj(object) = std::mem::take(slot) else {
+                                        unreachable!()
+                                    };
+                                    object
+                                } else {
+                                    o.clone()
+                                });
                                 frame.calls.push(c);
                                 ip += 1;
                                 continue;
-                            }
-                            if let Operand::Tmp(i) = op.op1 {
-                                frame.slots[i as usize] = Zval::Obj(o);
-                            } else {
-                                o.drop_borrow();
                             }
                         }
                     }
                     Opcode::InitMethodCall if op.jmp != 0 && op.ext != 0 => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        let mut cursor = DispatchCursor {
-                            ops,
-                            op,
-                            ip,
-                            timeout_countdown,
-                            can_fuse: true,
-                            fast_pure: false,
-                            direct_fuse_tried: true,
-                        };
-                        if self.try_direct_fused_method_call(fi, &mut cursor) {
-                            timeout_countdown = cursor.timeout_countdown;
-                            if self.frames.len() > depth {
-                                let next_fi = self.frames.len() - 1;
-                                if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !(jit_enabled && next_oa.has_integer_loops)
-                                {
-                                    fi = next_fi;
-                                    oa = next_oa;
-                                    continue 'frame;
-                                }
-                                return;
-                            }
-                            if self.safepoint.get() == 0 {
-                                ip = cursor.ip + 1;
-                                continue;
-                            }
-                        }
+                        direct_call = self.try_direct_fused_method_call(fi, &mut cursor);
                     }
                     Opcode::InitDynamicCall if op.jmp != 0 => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        let mut cursor = DispatchCursor {
-                            ops,
-                            op,
-                            ip,
-                            timeout_countdown,
-                            can_fuse: true,
-                            fast_pure: false,
-                            direct_fuse_tried: true,
-                        };
-                        if self.try_direct_fused_dynamic_call(fi, &mut cursor) {
-                            timeout_countdown = cursor.timeout_countdown;
-                            if self.frames.len() > depth {
-                                let next_fi = self.frames.len() - 1;
-                                if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !(jit_enabled && next_oa.has_integer_loops)
-                                {
-                                    fi = next_fi;
-                                    oa = next_oa;
-                                    continue 'frame;
-                                }
-                                return;
-                            }
-                            if self.safepoint.get() == 0 {
-                                ip = cursor.ip + 1;
-                                continue;
-                            }
-                        }
+                        direct_call = self.try_direct_fused_dynamic_call(fi, &mut cursor);
                     }
                     Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp != 0 => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        let mut cursor = DispatchCursor {
-                            ops,
-                            op,
-                            ip,
-                            timeout_countdown,
-                            can_fuse: true,
-                            fast_pure: false,
-                            direct_fuse_tried: true,
-                        };
-                        if self.try_direct_fused_fcall(fi, &mut cursor) {
-                            timeout_countdown = cursor.timeout_countdown;
-                            if self.frames.len() != depth {
-                                let next_fi = self.frames.len() - 1;
-                                if next_fi >= base
-                                    && let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !(jit_enabled && next_oa.has_integer_loops)
-                                {
-                                    fi = next_fi;
-                                    oa = next_oa;
-                                    continue 'frame;
-                                }
-                                return;
-                            }
-                            if self.safepoint.get() == 0 {
-                                ip = cursor.ip + 1;
-                                continue;
-                            }
-                        }
+                        direct_call = self.try_direct_fused_fcall(fi, &mut cursor);
+                    }
+                    Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.ext != 0 => {
+                        self.frames[fi].ip = ip as u32 + 1;
+                        direct_call = self.try_property_builtin(fi, &mut cursor);
                     }
                     Opcode::DoFcall => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        if self.try_fast_do_fcall_user(fi, op) {
-                            if self.frames.len() > depth {
-                                let next_fi = self.frames.len() - 1;
-                                if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                                    && !(jit_enabled && next_oa.has_integer_loops)
-                                {
-                                    fi = next_fi;
-                                    oa = next_oa;
-                                    continue 'frame;
-                                }
-                                return;
-                            }
-                            if self.safepoint.get() == 0 {
-                                ip += 1;
-                                continue;
-                            }
-                        }
+                        direct_call = self.try_fast_do_fcall_user(fi, op);
                     }
                     Opcode::Return
-                        if fi > base
-                            && self.frames[fi].flags
-                                & (fflags::MAIN
-                                    | fflags::GENERATOR
-                                    | fflags::NESTED
-                                    | fflags::CTOR)
-                                == 0
+                        if fi == base
+                            && self.frames[fi].flags & fflags::NESTED != 0
                             && self.safepoint.get() == 0 =>
                     {
+                        // Return to the native caller at this execute boundary.
+                        // op_return owns reference handling and destructor order.
+                        self.frames[fi].ip = ip as u32 + 1;
+                        self.op_return(fi, op);
+                        return;
+                    }
+                    Opcode::Return
+                        if verified_source.is_some()
+                            || can_return_inline(
+                                fi,
+                                base,
+                                self.frames[fi].flags,
+                                self.safepoint.get(),
+                            ) =>
+                    {
                         let ret_op = self.frames[fi].ret_op;
-                        let val = match op.op1 {
+                        let val = match verified_source.unwrap_or(op.op1) {
                             Operand::Unused => Some(Zval::Null),
                             Operand::Const(i) => Some(literals[i as usize].clone()),
                             Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
@@ -2337,29 +3085,53 @@ impl Vm<'_> {
                             _ => None,
                         };
                         if let Some(v) = val {
+                            let used = oa.num_slots as usize;
                             if ret_op.is_unused() {
                                 drop(v);
                                 if self.safepoint.get() & crate::safepoint::DTORS != 0 {
                                     self.run_dtors_safe();
                                 }
-                                self.pop_or_recycle_frame(fi);
-                                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
-                                    self.run_dtors_safe();
-                                }
+                                self.pop_or_recycle_frame_used(fi, used);
                             } else {
-                                self.pop_or_recycle_frame(fi);
-                                match ret_op {
-                                    Operand::Tmp(i) | Operand::Cv(i) => {
-                                        write_slot_fast(
-                                            &mut self.frames[fi - 1].slots[i as usize],
-                                            v,
-                                        );
+                                self.pop_or_recycle_frame_used(fi, used);
+                                let state = &mut **self;
+                                let caller = &mut state.frames[fi - 1];
+                                // An empty temporary can stay empty if the next
+                                // instruction consumes this value without callbacks.
+                                if let Operand::Tmp(i) = ret_op
+                                    && !jit_enabled
+                                    && state.safepoint.get() == 0
+                                    && !matches!(v, Zval::Undef | Zval::Ref(_))
+                                    && let Some(code) = caller.oa.as_ref()
+                                    && let Some(next) = code.ops.get(caller.ip as usize)
+                                    && caller.slots[i as usize].is_undef()
+                                {
+                                    if let Some(dst) = immediate_assignment(&caller.slots, next, i)
+                                    {
+                                        write_slot_fast(&mut caller.slots[dst as usize], v);
+                                        caller.ip += 1;
+                                    } else if next.code == Opcode::SendVarEx
+                                        && next.op1 == ret_op
+                                        && state.exception.is_none()
+                                        && !state.exiting
+                                        && !state.bailout
+                                        && !state.abandoning
+                                        && state.delayed_oom.is_none()
+                                        && !crate::builtins::pcntl::interrupt_requested()
+                                        && let Some(call) = caller.calls.last_mut()
+                                        && call.accepts_return_value(next)
+                                    {
+                                        call.push_positional(&mut state.slot_pool, v);
+                                        caller.ip += 1;
+                                    } else {
+                                        write_slot_fast(&mut caller.slots[i as usize], v);
                                     }
-                                    _ => {}
+                                } else if let Operand::Tmp(i) | Operand::Cv(i) = ret_op {
+                                    write_slot_fast(&mut caller.slots[i as usize], v);
                                 }
-                                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
-                                    self.run_dtors_safe();
-                                }
+                            }
+                            if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                                self.run_dtors_safe();
                             }
                             if self.exception.is_none()
                                 && !self.exiting
@@ -2380,22 +3152,38 @@ impl Vm<'_> {
                     _ => {}
                 }
 
-                // General slow path: sync ip and run full dispatch + event checks.
-                self.frames[fi].ip = ip as u32 + 1;
-                let mut cursor = DispatchCursor {
-                    ops,
-                    op,
-                    ip,
-                    timeout_countdown,
-                    can_fuse: true,
-                    fast_pure: false,
-                    direct_fuse_tried: true,
-                };
-                self.dispatch_cold(fi, &mut cursor);
-                if cursor.fast_pure {
+                if direct_call {
                     timeout_countdown = cursor.timeout_countdown;
-                    ip = self.frames[fi].ip as usize;
-                    continue;
+                    if self.frames.len() > depth {
+                        let next_fi = self.frames.len() - 1;
+                        if let Some(next_oa) = self.frames[next_fi].oa.clone()
+                            && !(jit_enabled && next_oa.has_integer_loops)
+                        {
+                            fi = next_fi;
+                            oa = next_oa;
+                            continue 'frame;
+                        }
+                        return;
+                    }
+                    if self.safepoint.get() == 0 {
+                        ip = cursor.ip + 1;
+                        continue;
+                    }
+                    // A frameless call may have queued a destructor while
+                    // consuming its operands. Service it at the completed
+                    // DO_FCALL, without replaying INIT or any of the sends.
+                } else {
+                    self.frames[fi].ip = ip as u32 + 1;
+                    if op.code == Opcode::DoFcall {
+                        self.op_do_fcall(fi, op);
+                    } else {
+                        self.dispatch_cold(fi, &mut cursor);
+                    }
+                    if cursor.fast_pure {
+                        timeout_countdown = cursor.timeout_countdown;
+                        ip = self.frames[fi].ip as usize;
+                        continue;
+                    }
                 }
                 let DispatchCursor {
                     ip: cur_ip,
@@ -2681,7 +3469,8 @@ impl Vm<'_> {
 
     /// Pop the top frame without running anything (exit/fatal unwinding).
     pub(crate) fn pop_frame_silent(&mut self) {
-        if let Some(f) = self.frames.pop() {
+        if let Some(mut f) = self.frames.pop() {
+            f.release_borrowed_this();
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
             } else {
@@ -2751,7 +3540,8 @@ impl Vm<'_> {
             }
             // uncaught in this frame: leave it
             self.unwind_silence(fi, 0);
-            let f = self.frames.pop().unwrap();
+            let mut f = self.frames.pop().unwrap();
+            f.release_borrowed_this();
             let nested = f.flags & fflags::NESTED != 0;
             if let Some(o) = f.ctor_this() {
                 // zend_object_store_ctor_failed: skip the destructor
@@ -3004,7 +3794,7 @@ impl Vm<'_> {
     // ---- dispatch ---------------------------------------------------------------------------------
 
     #[inline(always)]
-    fn can_fuse_next_op(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
+    pub(super) fn can_fuse_next_op(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
         cursor.can_fuse
             && self.const_expr_loc.is_none()
             && !self.main_finished
@@ -3966,7 +4756,7 @@ impl Vm<'_> {
                 }
             }
             InitStaticMethodCall => self.op_init_static_method_call(fi, op),
-            New => self.op_new(fi, op, ip),
+            New => self.op_new(fi, cursor),
             SendVal | SendVarEx | SendVar | SendRef => self.op_send(fi, op),
             CheckFuncArg => {}
             SendUnpack => self.op_send_unpack(fi, op),
@@ -4771,16 +5561,18 @@ impl Vm<'_> {
     }
 
     fn op_fetch_class_constant(&mut self, fi: usize, op: &Op) {
-        if op.jmp != 0 {
-            let value = if op.op1.is_unused() {
-                self.lexical_class_constant(fi, op)
-            } else {
-                self.named_class_constant_hit(fi, op.jmp)
-            };
-            if let Some(value) = value {
-                self.set(fi, op.result, value);
-                return;
-            }
+        let frame = &self.frames[fi];
+        if op.jmp != 0
+            && let Some(oa) = frame.oa.as_ref()
+            && let Some(value) = Self::cached_class_constant(
+                oa,
+                frame.scope.as_deref(),
+                frame.called_scope.as_deref(),
+                op,
+            )
+        {
+            self.set(fi, op.result, value);
+            return;
         }
         let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
             return;
@@ -4801,7 +5593,9 @@ impl Vm<'_> {
         if op.jmp != 0
             && matches!(op.op1, Operand::Const(_))
             && !self.unresolved_variance.contains(&ce.id)
-            && let Some(value) = self.cache_class_constant(fi, op.jmp, &ce, &name)
+            && let Some(oa) = self.frames[fi].oa.as_ref()
+            && let Some(value) =
+                Self::cache_class_constant(oa, self.frames[fi].scope.as_deref(), op.jmp, &ce, &name)
         {
             self.set(fi, op.result, value);
             return;
@@ -4811,18 +5605,28 @@ impl Vm<'_> {
         }
     }
 
-    pub(crate) fn lexical_class_constant(&self, fi: usize, op: &Op) -> Option<Zval> {
-        let frame = &self.frames[fi];
-        let scope = frame.scope.as_deref();
+    /// Resolve the current scope independently of the mutable slot slice.
+    /// A rebound closure or a late static call can change it between hits.
+    pub(crate) fn cached_class_constant(
+        oa: &OpArray,
+        scope: Option<&crate::class::ClassEntry>,
+        called_scope: Option<&crate::class::ClassEntry>,
+        op: &Op,
+    ) -> Option<Zval> {
+        let cache = &oa.class_constant_cache;
+        if !op.op1.is_unused() {
+            let (id, index) = cache.get_named(op.jmp)?;
+            return crate::class::query_class_by_id(id, |class| {
+                Self::cached_class_constant_value(scope, class, index)
+            })?;
+        }
         let class = match op.ext & 0xff {
             fetch_class::SELF => scope?,
             fetch_class::PARENT => scope?.parent.as_deref()?,
-            _ => frame.called_scope.as_deref()?,
+            _ => called_scope?,
         };
-        let oa = frame.oa.as_ref()?;
-        let cache = &oa.class_constant_cache;
         if let Some(index) = cache.get(op.jmp, class.id) {
-            return Self::cached_class_constant_value(frame, class, index);
+            return Self::cached_class_constant_value(scope, class, index);
         }
         let Operand::Const(literal) = op.op2 else {
             return None;
@@ -4830,20 +5634,12 @@ impl Vm<'_> {
         let Zval::Str(name) = &oa.literals[literal as usize] else {
             return None;
         };
-        self.cache_class_constant(fi, op.jmp, class, name)
-    }
-
-    fn named_class_constant_hit(&self, fi: usize, site: u32) -> Option<Zval> {
-        let frame = &self.frames[fi];
-        let (id, index) = frame.oa.as_ref()?.class_constant_cache.get_named(site)?;
-        crate::class::query_class_by_id(id, |class| {
-            Self::cached_class_constant_value(frame, class, index)
-        })?
+        Self::cache_class_constant(oa, scope, op.jmp, class, name)
     }
 
     #[inline]
-    pub(crate) fn cached_class_constant_value(
-        frame: &super::Frame,
+    fn cached_class_constant_value(
+        scope: Option<&crate::class::ClassEntry>,
         class: &crate::class::ClassEntry,
         index: usize,
     ) -> Option<Zval> {
@@ -4854,31 +5650,30 @@ impl Vm<'_> {
                 .map(|(_, value)| value.clone());
         }
         let (_, constant) = class.consts.get_index(index)?;
-        Self::direct_constant_access(frame, constant).then(|| constant.value.borrow().clone())
+        Self::direct_constant_access(scope, constant).then(|| constant.value.borrow().clone())
     }
 
     #[inline]
-    fn direct_constant_access(frame: &super::Frame, constant: &crate::class::ClassConst) -> bool {
+    fn direct_constant_access(
+        scope: Option<&crate::class::ClassEntry>,
+        constant: &crate::class::ClassConst,
+    ) -> bool {
         use crate::func::acc;
         constant.flags & (acc::PRIVATE | acc::PROTECTED) == 0
-            || frame
-                .scope
-                .as_ref()
-                .is_some_and(|scope| scope.id == constant.ce)
+            || scope.is_some_and(|scope| scope.id == constant.ce)
     }
 
     fn cache_class_constant(
-        &self,
-        fi: usize,
+        oa: &OpArray,
+        scope: Option<&crate::class::ClassEntry>,
         site: u32,
         class: &crate::class::ClassEntry,
         name: &[u8],
     ) -> Option<Zval> {
-        let frame = &self.frames[fi];
         let (index, _, constant) = class.consts.get_full(name)?;
         if class.is_trait()
             || !constant.attrs.is_empty()
-            || !Self::direct_constant_access(frame, constant)
+            || !Self::direct_constant_access(scope, constant)
         {
             return None;
         }
@@ -4898,11 +5693,7 @@ impl Vm<'_> {
         };
         // A literal class name binds once after a successful linked lookup.
         // Preload clears this index before carrying bytecode into another request.
-        frame
-            .oa
-            .as_ref()?
-            .class_constant_cache
-            .insert(site, class.id, index);
+        oa.class_constant_cache.insert(site, class.id, index);
         Some(value)
     }
 

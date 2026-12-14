@@ -6,4 +6,6 @@ $t = hrtime(true);
 for ($i = 0; $i < $n; $i++) {
     $s = $s + $i;
 }
-echo (hrtime(true) - $t) / $n, "\n";
+$elapsed = hrtime(true) - $t;
+if ($s !== intdiv($n * ($n - 1), 2)) throw new LogicException('Unexpected loop result');
+echo $elapsed / $n, "\n";

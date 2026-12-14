@@ -101,6 +101,9 @@ thread_local! {
 
 /// Compile a hot `OpArray` into Tier-2 Cranelift native code.
 /// Returns `0` on failure (caller keeps Tier-1 code).
+// Keep compiler scratch space off the interpreter stack, including
+// when this backend is linked but runtime compilation is disabled.
+#[inline(never)]
 pub(crate) fn compile_op_array(oa: &OpArray, func: &Func, caller_scope: Option<u32>) -> usize {
     #[cfg(feature = "vm-profile")]
     return crate::vm_profile::compilation(|| compile_frame(oa, func, caller_scope));

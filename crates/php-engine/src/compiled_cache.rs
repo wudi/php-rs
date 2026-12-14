@@ -1652,7 +1652,8 @@ mod tests {
                 }
             }
         }
-        let value = ZStr::from_slice(b"shared buffer");
+        let interned = || ZStr::interned(ZStr::from_slice(b"shared buffer").rc());
+        let value = interned();
         let env = Strings(RefCell::new((value.clone(), value.clone())));
         let name = b"cache-string-bindings-test.php";
         let src = b"<?php echo LEFT, RIGHT;";
@@ -1668,8 +1669,21 @@ mod tests {
             _ => false,
         }));
         drop(second);
-        env.0.borrow_mut().1 = ZStr::from_slice(b"shared buffer");
+        env.0.borrow_mut().1 = interned();
         run(&env, name, src, true).unwrap();
         assert!(!Arc::ptr_eq(&entry, &lookup(name, src, true).unwrap()));
+
+        // An interned literal must not retain the dynamic constant's buffer
+        // on either a cold compile or a cache hit.
+        let dynamic = ZStr::from_slice(b"shared buffer");
+        *env.0.borrow_mut() = (dynamic.clone(), dynamic.clone());
+        let owners = dynamic.rc_count();
+        for _ in 0..2 {
+            let (unit, _) = run(&env, name, src, true).unwrap();
+            assert_eq!(dynamic.rc_count(), owners);
+            assert!(unit.main.literals.iter().any(|v| matches!(
+                v, Zval::Str(s) if s.is_interned() && s == &dynamic
+            )));
+        }
     }
 }

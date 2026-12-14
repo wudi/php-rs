@@ -240,6 +240,16 @@ impl Arguments {
             .map(ValueSlot::deref_value)
     }
 
+    pub(crate) fn object_handle(&self, index: usize) -> Option<u32> {
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
+            .values
+            .borrow()
+            .get(index)
+            .and_then(ValueSlot::object_handle)
+    }
+
     /// Copy a string accepted by ZPP without cloning unrelated PHP values.
     pub(crate) fn string_value(&self, index: usize) -> Option<ZStr> {
         let index = self.absolute_index(index)?;
@@ -352,35 +362,33 @@ impl Arguments {
         }
     }
 
-    pub fn to_vec(&self) -> Vec<Zval> {
+    /// Snapshot builders only copy handles and must not reenter PHP while
+    /// the slot store is borrowed.
+    fn with_slots<R>(&self, build: impl FnOnce(&[ValueSlot]) -> R) -> R {
         let Some(storage) = &self.storage else {
-            return Vec::new();
+            return build(&[]);
         };
         let slots = storage.values.borrow();
         let end = slots.len().min(self.end);
-        slots
-            .get(self.start..end)
-            .unwrap_or_default()
-            .iter()
-            .map(ValueSlot::to_value)
-            .collect()
+        build(slots.get(self.start..end).unwrap_or_default())
+    }
+
+    pub fn to_vec(&self) -> Vec<Zval> {
+        self.with_slots(|slots| slots.iter().map(ValueSlot::to_value).collect())
     }
 
     /// Copy values without promotion, preserving std slice/map's exact initial
     /// allocation before its non-allocating PHP-handle copies.
     pub fn to_values(&self) -> ArgumentValues {
-        let Some(storage) = &self.storage else {
-            return ArgumentValues::default();
-        };
-        let slots = storage.values.borrow();
-        let end = slots.len().min(self.end);
-        ArgumentValues::from_exact_iter(
-            slots
-                .get(self.start..end)
-                .unwrap_or_default()
-                .iter()
-                .map(ValueSlot::to_value),
-        )
+        self.with_slots(|slots| {
+            ArgumentValues::from_exact_iter(slots.iter().map(ValueSlot::to_value))
+        })
+    }
+
+    pub(crate) fn to_packed_array(&self) -> crate::array::ZArray {
+        self.with_slots(|slots| {
+            crate::array::ZArray::from_exact_values(slots.iter().map(ValueSlot::to_value))
+        })
     }
 
     /// Copy dereferenced arguments with the capacity of the previous
@@ -599,6 +607,27 @@ mod tests {
         let next_identity = next.identity_token();
         assert!(!identity.matches(&next));
         assert!(next_identity.matches(&next));
+    }
+
+    #[test]
+    fn packed_snapshot_copies_only_the_selected_argument_handles() {
+        let value = ZRef::new(Zval::Long(7));
+        let other = ZRef::new(Zval::Null);
+        let args = Arguments::from([
+            Zval::Ref(other.clone()),
+            Zval::Ref(value.clone()),
+            Zval::Long(3),
+        ]);
+        let snapshot = args.slice(1..).to_packed_array();
+        assert!(snapshot.is_list());
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(other.refcount(), 2);
+        assert_eq!(value.refcount(), 3);
+        drop(args);
+        assert_eq!(value.refcount(), 2);
+        drop(snapshot);
+        assert_eq!(value.refcount(), 1);
+        assert!(Arguments::new().to_packed_array().is_empty());
     }
 
     #[test]

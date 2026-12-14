@@ -39,6 +39,32 @@ const BUILTIN_TYPES: &[(&str, u32)] = &[
     ("never", mask::NEVER),
 ];
 
+/// Class declarations intern literal strings, including concatenations
+/// resolved entirely at compile time. A deferred operand keeps the AST.
+fn class_constant_string(expr: &CExpr) -> Option<ZStr> {
+    fn append(expr: &CExpr, bytes: &mut Vec<u8>) -> Option<()> {
+        match expr {
+            CExpr::Lit(Zval::Str(s)) => bytes.extend_from_slice(s),
+            CExpr::Binary(php_ast::BinOp::Concat, left, right, _) => {
+                append(left, bytes)?;
+                append(right, bytes)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    match expr {
+        CExpr::Lit(Zval::Str(s)) => Some(ZStr::interned(s.rc())),
+        CExpr::Binary(php_ast::BinOp::Concat, ..) => {
+            let mut bytes = Vec::new();
+            append(expr, &mut bytes)?;
+            Some(ZStr::interned(crate::zval::StringHandle::new(bytes)))
+        }
+        _ => None,
+    }
+}
+
 /// `ZEND_TYPE_FULL_MASK(t) & want_mask`: does a declared type include every
 /// value the magic method requires? (`iterable` is Traversable|array, and a
 /// class name never sets a mask bit, so it fails a scalar requirement.)
@@ -3166,6 +3192,9 @@ impl<'e> Compiler<'e> {
                             );
                         }
                         let mut e = self.compile_const_expr_ex(&k.value, false)?;
+                        if let Some(text) = class_constant_string(&e) {
+                            e = CExpr::Lit(Zval::Str(text));
+                        }
                         // `zend_is_valid_default_value`: an int initializer of
                         // a float constant is converted in place
                         if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &e)

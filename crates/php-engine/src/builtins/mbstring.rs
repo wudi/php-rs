@@ -8364,15 +8364,54 @@ fn mb_detect_order(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn mb_strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    let st = bytes_arg(vm, a, 0);
+    let st = a
+        .string_value(0)
+        .unwrap_or_else(|| ZStr::new(bytes_arg(vm, a, 0)));
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Long(0);
     };
-    Zval::Long(strlen_of(e, &st) as i64)
+    let len = if e.kind == Kind::Utf8 {
+        utf8_strlen(&st)
+    } else {
+        strlen_of(e, &st)
+    };
+    Zval::Long(len as i64)
+}
+
+/// A PHP UTF-8 flag can also cover mbstring output containing surrogates.
+/// Count non-continuation bytes without constructing an unchecked Rust str.
+fn utf8_strlen(st: &ZStr) -> usize {
+    if st.known_utf8() {
+        // Each byte beginning with 10 contributes one set bit at its
+        // high position. No carries cross byte boundaries.
+        let (words, tail) = st.as_bytes().as_chunks::<8>();
+        let continuations = words
+            .iter()
+            .map(|word| {
+                let bits = u64::from_ne_bytes(*word);
+                (bits & !(bits << 1) & 0x8080_8080_8080_8080).count_ones() as usize
+            })
+            .sum::<usize>();
+        return st.len() - continuations - tail.iter().filter(|&&b| (b as i8) < -64).count();
+    }
+    utf8_byte_slice_len(st)
+}
+
+fn utf8_byte_slice_len(st: &[u8]) -> usize {
+    if st.is_ascii() {
+        return st.len();
+    }
+    match std::str::from_utf8(st) {
+        Ok(text) => text.chars().count(),
+        Err(_) => utf8_units(st).len(),
+    }
 }
 
 /// `mb_get_strlen`: fixed-width encodings just divide the byte length.
 fn strlen_of(e: Enc, st: &[u8]) -> usize {
+    if e.kind == Kind::Utf8 {
+        return utf8_byte_slice_len(st);
+    }
     match fixed_width(e) {
         Some(w) => st.len() / w,
         None => units(e, st).len(),
@@ -8380,7 +8419,9 @@ fn strlen_of(e: Enc, st: &[u8]) -> usize {
 }
 
 fn mb_substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    let st = bytes_arg(vm, a, 0);
+    let st = a
+        .string_value(0)
+        .unwrap_or_else(|| ZStr::new(bytes_arg(vm, a, 0)));
     let Some(e) = enc_arg(vm, a, 3, 4) else {
         return Zval::Str(ZStr::empty());
     };
@@ -8400,6 +8441,15 @@ fn mb_substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             Some(l)
         }
     };
+    if e.kind == Kind::Utf8
+        && let Ok(text) = std::str::from_utf8(&st)
+    {
+        // Negative offsets can start at the end without counting the
+        // entire string or constructing a table of character positions.
+        let tail = &text[utf8_offset(text, start)..];
+        let end = length.map_or(tail.len(), |len| utf8_offset(tail, len));
+        return Zval::Str(ZStr::from_slice(&tail.as_bytes()[..end]));
+    }
     // MBFL_SUBSTR_UNTIL_END: the length when none is given
     let until_end = usize::MAX;
     let mblen = if start < 0 || length.is_some_and(|l| l < 0) {
@@ -8427,6 +8477,20 @@ fn mb_substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
     };
     Zval::Str(ZStr::new(get_substr(e, &st, real_from, real_len, mode(vm))))
+}
+
+fn utf8_offset(text: &str, offset: i64) -> usize {
+    let n = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
+    if offset < 0 {
+        if n > text.len() {
+            return 0;
+        }
+        text.char_indices().nth_back(n - 1).map_or(0, |(i, _)| i)
+    } else if n >= text.len() {
+        text.len()
+    } else {
+        text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
+    }
 }
 
 /// `mb_get_substr`: fixed-width encodings are sliced on raw bytes, the rest
@@ -8459,9 +8523,8 @@ fn fixed_width(e: Enc) -> Option<usize> {
         Kind::Utf32 | Kind::Utf32Be | Kind::Utf32Le | Kind::Ucs4 | Kind::Ucs4Be | Kind::Ucs4Le => {
             Some(4)
         }
-        Kind::Utf16 | Kind::Utf16Be | Kind::Utf16Le | Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => {
-            Some(2)
-        }
+        // UTF-16 also permits surrogate pairs and needs the decoder.
+        Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => Some(2),
         _ => None,
     }
 }
@@ -10757,17 +10820,39 @@ fn append_utf8(out: &mut Vec<u8>, cp: u32) {
 
 /// An explicit encoding also updates the codec deprecation cache. Only
 /// bypass the handler when that update would leave the cache unchanged.
-pub(crate) fn fast_case(vm: &Vm, st: &ZStr, encoding: Option<&ZStr>, upper: bool) -> Option<Zval> {
+fn can_use_utf8(vm: &Vm, encoding: Option<&ZStr>) -> bool {
     if let Some(name) = encoding {
-        if !(name.eq_ignore_ascii_case(b"UTF-8") || name.eq_ignore_ascii_case(b"UTF8"))
-            || vm.ext.mb_last_encoding.as_deref() != Some(b"UTF-8")
-        {
-            return None;
-        }
-    } else if current(vm).kind != Kind::Utf8 {
+        (name.eq_ignore_ascii_case(b"UTF-8") || name.eq_ignore_ascii_case(b"UTF8"))
+            && vm.ext.mb_last_encoding.as_deref() == Some(b"UTF-8")
+    } else {
+        current(vm).kind == Kind::Utf8
+    }
+}
+
+pub(crate) fn fast_case(vm: &Vm, st: &ZStr, encoding: Option<&ZStr>, upper: bool) -> Option<Zval> {
+    if !can_use_utf8(vm, encoding) {
         return None;
     }
     ascii_utf8_case(st, upper)
+}
+
+pub(crate) fn fast_utf8_query(
+    vm: &Vm,
+    st: &ZStr,
+    encoding: Option<&ZStr>,
+    check: bool,
+) -> Option<Zval> {
+    // mb_check_encoding updates the last codec even with an omitted encoding.
+    if !can_use_utf8(vm, encoding)
+        || (check && vm.ext.mb_last_encoding.as_deref() != Some(b"UTF-8"))
+    {
+        return None;
+    }
+    Some(if check {
+        Zval::Bool(st.check_utf8())
+    } else {
+        Zval::Long(utf8_strlen(st) as i64)
+    })
 }
 
 /// UTF-8 case conversion on ASCII is length preserving. Keep the same
@@ -11761,6 +11846,7 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 pub(crate) fn valid(enc: Enc, b: &[u8]) -> bool {
     match enc.kind {
         // these encodings have a dedicated check function in libmbfl
+        Kind::Utf8 => std::str::from_utf8(b).is_ok(),
         Kind::Utf7 => check_utf7(b, false),
         Kind::Utf7Imap => check_utf7(b, true),
         Kind::Jis => check_jis(b),
@@ -11773,7 +11859,11 @@ pub(crate) fn valid(enc: Enc, b: &[u8]) -> bool {
 /// is valid without decoding (that is how encoded surrogates mbstring wrote
 /// out pass the check).
 pub(crate) fn valid_str(enc: Enc, s: &ZStr) -> bool {
-    (enc.kind == Kind::Utf8 && s.is_valid_utf8()) || valid(enc, s.as_bytes())
+    if enc.kind == Kind::Utf8 {
+        s.check_utf8()
+    } else {
+        valid(enc, s.as_bytes())
+    }
 }
 
 /// `php_mb_mbchar_bytes`: byte length of the character starting at `b`.

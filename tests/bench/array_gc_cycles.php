@@ -1,6 +1,7 @@
 <?php
 // iters: 20000
 $n = 20000;
+$before = gc_status();
 $t = hrtime(true);
 for ($i = 0; $i < $n; $i++) {
     $array = [];
@@ -11,4 +12,10 @@ for ($i = 0; $i < $n; $i++) {
     }
 }
 gc_collect_cycles();
-echo (hrtime(true) - $t) / $n, "\n";
+$elapsed = hrtime(true) - $t;
+$after = gc_status();
+if ($after['collected'] - $before['collected'] !== $n ||
+    $after['runs'] - $before['runs'] !== intdiv($n, 1000)) {
+    throw new LogicException('Unexpected array cycle collection');
+}
+echo $elapsed / $n, "\n";

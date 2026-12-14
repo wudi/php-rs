@@ -208,6 +208,19 @@ impl ValueSlot {
         self.inspect(Zval::deref)
     }
 
+    /// Reading an identity should not register the argument as a GC root
+    /// through the release of a temporary object owner.
+    pub(crate) fn object_handle(&self) -> Option<u32> {
+        self.inspect(|value| match value {
+            Zval::Obj(object) => Some(object.handle()),
+            Zval::Ref(reference) => match &*reference.borrow() {
+                Zval::Obj(object) => Some(object.handle()),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     pub(crate) fn string_value(&self) -> Option<ZStr> {
         self.inspect(|value| match value {
             Zval::Str(value) => Some(value.clone()),

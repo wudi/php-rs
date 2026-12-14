@@ -12,6 +12,24 @@ use crate::func::{Func, FuncRef};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZRef, ZStr, Zval};
 
+/// Builtin type bit without dereferencing or coercing the value. A caller
+/// that distinguishes missing arguments from null must exclude Undef first.
+#[inline]
+pub(super) fn plain_type_mask(value: &Zval) -> u32 {
+    match value {
+        Zval::Undef | Zval::Null => mask::NULL,
+        Zval::Bool(false) => mask::FALSE,
+        Zval::Bool(true) => mask::TRUE,
+        Zval::Long(_) => mask::LONG,
+        Zval::Double(_) => mask::DOUBLE,
+        Zval::Str(_) => mask::STRING,
+        Zval::Arr(_) => mask::ARRAY,
+        Zval::Obj(_) => mask::OBJECT,
+        Zval::Resource(_) => mask::RESOURCE,
+        Zval::Ref(_) | Zval::Indirect(_) => 0,
+    }
+}
+
 /// `i_zend_verify_type_assignable_zval`'s answer for a reference source.
 pub(crate) enum RefAssign {
     Accept,

@@ -4,6 +4,7 @@ class BenchCycleNode {
     public ?self $next = null;
 }
 $n = 20000;
+$before = gc_status();
 $t = hrtime(true);
 for ($i = 0; $i < $n; $i++) {
     $left = new BenchCycleNode;
@@ -16,4 +17,10 @@ for ($i = 0; $i < $n; $i++) {
     }
 }
 gc_collect_cycles();
-echo (hrtime(true) - $t) / $n, "\n";
+$elapsed = hrtime(true) - $t;
+$after = gc_status();
+if ($after['collected'] - $before['collected'] !== 2 * $n ||
+    $after['runs'] - $before['runs'] !== intdiv($n, 1000)) {
+    throw new LogicException('Unexpected object cycle collection');
+}
+echo $elapsed / $n, "\n";

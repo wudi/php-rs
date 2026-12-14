@@ -233,9 +233,9 @@ impl Vm<'_> {
                         Some(position) => position,
                         None => return ArrayFetch::Full,
                     },
+                    Some(key) if create => array.lookup_or_insert(key, Zval::Null).0,
                     Some(key) => match array.find_pos(&key) {
                         Some(pos) => pos,
-                        None if create => array.lookup_or_insert(key, Zval::Null).0,
                         None => return ArrayFetch::Missing(key),
                     },
                 };
@@ -1661,6 +1661,24 @@ impl Vm<'_> {
         {
             return;
         }
+        // A direct array temporary has no escaping location. With defined
+        // integer operands, keep its owner on the stack through separation
+        // and the normal bucket assignment, including any reference write.
+        if plain_write
+            && self.exception.is_none()
+            && let Operand::Tmp(i) = op.op1
+            && matches!(frame.slots[i as usize], Zval::Arr(_))
+            && let Some((index, value)) = operands(frame)
+        {
+            let Zval::Arr(mut owner) = std::mem::take(&mut self.frames[fi].slots[i as usize])
+            else {
+                unreachable!()
+            };
+            let array = ArrayHandle::make_mut(&mut owner);
+            let (position, _) = array.lookup_or_insert(Key::Int(index as i64), Zval::Null);
+            self.assign_to_array_slot(array, position, Zval::Long(value));
+            return;
+        }
         // ZEND_ASSIGN_DIM reads the container (op1) first and the offset
         // (op2) second, which is the order the undefined-variable warnings use
         let w = self.container(
@@ -2118,9 +2136,9 @@ impl Vm<'_> {
         if self.exception.is_some() {
             return;
         }
-        let v = if op.jmp & INTEGER_PROPERTY_UPDATE != 0 {
+        let v = if compound && op.jmp != 0 {
             if let Zval::Long(rhs) = v
-                && let Some(result) = self.try_cached_integer_compound(fi, op, rhs)
+                && let Some(result) = self.try_cached_integer_update(fi, op, rhs)
             {
                 self.set(fi, op.result, Zval::Long(result));
                 return;
@@ -2428,7 +2446,8 @@ impl Vm<'_> {
         let inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
         let pre = matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj);
         if op.jmp != 0
-            && let Some(value) = self.try_cached_property_incdec(fi, op, inc, pre)
+            && self.exception.is_none()
+            && let Some(value) = self.try_cached_integer_update(fi, op, 1)
         {
             self.set(fi, op.result, Zval::Long(value));
             return;

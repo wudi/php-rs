@@ -402,14 +402,9 @@ impl ZObj {
     /// Release a handle that exists only because a read cloned the CV.
     /// PHP does not incref an object to read it, so this must not mark a
     /// possible GC root the way a real `unset` does.
+    #[inline]
     pub fn drop_borrow(self) {
-        if KernelRc::strong_count(&self.0) > 1 {
-            // A non-final Rc release cannot run payload destruction or PHP.
-            // Suppress only this read handle's possible-root notification.
-            crate::vm::gc::suppress_roots(|| drop(self));
-        } else {
-            drop(self);
-        }
+        crate::kernel::rc::release_object_read(self);
     }
 
     pub(crate) fn into_read_pin(self) -> ReadPin<Self> {
@@ -424,7 +419,7 @@ impl Drop for ZObj {
         if s == 1 {
             self.drop_last_cold();
         } else if self.0.gc_idx.get() == 0 {
-            self.drop_root_cold();
+            self.note_possible_root();
         }
     }
 }
@@ -452,7 +447,7 @@ impl ZObj {
 
     #[cold]
     #[inline(never)]
-    fn drop_root_cold(&mut self) {
+    pub(crate) fn note_possible_root(&self) {
         crate::vm::gc::possible_root(&self.0);
     }
 }
@@ -658,14 +653,35 @@ impl ZObj {
     }
 
     pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
-        let n = props.len();
-        // A clone can carry references directly into a new property table
-        // without going through ASSIGN_REF. This also covers native clones.
         for value in props.iter() {
-            if let Zval::Ref(r) = value {
-                r.0.may_share_source.set(true);
-            }
+            Self::mark_shared_source(value);
         }
+        Self::allocate(ce, props, extra)
+    }
+
+    // A copied property table can carry references directly into a new
+    // object without going through ASSIGN_REF. This includes native clones.
+    #[inline]
+    fn mark_shared_source(value: &Zval) {
+        if let Zval::Ref(r) = value {
+            r.0.may_share_source.set(true);
+        }
+    }
+
+    /// Copy initialized defaults for a class with no native create handler.
+    pub(crate) fn from_defaults(ce: &Rc<ClassEntry>) -> ZObj {
+        let props = {
+            let defaults = ce.defaults.borrow();
+            OwnedVec::from_exact_iter(defaults.iter().map(|value| {
+                Self::mark_shared_source(value);
+                value.clone()
+            }))
+        };
+        Self::allocate(ce.clone(), props, Extra::None)
+    }
+
+    fn allocate(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
+        let n = props.len();
         let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -1063,6 +1079,25 @@ mod tests {
         assert_eq!(crate::vm::gc::status().3, 0);
         assert_eq!(object.refcount(), 1);
         assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn object_reads_preserve_existing_roots_and_weak_handles() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        let weak = object.downgrade();
+        for _ in 0..16 {
+            object.clone().drop_borrow();
+        }
+        assert_eq!(object.refcount(), 1);
+        assert_eq!(crate::vm::gc::status().3, 0);
+        drop(object.clone());
+        ZObj::from_rc(weak.upgrade().unwrap()).drop_borrow();
+        assert_eq!(object.refcount(), 1);
+        assert_eq!(crate::vm::gc::status().3, 1);
+        object.drop_borrow();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(crate::vm::gc::status().3, 0);
     }
 
     #[cfg(target_pointer_width = "64")]

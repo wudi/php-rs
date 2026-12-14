@@ -4,4 +4,6 @@ $start = hrtime(true);
 for ($i = 0; $i < $n; ++$i) {
     $value = (string) $i;
 }
-echo (hrtime(true) - $start) / $n, "\n";
+$elapsed = hrtime(true) - $start;
+if ($value !== '999999') throw new LogicException('Unexpected result');
+echo $elapsed / $n, "\n";

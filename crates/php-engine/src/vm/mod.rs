@@ -92,6 +92,10 @@ pub mod fflags {
     /// `orig_generator->execute_fake` while its delegate is cleaned up: the
     /// trace skips it when it is the caller of a destructor
     pub const PLACEHOLDER: u32 = 1 << 19;
+    /// The last frame slot holds one extra non-owning scalar argument.
+    pub const EXTRA_SCALAR: u32 = 1 << 20;
+    /// An implicit $this stays owned by the caller for a synchronous call.
+    pub(super) const BORROWED_THIS: u32 = 1 << 21;
     /// Frames that execute code in the caller's symbol table.
     pub(super) const SHARED_SYMBOLS: u32 = INCLUDE | EVAL;
 }
@@ -116,6 +120,8 @@ pub struct Call {
     /// `ZEND_CALL_HAS_EXTRA_NAMED_PARAMS`: a magic trampoline saw a named
     /// argument it cannot pass on (`zend_closure_call_magic`)
     pub extra_named: bool,
+    /// The caller supplied its own receiver implicitly.
+    pub implicit_this: bool,
 }
 
 impl Call {
@@ -132,6 +138,7 @@ impl Call {
             is_ctor: false,
             dynamic: false,
             extra_named: false,
+            implicit_this: false,
         }
     }
 }
@@ -199,9 +206,6 @@ pub struct FrameCold {
     /// foreach iterators by TMP slot
     pub iters: call_buffer::FrameControlBuffer<(u32, iter::FeIter)>,
     pub named_extra: Option<BoxArray>,
-    /// `$this` of a constructor frame: if the ctor throws, Zend calls
-    /// `zend_object_store_ctor_failed` so the destructor is skipped.
-    pub ctor_this: Option<ZObj>,
     /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
     /// backtrace continues with (ReflectionGenerator splices a saved stack in
     /// after the current generator's frame).
@@ -226,7 +230,8 @@ pub struct Frame {
     /// late static binding class
     pub called_scope: Option<Rc<ClassEntry>>,
     pub calls: call_buffer::CallBuffer<Call>,
-    /// builtins: all args; user functions: args beyond the declared params
+    /// Builtins store all arguments here. User functions store extras
+    /// here unless EXTRA_SCALAR places the only extra in the slot tail.
     pub args: Arguments,
     pub num_args: u32,
     pub ret_op: Operand,
@@ -320,9 +325,24 @@ impl Frame {
         self.cold.as_deref().and_then(|c| c.named_extra.as_ref())
     }
 
+    /// A synchronous implicit call borrows the caller's receiver. Retiring
+    /// our Rust handle must not add a possible root to the PHP collector.
+    #[inline]
+    pub(super) fn release_borrowed_this(&mut self) {
+        if self.flags & fflags::BORROWED_THIS != 0
+            && let Some(receiver) = self.this.take()
+        {
+            receiver.drop_borrow();
+        }
+    }
+
     #[inline]
     pub fn ctor_this(&self) -> Option<&ZObj> {
-        self.cold.as_deref().and_then(|c| c.ctor_this.as_ref())
+        // A NEW frame already owns its receiver. A second owner here would
+        // change the refcount visible inside the constructor.
+        self.this
+            .as_ref()
+            .filter(|_| self.flags & fflags::CTOR != 0)
     }
 
     #[inline]

@@ -2734,24 +2734,7 @@ fn str_increment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must be composed only of alphanumeric ASCII characters");
         return Zval::Null;
     }
-    let mut v = st.to_vec();
-    let mut carry = true;
-    let mut pos = v.len();
-    while carry && pos > 0 {
-        pos -= 1;
-        let c = v[pos];
-        if c == b'z' || c == b'Z' || c == b'9' {
-            v[pos] = if c == b'9' { b'0' } else { c - 25 };
-        } else {
-            v[pos] += 1;
-            carry = false;
-        }
-    }
-    if carry {
-        let first = if v[0] == b'0' { b'1' } else { v[0] };
-        v.insert(0, first);
-    }
-    zs(v)
+    Zval::Str(crate::vm::ops::increment_string(&st))
 }
 
 fn str_decrement(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3649,7 +3632,13 @@ fn spn_impl(args: &CallArgs, accept: bool) -> Zval {
     Zval::Long(byte_span(&st, &mask, l(args, 2, 0), length, accept) as i64)
 }
 
-fn byte_span(st: &[u8], mask: &[u8], off: i64, length: Option<i64>, accept: bool) -> usize {
+pub(crate) fn byte_span(
+    st: &[u8],
+    mask: &[u8],
+    off: i64,
+    length: Option<i64>,
+    accept: bool,
+) -> usize {
     let len = st.len() as i64;
     let start = if off < 0 {
         (len + off).max(0)
@@ -3674,7 +3663,7 @@ fn byte_span(st: &[u8], mask: &[u8], off: i64, length: Option<i64>, accept: bool
         ([a, b], false) => memchr::memchr2(*a, *b, seg).unwrap_or(seg.len()),
         ([a, b, c], false) => memchr::memchr3(*a, *b, *c, seg).unwrap_or(seg.len()),
         ([a], true) => seg.iter().take_while(|c| *c == a).count(),
-        (mask, _) if seg.len() >= 16 && mask.len() >= 4 => {
+        (mask, _) if seg.len() >= 4 && mask.len() >= 4 => {
             // A long input often starts with the delimiter. Avoid building
             // a table when the span ends before consuming any bytes.
             if mask.contains(&seg[0]) != accept {

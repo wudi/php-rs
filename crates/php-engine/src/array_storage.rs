@@ -115,6 +115,18 @@ impl ArraySlot<crate::zval::Zval> {
             Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
         }
     }
+
+    /// A speculative update may not split a held read or promote a slot.
+    #[inline]
+    pub(crate) fn unshared_mut(&mut self) -> Option<&mut crate::zval::Zval> {
+        match &mut self.0 {
+            Repr::Inline(value) => Some(value),
+            Repr::Read(value) => Rc::get_mut(value),
+            Repr::Hole => None,
+            Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
+        }
+    }
+
     /// Start a new immutable version when a previous read is still held.
     /// Zval::clone only shares PHP payload owners; the new Rc allocation is
     /// Rust metadata. Callers return displaced ownership before cleanup.

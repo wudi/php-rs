@@ -1588,6 +1588,7 @@ unsafe extern "C" fn helper_init_method_unfused(ctx: *mut JitCtx, op_idx: u32) -
             {
                 let mut call = crate::vm::Call::new(func.clone());
                 call.called_scope = Some(ce.clone());
+                call.implicit_this = op.op1.is_unused();
                 call.this = Some(o);
                 vm.push_call(fi, call);
                 return 0;
@@ -1814,21 +1815,17 @@ unsafe extern "C" fn helper_fetch_class_const(ctx: *mut JitCtx, op_idx: u32) -> 
         let oa = &*c.oa;
         let fi = c.fi;
         let op = &oa.ops[op_idx as usize];
-        if let Operand::Tmp(dst) = op.result {
-            if op.op1.is_unused() {
-                if let Some(val) = vm.lexical_class_constant(fi, op) {
-                    vm.frames[fi].slots[dst as usize] = val;
-                    return 0;
-                }
-            } else if let Some((id, index)) = oa.class_constant_cache.get_named(op.jmp) {
-                let frame = &vm.frames[fi];
-                if let Some(Some(val)) = crate::class::query_class_by_id(id, |class| {
-                    Vm::cached_class_constant_value(frame, class, index)
-                }) {
-                    vm.frames[fi].slots[dst as usize] = val;
-                    return 0;
-                }
-            }
+        let frame = &vm.frames[fi];
+        if let Operand::Tmp(dst) = op.result
+            && let Some(val) = Vm::cached_class_constant(
+                oa,
+                frame.scope.as_deref(),
+                frame.called_scope.as_deref(),
+                op,
+            )
+        {
+            vm.frames[fi].slots[dst as usize] = val;
+            return 0;
         }
         helper_exec_op_seq(ctx, op_idx)
     }
@@ -2132,7 +2129,7 @@ unsafe extern "C" fn helper_fe_fetch(ctx: *mut JitCtx, op_idx: u32) -> u64 {
     }
 }
 
-/// Fast `New` with fused `New + Send* + DoFcall`, falling back to `vm.op_new`.
+/// Share constructor entry and argument handling with the interpreter.
 unsafe extern "C" fn helper_op_new(ctx: *mut JitCtx, op_idx: u32) -> u64 {
     unsafe {
         let c = &mut *ctx;
@@ -2151,21 +2148,10 @@ unsafe extern "C" fn helper_op_new(ctx: *mut JitCtx, op_idx: u32) -> u64 {
             fast_pure: false,
             direct_fuse_tried: true,
         };
-        if vm.try_direct_fused_new(fi, &mut cursor) {
+        vm.op_new(fi, &mut cursor);
+        if cursor.ip != ip {
             c.timeout_countdown = cursor.timeout_countdown as i64;
-            if vm.frames.len() != c.depth {
-                return u64::MAX;
-            }
-            if vm.safepoint.get() == 0 && vm.exception.is_none() && !vm.exiting && !vm.bailout {
-                return (cursor.ip + 1) as u64;
-            }
-            vm.frames[fi].ip = cursor.ip as u32 + 1;
-            return finish_slow_events(c, vm, oa, cursor.ip);
         }
-        if vm.exception.is_some() || vm.exiting || vm.bailout {
-            return finish_slow_events(c, vm, oa, ip);
-        }
-        vm.op_new(fi, op, ip);
         if vm.frames.len() != c.depth {
             return u64::MAX;
         }

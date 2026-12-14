@@ -677,16 +677,13 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             };
         }
         let mut out = ZArray::with_capacity(a.len());
-        for entry in a.entry_cursors() {
-            let Some(key) = entry.key_read() else {
+        for position in 0..a.used() {
+            let Some((key, value)) = a.map_input_at(position) else {
                 continue;
             };
-            let c = clone_call(&call);
-            let Some(value) = entry.query(|_, value| value.deref()) else {
-                continue;
+            let Some(r) = vm.invoke_call_fixed(clone_call(&call), [value]) else {
+                return Zval::Null;
             };
-            let r = vm.invoke_call_fixed(c, [value]);
-            let Some(r) = r else { return Zval::Null };
             out.set(key.clone(), r);
         }
         return Zval::arr(out);
@@ -757,6 +754,7 @@ pub(crate) fn clone_call(c: &crate::vm::Call) -> crate::vm::Call {
         is_ctor: false,
         dynamic: c.dynamic,
         extra_named: c.extra_named,
+        implicit_this: false,
     }
 }
 
@@ -793,16 +791,19 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Some(key) = entry.key_read() else {
             continue;
         };
-        let Some(cargs) = entry.query(|_, value| match mode {
-            2 => ArgumentValues::from([key_zval(&key)]),
-            1 => ArgumentValues::from([value.deref(), key_zval(&key)]),
-            _ => ArgumentValues::from([value.deref()]),
-        }) else {
-            continue;
+        let result = if mode == 2 {
+            vm.invoke_call_fixed(clone_call(&call), [key_zval(&key)])
+        } else {
+            let Some(value) = entry.query(|_, value| value.deref()) else {
+                continue;
+            };
+            if mode == 1 {
+                vm.invoke_call_fixed(clone_call(&call), [value, key_zval(&key)])
+            } else {
+                vm.invoke_call_fixed(clone_call(&call), [value])
+            }
         };
-        let Some(r) = vm.invoke_call_values(clone_call(&call), cargs) else {
-            return Zval::Null;
-        };
+        let Some(r) = result else { return Zval::Null };
         if truthy(&r) {
             // array.c copies operand after the callback, while the foreach
             // key was cached before it. A pending Fiber write can change it.
@@ -825,12 +826,11 @@ fn array_reduce(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(call) = prepare_cb(vm, &arg(args, 1)) else {
         return Zval::Null;
     };
-    for entry in a.entry_cursors() {
-        let c = clone_call(&call);
-        let Some(value) = entry.query(|_, value| value.deref()) else {
+    for position in 0..a.used() {
+        let Some(value) = a.query_entry_at(position, |_, value| value.deref()) else {
             continue;
         };
-        let Some(r) = vm.invoke_call_values(c, ArgumentValues::from([acc, value])) else {
+        let Some(r) = vm.invoke_call_fixed(clone_call(&call), [acc, value]) else {
             return Zval::Null;
         };
         acc = r;
@@ -1666,11 +1666,10 @@ fn find_impl(vm: &mut Vm, args: &CallArgs, want: u8) -> Zval {
                 continue;
             }
         }
-        let Some(cargs) = entry.query(|_, v| ArgumentValues::from([v.deref(), key_zval(&k)]))
-        else {
+        let Some(cargs) = entry.query(|_, v| [v.deref(), key_zval(&k)]) else {
             continue;
         };
-        let Some(r) = vm.invoke_call_values(clone_call(&call), cargs) else {
+        let Some(r) = vm.invoke_call_fixed(clone_call(&call), cargs) else {
             return Zval::Null;
         };
         let t = truthy(&r);
@@ -2178,7 +2177,7 @@ fn do_sort(
                     SortBy::Key => (x.0.to_zval(), y.0.to_zval()),
                 };
                 let (x, y) = pair(a, b);
-                match vm.invoke_call_values(clone_call(call), ArgumentValues::from([x, y])) {
+                match vm.invoke_call_fixed(clone_call(call), [x, y]) {
                     Some(Zval::Bool(false)) => {
                         // array.c:849: retry with swapped operands, negate
                         if !deprecation_thrown {
@@ -2190,8 +2189,7 @@ fn do_sort(
                             ));
                         }
                         let (y, x) = pair(a, b);
-                        match vm.invoke_call_values(clone_call(call), ArgumentValues::from([x, y]))
-                        {
+                        match vm.invoke_call_fixed(clone_call(call), [x, y]) {
                             Some(r) => -(vm.to_long_cast(&r).signum() as i32),
                             None => 0,
                         }
@@ -2389,17 +2387,14 @@ fn cmp_key_string(_vm: &mut Vm, x: &Key, y: &Key) -> i32 {
 fn cmp_user(vm: &mut Vm, call: &crate::vm::Call, x: Zval, y: Zval) -> i32 {
     // php_array_user_compare_unstable / _user_key_compare_unstable. The
     // "bool returned" deprecation is emitted by the callback path itself.
-    let r = vm.invoke_call_values(
-        clone_call(call),
-        ArgumentValues::from([x.clone(), y.clone()]),
-    );
+    let r = vm.invoke_call_fixed(clone_call(call), [x.clone(), y.clone()]);
     if vm.exception.is_some() {
         return 0;
     }
     let r = r.unwrap_or(Zval::Null);
     match &r {
         Zval::Bool(false) => {
-            let r2 = vm.invoke_call_values(clone_call(call), ArgumentValues::from([y, x]));
+            let r2 = vm.invoke_call_fixed(clone_call(call), [y, x]);
             if vm.exception.is_some() {
                 return 0;
             }

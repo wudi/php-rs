@@ -244,6 +244,8 @@ fast_builtins! {
     IsA => b"is_a",
     IsSubclassOf => b"is_subclass_of",
     Strtr => b"strtr",
+    MbStrlen => b"mb_strlen",
+    MbCheckEncoding => b"mb_check_encoding",
     MbStrtolower => b"mb_strtolower",
     MbStrtoupper => b"mb_strtoupper",
     ArrayPad => b"array_pad",
@@ -261,8 +263,13 @@ fast_builtins! {
     IsDouble => b"is_double",
 }
 
+struct PositionalParams {
+    by_value: u32,
+    untyped_receives: u32,
+}
+
 struct SharedFunc {
-    positional_values: std::cell::OnceCell<u8>,
+    positional_values: std::cell::OnceCell<PositionalParams>,
     fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
     func: Func,
     _allocation: FixedHeader<FUNC_REQUEST>,
@@ -299,14 +306,56 @@ impl FuncRef {
     /// therefore covers every argument, including a variadic reference.
     #[inline]
     pub(crate) fn accepts_positional_values(&self, count: usize) -> bool {
-        let limit = self.0.positional_values.get_or_init(|| {
-            self.params
+        count <= self.positional_params().by_value as usize
+    }
+
+    #[inline]
+    fn positional_params(&self) -> &PositionalParams {
+        self.0.positional_values.get_or_init(|| {
+            use crate::opcode::{Opcode, Operand};
+            let by_value = self
+                .params
                 .iter()
                 .position(|param| param.by_ref)
-                .and_then(|n| u8::try_from(n).ok())
-                .unwrap_or(u8::MAX)
-        });
-        count <= usize::from(*limit)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(u32::MAX);
+            // Only a supplied argument can skip its receive instruction.
+            // Stop at the first type check or non-parameter instruction.
+            let untyped_receives = match &self.body {
+                FuncBody::User(oa) => self
+                    .params
+                    .iter()
+                    .zip(&oa.ops)
+                    .take(by_value as usize)
+                    .enumerate()
+                    .take_while(|(i, (param, op))| {
+                        param.ty.is_none()
+                            && matches!(op.code, Opcode::Recv | Opcode::RecvInit)
+                            && op.result == Operand::Cv(*i as u32)
+                    })
+                    .count() as u32,
+                _ => 0,
+            };
+            PositionalParams {
+                by_value,
+                untyped_receives,
+            }
+        })
+    }
+
+    /// The direct caller has already validated and copied the positional
+    /// arguments. Missing defaults must still run in the callee.
+    #[inline]
+    pub(crate) fn positional_entry(&self, supplied: u32) -> u32 {
+        supplied.min(self.positional_params().untyped_receives)
+    }
+
+    /// Prepared argument slots can contain holes. Stop at the first one
+    /// so the callee still checks missing arguments and evaluates defaults.
+    #[inline]
+    pub(crate) fn prepared_entry(&self, supplied: u32, slots: &[Zval]) -> u32 {
+        let end = self.positional_entry(supplied) as usize;
+        slots[..end].iter().position(Zval::is_undef).unwrap_or(end) as u32
     }
 
     #[inline]

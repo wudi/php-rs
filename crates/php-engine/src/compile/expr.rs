@@ -1048,6 +1048,14 @@ impl<'e> Compiler<'e> {
         // a CONST operand (its namespaced name only; the global fallback stays
         // a runtime lookup).
         if let Some(v) = self.env.ct_eval_const(&primary) {
+            // zend_new_interned_string_request copies a shared string before
+            // interning it. A literal must not add an owner to a dynamic
+            // constant that remains visible through constant().
+            if let Zval::Str(s) = &v
+                && !s.is_interned()
+            {
+                return Ok(self.lit_str(s));
+            }
             return Ok(self.lit(v));
         }
         let p = self.lit(Zval::Str(primary));

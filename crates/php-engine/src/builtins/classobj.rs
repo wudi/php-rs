@@ -168,13 +168,33 @@ pub fn register_map(o: &ZObj) {
     });
 }
 
-fn live_maps() -> Vec<ZObj> {
-    WEAKMAPS.with(|m| {
-        m.borrow()
-            .iter()
-            .filter_map(|w| w.upgrade().map(ZObj::from_rc))
-            .collect()
-    })
+/// Prune expired registrations once per collection, outside the graph walk.
+pub(crate) fn prune_maps() {
+    WEAKMAPS.with(|maps| maps.borrow_mut().retain(|map| map.strong_count() > 0));
+}
+
+pub(crate) fn has_registered_maps() -> bool {
+    WEAKMAPS.with(|maps| !maps.borrow().is_empty())
+}
+
+/// Release the registry borrow before visiting any map. Pin the entire
+/// snapshot across callbacks, avoiding a vector for a single live map.
+fn for_each_live_map(mut f: impl FnMut(&ZObj)) {
+    let (single, many) = WEAKMAPS.with(|maps| {
+        let maps = maps.borrow();
+        let upgrade = |map: &WeakZObj| map.upgrade().map(ZObj::from_rc);
+        match maps.as_slice() {
+            [] => (None, Vec::new()),
+            [only] => (upgrade(only), Vec::new()),
+            _ => (None, maps.iter().filter_map(upgrade).collect()),
+        }
+    });
+    if let Some(map) = single {
+        f(&map);
+    }
+    for map in many {
+        f(&map);
+    }
 }
 
 /// True when some WeakMap still has an entry for this object.
@@ -191,8 +211,8 @@ pub(crate) fn for_each_key_entry(
     key: *const crate::object::ZObject,
     mut f: impl FnMut(&crate::kernel::rc::KernelRc<crate::object::ZObject>, &Zval),
 ) {
-    for map in live_maps() {
-        with_map(&map, |d| {
+    for_each_live_map(|map| {
+        with_map(map, |d| {
             for (k, v) in d.entries.iter() {
                 let Some(k) = k.upgrade() else { continue };
                 if crate::kernel::rc::KernelRc::as_ptr(&k) == key {
@@ -200,7 +220,7 @@ pub(crate) fn for_each_key_entry(
                 }
             }
         });
-    }
+    });
 }
 
 /// Entries stored in this WeakMap: `(key, value)`.
@@ -208,17 +228,17 @@ pub(crate) fn for_each_map_entry(
     map_ptr: *const crate::object::ZObject,
     mut f: impl FnMut(&crate::kernel::rc::KernelRc<crate::object::ZObject>, &Zval),
 ) {
-    for map in live_maps() {
+    for_each_live_map(|map| {
         if map.as_ptr() != map_ptr {
-            continue;
+            return;
         }
-        with_map(&map, |d| {
+        with_map(map, |d| {
             for (k, v) in d.entries.iter() {
                 let Some(k) = k.upgrade() else { continue };
                 f(&k, v);
             }
         });
-    }
+    });
 }
 
 /// `zend_weakrefs_notify`: a freed object's WeakMap entry (and its value) is
@@ -261,8 +281,8 @@ pub fn purge_collected_keys(dead: &crate::array::FastHashSet<usize>) -> Vec<Zval
     if dead.is_empty() {
         return held;
     }
-    for map in live_maps() {
-        with_map(&map, |d| {
+    for_each_live_map(|map| {
+        with_map(map, |d| {
             let mut i = 0;
             while i < d.entries.len() {
                 let dead_key = match d.entries[i].0.upgrade() {
@@ -276,7 +296,7 @@ pub fn purge_collected_keys(dead: &crate::array::FastHashSet<usize>) -> Vec<Zval
                 }
             }
         });
-    }
+    });
     held
 }
 
@@ -1472,17 +1492,14 @@ fn class_uses(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn spl_object_id(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    match arg(a, 0) {
-        Zval::Obj(o) => Zval::Long(o.handle() as i64),
-        _ => Zval::Null,
-    }
+    a.object_handle(0)
+        .map_or(Zval::Null, |handle| Zval::Long(i64::from(handle)))
 }
 
 fn spl_object_hash(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    match arg(a, 0) {
-        Zval::Obj(o) => Zval::str(format!("{:032x}", o.handle())),
-        _ => Zval::Null,
-    }
+    a.object_handle(0).map_or(Zval::Null, |handle| {
+        Zval::str(format!("{handle:016x}0000000000000000"))
+    })
 }
 
 /// One entry of `spl_autoload_functions` (`autoload_func_info`): the handler

@@ -7,4 +7,6 @@ $t = hrtime(true);
 for ($i = 0; $i < $n; $i++) {
     $s = $s + $a[$i & 7];
 }
-echo (hrtime(true) - $t) / $n, "\n";
+$elapsed = hrtime(true) - $t;
+if ($s !== intdiv($n, 8) * 36) throw new LogicException("Unexpected sum $s");
+echo $elapsed / $n, "\n";

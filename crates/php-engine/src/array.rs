@@ -65,12 +65,16 @@ impl From<&str> for Key {
 }
 
 /// `_zend_handle_numeric_str_ex`.
+#[inline]
 pub fn numeric_key(b: &[u8]) -> Option<i64> {
-    let (neg, digits) = match b.first()? {
-        b'-' => (true, &b[1..]),
-        b'0'..=b'9' => (false, b),
-        _ => return None,
-    };
+    match b.first()? {
+        b'-' => numeric_digits(&b[1..], true),
+        b'0'..=b'9' => numeric_digits(b, false),
+        _ => None,
+    }
+}
+
+fn numeric_digits(digits: &[u8], neg: bool) -> Option<i64> {
     if digits.is_empty() || digits.len() > 19 || !digits.iter().all(|c| c.is_ascii_digit()) {
         return None;
     }
@@ -1044,22 +1048,16 @@ impl ArrayBody {
     pub fn get(&self, k: &Key) -> Option<&Zval> {
         self.find_pos(k).map(|p| &**self.val_slot(p))
     }
-    #[inline]
+    #[inline(always)]
     pub fn get_int(&self, i: i64) -> Option<&Zval> {
-        if self.storage_flags.get() & 1 != 0 {
-            return None;
-        }
-        match &self.data {
-            ArrayData::Packed(slots) => {
-                if i >= 0 && (i as usize) < slots.len() {
-                    let s = &slots[i as usize];
-                    if s.is_undef() { None } else { Some(s) }
-                } else {
-                    None
-                }
+        if let ArrayData::Packed(slots) = &self.data {
+            if self.storage_flags.get() & 1 != 0 {
+                return None;
             }
-            ArrayData::Hash(_, _) => self.get(&Key::Int(i)),
+            let value: &Zval = slots.get(usize::try_from(i).ok()?)?;
+            return (!value.is_undef()).then_some(value);
         }
+        self.get(&Key::Int(i))
     }
     /// Exact string-key lookup (no numeric normalization).
     pub fn get_str(&self, k: &[u8]) -> Option<&Zval> {
@@ -1081,19 +1079,10 @@ impl ArrayBody {
         self.get(key).map(query)
     }
 
-    #[inline]
-    pub fn query_int<R>(&self, key: i64, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        self.get_int(key).map(query)
-    }
-
     /// Exact string-key query (no numeric normalization); see `Self::query`.
     #[inline]
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
         self.get_str(key).map(query)
-    }
-
-    pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
-        self.find_zstr_pos(key).map(|pos| query(self.val_slot(pos)))
     }
 
     pub fn contains_key(&self, k: &Key) -> bool {
@@ -1244,6 +1233,11 @@ impl ArrayBody {
         if let Some(p) = self.find_pos(&k) {
             return (p, false);
         }
+        (self.insert_missing(k, default), true)
+    }
+
+    /// The caller has checked that the key is absent under this same borrow.
+    fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
         if let Key::Int(i) = k {
             self.bump_next_free(i);
@@ -1259,14 +1253,14 @@ impl ArrayBody {
                     while (slots.len() as i64) < i {
                         slots.push(ArraySlot::hole());
                     }
-                    slots.push(ArraySlot::new(default));
+                    slots.push(ArraySlot::new(value));
                     self.n_live += 1;
-                    return (slots.len() - 1, true);
+                    return slots.len() - 1;
                 }
             }
         }
         self.convert_to_hash();
-        (self.hash_insert_new(k, default), true)
+        self.hash_insert_new(k, value)
     }
 
     pub fn entry_at_pos_mut(&mut self, p: usize) -> &mut Zval {
@@ -2229,6 +2223,14 @@ mod escaping_bucket_tests {
         let cleanup = Reenter(token.clone());
         assert!(
             table
+                .query_zstr(&ZStr::from_slice(b"missing"), move |_| {
+                    let _keep = &cleanup;
+                })
+                .is_none()
+        );
+        let cleanup = Reenter(token.clone());
+        assert!(
+            table
                 .query_entry_at(99, move |_, _| {
                     let _keep = &cleanup;
                 })
@@ -2271,7 +2273,7 @@ mod escaping_bucket_tests {
         table.for_each_entry(move |_, _| {
             let _keep = &cleanup;
         });
-        assert_eq!(token.query(|v| matches!(v, Zval::Long(9))), Some(true));
+        assert_eq!(token.query(|v| matches!(v, Zval::Long(10))), Some(true));
     }
 
     #[test]

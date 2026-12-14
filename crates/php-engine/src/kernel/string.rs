@@ -31,7 +31,17 @@ pub(crate) struct PhpStringHeader {
     pub(crate) cap: u32,
     /// RequestHeap bin (`0..NUM_BINS`) or `LARGE_BIN`.
     pub(crate) bin: u8,
-    _pad: [u8; 7],
+    /// Shared result of successful UTF-8 validation of these exact bytes.
+    checked_utf8: Cell<bool>,
+    _pad: [u8; 6],
+}
+
+impl PhpStringHeader {
+    #[inline]
+    fn invalidate_content(&self) {
+        self.hash.set(0);
+        self.checked_utf8.set(false);
+    }
 }
 
 const _: () = {
@@ -113,16 +123,23 @@ impl Clone for StringHandle {
 impl Drop for StringHandle {
     #[inline(always)]
     fn drop(&mut self) {
+        // Keep the shared-owner decrement small enough to inline at drop sites.
+        #[inline(never)]
+        fn free_last(string: &StringHandle) {
+            let header = string.header();
+            let total_cap = HEADER_SIZE + header.cap as usize;
+            let bin = header.bin;
+            // SAFETY: the last owner releases the original header and payload
+            // together, using the allocation's recorded bin and capacity.
+            unsafe { free_bytes(string.ptr.cast::<u8>(), bin, total_cap) };
+        }
+
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.string_drops);
         let header = self.header();
         let rc = header.rc.get();
         if rc == 1 {
-            unsafe {
-                let total_cap = HEADER_SIZE + header.cap as usize;
-                let bin = header.bin;
-                free_bytes(self.ptr.cast::<u8>(), bin, total_cap);
-            }
+            free_last(self);
         } else {
             header.rc.set(rc - 1);
         }
@@ -159,7 +176,8 @@ impl StringHandle {
                     len: len_u32,
                     cap: cap_u32,
                     bin,
-                    _pad: [0; 7],
+                    checked_utf8: Cell::new(false),
+                    _pad: [0; 6],
                 },
             );
             if len != 0 {
@@ -199,6 +217,26 @@ impl StringHandle {
     #[inline]
     pub(crate) fn from_slice(bytes: &[u8]) -> Self {
         Self::alloc_with_bytes(bytes, bytes.len(), StringViewFlags::Plain)
+    }
+
+    /// Allocate the complete result and initialize the prefix in one step.
+    #[inline]
+    pub(crate) fn concat(left: &[u8], right: &[u8]) -> Self {
+        let len = left
+            .len()
+            .checked_add(right.len())
+            .expect("string length overflow");
+        let len_u32 = u32::try_from(len).expect("string length exceeds u32::MAX");
+        let out = Self::alloc_with_bytes(left, len, StringViewFlags::Plain);
+        // SAFETY: out is fresh, uniquely owned and has room for both spans.
+        // The inputs may alias each other but neither can overlap out.
+        // Publish the full length only after initializing the suffix.
+        unsafe {
+            let data = out.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            ptr::copy_nonoverlapping(right.as_ptr(), data.add(left.len()), right.len());
+            (*out.ptr.as_ptr()).len = len_u32;
+        }
+        out
     }
 
     #[inline]
@@ -260,6 +298,16 @@ impl StringHandle {
         }
     }
 
+    #[inline]
+    pub(crate) fn checked_utf8(&self) -> bool {
+        self.header().checked_utf8.get()
+    }
+
+    #[inline]
+    pub(crate) fn mark_checked_utf8(&self) {
+        self.header().checked_utf8.set(true);
+    }
+
     #[inline(always)]
     pub(crate) fn cached_hash(&self) -> u64 {
         self.header().hash.get()
@@ -283,7 +331,7 @@ impl StringHandle {
         self.flags = StringViewFlags::Plain;
         let h = self.header();
         if h.rc.get() == 1 && (h.cap as usize) >= min_cap {
-            h.hash.set(0);
+            h.invalidate_content();
             return;
         }
         // Grow geometrically when extending to avoid quadratic reallocations.
@@ -328,7 +376,7 @@ impl StringHandle {
         self.flags = StringViewFlags::Plain;
         let h = self.header();
         if h.rc.get() == 1 && (h.cap as usize) >= new_len {
-            h.hash.set(0);
+            h.invalidate_content();
         } else {
             let replacement =
                 Self::alloc_with_bytes(self.as_bytes(), new_len, StringViewFlags::Plain);
@@ -365,7 +413,7 @@ impl StringHandle {
         self.flags = StringViewFlags::Plain;
         let h = self.header();
         if h.rc.get() == 1 {
-            h.hash.set(0);
+            h.invalidate_content();
             unsafe {
                 (*self.ptr.as_ptr()).len = 0;
             }
@@ -391,7 +439,7 @@ impl StringHandle {
     }
 
     #[inline]
-    fn unique_bytes_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn unique_bytes_mut(&mut self) -> &mut [u8] {
         let len = self.header().len as usize;
         self.ensure_unique_cap(len);
         // SAFETY: the initialized payload is now exclusively owned, with
@@ -438,6 +486,20 @@ mod tests {
 
         s.append_self();
         assert_eq!(s.as_bytes(), b"hello worldhello world");
+    }
+
+    #[test]
+    fn concat_copies_overlapping_inputs_into_independent_storage() {
+        let input = StringHandle::from_slice(b"ab\0cd");
+        let bytes = input.as_bytes();
+        let joined = StringHandle::concat(&bytes[..3], &bytes[2..]);
+        assert_eq!(joined.as_bytes(), b"ab\0\0cd");
+        assert_eq!(StringHandle::concat(&[], bytes).as_bytes(), bytes);
+        assert_eq!(StringHandle::concat(bytes, &[]).as_bytes(), bytes);
+        assert!(StringHandle::concat(&[], &[]).as_bytes().is_empty());
+        assert_eq!(input.rc_count(), 1);
+        assert_eq!(joined.rc_count(), 1);
+        assert!(!StringHandle::ptr_eq(&input, &joined));
     }
 
     #[test]

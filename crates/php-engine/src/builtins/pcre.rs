@@ -951,7 +951,18 @@ fn match_impl(
 ) -> Zval {
     let subject: &[u8] = subject_str;
     if let Some(sp) = subpats {
-        set_ref(sp, Zval::new_arr());
+        // zend_try_array_init releases the old payload with the untyped
+        // output set to null. A destructor can read it or reenter PCRE.
+        let empty = Zval::new_arr();
+        if let Zval::Ref(r) = sp
+            && !r.has_sources()
+        {
+            drop(r.set(Zval::Null));
+            if crate::object::dtors_pending() {
+                vm.run_dtors_safe();
+            }
+        }
+        set_ref(sp, empty);
     }
     let mut subpats_order = if global { PREG_PATTERN_ORDER } else { 0 };
     let (offset_capture, unmatched_as_null) = (

@@ -54,9 +54,12 @@ impl ValueBuffer {
 
     /// Parameter CVs already occupy the leading slots. Only initialize the
     /// remaining locals once the call has passed argument validation.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn take_frame_slots(&mut self, count: usize) -> Self {
-        if !self.is_empty() && self.capacity() >= count && self.len() <= count {
+        if self.is_empty() {
+            return Self::undef(count);
+        }
+        if self.capacity() >= count && self.len() <= count {
             let mut slots = std::mem::take(self);
             slots.resize_undef(count);
             return slots;
@@ -111,7 +114,7 @@ impl ValueBuffer {
 impl Drop for ValueBuffer {
     #[inline(always)]
     fn drop(&mut self) {
-        if !self.values.is_on_stack() {
+        if !self.values.is_on_stack() && !self.values.is_empty() {
             self.values.retire_slots();
         }
     }
@@ -189,6 +192,16 @@ pub(crate) struct SlotPool {
 }
 
 impl SlotPool {
+    /// Reserve the final frame while evaluating the remaining arguments.
+    /// A nested call gets a disjoint reservation, including across suspension.
+    #[inline(always)]
+    pub(crate) fn pending(&mut self, count: usize) -> ValueBuffer {
+        match ArgumentValues::try_stack_capacity(count) {
+            Some(values) => ValueBuffer::from_values(values),
+            None => self.acquire(count),
+        }
+    }
+
     #[inline]
     pub(crate) fn acquire(&mut self, count: usize) -> ValueBuffer {
         if count > 128 {
@@ -218,6 +231,56 @@ impl SlotPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_stack_arguments_transfer_and_reclaim_out_of_order() {
+        let _request = crate::RequestGuard::begin();
+        let mut pool = SlotPool::default();
+        let mut first = pool.pending(12);
+        assert!(first.is_empty() && first.is_on_stack());
+        let ptr = first.as_ptr();
+        first.push(Zval::Long(7));
+        let mut second = pool.pending(6);
+        second.push(Zval::Long(8));
+        let frame = first.take_frame_slots(12);
+        assert_eq!(frame.as_ptr(), ptr);
+        assert!(matches!(frame[0], Zval::Long(7)));
+        assert!(frame[1..].iter().all(Zval::is_undef));
+        drop(frame);
+        assert!(matches!(second[0], Zval::Long(8)));
+        drop(second);
+
+        let reused = ValueBuffer::undef(18);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert!(reused.iter().all(Zval::is_undef));
+        assert!(!pool.pending(513).is_on_stack());
+    }
+
+    #[test]
+    fn moved_pending_values_leave_undefined_stack_slots() {
+        let _request = crate::RequestGuard::begin();
+        let mut pool = SlotPool::default();
+        let mut args = pool.pending(3);
+        let ptr = args.as_ptr();
+        args.push(Zval::Long(1));
+        args.push(Zval::str("second"));
+        args.push(Zval::Long(3));
+        let tail = args.split_off(2);
+        let mut iter = args.into_iter();
+        let last = iter.next_back().unwrap();
+        drop(iter);
+        let mut grown = pool.pending(3);
+        assert_eq!(grown.as_ptr(), ptr);
+        for i in 0..4 {
+            grown.push(Zval::Long(i));
+        }
+        assert!(!grown.is_on_stack());
+        let reused = ValueBuffer::undef(3);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert!(reused.iter().all(Zval::is_undef));
+        assert!(matches!(tail[0], Zval::Long(3)));
+        assert!(matches!(last, Zval::Str(s) if s.as_bytes() == b"second"));
+    }
 
     #[test]
     fn recycled_arguments_only_initialize_live_slots() {

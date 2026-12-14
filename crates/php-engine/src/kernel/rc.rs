@@ -208,6 +208,23 @@ impl<T> KernelRc<T> {
     }
 }
 
+/// Release the single strong count owned by a temporary object read.
+/// Consume the whole handle here so no caller can decrement a borrowed Rc.
+/// A final owner still runs ZObj::drop, including destructor queue handling.
+#[inline]
+pub(crate) fn release_object_read(object: crate::object::ZObj) {
+    let strong = &object.rc().inner().strong;
+    let count = strong.get();
+    if count > 1 {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.rc_drops);
+        // ZObj contains exactly one KernelRc. Its non-final drop would
+        // notify the collector about a PHP owner that never existed.
+        strong.set(count - 1);
+        std::mem::forget(object);
+    }
+}
+
 impl<T> Clone for KernelRc<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
@@ -231,7 +248,7 @@ impl<T> Deref for KernelRc<T> {
 }
 
 impl<T> Drop for KernelRc<T> {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.rc_drops);
@@ -239,24 +256,24 @@ impl<T> Drop for KernelRc<T> {
         let s = inner.strong.get() - 1;
         inner.strong.set(s);
         if s == 0 {
-            struct WeakReleaseGuard<T>(NonNull<RcInner<T>>);
-            impl<T> Drop for WeakReleaseGuard<T> {
-                fn drop(&mut self) {
-                    unsafe {
-                        let inner = self.0.as_ref();
-                        let w = inner.weak.get() - 1;
-                        inner.weak.set(w);
-                        if w == 0 {
-                            free_rc_inner(self.0);
-                        }
-                    }
-                }
-            }
-            let _guard = WeakReleaseGuard(self.ptr);
-            unsafe {
-                ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value);
-            }
+            self.drop_last();
         }
+    }
+}
+
+impl<T> KernelRc<T> {
+    // Keep shared releases independent of payload destruction and unwinding.
+    #[inline(never)]
+    fn drop_last(&mut self) {
+        // Transfer the implicit weak count to a guard. It keeps the header
+        // alive until the payload is gone, including when its drop unwinds.
+        let _guard = KernelWeak {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        };
+        // SAFETY: only the last strong owner reaches this point. The strong
+        // count is already zero, so weak handles cannot revive the value.
+        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*self.ptr.as_ptr()).value)) };
     }
 }
 
@@ -288,7 +305,8 @@ impl<T> KernelWeak<T> {
         if self.is_dangling() {
             0
         } else {
-            unsafe { self.ptr.as_ref().strong.get() }
+            // Only the counts are initialized throughout the weak lifetime.
+            unsafe { (*self.ptr.as_ptr()).strong.get() }
         }
     }
 
@@ -297,12 +315,13 @@ impl<T> KernelWeak<T> {
         if self.is_dangling() {
             return None;
         }
-        let inner = unsafe { self.ptr.as_ref() };
-        let s = inner.strong.get();
+        // SAFETY: the weak owner keeps the counts alive even during drop.
+        let strong = unsafe { &(*self.ptr.as_ptr()).strong };
+        let s = strong.get();
         if s == 0 {
             None
         } else {
-            inner.strong.set(s + 1);
+            strong.set(s + 1);
             Some(KernelRc {
                 ptr: self.ptr,
                 _marker: PhantomData,
@@ -315,8 +334,9 @@ impl<T> Clone for KernelWeak<T> {
     #[inline(always)]
     fn clone(&self) -> Self {
         if !self.is_dangling() {
-            let inner = unsafe { self.ptr.as_ref() };
-            inner.weak.set(inner.weak.get() + 1);
+            // SAFETY: the weak count outlives the payload.
+            let weak = unsafe { &(*self.ptr.as_ptr()).weak };
+            weak.set(weak.get() + 1);
         }
         Self {
             ptr: self.ptr,
@@ -332,9 +352,10 @@ impl<T> Drop for KernelWeak<T> {
             return;
         }
         unsafe {
-            let inner = self.ptr.as_ref();
-            let w = inner.weak.get() - 1;
-            inner.weak.set(w);
+            // The payload may be uninitialized or already destroyed.
+            let weak = &(*self.ptr.as_ptr()).weak;
+            let w = weak.get() - 1;
+            weak.set(w);
             if w == 0 {
                 free_rc_inner(self.ptr);
             }
@@ -372,6 +393,29 @@ mod tests {
 
         assert_eq!(KernelRc::try_unwrap(a).ok(), Some(123));
         assert_eq!(KernelRc::try_unwrap(b).ok(), Some(99));
+    }
+
+    #[test]
+    fn last_release_keeps_only_the_weak_header_during_unwind() {
+        struct Owner(KernelWeak<Owner>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                assert_eq!(self.0.strong_count(), 0);
+                assert!(self.0.upgrade().is_none());
+                panic!("owner dropped");
+            }
+        }
+        let value = KernelRc::new_cyclic(|weak| Owner(weak.clone()));
+        let weak = KernelRc::downgrade(&value);
+        let copy = value.clone();
+        drop(value);
+        assert_eq!(weak.strong_count(), 1);
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(copy)))
+            .expect_err("last owner should unwind");
+        assert_eq!(error.downcast_ref::<&str>(), Some(&"owner dropped"));
+        assert!(weak.upgrade().is_none());
+        // SAFETY: this weak handle still owns the header. The value is gone.
+        assert_eq!(unsafe { (*weak.ptr.as_ptr()).weak.get() }, 1);
     }
 
     #[test]
