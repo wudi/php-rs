@@ -69,6 +69,9 @@ pub trait CompileEnv {
     fn function_location(&self, _lcname: &[u8]) -> Option<(ZStr, u32)> {
         None
     }
+    fn is_preloaded_function(&self, _lcname: &[u8], _file: &[u8], _line: u32) -> bool {
+        false
+    }
     /// Internal extension declaration mode. This accepts reserved internal
     /// function names such as `assert` when compiling extension metadata.
     fn is_stub(&self) -> bool {

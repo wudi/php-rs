@@ -444,7 +444,9 @@ impl Vm<'_> {
 
     pub(crate) fn setup_closure_frame(&mut self, f: &mut Frame, c: ZObj) {
         if let Extra::Closure(d) = &*c.extra.borrow() {
-            f.scope = d.scope.clone();
+            if f.scope.is_none() {
+                f.scope = d.scope.clone();
+            }
             if f.this.is_none() {
                 f.this = d.this.clone();
             }

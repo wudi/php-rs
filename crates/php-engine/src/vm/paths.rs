@@ -1708,6 +1708,132 @@ impl Vm<'_> {
         {
             return;
         }
+        let consume_tmp = |vm: &mut Self, operand: Operand| {
+            if let Operand::Tmp(i) = operand {
+                let _ = std::mem::take(&mut vm.frames[fi].slots[i as usize]);
+            }
+        };
+        let read_op_data = |vm: &mut Self| match data {
+            Operand::Cv(i) => match &vm.frames[fi].slots[i as usize] {
+                Zval::Undef => {
+                    vm.undefined_cv(fi, i);
+                    Zval::Null
+                }
+                v => v.clone(),
+            },
+            d if !compound && matches!(d, Operand::Tmp(_)) => vm.rd_raw(fi, d),
+            d => vm.rd(fi, d),
+        };
+        if !compound && let Loc::Ptr(p) = &w.loc {
+            match p.kind(self) {
+                Kind::Other => {
+                    self.plain_error("Cannot use a scalar value as an array");
+                    consume_tmp(self, op.op2);
+                    consume_tmp(self, data);
+                    return;
+                }
+                Kind::String if matches!(op.op2, Operand::Unused) => {
+                    self.plain_error("[] operator not supported for strings");
+                    consume_tmp(self, data);
+                    return;
+                }
+                Kind::Null | Kind::False => {
+                    if self.promotion_forbidden(&w.keep, p) {
+                        consume_tmp(self, op.op2);
+                        consume_tmp(self, data);
+                        return;
+                    }
+                    let was_false = p.kind(self) == Kind::False;
+                    let promoted = ArrayHandle::new(crate::array::ZArray::new());
+                    drop(p.replace(self, Zval::Arr(ArrayHandle::clone(&promoted))));
+                    if was_false {
+                        self.deprecated("Automatic conversion of false to array is deprecated");
+                        if self.exception.is_some() {
+                            consume_tmp(self, op.op2);
+                            consume_tmp(self, data);
+                            return;
+                        }
+                        if ArrayHandle::strong_count(&promoted) == 1 {
+                            consume_tmp(self, op.op2);
+                            consume_tmp(self, data);
+                            self.set(fi, op.result, Zval::Null);
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if p.kind(self) == Kind::Array {
+                p.array_update(self, |array| {
+                    ArrayHandle::make_mut(array);
+                });
+                let arr_guard = p.array_read(self, ArrayHandle::clone);
+                let resolved_key = if matches!(op.op2, Operand::Unused) {
+                    None
+                } else {
+                    let key_val = self.rd(fi, op.op2);
+                    if self.exception.is_some() {
+                        consume_tmp(self, data);
+                        return;
+                    }
+                    if arr_guard
+                        .as_ref()
+                        .is_some_and(|g| ArrayHandle::strong_count(g) == 1)
+                    {
+                        consume_tmp(self, data);
+                        self.set(fi, op.result, Zval::Null);
+                        return;
+                    }
+                    let slow = matches!(
+                        key_val.deref(),
+                        Zval::Double(_) | Zval::Null | Zval::Undef | Zval::Resource(_)
+                    );
+                    let Some(k) = self.dim_to_key(&key_val, DimCtx::Write) else {
+                        consume_tmp(self, data);
+                        return;
+                    };
+                    if slow
+                        && let Some(g) = &arr_guard
+                        && p.array_read(self, |array| {
+                            ArrayHandle::ptr_eq(array, g) && ArrayHandle::strong_count(array) == 2
+                        }) != Some(true)
+                    {
+                        consume_tmp(self, data);
+                        if self.exception.is_none() {
+                            self.set(fi, op.result, Zval::Null);
+                        }
+                        return;
+                    }
+                    Some(k)
+                };
+                let v = read_op_data(self);
+                if self.exception.is_some() {
+                    return;
+                }
+                if arr_guard
+                    .as_ref()
+                    .is_some_and(|g| ArrayHandle::strong_count(g) == 1)
+                {
+                    self.set(fi, op.result, Zval::Null);
+                    return;
+                }
+                drop(arr_guard);
+                let Loc::Ptr(p) = w.loc else { unreachable!() };
+                let r = self.assign_dim_array_entry(
+                    p,
+                    resolved_key,
+                    v,
+                    !matches!(op.result, Operand::Unused),
+                );
+                drop(w.keep);
+                if let Some(r) = r
+                    && self.exception.is_none()
+                {
+                    self.set(fi, op.result, r);
+                }
+                return;
+            }
+        }
         // FETCH_DIM_WRITE promotes false before OP2 is read. Its deprecation
         // handler may replace the owner, in which case the outer write is
         // abandoned and the offset expression is never evaluated.
@@ -1745,17 +1871,7 @@ impl Vm<'_> {
         // OP_DATA keeps its reference until the array has been separated:
         // Zend dereferences it after SEPARATE_ARRAY, so `$a[] = $tmp` with
         // `$tmp` a reference to `$a` appends `$a` itself, not a copy.
-        let v = match data {
-            Operand::Cv(i) => match &self.frames[fi].slots[i as usize] {
-                Zval::Undef => {
-                    self.undefined_cv(fi, i);
-                    Zval::Null
-                }
-                v => v.clone(),
-            },
-            d if !compound && matches!(d, Operand::Tmp(_)) => self.rd_raw(fi, d),
-            d => self.rd(fi, d),
-        };
+        let v = read_op_data(self);
         if self.exception.is_some() {
             return;
         }
@@ -1903,66 +2019,7 @@ impl Vm<'_> {
                 // Zend dereferences a CV/TMP OP_DATA only after SEPARATE_ARRAY,
                 // so a reference to the container itself appends the very
                 // same array (`$a[] = &$a`), not a copy.
-                let self_ref = {
-                    p.array_read(self, |array| match &v {
-                        Zval::Ref(reference) => match &*reference.borrow() {
-                            Zval::Arr(value) => ArrayHandle::ptr_eq(array, value),
-                            _ => false,
-                        },
-                        _ => false,
-                    })
-                }
-                .unwrap_or(false);
-                let mut slot = p.replace(self, Zval::Undef).into_value();
-                let Zval::Arr(rc) = &mut slot else {
-                    return None;
-                };
-                let a = ArrayHandle::make_mut(rc);
-                if self_ref {
-                    let position = match k {
-                        None => match a.push(Zval::Null) {
-                            Some(position) => position,
-                            None => {
-                                self.plain_error("Cannot add element to the array as the next element is already occupied");
-                                drop(p.replace(self, slot));
-                                return None;
-                            }
-                        },
-                        Some(k) => {
-                            let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                            pos
-                        }
-                    };
-                    let value = Zval::Arr(ArrayHandle::clone(rc));
-                    drop(rc.native_replace_at(position, value));
-                    drop(p.replace(self, slot));
-                    return Some(Zval::Null);
-                }
-                let v = v.unref();
-                let out = match k {
-                    // an unused result moves the value in. Cloning it and
-                    // freeing the result would `gc_possible_root` the object
-                    None if !produce_result => match a.push(v) {
-                        Some(_) => None,
-                        None => {
-                            self.plain_error("Cannot add element to the array as the next element is already occupied");
-                            None
-                        }
-                    },
-                    None => match a.push(v.clone()) {
-                        Some(_) => Some(v),
-                        None => {
-                            self.plain_error("Cannot add element to the array as the next element is already occupied");
-                            None
-                        }
-                    },
-                    Some(k) => {
-                        let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                        Some(self.assign_to_array_slot(a, pos, v))
-                    }
-                };
-                drop(p.replace(self, slot));
-                out
+                self.assign_dim_array_entry(p, k, v, produce_result)
             }
             Kind::String => self.assign_string_offset(p, key, v),
             Kind::Object => {
@@ -1977,6 +2034,81 @@ impl Vm<'_> {
                 None
             }
         }
+    }
+
+    fn assign_dim_array_entry(
+        &mut self,
+        p: Slot,
+        k: Option<Key>,
+        v: Zval,
+        produce_result: bool,
+    ) -> Option<Zval> {
+        let self_ref = {
+            p.array_read(self, |array| match &v {
+                Zval::Ref(reference) => match &*reference.borrow() {
+                    Zval::Arr(value) => ArrayHandle::ptr_eq(array, value),
+                    _ => false,
+                },
+                _ => false,
+            })
+        }
+        .unwrap_or(false);
+        let mut slot = p.replace(self, Zval::Undef).into_value();
+        let Zval::Arr(rc) = &mut slot else {
+            return None;
+        };
+        let a = ArrayHandle::make_mut(rc);
+        if self_ref {
+            let position = match k {
+                None => match a.push(Zval::Null) {
+                    Some(position) => position,
+                    None => {
+                        self.plain_error(
+                            "Cannot add element to the array as the next element is already occupied",
+                        );
+                        drop(p.replace(self, slot));
+                        return None;
+                    }
+                },
+                Some(k) => {
+                    let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                    pos
+                }
+            };
+            let value = Zval::Arr(ArrayHandle::clone(rc));
+            drop(rc.native_replace_at(position, value));
+            drop(p.replace(self, slot));
+            return Some(Zval::Null);
+        }
+        let v = v.unref();
+        let out = match k {
+            // an unused result moves the value in. Cloning it and
+            // freeing the result would `gc_possible_root` the object
+            None if !produce_result => match a.push(v) {
+                Some(_) => None,
+                None => {
+                    self.plain_error(
+                        "Cannot add element to the array as the next element is already occupied",
+                    );
+                    None
+                }
+            },
+            None => match a.push(v.clone()) {
+                Some(_) => Some(v),
+                None => {
+                    self.plain_error(
+                        "Cannot add element to the array as the next element is already occupied",
+                    );
+                    None
+                }
+            },
+            Some(k) => {
+                let (pos, _) = a.lookup_or_insert(k, Zval::Null);
+                Some(self.assign_to_array_slot(a, pos, v))
+            }
+        };
+        drop(p.replace(self, slot));
+        out
     }
 
     fn assign_string_offset(

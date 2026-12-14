@@ -391,6 +391,9 @@ impl CompileEnv for Recorder<'_> {
         });
         v
     }
+    fn is_preloaded_function(&self, n: &[u8], file: &[u8], line: u32) -> bool {
+        self.env.is_preloaded_function(n, file, line)
+    }
     fn is_stub(&self) -> bool {
         let v = self.env.is_stub();
         self.record(|| Read::Stub(v));

@@ -372,8 +372,10 @@ impl crate::vm::Vm<'_> {
         } else {
             tried
         };
-        // the allocator is out of memory, so buffered output is dropped
-        self.ob_discard_all();
+        // the allocator is out of memory, so unlocked buffered output is dropped
+        if !self.ob_running {
+            self.ob_discard_all();
+        }
         // zend_handle_delayed_oom / FCALL interrupt: drop any in-flight
         // exception before the Fatal so error_at does not first emit
         // "Warning: Uncaught …" (gh22585 SoapClient bailout).

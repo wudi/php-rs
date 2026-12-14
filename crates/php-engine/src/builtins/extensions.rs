@@ -454,7 +454,9 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("mysqli").with_rust_functions(&[super::mysqli::FUNCS]),
     #[cfg(feature = "ext-odbc")]
     ExtensionDefinition::builtin("odbc").with_rust_functions(&[super::odbc::FUNCS]),
-    ExtensionDefinition::builtin("Zend OPcache").with_zend_extension(),
+    ExtensionDefinition::builtin("Zend OPcache")
+        .with_zend_extension()
+        .with_rust_functions(&[super::opcache::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("pcntl")
         .with_request_hooks(None, Some(super::pcntl::rshutdown))

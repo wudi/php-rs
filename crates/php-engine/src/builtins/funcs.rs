@@ -740,9 +740,9 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(new_this) = arg(args, 0) else {
         return Zval::Null;
     };
-    let Some((func, statics, fake)) =
-        Vm::closure_data(&c, |d| (d.func.clone(), d.statics.clone(), d.fake))
-    else {
+    let Some((func, fake, magic_name, extra_named)) = Vm::closure_data(&c, |d| {
+        (d.func.clone(), d.fake, d.magic_name.clone(), d.extra_named)
+    }) else {
         return Zval::Null;
     };
     // `Closure::call` validates against the new object's class as the scope
@@ -783,21 +783,15 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let mut nf = (*func).clone();
     nf.scope = Some(new_scope.id);
-    let tmp = vm.new_closure(ClosureData {
-        func: FuncRef::new(nf),
-        this: Some(new_this.clone()),
-        scope: Some(new_scope.clone()),
-        called_scope: Some(new_scope),
-        statics: clone_statics(&statics, fake),
-        fake,
-        magic_name: None,
-        extra_named: false,
-    });
+    let mut call = crate::vm::Call::new(FuncRef::new(nf));
+    call.this = Some(new_this.clone());
+    call.called_scope = Some(new_scope);
+    call.magic_name = magic_name;
+    call.extra_named = extra_named;
+    if (!fake || func.is_user()) && call.magic_name.is_none() {
+        call.closure = Some(c.clone());
+    }
     let rest = args.slice(1..).to_values();
-    let fi = vm.caller_frame_idx();
-    let Some(call) = vm.callable_to_call(fi, &Zval::Obj(tmp), false) else {
-        return Zval::Null;
-    };
     if vm
         .frames
         .last()

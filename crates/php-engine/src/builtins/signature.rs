@@ -160,10 +160,12 @@ fn pure_intersection(t: &TypeDecl) -> bool {
 }
 
 fn unlinked_instanceof(
+    vm: &mut Vm,
     ce: &std::rc::Rc<crate::class::ClassEntry>,
     proto: &crate::class::ClassEntry,
 ) -> bool {
     fn walk(
+        vm: &mut Vm,
         ce: &std::rc::Rc<crate::class::ClassEntry>,
         proto: &crate::class::ClassEntry,
         depth: u32,
@@ -174,14 +176,19 @@ fn unlinked_instanceof(
         if depth == 0 {
             return false;
         }
-        if let Some(parent) = &ce.parent
-            && walk(parent, proto, depth - 1)
+        if let Some(parent) = &ce.parent {
+            if walk(vm, parent, proto, depth - 1) {
+                return true;
+            }
+        } else if let Some(pname) = &ce.pending_parent
+            && let Some(parent) = vm.find_class_allow_unlinked(pname)
+            && walk(vm, &parent, proto, depth - 1)
         {
             return true;
         }
-        ce.interfaces.iter().any(|i| walk(i, proto, depth - 1))
+        ce.interfaces.iter().any(|i| walk(vm, i, proto, depth - 1))
     }
-    walk(ce, proto, 64)
+    walk(vm, ce, proto, 64)
 }
 
 fn instances(vm: &mut Vm, child: &[u8], parent: &[u8]) -> Covariance {
@@ -201,7 +208,7 @@ fn instances(vm: &mut Vm, child: &[u8], parent: &[u8]) -> Covariance {
         vm.find_class_allow_unlinked(parent),
     ) {
         (Some(c), Some(p))
-            if unlinked_instanceof(&c, &p) || c.is_subclass_of_name(p.lcname.as_bytes()) =>
+            if unlinked_instanceof(vm, &c, &p) || c.is_subclass_of_name(p.lcname.as_bytes()) =>
         {
             // `is_subclass_of_name` also sees `pending_parent` (a mid-link
             // child whose parent Rc is not installed yet, e.g. C extends B

@@ -131,6 +131,12 @@ impl Vm<'_> {
             f
         };
         let lc = f.name.to_ascii_lowercase();
+        if let Some((pf, pl)) = self.ext.opcache.preloaded_functions.get(lc.as_bytes())
+            && f.op_array().is_some_and(|o| o.filename == *pf)
+            && f.line_start == *pl
+        {
+            return;
+        }
         if self.functions.contains_key(&lc) || self.builtin_fns.contains_key(lc.as_bytes()) {
             let (file, _) = self.current_location();
             let prev = self
@@ -176,6 +182,12 @@ impl Vm<'_> {
         early: bool,
     ) -> Option<Rc<ClassEntry>> {
         let lc = decl.name.to_ascii_lowercase();
+        if let Some((pf, pl)) = self.ext.opcache.preloaded_classes.get(lc.as_bytes())
+            && decl.filename == *pf
+            && decl.line_start == *pl
+        {
+            return self.classes.get(&lc).cloned();
+        }
         let internal = decl.flags & cflags::INTERNAL != 0;
         if self.classes.contains_key(&lc)
             || (!internal && crate::builtins::classes::is_builtin_class(self, &lc))
@@ -249,6 +261,7 @@ impl Vm<'_> {
                 // the name for diagnostics
                 self.linking.remove(&lc);
                 self.classes.remove(&lc);
+                self.recording_errors = None;
                 return None;
             }
         };
@@ -266,7 +279,11 @@ impl Vm<'_> {
             self.class_order.pop();
             self.delayed_obligations.remove(&ce.id);
             self.unresolved_variance.remove(&ce.id);
+            self.recording_errors = None;
             return None;
+        }
+        if !early {
+            self.end_record_errors();
         }
         Some(ce)
     }
@@ -328,6 +345,14 @@ impl Vm<'_> {
                 let pc = match self.find_class(p) {
                     Some(c) => c,
                     None => {
+                        if self.ext.opcache.preload_linking {
+                            self.ext.opcache.preload_link_error = Some((
+                                format!("Unknown parent {}", p.c_str()),
+                                decl.filename.clone(),
+                                decl.line_start,
+                            ));
+                            return None;
+                        }
                         if self.exception.is_none() {
                             self.throw_error_bytes(
                                 "Error",
@@ -434,6 +459,14 @@ impl Vm<'_> {
             let ic = match self.find_class(iname) {
                 Some(c) => c,
                 None => {
+                    if self.ext.opcache.preload_linking {
+                        self.ext.opcache.preload_link_error = Some((
+                            format!("Unknown interface {}", iname.c_str()),
+                            decl.filename.clone(),
+                            decl.line_start,
+                        ));
+                        return None;
+                    }
                     if self.exception.is_none() {
                         self.throw_error_bytes(
                             "Error",
@@ -569,6 +602,14 @@ impl Vm<'_> {
             let tc = match self.find_class(tname) {
                 Some(c) => c,
                 None => {
+                    if self.ext.opcache.preload_linking {
+                        self.ext.opcache.preload_link_error = Some((
+                            format!("Unknown trait {}", tname.c_str()),
+                            decl.filename.clone(),
+                            decl.line_start,
+                        ));
+                        return None;
+                    }
                     if self.exception.is_none() {
                         self.throw_error_bytes(
                             "Error",
@@ -648,6 +689,9 @@ impl Vm<'_> {
             ifaces.push(stringable);
         }
 
+        if !early {
+            let _ = self.begin_record_errors();
+        }
         if cacheable
             && !use_direct_cache
             && !self.unresolved_variance.contains(&id)
@@ -3408,14 +3452,9 @@ impl Vm<'_> {
         v
     }
 
-    /// `zend_update_class_constants`: evaluate every constant AST of `ce` (and
-    /// its parents) up front, e.g. before reflection reads the statics.
+    /// `zend_update_class_constants`: evaluate every constant AST of `ce`
+    /// (`ce.consts` already contains inherited non-overridden constants).
     pub(crate) fn update_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
-        if let Some(p) = &ce.parent
-            && !self.update_class_constants(p)
-        {
-            return false;
-        }
         let consts: Vec<Rc<ClassConst>> = ce.consts.values().cloned().collect();
         for c in consts {
             // `Z_TYPE(c->value) == IS_CONSTANT_AST`

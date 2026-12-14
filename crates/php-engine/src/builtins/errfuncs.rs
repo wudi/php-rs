@@ -1524,6 +1524,11 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             return Zval::Bool(false);
         }
     }
+    if n.starts_with(b"opcache.")
+        && !crate::builtins::opcache::ini_handler(vm, &n, vs.as_bytes(), startup)
+    {
+        return Zval::Bool(false);
+    }
     // OnUpdateErrorLog/OnUpdateMailLog (main.c:721): the runtime handler
     // checks open_basedir and refuses the value; error_log exempts "syslog"
     let log_ini = match n.as_slice() {

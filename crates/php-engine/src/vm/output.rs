@@ -645,6 +645,16 @@ impl Vm<'_> {
             }
             return Some(out);
         }
+        if self.bailout || self.delayed_oom.is_some() {
+            if let Some(b) = self.ob.get_mut(level) {
+                b.disabled = true;
+            }
+            let mut out = data.to_vec();
+            if let Some(b) = self.ob.get_mut(level) {
+                out.extend_from_slice(&std::mem::take(&mut b.data));
+            }
+            return Some(out);
+        }
         match r {
             Some(Zval::Bool(false)) => None,
             Some(v) => Some(self.zval_to_bytes_silent(&v)),

@@ -169,8 +169,16 @@ pub(crate) fn embedded_stub(vm: &mut Vm, fname: &[u8], image: &[u8]) -> Option<V
     let looks_zip = image.starts_with(b"PK\x03\x04");
     let looks_tar = image.len() >= 512 && super::tar::is_tar(image, fname);
     // Uncompressed classic phars compile as ordinary source; only ZIP/TAR
-    // containers and whole-file compression need a rewritten handle.
+    // containers and whole-file compression need a rewritten handle. Still
+    // register a classic phar's archive/alias when its stub is executed
+    // directly (phar_compile_file, issue0115.phpt).
     if !wrapped && !looks_zip && !looks_tar {
+        if image
+            .windows(15)
+            .any(|w| w.eq_ignore_ascii_case(b"__HALT_COMPILER"))
+        {
+            let _ = archive_for(vm, fname);
+        }
         return None;
     }
     let archive = archive_for(vm, fname).ok()?;

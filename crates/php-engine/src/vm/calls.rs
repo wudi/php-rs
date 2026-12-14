@@ -673,6 +673,10 @@ impl Vm<'_> {
                     return None;
                 };
                 let target = target.deref();
+                if !matches!(target, Zval::Obj(_) | Zval::Str(_)) {
+                    self.plain_error("First array member is not a valid class name or object");
+                    return None;
+                }
                 let Zval::Str(mname) = m.deref() else {
                     self.plain_error("Second array member is not a valid method");
                     return None;
@@ -3728,6 +3732,12 @@ impl Vm<'_> {
     /// Read the pending path with BP_VAR_R semantics (FUNC_ARG by value).
     pub(crate) fn path_read(&mut self, fi: usize) -> Zval {
         let path = self.frames[fi].take_path();
+        // ZEND_FETCH_DIM_FUNC_ARG with UNUSED op2 rejects [] for reading
+        // before evaluating an undefined CV base (optimize_func_calls_001).
+        if matches!(path.segs.first(), Some(super::Seg::Dim(None))) {
+            self.plain_error("Cannot use [] for reading");
+            return Zval::Null;
+        }
         let mut borrowed = matches!(path.base, super::PathBase::Slot(_) | super::PathBase::This);
         let mut cur = match path.base {
             super::PathBase::Slot(i) => {
@@ -5537,20 +5547,35 @@ impl Vm<'_> {
         let strict = self.frames[fi].oa.as_ref().is_some_and(|o| o.strict_types);
         // An undefined CV warns here, before the type check. A handler that
         // throws stops the return (`ZVAL_UNDEFINED_OP1` in VERIFY_RETURN_TYPE).
-        let raw = match op.op1 {
-            Operand::Cv(i) if self.frames[fi].slots[i as usize].is_undef() => {
+        let undef_cv = match op.op1 {
+            Operand::Cv(i) if self.frames[fi].slots[i as usize].is_undef() => Some(i),
+            _ => None,
+        };
+        let raw = match undef_cv {
+            Some(i) => {
                 self.undefined_cv(fi, i);
                 if self.exception.is_some() {
                     return;
                 }
                 Zval::Null
             }
-            o => self.rd_raw(fi, o),
+            None => self.rd_raw(fi, op.op1),
         };
         let frame = &self.frames[fi];
         let t = frame.func.ret_type.as_ref().unwrap();
         let ret_cache = frame.oa.as_deref().map(|o| &o.ret_ce_cache);
         if accepts_plain_value_cached(t, &raw, ret_cache) {
+            // Zend's VERIFY_RETURN_TYPE checks the CV in place without
+            // materializing it, so the subsequent RETURN reads the still-undef
+            // CV a second time (GH-16499).
+            if let Some(i) = undef_cv
+                && self.frames[fi].slots[i as usize].is_undef()
+            {
+                self.undefined_cv(fi, i);
+                if self.exception.is_some() {
+                    return;
+                }
+            }
             self.set(fi, op.result, raw);
             return;
         }

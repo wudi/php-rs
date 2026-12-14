@@ -474,6 +474,9 @@ pub struct ServerRequest {
     pub auth_digest: Option<Vec<u8>>,
 }
 
+/// Recorded non-fatal error deferred until compilation/linking completes.
+pub type RecordedError = (i64, Vec<u8>, ZStr, u32);
+
 /// Contiguous VM frames with capacity accounted by their owner.
 pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
 
@@ -653,6 +656,8 @@ pub struct VmState {
     pub exc_handler_call: bool,
     /// the next call is the user error handler (`zend_error`'s `call_user_function`)
     pub error_handler_call: bool,
+    pub recording_errors: Option<Vec<RecordedError>>,
+    pub bypass_error_handler: bool,
     /// `EG(exception_string_param_max_len)`: trace arguments truncate here
     pub exception_param_max_len: i64,
     pub included: crate::array::FastHashSet<ZStr>,
@@ -775,6 +780,7 @@ pub struct VmState {
     pub main_finished: bool,
     /// `opcache.preload` ran once (it happens at startup, not per request)
     pub preload_done: bool,
+    pub in_preload: bool,
     /// native behavior for the builtin class being linked
     pub pending_builtin: Option<&'static crate::builtins::BuiltinClass>,
     /// next id handed out by `resource::make_resource` (ids start at 1)
@@ -926,6 +932,14 @@ impl crate::compile::CompileEnv for Env<'_> {
     fn function_location(&self, lcname: &[u8]) -> Option<(ZStr, u32)> {
         let o = self.vm.functions.get(lcname)?.op_array()?;
         Some((o.filename.clone(), o.line_start))
+    }
+    fn is_preloaded_function(&self, lcname: &[u8], file: &[u8], line: u32) -> bool {
+        self.vm
+            .ext
+            .opcache
+            .preloaded_functions
+            .get(lcname)
+            .is_some_and(|(pf, pl)| pf.as_bytes() == file && *pl == line)
     }
     fn auto_global(&self, name: &[u8]) {
         self.vm.activate_auto_global(name);
@@ -1172,6 +1186,8 @@ impl Vm<'_> {
             in_error_handler: 0,
             exc_handler_call: false,
             error_handler_call: false,
+            recording_errors: None,
+            bypass_error_handler: false,
             exception_param_max_len: 15,
             included: Default::default(),
             included_order: Vec::new(),
@@ -1238,6 +1254,7 @@ impl Vm<'_> {
             strict_types_main: false,
             main_finished: false,
             preload_done: false,
+            in_preload: false,
             pending_builtin: None,
             next_resource_id: 1,
             resources: Vec::new(),
@@ -2467,10 +2484,23 @@ impl Vm<'_> {
                 self.ini_script(b"auto_append_file"),
             )
         };
-        // `opcache.preload` compiles/executes a file at engine startup so its
-        // classes and traits exist before the main script. We have no separate
-        // startup: run it once, before the request's auto_prepend_file.
+        // Initialize Zend OPcache (INI validation, blacklist, file cache, restart).
+        crate::builtins::opcache::startup(self);
+        if self.bailout || self.exiting {
+            return None;
+        }
+        // `opcache.preload` compiles/executes a file at engine startup before
+        // the main script is compiled or executed.
         let preload = self.ini_script(b"opcache.preload");
+        if !self.preload_done {
+            self.preload_done = true;
+            if let Some(p) = &preload {
+                crate::builtins::opcache::run_preload(self, p);
+                if self.bailout || self.exiting {
+                    return None;
+                }
+            }
+        }
         let startup_usage = crate::mem::snapshot_usage();
         let mut ret = None;
         let embedded_stub = if direct {
@@ -2511,12 +2541,6 @@ impl Vm<'_> {
                 // Exclude compiler/frame bookkeeping without erasing PHP data
                 // allocated by RINIT or by the preceding router script.
                 crate::mem::calibrate_preserving(startup_usage);
-                if !self.preload_done {
-                    self.preload_done = true;
-                    if let Some(p) = &preload {
-                        self.run_ini_script(p);
-                    }
-                }
                 if let Some(p) = &prepend {
                     self.run_ini_script(p);
                 }

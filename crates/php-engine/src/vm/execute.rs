@@ -4289,16 +4289,40 @@ impl Vm<'_> {
                 }
             }
             Case => {
-                let a = self.peek(fi, op.op1);
+                let a = if matches!(op.op1, Operand::Cv(_)) {
+                    self.rd(fi, op.op1)
+                } else {
+                    self.peek(fi, op.op1)
+                };
+                if self.exception.is_some() {
+                    return;
+                }
                 let b = self.rd(fi, op.op2);
+                if self.exception.is_some() {
+                    return;
+                }
                 let r = self.is_equal(&a, &b);
-                self.set(fi, op.result, Zval::Bool(r));
+                if self.exception.is_none() {
+                    self.set(fi, op.result, Zval::Bool(r));
+                }
             }
             CaseStrict => {
-                let a = self.peek(fi, op.op1);
+                let a = if matches!(op.op1, Operand::Cv(_)) {
+                    self.rd(fi, op.op1)
+                } else {
+                    self.peek(fi, op.op1)
+                };
+                if self.exception.is_some() {
+                    return;
+                }
                 let b = self.rd(fi, op.op2);
+                if self.exception.is_some() {
+                    return;
+                }
                 let r = super::ops::is_identical(self, &a, &b);
-                self.set(fi, op.result, Zval::Bool(r));
+                if self.exception.is_none() {
+                    self.set(fi, op.result, Zval::Bool(r));
+                }
             }
             MatchError => {
                 // zend_match_unhandled_error: scalars and enum cases are
@@ -4353,12 +4377,25 @@ impl Vm<'_> {
                     return;
                 }
                 let silent = op.code == FetchDimIs;
-                let container = if silent {
-                    self.rd_is(fi, op.op1)
+                // In BP_VAR_IS, a CV container read has no side effects; Zend
+                // borrows the CV slot across OP2 evaluation so an error handler
+                // on an undefined OP2 that replaces the container takes effect.
+                let (container, key) = if silent && matches!(op.op1, Operand::Cv(_)) {
+                    let key = self.rd(fi, op.op2);
+                    if self.exception.is_some() {
+                        return;
+                    }
+                    let container = self.rd_is(fi, op.op1);
+                    (container, key)
                 } else {
-                    self.rd(fi, op.op1)
+                    let container = if silent {
+                        self.rd_is(fi, op.op1)
+                    } else {
+                        self.rd(fi, op.op1)
+                    };
+                    let key = self.rd(fi, op.op2);
+                    (container, key)
                 };
-                let key = self.rd(fi, op.op2);
                 let result = self.fetch_dim_read(&container, &key, silent);
                 if self.exception.is_none() {
                     self.set(fi, op.result, result);
@@ -4516,11 +4553,13 @@ impl Vm<'_> {
             IssetIsEmptyCv => {
                 let v = self.peek(fi, op.op1);
                 let r = if op.ext & 1 != 0 {
-                    !super::ops::truthy(&v)
+                    !self.is_true(&v)
                 } else {
                     !v.is_null()
                 };
-                self.set(fi, op.result, Zval::Bool(r));
+                if self.exception.is_none() {
+                    self.set(fi, op.result, Zval::Bool(r));
+                }
             }
             IssetIsEmptyVar => {
                 let n = self.rd(fi, op.op1);
@@ -4534,11 +4573,13 @@ impl Vm<'_> {
                         .unwrap_or(Zval::Null)
                 };
                 let r = if op.ext & 1 != 0 {
-                    !super::ops::truthy(&v)
+                    !self.is_true(&v)
                 } else {
                     !v.is_null()
                 };
-                self.set(fi, op.result, Zval::Bool(r));
+                if self.exception.is_none() {
+                    self.set(fi, op.result, Zval::Bool(r));
+                }
             }
             IssetIsEmptyDimObj => {
                 if self.try_read_dimension(fi, op) {
@@ -4587,7 +4628,7 @@ impl Vm<'_> {
                     Some((cell, _)) => {
                         let v = cell.borrow().deref();
                         if is_empty {
-                            !super::ops::truthy(&v)
+                            !self.is_true(&v)
                         } else {
                             !v.is_null()
                         }
@@ -5994,10 +6035,14 @@ impl Vm<'_> {
 
     /// String offset read (`zend_fetch_dimension_str`).
     fn fetch_string_offset(&mut self, s: &ZStr, d: &Zval, is: bool) -> Zval {
+        let had_owner = s.rc_count() > 1;
         let off = match self.string_offset(d, is, false) {
             Some(o) => o,
             None => return if is { Zval::Null } else { Zval::Undef },
         };
+        if self.exception.is_some() || (had_owner && s.rc_count() == 1) {
+            return Zval::Null;
+        }
         if let Some(byte) = string_byte(s, off) {
             Zval::Str(ZStr::one_byte(byte))
         } else if is {

@@ -278,6 +278,26 @@ impl Vm<'_> {
         self.error_at_bytes_ex(level, msg, file, line, true)
     }
 
+    pub(crate) fn begin_record_errors(&mut self) -> bool {
+        if self.recording_errors.is_some() {
+            return false;
+        }
+        self.recording_errors = Some(Vec::new());
+        true
+    }
+
+    pub(crate) fn end_record_errors(&mut self) {
+        let Some(recorded) = self.recording_errors.take() else {
+            return;
+        };
+        for (level, msg, file, line) in recorded {
+            self.error_at_bytes(level, &msg, file, line);
+            if self.bailout || self.exception.is_some() {
+                break;
+            }
+        }
+    }
+
     fn error_at_bytes_ex(
         &mut self,
         level: i64,
@@ -287,6 +307,13 @@ impl Vm<'_> {
         dont_bail: bool,
     ) {
         if self.bailout {
+            return;
+        }
+        if self.ext.opcache.preload_linking && level == E::COMPILE_ERROR {
+            if self.ext.opcache.preload_link_error.is_none() {
+                self.ext.opcache.preload_link_error =
+                    Some((String::from_utf8_lossy(msg).into_owned(), file, line));
+            }
             return;
         }
         // EH_THROW (main.c:1368): only warnings become exceptions, and only
@@ -301,6 +328,18 @@ impl Vm<'_> {
             return;
         }
         let is_fatal = level & E::FATAL != 0;
+        if !is_fatal && let Some(recorded) = &mut self.recording_errors {
+            recorded.push((level, msg.to_vec(), file, line));
+            return;
+        }
+        if is_fatal && let Some(recorded) = self.recording_errors.take() {
+            let prev = self.bypass_error_handler;
+            self.bypass_error_handler = true;
+            for (rlevel, rmsg, rfile, rline) in recorded {
+                self.error_at_bytes_ex(rlevel, &rmsg, rfile, rline, false);
+            }
+            self.bypass_error_handler = prev;
+        }
         // a pending exception is reported first on fatal errors
         if is_fatal && self.exception.is_some() {
             self.uncaught_exception_with(E::WARNING);
@@ -316,21 +355,25 @@ impl Vm<'_> {
         };
         // user error handler
         let handler = self.error_handlers.last().cloned();
-        let user_handles = match &handler {
-            Some((h, mask)) => {
-                !h.is_null()
-                    && mask & level != 0
-                    && !matches!(
-                        level,
-                        E::ERROR
-                            | E::PARSE
-                            | E::CORE_ERROR
-                            | E::CORE_WARNING
-                            | E::COMPILE_ERROR
-                            | E::COMPILE_WARNING
-                    )
+        let user_handles = if self.bypass_error_handler {
+            false
+        } else {
+            match &handler {
+                Some((h, mask)) => {
+                    !h.is_null()
+                        && mask & level != 0
+                        && !matches!(
+                            level,
+                            E::ERROR
+                                | E::PARSE
+                                | E::CORE_ERROR
+                                | E::CORE_WARNING
+                                | E::COMPILE_ERROR
+                                | E::COMPILE_WARNING
+                        )
+                }
+                None => false,
             }
-            None => false,
         };
         if user_handles {
             let (h, _) = handler.unwrap();
@@ -354,7 +397,7 @@ impl Vm<'_> {
                 Some(Zval::Bool(false)) => {}
                 Some(_) => return,
                 None => {
-                    if self.exception.is_some() {
+                    if self.exception.is_some() || self.bailout || self.exiting {
                         return;
                     }
                 }
@@ -440,9 +483,6 @@ impl Vm<'_> {
                 s.extend_from_slice(format!(" on line {line}").as_bytes());
             }
             if let Some(bt) = &backtrace {
-                if self.ini_on(b"html_errors") {
-                    s.push(b'\n');
-                }
                 s.extend_from_slice(b"\nStack trace:\n");
                 s.extend_from_slice(bt.as_bytes());
             }

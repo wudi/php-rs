@@ -89,6 +89,7 @@ mod native_callback_context;
 pub mod netfuncs;
 #[cfg(feature = "ext-odbc")]
 pub mod odbc;
+pub mod opcache;
 #[cfg(feature = "ext-openssl")]
 pub mod openssl;
 #[cfg(feature = "native-openssl")]
@@ -288,6 +289,7 @@ pub struct ExtState {
     pub(crate) xdebug: Option<Box<xdebug::State>>,
     #[cfg(not(target_os = "wasi"))]
     pub(crate) ffi: ffi::State,
+    pub opcache: opcache::OpcacheVmState,
     #[cfg(feature = "ext-soap")]
     pub soap_error_handler: bool,
     #[cfg(feature = "ext-soap")]
@@ -487,6 +489,7 @@ impl Default for ExtState {
             xdebug: None,
             #[cfg(not(target_os = "wasi"))]
             ffi: Default::default(),
+            opcache: opcache::OpcacheVmState::default(),
             #[cfg(feature = "ext-soap")]
             soap_error_handler: false,
             #[cfg(feature = "ext-soap")]

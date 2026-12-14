@@ -84,6 +84,13 @@ impl<'e> Compiler<'e> {
                     .iter()
                     .find(|(f, _)| *f == lc)
                     .map(|(_, l)| *l);
+                if prev.is_none()
+                    && self
+                        .env
+                        .is_preloaded_function(&lc, self.filename.as_bytes(), s.line)
+                {
+                    return Ok(());
+                }
                 if self.env.function_exists(&lc) || prev.is_some() {
                     // do_bind_function_error: a user function reports where it
                     // was declared; a built-in or other table entry does not
@@ -970,16 +977,6 @@ impl<'e> Compiler<'e> {
 
     fn compile_switch(&mut self, subject: &Expr, cases: &[php_ast::SwitchCase]) -> CResult<()> {
         let subj = self.compile_expr(subject)?;
-        // keep the subject alive across CASE ops
-        let subj = match subj {
-            Operand::Tmp(_) => subj,
-            Operand::Cv(_) | Operand::Const(_) => {
-                let t = self.new_tmp();
-                self.emit(Opcode::QmAssign, subj, Operand::Unused, t);
-                t
-            }
-            _ => subj,
-        };
         if let Some(second) = cases.iter().filter(|c| c.cond.is_none()).nth(1) {
             return err(
                 "Switch statements may only contain one default clause",

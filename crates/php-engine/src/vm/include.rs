@@ -1033,7 +1033,59 @@ impl Vm<'_> {
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
         // Check the compiled template cache BEFORE touching `source_cache` so a
         // warm hit avoids locking SOURCE_CACHE and re-hashing the raw source.
-        let r = if self.cache_source && !is_eval && mb.is_none() {
+        let is_plain_file = !is_eval
+            && !filename.is_empty()
+            && filename != b"Command line code"
+            && filename != b"Standard input code"
+            && filename != b"-"
+            && crate::builtins::streams::path_scheme(filename).is_none();
+        let opcache_active = self.ext.opcache.enabled && is_plain_file && mb.is_none();
+        let opcache_mtime = if opcache_active {
+            std::fs::metadata(String::from_utf8_lossy(filename).as_ref())
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+        } else {
+            None
+        };
+        let mut opcache_entry: Option<std::sync::Arc<crate::compiled_cache::CompiledEntry>> = None;
+        let r = if opcache_active
+            && let Some(fc_entry) =
+                crate::builtins::opcache::read_file_cache(self, filename, opcache_mtime)
+            && let Some(cf) = {
+                let env = super::Env { vm: self };
+                let allocations = crate::mem::infallible();
+                let inst = fc_entry.instantiate_for(&env);
+                drop(allocations);
+                inst
+            } {
+            opcache_entry = Some(fc_entry);
+            Ok((cf, Vec::new()))
+        } else if opcache_active {
+            let parse = crate::mem::pause();
+            let parsed = php_parser::parse_with(lex_src, short_tags);
+            let prog = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(CompileFail::Parse(
+                        crate::builtins::parse_error::zend_message(&e, lex_src),
+                        e.line,
+                    ));
+                }
+            };
+            drop(parse);
+            let env = super::Env { vm: self };
+            let allocations = crate::mem::infallible();
+            let res = crate::compiled_cache::compile_for_index(
+                &env, &prog, filename, lex_src, short_tags,
+            );
+            drop(allocations);
+            res.map(|(cf, w, entry)| {
+                opcache_entry = entry;
+                (cf, w)
+            })
+        } else if self.cache_source && !is_eval && mb.is_none() {
             let env = super::Env { vm: self };
             let allocations = crate::mem::infallible();
             let cached = crate::compiled_cache::lookup_cached(&env, filename, lex_src, short_tags);
@@ -1101,14 +1153,18 @@ impl Vm<'_> {
                     return Err(CompileFail::Parse(e.msg, e.line));
                 }
                 let fname = ZStr::from_slice(filename);
-                // Zend raises a compile warning as it goes, so warnings
-                // collected before the error are printed first
+                // Zend raises compile warnings before the fatal error without
+                // invoking the user error handler when compilation fails.
+                let prev_bypass = self.bypass_error_handler;
+                self.bypass_error_handler = true;
                 for (level, msg, line) in e.warnings {
                     self.error_at(level, &msg, fname.clone(), line);
                     if self.bailout {
+                        self.bypass_error_handler = prev_bypass;
                         return Err(CompileFail::Fatal);
                     }
                 }
+                self.bypass_error_handler = prev_bypass;
                 if e.throw {
                     // `zend_throw_exception(zend_ce_compile_error)`: with a
                     // frame it is catchable (eval/include), without one
@@ -1128,6 +1184,21 @@ impl Vm<'_> {
             }
             Ok((cf, warnings)) => {
                 let fname = ZStr::from_slice(filename);
+                if opcache_active {
+                    let canon = std::fs::canonicalize(String::from_utf8_lossy(filename).as_ref())
+                        .ok()
+                        .map(|p| p.into_os_string().into_encoded_bytes());
+                    let canon_slice = canon.as_deref().unwrap_or(filename);
+                    crate::builtins::opcache::record_cached_script(
+                        self,
+                        filename,
+                        canon_slice,
+                        opcache_mtime.unwrap_or(0),
+                        (raw_len as u64).saturating_mul(8).max(4096),
+                        opcache_entry,
+                    );
+                }
+                let rec = self.begin_record_errors();
                 for (level, msg, line) in warnings {
                     self.error_at(level, &msg, fname.clone(), line);
                     if self.bailout {
@@ -1136,6 +1207,9 @@ impl Vm<'_> {
                 }
                 #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
                 self.coverage_file(&cf, is_eval);
+                if self.in_preload {
+                    crate::builtins::opcache::collect_preload_anons(self, &cf);
+                }
                 for f in cf.functions {
                     self.declare_function(f);
                     if self.bailout {
@@ -1144,6 +1218,15 @@ impl Vm<'_> {
                 }
                 for c in cf.classes {
                     self.declare_class_ref(&c, true);
+                    if self.bailout || self.exception.is_some() {
+                        if rec {
+                            self.end_record_errors();
+                        }
+                        return Err(CompileFail::Fatal);
+                    }
+                }
+                if rec {
+                    self.end_record_errors();
                     if self.bailout || self.exception.is_some() {
                         return Err(CompileFail::Fatal);
                     }
@@ -1367,6 +1450,51 @@ impl Vm<'_> {
             let path = match resolved {
                 Some(p) => p,
                 None => {
+                    // When `opcache.validate_timestamps=0`, a cached script can
+                    // still be included even after the file is deleted from disk
+                    // until `opcache_invalidate()` removes it.
+                    if !wrapper_url
+                        && let Some((canon_path, entry)) =
+                            crate::builtins::opcache::lookup_cached_entry_no_validate(self, lookup)
+                        && let Some(cf) = {
+                            let env = super::Env { vm: self };
+                            let allocations = crate::mem::infallible();
+                            let inst = entry.instantiate_for(&env);
+                            drop(allocations);
+                            inst
+                        }
+                    {
+                        let report = ZStr::from_slice(&canon_path);
+                        if (kind == 2 || kind == 4) && self.included.contains(&report) {
+                            self.set(fi, op.result, Zval::Bool(true));
+                            return;
+                        }
+                        if !self.included.contains(&report) {
+                            self.included.insert(report.clone());
+                            self.included_order.push(report);
+                        }
+                        for f in cf.functions {
+                            self.declare_function(f);
+                            if self.bailout {
+                                return;
+                            }
+                        }
+                        for c in cf.classes {
+                            self.declare_class_ref(&c, true);
+                            if self.bailout || self.exception.is_some() {
+                                return;
+                            }
+                        }
+                        let r = self.exec_compiled_include(fi, cf.main, false);
+                        match r {
+                            Some(val) => self.set(fi, op.result, val),
+                            None if self.exception.is_none() && !self.bailout => {
+                                self.set(fi, op.result, Zval::Bool(false));
+                            }
+                            None => {}
+                        }
+                        return;
+                    }
                     // resolve failed, so the opener still has the original
                     // path. open_basedir runs before the ENOENT open
                     // (plain_wrapper.c:1265).
@@ -1585,6 +1713,9 @@ impl Vm<'_> {
                 return;
             }
             // expand_filepath: the reported name is the realpath of the found file
+            if !is_url && lookup != path_bytes {
+                crate::builtins::opcache::record_alias(self, lookup, path_bytes);
+            }
             (src, report, false)
         };
         let Some(r) = self.exec_include(fi, src.as_ref(), &fname, is_eval) else {

@@ -2426,6 +2426,7 @@ pub fn open_or_create(
     let explicit = alias.filter(|a| !a.is_empty());
     if let Some(ex) = explicit.and_then(|al| vm.ext.phar.lookup_alias(al))
         && ex.borrow().fname != fname
+        && !free_alias(vm, &ex)
     {
         return Err(alias_taken(explicit.unwrap(), &ex.borrow().fname, fname));
     }
@@ -2569,6 +2570,7 @@ pub fn open_or_create(
         a.is_temporary_alias = alias.is_none();
         if let Some(al) = alias.filter(|a| !a.is_empty())
             && let Some(ex) = vm.ext.phar.lookup_alias(al)
+            && !free_alias(vm, &ex)
         {
             let ex_fname = ex.borrow().fname.clone();
             return Err(alias_taken(al, &ex_fname, &full));

@@ -2108,7 +2108,21 @@ fn open_php_filter(
         return None;
     };
     let resource = &spec[at + b"/resource=".len()..];
-    let mut o = open_wrapper_as(vm, resource, mode, readable, writable, fname, ctx)?;
+    let resolved;
+    let open_target = if matches!(
+        fname,
+        "include" | "include_once" | "require" | "require_once"
+    ) && !resource.starts_with(b"/")
+        && find(resource, b"://").is_none()
+        && let Some(fi) = vm.frames.len().checked_sub(1)
+        && let Some(p) = vm.resolve_include_path(fi, resource)
+    {
+        resolved = p;
+        resolved.as_os_str().as_encoded_bytes()
+    } else {
+        resource
+    };
+    let mut o = open_wrapper_as(vm, open_target, mode, readable, writable, fname, ctx)?;
     // streams.c:2304: the outer open overwrites stream->wrapper with the php://
     // wrapper, so stream_get_meta_data reports wrapper_type "PHP"
     o.wrapper_type = Some("PHP");
