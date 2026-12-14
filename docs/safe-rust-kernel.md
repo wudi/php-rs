@@ -1,7 +1,7 @@
 # Rust ownership in the interpreter kernel
 
 The kernel uses checked Rust abstractions for request values, writable
-locations and compiled plans. Native extension calls, OS interfaces and
+locations and bytecode. Native extension calls, OS interfaces and
 foreign handles use scoped ABI adapters. Keep native operations at those
 boundaries and give Rust-owned storage an explicit lifetime and owner.
 
@@ -71,8 +71,7 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   of displaced functions indexed by the same instruction position. The
   displaced name must also match. Clear both entries on request teardown
   and leave both empty when instantiating compiled code. Frames for string
-  and closure calls carry the dynamic flag. A compiled string target can
-  bypass frame creation only when its body cannot observe the frame.
+  and closure calls carry the dynamic flag.
 - **Method receivers.** A synchronous user method invoked on implicit
   `$this` holds a Rust handle to the caller's receiver. Release this handle
   as a read on both return and unwind. A generator can outlive its caller
@@ -144,10 +143,8 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   precede cursor changes. References and callbacks use normal assignment
   and dispatch. During reentry the active fetch owns the cursor and
   `FeIter::Fetching` reserves the iterator slot.
-- **Fibers and compiled code.** Context switches transfer access to the
-  active VM explicitly. The checked JIT uses owned plans and validates
-  execution-local inputs. See [JIT](jit.md) for the supported operations and
-  fallback behavior.
+- **Fibers.** Only the running stack may access the active VM. Restore
+  the transferred request state before resuming bytecode dispatch.
 
 ## Validation
 

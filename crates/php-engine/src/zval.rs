@@ -162,11 +162,6 @@ impl ZStr {
         self.0.set_cached_hash(hash);
         hash
     }
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    pub(crate) fn raw_header_ptr(&self) -> usize {
-        self.0.raw_header_ptr()
-    }
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, suffix: &[u8]) {
         self.0.extend_from_slice(suffix);
@@ -205,16 +200,6 @@ impl ZStr {
         Self::concat_bytes(left, right, left.is_valid_utf8() && right.is_valid_utf8())
     }
 
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn append_self(&mut self) {
-        self.0.append_self();
-    }
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
-    }
     #[inline]
     pub(crate) fn set_byte_padded(&mut self, index: usize, byte: u8, pad: u8) {
         self.0.set_byte_padded(index, byte, pad);

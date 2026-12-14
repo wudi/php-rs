@@ -6,7 +6,7 @@ use League\CommonMark\CommonMarkConverter;
 $md = <<<'MD'
 # Release Notes v8.5
 
-Welcome to **php-rs**, a *pure-Rust* PHP 8.5 runtime with [Cranelift JIT](https://cranelift.dev).
+Welcome to **php-rs**, a PHP 8.5 interpreter written in [Rust](https://www.rust-lang.org/).
 
 ## Key Highlights
 

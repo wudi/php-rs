@@ -93,35 +93,6 @@ pub struct ExecutionTimer {
     started: bool,
 }
 
-#[cfg(feature = "jit")]
-thread_local! {
-    static JIT_TIMER: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(feature = "jit")]
-pub(crate) struct JitPollScope {
-    previous: Option<Arc<Shared>>,
-    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "jit")]
-impl Drop for JitPollScope {
-    fn drop(&mut self) {
-        let retired = JIT_TIMER.with(|current| current.replace(self.previous.take()));
-        drop(retired);
-    }
-}
-
-#[cfg(feature = "jit")]
-pub(crate) fn jit_timeout_pending() -> bool {
-    JIT_TIMER.with(|current| {
-        current
-            .borrow()
-            .as_ref()
-            .is_some_and(|timer| timer.timed_out.load(Ordering::Relaxed))
-    })
-}
-
 impl Default for ExecutionTimer {
     fn default() -> ExecutionTimer {
         ExecutionTimer::new()
@@ -253,20 +224,6 @@ impl ExecutionTimer {
     #[inline]
     pub fn expired(&self) -> bool {
         self.shared.timed_out.load(Ordering::Relaxed)
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_poll_scope(&self) -> JitPollScope {
-        let timer = self.armed.then(|| self.shared.clone());
-        let previous = {
-            // Registering the TLS destructor is runtime bookkeeping.
-            let _metadata = crate::mem::pause();
-            JIT_TIMER.with(|current| current.replace(timer))
-        };
-        JitPollScope {
-            previous,
-            _thread: std::marker::PhantomData,
-        }
     }
 
     /// `zend_timeout()` clears the flag before it reports. Polling continues
@@ -437,7 +394,7 @@ impl crate::vm::Vm<'_> {
     ///
     /// `at_target` means `ip` already names the opcode about to run: a taken
     /// jump (`ZEND_VM_SET_OPCODE` checks the interrupt after installing the
-    /// target) or a JIT resume point. That opcode's line is what
+    /// target). That opcode's line is what
     /// `zend_get_executed_lineno()` reports. A sequential poll still names the
     /// opcode that just finished.
     #[inline]

@@ -1030,9 +1030,6 @@ impl Thaw<'_> {
             fn_cache_dirty: std::cell::Cell::new(false),
             dynamic_call_fallback: Default::default(),
             instanceof_cache: std::cell::RefCell::new(Vec::new()),
-            fast_jit_hits: std::cell::Cell::new(0),
-            fast_jit_code: std::cell::Cell::new(0),
-            fast_abi_code: std::cell::Cell::new(0),
             param_ce_cache: [
                 std::cell::Cell::new(0),
                 std::cell::Cell::new(0),
@@ -1044,7 +1041,6 @@ impl Thaw<'_> {
             static_method_cache: Default::default(),
             class_constant_cache: Default::default(),
             property_cache: Default::default(),
-            has_integer_loops: false,
             tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
                 .new_live
@@ -1056,8 +1052,6 @@ impl Thaw<'_> {
                     slot,
                 })
                 .collect(),
-            #[cfg(feature = "jit")]
-            jit: Default::default(),
         };
         let out = match o.metadata {
             Some(metadata) => OpArrayRef::from_prepared(payload, metadata),
@@ -1184,7 +1178,6 @@ mod tests {
         assert!(decoded.code[decoded.main].metadata.is_none());
 
         for file in [template.instantiate(&[]), decoded.instantiate(&[])] {
-            assert!(file.main.has_integer_loops);
             assert_eq!(file.main.metadata(), original.main.metadata());
             assert_eq!(
                 format!("{:?}", file.main.ops),

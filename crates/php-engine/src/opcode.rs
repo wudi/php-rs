@@ -310,7 +310,7 @@ pub struct Op {
 }
 
 /// An eligible predicate is followed by a branch reading its boolean TMP.
-/// Both instructions remain intact for JIT analysis and precise fallback.
+/// Both instructions remain intact for precise fallback.
 pub(crate) const FUSE_NEXT_BRANCH: u32 = 1 << 31;
 /// Compound writes handled by the integer result-producing path.
 pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
@@ -493,7 +493,7 @@ fn property_call_span(ops: &[Op]) -> Option<u32> {
 }
 
 /// Keep the original instructions so the VM can resume at any send/call
-/// boundary, and JIT analysis sees the same call sequence.
+/// boundary.
 fn mark_adjacent_calls(ops: &mut [Op]) {
     for ip in 0..ops.len() {
         if matches!(ops[ip].code, Opcode::InitStaticMethodCall | Opcode::New)
@@ -852,7 +852,6 @@ impl ClassMemberCache {
 pub(crate) struct PropertyWrite {
     pub(crate) mask: u32,
     /// Only classes successfully checked for this declaration in this request.
-    /// Native code uses the unconditional type bits alone.
     pub(crate) classes: Option<[ClassId; 2]>,
 }
 
@@ -876,10 +875,6 @@ struct PropertyCacheSite {
     recent: Cell<Option<PropertyCacheEntry>>,
     previous: Cell<Option<PropertyCacheEntry>>,
 }
-
-/// Cached monomorphic/polymorphic property slot entry `(class, scope, offset)`.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub(crate) type PropCacheEntry = (ClassId, Option<ClassId>, u32);
 
 #[derive(Debug, Default)]
 pub(crate) struct PropertyCache {
@@ -925,7 +920,7 @@ impl PropertyCache {
                 _ if static_site => &mut op.jmp,
                 Opcode::FetchObjR | Opcode::FetchObjIs => &mut op.ext,
                 // ext encodes references or the compound operator. The jump
-                // field is unused by these assignments and their JIT lowering.
+                // field is unused by these assignments.
                 Opcode::AssignObj if op.ext == 0 && op.result.is_unused() => &mut op.jmp,
                 Opcode::AssignObjOp
                     if [
@@ -996,37 +991,6 @@ impl PropertyCache {
         }
         let previous = slot.previous.get()?;
         previous.matches(class, scope).then_some(previous)
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    pub(crate) fn peek_recent(&self, site: u32) -> Option<PropCacheEntry> {
-        let entry = self.slots.get(site as usize - 1)?.recent.get()?;
-        Some((entry.class, entry.scope, entry.offset))
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    pub(crate) fn peek_recent_write(
-        &self,
-        site: u32,
-    ) -> Option<(ClassId, Option<ClassId>, u32, u32)> {
-        let entry = self.slots.get(site as usize - 1)?.recent.get()?;
-        if entry.write.mask == 0 {
-            return None;
-        }
-        Some((entry.class, entry.scope, entry.offset, entry.write.mask))
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    pub(crate) fn peek_two(&self, site: u32) -> (Option<PropCacheEntry>, Option<PropCacheEntry>) {
-        let Some(slot) = self.slots.get(site as usize - 1) else {
-            return (None, None);
-        };
-        let r = slot.recent.get().map(|e| (e.class, e.scope, e.offset));
-        let p = slot.previous.get().map(|e| (e.class, e.scope, e.offset));
-        (r, p)
     }
 
     #[inline]
@@ -1137,8 +1101,6 @@ pub struct OpArray {
     pub classes: Vec<crate::compile::ClassDeclRef>,
     pub strict_types: bool,
     pub is_generator: bool,
-    /// Whether execution can enter an integer batch from one of this array's jumps.
-    pub(crate) has_integer_loops: bool,
     /// `__halt_compiler()` offset for __COMPILER_HALT_OFFSET__
     pub halt_offset: Option<usize>,
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
@@ -1151,12 +1113,6 @@ pub struct OpArray {
     pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<FuncRef>>>,
     /// Lazily allocated per-op cache for `Opcode::Instanceof` literal class targets.
     pub instanceof_cache: std::cell::RefCell<Vec<Option<Rc<crate::class::ClassEntry>>>>,
-    /// Execution counter and compiled native entry pointer for FPM ARM64 FastJit.
-    /// `0` = not yet compiled, `1` = permanently skipped, otherwise function pointer.
-    pub fast_jit_hits: std::cell::Cell<u16>,
-    pub fast_jit_code: std::cell::Cell<usize>,
-    /// Direct-call Fast-ABI native entry pointer (0 = uncompiled, 1 = ineligible, else fn ptr).
-    pub fast_abi_code: std::cell::Cell<usize>,
     /// Monomorphic `ClassId` cache for typed parameters `0..4` and return type (`0` = empty).
     pub param_ce_cache: [std::cell::Cell<u32>; 4],
     pub ret_ce_cache: std::cell::Cell<u32>,
@@ -1174,9 +1130,6 @@ pub struct OpArray {
     /// half-constructed object. `start` is the op after the `NEW`, `call` the
     /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
     pub new_live: Vec<NewLive>,
-    /// Per-OpArray compiled code cache, used only at runtime.
-    #[cfg(feature = "jit")]
-    pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
 }
 
 // Rc allocates its counters before the payload. Charge its original request
@@ -1632,13 +1585,10 @@ pub(crate) struct OpArrayMetadata {
     static_method_sites: u32,
     class_constant_sites: u32,
     property_sites: u32,
-    has_integer_loops: bool,
 }
 
 struct SharedOpArray {
     payload: OpArray,
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    dynamic_leaf: std::cell::OnceCell<bool>,
     constant_return: Option<std::num::NonZeroU32>,
     leaf_plan: LeafPlan,
     _allocation: FixedHeader<OP_ARRAY_REQUEST>,
@@ -1661,8 +1611,6 @@ impl OpArrayRef {
             &payload.cexprs,
         );
         payload.property_cache = PropertyCache::for_ops(&mut payload.ops, &payload.literals);
-        payload.has_integer_loops =
-            crate::vm::integer_loop::mark_back_edges(&mut payload.ops, &payload.literals);
         mark_adjacent_branches(&mut payload.ops);
         mark_adjacent_property_consumers(&mut payload.ops);
         mark_adjacent_calls(&mut payload.ops);
@@ -1675,7 +1623,6 @@ impl OpArrayRef {
             static_method_sites: self.static_method_cache.slots.len() as u32,
             class_constant_sites: self.class_constant_cache.slots.len() as u32,
             property_sites: self.property_cache.slots.len() as u32,
-            has_integer_loops: self.has_integer_loops,
         }
     }
 
@@ -1685,7 +1632,6 @@ impl OpArrayRef {
         payload.static_method_cache = ClassMemberCache::with_slots(metadata.static_method_sites);
         payload.class_constant_cache = ClassMemberCache::with_slots(metadata.class_constant_sites);
         payload.property_cache = PropertyCache::with_slots(metadata.property_sites);
-        payload.has_integer_loops = metadata.has_integer_loops;
         Self::allocate(payload)
     }
 
@@ -1719,8 +1665,6 @@ impl OpArrayRef {
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedOpArray {
             payload,
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            dynamic_leaf: std::cell::OnceCell::new(),
             constant_return,
             leaf_plan,
             _allocation: allocation,
@@ -1731,30 +1675,6 @@ impl OpArrayRef {
     pub(crate) fn constant_return(&self) -> Option<&Zval> {
         let index = self.0.constant_return?.get() as usize - 1;
         self.literals.get(index)
-    }
-
-    /// A dynamic call without a VM frame cannot expose its dynamic flag or
-    /// commit a side effect before an arithmetic or type guard falls back.
-    /// Cache only the instruction classification, independent of the request.
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    pub(crate) fn is_dynamic_leaf(&self) -> bool {
-        *self.0.dynamic_leaf.get_or_init(|| {
-            self.ops.iter().all(|op| {
-                matches!(
-                    op.code,
-                    Opcode::Recv
-                        | Opcode::RecvInit
-                        | Opcode::Nop
-                        | Opcode::Assign
-                        | Opcode::Add
-                        | Opcode::Sub
-                        | Opcode::Mul
-                        | Opcode::VerifyReturnType
-                        | Opcode::Return
-                )
-            })
-        })
     }
 
     #[inline(always)]
@@ -1849,9 +1769,6 @@ impl OpArray {
                 ic.clear();
             }
         }
-        self.fast_jit_hits.set(0);
-        self.fast_jit_code.set(0);
-        self.fast_abi_code.set(0);
         for c in &self.param_ce_cache {
             c.set(0);
         }

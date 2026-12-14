@@ -87,7 +87,7 @@ for name in CASES:
     path = os.path.join(ROOT, "tests/bench", name + ".php")
     if PLAIN:
         row = interpreter_medians(prefixes, path)
-        rs, us = row["no-jit"], row.get("php", float("nan"))
+        rs, us = row["php-rs"], row.get("php", float("nan"))
     else:
         rs = best([BIN, "--run", path], REPS)
         us = best([REF, "-n", path], REPS) if REF_ON else float("nan")

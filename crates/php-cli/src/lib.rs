@@ -56,10 +56,6 @@ static TASK_QUEUE: std::sync::OnceLock<std::sync::Arc<php_engine::task_queue::Ta
 // Process-wide persistent PDO pool telemetry & management builtins (`phprs_pdo_pool_*`).
 static PDO_POOL_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-// Process-wide JIT override from CLI (`--no-jit`, `--jit-stats`).
-static JIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static JIT_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 // Process-wide Super Preload script path and diagnostic stats.
 static PRELOAD_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static PRELOAD_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -134,8 +130,6 @@ pub fn reload_runtime() -> Result<u64, String> {
         *guard = Some(fresh);
     }
     php_engine::clear_code_caches();
-    #[cfg(feature = "jit")]
-    php_engine::jit::clear_process_jit_cache();
     let next = RELOAD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     Ok(next)
 }
@@ -176,7 +170,6 @@ pub(crate) fn prepare_preload(
         load_http_pool(&mut boot);
         load_task_queue(&mut boot);
         load_pdo_pool(&mut boot);
-        apply_jit_config(&mut boot);
         php_engine::builtins::errfuncs::startup_ini_finish(&mut boot);
         boot.capture_output();
         php_engine::Vm::capture_stderr();
@@ -256,31 +249,6 @@ pub(crate) fn apply_preload(
             vm.bailout = true;
             vm.exit_status = 255;
         }
-    }
-}
-
-pub fn configure_jit(no_jit: bool, jit_stats: bool) {
-    if no_jit {
-        JIT_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    if jit_stats {
-        JIT_STATS.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn apply_jit_config(vm: &mut php_engine::Vm) {
-    #[cfg(feature = "jit")]
-    {
-        if JIT_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
-            vm.jit_enabled = false;
-        }
-        if JIT_STATS.load(std::sync::atomic::Ordering::Relaxed) {
-            vm.jit_print_stats = true;
-        }
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        let _ = vm;
     }
 }
 
@@ -556,7 +524,6 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm<'static> {
     load_http_pool(&mut vm);
     load_task_queue(&mut vm);
     load_pdo_pool(&mut vm);
-    apply_jit_config(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
     // and the mbstring handlers run before internal_encoding

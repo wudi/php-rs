@@ -89,7 +89,7 @@ failure, a WebAssembly trap, or a Worker timeout.
 ## Runtime limits
 
 WASI builds use a reduced set of extensions. Networking, process creation,
-advisory file locking, FFI, stackful fibers, and native-code JIT are
+advisory file locking, FFI, and stackful fibers are
 unavailable. Exit codes 0 through 125 pass through. Higher PHP exit codes,
 including fatal error code 255, map to 1 for WASI Preview 1 hosts.
 

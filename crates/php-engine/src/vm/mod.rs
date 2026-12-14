@@ -16,7 +16,6 @@ pub mod frame_owner;
 pub mod gc;
 pub mod generator;
 pub mod include;
-pub(crate) mod integer_loop;
 pub mod iter;
 mod location;
 mod native_stack;
@@ -175,7 +174,7 @@ pub struct Path {
     pub base: PathBase,
     pub segs: smallvec::SmallVec<[Seg; 1]>,
     // Cargo feature unification can enable smallvec's compact union layout.
-    // Keep the original inline path/frame request in JIT and non-JIT builds.
+    // Preserve the same frame allocation size across dependency configurations.
     #[cfg(target_pointer_width = "64")]
     _layout_reserve: [u8; 40 - size_of::<smallvec::SmallVec<[Seg; 1]>>()],
 }
@@ -634,11 +633,6 @@ pub struct VmState {
     pub(crate) args_pool: Vec<crate::args::Arguments>,
     /// Cached `Closure` class entry to avoid HashMap lookup on every closure creation.
     pub(crate) closure_ce_cache: Option<Rc<ClassEntry>>,
-    /// Flat pre-allocated `Zval` register stack for ARM64 FastJit direct calls.
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub(crate) fast_stack: Vec<Zval>,
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub(crate) fast_stack_wm: usize,
     /// the SAPI keeps `header()` lines (cli-server) instead of dropping them
     pub sapi_header_keep: bool,
     /// `header()` used `SAPI_HEADER_REPLACE` (the default) rather than `$replace = false`
@@ -798,38 +792,6 @@ pub struct VmState {
     /// `auto_globals_jit` superglobals the compiler has referenced
     /// (`zend_is_auto_global`): created when the main frame starts
     jit_globals: std::cell::RefCell<Vec<Vec<u8>>>,
-    /// Whether checked compilation of hot PHP code is enabled.
-    #[cfg(feature = "jit")]
-    pub jit_enabled: bool,
-    /// Route user calls through the whole-function profiler before frame fusion.
-    #[cfg(feature = "jit")]
-    pub(crate) jit_profile_calls: bool,
-    /// Let JIT-specific tests exercise OSR even for loops handled by the interpreter.
-    #[cfg(all(test, feature = "jit"))]
-    pub(crate) integer_batches_enabled: bool,
-    /// Print JIT compilation & execution summary on VM drop.
-    #[cfg(feature = "jit")]
-    pub jit_print_stats: bool,
-    /// Unique monotonic ID scoping per-`OpArray` JIT caches to this `Vm`.
-    #[cfg(feature = "jit")]
-    pub(crate) jit_vm_id: u64,
-    /// JIT state created when a function or loop reaches its compile threshold.
-    #[cfg(feature = "jit")]
-    pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
-}
-
-impl VmState {
-    #[inline(always)]
-    pub(crate) fn is_jit_enabled(&self) -> bool {
-        #[cfg(feature = "jit")]
-        {
-            self.jit_enabled
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            false
-        }
-    }
 }
 
 impl std::ops::Deref for Vm<'_> {
@@ -1200,10 +1162,6 @@ impl Vm<'_> {
             cold_frame_pool: Vec::new(),
             args_pool: Vec::new(),
             closure_ce_cache: None,
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            fast_stack: Vec::new(),
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            fast_stack_wm: 0,
             sapi_header_keep: false,
             sapi_header_replace: true,
             server_request: None,
@@ -1286,18 +1244,6 @@ impl Vm<'_> {
             include_streams: Vec::new(),
             default_context: None,
             jit_globals: std::cell::RefCell::new(Vec::new()),
-            #[cfg(feature = "jit")]
-            jit_enabled: crate::jit::default_enabled(),
-            #[cfg(feature = "jit")]
-            jit_profile_calls: crate::jit::native_enabled(),
-            #[cfg(all(test, feature = "jit"))]
-            integer_batches_enabled: true,
-            #[cfg(feature = "jit")]
-            jit_print_stats: false,
-            #[cfg(feature = "jit")]
-            jit_vm_id: crate::jit::next_vm_id(),
-            #[cfg(feature = "jit")]
-            jit_runtime: None,
         };
         let mut vm = {
             // The execution wrapper's box is host bookkeeping. Allocations

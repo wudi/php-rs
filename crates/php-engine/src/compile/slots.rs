@@ -234,14 +234,6 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         }
     }
     let mut block = 0usize;
-    #[cfg(feature = "jit")]
-    let protected = {
-        let mut protected = vec![false; oa.ops.len()];
-        crate::jit::analyze::protect_native_regions(oa, &mut protected);
-        protected
-    };
-    #[cfg(not(feature = "jit"))]
-    let protected = vec![false; oa.ops.len()];
     let mut blocks = Vec::with_capacity(oa.ops.len());
     let mut temps: Vec<_> = (0..temp_count).map(|_| Temp::default()).collect();
     let mut previous = None;
@@ -251,14 +243,13 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         for (operand, value) in [op.op1, op.op2].into_iter().enumerate() {
             if let Operand::Tmp(slot) = value {
                 let temp = &mut temps[(slot - cvs) as usize];
-                let multi_read = temp.read.replace(ip).is_some();
-                temp.pinned |= multi_read || protected[ip];
+                temp.pinned |= temp.read.replace(ip).is_some();
                 temp.taken = takes_operand(op.code, operand, previous);
             }
         }
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
-            temp.pinned |= temp.definition.replace(ip).is_some() || protected[ip];
+            temp.pinned |= temp.definition.replace(ip).is_some();
             temp.scalar_only = produces_scalar_temporary(op.code);
             if !temp.scalar_only && !produces_temporary(op.code) {
                 temp.pinned = true;
@@ -408,7 +399,6 @@ mod tests {
             oa.ops
                 .push(op(Opcode::Assign, value, Operand::Tmp(slot), ignored));
         }
-        // Echo rules out a whole-function native entry.
         oa.ops.push(op(Opcode::Echo, value, ignored, ignored));
         reuse_temporaries(&mut oa);
         assert_eq!(oa.num_slots, 4);

@@ -3,8 +3,6 @@
 //!
 //! Layout:
 //! - `PhpStringHeader` (32 bytes, `#[repr(C)]`) followed immediately by `[u8; cap]`.
-//! - `rc: Cell<usize>` sits at offset 0 of the allocation, matching the inline
-//!   refcount ABI expected by `fast_jit`.
 //! - `StringHandle` is 16 bytes (`#[repr(C)]`): a 4-variant `StringViewFlags`
 //!   niche byte at offset 0 and `NonNull<PhpStringHeader>` at offset 8, keeping
 //!   `size_of::<Zval>() == 16`.
@@ -50,8 +48,7 @@ const _: () = {
 };
 
 /// 16-variant niche byte (`0x00..=0x0F`) keeping `Zval::Str` tags in `0..=0x0F`
-/// and all other `Zval` variants at `>= 0x10`, preserving `size_of::<Zval>() == 16`
-/// and `fast_jit` inline refcount tag checks.
+/// and all other `Zval` variants at `>= 0x10`, preserving `size_of::<Zval>() == 16`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 #[allow(dead_code)]
@@ -313,12 +310,6 @@ impl StringHandle {
         self.header().hash.get()
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline(always)]
-    pub(crate) fn raw_header_ptr(&self) -> usize {
-        self.ptr.as_ptr() as usize
-    }
-
     #[inline(always)]
     pub(crate) fn set_cached_hash(&self, hash: u64) {
         self.header().hash.set(hash);
@@ -389,39 +380,6 @@ impl StringHandle {
         }
     }
 
-    /// Duplicate the string onto itself (`$s .= $s`).
-    #[cfg(any(feature = "jit", test))]
-    #[inline]
-    pub(crate) fn append_self(&mut self) {
-        let old_len = self.header().len as usize;
-        if old_len == 0 {
-            return;
-        }
-        let new_len = old_len.checked_mul(2).expect("string length overflow");
-        self.ensure_unique_cap(new_len);
-        unsafe {
-            let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            ptr::copy_nonoverlapping(data, data.add(old_len), old_len);
-            (*self.ptr.as_ptr()).len = new_len as u32;
-        }
-    }
-
-    /// Reset length to 0 while keeping unique buffer capacity.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.flags = StringViewFlags::Plain;
-        let h = self.header();
-        if h.rc.get() == 1 {
-            h.invalidate_content();
-            unsafe {
-                (*self.ptr.as_ptr()).len = 0;
-            }
-        } else {
-            *self = Self::alloc_with_bytes(&[], 0, StringViewFlags::Plain);
-        }
-    }
-
     /// Set byte at `index`, padding with `pad` spaces if `index >= len`.
     #[inline]
     pub(crate) fn set_byte_padded(&mut self, index: usize, byte: u8, pad: u8) {
@@ -483,9 +441,6 @@ mod tests {
         assert_eq!(s.rc_count(), 1);
         assert_eq!(s2.rc_count(), 1);
         assert!(!StringHandle::ptr_eq(&s, &s2));
-
-        s.append_self();
-        assert_eq!(s.as_bytes(), b"hello worldhello world");
     }
 
     #[test]

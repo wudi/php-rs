@@ -10,7 +10,7 @@
 //!    - Sandbox `deny_paths` enforcement on script dispatch
 //! 3. `php-rs serve --workers 2 --task-workers 4 --preload --health /__health --metrics /metrics`:
 //!    - Preloaded callable target (`JobRunner::process`) dispatched from HTTP endpoint with sub-ms response
-//!    - Background worker executes callable using shared `SharedStore` + `PROCESS_JIT`, then another HTTP
+//!    - A background worker executes a callable using `SharedStore`, then another HTTP
 //!      request awaits/reads the completed result
 //!    - Prometheus `/metrics` exposes `phprs_task_*` counters/gauges & `/__health` exposes `task_queue`
 //!    - `SIGHUP` hot reload refreshes preloaded callable code in background task workers!

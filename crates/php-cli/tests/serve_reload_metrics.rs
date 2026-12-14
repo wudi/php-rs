@@ -14,7 +14,7 @@
 //!    - Valid `text/plain; version=0.0.4; charset=utf-8` exposition format
 //!    - Live status buckets (`2xx`/`4xx`), latency histogram buckets + `_sum` + `_count`,
 //!      `phprs_reloads_total`, `phprs_reload_generation`, `phprs_preload_hydrations_total`,
-//!      `phprs_jit_*`, and `phprs_shared_store_*`.
+//!      and `phprs_shared_store_*`.
 //! 4. Graceful `SIGTERM` drain finishes an in-flight slow PHP request cleanly
 //!    and exits with status 0 without aborting the client response.
 
@@ -170,7 +170,6 @@ if (($_GET['miss'] ?? '') === '1') {
     echo 'not-found';
     return;
 }
-// Exercise a hot scalar loop so JIT stats become non-zero in /metrics
 $acc = 0;
 for ($i = 0; $i < 200; $i++) {
     $acc += $i;
@@ -357,8 +356,6 @@ echo json_encode([
         "phprs_request_duration_seconds_bucket{le=\"+Inf\"} 7",
         "phprs_request_duration_seconds_count 7",
         "phprs_preload_hydrations_total ",
-        "phprs_jit_compilations_total ",
-        "phprs_jit_executions_total ",
         "phprs_shared_store_entries 2",
         "phprs_shared_store_hits_total ",
     ] {

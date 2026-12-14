@@ -922,9 +922,6 @@ impl<'e> Compiler<'e> {
             fn_cache_dirty: std::cell::Cell::new(false),
             dynamic_call_fallback: Default::default(),
             instanceof_cache: std::cell::RefCell::new(Vec::new()),
-            fast_jit_hits: std::cell::Cell::new(0),
-            fast_jit_code: std::cell::Cell::new(0),
-            fast_abi_code: std::cell::Cell::new(0),
             param_ce_cache: [
                 std::cell::Cell::new(0),
                 std::cell::Cell::new(0),
@@ -936,7 +933,6 @@ impl<'e> Compiler<'e> {
             static_method_cache: Default::default(),
             class_constant_cache: Default::default(),
             property_cache: Default::default(),
-            has_integer_loops: false,
             new_live,
             tmp_def: Default::default(),
             ops: f.ops,
@@ -955,8 +951,6 @@ impl<'e> Compiler<'e> {
             strict_types: self.strict_types,
             is_generator: f.is_generator,
             halt_offset: None,
-            #[cfg(feature = "jit")]
-            jit: Default::default(),
         };
         if f.kind != FnKind::Main {
             slots::reuse_temporaries(&mut oa);

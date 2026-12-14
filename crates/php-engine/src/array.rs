@@ -812,26 +812,6 @@ impl ArrayBody {
         self.n_live as usize
     }
 
-    /// Precompute the internal string-key hash at JIT compile time.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_hash_bytes(k: &[u8]) -> u64 {
-        hash_bytes(k)
-    }
-
-    /// Resolve a literal-key position without exporting a value borrow.
-    #[cfg(feature = "jit")]
-    fn jit_str_pos(&self, key: &[u8], hash: u64) -> Option<usize> {
-        self.find_str_pos_with(key, || hash)
-    }
-
-    /// True when the array is packed with no tombstone holes (`data[0..len]` maps keys `0..len`).
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn is_dense_packed(&self) -> bool {
-        matches!(&self.data, ArrayData::Packed(slots) if (self.n_live as usize) == slots.len())
-    }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.n_live == 0

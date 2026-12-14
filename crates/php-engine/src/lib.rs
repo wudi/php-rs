@@ -14,8 +14,6 @@ pub mod compile;
 mod compiled_cache;
 pub mod constexpr;
 pub mod extension;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub(crate) mod fast_jit;
 pub mod func;
 mod glob;
 mod heap_allocation;
@@ -23,18 +21,6 @@ mod heap_allocation;
 pub mod http_pool;
 mod identity_set;
 mod include_stat;
-#[cfg(feature = "jit")]
-pub mod jit;
-#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
-pub(crate) mod jit_cranelift;
-#[cfg(all(
-    feature = "jit",
-    any(
-        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-        all(target_arch = "x86_64", target_os = "linux")
-    )
-))]
-mod jit_native;
 pub(crate) mod kernel;
 pub mod mem;
 #[cfg(not(target_os = "wasi"))]
@@ -111,8 +97,6 @@ impl Drop for RequestGuard {
 /// tokio runtime.
 pub fn reset_thread_state() {
     compiled_cache::reset_worker_request();
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fast_jit::reset_worker_code();
     object::reset_store();
     builtins::pdo::close_request_connections();
     resource::reset_stream_dtors();

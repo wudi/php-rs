@@ -2,7 +2,7 @@
 """Real-framework CLI benchmark: php-rs vs the pinned reference PHP.
 
 Compare a saved optimized build with the current one using
-python3 -I tests/bench/frameworks.py -r 7 --jit-only --baseline /path/to/php-rs
+python3 -I tests/bench/frameworks.py -r 7 --baseline /path/to/php-rs
 python3 -I tests/bench/frameworks.py --interpreter-only -r 9 --trials trials.json
 
 Each workload in tests/bench/frameworks/*.php times its own steady-state loop
@@ -78,11 +78,10 @@ def interpreter_commands(baseline=None, *, reference=True):
     flags = ["-n", "-d", "opcache.enable=0", "-d", "opcache.enable_cli=0",
              "-d", "opcache.jit=disable", "-d", "opcache.jit_buffer_size=0",
              "-d", "pcre.jit=0"]
-    env = ["env", "PHPRS_JIT=0", "PHPRS_NATIVE_JIT=0", "PHP_RS_TIER2=0"]
-    commands = {"php": [*env, REF_PHP, *flags]} if reference else {}
+    commands = {"php": [REF_PHP, *flags]} if reference else {}
     if baseline:
-        commands["baseline-no-jit"] = [*env, baseline, "--no-jit", *flags]
-    commands["no-jit"] = [*env, PHP_RS, "--no-jit", *flags]
+        commands["baseline"] = [baseline, *flags]
+    commands["php-rs"] = [PHP_RS, *flags]
     probe = """
         if (ini_get('pcre.jit') || ini_get('opcache.enable') || ini_get('opcache.enable_cli')
             || (function_exists('opcache_get_status') && opcache_get_status(false))) {
@@ -181,13 +180,10 @@ def main(argv):
     parser.add_argument("--warm", action="store_true",
                         help="time a second identical loop in the same process and verify both results")
     parser.add_argument("--matrix", action="store_true",
-                        help="include verified PHP OPcache and tracing modes and php-rs Tier 2")
+                        help="include verified reference PHP OPcache and tracing modes")
     parser.add_argument("--trials", help="save warmup and each measured run with wall time, RSS and checksum")
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--interpreter-only", action="store_true",
-                           help="disable OPcache, VM JIT and PCRE JIT and require all selected workloads")
-    selection.add_argument("--no-jit-only", action="store_true")
-    selection.add_argument("--jit-only", action="store_true")
+    parser.add_argument("--interpreter-only", action="store_true",
+                        help="disable OPcache and PCRE JIT and require all selected workloads")
     parser.add_argument("names", nargs="*")
     args = parser.parse_args(argv)
     if args.r is not None and args.r < 1:
@@ -212,37 +208,22 @@ def main(argv):
         parser.error("--trials requires wait4")
     if args.interpreter_only and args.matrix:
         parser.error("--interpreter-only excludes --matrix")
-    if args.matrix and (sys.platform != "darwin" or os.uname().machine != "arm64"):
-        parser.error("the Tier 2 comparison requires ARM64 macOS")
     refs = reference_modes() if args.matrix else {"php": ["-n"]}
     trials = {}
-    modes = []
-    if not args.jit_only:
-        modes.append("no-jit")
-    if not (args.no_jit_only or args.interpreter_only):
-        modes.append("jit")
-        if args.matrix:
-            modes.append("tier2")
     if args.interpreter_only:
         prefixes = interpreter_commands(args.baseline)
     else:
         prefixes = {key: [REF_PHP, *flags] for key, flags in refs.items()}
-        for mode in modes:
-            flags = ["-n", "--no-jit"] if mode == "no-jit" else ["-n"]
-            prefix = []
-            if args.matrix:
-                prefix = ["env", f"PHP_RS_TIER2={int(mode == 'tier2')}", "PHPRS_JIT=1"]
-            if args.baseline:
-                prefixes["baseline-" + mode] = [*prefix, args.baseline, *flags]
-            prefixes[mode] = [*prefix, PHP_RS, *flags]
+        if args.baseline:
+            prefixes["baseline"] = [args.baseline, "-n"]
+        prefixes["php-rs"] = [PHP_RS, "-n"]
     head = f"{'workload (ms)':30}{'php':>9}"
     head += "".join(f"{ref:>10}" for ref in list(refs)[1:])
-    for mode in modes:
-        if args.baseline:
-            head += f"{'old ' + mode:>13}"
-        head += f"{mode:>10}{'x php':>9}"
-        if args.baseline:
-            head += f"{'change':>10}"
+    if args.baseline:
+        head += f"{'baseline':>13}"
+    head += f"{'php-rs':>10}{'x php':>9}"
+    if args.baseline:
+        head += f"{'change':>10}"
     if args.profile_dir:
         if sys.platform != "darwin" or not args.iterations or args.json:
             parser.error("--profile-dir requires macOS and --iterations, and excludes --json")
@@ -280,12 +261,11 @@ def main(argv):
             results[name] = row
             line = f"{name:30}{row['php']:9.2f}"
             line += "".join(f"{row[ref]:10.2f}" for ref in list(refs)[1:])
-            for mode in modes:
-                if args.baseline:
-                    line += f"{row['baseline-' + mode]:13.2f}"
-                line += f"{row[mode]:10.2f}{row[mode] / row['php']:8.2f}x"
-                if args.baseline:
-                    line += f"{row[mode] / row['baseline-' + mode] - 1:+10.2%}"
+            if args.baseline:
+                line += f"{row['baseline']:13.2f}"
+            line += f"{row['php-rs']:10.2f}{row['php-rs'] / row['php']:8.2f}x"
+            if args.baseline:
+                line += f"{row['php-rs'] / row['baseline'] - 1:+10.2%}"
             print(line, flush=True)
         except Exception as e:  # report every workload, then fail
             failed = True
@@ -294,18 +274,15 @@ def main(argv):
         print("No workloads available to profile", file=sys.stderr)
         return 1
     if results and not failed:
-        for mode in modes:
-            ratio = statistics.geometric_mean(r[mode] / r["php"] for r in results.values())
-            summary = f"{mode} geometric mean over {len(results)} workloads: {ratio:.3f}x PHP time"
-            if args.baseline:
-                change = statistics.geometric_mean(
-                    r[mode] / r["baseline-" + mode] for r in results.values()
-                ) - 1
-                summary += f", {change:+.2%} vs baseline"
-            for ref in list(refs)[1:]:
-                ratio = statistics.geometric_mean(r[mode] / r[ref] for r in results.values())
-                summary += f", {ratio:.3f}x {ref}"
-            print(summary)
+        def ratio_to(key):
+            return statistics.geometric_mean(row["php-rs"] / row[key] for row in results.values())
+
+        summary = f"php-rs geometric mean over {len(results)} workloads: {ratio_to('php'):.3f}x PHP time"
+        if args.baseline:
+            summary += f", {ratio_to('baseline') - 1:+.2%} vs baseline"
+        for ref in list(refs)[1:]:
+            summary += f", {ratio_to(ref):.3f}x {ref}"
+        print(summary)
     if args.trials:
         with open(args.trials, "w") as f:
             json.dump({"corpora": CORPORA, "warm": args.warm, "workloads": trials}, f, indent=2)

@@ -552,29 +552,6 @@ impl Vm<'_> {
         self.frames[fi].calls.push(call);
     }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    #[inline]
-    pub(crate) fn cached_dynamic_leaf(&self, fi: usize, ip: usize, name: &ZStr) -> Option<FuncRef> {
-        #[cfg(feature = "jit")]
-        if self.jit_profile_calls {
-            return None;
-        }
-        let func = self.frames[fi]
-            .oa
-            .as_ref()?
-            .cached_dynamic_function(ip, name)?;
-        let oa = func.op_array()?;
-        if oa.fast_abi_code.get() <= 1
-            || !oa.is_dynamic_leaf()
-            || self.frames.len() >= MAX_FRAMES
-            || crate::builtins::pcntl::interrupt_requested()
-            || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
-        {
-            return None;
-        }
-        Some(func)
-    }
-
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
         let frame = &self.frames[fi];
         let ip = frame.ip as usize - 1;
@@ -1301,10 +1278,6 @@ impl Vm<'_> {
                 }
                 break 'leaf Some(const_val.clone());
             }
-            #[cfg(feature = "jit")]
-            if self.jit_enabled && self.jit_profile_calls {
-                return false;
-            }
             // Zero-frame execution for compile-time classified trivial leaf methods.
             let recv_is_safe_tmp = match op.op1 {
                 Operand::Tmp(_) => {
@@ -1501,10 +1474,6 @@ impl Vm<'_> {
             self.finish_direct_result(fi, end, call, value);
             return true;
         }
-        #[cfg(feature = "jit")]
-        if self.jit_enabled && callee_oa.has_integer_loops {
-            return false;
-        }
         if !plain_arguments(frame, func, sends) {
             return false;
         }
@@ -1580,10 +1549,6 @@ impl Vm<'_> {
             return false;
         };
         if !callee_oa.auto_globals.is_empty() {
-            return false;
-        }
-        #[cfg(feature = "jit")]
-        if self.jit_enabled && callee_oa.has_integer_loops {
             return false;
         }
         let nargs = sends.len();
@@ -1682,10 +1647,6 @@ impl Vm<'_> {
             || func.is_variadic()
             || !callee_oa.auto_globals.is_empty()
         {
-            return false;
-        }
-        #[cfg(feature = "jit")]
-        if self.jit_enabled && (self.jit_profile_calls || callee_oa.has_integer_loops) {
             return false;
         }
         if nargs > func.num_params() {
@@ -1847,10 +1808,6 @@ impl Vm<'_> {
                     || !plain_arguments(frame, &func, sends)
                     || callee_oa.constant_return().is_some()
                 {
-                    return false;
-                }
-                #[cfg(feature = "jit")]
-                if self.jit_enabled && (self.jit_profile_calls || callee_oa.has_integer_loops) {
                     return false;
                 }
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
@@ -2695,11 +2652,7 @@ impl Vm<'_> {
         let slots = positional_slots(&self.frames[fi], sends, callee.oa.num_slots as usize);
         self.frames[fi].ip = (ip + site.len()) as u32;
 
-        let entry = if self.is_jit_enabled() {
-            0
-        } else {
-            callee.func.positional_entry(sends.len() as u32)
-        };
+        let entry = callee.func.positional_entry(sends.len() as u32);
         self.frames.push_with(|| {
             let mut f =
                 Frame::with_slots_and_scope(callee.func, Some(callee.oa), slots, callee.scope);
@@ -2752,10 +2705,6 @@ impl Vm<'_> {
 
     #[inline]
     pub(crate) fn try_fast_do_fcall_user(&mut self, fi: usize, op: &Op) -> bool {
-        #[cfg(feature = "jit")]
-        if self.jit_enabled && self.jit_profile_calls {
-            return false;
-        }
         if self.delayed_oom.is_some()
             || self.exception.is_some()
             || self.exc_handler_call
@@ -2804,7 +2753,7 @@ impl Vm<'_> {
         let mut extra_scalar = false;
         let slots = if n <= nparams {
             call.args.take_frame_slots(num_slots)
-        } else if !self.is_jit_enabled() && !oa.is_generator && call.has_extra_scalar(nparams) {
+        } else if !oa.is_generator && call.has_extra_scalar(nparams) {
             extra_scalar = true;
             call.take_slots_with_extra(num_slots)
         } else if nparams == 0 && call.func.is_variadic() {
@@ -2826,7 +2775,7 @@ impl Vm<'_> {
             s
         };
         let implicit_this = call.implicit_this && !oa.is_generator;
-        let entry = if n == 0 || self.is_jit_enabled() {
+        let entry = if n == 0 {
             0
         } else {
             call.func.prepared_entry(n as u32, &slots)
@@ -3193,10 +3142,6 @@ impl Vm<'_> {
         let FuncBody::User(oa) = &ctor.body else {
             return None;
         };
-        #[cfg(feature = "jit")]
-        if self.jit_enabled && self.jit_profile_calls {
-            return None;
-        }
         let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
         if !oa.auto_globals.is_empty()
             || oa.constant_return().is_some()
@@ -3303,9 +3248,7 @@ impl Vm<'_> {
                         .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce)));
                     let mut frame = Frame::with_slots_and_scope(ctor, Some(oa), slots, scope);
                     frame.num_args = len - 1;
-                    if !self.is_jit_enabled() {
-                        frame.ip = frame.func.positional_entry(frame.num_args);
-                    }
+                    frame.ip = frame.func.positional_entry(frame.num_args);
                     frame.this = Some(o);
                     frame.called_scope = Some(ce);
                     frame.flags |= fflags::CTOR;
@@ -4286,8 +4229,6 @@ impl Vm<'_> {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
-                // A standalone JIT entry costs more than copying a literal.
-                // The caller's JIT can still inline this body.
                 #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
                 let can_optimize = self.can_skip_dispatch_for_coverage();
                 #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
@@ -4308,18 +4249,6 @@ impl Vm<'_> {
                     self.set(fi, ret, value);
                     return None;
                 }
-                #[cfg(feature = "jit")]
-                if can_optimize
-                    && self.jit_enabled
-                    && (!cfg!(all(target_arch = "aarch64", target_os = "macos"))
-                        || oa.has_integer_loops
-                        || self.jit_print_stats
-                        || self.jit_profile_calls)
-                    && let Some(outcome) =
-                        self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
-                {
-                    return outcome;
-                }
                 let oa = oa.clone();
                 let nparams = func.num_params();
                 let n = call.args.len();
@@ -4331,7 +4260,6 @@ impl Vm<'_> {
                 // CV order. Move their exclusively owned buffer into the frame
                 // instead of allocating a second vector and moving each zval.
                 let extra_scalar = n > nparams
-                    && !self.is_jit_enabled()
                     && !call.has_named
                     && call.named.is_none()
                     && magic_name.is_none()
@@ -4346,7 +4274,6 @@ impl Vm<'_> {
                     let entry = if nested
                         && n != 0
                         && can_optimize
-                        && !self.is_jit_enabled()
                         && !call.has_named
                         && call.named.is_none()
                         && magic_name.is_none()
@@ -5779,7 +5706,6 @@ impl Vm<'_> {
         #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
         let direct = true;
         if direct
-            && !self.is_jit_enabled()
             && let FuncBody::User(oa) = &func.body
             && call.magic_name.is_none()
             && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
@@ -5887,41 +5813,6 @@ impl Vm<'_> {
                 v.unref()
             };
             call.args.push(v);
-        }
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        if self.is_jit_enabled()
-            && self.exception.is_none()
-            && !self.exiting
-            && !self.bailout
-            && self.delayed_oom.is_none()
-            && self.safepoint.get() == 0
-            && !self.exc_handler_call
-            && !self.error_handler_call
-            && !call.has_named
-            && call.named.is_none()
-            && call.magic_name.is_none()
-            && !call.is_ctor
-            && call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
-            && !call.func.is_variadic()
-            && call.args.len() <= call.func.num_params()
-            && let FuncBody::User(oa) = &call.func.body
-            && oa.fast_abi_code.get() != 1
-            && call
-                .args
-                .iter()
-                .all(|v| !matches!(v, Zval::Undef | Zval::Ref(_)))
-        {
-            let this_ptr = call.this.as_ref().map_or(std::ptr::null(), |o| o.as_ptr());
-            if let Some(res) = crate::fast_jit::try_invoke_fast_abi(
-                self,
-                &call.func,
-                oa,
-                this_ptr,
-                call.closure.as_ref(),
-                &call.args,
-            ) {
-                return Some(res);
-            }
         }
         let fi = self.frames.len() - 1;
         self.do_call(fi, call, Operand::Unused, false, true)

@@ -225,14 +225,6 @@ pub struct Cli {
     #[arg(long = "pdo-pool", action = ArgAction::SetTrue)]
     pub pdo_pool: bool,
 
-    /// Disable JIT compilation and integer loop batching
-    #[arg(long = "no-jit", action = ArgAction::SetTrue)]
-    pub no_jit: bool,
-
-    /// Print JIT compilation and execution statistics to stderr
-    #[arg(long = "jit-stats", action = ArgAction::SetTrue)]
-    pub jit_stats: bool,
-
     /// Run every --run file on N worker threads
     #[arg(long = "workers", value_name = "N")]
     pub workers: Option<usize>,

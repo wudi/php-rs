@@ -7,7 +7,7 @@ Unlike traditional PHP-FPM OPcache preloading (which requires shared memory sizi
 - **Built-in HTTP server**: `php-rs --preload preload.php -S 127.0.0.1:8080`
 - **PHP-FPM**: `PHPRS_PRELOAD=/app/preload.php php-fpm ...`
 - **Single-shot CLI**: `php-rs --preload preload.php app.php`
-- **Composed with Native Binary Symbol Index (`.phprs-idx`) + Cranelift JIT**: `php-rs --index app.phprs-idx --preload preload.php ...`
+- Combine the symbol index and preload with `php-rs --index app.phprs-idx --preload preload.php ...`.
 
 ---
 
@@ -24,7 +24,7 @@ flowchart LR
     subgraph RequestLoop["Per-Request Loop (Req #1 .. #N)"]
         E["RequestGuard::begin()"] --> F["Fresh Vm::with_extensions()"]
         F --> G["hydrate_preload_snapshot()\n(~150 us for 120 classes)"]
-        G --> H["Execute Request Script\n(Zero parse/link for preloaded classes;\nCranelift JIT cache stays warm)"]
+        G --> H["Interpret request bytecode using preloaded classes"]
         H --> I["Shutdown + Drop Vm"]
     end
 
@@ -61,7 +61,7 @@ Sharing pre-linked metadata across requests must never leak mutable PHP state fr
 | **Call-site cache (`OpArray::fn_cache`)** | `OpArray::fn_cache_dirty: Cell<bool>` set on `INIT_FCALL` cache fill | Cleared in O(1) before every request when dirty so preloaded functions calling request-local functions never hit stale `Rc<Func>` |
 | **PHP Heap Accounting (`memory_get_usage()` / `memory_limit`)** | Capture, storage, and `Drop for PreloadSnapshot` are symmetrically wrapped in `crate::mem::pause()` | Preload snapshot memory never skews per-request heap counters or `memory_limit` |
 
-Additionally, `PreloadSnapshot` shares `Rc<OpArray>` across requests, so **Cranelift Tier-1/2/3 JIT compiled code (`WORKER_JIT`) remains warm** across every hydrated request on the worker thread.
+Workers reuse the preloaded bytecode and clear request-local runtime caches before the next request.
 
 ---
 

@@ -14,7 +14,7 @@ use crate::zval::{ZStr, Zval};
 /// Initialized enum cases instead address the request's singleton table.
 const ENUM_CASE_INDEX: usize = 1 << (usize::BITS - 1);
 
-pub(crate) enum OpcodeContinuation {
+enum OpcodeContinuation {
     RunTail,
     NextCatch,
     Leave,
@@ -1271,107 +1271,23 @@ impl Vm<'_> {
                 Some(o) => o.clone(),
                 None => break,
             };
-            // The plain interpreter must visit each iteration, even for
-            // loops that the accelerated mode can sum algebraically.
-            let batch_loops = oa.has_integer_loops && self.is_jit_enabled();
+            // Coverage and diagnostic overrides require individual opcode boundaries.
             #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-            let batch_loops = batch_loops && self.can_skip_dispatch_for_coverage();
-            #[cfg(all(test, feature = "jit"))]
-            let batch_loops = batch_loops && self.integer_batches_enabled;
-            // Direct frame pushes bypass do_call and its whole-function
-            // profiler. Select the dispatch loop once per frame, before
-            // any call setup or SEND can commit its arguments.
-            #[cfg(feature = "jit")]
-            let profile_calls = self.jit_enabled && self.jit_profile_calls;
-            #[cfg(not(feature = "jit"))]
-            let profile_calls = false;
-            if batch_loops {
-                self.run_ops::<true>(fi, &oa);
-            } else if !profile_calls
-                && (self.frames[fi].flags & fflags::MAIN == 0 || !self.is_jit_enabled())
-                && self.const_expr_loc.is_none()
-                && self.delayed_oom.is_none()
-            {
-                self.run_ops_fast(base, fi, oa);
+            let observe = !self.can_skip_dispatch_for_coverage();
+            #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+            let observe = false;
+            if observe || self.const_expr_loc.is_some() || self.delayed_oom.is_some() {
+                self.run_observed_ops(fi, &oa, !observe);
             } else {
-                self.run_ops::<false>(fi, &oa);
+                self.run_ops(base, fi, oa);
             }
         }
         self.depth -= 1;
     }
 
-    fn run_ops_fast(&mut self, base: usize, mut fi: usize, mut oa: OpArrayRef) {
-        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-        if !self.can_skip_dispatch_for_coverage() {
-            self.run_ops::<false>(fi, &oa);
-            return;
-        }
+    fn run_ops(&mut self, base: usize, mut fi: usize, mut oa: OpArrayRef) {
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
-        let jit_enabled = self.is_jit_enabled();
         'frame: loop {
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            if jit_enabled && self.frames[fi].flags & fflags::MAIN == 0 {
-                let mut code_ptr = oa.fast_jit_code.get();
-                let hits = oa.fast_jit_hits.get().wrapping_add(1);
-                oa.fast_jit_hits.set(hits);
-                if code_ptr == 0 {
-                    let threshold = if oa.ops.len() > 64 { 32 } else { 16 };
-                    if hits >= threshold {
-                        let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
-                        code_ptr =
-                            crate::fast_jit::compile_op_array(&oa, &self.frames[fi].func, scope_id);
-                        oa.fast_jit_code.set(code_ptr);
-                    }
-                } else {
-                    #[cfg(feature = "jit")]
-                    if code_ptr > 1 && hits == crate::jit_cranelift::TIER2_THRESHOLD {
-                        // Optional Tier-2 Cranelift promotion when enabled via PHP_RS_TIER2=1.
-                        static TIER2_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if *TIER2_ON.get_or_init(|| {
-                            std::env::var_os("PHP_RS_TIER2").is_some_and(|v| v == "1")
-                        }) {
-                            let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
-                            let t2 = crate::jit_cranelift::compile_op_array(
-                                &oa,
-                                &self.frames[fi].func,
-                                scope_id,
-                            );
-                            if t2 > 1 {
-                                code_ptr = t2;
-                                oa.fast_jit_code.set(t2);
-                            }
-                        }
-                    }
-                }
-                if code_ptr > 1 {
-                    let ret = crate::fast_jit::execute_compiled(
-                        self,
-                        &mut fi,
-                        base,
-                        &mut oa,
-                        code_ptr,
-                        &mut timeout_countdown,
-                    );
-                    if ret == crate::fast_jit::RET_DONE {
-                        if self.exception.is_none()
-                            && !self.exiting
-                            && !self.bailout
-                            && !self.abandoning
-                            && self.frames.len() > base
-                        {
-                            let next_fi = self.frames.len() - 1;
-                            if self.frames[next_fi].flags & fflags::MAIN == 0
-                                && let Some(next_oa) = self.frames[next_fi].oa.clone()
-                            {
-                                fi = next_fi;
-                                oa = next_oa;
-                                continue 'frame;
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
             let ops: &[Op] = &oa.ops;
             let literals: &[Zval] = &oa.literals;
             let depth = fi + 1;
@@ -1389,8 +1305,7 @@ impl Vm<'_> {
                     macro_rules! can_batch_event_check {
                         () => {{
                             if !checked_control {
-                                checked_control = !jit_enabled
-                                    && state.exception.is_none()
+                                checked_control = state.exception.is_none()
                                     && !state.exiting
                                     && !state.bailout
                                     && !state.abandoning
@@ -3148,7 +3063,6 @@ impl Vm<'_> {
                                 // An empty temporary can stay empty if the next
                                 // instruction consumes this value without callbacks.
                                 if let Operand::Tmp(i) = ret_op
-                                    && !jit_enabled
                                     && state.safepoint.get() == 0
                                     && !matches!(v, Zval::Undef | Zval::Ref(_))
                                     && let Some(code) = caller.oa.as_ref()
@@ -3187,9 +3101,7 @@ impl Vm<'_> {
                                 && !self.bailout
                                 && !self.abandoning
                                 && self.frames.len() == fi
-                                && (!jit_enabled || self.frames[fi - 1].flags & fflags::MAIN == 0)
                                 && let Some(caller_oa) = self.frames[fi - 1].oa.clone()
-                                && !(jit_enabled && caller_oa.has_integer_loops)
                             {
                                 fi -= 1;
                                 oa = caller_oa;
@@ -3205,9 +3117,7 @@ impl Vm<'_> {
                     timeout_countdown = cursor.timeout_countdown;
                     if self.frames.len() > depth {
                         let next_fi = self.frames.len() - 1;
-                        if let Some(next_oa) = self.frames[next_fi].oa.clone()
-                            && !(jit_enabled && next_oa.has_integer_loops)
-                        {
+                        if let Some(next_oa) = self.frames[next_fi].oa.clone() {
                             fi = next_fi;
                             oa = next_oa;
                             continue 'frame;
@@ -3226,7 +3136,7 @@ impl Vm<'_> {
                     if op.code == Opcode::DoFcall {
                         self.op_do_fcall(fi, op);
                     } else {
-                        self.dispatch_cold(fi, &mut cursor);
+                        self.dispatch(fi, &mut cursor);
                     }
                     if cursor.fast_pure {
                         timeout_countdown = cursor.timeout_countdown;
@@ -3234,13 +3144,7 @@ impl Vm<'_> {
                         continue;
                     }
                 }
-                let DispatchCursor {
-                    ip: cur_ip,
-                    op: cur_op,
-                    timeout_countdown: remaining,
-                    ..
-                } = cursor;
-                timeout_countdown = remaining;
+                timeout_countdown = cursor.timeout_countdown;
                 if self.frames.len() != depth {
                     if self.exception.is_none()
                         && !self.exiting
@@ -3249,10 +3153,7 @@ impl Vm<'_> {
                         && self.frames.len() > base
                     {
                         let next_fi = self.frames.len() - 1;
-                        if (!jit_enabled || self.frames[next_fi].flags & fflags::MAIN == 0)
-                            && let Some(next_oa) = self.frames[next_fi].oa.clone()
-                            && !(jit_enabled && next_oa.has_integer_loops)
-                        {
+                        if let Some(next_oa) = self.frames[next_fi].oa.clone() {
                             fi = next_fi;
                             oa = next_oa;
                             continue 'frame;
@@ -3264,79 +3165,22 @@ impl Vm<'_> {
                 if self.main_finished && self.frames[fi].flags & fflags::MAIN != 0 {
                     return;
                 }
-                let pending_heap_work = self.safepoint.get() != 0;
-                if (pending_heap_work | self.exception.is_some() | self.exiting | self.bailout)
-                    || crate::builtins::pcntl::interrupt_requested()
-                {
-                    let mut location_override = None;
-                    match self.service_opcode_events(depth, &oa, cur_ip, &mut location_override) {
-                        OpcodeContinuation::RunTail => {}
-                        OpcodeContinuation::NextCatch => {
-                            ip = self.frames[fi].ip as usize;
-                            continue;
-                        }
-                        OpcodeContinuation::Leave => return,
-                    }
-                }
-                let target_ip = self.frames[fi].ip;
-                if self.delayed_oom.is_some()
-                    && (target_ip != cur_ip as u32 + 1
-                        || matches!(cur_op.code, Opcode::Jmp | Opcode::FastCall))
-                {
-                    self.handle_delayed_oom();
+                let Some(next) =
+                    self.finish_opcode(fi, &oa, &cursor, false, &mut timeout_countdown)
+                else {
                     return;
-                }
-                // Use the same loop compiler as the main frame after servicing
-                // events, independently of the function-entry backend.
-                #[cfg(feature = "jit")]
-                if (target_ip as usize) <= cur_ip
-                    && self.jit_enabled
-                    && !self.fpm_fast_cache
-                    && self.frames[fi].flags & fflags::ATTACHED == 0
-                    && self.try_jit_loop(fi, &oa, target_ip as usize, cur_ip)
-                {
-                    if self.exception.is_some()
-                        || self.exiting
-                        || self.bailout
-                        || self.frames.len() != depth
-                    {
-                        return;
-                    }
-                    ip = self.frames[fi].ip as usize;
-                    continue;
-                }
-                timeout_countdown -= 1;
-                if timeout_countdown == 0 {
-                    timeout_countdown = crate::timer::POLL_INTERVAL;
-                    let at_target = self
-                        .frames
-                        .get(fi)
-                        .is_some_and(|f| f.ip != cur_ip as u32 + 1)
-                        || matches!(cur_op.code, Opcode::Jmp | Opcode::FastCall);
-                    if !self.timer_tick_at(at_target) {
-                        return;
-                    }
-                }
-                ip = target_ip as usize;
+                };
+                ip = next;
             }
         }
     }
 
-    fn run_ops<const BATCH_LOOPS: bool>(&mut self, fi: usize, oa: &OpArrayRef) {
+    fn run_observed_ops(&mut self, fi: usize, oa: &OpArrayRef, can_optimize: bool) {
         let ops = &oa.ops;
         let depth = fi + 1;
         // These flags are set when this frame is installed. A stack change
         // exits this dispatch loop before continuing another frame.
         let is_main = self.frames[fi].flags & fflags::MAIN != 0;
-        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-        let can_optimize = self.can_skip_dispatch_for_coverage();
-        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
-        let can_optimize = true;
-        #[cfg(feature = "jit")]
-        let can_jit_loop = can_optimize
-            && self.jit_enabled
-            && (self.frames[fi].flags & fflags::ATTACHED == 0)
-            && (!self.fpm_fast_cache || oa.has_integer_loops);
         // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
         // down a local keeps the per-op cost to one predictable branch
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
@@ -3363,86 +3207,63 @@ impl Vm<'_> {
                 timeout_countdown = cursor.timeout_countdown;
                 continue;
             }
-            let DispatchCursor {
-                ip,
-                op,
-                timeout_countdown: remaining,
-                ..
-            } = cursor;
-            timeout_countdown = remaining;
+            timeout_countdown = cursor.timeout_countdown;
             if self.frames.len() != depth || (is_main && self.main_finished) {
                 return;
             }
-            let pending_heap_work = self.safepoint.get() != 0;
-            if (pending_heap_work | self.exception.is_some() | self.exiting | self.bailout)
-                || crate::builtins::pcntl::interrupt_requested()
+            if self
+                .finish_opcode(fi, oa, &cursor, has_loc_override, &mut timeout_countdown)
+                .is_none()
             {
-                let mut location_override = if has_loc_override {
-                    Some(self.current_location())
-                } else {
-                    None
-                };
-                match self.service_opcode_events(depth, oa, ip, &mut location_override) {
-                    OpcodeContinuation::RunTail => {}
-                    OpcodeContinuation::NextCatch => continue,
-                    OpcodeContinuation::Leave => return,
-                }
-            }
-            let target_ip = self.frames[fi].ip;
-            // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
-            // so a queued OOM is reported before the jump's target runs. A
-            // `JMP` to the very next opcode still goes through SET_OPCODE.
-            if self.delayed_oom.is_some()
-                && (target_ip != ip as u32 + 1 || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
-            {
-                self.handle_delayed_oom();
                 return;
             }
-            // Leave one tick for the current opcode, so a batch never crosses
-            // the timer or worker-cancellation poll below.
-            if BATCH_LOOPS
-                && op.code == Opcode::JmpNz
-                && op.ext == super::integer_loop::BATCH_BACK_EDGE
-                && target_ip == op.jmp
-                && let Some(skipped) = self.run_integer_loop(fi, ip, timeout_countdown - 1)
-            {
-                timeout_countdown -= skipped;
-            } else {
-                // Tier-1 Cranelift OSR on taken loop back-edges.
-                #[cfg(feature = "jit")]
-                if can_jit_loop && (target_ip as usize) <= ip {
-                    let target_ip = target_ip as usize;
-                    if self.try_jit_loop(fi, oa, target_ip, ip) {
-                        if self.exception.is_some()
-                            || self.exiting
-                            || self.bailout
-                            || self.frames.len() != depth
-                        {
-                            return;
-                        }
-                        continue;
-                    }
-                }
-            }
-            // `ZEND_VM_SET_OPCODE` checks the interrupt after a taken jump, with
-            // opline already at the target. A sequential opcode is not one of
-            // those points, so it keeps the line of the op that just ran.
-            timeout_countdown -= 1;
-            if timeout_countdown == 0 {
-                timeout_countdown = crate::timer::POLL_INTERVAL;
-                let at_target = self.frames.get(fi).is_some_and(|f| f.ip != ip as u32 + 1)
-                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
-                if !self.timer_tick_at(at_target) {
-                    return;
-                }
+        }
+    }
+
+    /// Complete an instruction in the current frame after dispatch, including
+    /// any fused operands. Reentrant events can change the resume position.
+    #[inline(always)]
+    fn finish_opcode(
+        &mut self,
+        fi: usize,
+        oa: &OpArray,
+        cursor: &DispatchCursor<'_>,
+        has_loc_override: bool,
+        timeout_countdown: &mut u32,
+    ) -> Option<usize> {
+        if (self.safepoint.get() != 0) | self.exception.is_some() | self.exiting | self.bailout
+            || crate::builtins::pcntl::interrupt_requested()
+        {
+            let mut location = has_loc_override.then(|| self.current_location());
+            match self.service_opcode_events(fi + 1, oa, cursor.ip, &mut location) {
+                OpcodeContinuation::RunTail => {}
+                OpcodeContinuation::NextCatch => return Some(self.frames[fi].ip as usize),
+                OpcodeContinuation::Leave => return None,
             }
         }
+        let target = self.frames[fi].ip as usize;
+        // A taken jump reports the target line, even for a JMP to the next
+        // instruction. A sequential poll reports the completed instruction.
+        let at_target =
+            target != cursor.ip + 1 || matches!(cursor.op.code, Opcode::Jmp | Opcode::FastCall);
+        if self.delayed_oom.is_some() && at_target {
+            self.handle_delayed_oom();
+            return None;
+        }
+        *timeout_countdown -= 1;
+        if *timeout_countdown == 0 {
+            *timeout_countdown = crate::timer::POLL_INTERVAL;
+            if !self.timer_tick_at(at_target) {
+                return None;
+            }
+        }
+        Some(target)
     }
 
     /// Uncommon events can reenter the VM. Keep their ordering identical at
     /// every opcode edge, and reread the pending state after each callback.
     #[cold]
-    pub(crate) fn service_opcode_events(
+    fn service_opcode_events(
         &mut self,
         depth: usize,
         oa: &OpArray,
@@ -4013,11 +3834,6 @@ impl Vm<'_> {
     }
 
     #[inline(never)]
-    pub(crate) fn dispatch_cold(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
-        self.dispatch(fi, cursor);
-    }
-
-    #[inline(always)]
     fn dispatch(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
         let op = cursor.op;
         let ip = cursor.ip;

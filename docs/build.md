@@ -54,7 +54,7 @@ cargo build --release --locked -p php-cli --no-default-features
 
 The CLI prints `{"linux":true,"sum":6}`. This configuration was verified on Debian
 12 arm64 with Rust 1.100.1. It links against Debian system libraries and
-disables the default optional extensions and JIT. For the development container
+disables the default optional extensions. For the development container
 used for default-feature tests, see [Linux testing](linux-testing.md).
 
 ## Run the binaries

@@ -5,8 +5,8 @@
 //!   TCP connections (HTTP/1.1 Keep-Alive, pipelining, partial reads/writes,
 //!   idle timeout eviction, static files, and optional zero-VM health checks).
 //! - `W` dedicated PHP worker threads pull parsed requests from a bounded
-//!   `Condvar` work queue, each owning its own thread-local `PreloadSnapshot`,
-//!   `PROCESS_JIT` code cache, and per-request `Vm` / `RequestGuard`.
+//!   `Condvar` work queue. Each owns a thread-local `PreloadSnapshot`
+//!   and a per-request `Vm` and `RequestGuard`.
 //! - Workers eagerly warm up `--preload` before the server begins accepting
 //!   traffic, and wake the I/O poller in ~1–2 µs via a non-blocking self-pipe.
 
@@ -1705,31 +1705,6 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
          phprs_preload_hydrate_duration_seconds_total {:.6}",
         hydrate_us as f64 / 1_000_000.0
     );
-
-    // JIT aggregate telemetry
-    #[cfg(feature = "jit")]
-    {
-        let jit = php_engine::jit::global_stats();
-        let _ = writeln!(
-            out,
-            "# HELP phprs_jit_compilations_total Total JIT function and loop compilations.\n\
-             # TYPE phprs_jit_compilations_total counter\n\
-             phprs_jit_compilations_total {}\n\
-             # HELP phprs_jit_cache_hits_total Process-wide shared JIT code cache hits.\n\
-             # TYPE phprs_jit_cache_hits_total counter\n\
-             phprs_jit_cache_hits_total {}\n\
-             # HELP phprs_jit_shared_cache_entries Current entries in the process-wide shared JIT code cache.\n\
-             # TYPE phprs_jit_shared_cache_entries gauge\n\
-             phprs_jit_shared_cache_entries {}\n\
-             # HELP phprs_jit_executions_total Total JIT function and OSR loop executions.\n\
-             # TYPE phprs_jit_executions_total counter\n\
-             phprs_jit_executions_total {}\n\
-             # HELP phprs_jit_deopts_total Total JIT deoptimizations back to interpreter.\n\
-             # TYPE phprs_jit_deopts_total counter\n\
-             phprs_jit_deopts_total {}",
-            jit.compilations, jit.cache_hits, jit.shared_cache_entries, jit.executions, jit.deopts
-        );
-    }
 
     // SharedStore metrics (when enabled)
     if let Some(store) = &shared.shared_store {

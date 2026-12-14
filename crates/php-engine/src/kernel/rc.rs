@@ -1,10 +1,5 @@
 //! Single-threaded reference-counted pointer backed by [`crate::kernel::heap`]
 //! size-classed slabs (`KernelRc<T>` / `KernelWeak<T>`).
-//!
-//! Layout of `RcInner<T>` matches `std::rc::RcBox<T>` (`strong` at offset 0,
-//! `weak` at offset 8, `value` at offset 16) so JIT inline refcount checks
-//! (`inline_rc_ok`) work without modification while eliminating OS
-//! `malloc`/`free` traffic for hot PHP arrays and objects.
 
 use std::cell::Cell;
 use std::marker::PhantomData;

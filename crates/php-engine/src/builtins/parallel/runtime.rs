@@ -202,13 +202,6 @@ impl Runtime {
                 vm.argv = argv.into_iter().map(ZStr::new).collect();
                 vm.main_file = ZStr::new(main_file);
                 vm.parallel_channels = channels;
-                // The optimized loop kernels can run across the VM's
-                // interrupt polling points. Runtime tasks need those checks
-                // even when the PHP execution timer is disabled.
-                #[cfg(feature = "jit")]
-                {
-                    vm.jit_enabled = false;
-                }
                 if let Some(policy) = sandbox {
                     vm.set_sandbox(policy);
                 }

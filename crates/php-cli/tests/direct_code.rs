@@ -54,15 +54,8 @@ fn code_runs_without_script_tags() {
     check(run(&["-n", "-r", "echo 1;"]), "1", "", 0);
 }
 
-#[cfg(all(
-    feature = "jit",
-    any(
-        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
-        all(target_arch = "x86_64", target_os = "linux")
-    )
-))]
 #[test]
-fn native_loop_function_reports_the_soft_timeout() {
+fn loop_function_reports_the_soft_timeout() {
     let code = r#"
         function spin(int $limit, int $value): int {
             for ($index = 0; $index < $limit; ++$index) {
@@ -75,38 +68,9 @@ fn native_loop_function_reports_the_soft_timeout() {
         }
         $spin = 'spin';
     "#;
-    let jit_command = || {
-        let mut command = Command::new(BIN);
-        // Coverage collection disables the opcode paths this test exercises.
-        command
-            .args([
-                "-n",
-                "-d",
-                "pcov.enabled=0",
-                "-d",
-                "xdebug.mode=off",
-                "--jit-stats",
-            ])
-            .env_remove("PCOV_ENABLED")
-            .env_remove("XDEBUG_MODE")
-            .env("PHPRS_JIT", "1")
-            .env("PHPRS_NATIVE_JIT", "1");
-        command
-    };
-    let cold = jit_command()
-        .args(["-r", &format!("{code} echo $spin(3, 123);")])
-        .output()
-        .expect("run a short loop function");
-    assert!(cold.status.success(), "{cold:?}");
-    let diagnostics = String::from_utf8(cold.stderr).unwrap();
-    assert!(diagnostics.contains("func_entries=1"), "{diagnostics}");
-    assert!(
-        diagnostics.contains("native_func_entries=0 native_funcs_compiled=0"),
-        "{diagnostics}"
-    );
-
-    let result = jit_command()
+    let result = Command::new(BIN)
         .args([
+            "-n",
             "-d",
             "max_execution_time=1",
             "-d",
@@ -115,14 +79,10 @@ fn native_loop_function_reports_the_soft_timeout() {
             &format!("{code} $spin(5000, 123); echo $spin(5000000000, 123);"),
         ])
         .output()
-        .expect("run a timed native loop function");
+        .expect("run a timed loop function");
     assert_eq!(result.status.code(), Some(255), "{result:?}");
     let diagnostics = String::from_utf8([result.stdout, result.stderr].concat()).unwrap();
     assert!(diagnostics.contains("Maximum execution time of 1 second exceeded"));
-    assert!(
-        diagnostics.contains("native_func_entries=1 native_funcs_compiled=1"),
-        "{diagnostics}"
-    );
 }
 
 #[test]

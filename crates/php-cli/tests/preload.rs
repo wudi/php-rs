@@ -11,7 +11,7 @@
 //!    - `OpArray::fn_cache` reset when preloaded code calls request-local functions
 //!    - Member cache reset when a later request reuses a ClassId
 //!    - Backed enum cases created fresh per request
-//! 3. Seamless composition with `.phprs-idx` binary symbol indexes and Cranelift JIT.
+//! 3. Composition with `.phprs-idx` binary symbol indexes.
 //! 4. Clean error reporting on failing preload scripts.
 
 use std::fs;
@@ -78,7 +78,7 @@ echo enum_label()->value, ' ', enum_label()->value, "\n";
             .replace("$counter = 10", "$counter = 30"),
     );
     let output = Command::new(php_rs_bin())
-        .args(["-n", "--no-jit", "--preload"])
+        .args(["-n", "--preload"])
         .arg(preload)
         .args(["--workers", "1", "--run"])
         .args([first, second])
@@ -287,7 +287,6 @@ $m2 = ChildCounter::methodStatic();
 $c = new AliasedCounter();
 $ex = new CustomEx('boom');
 
-// Check JIT-compiled hot scalar function
 $sum = hot_sum(100);
 
 echo implode('|', [

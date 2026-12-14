@@ -4,9 +4,9 @@
 
 - **Multi-Worker Concurrency**: Non-blocking `poll(2)` I/O multiplexer decoupled from `W` dedicated PHP worker threads. Hundreds of idle Keep-Alive connections consume **zero** PHP workers.
 - **HTTP/1.1 Keep-Alive & Pipelining**: Exact `Content-Length` and chunked `Transfer-Encoding` framing, `TCP_NODELAY`, per-second cached `Date:` headers, configurable `--keep-alive-timeout` / `--keep-alive-max`, and clean HTTP/1.0 fallback.
-- Workers combine the symbol index (`--index`), preload (`--preload`), checked compilation of hot PHP code, the shared store (`phprs_shared_*`), and the capability sandbox (`--policy`).
-- **Eager Worker Warm-Up & Zero-Downtime `SIGHUP` Hot Reload**: Every worker thread captures its thread-local `PreloadSnapshot` behind a startup barrier before accepting traffic. Sending `SIGHUP` atomically reloads `.phprs-idx`, invalidates engine AST/bytecode/JIT caches, and rolls each worker to the new `PreloadSnapshot` on its next request with **zero dropped connections** and **fail-safe rollback** if a newly edited preload script fails to compile.
-- **Zero-VM Fast Paths & Observability**: Built-in `--health <path>` JSON metrics (~21,600 req/s), Prometheus text exposition `--metrics <path>` (**~38,200 req/s** with lock-free request latency histogram, status counters, preload/JIT/shared-store telemetry), and static asset serving directly on the I/O thread.
+- Workers combine the symbol index (`--index`), preload (`--preload`), the shared store (`phprs_shared_*`), and the capability sandbox (`--policy`).
+- Each worker captures its preload snapshot before accepting traffic. Sending `SIGHUP` reloads the symbol index, clears the syntax and bytecode caches, and refreshes preload on each worker’s next request.
+- The I/O thread serves static assets, JSON health checks (`--health`) and Prometheus metrics (`--metrics`).
 - **Graceful Shutdown Drain**: Async-signal-safe `SIGINT`/`SIGTERM` wakeup pipe stops accepting new traffic and drains in-flight PHP requests + pending socket writes up to `--shutdown-timeout` before exiting cleanly.
 
 ---
@@ -44,7 +44,7 @@ flowchart LR
 
 ### Why a Two-Tier I/O Poller + Worker Pool Design?
 
-1. Each PHP worker owns its VM, class arena, object store, GC, and `THREAD_PRELOAD` snapshot. Requests and responses cross threads as `HttpRequest` and `WorkResult` values. Workers share immutable compiled plans through `PROCESS_JIT` and bind request-local state on entry.
+1. Each PHP worker owns its VM, class arena, object store, GC, and `THREAD_PRELOAD` snapshot. Requests and responses cross threads as `HttpRequest` and `WorkResult` values. Workers share immutable syntax trees and bytecode templates.
 2. **Zero Keep-Alive head-of-line blocking**: If 200 browser/API clients hold persistent Keep-Alive connections open while idle, they stay parked on the single `poll(2)` loop while all `W` PHP worker threads stay 100% available for active requests.
 3. **Sub-microsecond worker-to-poller handoff**: Rather than sleeping in a polling interval, workers push framed HTTP responses and write 1 byte to a non-blocking `pipe(2)` (`WakePipe`), waking `poll(2)` in ~1–2 µs.
 4. **Full request isolation**: Every PHP request executes inside `RequestGuard::begin()` + `mem::reset_request()` with fresh per-request `statics`, object handles, GC roots, and `memory_limit` accounting.
@@ -98,7 +98,7 @@ php-rs serve \
 | `--metrics <path>` | Disabled | Zero-VM Prometheus text exposition endpoint (e.g. `/metrics`) |
 | `-q, --quiet` | Off | Suppress per-request access logs for peak throughput |
 
-Top-level `php-rs` flags (`-d key=value`, `-n`, `-c`, `--no-jit`, `--jit-stats`) also apply when passed before `serve`:
+Pass top-level options such as `-d key=value`, `-n` and `-c` before `serve`.
 
 ```bash
 php-rs -d memory_limit=256M -d date.timezone=UTC serve -w 4 -t public/
@@ -113,8 +113,8 @@ kill -HUP <pid>
 ```
 
 1. If `--index` is configured, `php-rs` opens and validates the new `.phprs-idx` first. If invalid, the previous index stays live and `phprs_reload_errors_total` increments.
-2. The server invalidates the process-wide AST, bytecode, and JIT caches and increments `reload_generation`.
-3. Open HTTP/1.1 Keep-Alive sockets and in-flight requests continue uninterrupted. Executing requests retain their compiled plans. On each worker's next request, it captures a new preload snapshot.
+2. The server invalidates the process-wide AST and bytecode caches and increments `reload_generation`.
+3. In-flight requests keep their bytecode and open connections. Each worker captures a new preload snapshot on its next request.
 4. **Fail-safe rollback**: if an updated `--preload` script contains a syntax or runtime error, the worker logs the failure and keeps serving from its last valid `PreloadSnapshot` until the next `SIGHUP`.
 5. `SharedStore` (`phprs_shared_*`) entries persist across reloads.
 
@@ -131,35 +131,7 @@ When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus
 - Server & connection metrics: `phprs_up`, `phprs_uptime_seconds`, `phprs_workers`, `phprs_requests_total`, `phprs_responses_by_status_total{code="2xx|3xx|4xx|5xx"}`, `phprs_active_connections`, `phprs_keep_alive_reuses_total`
 - Reload telemetry: `phprs_reloads_total`, `phprs_reload_errors_total`, `phprs_reload_generation`
 - Lock-free latency histogram: `phprs_request_duration_seconds_{bucket,sum,count}` (`0.5ms` .. `1s` + `+Inf`)
-- Runtime acceleration metrics: `phprs_preload_hydrations_total`, `phprs_preload_hydrate_duration_seconds_total`, `phprs_jit_{compilations,cache_hits,executions,deopts}_total`, `phprs_shared_store_{entries,bytes,max_bytes,hits_total,misses_total,sets_total,evictions_total}`
-
----
-
-## Historical Native-JIT Benchmarks
-
-**Workload**: 500-class PSR-4 OOP application touching **60 classes + JIT scalar loop per request**, serving **800 requests across 8 concurrent clients** (Apple Silicon, release build; JSON output `{"ok":true,"sum":51310,"hits":60}` verified byte-identical to `php 8.5.14-dev -n`):
-
-| Server Configuration | Throughput | p50 Latency | p95 Latency | p99 Latency | Total Wall (800 reqs) |
-|---|---:|---:|---:|---:|---:|
-| `php 8.5.14-dev -n -S` (1 worker, Composer classmap) | 1,029.2 req/s | 7.69 ms | 8.05 ms | 8.19 ms | 777.3 ms |
-| `php-rs -S` (1 worker, Composer classmap) | 370.3 req/s | 21.20 ms | 27.43 ms | 28.51 ms | 2,160.5 ms |
-| `php-rs serve` (4 workers, Keep-Alive, Composer classmap) | 936.0 req/s | 8.62 ms | 9.62 ms | 10.17 ms | 854.7 ms |
-| **`php-rs serve` (4w, Keep-Alive + `.phprs-idx` + Super Preload + JIT)** | **3,423.1 req/s** | **2.30 ms** | **2.51 ms** | **2.73 ms** | **233.7 ms** |
-| `php-rs serve` (4w, Keep-Alive, bare `/ping.php`) | 4,042.7 req/s | 1.93 ms | 2.12 ms | 2.34 ms | 197.9 ms |
-| `php-rs serve` (4w, Keep-Alive, zero-VM `/__health`) | **21,682.8 req/s** | **0.31 ms** | **0.75 ms** | **0.98 ms** | **36.9 ms** |
-| `php-rs serve` (4w, Keep-Alive, zero-VM Prometheus `/metrics`, 4,000 reqs) | **38,221.5 req/s** | **0.17 ms** | **0.37 ms** | — | **104.7 ms** |
-
-**Zero-Downtime `SIGHUP` Reload Under Live Load** (4 concurrent Keep-Alive clients continuously requesting `/index.php` while deploying new `preload` code via `SIGHUP`):
-- **976** `v1` responses → `SIGHUP` → **1,365** `v2` responses
-- **0 errors / 0 dropped TCP connections**
-- First `v2` response served in **2.15 ms** after `SIGHUP`
-
-### Key Takeaways
-
-- **9.24× faster than `php-rs -S`** and **3.33× faster than reference `php 8.5.14-dev -n -S`** on the exact same 60-class/request OOP + compute workload.
-- Compare row 4 (`2.30 ms` p50 for 60 OOP classes + compute) vs row 5 (`1.93 ms` p50 for bare `echo 'pong'`): **hydrating and executing all 60 preloaded classes + JIT computation adds only `0.37 ms` per request**.
-- **Fast Request Startup (`CachedStartupTemplate`)** shares ~1,500 builtin functions (`Rc<HashMap>`, copy-on-write on `disable_functions`) and ~2,500 immutable builtin constants (`Rc<BuiltinConstants>`) per thread via O(1) `Rc::clone`, skips dead CLI `std::env::vars_os()` + global `ENV_LOCK` work on HTTP/FPM requests, and removes redundant 64 KiB `BufWriter` double-buffering — boosting `php-rs serve` full-stack throughput by **+52%** (`2,250 → 3,423 req/s`) and bare `/ping.php` by **+61%** (`2,504 → 4,042 req/s`).
-- The zero-VM I/O multiplexer sustains **21,682 req/s (`0.31 ms` p50)** on macOS loopback with zero external async runtime dependencies.
+- Preload and shared store metrics include `phprs_preload_hydrations_total`, `phprs_preload_hydrate_duration_seconds_total` and `phprs_shared_store_{entries,bytes,max_bytes,hits_total,misses_total,sets_total,evictions_total}`.
 
 ---
 

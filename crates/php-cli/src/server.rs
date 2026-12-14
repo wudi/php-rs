@@ -1253,7 +1253,6 @@ pub(crate) fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm<'st
     crate::load_shared_store(&mut vm);
     crate::load_http_pool(&mut vm);
     crate::load_task_queue(&mut vm);
-    crate::apply_jit_config(&mut vm);
     vm.cache_source = true;
     // the cli-server SAPI has no HARDCODED_INI and no sapi_cli_ini_defaults,
     // so it sees the core defaults: html errors on, no implicit flush

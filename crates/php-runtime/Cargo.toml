@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [features]
 default = []
-jit = ["php-engine/jit"]
 # Optional preset adding common web/database extensions while still excluding
 # Composer, CLI clap parser, FPM, HTTP server, and heavy extensions (gd/intl/ldap/mysql/pgsql).
 web = [

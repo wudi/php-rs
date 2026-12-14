@@ -3,7 +3,7 @@
 `php-rs` ships a built-in, zero-broker, pure-Rust **asynchronous background PHP task worker pool** (`crates/php-engine/src/task_queue.rs` + `crates/php-cli/src/tasks.rs`) that lets HTTP handlers in `php-rs serve` (and CLI scripts with `--tasks` / `--task-workers N`) offload slow work to dedicated background PHP OS worker threads in **< 1 µs**.
 
 - **Zero External Broker**: No Redis, RabbitMQ, Supervisor, or separate PHP-FPM queue daemon required.
-- **Full Runtime Composition**: Every background task executes in a fresh, isolated `Vm` hydrated from the same live **Super Preload** snapshot, **`.phprs-idx`** binary symbol index, **`SharedStore`**, **`HttpPool`**, **Cranelift `PROCESS_JIT`** code cache, and **Capability Sandbox** policy.
+- Each task executes in a fresh `Vm` with the current preload snapshot, symbol index, shared store, HTTP pool and sandbox policy.
 - **Two Dispatch Targets**:
   - **Callable target** (e.g. `'App\\Jobs\\Mailer::send'`, `'compute_report'`): invokes a preloaded or `.phprs-idx`-indexed PHP function/static method directly with `$payload` as its first argument.
   - **Script file target** (e.g. `__DIR__ . '/jobs/report.php'`): runs a PHP script file where `phprs_task_payload()` reads the payload and `return $val;` becomes the task result.
@@ -17,7 +17,7 @@
 ```mermaid
 flowchart LR
     HTTP["HTTP Worker Thread<br/>(php-rs serve)"] -->|"phprs_task_dispatch()<br/>0.77 µs enqueue"| Q["TaskQueue<br/>Ready VecDeque + Delayed Min-Heap<br/>+ Bounded Result Registry"]
-    Q -->|"Condvar pop_next()"| TW1["Task Worker 0<br/>Fresh isolated Vm + Preload + PROCESS_JIT"]
+    Q -->|"Condvar pop_next()"| TW1["Task Worker 0<br/>Fresh isolated Vm + Preload"]
     Q -->|"Condvar pop_next()"| TW2["Task Worker 1..N<br/>SharedStore + HttpPool + Sandbox"]
     TW1 -->|"SharedVal result / retry"| Q
     TW2 -->|"SharedVal result / retry"| Q

@@ -3,7 +3,7 @@
 //! Spawns `N` dedicated OS threads that pull [`TaskJob`] items from a shared
 //! [`TaskQueue`] and execute each task inside a fresh, isolated [`Vm`] hydrated
 //! from the live `Super Preload` snapshot, `.phprs-idx` symbol index,
-//! `SharedStore`, `HttpPool`, `SandboxPolicy`, and `PROCESS_JIT` code cache.
+//! `SharedStore`, `HttpPool`, and `SandboxPolicy`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
@@ -170,7 +170,6 @@ fn execute_task_job(
     vm.set_task_queue(queue.clone());
     vm.set_current_task(job.id, job.payload.clone());
     crate::load_pdo_pool(&mut vm);
-    crate::apply_jit_config(&mut vm);
     vm.cache_source = true;
 
     let mut all_ini: Vec<(String, String)> = ini.to_vec();

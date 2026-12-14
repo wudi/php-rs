@@ -188,11 +188,6 @@ macro_rules! fast_builtins {
                     _ => None,
                 }
             }
-
-            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-            pub(crate) fn name(self) -> &'static [u8] {
-                match self { $(Self::$variant => $name,)+ }
-            }
         }
     };
 }

@@ -25,7 +25,13 @@ Wasmtime or in a browser, follow the [WASI guide](docs/wasi.md).
 ## Architecture
 
 The pipeline runs from lexer to parser and AST, then compiles to bytecode
-for the VM.
+for the VM. All hosts interpret the same bytecode. The interpreter can fuse
+adjacent instructions and reuse request-local lookup results. Coverage and
+diagnostics can require individual opcode boundaries. Both paths share
+opcode handlers and the same checks for exceptions, interrupts and timeouts.
+
+See the [interpreter benchmarks](docs/performance-roadmap.md) for measurement
+commands and the [kernel guide](docs/safe-rust-kernel.md) for ownership rules.
 
 | crate | role |
 |---|---|

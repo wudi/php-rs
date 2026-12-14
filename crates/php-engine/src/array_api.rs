@@ -11,30 +11,6 @@ use super::{ArrayBody, ArrayData, ArrayEntries, ArraySnapshot, BucketToken, Curs
 use crate::array_storage::SlotRead;
 use crate::zval::{ZStr, Zval};
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub(crate) struct PackedArrayProbeInfo {
-    pub(crate) shared_off: usize,
-    pub(crate) inline_base: usize,
-    pub(crate) inline_size: usize,
-    pub(crate) flags_off: usize,
-    pub(crate) n_live_off: usize,
-    pub(crate) data_off: usize,
-    pub(crate) data_size: usize,
-    pub(crate) slots_ptr: usize,
-    pub(crate) slots_len: usize,
-}
-
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-pub(crate) struct HashArrayProbeInfo {
-    pub(crate) has_dup_off: usize,
-    pub(crate) buckets_ptr: usize,
-    pub(crate) slots_ptr: usize,
-    pub(crate) slots_len: u32,
-    pub(crate) bucket_size: usize,
-    pub(crate) bucket_key_off: usize,
-    pub(crate) bucket_val_off: usize,
-}
-
 pub struct ZArray {
     pub(super) body: ArrayStorage,
 }
@@ -347,78 +323,6 @@ impl ZArray {
         Some(query(value))
     }
 
-    /// Dense packed iteration requires every used position to be live.
-    #[cfg(feature = "jit")]
-    pub(crate) fn is_dense_packed(&self) -> bool {
-        self.body.borrow().is_dense_packed()
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_hash_bytes(key: &[u8]) -> u64 {
-        ArrayBody::jit_hash_bytes(key)
-    }
-
-    /// Return an owned value; no hash-table or slot borrow crosses a helper.
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_get_str_hashed(&self, key: &[u8], hash: u64) -> Option<Zval> {
-        let body = self.body.borrow();
-        let position = body.jit_str_pos(key, hash)?;
-        match &**body.val_slot(position) {
-            value @ (Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Str(_)) => {
-                Some(value.clone())
-            }
-            _ => None,
-        }
-    }
-
-    /// Inspect presence without manufacturing PHP owners or GC roots.
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_assoc_isset(&self, key: &[u8], hash: u64) -> bool {
-        let body = self.body.borrow();
-        let Some(position) = body.jit_str_pos(key, hash) else {
-            return false;
-        };
-        match &**body.val_slot(position) {
-            Zval::Ref(reference) => !reference.borrow().is_null(),
-            value => !value.is_null(),
-        }
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_assoc_set_scalar(&self, key: &[u8], hash: u64, value: Zval) -> bool {
-        if !matches!(value, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
-            return false;
-        }
-        let mut body = self.body.borrow_mut();
-        let Some(position) = body.jit_str_pos(key, hash) else {
-            return false;
-        };
-        let slot = body.val_slot_mut(position);
-        if !matches!(
-            &**slot,
-            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
-        ) {
-            return false;
-        }
-        *slot.exclusive_mut() = value;
-        true
-    }
-
-    /// Copy a plain scalar without exporting a bucket borrow or PHP owner.
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_packed_get(&self, idx: usize) -> Option<Zval> {
-        let body = self.body.borrow();
-        let ArrayData::Packed(slots) = &body.data else {
-            return None;
-        };
-        match &**slots.get(idx)? {
-            Zval::Long(n) => Some(Zval::Long(*n)),
-            Zval::Double(d) => Some(Zval::Double(*d)),
-            Zval::Bool(b) => Some(Zval::Bool(*b)),
-            _ => None,
-        }
-    }
-
     /// Update only a live bucket without a retained read version. The
     /// callback cannot invoke PHP and must leave the value intact on a miss.
     #[inline]
@@ -520,42 +424,6 @@ impl ZArray {
             return false;
         };
         Self::overwrite_scalar(body.val_slot_mut(position), value)
-    }
-
-    #[cfg(feature = "jit")]
-    fn jit_packed_push_key(body: &ArrayBody) -> Option<i64> {
-        let key = body.next_index();
-        (body.is_dense_packed()
-            && usize::try_from(key).ok() == Some(body.data.len())
-            && key < i64::MAX)
-            .then_some(key)
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_can_push_packed(&self) -> bool {
-        Self::jit_packed_push_key(&self.body.borrow()).is_some()
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_push_packed(&self, value: Zval) -> bool {
-        let mut body = self.body.borrow_mut();
-        let Some(key) = Self::jit_packed_push_key(&body) else {
-            return false;
-        };
-        body.lookup_or_insert(Key::Int(key), value).1
-    }
-
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {
-        let body = self.body.borrow();
-        let ArrayData::Packed(slots) = &body.data else {
-            return None;
-        };
-        if body.n_live == 0 {
-            return None;
-        }
-        let slot = slots.iter().find(|s| !s.is_undef())?;
-        crate::jit::ScalarTy::from_zval(slot)
     }
 
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
@@ -1282,59 +1150,6 @@ impl ZArray {
         let old = std::mem::replace(&mut *self.body.borrow_mut(), ArrayBody::new());
         drop(old);
     }
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub(crate) fn probe_packed_info(&self) -> Option<PackedArrayProbeInfo> {
-        let base = std::ptr::from_ref(self) as usize;
-        let shared_off = std::ptr::from_ref(&self.body.shared) as usize - base;
-        let inline_base = std::ptr::from_ref(&self.body.inline) as usize - base;
-        let inline_size = size_of_val(&self.body.inline);
-        let body = self.body.inline.borrow();
-        let super::ArrayData::Packed(slots) = &body.data else {
-            return None;
-        };
-        let flags_off = std::ptr::from_ref(&body.storage_flags) as usize - base;
-        let n_live_off = std::ptr::from_ref(&body.n_live) as usize - base;
-        let data_off = std::ptr::from_ref(&body.data) as usize - base;
-        let data_size = size_of_val(&body.data);
-        Some(PackedArrayProbeInfo {
-            shared_off,
-            inline_base,
-            inline_size,
-            flags_off,
-            n_live_off,
-            data_off,
-            data_size,
-            slots_ptr: slots.as_ptr() as usize,
-            slots_len: slots.len(),
-        })
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub(crate) fn probe_hash_info(&self) -> Option<HashArrayProbeInfo> {
-        let base = std::ptr::from_ref(self) as usize;
-        let body = self.body.inline.borrow();
-        let super::ArrayData::Hash(buckets, ix) = &body.data else {
-            return None;
-        };
-        let b0 = buckets.first()?;
-        let b_base = std::ptr::from_ref(b0) as usize;
-        let (slots_ptr, slots_len) = ix.slots_ptr_and_len();
-        Some(HashArrayProbeInfo {
-            has_dup_off: std::ptr::from_ref(&body.has_duplicate_keys) as usize - base,
-            buckets_ptr: buckets.as_ptr() as usize,
-            slots_ptr,
-            slots_len,
-            bucket_size: size_of::<super::Bucket>(),
-            bucket_key_off: std::ptr::from_ref(&b0.key) as usize - b_base,
-            bucket_val_off: std::ptr::from_ref(&b0.val) as usize - b_base,
-        })
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    pub(crate) fn with_inline_borrow<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _g = self.body.inline.borrow();
-        f()
-    }
 
     pub fn set_hash_reset(&self, on: bool) {
         self.body.borrow().set_hash_reset(on);
@@ -1401,57 +1216,6 @@ mod scalar_tests {
         table.remove(&Key::Str(name.clone()));
         assert!(!table.overwrite_string_scalar(&name, Zval::Long(2)));
     }
-}
-
-#[cfg(all(test, feature = "jit"))]
-mod jit_tests {
-    use super::*;
-    use crate::jit::ScalarTy;
-    use crate::zval::ZRef;
-
-    #[test]
-    fn associative_scalar_updates_preserve_read_versions_and_owned_strings() {
-        let _request = crate::RequestGuard::begin();
-        let text = crate::zval::ZStr::from("retained payload");
-        let reference = ZRef::new(Zval::Long(7));
-        let array = ZArray::from_entries(vec![
-            (Key::Str("number".into()), Zval::Long(1)),
-            (Key::Str("text".into()), Zval::Str(text.clone())),
-            (Key::Str("reference".into()), Zval::Ref(reference.clone())),
-        ]);
-        let hash = ZArray::jit_hash_bytes;
-        let old = array.get_str(b"number").unwrap();
-        assert!(array.jit_assoc_set_scalar(b"number", hash(b"number"), Zval::Long(2)));
-        assert!(matches!(&*old, Zval::Long(1)));
-        assert!(matches!(
-            array.jit_get_str_hashed(b"number", hash(b"number")),
-            Some(Zval::Long(2))
-        ));
-        let owned = array.jit_get_str_hashed(b"text", hash(b"text")).unwrap();
-        let Zval::Str(owned) = owned else {
-            panic!("string owner expected")
-        };
-        assert!(crate::zval::ZStr::ptr_eq(&owned, &text));
-        assert!(!array.jit_assoc_set_scalar(b"text", hash(b"text"), Zval::Long(3)));
-        assert!(!array.jit_assoc_set_scalar(b"reference", hash(b"reference"), Zval::Long(3)));
-        assert!(!array.jit_assoc_set_scalar(b"missing", hash(b"missing"), Zval::Long(3)));
-        assert!(!array.jit_assoc_set_scalar(b"number", hash(b"number"), Zval::Str(text.clone())));
-        array.set_hash_reset(true);
-        assert!(array.jit_get_str_hashed(b"text", hash(b"text")).is_none());
-        assert!(!array.jit_assoc_set_scalar(b"number", hash(b"number"), Zval::Long(3)));
-        assert_eq!(owned.as_bytes(), text.as_bytes());
-        array.set_hash_reset(false);
-        assert!(array.jit_assoc_isset(b"reference", hash(b"reference")));
-        assert!(
-            array
-                .jit_get_str_hashed(b"reference", hash(b"reference"))
-                .is_none()
-        );
-        drop(reference.set(Zval::Null));
-        assert!(!array.jit_assoc_isset(b"reference", hash(b"reference")));
-        assert_eq!(reference.refcount(), 2);
-    }
-
     #[test]
     fn packed_scalar_updates_preserve_reads_and_reject_non_plain_slots() {
         let _request = crate::RequestGuard::begin();
@@ -1463,29 +1227,22 @@ mod jit_tests {
             Zval::Str(crate::zval::ZStr::from("held")),
             Zval::Bool(true),
         ]);
-        assert_eq!(array.jit_packed_sample_scalar(), Some(ScalarTy::Int));
-        assert!(array.is_dense_packed());
         let old = array.get_int(0).unwrap();
         assert!(array.overwrite_packed_scalar(0, Zval::Long(2)));
         assert!(matches!(&*old, Zval::Long(1)));
-        assert!(matches!(array.jit_packed_get(0), Some(Zval::Long(2))));
+        assert!(matches!(&*array.get_int(0).unwrap(), Zval::Long(2)));
         assert!(array.overwrite_packed_scalar(1, Zval::Double(1.5)));
         assert!(!array.overwrite_packed_scalar(2, Zval::Long(8)));
         assert!(!array.overwrite_packed_scalar(3, Zval::Bool(false)));
         assert!(!array.overwrite_packed_scalar(5, Zval::Long(8)));
-        assert!(array.jit_packed_get(2).is_none());
         assert_eq!(reference.refcount(), 2);
         drop(old);
         array.remove(&Key::Int(1));
-        assert!(!array.is_dense_packed());
         assert!(!array.overwrite_packed_scalar(1, Zval::Long(9)));
         array.remove(&Key::Int(4));
         assert!(!array.overwrite_packed_scalar(4, Zval::Bool(false)));
-        assert!(array.jit_packed_get(4).is_none());
         array.set(Key::Str(crate::zval::ZStr::from("mixed")), Zval::Long(1));
-        assert!(array.jit_packed_get(0).is_none());
         assert!(!array.overwrite_packed_scalar(0, Zval::Long(3)));
-        assert!(array.jit_packed_sample_scalar().is_none());
         #[cfg(feature = "heap-accounting-shadow")]
         {
             let (owned, observed) = crate::mem::accounting_comparison();

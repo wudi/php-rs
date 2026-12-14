@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import socket
 import statistics
@@ -81,7 +80,7 @@ def benchmark(args, executable, mode, expected):
             cmd.extend(["-d", "opcache.enable=1", "-d", f"opcache.jit={jit}",
                         "-d", "opcache.jit_buffer_size=64M"])
         start = time.monotonic()
-        proc = subprocess.Popen(cmd, env={**os.environ, "PHPRS_JIT": "1", "PHP_RS_TIER2": "0"})
+        proc = subprocess.Popen(cmd)
         try:
             while not address.exists():
                 if proc.poll() is not None or time.monotonic() - start > 15:

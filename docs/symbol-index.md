@@ -319,5 +319,4 @@ Index builds covered 3,050 files.
    [Sandbox documentation](sandbox.md)
 3. **Future directions.** Package-level symbol isolation could let multiple
    versions of a class coexist in one process. Prelinked class metadata
-   snapshots could cut per-request `link_class()` work. A tiered
-   Cranelift JIT could reduce overhead in hot numeric loops.
+   snapshots could cut per-request `link_class()` work.
