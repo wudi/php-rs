@@ -2624,27 +2624,50 @@ impl Vm<'_> {
                                 if let Operand::Tmp(dst) = op.result
                                     && slot_is_safe_overwrite(&slots[dst as usize])
                                     && let (Some(a), Some(b)) = (read(op.op1), read(op.op2))
-                                    && let Some(result) = super::ops::plain_concat(a, b)
                                 {
-                                    for operand in [op.op1, op.op2] {
-                                        if let Operand::Tmp(i) = operand {
-                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                    let _infallible = crate::mem::infallible();
+                                    let result =
+                                        if let (Operand::Tmp(ti), Zval::Str(_), Zval::Str(rhs)) =
+                                            (op.op1, a, b)
+                                            && op.op1 != op.op2
+                                        {
+                                            let rhs = rhs.clone();
+                                            let Zval::Str(mut lhs) = std::mem::replace(
+                                                &mut slots[ti as usize],
+                                                Zval::Undef,
+                                            ) else {
+                                                unreachable!()
+                                            };
+                                            lhs.append(&rhs);
+                                            Some(lhs)
+                                        } else {
+                                            super::ops::plain_concat(a, b)
+                                        };
+                                    if let Some(result) = result {
+                                        for operand in [op.op1, op.op2] {
+                                            if let Operand::Tmp(i) = operand {
+                                                write_slot_fast(
+                                                    &mut slots[i as usize],
+                                                    Zval::Undef,
+                                                );
+                                            }
                                         }
+                                        // Preserve the allocating opcode's location. The
+                                        // ordinary loop reports the queued OOM at the next
+                                        // call or taken jump, including forward jumps.
+                                        if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+                                            write_slot_fast(
+                                                &mut slots[dst as usize],
+                                                Zval::Str(result),
+                                            );
+                                            frame.ip = ip as u32 + 1;
+                                            self.service_opcode_events(depth, &oa, ip, &mut None);
+                                            return;
+                                        }
+                                        ip =
+                                            store_temporary(slots, ops, ip, dst, Zval::Str(result));
+                                        continue;
                                     }
-                                    // Preserve the allocating opcode's location. The
-                                    // ordinary loop reports the queued OOM at the next
-                                    // call or taken jump, including forward jumps.
-                                    if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
-                                        write_slot_fast(
-                                            &mut slots[dst as usize],
-                                            Zval::Str(result),
-                                        );
-                                        frame.ip = ip as u32 + 1;
-                                        self.service_opcode_events(depth, &oa, ip, &mut None);
-                                        return;
-                                    }
-                                    ip = store_temporary(slots, ops, ip, dst, Zval::Str(result));
-                                    continue;
                                 }
                             }
                             Opcode::InstanceOf

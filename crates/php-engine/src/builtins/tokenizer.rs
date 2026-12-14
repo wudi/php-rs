@@ -147,6 +147,10 @@ fn tokenize_plain(vm: &Vm, src: &[u8]) -> Vec<Token> {
 /// fatals win if they come first, then the deprecations are reported and the
 /// parser's error is thrown. `None` means the caller gets no value (thrown).
 fn tokenize_parse(vm: &mut Vm, src: &[u8]) -> Option<Vec<Token>> {
+    // TOKEN_PARSE allocates Zend's parser stack and AST arena on the request heap.
+    if crate::mem::demand(src.len().saturating_add(4096)) {
+        return None;
+    }
     let (tokens, lex_errors) = php_lexer::tokenize_and_errors(src, short_tags(vm));
     let issues = scan_issues(src, &tokens, &lex_errors);
     let parsed = php_parser::feedback(src, short_tags(vm));

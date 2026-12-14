@@ -1953,6 +1953,13 @@ impl Vm<'_> {
         let Some(val) = self.eval_fast_fused_builtin(builtin, &arg_refs[..nargs]) else {
             return false;
         };
+        if crate::mem::overflow_pending() {
+            drop(val);
+            self.finish_direct_result(fi, end, call, Zval::Null);
+            self.memory_overflow();
+            self.report_oom_now();
+            return true;
+        }
         self.finish_direct_result(fi, end, call, val);
         true
     }
@@ -4122,6 +4129,13 @@ impl Vm<'_> {
             && let Some(value) = self.prepared_builtin_result(call)
         {
             drop(self.frames[fi].calls.pop());
+            if crate::mem::overflow_pending() {
+                drop(value);
+                self.set(fi, op.result, Zval::Undef);
+                self.memory_overflow();
+                self.report_oom_now();
+                return;
+            }
             self.set(fi, op.result, if unused { Zval::Undef } else { value });
             return;
         }

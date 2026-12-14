@@ -324,6 +324,37 @@ fn ro_prop_name(o: &ZObj, name: &[u8]) -> Option<String> {
 
 // ---- RFC 3986 ----------------------------------------------------------------------------
 
+struct SegmentCharge(usize);
+
+impl SegmentCharge {
+    fn for_path(path: &str) -> Self {
+        // uriparser allocates one UriPathSegmentA (32 bytes on 64-bit) per path segment.
+        let segments = path.as_bytes().iter().filter(|&&b| b == b'/').count();
+        let bytes = segments.saturating_mul(32);
+        if bytes > 0 {
+            crate::mem::note_alloc(bytes);
+        }
+        Self(bytes)
+    }
+}
+
+impl Clone for SegmentCharge {
+    fn clone(&self) -> Self {
+        if self.0 > 0 {
+            crate::mem::note_alloc(self.0);
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for SegmentCharge {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            crate::mem::note_free(self.0);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RfcParts {
     scheme: Option<String>,
@@ -333,11 +364,14 @@ struct RfcParts {
     path: String,
     query: Option<String>,
     fragment: Option<String>,
+    charge: SegmentCharge,
 }
 
 impl RfcParts {
     fn from_parsed(uri: &UriRef<&str>) -> Self {
         let authority = uri.authority();
+        let path = uri.path().as_str().to_owned();
+        let charge = SegmentCharge::for_path(&path);
         Self {
             scheme: uri.scheme().map(|s| s.as_str().to_owned()),
             userinfo: authority
@@ -347,9 +381,10 @@ impl RfcParts {
             port: authority
                 .and_then(|a| a.port())
                 .map(|s| s.as_str().to_owned()),
-            path: uri.path().as_str().to_owned(),
+            path,
             query: uri.query().map(|s| s.as_str().to_owned()),
             fragment: uri.fragment().map(|s| s.as_str().to_owned()),
+            charge,
         }
     }
 
@@ -410,6 +445,9 @@ impl RfcParts {
 
     fn normalized(&self) -> Self {
         let mut normalized = self.clone();
+        if crate::mem::overflow_pending() {
+            return normalized;
+        }
         if let Some(scheme) = &mut normalized.scheme {
             scheme.make_ascii_lowercase();
         }
@@ -434,6 +472,7 @@ impl RfcParts {
         }
         let path = normalize_percent(&self.path, false);
         normalized.path = clean_path(&path, self.host.is_some(), self.scheme.is_none());
+        normalized.charge = SegmentCharge::for_path(&normalized.path);
         normalized
     }
 
@@ -674,6 +713,7 @@ fn rfc_write(uri: &mut RfcUri, comp: Comp, value: &Zval) -> Result<(), WriteErr>
                 return Err(malformed());
             }
             parts.path = path;
+            parts.charge = SegmentCharge::for_path(&parts.path);
         }
         Comp::Query => parts.query = input,
         Comp::Fragment => parts.fragment = input,

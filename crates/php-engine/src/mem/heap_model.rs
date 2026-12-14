@@ -59,6 +59,13 @@ pub(super) struct Model {
     tail: AllocationIdentity,
 }
 
+fn use_zend_alloc() -> bool {
+    static USE_ZEND_ALLOC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_ZEND_ALLOC.get_or_init(|| {
+        std::env::var_os("USE_ZEND_ALLOC").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
 impl Model {
     pub(super) const fn new() -> Self {
         let mut values = [0; N];
@@ -108,6 +115,9 @@ impl Model {
     }
 
     pub(super) fn real_usage(&self) -> usize {
+        if !use_zend_alloc() {
+            return self.usage();
+        }
         self.real_raw().saturating_sub(self.values[BASE_REAL_I]) + CHUNK
     }
 
@@ -204,6 +214,10 @@ impl Model {
         } else if req > MAX_SMALL {
             // large run: whole pages from the chunk, Zend's check on a new chunk
             let pages = pages_for(req);
+            if !use_zend_alloc() && pages * PAGE > self.values[LIMIT_I].saturating_sub(self.usage())
+            {
+                self.record_overflow(pages * PAGE);
+            }
             self.add(LARGE_PAGES_I, pages);
             let free = self.values[FREE_PAGES_I];
             let rest = if pages <= free {
@@ -229,6 +243,9 @@ impl Model {
             // bin-sized blocks share pages: Zend grabs a new page run whenever the
             // bins run out, and that is where the limit is checked
             let ch = charged(n, raw);
+            if !use_zend_alloc() && ch > self.values[LIMIT_I].saturating_sub(self.usage()) {
+                self.record_overflow(ch);
+            }
             let before = self.values[SMALL_BYTES_I];
             let pages_before = pages_for(before);
             self.add(SMALL_BYTES_I, ch);
@@ -453,6 +470,12 @@ impl Model {
     }
 
     pub(super) fn set_limit_model(&mut self, v: usize) -> bool {
+        if v < self.real_usage() {
+            while self.values[FREE_PAGES_I] >= CHUNK_PAGES && self.values[CHUNKS_I] > 1 {
+                self.sub(FREE_PAGES_I, CHUNK_PAGES);
+                self.sub(CHUNKS_I, 1);
+            }
+        }
         if v >= self.real_usage() {
             self.values[LIMIT_I] = v;
             true
