@@ -533,6 +533,23 @@ pub(crate) fn increment_string(s: &[u8]) -> ZStr {
     result
 }
 
+/// Fast-path truthiness check that returns `None` for values requiring the VM's
+/// diagnostic or internal-handler slow path (`NAN`, `Ref`, `Resource`, internal
+/// object handlers). Keeps fast paths aligned with `Vm::is_true()`.
+#[inline]
+pub(crate) fn pure_truthy(v: &Zval) -> Option<bool> {
+    match v {
+        Zval::Undef | Zval::Null => Some(false),
+        Zval::Bool(b) => Some(*b),
+        Zval::Long(n) => Some(*n != 0),
+        Zval::Double(d) if !d.is_nan() => Some(*d != 0.0),
+        Zval::Str(s) => Some(!s.is_empty() && s.as_bytes() != b"0"),
+        Zval::Arr(a) => Some(!a.is_empty()),
+        Zval::Obj(o) if !o.ce().has_internal_handlers => Some(true),
+        _ => None,
+    }
+}
+
 impl Vm<'_> {
     /// `zend_is_true` (8.5 warns when NAN is coerced).
     pub fn is_true(&mut self, v: &Zval) -> bool {

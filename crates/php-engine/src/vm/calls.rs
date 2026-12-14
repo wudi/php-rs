@@ -1957,15 +1957,26 @@ impl Vm<'_> {
         let Some(val) = self.eval_fast_fused_builtin(builtin, &arg_refs[..nargs]) else {
             return false;
         };
-        if crate::mem::overflow_pending() {
-            drop(val);
+        if let Some(val) = self.guard_builtin_oom(val) {
+            self.finish_direct_result(fi, end, call, val);
+        } else {
             self.finish_direct_result(fi, end, call, Zval::Null);
             self.memory_overflow();
             self.report_oom_now();
-            return true;
         }
-        self.finish_direct_result(fi, end, call, val);
         true
+    }
+
+    /// Unified post-builtin OOM guard shared across fast fused and prepared
+    /// builtin return paths so an allocation overflow is never committed.
+    #[inline]
+    fn guard_builtin_oom(&self, val: Zval) -> Option<Zval> {
+        if crate::mem::overflow_pending() {
+            drop(val);
+            None
+        } else {
+            Some(val)
+        }
     }
 
     #[inline(never)]
@@ -4139,14 +4150,13 @@ impl Vm<'_> {
             && let Some(value) = self.prepared_builtin_result(call)
         {
             drop(self.frames[fi].calls.pop());
-            if crate::mem::overflow_pending() {
-                drop(value);
+            if let Some(value) = self.guard_builtin_oom(value) {
+                self.set(fi, op.result, if unused { Zval::Undef } else { value });
+            } else {
                 self.set(fi, op.result, Zval::Undef);
                 self.memory_overflow();
                 self.report_oom_now();
-                return;
             }
-            self.set(fi, op.result, if unused { Zval::Undef } else { value });
             return;
         }
         let call = self.frames[fi].calls.pop().unwrap();

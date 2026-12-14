@@ -32,7 +32,8 @@ pub(crate) struct DispatchCursor<'a> {
 
 #[inline(always)]
 pub(crate) fn query_plain_dimension_isset(arr: &crate::array::ZArray, key: &Zval) -> Option<bool> {
-    query_plain_dimension(arr, key, |v| array_dim_predicate(v, false)).map(|f| f.unwrap_or(false))
+    query_plain_dimension(arr, key, |v| array_dim_predicate(v, false))
+        .and_then(|f| f.unwrap_or(Some(false)))
 }
 
 #[inline(always)]
@@ -94,12 +95,18 @@ impl DimensionRead {
             key
         };
         let found = match (container, key) {
-            (Zval::Arr(array), _) => query_plain_dimension(array, key, |value| match self {
+            (Zval::Arr(array), _) => match self {
                 Self::Isset | Self::Empty => {
-                    Zval::Bool(array_dim_predicate(value, self == Self::Empty))
+                    match query_plain_dimension(array, key, |value| {
+                        array_dim_predicate(value, self == Self::Empty)
+                    })? {
+                        Some(Some(b)) => Some(Zval::Bool(b)),
+                        Some(None) => return None,
+                        None => None,
+                    }
                 }
-                _ => value.deref(),
-            })?,
+                _ => query_plain_dimension(array, key, Zval::deref)?,
+            },
             (Zval::Str(string), Zval::Long(offset)) => {
                 string_byte(string, *offset).map(|byte| match self {
                     Self::Isset => Zval::Bool(true),
@@ -2138,22 +2145,15 @@ impl Vm<'_> {
                                         || slot_is_safe_overwrite(&slots[dst as usize]))
                                 {
                                     let empty = op.ext == 1;
-                                    let res = match &slots[src as usize] {
-                                        Zval::Undef | Zval::Null => Some(empty),
-                                        Zval::Bool(b) => Some(if empty { !*b } else { true }),
-                                        Zval::Long(l) => Some(if empty { *l == 0 } else { true }),
-                                        Zval::Str(s) => Some(if empty {
-                                            s.is_empty() || s.as_bytes() == b"0"
-                                        } else {
-                                            true
-                                        }),
-                                        Zval::Arr(a) => {
-                                            Some(if empty { a.is_empty() } else { true })
+                                    let slot = &slots[src as usize];
+                                    let res = if empty {
+                                        super::ops::pure_truthy(slot).map(|b| !b)
+                                    } else {
+                                        match slot {
+                                            Zval::Undef | Zval::Null => Some(false),
+                                            Zval::Ref(_) => None,
+                                            _ => Some(true),
                                         }
-                                        Zval::Obj(o) if !o.ce().has_internal_handlers => {
-                                            Some(!empty)
-                                        }
-                                        _ => None,
                                     };
                                     if let Some(b) = res {
                                         if op.ext == crate::opcode::FUSE_NEXT_BRANCH {
@@ -3816,7 +3816,12 @@ impl Vm<'_> {
                         let result = query_plain_dimension(array, key, |value| {
                             array_dim_predicate(value, empty)
                         })?;
-                        Some(Zval::Bool(result.unwrap_or(empty)))
+                        let b = match result {
+                            Some(Some(b)) => b,
+                            Some(None) => return None,
+                            None => empty,
+                        };
+                        Some(Zval::Bool(b))
                     }
                     _ => None,
                 })
@@ -6117,13 +6122,21 @@ impl Vm<'_> {
     pub fn isset_dim(&mut self, c: &Zval, d: &Zval, empty: bool) -> bool {
         match c {
             Zval::Arr(a) => {
-                let inspect = |value: &Zval| array_dim_predicate(value, empty);
                 if let Zval::Str(name) = d {
-                    return match crate::array::numeric_key(name) {
-                        Some(index) => a.query_int(index, inspect),
-                        None => a.query_zstr(name, inspect),
-                    }
-                    .unwrap_or(empty);
+                    let hit = match crate::array::numeric_key(name) {
+                        Some(index) => a.query_int(index, Zval::deref),
+                        None => a.query_zstr(name, Zval::deref),
+                    };
+                    return match hit {
+                        Some(v) => {
+                            if empty {
+                                !self.is_true(&v)
+                            } else {
+                                !v.is_null()
+                            }
+                        }
+                        None => empty,
+                    };
                 }
                 // `zend_fetch_dimension_address_inner` under BP_VAR_IS still
                 // runs `slow_index_convert`, so its diagnostics fire
@@ -6141,7 +6154,16 @@ impl Vm<'_> {
                         None => return empty,
                     },
                 };
-                a.query(&k, inspect).unwrap_or(empty)
+                match a.query(&k, Zval::deref) {
+                    Some(v) => {
+                        if empty {
+                            !self.is_true(&v)
+                        } else {
+                            !v.is_null()
+                        }
+                    }
+                    None => empty,
+                }
             }
             Zval::Str(s) => {
                 let off = match d {
@@ -6231,13 +6253,13 @@ fn array_count(value: &Zval) -> Option<i64> {
 }
 
 #[inline]
-fn array_dim_predicate(value: &Zval, empty: bool) -> bool {
+fn array_dim_predicate(value: &Zval, empty: bool) -> Option<bool> {
     if empty {
-        !super::ops::truthy(value)
+        super::ops::pure_truthy(value).map(|b| !b)
     } else if let Zval::Ref(reference) = value {
-        !reference.borrow().is_null()
+        Some(!reference.borrow().is_null())
     } else {
-        !value.is_null()
+        Some(!value.is_null())
     }
 }
 

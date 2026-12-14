@@ -585,13 +585,29 @@ pub(crate) fn worker_epoch() -> u64 {
     WORKER_GEN.load(Ordering::Acquire)
 }
 
-/// Drop all memoized compiled file templates (used on hot reload).
+/// Drop all memoized compiled file templates (used on hot reload / `opcache_reset()`).
 pub(crate) fn clear() {
     let _arena = crate::mem::pause();
     WORKER_GEN.fetch_add(1, Ordering::Release);
     let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
     cache.entries.clear();
     cache.bytes = 0;
+}
+
+/// Drop a single script's memoized compiled template without flushing unrelated
+/// cached scripts (`opcache_invalidate()`).
+pub(crate) fn invalidate_path(filename: &[u8]) {
+    let _arena = crate::mem::pause();
+    {
+        let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = cache.entries.remove(filename) {
+            cache.bytes = cache.bytes.saturating_sub(old.bytes);
+        }
+    }
+    WORKER_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.entries.remove(filename);
+    });
 }
 
 fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {

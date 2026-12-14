@@ -278,6 +278,27 @@ impl Vm<'_> {
         self.error_at_bytes_ex(level, msg, file, line, true)
     }
 
+    pub(crate) fn with_bypass_error_handler<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.bypass_error_handler;
+        self.bypass_error_handler = true;
+        let out = f(self);
+        self.bypass_error_handler = prev;
+        out
+    }
+
+    pub(crate) fn with_recorded_errors<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let started = self.begin_record_errors();
+        let out = f(self);
+        if started {
+            if self.bailout {
+                self.recording_errors = None;
+            } else {
+                self.end_record_errors();
+            }
+        }
+        out
+    }
+
     pub(crate) fn begin_record_errors(&mut self) -> bool {
         if self.recording_errors.is_some() {
             return false;
@@ -333,12 +354,11 @@ impl Vm<'_> {
             return;
         }
         if is_fatal && let Some(recorded) = self.recording_errors.take() {
-            let prev = self.bypass_error_handler;
-            self.bypass_error_handler = true;
-            for (rlevel, rmsg, rfile, rline) in recorded {
-                self.error_at_bytes_ex(rlevel, &rmsg, rfile, rline, false);
-            }
-            self.bypass_error_handler = prev;
+            self.with_bypass_error_handler(|vm| {
+                for (rlevel, rmsg, rfile, rline) in recorded {
+                    vm.error_at_bytes_ex(rlevel, &rmsg, rfile, rline, false);
+                }
+            });
         }
         // a pending exception is reported first on fatal errors
         if is_fatal && self.exception.is_some() {

@@ -730,6 +730,15 @@ impl Vm<'_> {
     pub fn ob_discard_all(&mut self) {
         self.ob.clear();
     }
+
+    /// Discard output buffers only when no output handler is currently running
+    /// (`OG(running) == NULL`). An active handler flushes its pending buffer
+    /// together with the OOM diagnostic on unwind (GH-25304).
+    pub fn ob_discard_unlocked(&mut self) {
+        if !self.ob_running {
+            self.ob_discard_all();
+        }
+    }
 }
 
 /// `sapi_remove_header`'s name test: `Name:` matches case-insensitively.

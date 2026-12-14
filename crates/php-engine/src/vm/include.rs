@@ -1155,16 +1155,18 @@ impl Vm<'_> {
                 let fname = ZStr::from_slice(filename);
                 // Zend raises compile warnings before the fatal error without
                 // invoking the user error handler when compilation fails.
-                let prev_bypass = self.bypass_error_handler;
-                self.bypass_error_handler = true;
-                for (level, msg, line) in e.warnings {
-                    self.error_at(level, &msg, fname.clone(), line);
-                    if self.bailout {
-                        self.bypass_error_handler = prev_bypass;
-                        return Err(CompileFail::Fatal);
+                let bailed = self.with_bypass_error_handler(|vm| {
+                    for (level, msg, line) in e.warnings {
+                        vm.error_at(level, &msg, fname.clone(), line);
+                        if vm.bailout {
+                            return true;
+                        }
                     }
+                    false
+                });
+                if bailed {
+                    return Err(CompileFail::Fatal);
                 }
-                self.bypass_error_handler = prev_bypass;
                 if e.throw {
                     // `zend_throw_exception(zend_ce_compile_error)`: with a
                     // frame it is catchable (eval/include), without one
@@ -1198,38 +1200,34 @@ impl Vm<'_> {
                         opcache_entry,
                     );
                 }
-                let rec = self.begin_record_errors();
-                for (level, msg, line) in warnings {
-                    self.error_at(level, &msg, fname.clone(), line);
-                    if self.bailout {
-                        return Err(CompileFail::Fatal);
-                    }
-                }
-                #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-                self.coverage_file(&cf, is_eval);
-                if self.in_preload {
-                    crate::builtins::opcache::collect_preload_anons(self, &cf);
-                }
-                for f in cf.functions {
-                    self.declare_function(f);
-                    if self.bailout {
-                        return Err(CompileFail::Fatal);
-                    }
-                }
-                for c in cf.classes {
-                    self.declare_class_ref(&c, true);
-                    if self.bailout || self.exception.is_some() {
-                        if rec {
-                            self.end_record_errors();
+                let failed = self.with_recorded_errors(|vm| {
+                    for (level, msg, line) in warnings {
+                        vm.error_at(level, &msg, fname.clone(), line);
+                        if vm.bailout {
+                            return true;
                         }
-                        return Err(CompileFail::Fatal);
                     }
-                }
-                if rec {
-                    self.end_record_errors();
-                    if self.bailout || self.exception.is_some() {
-                        return Err(CompileFail::Fatal);
+                    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+                    vm.coverage_file(&cf, is_eval);
+                    if vm.in_preload {
+                        crate::builtins::opcache::collect_preload_anons(vm, &cf);
                     }
+                    for f in &cf.functions {
+                        vm.declare_function(f.clone());
+                        if vm.bailout {
+                            return true;
+                        }
+                    }
+                    for c in &cf.classes {
+                        vm.declare_class_ref(c, true);
+                        if vm.bailout || vm.exception.is_some() {
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if failed || self.bailout || self.exception.is_some() {
+                    return Err(CompileFail::Fatal);
                 }
                 if let Some(off) = cf.main.halt_offset {
                     let delta = src.len() as isize - raw_len as isize;

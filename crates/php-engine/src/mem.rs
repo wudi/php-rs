@@ -373,9 +373,7 @@ impl crate::vm::Vm<'_> {
             tried
         };
         // the allocator is out of memory, so unlocked buffered output is dropped
-        if !self.ob_running {
-            self.ob_discard_all();
-        }
+        self.ob_discard_unlocked();
         // zend_handle_delayed_oom / FCALL interrupt: drop any in-flight
         // exception before the Fatal so error_at does not first emit
         // "Warning: Uncaught …" (gh22585 SoapClient bailout).
@@ -424,9 +422,7 @@ impl crate::vm::Vm<'_> {
         // zend_handle_delayed_oom drops the exception in flight before the
         // unwind exit; php_error_cb then discards unlocked output buffers
         self.exception = None;
-        if !self.ob_running {
-            self.ob_discard_all();
-        }
+        self.ob_discard_unlocked();
         let msg = format!(
             "Allowed memory size of {} bytes exhausted (tried to allocate {} bytes)",
             oom.limit, oom.tried

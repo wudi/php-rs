@@ -368,23 +368,322 @@ pub(crate) fn accel_log(vm: &Vm, level: i64, msg: &str) {
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
+#[derive(Clone, Copy)]
+enum IniAccess {
+    All,
+    System,
+}
+
+#[derive(Clone, Copy)]
+enum IniValueKind {
+    Bool,
+    Int(i64),
+    Float(f64),
+    SizeBytes,
+    Str,
+    ValidatedLogVerbosity,
+    ValidatedMemoryConsumption,
+    ValidatedInternedStrings,
+    ValidatedMaxAcceleratedFiles,
+    ValidatedMaxWastedPercentage,
+}
+
+struct OpcacheIniSpec {
+    name: &'static str,
+    access: IniAccess,
+    kind: IniValueKind,
+}
+
+/// Single source of truth for all 55 `opcache.*` INI directives: drives both
+/// runtime `ini_set` permission enforcement and `opcache_get_configuration()`.
+const OPCACHE_INI_SPECS: &[OpcacheIniSpec] = &[
+    OpcacheIniSpec {
+        name: "opcache.enable",
+        access: IniAccess::All,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.enable_cli",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.use_cwd",
+        access: IniAccess::All,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.validate_timestamps",
+        access: IniAccess::All,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.validate_permission",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.validate_root",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.dups_fix",
+        access: IniAccess::All,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.revalidate_path",
+        access: IniAccess::All,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.log_verbosity_level",
+        access: IniAccess::System,
+        kind: IniValueKind::ValidatedLogVerbosity,
+    },
+    OpcacheIniSpec {
+        name: "opcache.memory_consumption",
+        access: IniAccess::System,
+        kind: IniValueKind::ValidatedMemoryConsumption,
+    },
+    OpcacheIniSpec {
+        name: "opcache.interned_strings_buffer",
+        access: IniAccess::System,
+        kind: IniValueKind::ValidatedInternedStrings,
+    },
+    OpcacheIniSpec {
+        name: "opcache.max_accelerated_files",
+        access: IniAccess::System,
+        kind: IniValueKind::ValidatedMaxAcceleratedFiles,
+    },
+    OpcacheIniSpec {
+        name: "opcache.max_wasted_percentage",
+        access: IniAccess::System,
+        kind: IniValueKind::ValidatedMaxWastedPercentage,
+    },
+    OpcacheIniSpec {
+        name: "opcache.force_restart_timeout",
+        access: IniAccess::System,
+        kind: IniValueKind::Int(180),
+    },
+    OpcacheIniSpec {
+        name: "opcache.revalidate_freq",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(2),
+    },
+    OpcacheIniSpec {
+        name: "opcache.preferred_memory_model",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.blacklist_filename",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.max_file_size",
+        access: IniAccess::System,
+        kind: IniValueKind::Int(0),
+    },
+    OpcacheIniSpec {
+        name: "opcache.error_log",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.protect_memory",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.save_comments",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.record_warnings",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.enable_file_override",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.optimization_level",
+        access: IniAccess::System,
+        kind: IniValueKind::Int(0x7FFEBFFF),
+    },
+    OpcacheIniSpec {
+        name: "opcache.opt_debug_level",
+        access: IniAccess::System,
+        kind: IniValueKind::Int(0),
+    },
+    OpcacheIniSpec {
+        name: "opcache.lockfile_path",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.file_update_protection",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(2),
+    },
+    OpcacheIniSpec {
+        name: "opcache.restrict_api",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.file_cache",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.file_cache_only",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.file_cache_read_only",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.file_cache_consistency_checks",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.huge_code_pages",
+        access: IniAccess::System,
+        kind: IniValueKind::Bool,
+    },
+    OpcacheIniSpec {
+        name: "opcache.preload",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.preload_user",
+        access: IniAccess::System,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit",
+        access: IniAccess::All,
+        kind: IniValueKind::Str,
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_buffer_size",
+        access: IniAccess::System,
+        kind: IniValueKind::SizeBytes,
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_debug",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(0),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_bisect_limit",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(0),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_prof_threshold",
+        access: IniAccess::All,
+        kind: IniValueKind::Float(0.005),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_root_traces",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(1024),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_side_traces",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(128),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_exit_counters",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(8192),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_hot_loop",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(61),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_hot_func",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(127),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_hot_return",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(8),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_hot_side_exit",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(8),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_blacklist_root_trace",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(16),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_blacklist_side_trace",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(8),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_loop_unrolls",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(8),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_recursive_calls",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(2),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_recursive_returns",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(2),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_polymorphic_calls",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(2),
+    },
+    OpcacheIniSpec {
+        name: "opcache.jit_max_trace_length",
+        access: IniAccess::All,
+        kind: IniValueKind::Int(1024),
+    },
+];
+
 /// Runtime `ini_set` handler for `opcache.*` directives.
 pub(crate) fn ini_handler(vm: &mut Vm, name: &[u8], val: &[u8], startup: bool) -> bool {
     if startup {
         return true;
     }
-    let on = {
-        let t = String::from_utf8_lossy(val);
-        let t = t.trim();
-        !t.is_empty()
-            && t != "0"
-            && !t.eq_ignore_ascii_case("off")
-            && !t.eq_ignore_ascii_case("false")
-            && !t.eq_ignore_ascii_case("no")
-            && !t.eq_ignore_ascii_case("none")
-    };
     match name {
         b"opcache.enable" => {
+            let t = String::from_utf8_lossy(val);
+            let t = t.trim();
+            let on = !t.is_empty()
+                && t != "0"
+                && !t.eq_ignore_ascii_case("off")
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("no")
+                && !t.eq_ignore_ascii_case("none");
             let currently_on = ini_bool(vm, b"opcache.enable");
             if on && !currently_on {
                 vm.warn("Zend OPcache can't be temporarily enabled (it may be only disabled until the end of request)");
@@ -393,47 +692,21 @@ pub(crate) fn ini_handler(vm: &mut Vm, name: &[u8], val: &[u8], startup: bool) -
             if !on {
                 vm.ext.opcache.enabled = false;
             }
-            true
+            return true;
         }
         b"opcache.jit" => {
             if vm.ext.opcache.jit_disabled_at_startup {
                 vm.warn("Cannot change opcache.jit setting at run-time (JIT is disabled)");
                 return false;
             }
-            true
+            return true;
         }
-        // PHP_INI_SYSTEM directives cannot be changed at runtime.
-        b"opcache.enable_cli"
-        | b"opcache.memory_consumption"
-        | b"opcache.interned_strings_buffer"
-        | b"opcache.max_accelerated_files"
-        | b"opcache.max_wasted_percentage"
-        | b"opcache.force_restart_timeout"
-        | b"opcache.validate_permission"
-        | b"opcache.validate_root"
-        | b"opcache.file_update_protection"
-        | b"opcache.preferred_memory_model"
-        | b"opcache.blacklist_filename"
-        | b"opcache.max_file_size"
-        | b"opcache.protect_memory"
-        | b"opcache.save_comments"
-        | b"opcache.record_warnings"
-        | b"opcache.optimization_level"
-        | b"opcache.opt_debug_level"
-        | b"opcache.enable_file_override"
-        | b"opcache.error_log"
-        | b"opcache.restrict_api"
-        | b"opcache.lockfile_path"
-        | b"opcache.file_cache"
-        | b"opcache.file_cache_read_only"
-        | b"opcache.file_cache_only"
-        | b"opcache.file_cache_consistency_checks"
-        | b"opcache.huge_code_pages"
-        | b"opcache.preload"
-        | b"opcache.preload_user"
-        | b"opcache.jit_buffer_size" => false,
-        _ => true,
+        _ => {}
     }
+    OPCACHE_INI_SPECS
+        .iter()
+        .find(|spec| spec.name.as_bytes() == name)
+        .is_none_or(|spec| matches!(spec.access, IniAccess::All))
 }
 
 /// Initialize OPcache for a request/VM. Runs once per VM before preload and
@@ -1063,8 +1336,12 @@ fn opcache_invalidate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         });
     }
     if found {
-        // Clear compiled_cache so the next require/include recompiles fresh.
-        crate::compiled_cache::clear();
+        // Evict only the invalidated script from compiled_cache so unrelated
+        // hot scripts remain cached.
+        crate::compiled_cache::invalidate_path(&resolved);
+        if raw.as_bytes() != resolved.as_slice() {
+            crate::compiled_cache::invalidate_path(raw.as_bytes());
+        }
     }
     Zval::Bool(found)
 }
@@ -1205,288 +1482,32 @@ fn opcache_jit_blacklist(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn opcache_get_configuration(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut directives = ZArray::new();
-    let set_bool = |arr: &mut ZArray, k: &str, v: bool| {
-        arr.set(Key::Str(ZStr::from(k)), Zval::Bool(v));
-    };
-    let set_int = |arr: &mut ZArray, k: &str, v: i64| {
-        arr.set(Key::Str(ZStr::from(k)), Zval::Long(v));
-    };
-    let set_float = |arr: &mut ZArray, k: &str, v: f64| {
-        arr.set(Key::Str(ZStr::from(k)), Zval::Double(v));
-    };
-    let set_str = |arr: &mut ZArray, k: &str, v: String| {
-        arr.set(Key::Str(ZStr::from(k)), Zval::Str(ZStr::from(v)));
-    };
-
-    set_bool(
-        &mut directives,
-        "opcache.enable",
-        ini_bool(vm, b"opcache.enable"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.enable_cli",
-        ini_bool(vm, b"opcache.enable_cli"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.use_cwd",
-        ini_bool(vm, b"opcache.use_cwd"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.validate_timestamps",
-        ini_bool(vm, b"opcache.validate_timestamps"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.validate_permission",
-        ini_bool(vm, b"opcache.validate_permission"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.validate_root",
-        ini_bool(vm, b"opcache.validate_root"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.dups_fix",
-        ini_bool(vm, b"opcache.dups_fix"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.revalidate_path",
-        ini_bool(vm, b"opcache.revalidate_path"),
-    );
-    set_int(
-        &mut directives,
-        "opcache.log_verbosity_level",
-        vm.ext.opcache.log_verbosity_level,
-    );
-    set_int(
-        &mut directives,
-        "opcache.memory_consumption",
-        vm.ext.opcache.memory_consumption,
-    );
-    set_int(
-        &mut directives,
-        "opcache.interned_strings_buffer",
-        vm.ext.opcache.interned_strings_buffer,
-    );
-    set_int(
-        &mut directives,
-        "opcache.max_accelerated_files",
-        vm.ext.opcache.max_accelerated_files,
-    );
-    set_float(
-        &mut directives,
-        "opcache.max_wasted_percentage",
-        vm.ext.opcache.max_wasted_percentage,
-    );
-    set_int(
-        &mut directives,
-        "opcache.force_restart_timeout",
-        ini_i64(vm, b"opcache.force_restart_timeout", 180),
-    );
-    set_int(
-        &mut directives,
-        "opcache.revalidate_freq",
-        ini_i64(vm, b"opcache.revalidate_freq", 2),
-    );
-    set_str(
-        &mut directives,
-        "opcache.preferred_memory_model",
-        ini_str(vm, b"opcache.preferred_memory_model"),
-    );
-    set_str(
-        &mut directives,
-        "opcache.blacklist_filename",
-        ini_str(vm, b"opcache.blacklist_filename"),
-    );
-    set_int(
-        &mut directives,
-        "opcache.max_file_size",
-        ini_i64(vm, b"opcache.max_file_size", 0),
-    );
-    set_str(
-        &mut directives,
-        "opcache.error_log",
-        ini_str(vm, b"opcache.error_log"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.protect_memory",
-        ini_bool(vm, b"opcache.protect_memory"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.save_comments",
-        ini_bool(vm, b"opcache.save_comments"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.record_warnings",
-        ini_bool(vm, b"opcache.record_warnings"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.enable_file_override",
-        ini_bool(vm, b"opcache.enable_file_override"),
-    );
-    set_int(
-        &mut directives,
-        "opcache.optimization_level",
-        ini_i64(vm, b"opcache.optimization_level", 0x7FFEBFFF),
-    );
-    set_int(
-        &mut directives,
-        "opcache.opt_debug_level",
-        ini_i64(vm, b"opcache.opt_debug_level", 0),
-    );
-    set_str(
-        &mut directives,
-        "opcache.lockfile_path",
-        ini_str(vm, b"opcache.lockfile_path"),
-    );
-    set_int(
-        &mut directives,
-        "opcache.file_update_protection",
-        ini_i64(vm, b"opcache.file_update_protection", 2),
-    );
-    set_str(
-        &mut directives,
-        "opcache.restrict_api",
-        ini_str(vm, b"opcache.restrict_api"),
-    );
-    set_str(
-        &mut directives,
-        "opcache.file_cache",
-        ini_str(vm, b"opcache.file_cache"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.file_cache_only",
-        ini_bool(vm, b"opcache.file_cache_only"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.file_cache_read_only",
-        ini_bool(vm, b"opcache.file_cache_read_only"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.file_cache_consistency_checks",
-        ini_bool(vm, b"opcache.file_cache_consistency_checks"),
-    );
-    set_bool(
-        &mut directives,
-        "opcache.huge_code_pages",
-        ini_bool(vm, b"opcache.huge_code_pages"),
-    );
-    set_str(
-        &mut directives,
-        "opcache.preload",
-        ini_str(vm, b"opcache.preload"),
-    );
-    set_str(
-        &mut directives,
-        "opcache.preload_user",
-        ini_str(vm, b"opcache.preload_user"),
-    );
-    set_str(&mut directives, "opcache.jit", ini_str(vm, b"opcache.jit"));
-    set_int(
-        &mut directives,
-        "opcache.jit_buffer_size",
-        parse_size_bytes(&ini_str(vm, b"opcache.jit_buffer_size")),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_debug",
-        ini_i64(vm, b"opcache.jit_debug", 0),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_bisect_limit",
-        ini_i64(vm, b"opcache.jit_bisect_limit", 0),
-    );
-    set_float(
-        &mut directives,
-        "opcache.jit_prof_threshold",
-        ini_str(vm, b"opcache.jit_prof_threshold")
-            .trim()
-            .parse::<f64>()
-            .unwrap_or(0.005),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_root_traces",
-        ini_i64(vm, b"opcache.jit_max_root_traces", 1024),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_side_traces",
-        ini_i64(vm, b"opcache.jit_max_side_traces", 128),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_exit_counters",
-        ini_i64(vm, b"opcache.jit_max_exit_counters", 8192),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_hot_loop",
-        ini_i64(vm, b"opcache.jit_hot_loop", 61),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_hot_func",
-        ini_i64(vm, b"opcache.jit_hot_func", 127),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_hot_return",
-        ini_i64(vm, b"opcache.jit_hot_return", 8),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_hot_side_exit",
-        ini_i64(vm, b"opcache.jit_hot_side_exit", 8),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_blacklist_root_trace",
-        ini_i64(vm, b"opcache.jit_blacklist_root_trace", 16),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_blacklist_side_trace",
-        ini_i64(vm, b"opcache.jit_blacklist_side_trace", 8),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_loop_unrolls",
-        ini_i64(vm, b"opcache.jit_max_loop_unrolls", 8),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_recursive_calls",
-        ini_i64(vm, b"opcache.jit_max_recursive_calls", 2),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_recursive_returns",
-        ini_i64(vm, b"opcache.jit_max_recursive_returns", 2),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_polymorphic_calls",
-        ini_i64(vm, b"opcache.jit_max_polymorphic_calls", 2),
-    );
-    set_int(
-        &mut directives,
-        "opcache.jit_max_trace_length",
-        ini_i64(vm, b"opcache.jit_max_trace_length", 1024),
-    );
+    for spec in OPCACHE_INI_SPECS {
+        let key = spec.name.as_bytes();
+        let val = match spec.kind {
+            IniValueKind::Bool => Zval::Bool(ini_bool(vm, key)),
+            IniValueKind::Int(default) => Zval::Long(ini_i64(vm, key, default)),
+            IniValueKind::Float(default) => {
+                Zval::Double(ini_str(vm, key).trim().parse::<f64>().unwrap_or(default))
+            }
+            IniValueKind::SizeBytes => Zval::Long(parse_size_bytes(&ini_str(vm, key))),
+            IniValueKind::Str => Zval::Str(ZStr::from(ini_str(vm, key))),
+            IniValueKind::ValidatedLogVerbosity => Zval::Long(vm.ext.opcache.log_verbosity_level),
+            IniValueKind::ValidatedMemoryConsumption => {
+                Zval::Long(vm.ext.opcache.memory_consumption)
+            }
+            IniValueKind::ValidatedInternedStrings => {
+                Zval::Long(vm.ext.opcache.interned_strings_buffer)
+            }
+            IniValueKind::ValidatedMaxAcceleratedFiles => {
+                Zval::Long(vm.ext.opcache.max_accelerated_files)
+            }
+            IniValueKind::ValidatedMaxWastedPercentage => {
+                Zval::Double(vm.ext.opcache.max_wasted_percentage)
+            }
+        };
+        directives.set(Key::Str(ZStr::from(spec.name)), val);
+    }
 
     let mut version = ZArray::new();
     version.set(
@@ -1872,6 +1893,16 @@ pub(crate) fn run_preload(vm: &mut Vm, preload_path: &[u8]) {
         return;
     }
 
+    fn with_preload_linking<R>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R) -> R {
+        let prev = vm.ext.opcache.preload_linking;
+        vm.ext.opcache.preload_linking = true;
+        vm.ext.opcache.preload_link_error = None;
+        let out = f(vm);
+        vm.ext.opcache.preload_linking = prev;
+        vm.exception = None;
+        out
+    }
+
     // Link classes queued via `opcache_compile_file()` in dependency order.
     let mut pending = std::mem::take(&mut vm.ext.opcache.preload_pending_classes);
     loop {
@@ -1883,11 +1914,7 @@ pub(crate) fn run_preload(vm: &mut Vm, preload_path: &[u8]) {
                 progress = true;
                 continue;
             }
-            vm.ext.opcache.preload_linking = true;
-            vm.ext.opcache.preload_link_error = None;
-            let linked = vm.declare_class_ref(&decl, true);
-            vm.ext.opcache.preload_linking = false;
-            vm.exception = None;
+            let linked = with_preload_linking(vm, |vm| vm.declare_class_ref(&decl, true));
             if linked.is_some() {
                 progress = true;
             } else {
@@ -1905,11 +1932,7 @@ pub(crate) fn run_preload(vm: &mut Vm, preload_path: &[u8]) {
         if vm.classes.contains_key(&lc) {
             continue;
         }
-        vm.ext.opcache.preload_linking = true;
-        vm.ext.opcache.preload_link_error = None;
-        let _ = vm.declare_class_ref(&decl, true);
-        vm.ext.opcache.preload_linking = false;
-        vm.exception = None;
+        let _ = with_preload_linking(vm, |vm| vm.declare_class_ref(&decl, true));
         let (reason, err_file, err_line) =
             vm.ext.opcache.preload_link_error.take().unwrap_or_else(|| {
                 (
