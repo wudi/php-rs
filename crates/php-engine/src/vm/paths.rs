@@ -1675,6 +1675,9 @@ impl Vm<'_> {
                 unreachable!()
             };
             let array = ArrayHandle::make_mut(&mut owner);
+            if array.overwrite_packed_scalar(index, Zval::Long(value)) {
+                return;
+            }
             let (position, _) = array.lookup_or_insert(Key::Int(index as i64), Zval::Null);
             self.assign_to_array_slot(array, position, Zval::Long(value));
             return;

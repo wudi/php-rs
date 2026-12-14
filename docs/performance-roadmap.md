@@ -3057,3 +3057,102 @@ found an existing difference when a missing key during destructuring
 causes an error handler to throw. PHP releases the unread object in
 the temporary array before entering the catch block. Both php-rs
 builds released it later.
+
+### Loop conditions, array callbacks and local destructuring
+
+The interpreter previously recognized an increment, comparison and
+branch by inspecting all three instructions each time. Opcode
+preparation now records the backward target on an unused local update
+when the next comparison and jump consume the expected operands.
+This covers both ascending and descending loops. The comparison
+retains the original operands for direct entry, include and eval.
+Each iteration still executes the body, checks arithmetic overflow
+and reads the current bound. A failed check after the update resumes
+at the comparison. Every taken backedge still polls for events.
+
+Fixed-size rows passed to ordinary user callbacks can fill the
+callee's slots without first building a pending call. The builtin
+retains its resolved callable and the frame owns its receiver, closure
+and arguments. A scalar argument beyond the declared parameters stays
+after the regular slots for reflection and backtraces. The direct and
+general paths share nested execution and exception cleanup. Callbacks
+that require reference diagnostics, magic calls, variadics and
+generators still use general argument preparation.
+
+For array filtering the interpreter takes one short borrow to capture
+the original key, the argument and a token for the bucket. It releases
+the borrow before calling PHP. If the callback accepts the element,
+the interpreter reads its current value through the token. This matters
+when a suspended callback lets another fiber finish a pending write.
+
+When destructuring into a local, the assignment consumes the fetched
+temporary. The compiler omits the following release for that temporary.
+Nested source arrays and other write targets keep their own cleanup.
+An integer write to a temporary array still separates a shared owner.
+After separation it can overwrite a packed scalar without looking up
+the bucket again. Writes to reference elements use normal assignment.
+
+These measurements compare the release build at `8ce52a22` with the
+working build on ARM64 macOS. The reference was PHP 8.5.14-dev. All
+three ran with accelerators disabled, rotating through all six orders
+for 12 trials after warmup. The table reports median nanoseconds per
+iteration. Array callback timings are per input element, including
+result construction and all comparisons in a sort.
+
+| Workload | PHP | Previous | Current |
+| --- | ---: | ---: | ---: |
+| `empty_loop.php` | 1.88 | 3.69 | 2.86 |
+| `arith_loop.php` | 2.62 | 6.87 | 5.83 |
+| `func_call.php` | 12.28 | 44.94 | 43.70 |
+| `method_call.php` | 10.57 | 22.75 | 22.12 |
+| `array_write.php` | 3.00 | 10.53 | 9.90 |
+| `temporary_array_write.php` | 27.74 | 118.50 | 91.55 |
+| `loop_conditions.php up` | 2.66 | 5.02 | 4.02 |
+| `loop_conditions.php inclusive` | 2.76 | 5.08 | 3.90 |
+| `loop_conditions.php down` | 1.91 | 5.67 | 4.17 |
+| `loop_conditions.php lower` | 1.92 | 5.90 | 4.00 |
+| `loop_conditions.php tail` | 1.92 | 5.64 | 4.11 |
+| `loop_conditions.php forward` | 2.75 | 7.19 | 6.49 |
+| `numeric_dispatch.php predicate` | 7.92 | 10.17 | 9.46 |
+| `numeric_dispatch.php branch` | 3.21 | 11.98 | 11.25 |
+| `numeric_dispatch.php integer` | 16.27 | 49.44 | 48.62 |
+| `array_construction.php list` | 17.07 | 47.82 | 44.18 |
+| `dimension_reads.php packed` | 5.32 | 15.84 | 15.16 |
+| `array_callbacks.php filter` | 21.08 | 91.24 | 75.48 |
+| `array_map_callback.php single` | 16.02 | 73.59 | 60.94 |
+| `array_map_callback.php pair` | 21.50 | 81.80 | 72.55 |
+| `array_callbacks.php extra` | 23.21 | 97.73 | 80.13 |
+| `array_callbacks.php reduce` | 16.68 | 68.93 | 56.16 |
+| `array_callbacks.php find` | 18.66 | 80.25 | 68.41 |
+| `array_callbacks.php sort` | 127.02 | 498.93 | 426.04 |
+
+The six loop condition tests took 9.78% to 32.24% less time. The
+seven callback tests improved by 11.31% to 18.53%. Four-element
+destructuring took 7.61% less time. The build with only the counter
+change had increased destructuring time by 14.89%.
+
+Across the 19 standard microbenchmarks, 18 medians decreased. The
+geometric mean fell 8.25% to 2.541 times PHP's time. The cycle
+collector test took 0.49% longer. String concatenation was the only
+test faster than PHP.
+
+In 24 additional trials, destructuring improved in every pair and its
+median time fell 8.21%. Temporary array writes improved in 23 of 24
+pairs. The two medians were 118.21 and 92.53 ns, a decrease of 21.73%.
+The median of the paired changes was smaller at 10.86%. The five
+repeated callback workloads improved in all 24 pairs each.
+
+All nine framework checksums matched. Geometric mean script time fell
+0.09% in nine trials and 0.17% in 15 additional trials. Four workloads
+improved in the longer run, led by PHP-Parser at 1.38%. WordPress took
+1.19% longer. Wall time rose 0.13% and peak RSS rose 0.24%. The ratios
+to PHP were 3.532 for script time, 1.674 for wall time and 1.342 for
+peak RSS. In nine separate trials measuring a second pass in the same
+process, script time rose 0.13% to 3.730 times PHP's. These runs
+show no consistent change in overall framework performance.
+
+The control-flow comparison covered 384 variations of counter direction,
+prefix and postfix updates, mutable bounds and references. Both counter
+directions reached the one-second execution limit. All 662 HTTP
+responses matched PHP byte for byte. The pre-existing difference in
+destructor timing for a throwing missing-key handler remained unchanged.

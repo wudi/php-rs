@@ -334,6 +334,40 @@ fn mark_adjacent_branches(ops: &mut [Op]) {
     for ip in 0..ops.len().saturating_sub(1) {
         let op = &ops[ip];
         match op.code {
+            Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
+                // The counter is on the right for a descending loop. Keep
+                // the bound and result in the comparison so remapped slots
+                // and jumps straight to the condition use the same operands.
+                let mut target = None;
+                if op.result.is_unused()
+                    && matches!(op.op1, Operand::Cv(_))
+                    && let Some(branch) = ops.get(ip + 2)
+                    && branch.code == Opcode::JmpNz
+                    && branch.jmp as usize <= ip
+                {
+                    let cmp = &ops[ip + 1];
+                    let (counter, bound) = match op.code {
+                        Opcode::PreInc | Opcode::PostInc => (cmp.op1, cmp.op2),
+                        _ => (cmp.op2, cmp.op1),
+                    };
+                    if matches!(cmp.code, Opcode::IsSmaller | Opcode::IsSmallerOrEqual)
+                        && matches!(cmp.ext, 0 | FUSE_NEXT_BRANCH)
+                        && matches!(cmp.result, Operand::Tmp(_))
+                        && cmp.result == branch.op1
+                        && counter == op.op1
+                        && matches!(bound, Operand::Const(_) | Operand::Cv(_))
+                    {
+                        target = Some(branch.jmp);
+                    }
+                }
+                ops[ip].ext = if target.is_some() {
+                    FUSE_NEXT_BRANCH
+                } else {
+                    0
+                };
+                ops[ip].jmp = target.unwrap_or_default();
+                continue;
+            }
             Opcode::Bool | Opcode::BoolNot => {
                 // ext and jmp are otherwise unused. Index by the input
                 // truth value, including the inversion for BOOL_NOT.
@@ -1985,6 +2019,29 @@ mod property_cache_tests {
 #[cfg(test)]
 mod boolean_branch_tests {
     use super::*;
+
+    #[test]
+    fn counter_branch_requires_the_same_counter_and_comparison_result() {
+        use Operand::{Const, Cv, Tmp, Unused};
+        let mut ops = [
+            Op::new(Opcode::PostDec, Cv(1), Unused, Unused, 1),
+            Op::new(Opcode::IsSmaller, Const(0), Cv(1), Tmp(2), 1),
+            Op::new(Opcode::JmpNz, Tmp(2), Unused, Unused, 1),
+        ];
+        mark_adjacent_branches(&mut ops);
+        assert_eq!((ops[0].ext, ops[0].jmp), (FUSE_NEXT_BRANCH, 0));
+        ops[1].op2 = Cv(0);
+        mark_adjacent_branches(&mut ops);
+        assert_eq!(ops[0].ext, 0);
+        ops[1].op2 = Cv(1);
+        ops[2].op1 = Tmp(3);
+        mark_adjacent_branches(&mut ops);
+        assert_eq!(ops[0].ext, 0);
+        ops[2].op1 = Tmp(2);
+        ops[2].jmp = 1;
+        mark_adjacent_branches(&mut ops);
+        assert_eq!(ops[0].ext, 0);
+    }
 
     #[test]
     fn both_arms_reach_the_forward_consumer() {

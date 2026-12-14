@@ -1480,29 +1480,42 @@ impl Vm<'_> {
                                 };
                                 *n = next;
                                 ip += 1;
-                                // An unused increment often feeds a loop condition.
-                                // Commit it once and resume at the comparison if
-                                // a guard fails or a backedge needs service.
-                                if let Some(cmp) = ops.get(ip)
-                                    && cmp.ext == crate::opcode::FUSE_NEXT_BRANCH
-                                    && matches!(
-                                        cmp.code,
-                                        Opcode::IsSmaller | Opcode::IsSmallerOrEqual
-                                    )
-                                    && cmp.op1 == op.op1
-                                    && let Some(limit) =
-                                        local_or_literal_int(slots, literals, cmp.op2)
-                                    && let Operand::Tmp(dst) = cmp.result
-                                    && matches!(
+                                // The update is committed. Read the current bound
+                                // every time and resume at the comparison on a miss.
+                                if op.ext == crate::opcode::FUSE_NEXT_BRANCH {
+                                    let cmp = &ops[ip];
+                                    let bound = if step > 0 { cmp.op2 } else { cmp.op1 };
+                                    let Some(limit) = local_or_literal_int(slots, literals, bound)
+                                    else {
+                                        continue;
+                                    };
+                                    let Operand::Tmp(dst) = cmp.result else {
+                                        continue;
+                                    };
+                                    if !matches!(
                                         slots[dst as usize],
                                         Zval::Undef
                                             | Zval::Bool(_)
                                             | Zval::Long(_)
                                             | Zval::Double(_)
                                             | Zval::Null
-                                    )
-                                {
-                                    integer_branch!(ip, cmp.code, next, limit);
+                                    ) {
+                                        continue;
+                                    }
+                                    let (x, y) = if step > 0 {
+                                        (next, limit)
+                                    } else {
+                                        (limit, next)
+                                    };
+                                    if x < y || (x == y && cmp.code == Opcode::IsSmallerOrEqual) {
+                                        if !can_batch_event_check!() {
+                                            break;
+                                        }
+                                        timeout_countdown -= 1;
+                                        ip = op.jmp as usize;
+                                    } else {
+                                        ip += 2;
+                                    }
                                 }
                                 continue;
                             }

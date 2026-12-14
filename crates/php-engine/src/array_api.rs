@@ -749,18 +749,42 @@ impl ZArray {
     /// after the callback returns.
     #[inline]
     pub(crate) fn map_input_at(&self, position: usize) -> Option<(ArrayRead<'_, Key>, Zval)> {
-        let mut body = self.body.borrow_mut();
+        self.callback_input(&mut self.body.borrow_mut(), position, true)
+    }
+
+    /// Capture the arguments and the bucket token under one borrow. Only
+    /// the key and the callback argument are snapshots. The accepted value
+    /// must be read through the cursor after the callback has returned.
+    pub(crate) fn filter_inputs(
+        &self,
+        with_value: bool,
+    ) -> impl Iterator<Item = (EntryCursor<'_>, ArrayRead<'_, Key>, Zval)> {
+        (0..self.used()).filter_map(move |position| {
+            let mut body = self.body.borrow_mut();
+            let (key, value) = self.callback_input(&mut body, position, with_value)?;
+            let entry = EntryCursor {
+                owner: self,
+                bucket: body.bucket_token(position),
+            };
+            Some((entry, key, value))
+        })
+    }
+
+    #[inline]
+    fn callback_input(
+        &self,
+        body: &mut ArrayBody,
+        position: usize,
+        with_value: bool,
+    ) -> Option<(ArrayRead<'_, Key>, Zval)> {
         let (key, value) = match &mut body.data {
             ArrayData::Packed(slots) => {
                 let slot = slots.get(position).filter(|s| !s.is_undef())?;
-                (
-                    SlotRead::inline(Key::Int(position as i64)),
-                    Zval::deref(slot),
-                )
+                (SlotRead::inline(Key::Int(position as i64)), slot)
             }
             ArrayData::Hash(buckets, _) => {
                 let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
-                (bucket.key.read(), Zval::deref(&bucket.val))
+                (bucket.key.read(), &bucket.val)
             }
         };
         Some((
@@ -768,7 +792,11 @@ impl ZArray {
                 value: key,
                 owner: PhantomData,
             },
-            value,
+            if with_value {
+                Zval::deref(value)
+            } else {
+                Zval::Undef
+            },
         ))
     }
 

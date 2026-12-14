@@ -2531,8 +2531,17 @@ impl<'e> Compiler<'e> {
                         self.compile_assign_ref_from_tmp(&it.value, elem)?;
                     } else {
                         self.compile_assign_from_operand(&it.value, elem)?;
-                        // zend_compile_list_assign frees the fetched element
-                        self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
+                        // A local assignment consumes the fetched temporary,
+                        // even when the destination is a reference. Keep the
+                        // separate release for other write paths.
+                        if !self.cur().ops.last().is_some_and(|op| {
+                            op.code == Opcode::Assign
+                                && matches!(op.op1, Operand::Cv(_))
+                                && op.op2 == elem
+                                && op.result.is_unused()
+                        }) {
+                            self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
+                        }
                     }
                 }
             }

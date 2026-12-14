@@ -118,10 +118,14 @@ impl Call {
     /// with ownership stay in Arguments to preserve frame destruction order.
     #[inline]
     fn has_extra_scalar(&self, nparams: usize) -> bool {
-        self.args.len() == nparams + 1
-            && !self.func.is_variadic()
+        !self.func.is_variadic() && Self::extra_scalar(&self.args, nparams)
+    }
+
+    #[inline]
+    fn extra_scalar(args: &[Zval], nparams: usize) -> bool {
+        args.len() == nparams + 1
             && matches!(
-                self.args[nparams],
+                args[nparams],
                 Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
             )
     }
@@ -4408,20 +4412,7 @@ impl Vm<'_> {
                     self.error_handler_call = false;
                 }
                 if nested {
-                    f.flags |= fflags::NESTED;
-                    let base = self.frames.len();
-                    self.frames.push(f);
-                    self.execute(base);
-                    if self.exception.is_some() {
-                        // a call that threw never delivers its return value, so
-                        // the caller drops it now (it is not in any frame slot)
-                        let v = std::mem::take(&mut self.nested_ret);
-                        drop(v);
-                    }
-                    if self.exception.is_some() || self.exiting || self.bailout {
-                        return None;
-                    }
-                    return Some(std::mem::take(&mut self.nested_ret));
+                    return self.execute_nested_frame(f);
                 }
                 self.frames.push(f);
                 None
@@ -5757,14 +5748,85 @@ impl Vm<'_> {
         self.invoke_call_args(call, args)
     }
 
-    /// Fixed-size callback rows are already complete before any parameter
-    /// warning can reenter PHP. Move their values straight into the call.
+    fn execute_nested_frame(&mut self, mut frame: Frame) -> Option<Zval> {
+        frame.flags |= fflags::NESTED;
+        let base = self.frames.len();
+        self.frames.push(frame);
+        self.execute(base);
+        if self.exception.is_some() {
+            // A throwing call never delivers a result. Retire the value
+            // here because it no longer belongs to a frame slot.
+            drop(std::mem::take(&mut self.nested_ret));
+        }
+        if self.exception.is_some() || self.exiting || self.bailout {
+            return None;
+        }
+        Some(std::mem::take(&mut self.nested_ret))
+    }
+
+    /// The builtin keeps the resolved callback across rows. A positional
+    /// user frame can take the row directly when no send can issue a
+    /// reference diagnostic. Each invocation still owns its frame and
+    /// receiver, including while suspended in a fiber.
     pub(crate) fn invoke_call_fixed<const N: usize>(
         &mut self,
-        call: Call,
+        call: &Call,
         args: [Zval; N],
     ) -> Option<Zval> {
-        self.invoke_call_args(call, args)
+        let func = &call.func;
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        let direct = self.can_skip_dispatch_for_coverage();
+        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+        let direct = true;
+        if direct
+            && !self.is_jit_enabled()
+            && let FuncBody::User(oa) = &func.body
+            && call.magic_name.is_none()
+            && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
+            && !func.is_variadic()
+            && !oa.is_generator
+            && oa.auto_globals.is_empty()
+            && func.accepts_positional_values(N)
+            && (N <= func.num_params() || Call::extra_scalar(&args, func.num_params()))
+            && self.can_enter_direct_call()
+            && !self.exiting
+            && !self.bailout
+            && !self.abandoning
+            && !crate::mem::overflow_pending()
+            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
+        {
+            let fi = self.frames.len() - 1;
+            let scope = func
+                .scope
+                .map(|sid| self.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
+            let extra = N > func.num_params();
+            let count = oa.num_slots as usize;
+            let capacity = count + usize::from(extra);
+            let mut slots = self.slot_pool.pending(capacity);
+            for value in args {
+                slots.push(value.unref());
+            }
+            slots.resize_undef(capacity);
+            if extra {
+                slots.swap(func.num_params(), count);
+            }
+            let entry = func.prepared_entry(N as u32, &slots);
+            let mut frame =
+                Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
+            frame.ip = entry;
+            frame.num_args = N as u32;
+            if extra {
+                frame.flags |= fflags::EXTRA_SCALAR;
+            }
+            frame.this = call.this.clone();
+            frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());
+            if let Some(closure) = &call.closure {
+                self.setup_closure_frame(&mut frame, closure.clone());
+            }
+            frame.call_line = self.frames[fi].line();
+            return self.execute_nested_frame(frame);
+        }
+        self.invoke_call_args(crate::builtins::array::clone_call(call), args)
     }
 
     fn invoke_call_args(
