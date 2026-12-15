@@ -179,7 +179,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, locale: Option<&[u8]>) -> bool {
     }
     let loc = match locale {
         Some(l) if !l.is_empty() => String::from_utf8_lossy(l).into_owned(),
-        _ => super::default_locale(&vm.ext.intl),
+        _ => super::default_locale(&*vm.ext.intl_mut()),
     };
     let loc_c = icu::cstring(loc.as_bytes());
     if unsafe { icu::phprs_locale_is_bogus(loc_c.as_ptr()) } != 0 {
@@ -211,13 +211,13 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let locale = locale_arg(vm, a);
-    let old_exc = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_exc = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     ctor(vm, &o, locale.as_deref());
-    vm.ext.intl.use_exceptions = old_exc;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_exc;
+    vm.ext.intl_mut().error_level = old_level;
     Zval::Null
 }
 

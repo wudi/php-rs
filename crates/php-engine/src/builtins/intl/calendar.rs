@@ -392,7 +392,7 @@ fn create_instance(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let locale = if has_arg(a, 1) && !arg(a, 1).is_null() {
         vm.zval_to_bytes_silent(&arg(a, 1))
     } else {
-        super::default_locale(&vm.ext.intl).into_bytes()
+        super::default_locale(&*vm.ext.intl_mut()).into_bytes()
     };
     open_cal(
         vm,
@@ -550,7 +550,7 @@ fn from_date_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let locale = if has_arg(a, 1) && !arg(a, 1).is_null() {
         vm.zval_to_bytes_silent(&arg(a, 1))
     } else {
-        super::default_locale(&vm.ext.intl).into_bytes()
+        super::default_locale(&*vm.ext.intl_mut()).into_bytes()
     };
     let v = open_cal(
         vm,
@@ -1436,7 +1436,7 @@ fn greg_body(vm: &mut Vm, a: &mut CallArgs, o: &ZObj) -> bool {
         let locale = if has_arg(a, 1) && !arg(a, 1).is_null() {
             vm.zval_to_bytes_silent(&arg(a, 1))
         } else {
-            super::default_locale(&vm.ext.intl).into_bytes()
+            super::default_locale(&*vm.ext.intl_mut()).into_bytes()
         };
         let u = utf16_of(&id);
         let loc = icu::cstring(&locale);
@@ -1531,13 +1531,13 @@ fn gregorian_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     // the constructor always reports through exceptions (gregoriancalendar_methods.cpp:217)
-    let old_use = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_use = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     let ok = greg_body(vm, a, &o);
-    vm.ext.intl.use_exceptions = old_use;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_use;
+    vm.ext.intl_mut().error_level = old_level;
     if ok { Zval::Bool(true) } else { Zval::Null }
 }
 

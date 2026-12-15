@@ -254,11 +254,11 @@ pub struct SqlsrvStatementHandle {
 // ---- Request-state helpers ----------------------------------------------------
 
 fn clear_errors(vm: &mut Vm) {
-    vm.ext.sqlsrv.last_errors.clear();
+    vm.ext.sqlsrv_mut().last_errors.clear();
 }
 
 fn push_error(vm: &mut Vm, err: SqlsrvError) {
-    vm.ext.sqlsrv.last_errors.push(err);
+    vm.ext.sqlsrv_mut().last_errors.push(err);
 }
 
 fn extract_conn(vm: &mut Vm, val: &Zval) -> Option<Rc<RefCell<SqlsrvConnectionHandle>>> {
@@ -469,7 +469,7 @@ fn sqlsrv_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
     let cfg = match ConnectionConfig::from_sqlsrv_connect(vm, &server, opts.as_deref()) {
         Ok(mut c) => {
-            c.client_buffer_max_kb_size = vm.ext.sqlsrv.client_buffer_max_kb_size;
+            c.client_buffer_max_kb_size = vm.ext.sqlsrv_mut().client_buffer_max_kb_size;
             c
         }
         Err(msg) => {
@@ -530,7 +530,7 @@ fn sqlsrv_prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None
     };
 
-    let default_buf_kb = vm.ext.sqlsrv.client_buffer_max_kb_size;
+    let default_buf_kb = vm.ext.sqlsrv_mut().client_buffer_max_kb_size;
     let (cursor_kind, query_timeout, client_buffer_max_kb) =
         match parse_stmt_options(vm, opts_arr.as_deref(), default_buf_kb) {
             Ok(v) => v,
@@ -1049,7 +1049,7 @@ fn sqlsrv_errors(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
     let matched: Vec<ZArray> = vm
         .ext
-        .sqlsrv
+        .sqlsrv_mut()
         .last_errors
         .iter()
         .filter(|e| match filter {
@@ -1077,15 +1077,15 @@ fn sqlsrv_configure(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let val = arg(args, 1);
     match setting.to_ascii_lowercase().as_str() {
         "warningsreturnaserrors" => {
-            vm.ext.sqlsrv.warnings_return_as_errors = truthy(&val);
+            vm.ext.sqlsrv_mut().warnings_return_as_errors = truthy(&val);
             Zval::Bool(true)
         }
         "logseverity" => {
-            vm.ext.sqlsrv.log_severity = to_long(&val);
+            vm.ext.sqlsrv_mut().log_severity = to_long(&val);
             Zval::Bool(true)
         }
         "logsubsystems" => {
-            vm.ext.sqlsrv.log_subsystems = to_long(&val);
+            vm.ext.sqlsrv_mut().log_subsystems = to_long(&val);
             Zval::Bool(true)
         }
         "clientbuffermaxkbsize" => {
@@ -1101,7 +1101,7 @@ fn sqlsrv_configure(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 );
                 return Zval::Bool(false);
             }
-            vm.ext.sqlsrv.client_buffer_max_kb_size = n;
+            vm.ext.sqlsrv_mut().client_buffer_max_kb_size = n;
             Zval::Bool(true)
         }
         _ => {
@@ -1122,10 +1122,12 @@ fn sqlsrv_get_config(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     clear_errors(vm);
     let setting = String::from_utf8_lossy(&vm.zval_to_bytes_silent(&arg(args, 0))).into_owned();
     match setting.to_ascii_lowercase().as_str() {
-        "warningsreturnaserrors" => Zval::Long(i64::from(vm.ext.sqlsrv.warnings_return_as_errors)),
-        "logseverity" => Zval::Long(vm.ext.sqlsrv.log_severity),
-        "logsubsystems" => Zval::Long(vm.ext.sqlsrv.log_subsystems),
-        "clientbuffermaxkbsize" => Zval::Long(vm.ext.sqlsrv.client_buffer_max_kb_size),
+        "warningsreturnaserrors" => {
+            Zval::Long(i64::from(vm.ext.sqlsrv_mut().warnings_return_as_errors))
+        }
+        "logseverity" => Zval::Long(vm.ext.sqlsrv_mut().log_severity),
+        "logsubsystems" => Zval::Long(vm.ext.sqlsrv_mut().log_subsystems),
+        "clientbuffermaxkbsize" => Zval::Long(vm.ext.sqlsrv_mut().client_buffer_max_kb_size),
         _ => {
             push_error(
                 vm,

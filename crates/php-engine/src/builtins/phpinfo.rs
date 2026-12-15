@@ -487,7 +487,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["LDAP Support", "enabled"],
             [
                 "Total Links",
-                format!("{}/unlimited", vm.ext.ldap.num_links)
+                format!("{}/unlimited", vm.ext.ldap_num_links())
             ],
             ["API Version", "3001"],
             ["Vendor Name", "OpenLDAP"],
@@ -649,9 +649,9 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Multibyte character support", "enabled"],
             [
                 "Active Persistent Links",
-                vm.ext.pgsql.num_persistent.to_string()
+                vm.ext.pgsql_counts().0.to_string()
             ],
-            ["Active Links", vm.ext.pgsql.num_links.to_string()]
+            ["Active Links", vm.ext.pgsql_counts().1.to_string()]
         ]
     );
     // PHP_MINFO_FUNCTION(phar): codec capabilities follow the request registry.

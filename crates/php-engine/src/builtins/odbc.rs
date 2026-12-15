@@ -350,8 +350,8 @@ fn sql_error(vm: &mut Vm, conn: Option<&ConnectionShared>, stmt: SQLHSTMT, func:
         msg[..fail.len()].copy_from_slice(fail);
         msg[fail.len()] = 0;
     }
-    vm.ext.odbc.laststate = state;
-    copy_errbuf(&mut vm.ext.odbc.lasterrormsg, &msg);
+    vm.ext.odbc_mut().laststate = state;
+    copy_errbuf(&mut vm.ext.odbc_mut().lasterrormsg, &msg);
     if let Some(c) = conn {
         *c.laststate.borrow_mut() = state;
         copy_errbuf(&mut c.lasterrormsg.borrow_mut(), &msg);
@@ -535,9 +535,9 @@ fn link_free(vm: &mut Vm, o: &ZObj) {
     close_results(&sh);
     if !persistent {
         disconnect(&sh);
-        vm.ext.odbc.num_links -= 1;
+        vm.ext.odbc_mut().num_links -= 1;
     }
-    vm.ext.odbc.remove(&hash);
+    vm.ext.odbc_mut().remove(&hash);
 }
 
 // ---- bindcols ------------------------------------------------------------------
@@ -1054,28 +1054,23 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, mut persistent: bool) -> Zval {
         loop {
             let existing = vm
                 .ext
-                .odbc
+                .odbc_mut()
                 .persistent
                 .iter()
                 .find(|(h, _)| h.as_slice() == hash.as_slice())
                 .map(|(_, sh)| sh.clone());
             match existing {
                 None => {
-                    if max_l != -1 && vm.ext.odbc.num_links >= max_l {
-                        docref_warn(
-                            vm,
-                            format!("Too many open links ({})", vm.ext.odbc.num_links).as_bytes(),
-                        );
+                    let num_links = vm.ext.odbc_mut().num_links;
+                    if max_l != -1 && num_links >= max_l {
+                        docref_warn(vm, format!("Too many open links ({num_links})").as_bytes());
                         return Zval::Bool(false);
                     }
-                    if max_p != -1 && vm.ext.odbc.num_persistent >= max_p {
+                    let num_persistent = vm.ext.odbc_mut().num_persistent;
+                    if max_p != -1 && num_persistent >= max_p {
                         docref_warn(
                             vm,
-                            format!(
-                                "Too many open persistent links ({})",
-                                vm.ext.odbc.num_persistent
-                            )
-                            .as_bytes(),
+                            format!("Too many open persistent links ({num_persistent})").as_bytes(),
                         );
                         return Zval::Bool(false);
                     }
@@ -1084,34 +1079,34 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, mut persistent: bool) -> Zval {
                         disconnect(&sh);
                         return Zval::Bool(false);
                     }
-                    vm.ext.odbc.num_persistent += 1;
-                    vm.ext.odbc.num_links += 1;
+                    vm.ext.odbc_mut().num_persistent += 1;
+                    vm.ext.odbc_mut().num_links += 1;
                     let Some(o) = wrap_link(vm, sh.clone(), hash.clone(), true) else {
                         disconnect(&sh);
                         return Zval::Bool(false);
                     };
-                    vm.ext.odbc.persistent.push((hash.clone(), sh));
+                    vm.ext.odbc_mut().persistent.push((hash.clone(), sh));
                     if let Zval::Obj(ref obj) = o {
-                        vm.ext.odbc.store(&hash, obj.clone());
+                        vm.ext.odbc_mut().store(&hash, obj.clone());
                     }
                     return o;
                 }
                 Some(sh) => {
                     if !persistent_alive(vm, &sh) {
                         vm.ext
-                            .odbc
+                            .odbc_mut()
                             .persistent
                             .retain(|(h, _)| h.as_slice() != hash.as_slice());
                         continue;
                     }
-                    if let Some(existing) = vm.ext.odbc.find(&hash) {
+                    if let Some(existing) = vm.ext.odbc_mut().find(&hash) {
                         return Zval::Obj(existing);
                     }
                     let Some(o) = wrap_link(vm, sh, hash.clone(), true) else {
                         return Zval::Bool(false);
                     };
                     if let Zval::Obj(ref obj) = o {
-                        vm.ext.odbc.store(&hash, obj.clone());
+                        vm.ext.odbc_mut().store(&hash, obj.clone());
                     }
                     return o;
                 }
@@ -1119,13 +1114,14 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, mut persistent: bool) -> Zval {
         }
     }
 
-    if let Some(existing) = vm.ext.odbc.find(&hash) {
+    if let Some(existing) = vm.ext.odbc_mut().find(&hash) {
         return Zval::Obj(existing);
     }
-    if max_l != -1 && vm.ext.odbc.num_links >= max_l {
+    let num_links = vm.ext.odbc_mut().num_links;
+    if max_l != -1 && num_links >= max_l {
         docref_warn(
             vm,
-            format!("Too many open connections ({})", vm.ext.odbc.num_links).as_bytes(),
+            format!("Too many open connections ({num_links})").as_bytes(),
         );
         return Zval::Bool(false);
     }
@@ -1134,12 +1130,12 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, mut persistent: bool) -> Zval {
         disconnect(&sh);
         return Zval::Bool(false);
     }
-    vm.ext.odbc.num_links += 1;
+    vm.ext.odbc_mut().num_links += 1;
     let Some(o) = wrap_link(vm, sh, hash.clone(), false) else {
         return Zval::Bool(false);
     };
     if let Zval::Obj(ref obj) = o {
-        vm.ext.odbc.store(&hash, obj.clone());
+        vm.ext.odbc_mut().store(&hash, obj.clone());
     }
     o
 }
@@ -1168,17 +1164,17 @@ pub fn odbc_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     close_results(&sh);
     if !persistent {
         disconnect(&sh);
-        vm.ext.odbc.num_links -= 1;
+        vm.ext.odbc_mut().num_links -= 1;
     }
-    vm.ext.odbc.remove(&hash);
+    vm.ext.odbc_mut().remove(&hash);
     if persistent {
         disconnect(&sh);
         vm.ext
-            .odbc
+            .odbc_mut()
             .persistent
             .retain(|(h, _)| h.as_slice() != hash.as_slice());
-        vm.ext.odbc.num_links -= 1;
-        vm.ext.odbc.num_persistent -= 1;
+        vm.ext.odbc_mut().num_links -= 1;
+        vm.ext.odbc_mut().num_persistent -= 1;
     }
     Zval::Null
 }
@@ -1186,7 +1182,7 @@ pub fn odbc_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 pub fn odbc_close_all(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let links: Vec<ZObj> = vm
         .ext
-        .odbc
+        .odbc_mut()
         .connections
         .iter()
         .map(|(_, o)| o.clone())
@@ -1194,15 +1190,20 @@ pub fn odbc_close_all(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     for o in links {
         link_free(vm, &o);
     }
-    vm.ext.odbc.connections.clear();
-    let pers: Vec<Rc<ConnectionShared>> =
-        vm.ext.odbc.persistent.drain(..).map(|(_, sh)| sh).collect();
+    vm.ext.odbc_mut().connections.clear();
+    let pers: Vec<Rc<ConnectionShared>> = vm
+        .ext
+        .odbc_mut()
+        .persistent
+        .drain(..)
+        .map(|(_, sh)| sh)
+        .collect();
     for sh in pers {
         close_results(&sh);
         if sh.live() {
             disconnect(&sh);
-            vm.ext.odbc.num_links -= 1;
-            vm.ext.odbc.num_persistent -= 1;
+            vm.ext.odbc_mut().num_links -= 1;
+            vm.ext.odbc_mut().num_persistent -= 1;
         }
     }
     Zval::Null
@@ -2375,9 +2376,9 @@ fn last_error(vm: &mut Vm, args: &CallArgs, msg: bool) -> Zval {
             zstr(cstr_bytes(&conn.laststate.borrow()[..]))
         }
     } else if msg {
-        zstr(cstr_bytes(&vm.ext.odbc.lasterrormsg))
+        zstr(cstr_bytes(&vm.ext.odbc_mut().lasterrormsg))
     } else {
-        zstr(cstr_bytes(&vm.ext.odbc.laststate))
+        zstr(cstr_bytes(&vm.ext.odbc_mut().laststate))
     }
 }
 

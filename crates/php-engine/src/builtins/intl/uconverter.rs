@@ -259,17 +259,17 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     } else {
         b"utf-8".to_vec()
     };
-    let old_exc = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_exc = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     super::error_reset(vm);
     let ok = set_encoding(vm, &o, true, &src);
     if ok {
         set_encoding(vm, &o, false, &dest);
     }
-    vm.ext.intl.use_exceptions = old_exc;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_exc;
+    vm.ext.intl_mut().error_level = old_level;
     Zval::Null
 }
 

@@ -403,7 +403,7 @@ fn opt_str(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Option<Vec<u8>>> {
 /// `zif_locale_get_default` / `Locale::getDefault`.
 fn get_default(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
-    Zval::from(super::default_locale(&vm.ext.intl))
+    Zval::from(super::default_locale(&*vm.ext.intl_mut()))
 }
 
 /// `zif_locale_set_default` / `Locale::setDefault`.
@@ -427,7 +427,7 @@ fn get_value_src(vm: &mut Vm, a: &mut CallArgs, tag: &str) -> Zval {
         return Zval::Null;
     };
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     if !check_locale_len(vm, loc.len()) {
         return Zval::Null;
@@ -470,7 +470,7 @@ fn get_disp_value(vm: &mut Vm, a: &mut CallArgs, tag: &str) -> Zval {
         return Zval::Bool(false);
     }
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     let mut mod_loc = loc.clone();
     if tag != DISP_NAME {
@@ -488,7 +488,7 @@ fn get_disp_value(vm: &mut Vm, a: &mut CallArgs, tag: &str) -> Zval {
     }
     let disp_loc = match disp {
         Some(d) => d,
-        None => super::default_locale(&vm.ext.intl).into_bytes(),
+        None => super::default_locale(&*vm.ext.intl_mut()).into_bytes(),
     };
     let cml = icu::cstring(&mod_loc);
     let cdl = icu::cstring(&disp_loc);
@@ -804,7 +804,7 @@ fn get_keywords(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     if has_language_tag_extension(&loc) {
         let converted = super::locale_tag::language_tag_to_id(&loc);
@@ -1064,7 +1064,7 @@ fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     let mut out = ZArray::new();
     let name = String::from_utf8_lossy(&loc).into_owned();
@@ -1094,7 +1094,7 @@ fn get_all_variants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     if !check_locale_len(vm, loc.len()) {
         return Zval::Null;
@@ -1130,7 +1130,7 @@ fn filter_matches(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let canonical = crate::vm::ops::truthy(&arg(a, 2));
     if loc_range.is_empty() {
-        loc_range = super::default_locale(&vm.ext.intl).into_bytes();
+        loc_range = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     if loc_range == b"*" {
         return Zval::Bool(true);
@@ -1197,7 +1197,7 @@ fn lookup(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if loc_range.is_empty() {
         loc_range = match &fallback {
             Some(f) => f.clone(),
-            None => super::default_locale(&vm.ext.intl).into_bytes(),
+            None => super::default_locale(&*vm.ext.intl_mut()).into_bytes(),
         };
     }
     if !check_locale_len(vm, loc_range.len()) {
@@ -1383,7 +1383,7 @@ fn is_right_to_left(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         None => return Zval::Null,
     };
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     let c = icu::cstring(&loc);
     Zval::Bool(unsafe { icu::uloc_isRightToLeft(c.as_ptr()) } != 0)
@@ -1396,7 +1396,7 @@ fn subtags(vm: &mut Vm, a: &mut CallArgs, maximize: bool) -> Zval {
         None => return Zval::Null,
     };
     if loc.is_empty() {
-        loc = super::default_locale(&vm.ext.intl).into_bytes();
+        loc = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     let c = icu::cstring(&loc);
     // ULOC_FULLNAME_CAPACITY

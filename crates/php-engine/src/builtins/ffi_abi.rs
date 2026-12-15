@@ -421,7 +421,7 @@ fn create_callback(vm: &mut Vm, function: &Type, value: &Zval) -> Option<Address
         (*callback).code = Some(code_addr.clone());
     }
     vm.ext
-        .ffi
+        .ffi_mut()
         .callbacks
         .push(unsafe { Box::from_raw(callback) });
     Some(code_addr)

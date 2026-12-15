@@ -324,7 +324,13 @@ fn scope(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     let name = String::from_utf8_lossy(&name);
-    match vm.ext.ffi.scopes.get(name.as_ref()).cloned() {
+    match vm
+        .ext
+        .ffi
+        .as_ref()
+        .and_then(|f| f.scopes.get(name.as_ref()))
+        .cloned()
+    {
         Some(scope) => native_object(vm, b"FFI", scope),
         None => error(vm, format!("Failed loading scope '{name}'")),
     }
@@ -356,7 +362,7 @@ fn preload_header(vm: &mut Vm, file: &[u8]) -> Result<(), String> {
             format!("FFI: failed pre-loading '{filename}', cannot resolve C variable '{name}'")
         }
     })?;
-    match vm.ext.ffi.scopes.entry(name) {
+    match vm.ext.ffi_mut().scopes.entry(name) {
         Entry::Vacant(entry) => {
             entry.insert(scope);
         }
@@ -487,7 +493,7 @@ fn new_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return error(vm, "Unable to allocate C data");
     };
     if !owns {
-        vm.ext.ffi.memory.retain(&address);
+        vm.ext.ffi_mut().memory.retain(&address);
     }
     object(
         vm,
@@ -1379,7 +1385,7 @@ fn free(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !target.manually_managed() || target.offset != 0 {
         return error(vm, "free() non a C pointer");
     }
-    vm.ext.ffi.memory.free(&target);
+    vm.ext.ffi_mut().memory.free(&target);
     if data.pointer_type() {
         data.address.set_pointer(None);
     }

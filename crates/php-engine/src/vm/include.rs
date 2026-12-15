@@ -1005,6 +1005,85 @@ impl Vm<'_> {
         Ok(Some((lex_src, lex_from, to)))
     }
 
+    /// Bind all hoisted functions and classes of a compiled file into the VM.
+    /// Returns `false` if binding bailed out or threw an exception.
+    fn bind_compiled_declarations(
+        &mut self,
+        cf: &crate::compile::CompiledFile,
+        is_eval: bool,
+    ) -> bool {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        self.coverage_file(cf, is_eval);
+        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+        let _ = is_eval;
+        if self.in_preload {
+            crate::builtins::opcache::collect_preload_anons(self, cf);
+        }
+        for f in &cf.functions {
+            self.declare_function(f.clone());
+            if self.bailout {
+                return false;
+            }
+        }
+        for c in &cf.classes {
+            self.declare_class_ref(c, true);
+            if self.bailout || self.exception.is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Execute an already-instantiated cached `CompiledFile` for an `include`/
+    /// `require` opcode (shared across FPM fast cache and OPcache hits).
+    fn exec_cached_include(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        kind: u32,
+        report: ZStr,
+        cf: crate::compile::CompiledFile,
+        exec_mode: crate::compiled_cache::ExecMode,
+    ) {
+        if (kind == 2 || kind == 4) && self.included.contains(&report) {
+            self.set(fi, op.result, Zval::Bool(true));
+            return;
+        }
+        if !self.included.contains(&report) {
+            self.included.insert(report.clone());
+            self.included_order.push(report.clone());
+        }
+        if !self.bind_compiled_declarations(&cf, false) {
+            return;
+        }
+        if let Some(off) = cf.main.halt_offset {
+            self.halt_offsets.insert(report, off);
+        }
+        let r = match exec_mode {
+            crate::compiled_cache::ExecMode::PureHoisted => {
+                Some(cf.main.constant_return().cloned().unwrap_or(Zval::Long(1)))
+            }
+            crate::compiled_cache::ExecMode::DeclOnly => {
+                self.exec_decl_only(&cf.main);
+                if self.exception.is_some() || self.exiting || self.bailout {
+                    None
+                } else {
+                    Some(cf.main.constant_return().cloned().unwrap_or(Zval::Long(1)))
+                }
+            }
+            crate::compiled_cache::ExecMode::NeedsFrame => {
+                self.exec_compiled_include(fi, cf.main, false)
+            }
+        };
+        match r {
+            Some(val) => self.set(fi, op.result, val),
+            None if self.exception.is_none() && !self.bailout => {
+                self.set(fi, op.result, Zval::Bool(false));
+            }
+            None => {}
+        }
+    }
+
     pub fn compile_source_ex(
         &mut self,
         src: &[u8],
@@ -1207,24 +1286,7 @@ impl Vm<'_> {
                             return true;
                         }
                     }
-                    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-                    vm.coverage_file(&cf, is_eval);
-                    if vm.in_preload {
-                        crate::builtins::opcache::collect_preload_anons(vm, &cf);
-                    }
-                    for f in &cf.functions {
-                        vm.declare_function(f.clone());
-                        if vm.bailout {
-                            return true;
-                        }
-                    }
-                    for c in &cf.classes {
-                        vm.declare_class_ref(c, true);
-                        if vm.bailout || vm.exception.is_some() {
-                            return true;
-                        }
-                    }
-                    false
+                    !vm.bind_compiled_declarations(&cf, is_eval)
                 });
                 if failed || self.bailout || self.exception.is_some() {
                     return Err(CompileFail::Fatal);
@@ -1463,34 +1525,8 @@ impl Vm<'_> {
                         }
                     {
                         let report = ZStr::from_slice(&canon_path);
-                        if (kind == 2 || kind == 4) && self.included.contains(&report) {
-                            self.set(fi, op.result, Zval::Bool(true));
-                            return;
-                        }
-                        if !self.included.contains(&report) {
-                            self.included.insert(report.clone());
-                            self.included_order.push(report);
-                        }
-                        for f in cf.functions {
-                            self.declare_function(f);
-                            if self.bailout {
-                                return;
-                            }
-                        }
-                        for c in cf.classes {
-                            self.declare_class_ref(&c, true);
-                            if self.bailout || self.exception.is_some() {
-                                return;
-                            }
-                        }
-                        let r = self.exec_compiled_include(fi, cf.main, false);
-                        match r {
-                            Some(val) => self.set(fi, op.result, val),
-                            None if self.exception.is_none() && !self.bailout => {
-                                self.set(fi, op.result, Zval::Bool(false));
-                            }
-                            None => {}
-                        }
+                        let mode = entry.exec_mode();
+                        self.exec_cached_include(fi, op, kind, report, cf, mode);
                         return;
                     }
                     // resolve failed, so the opener still has the original
@@ -1562,53 +1598,10 @@ impl Vm<'_> {
                 };
                 if let Some((cf, exec_mode)) = hit {
                     crate::resource::burn_resource_id(self);
-                    if !self.included.contains(&canon_z) {
-                        self.included.insert(canon_z.clone());
-                        self.included_order.push(canon_z.clone());
-                    }
                     if !self.frames.is_empty() {
                         self.create_jit_globals();
                     }
-                    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
-                    self.coverage_file(&cf, false);
-                    for f in cf.functions {
-                        self.declare_function(f);
-                        if self.bailout {
-                            return;
-                        }
-                    }
-                    for c in cf.classes {
-                        self.declare_class_ref(&c, true);
-                        if self.bailout || self.exception.is_some() {
-                            return;
-                        }
-                    }
-                    if let Some(off) = cf.main.halt_offset {
-                        self.halt_offsets.insert(canon_z.clone(), off);
-                    }
-                    let r = match exec_mode {
-                        crate::compiled_cache::ExecMode::PureHoisted => {
-                            Some(cf.main.constant_return().cloned().unwrap_or(Zval::Long(1)))
-                        }
-                        crate::compiled_cache::ExecMode::DeclOnly => {
-                            self.exec_decl_only(&cf.main);
-                            if self.exception.is_some() || self.exiting || self.bailout {
-                                None
-                            } else {
-                                Some(cf.main.constant_return().cloned().unwrap_or(Zval::Long(1)))
-                            }
-                        }
-                        crate::compiled_cache::ExecMode::NeedsFrame => {
-                            self.exec_compiled_include(fi, cf.main, false)
-                        }
-                    };
-                    match r {
-                        Some(val) => self.set(fi, op.result, val),
-                        None if self.exception.is_none() && !self.bailout => {
-                            self.set(fi, op.result, Zval::Bool(false));
-                        }
-                        None => {}
-                    }
+                    self.exec_cached_include(fi, op, kind, canon_z, cf, exec_mode);
                     return;
                 }
                 if let Some(stat) = std::fs::metadata(&canon)

@@ -4,7 +4,10 @@
 
 pub mod call_buffer;
 pub mod calls;
+mod calls_fast;
 pub mod classes;
+pub mod classes_consts;
+pub mod classes_variance;
 pub mod closure;
 pub mod consteval;
 pub mod errors;
@@ -3321,7 +3324,9 @@ impl Vm<'_> {
             // so their destructors run after the script prints and before the
             // output buffers are discarded.
             #[cfg(not(target_os = "wasi"))]
-            self.ext.ffi.release_callbacks();
+            if let Some(ffi) = self.ext.ffi.as_mut() {
+                ffi.release_callbacks();
+            }
             if crate::object::dtors_pending() {
                 self.run_dtors();
             }

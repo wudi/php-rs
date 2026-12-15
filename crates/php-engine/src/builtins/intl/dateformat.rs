@@ -406,7 +406,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
         return false;
     }
     let loc_str = if locale.is_empty() {
-        super::default_locale(&vm.ext.intl)
+        super::default_locale(&*vm.ext.intl_mut())
     } else {
         String::from_utf8_lossy(&locale).into_owned()
     };
@@ -580,14 +580,14 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
-    let old_exc = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_exc = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     error_reset(vm);
     ctor(vm, &o, a);
-    vm.ext.intl.use_exceptions = old_exc;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_exc;
+    vm.ext.intl_mut().error_level = old_level;
     Zval::Null
 }
 
@@ -1440,7 +1440,7 @@ fn format_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let locale = match arg(a, 2).deref() {
-        Zval::Null => super::default_locale(&vm.ext.intl),
+        Zval::Null => super::default_locale(&*vm.ext.intl_mut()),
         other => String::from_utf8_lossy(&vm.zval_to_bytes_silent(&other)).into_owned(),
     };
     let bad = |vm: &mut Vm, code: i32, msg: &str| {
@@ -1702,8 +1702,8 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     let n = unsafe { icu::udat_clone(p, &mut status) };
     if icu::u_failure(status) {
         vm.throw_error("Error", "Failed to clone IntlDateFormatter");
-        vm.ext.intl.error.code = status;
-        vm.ext.intl.error.message = Some(format!(
+        vm.ext.intl_mut().error.code = status;
+        vm.ext.intl_mut().error.message = Some(format!(
             "{}(): Failed to clone IntlDateFormatter",
             vm.current_function_name()
         ));

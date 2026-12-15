@@ -1024,7 +1024,7 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
             (
                 ptr::null_mut(),
                 0,
-                vm.ext.snmp.valueretrieval.get(),
+                vm.ext.snmp_mut().valueretrieval.get(),
                 true,
                 0,
                 0,
@@ -1048,7 +1048,7 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
     let mut saved_enum = 0;
     let mut saved_quick = 0;
     let mut saved_oidfmt = 0;
-    let mut valueretrieval = vm.ext.snmp.valueretrieval.get();
+    let mut valueretrieval = vm.ext.snmp_mut().valueretrieval.get();
     let mut oid_increasing_check = true;
     let mut step = owned.vars.len() as c_int;
 
@@ -1268,7 +1268,7 @@ fn snmp_set_oid_output_format(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn snmp_set_valueretrieval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let method = to_long(&arg(args, 0));
     if (0..=(VALUE_LIBRARY | VALUE_PLAIN | VALUE_OBJECT)).contains(&method) {
-        vm.ext.snmp.valueretrieval.set(method);
+        vm.ext.snmp_mut().valueretrieval.set(method);
         Zval::Bool(true)
     } else {
         vm.arg_value_error(
@@ -1279,7 +1279,7 @@ fn snmp_set_valueretrieval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 fn snmp_get_valueretrieval(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    Zval::Long(vm.ext.snmp.valueretrieval.get())
+    Zval::Long(vm.ext.snmp_mut().valueretrieval.get())
 }
 fn snmp_read_mib(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     ensure_init();
@@ -1336,7 +1336,7 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     else {
         return Zval::Null;
     };
-    let valret = vm.ext.snmp.valueretrieval.get();
+    let valret = vm.ext.snmp_mut().valueretrieval.get();
     let (enum_print, oid_fmt, quick) = unsafe {
         (
             php_rs_snmp_ds_get_enum_print(),

@@ -9,7 +9,6 @@
 
 pub mod icu;
 
-use super::ExtState;
 use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
 use crate::object::ZObj;
@@ -107,27 +106,19 @@ pub(super) fn process_default_locale() -> &'static str {
 
 /// `intl_locale_get_default()` (php_intl.c:93).
 pub fn default_locale(st: &IntlState) -> String {
-    st.default_locale
-        .clone()
+    default_locale_opt(Some(st))
+}
+
+pub fn default_locale_opt(st: Option<&IntlState>) -> String {
+    st.and_then(|s| s.default_locale.clone())
         .unwrap_or_else(|| process_default_locale().to_owned())
 }
 
 // ---- error handling (intl_error.c) ----------------------------------------------------------
 
-impl ExtState {
-    #[inline]
-    pub fn intl(&self) -> &IntlState {
-        &self.intl
-    }
-    #[inline]
-    pub fn intl_mut(&mut self) -> &mut IntlState {
-        &mut self.intl
-    }
-}
-
 /// `intl_error_reset(NULL)`.
 pub fn error_reset(vm: &mut crate::vm::Vm) {
-    let e = &mut vm.ext.intl.error;
+    let e = &mut vm.ext.intl_mut().error;
     e.code = U_ZERO_ERROR;
     e.message = None;
 }
@@ -158,7 +149,7 @@ pub fn zpp_failed(vm: &mut crate::vm::Vm, func: &crate::func::Func) {
 
 /// `intl_error_set_code(NULL, code)`.
 pub fn set_error_code(vm: &mut crate::vm::Vm, code: UErrorCode) {
-    vm.ext.intl.error.code = code;
+    vm.ext.intl_mut().error.code = code;
 }
 
 /// The `intl_error_set_custom_msg(NULL, msg)` message prefix: the active
@@ -179,7 +170,7 @@ pub fn error_set(vm: &mut crate::vm::Vm, code: UErrorCode, msg: &str) {
 pub fn set_custom_msg(vm: &mut crate::vm::Vm, msg: &str) {
     let name = active_name(vm);
     let prefixed = format!("{name}(): {msg}");
-    let level = vm.ext.intl.error_level;
+    let level = vm.ext.intl_mut().error_level;
     if level != 0 {
         // php_error_docref prefixes the function itself, so pass the raw text
         if vm.bailout {
@@ -193,17 +184,17 @@ pub fn set_custom_msg(vm: &mut crate::vm::Vm, msg: &str) {
         };
         vm.error_at(level, &prefixed, file, line);
     }
-    if vm.ext.intl.use_exceptions && vm.exception.is_none() {
+    if vm.ext.intl_mut().use_exceptions && vm.exception.is_none() {
         vm.throw_error("IntlException", &prefixed);
     }
-    vm.ext.intl.error.message = Some(prefixed);
+    vm.ext.intl_mut().error.message = Some(prefixed);
 }
 
 /// `intl_error_get_message(NULL)`: `"<custom message>: <U_ERROR_NAME>"`, or just
 /// the ICU name when there is no custom message.
 pub fn error_message(vm: &mut crate::vm::Vm) -> String {
-    let name = error_name(vm.ext.intl.error.code);
-    match &vm.ext.intl.error.message {
+    let name = error_name(vm.ext.intl_mut().error.code);
+    match &vm.ext.intl_mut().error.message {
         Some(m) => format!("{m}: {name}"),
         None => name.to_string(),
     }

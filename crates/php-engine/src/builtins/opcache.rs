@@ -669,6 +669,19 @@ const OPCACHE_INI_SPECS: &[OpcacheIniSpec] = &[
     },
 ];
 
+/// Return the PHP INI access bitmask (`PHP_INI_SYSTEM = 4`, `PHP_INI_ALL = 7`)
+/// for an `opcache.*` directive from `OPCACHE_INI_SPECS`.
+pub(crate) fn ini_access(name: &[u8]) -> i64 {
+    match OPCACHE_INI_SPECS
+        .iter()
+        .find(|spec| spec.name.as_bytes() == name)
+        .map(|spec| spec.access)
+    {
+        Some(IniAccess::System) => 4,
+        _ => 7,
+    }
+}
+
 /// Runtime `ini_set` handler for `opcache.*` directives.
 pub(crate) fn ini_handler(vm: &mut Vm, name: &[u8], val: &[u8], startup: bool) -> bool {
     if startup {

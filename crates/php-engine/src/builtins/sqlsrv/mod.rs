@@ -65,12 +65,14 @@ fn sqlsrv_request_start(vm: &mut crate::vm::Vm) {
     {
         state.client_buffer_max_kb_size = n;
     }
-    vm.ext.sqlsrv = state;
+    vm.ext.sqlsrv = Some(Box::new(state));
 }
 
 #[cfg(feature = "ext-sqlsrv")]
 fn sqlsrv_request_shutdown(vm: &mut crate::vm::Vm) {
-    vm.ext.sqlsrv.last_errors.clear();
+    if let Some(s) = vm.ext.sqlsrv.as_mut() {
+        s.last_errors.clear();
+    }
 }
 
 #[cfg(feature = "ext-sqlsrv")]

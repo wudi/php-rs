@@ -916,8 +916,8 @@ fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
 
     let limit = max_links(vm);
-    if limit != -1 && vm.ext.ldap.num_links >= limit {
-        let n = vm.ext.ldap.num_links;
+    if limit != -1 && vm.ext.ldap_num_links() >= limit {
+        let n = vm.ext.ldap_num_links();
         warn(vm, &format!("Too many open links ({n})"));
         return Zval::Bool(false);
     }
@@ -939,7 +939,7 @@ fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     };
 
-    if vm.ext.ldap.tls_newctx && url.starts_with(b"ldaps:") {
+    if vm.ext.ldap.as_ref().is_some_and(|l| l.tls_newctx) && url.starts_with(b"ldaps:") {
         let val: c_int = 0;
         let rc = unsafe {
             ldapc_set_option(
@@ -952,7 +952,7 @@ fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             warn(vm, "Could not create new security context");
             return Zval::Bool(false);
         }
-        vm.ext.ldap.tls_newctx = false;
+        vm.ext.ldap_mut().tls_newctx = false;
     }
 
     let Some(url_c) = cstr_arg(vm, &url, 1) else {
@@ -975,7 +975,7 @@ fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Bool(false);
     }
-    vm.ext.ldap.num_links += 1;
+    vm.ext.ldap_mut().num_links += 1;
     new_link(vm, ld)
 }
 
@@ -995,7 +995,7 @@ fn ldap_unbind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     unsafe { ldapc_unbind_ext_s(ld, ptr::null_mut(), ptr::null_mut()) };
     o.native(|d: &mut LinkData| d.link.set(ptr::null_mut()));
-    vm.ext.ldap.num_links -= 1;
+    vm.ext.ldap_mut().num_links -= 1;
     Zval::Bool(true)
 }
 
@@ -3455,7 +3455,7 @@ fn ldap_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let option = to_long(&arg(args, 1)) as c_int;
     let newval = arg(args, 2);
     if TLS_CTX_OPTS.contains(&option) || TLS_FILE_OPTS.contains(&option) {
-        vm.ext.ldap.tls_newctx = true;
+        vm.ext.ldap_mut().tls_newctx = true;
     }
     let rc = if option == 8 || option == 9 || option == 24843 {
         // LDAP_OPT_ON is `&ber_pvt_opt_on` (ldap.h:231), not just any pointer:
@@ -3784,7 +3784,7 @@ fn ldap_start_tls(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             &protocol as *const c_int as *const c_void,
         )
     };
-    if rc == LDAP_SUCCESS && vm.ext.ldap.tls_newctx {
+    if rc == LDAP_SUCCESS && vm.ext.ldap.as_ref().is_some_and(|l| l.tls_newctx) {
         rc = tls_newctx(ld);
     }
     if rc == LDAP_SUCCESS {
@@ -3794,7 +3794,7 @@ fn ldap_start_tls(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         warn(vm, &format!("Unable to start TLS: {}", err_string(rc)));
         return Zval::Bool(false);
     }
-    vm.ext.ldap.tls_newctx = false;
+    vm.ext.ldap_mut().tls_newctx = false;
     Zval::Bool(true)
 }
 

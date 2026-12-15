@@ -615,7 +615,7 @@ fn get_display_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let locale = if has_arg(a, base + 2) && !arg(a, base + 2).is_null() {
         vm.zval_to_bytes_silent(&arg(a, base + 2))
     } else {
-        super::default_locale(&vm.ext.intl).into_bytes()
+        super::default_locale(&*vm.ext.intl_mut()).into_bytes()
     };
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;

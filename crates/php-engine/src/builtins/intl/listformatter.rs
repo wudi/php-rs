@@ -200,7 +200,7 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if locale.is_empty() {
-        locale = super::default_locale(&vm.ext.intl).into_bytes();
+        locale = super::default_locale(&*vm.ext.intl_mut()).into_bytes();
     }
     if locale.len() > super::INTL_MAX_LOCALE_LEN {
         vm.arg_value_error(

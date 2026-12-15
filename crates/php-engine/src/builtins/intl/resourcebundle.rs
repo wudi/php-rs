@@ -424,7 +424,7 @@ fn ctor(
     }
     let loc = match locale {
         Some(l) => String::from_utf8_lossy(l).into_owned(),
-        None => super::default_locale(&vm.ext.intl),
+        None => super::default_locale(&*vm.ext.intl_mut()),
     };
     let loc_c = icu::cstring(loc.as_bytes());
     if bundle.is_some_and(|b| b.len() >= MAXPATHLEN) {
@@ -505,13 +505,13 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let (locale, bundle, fallback) = ctor_args(vm, a, 0);
-    let old_exc = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_exc = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     ctor(vm, &o, locale.as_deref(), bundle.as_deref(), fallback);
-    vm.ext.intl.use_exceptions = old_exc;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_exc;
+    vm.ext.intl_mut().error_level = old_level;
     Zval::Null
 }
 

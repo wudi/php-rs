@@ -142,10 +142,10 @@ fn errors_set_bytes(vm: &mut Vm, o: &ZObj, code: i32, msg: &[u8]) {
         d.error.message = Some(stored);
     });
     set_error_code(vm, code);
-    if vm.ext.intl.use_exceptions && vm.exception.is_none() {
+    if vm.ext.intl_mut().use_exceptions && vm.exception.is_none() {
         vm.throw_error_bytes("IntlException", &prefixed);
     }
-    vm.ext.intl.error.message = Some(String::from_utf8_lossy(&prefixed).into_owned());
+    vm.ext.intl_mut().error.message = Some(String::from_utf8_lossy(&prefixed).into_owned());
 }
 
 /// `MSG_FORMAT_METHOD_FETCH_OBJECT`.
@@ -311,7 +311,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
         }
     };
     let loc = if locale.is_empty() {
-        super::default_locale(&vm.ext.intl)
+        super::default_locale(&*vm.ext.intl_mut())
     } else {
         String::from_utf8_lossy(&locale).into_owned()
     };
@@ -376,14 +376,14 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
-    let old_exc = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_exc = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     error_reset(vm);
     ctor(vm, &o, a);
-    vm.ext.intl.use_exceptions = old_exc;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_exc;
+    vm.ext.intl_mut().error_level = old_level;
     Zval::Null
 }
 
@@ -825,7 +825,7 @@ fn format_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
     };
     let loc = if locale.is_empty() {
-        super::default_locale(&vm.ext.intl)
+        super::default_locale(&*vm.ext.intl_mut())
     } else {
         String::from_utf8_lossy(&locale).into_owned()
     };
@@ -953,7 +953,7 @@ fn parse_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
     };
     let loc = if locale.is_empty() {
-        super::default_locale(&vm.ext.intl)
+        super::default_locale(&*vm.ext.intl_mut())
     } else {
         String::from_utf8_lossy(&locale).into_owned()
     };

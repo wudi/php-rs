@@ -438,12 +438,12 @@ fn fetch_default_link(vm: &mut Vm) -> Option<ZObj> {
     vm.deprecated(format!(
         "{f}(): Automatic fetching of PostgreSQL connection is deprecated"
     ));
-    vm.ext.pgsql.default_link.clone()
+    vm.ext.pgsql_mut().default_link.clone()
 }
 
 /// `FETCH_DEFAULT_LINK_NO_WARNING()`.
 fn default_link_nw(vm: &mut Vm) -> Option<ZObj> {
-    vm.ext.pgsql.default_link.clone()
+    vm.ext.pgsql_mut().default_link.clone()
 }
 
 /// `CHECK_DEFAULT_LINK(x)`.
@@ -456,7 +456,7 @@ fn check_default_link(vm: &mut Vm, l: Option<ZObj>) -> Option<ZObj> {
 
 /// `php_pgsql_set_default_link`.
 fn set_default_link(vm: &mut Vm, o: Option<ZObj>) {
-    vm.ext.pgsql.default_link = o;
+    vm.ext.pgsql_mut().default_link = o;
 }
 
 /// The live `PGconn` of a `PgSql\Connection`, or `Err(())` with the
@@ -629,9 +629,9 @@ fn link_free(vm: &mut Vm, sh: &LinkShared) {
         }
     }
     sh.conn.set(std::ptr::null_mut());
-    vm.ext.pgsql.num_links -= 1;
+    vm.ext.pgsql_mut().num_links -= 1;
     let hash = sh.hash.borrow().clone();
-    vm.ext.pgsql.remove(&hash);
+    vm.ext.pgsql_mut().remove(&hash);
     *sh.notices.borrow_mut() = None;
 }
 
@@ -654,24 +654,24 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
     if persistent && allow_persistent {
         let existing = vm
             .ext
-            .pgsql
+            .pgsql_mut()
             .persistent
             .iter()
             .find(|(h, _)| h.as_slice() == hash.as_slice())
             .map(|(_, sh)| sh.clone());
         match existing {
             None => {
-                if max_links != -1 && vm.ext.pgsql.num_links >= max_links {
+                let num_links = vm.ext.pgsql_mut().num_links;
+                if max_links != -1 && num_links >= max_links {
                     vm.warn(format!(
-                        "pg_pconnect(): Cannot create new link. Too many open links ({})",
-                        vm.ext.pgsql.num_links
+                        "pg_pconnect(): Cannot create new link. Too many open links ({num_links})"
                     ));
                     return Zval::Bool(false);
                 }
-                if max_persistent != -1 && vm.ext.pgsql.num_persistent >= max_persistent {
+                let num_persistent = vm.ext.pgsql_mut().num_persistent;
+                if max_persistent != -1 && num_persistent >= max_persistent {
                     vm.warn(format!(
-                        "pg_pconnect(): Cannot create new link. Too many open persistent links ({})",
-                        vm.ext.pgsql.num_persistent
+                        "pg_pconnect(): Cannot create new link. Too many open persistent links ({num_persistent})"
                     ));
                     return Zval::Bool(false);
                 }
@@ -679,12 +679,12 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
                 if conn.is_null() {
                     return Zval::Bool(false);
                 }
-                vm.ext.pgsql.num_links += 1;
-                vm.ext.pgsql.num_persistent += 1;
+                vm.ext.pgsql_mut().num_links += 1;
+                vm.ext.pgsql_mut().num_persistent += 1;
                 let sh = Rc::new(Persistent {
                     conn: Cell::new(conn),
                 });
-                vm.ext.pgsql.persistent.push((hash.clone(), sh));
+                vm.ext.pgsql_mut().persistent.push((hash.clone(), sh));
             }
             Some(sh) => {
                 let c = sh.conn.get();
@@ -704,7 +704,7 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
                     if unsafe { libpq::PQstatus(c) } == libpq::CONNECTION_BAD {
                         vm.warn("pg_pconnect(): PostgreSQL connection lost, unable to reconnect");
                         vm.ext
-                            .pgsql
+                            .pgsql_mut()
                             .persistent
                             .retain(|(h, _)| h.as_slice() != hash.as_slice());
                         return Zval::Bool(false);
@@ -729,15 +729,15 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
         persistent_link = true;
     } else {
         if flags & CONNECT_FORCE_NEW == 0
-            && let Some(existing) = vm.ext.pgsql.find(&hash)
+            && let Some(existing) = vm.ext.pgsql_mut().find(&hash)
         {
             set_default_link(vm, Some(existing.clone()));
             return Zval::Obj(existing);
         }
-        if max_links != -1 && vm.ext.pgsql.num_links >= max_links {
+        let num_links = vm.ext.pgsql_mut().num_links;
+        if max_links != -1 && num_links >= max_links {
             vm.warn(format!(
-                "pg_connect(): Cannot create new link. Too many open links ({})",
-                vm.ext.pgsql.num_links
+                "pg_connect(): Cannot create new link. Too many open links ({num_links})"
             ));
             return Zval::Bool(false);
         }
@@ -749,7 +749,7 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
         if conn.is_null() {
             return Zval::Bool(false);
         }
-        vm.ext.pgsql.num_links += 1;
+        vm.ext.pgsql_mut().num_links += 1;
     }
 
     let ce = match vm.find_class(b"PgSql\\Connection") {
@@ -765,7 +765,7 @@ fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
     sh.persistent.set(persistent_link);
     let o = Zval::Obj(o);
     if !persistent_link {
-        vm.ext.pgsql.store(
+        vm.ext.pgsql_mut().store(
             &hash,
             match &o {
                 Zval::Obj(x) => x.clone(),
@@ -1708,7 +1708,7 @@ pub fn pg_last_notice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `get_field_name`: the type name for an OID, cached in `PGG(field_oids)`.
 fn field_name_for(vm: &mut Vm, conn: *mut PGconn, oid: c_uint) -> Vec<u8> {
-    if let Some(n) = vm.ext.pgsql.field_oids.get(&oid) {
+    if let Some(n) = vm.ext.pgsql_mut().field_oids.get(&oid) {
         return n.clone();
     }
     let res = unsafe { libpq::PQexec(conn, c"select oid,typname from pg_type".as_ptr()) };
@@ -1733,7 +1733,7 @@ fn field_name_for(vm: &mut Vm, conn: *mut PGconn, oid: c_uint) -> Vec<u8> {
         }
         let tmp_oid = c_atoi(&libpq::cstr(oid_str)) as c_uint;
         let n = libpq::cstr(name);
-        vm.ext.pgsql.field_oids.insert(tmp_oid, n.clone());
+        vm.ext.pgsql_mut().field_oids.insert(tmp_oid, n.clone());
         if tmp_oid == oid && found.is_empty() {
             found = n;
         }
@@ -1772,7 +1772,7 @@ pub fn pg_field_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if oid_only {
         return oid_value(oid);
     }
-    if let Some(n) = vm.ext.pgsql.table_oids.get(&oid) {
+    if let Some(n) = vm.ext.pgsql_mut().table_oids.get(&oid) {
         return Zval::Str(ZStr::new(n.clone()));
     }
     let q = format!("select relname from pg_class where oid={oid}");
@@ -1790,7 +1790,7 @@ pub fn pg_field_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     let n = libpq::cstr(name);
-    vm.ext.pgsql.table_oids.insert(oid, n.clone());
+    vm.ext.pgsql_mut().table_oids.insert(oid, n.clone());
     unsafe { libpq::PQclear(tmp) };
     Zval::Str(ZStr::new(n))
 }

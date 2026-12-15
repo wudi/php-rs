@@ -259,7 +259,7 @@ fn init_out_array(v: Option<&Zval>) {
 }
 
 fn set_last_error(vm: &mut Vm, e: i32) {
-    vm.ext.pcntl.last_error = e;
+    vm.ext.pcntl_mut().last_error = e;
 }
 
 /// `ZEND_NUM_ARGS()`: the args vec is default-filled up to `nparams`, so the
@@ -271,6 +271,7 @@ fn nargs(vm: &Vm) -> usize {
 fn handler_of(vm: &Vm, signo: i64) -> Option<Zval> {
     vm.ext
         .pcntl
+        .as_deref()?
         .handlers
         .iter()
         .find(|(s, _)| *s == signo)
@@ -278,9 +279,15 @@ fn handler_of(vm: &Vm, signo: i64) -> Option<Zval> {
 }
 
 fn set_handler(vm: &mut Vm, signo: i64, h: Zval) {
-    match vm.ext.pcntl.handlers.iter_mut().find(|(s, _)| *s == signo) {
+    match vm
+        .ext
+        .pcntl_mut()
+        .handlers
+        .iter_mut()
+        .find(|(s, _)| *s == signo)
+    {
         Some(slot) => slot.1 = h,
-        None => vm.ext.pcntl.handlers.push((signo, h)),
+        None => vm.ext.pcntl_mut().handlers.push((signo, h)),
     }
 }
 
@@ -336,7 +343,7 @@ fn siginfo_to_zval(signo: i64, s: &SigInfo) -> ZArray {
 /// Signals stay blocked for the whole drain so the handler cannot refill the
 /// ring mid-flight, exactly like the C.
 pub fn dispatch(vm: &mut Vm) {
-    if ring_empty() || vm.ext.pcntl.processing {
+    if ring_empty() || vm.ext.pcntl_mut().processing {
         return;
     }
     // SAFETY: zeroed sigset_t values filled by the sig* calls below.
@@ -350,7 +357,7 @@ pub fn dispatch(vm: &mut Vm) {
         libc::sigfillset(&mut mask);
         libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old);
     }
-    vm.ext.pcntl.processing = true;
+    vm.ext.pcntl_mut().processing = true;
     // pcntl.c:1393: a signal handler may not switch fibers either
     vm.ext.fiber_switch_blocking += 1;
 
@@ -372,7 +379,7 @@ pub fn dispatch(vm: &mut Vm) {
             // signals behind it stay in the ring for the next dispatch
             // (pcntl.c puts the rest back and re-arms the interrupt).
             if vm.exception.is_some() || vm.exiting || vm.bailout {
-                if vm.ext.pcntl.async_signals {
+                if vm.ext.pcntl_mut().async_signals {
                     INTERRUPT.store(true, Ordering::Release);
                 }
                 break;
@@ -390,7 +397,7 @@ pub fn dispatch(vm: &mut Vm) {
         }
     }
 
-    vm.ext.pcntl.processing = false;
+    vm.ext.pcntl_mut().processing = false;
     vm.ext.fiber_switch_blocking -= 1;
     // SAFETY: `old` was filled by sigprocmask above.
     unsafe { libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
@@ -408,16 +415,19 @@ pub fn tick(vm: &mut Vm) {
 
 /// ext/pcntl's RSHUTDOWN: restore the default dispositions, forget the queue.
 pub fn rshutdown(vm: &mut Vm) {
-    for (signo, h) in std::mem::take(&mut vm.ext.pcntl.handlers) {
+    clear_ring();
+    ASYNC.store(false, Ordering::Release);
+    let Some(pcntl) = vm.ext.pcntl.as_mut() else {
+        return;
+    };
+    for (signo, h) in std::mem::take(&mut pcntl.handlers) {
         if !matches!(h, Zval::Long(l) if l == libc::SIG_DFL as i64) {
             install(signo as libc::c_int, libc::SIG_DFL, false, false);
         }
     }
-    clear_ring();
-    vm.ext.pcntl.async_signals = false;
-    ASYNC.store(false, Ordering::Release);
-    vm.ext.pcntl.last_error = 0;
-    vm.ext.pcntl.processing = false;
+    pcntl.async_signals = false;
+    pcntl.last_error = 0;
+    pcntl.processing = false;
 }
 
 /// The child of a fork inherits a ring the parent already consumed; start
@@ -922,11 +932,11 @@ fn signal_dispatch(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 fn async_signals(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0);
     if nargs(vm) == 0 || v.is_null() {
-        return Zval::Bool(vm.ext.pcntl.async_signals);
+        return Zval::Bool(vm.ext.pcntl_mut().async_signals);
     }
-    let old = vm.ext.pcntl.async_signals;
+    let old = vm.ext.pcntl_mut().async_signals;
     let on = crate::vm::ops::truthy(&v);
-    vm.ext.pcntl.async_signals = on;
+    vm.ext.pcntl_mut().async_signals = on;
     ASYNC.store(on, Ordering::Release);
     Zval::Bool(old)
 }
@@ -937,7 +947,7 @@ fn alarm(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn get_last_error(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    zl(vm.ext.pcntl.last_error as i64)
+    zl(vm.ext.pcntl_mut().last_error as i64)
 }
 
 fn strerror(_vm: &mut Vm, a: &mut CallArgs) -> Zval {

@@ -10,7 +10,7 @@ use crate::zval::{ZStr, Zval};
 use super::super::arg;
 
 pub fn intl_get_error_code(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    Zval::Long(vm.ext.intl.error.code as i64)
+    Zval::Long(vm.ext.intl_mut().error.code as i64)
 }
 
 pub fn intl_get_error_message(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
@@ -69,7 +69,7 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], value: &[u8], startup: bool) -> boo
                 return false;
             }
             // OnUpdateStringUnempty stores only non-empty values
-            vm.ext.intl.default_locale = Some(String::from_utf8_lossy(value).into_owned());
+            vm.ext.intl_mut().default_locale = Some(String::from_utf8_lossy(value).into_owned());
         }
         b"intl.error_level" => {
             // zend_ini_parse_quantity_warn, then the deprecation the handler
@@ -87,10 +87,10 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], value: &[u8], startup: bool) -> boo
                     vm.deprecated(format!("ini_set(): {msg}"));
                 }
             }
-            vm.ext.intl.error_level = v;
+            vm.ext.intl_mut().error_level = v;
         }
         b"intl.use_exceptions" => {
-            vm.ext.intl.use_exceptions =
+            vm.ext.intl_mut().use_exceptions =
                 crate::builtins::errfuncs::ini_on_value_pub(&String::from_utf8_lossy(value));
         }
         _ => return true,
@@ -101,7 +101,7 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], value: &[u8], startup: bool) -> boo
 /// `intl_locale_get_default()` for the `intl.default_locale` directive when
 /// another module (Collator, NumberFormatter, …) needs the active locale.
 pub fn locale_get_default(vm: &Vm) -> String {
-    super::default_locale(&vm.ext.intl)
+    super::default_locale_opt(vm.ext.intl.as_deref())
 }
 
 /// Reset the global error and clear the custom message; used by every wrapper

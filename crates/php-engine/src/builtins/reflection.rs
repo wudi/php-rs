@@ -6333,7 +6333,7 @@ fn rex_info(vm: &mut Vm, _: &mut CallArgs) -> Zval {
              API Version => 3001\nVendor Name => OpenLDAP\nVendor Version => 20702\n\
              SASL Support => Enabled\n\nDirective => Local Value => Master Value\n\
              ldap.max_links => Unlimited => Unlimited\n",
-            vm.ext.ldap.num_links
+            vm.ext.ldap_num_links()
         ),
         "date" => {
             let mut t = format!("\n{m}\n\n");
@@ -6369,8 +6369,8 @@ fn rex_info(vm: &mut Vm, _: &mut CallArgs) -> Zval {
                  Active Persistent Links => {}\nActive Links => {}\n\
                  \nDirective => Local Value => Master Value\n",
                 super::libpq::libpq_version_string(),
-                vm.ext.pgsql.num_persistent,
-                vm.ext.pgsql.num_links
+                vm.ext.pgsql_counts().0,
+                vm.ext.pgsql_counts().1
             );
             for d in [
                 "pgsql.allow_persistent",

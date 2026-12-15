@@ -362,7 +362,7 @@ fn factory(vm: &mut Vm, a: &mut CallArgs, kind: i32) -> Zval {
     error_reset(vm);
     let loc = match a.first().map(|v| v.deref()) {
         Some(Zval::Str(s)) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
-        _ => super::default_locale(&vm.ext.intl),
+        _ => super::default_locale(&*vm.ext.intl_mut()),
     };
     let cl = icu::cstring(loc.as_bytes());
     let mut status: i32 = U_ZERO_ERROR;

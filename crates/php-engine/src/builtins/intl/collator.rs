@@ -703,7 +703,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, locale: &[u8]) -> bool {
         return false;
     }
     let loc = if locale.is_empty() {
-        super::default_locale(&vm.ext.intl)
+        super::default_locale(&*vm.ext.intl_mut())
     } else {
         String::from_utf8_lossy(locale).into_owned()
     };
@@ -728,13 +728,13 @@ fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
-    let old_exc = vm.ext.intl.use_exceptions;
-    let old_level = vm.ext.intl.error_level;
-    vm.ext.intl.use_exceptions = true;
-    vm.ext.intl.error_level = 0;
+    let old_exc = vm.ext.intl_mut().use_exceptions;
+    let old_level = vm.ext.intl_mut().error_level;
+    vm.ext.intl_mut().use_exceptions = true;
+    vm.ext.intl_mut().error_level = 0;
     ctor(vm, &o, &locale);
-    vm.ext.intl.use_exceptions = old_exc;
-    vm.ext.intl.error_level = old_level;
+    vm.ext.intl_mut().use_exceptions = old_exc;
+    vm.ext.intl_mut().error_level = old_level;
     Zval::Null
 }
 

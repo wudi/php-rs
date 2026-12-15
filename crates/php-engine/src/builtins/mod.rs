@@ -35,6 +35,7 @@ mod extension_metadata;
 pub mod extensions;
 #[cfg(not(target_os = "wasi"))]
 pub mod ffi;
+pub mod ini_config;
 #[cfg(target_os = "wasi")]
 mod ffi {
     pub const BIGGEST_ALIGNMENT: usize = align_of::<libc::max_align_t>();
@@ -288,7 +289,7 @@ pub struct ExtState {
     #[cfg(feature = "ext-xdebug")]
     pub(crate) xdebug: Option<Box<xdebug::State>>,
     #[cfg(not(target_os = "wasi"))]
-    pub(crate) ffi: ffi::State,
+    pub(crate) ffi: Option<Box<ffi::State>>,
     pub opcache: opcache::OpcacheVmState,
     #[cfg(feature = "ext-soap")]
     pub soap_error_handler: bool,
@@ -391,7 +392,7 @@ pub struct ExtState {
     /// request-scoped flags. The pending-signal ring itself is process-global
     /// in `pcntl.rs` because the C handler must reach it.
     #[cfg(not(target_os = "wasi"))]
-    pub pcntl: pcntl::PcntlState,
+    pub pcntl: Option<Box<pcntl::PcntlState>>,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
     /// the protocols stream_wrapper_register() added, with the class each one
@@ -451,13 +452,13 @@ pub struct ExtState {
     pub openssl_errors: std::collections::VecDeque<u64>,
     /// INTL_G(...): ext/intl's global error, default locale and error knobs
     #[cfg(feature = "ext-intl")]
-    pub intl: intl::IntlState,
+    pub intl: Option<Box<intl::IntlState>>,
     /// `PGG(...)`: ext/pgsql's request state
     #[cfg(feature = "ext-pgsql")]
-    pub pgsql: pgsql::State,
+    pub pgsql: Option<Box<pgsql::State>>,
     /// `ODBCG(...)`: ext/odbc's request state
     #[cfg(feature = "ext-odbc")]
-    pub odbc: odbc::State,
+    pub odbc: Option<Box<odbc::State>>,
     /// `PHAR_G(...)`: the archive cache and the two INI originals
     pub phar: phar::PharState,
     /// `LIBXML(error_list)` and the loader/context settings
@@ -473,11 +474,11 @@ pub struct ExtState {
     pub assert_no_deprecate: u32,
     /// ext/ldap's `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
     #[cfg(feature = "ext-ldap")]
-    pub ldap: ldap::LdapState,
+    pub ldap: Option<Box<ldap::LdapState>>,
     #[cfg(feature = "ext-snmp")]
-    pub snmp: snmp::SnmpState,
+    pub snmp: Option<Box<snmp::SnmpState>>,
     #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
-    pub(crate) sqlsrv: sqlsrv::SqlsrvRequestState,
+    pub(crate) sqlsrv: Option<Box<sqlsrv::SqlsrvRequestState>>,
 }
 
 impl Default for ExtState {
@@ -488,7 +489,7 @@ impl Default for ExtState {
             #[cfg(feature = "ext-xdebug")]
             xdebug: None,
             #[cfg(not(target_os = "wasi"))]
-            ffi: Default::default(),
+            ffi: None,
             opcache: opcache::OpcacheVmState::default(),
             #[cfg(feature = "ext-soap")]
             soap_error_handler: false,
@@ -555,7 +556,7 @@ impl Default for ExtState {
             sockets_last_error: 0,
             posix_last_error: 0,
             #[cfg(not(target_os = "wasi"))]
-            pcntl: Default::default(),
+            pcntl: None,
             // Populated by `ExtensionRegistry::install` (from StartupTemplate on cache hit).
             wrappers: Vec::new(),
             user_wrappers: Vec::new(),
@@ -590,11 +591,11 @@ impl Default for ExtState {
             #[cfg(feature = "ext-openssl")]
             openssl_errors: std::collections::VecDeque::new(),
             #[cfg(feature = "ext-intl")]
-            intl: intl::IntlState::default(),
+            intl: None,
             #[cfg(feature = "ext-pgsql")]
-            pgsql: Default::default(),
+            pgsql: None,
             #[cfg(feature = "ext-odbc")]
-            odbc: Default::default(),
+            odbc: None,
             phar: Default::default(),
             #[cfg(feature = "ext-libxml")]
             libxml: Default::default(),
@@ -603,12 +604,66 @@ impl Default for ExtState {
             assert_flags: [true, false, true, true],
             assert_no_deprecate: 0,
             #[cfg(feature = "ext-ldap")]
-            ldap: ldap::LdapState::default(),
+            ldap: None,
             #[cfg(feature = "ext-snmp")]
-            snmp: snmp::SnmpState::default(),
+            snmp: None,
             #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
-            sqlsrv: sqlsrv::SqlsrvRequestState::default(),
+            sqlsrv: None,
         }
+    }
+}
+
+impl ExtState {
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn ffi_mut(&mut self) -> &mut ffi::State {
+        self.ffi.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(feature = "ext-ldap")]
+    pub(crate) fn ldap_mut(&mut self) -> &mut ldap::LdapState {
+        self.ldap.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(feature = "ext-ldap")]
+    pub(crate) fn ldap_num_links(&self) -> i64 {
+        self.ldap.as_ref().map_or(0, |s| s.num_links)
+    }
+
+    #[cfg(feature = "ext-snmp")]
+    pub(crate) fn snmp_mut(&mut self) -> &mut snmp::SnmpState {
+        self.snmp.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(all(not(target_os = "wasi"), feature = "ext-sqlsrv"))]
+    pub(crate) fn sqlsrv_mut(&mut self) -> &mut sqlsrv::SqlsrvRequestState {
+        self.sqlsrv.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    pub(crate) fn pcntl_mut(&mut self) -> &mut pcntl::PcntlState {
+        self.pcntl.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(feature = "ext-pgsql")]
+    pub(crate) fn pgsql_mut(&mut self) -> &mut pgsql::State {
+        self.pgsql.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(feature = "ext-pgsql")]
+    pub(crate) fn pgsql_counts(&self) -> (i64, i64) {
+        self.pgsql
+            .as_ref()
+            .map_or((0, 0), |s| (s.num_persistent, s.num_links))
+    }
+
+    #[cfg(feature = "ext-odbc")]
+    pub(crate) fn odbc_mut(&mut self) -> &mut odbc::State {
+        self.odbc.get_or_insert_with(Default::default)
+    }
+
+    #[cfg(feature = "ext-intl")]
+    pub(crate) fn intl_mut(&mut self) -> &mut intl::IntlState {
+        self.intl.get_or_insert_with(Default::default)
     }
 }
 
