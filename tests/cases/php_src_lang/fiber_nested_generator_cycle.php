@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/generators/gh15330-006.phpt
+// php-src engine test: generators/gh15330-006.phpt
 
 class Canary {
     public function __construct(public mixed $value) {}

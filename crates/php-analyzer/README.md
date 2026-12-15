@@ -138,7 +138,7 @@ Settings arrive through `initializationOptions` or
 
 ## Limits
 
-- Name resolution follows Zend's namespace and `use` rules using both the
+- Name resolution follows PHP's namespace and `use` rules using both the
   file's imports and the workspace index. Static Composer maps guide
   background scan order.
 - Type inference is best effort. A variable's type at a use can depend on

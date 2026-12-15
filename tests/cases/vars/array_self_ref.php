@@ -1,5 +1,5 @@
 <?php
-// Zend's fast_equal_check short-circuits on identical HashTable pointers, so a
+// PHP's fast_equal_check short-circuits on identical HashTable pointers, so a
 // self-referencing array equals itself without recursing.
 $arr = [1];
 $arr[1] = &$arr;

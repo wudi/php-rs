@@ -1,6 +1,6 @@
 <?php
 // First-class callables in constant expressions: the static-method form
-// evaluates like `zend_ast_evaluate`'s ZEND_AST_STATIC_CALL, with the
+// evaluates like `ast_evaluate`'s AST_STATIC_CALL, with the
 // declaring scope deciding visibility.
 namespace FCC;
 
@@ -44,7 +44,7 @@ var_dump(T::tm(...));
 
 // An unused parameter default resolves its name once per AST node, so a
 // global fallback stays global when the namespace later gains its own
-// `strrev()` (zend_ast_fcc.fptr).
+// `strrev()` (ast_fcc.fptr).
 function useDefault(\Closure $c = strrev(...)) {
     return $c('abc');
 }

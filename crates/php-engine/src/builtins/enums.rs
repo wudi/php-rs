@@ -1,4 +1,4 @@
-//! Enums (`zend_enum.c`): case objects, cases()/from()/tryFrom().
+//! Enums (`enum.c`): case objects, cases()/from()/tryFrom().
 
 use crate::args::Arguments as CallArgs;
 use std::collections::HashMap;
@@ -50,7 +50,7 @@ fn make_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
         return Some(v.clone());
     }
     let c = ce.consts.get(name.as_bytes())?.clone();
-    // Zend stores the case name as an interned string on the object
+    // PHP stores the case name as an interned string on the object
     let mut props = vec![Zval::Str(ZStr::interned(name.rc()))];
     if ce.enum_backing != 0 {
         let v = match &c.expr {
@@ -74,14 +74,14 @@ fn make_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
     Some(z)
 }
 
-/// `zend_enum_build_backed_enum_table`: evaluate every case, reject type
+/// `enum_build_backed_enum_table`: evaluate every case, reject type
 /// mismatches and duplicate backing values. Re-run until it succeeds so a
 /// failed attempt keeps throwing on later accesses.
 fn ensure_backed(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
     if ce.enum_backing == 0 || ce.backed_ok.get() {
         return true;
     }
-    // an internal enum's table is built in C from known-good values; Zend
+    // an internal enum's table is built in C from known-good values; PHP
     // evaluates a case constant's AST only when that case is first fetched,
     // so the case objects (and their handles) appear in fetch order
     if ce.flags & cflags::INTERNAL != 0 {
@@ -114,7 +114,7 @@ fn ensure_backed(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
             (Zval::Long(_), mask::LONG) | (Zval::Str(_), mask::STRING)
         );
         if !ok {
-            // `zend_type_error`: catchable TypeError, same message as Zend
+            // `type_error`: catchable TypeError, same message as PHP
             vm.type_error(format!(
                 "Enum case type {} does not match enum backing type {want}",
                 v.value_name()
@@ -199,7 +199,7 @@ fn from_impl(vm: &mut Vm, args: &CallArgs, try_: bool) -> Zval {
     };
     let mut v = arg(args, 0);
     // coerce / type-check the argument before building the backed table
-    // (`zend_enum_from_base` runs ZEND_PARSE_PARAMETERS first)
+    // (`enum_from_base` runs PARSE_PARAMETERS first)
     if ce.enum_backing == mask::LONG {
         if let Zval::Str(s) = &v {
             match crate::vm::ops::is_numeric_str(s, false) {

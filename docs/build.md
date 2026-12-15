@@ -115,7 +115,7 @@ XDEBUG_MODE=coverage /path/to/php-rs/target/release/php-rs vendor/bin/phpunit --
 
 This build feature implements Xdebug's line coverage API, path filters, and
 header observation. Branch coverage, path coverage, dead-code analysis, and
-step debugging require the upstream Xdebug extension in Zend PHP.
+step debugging require the Xdebug extension in upstream PHP.
 
 On Unix, build with `ext-ev` for the
 [PECL Ev API](https://www.php.net/manual/en/book.ev.php) backed by the bundled

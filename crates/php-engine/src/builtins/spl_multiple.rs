@@ -65,7 +65,7 @@ fn iterators(o: &ZObj) -> Vec<ZObj> {
     with_mi(o, |d| d.items.iter().map(|(it, _)| it.clone()).collect()).unwrap_or_default()
 }
 
-/// `zend_call_known_instance_method_with_0_params` on a sub-iterator.
+/// `call_known_instance_method_with_0_params` on a sub-iterator.
 fn call_it(vm: &mut Vm, it: &ZObj, method: &[u8]) -> Option<Zval> {
     vm.call_method_by_name(&Zval::Obj(it.clone()), method, vec![])
 }

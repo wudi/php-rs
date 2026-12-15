@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/foreach/foreach_reference.phpt
+// php-src engine test: foreach/foreach_reference.phpt
 
 $array = ['a', 'b', 'c', 'd'];
 

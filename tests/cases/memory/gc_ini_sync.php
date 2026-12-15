@@ -1,7 +1,7 @@
 <?php
-// gc_enable()/gc_disable() go through the zend.enable_gc INI entry, so
+// gc_enable()/gc_disable() go through the GC setting, so
 // ini_get() follows them; ini_set() parses the value like
-// zend_ini_parse_bool (zend_builtin_functions.c:186, zend.c:122).
+// ini_parse_bool (builtin_functions.c:186).
 gc_disable();
 var_dump(gc_enabled(), ini_get('zend.enable_gc'));
 gc_enable();

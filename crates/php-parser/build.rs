@@ -1,9 +1,8 @@
-//! Build LR tables from the Zend-derived, action-free yacc grammar
-//! produced by `scripts/strip_zend_grammar.py`. Emit:
+//! Build LR tables from the action-free PHP grammar in `src/grammar.y`. Emit:
 //!   * exact runtime tables for the standard grammar and PHP 7 brace offsets,
 //!   * the terminal and rule IDs shared by the lexer adapter and tree walker,
 //!   * `err_table.rs`, the parse table in bison's shape so a syntax error can
-//!     report the same `, expecting ...` clause Zend does.
+//!     report the same `, expecting ...` clause PHP does.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -367,10 +366,10 @@ fn legacy_offset_source(mut grammar: String) -> String {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/zend.y");
+    println!("cargo:rerun-if-changed=src/grammar.y");
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let source = std::fs::read_to_string("src/zend.y").unwrap();
-    let modern = grammar(&source, "zend.y");
+    let source = std::fs::read_to_string("src/grammar.y").unwrap();
+    let modern = grammar(&source, "grammar.y");
     let legacy = grammar(&legacy_offset_source(source), "PHP 7 brace offsets");
     assert_eq!(modern.tokens_map(), legacy.tokens_map());
     assert_eq!(modern.eof_token_idx(), legacy.eof_token_idx());
@@ -397,7 +396,7 @@ fn main() {
         s.push_str(",\n");
     }
     s.push_str("];\n// The tree consumers use the rule IDs of the generated grammar.\n");
-    s.push_str("#[allow(dead_code)]\nmod zend_y {\npub(super) use super::ParseNode as Node;\n");
+    s.push_str("#[allow(dead_code)]\nmod rules {\npub(super) use super::ParseNode as Node;\n");
     for rule in modern.iter_rules() {
         if !modern.rule_to_prods(rule).contains(&modern.start_prod()) {
             writeln!(
@@ -412,7 +411,7 @@ fn main() {
     s.push_str("}\n");
     std::fs::write(out_dir.join("rule_map.rs"), s).unwrap();
 
-    let (modern_graph, modern_table) = tables(&modern, "zend.y");
+    let (modern_graph, modern_table) = tables(&modern, "grammar.y");
     let (legacy_graph, legacy_table) = tables(&legacy, "PHP 7 brace offsets");
     emit_err_table(&modern, &modern_graph, &modern_table, &out_dir);
     let mut s = format!(

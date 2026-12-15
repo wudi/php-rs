@@ -1,6 +1,6 @@
 <?php
-// zend_binary_strncmp/strcasecmp: memcmp over the common prefix, then
-// ZEND_THREEWAY_COMPARE on the clamped lengths — never the length difference
+// binary_strncmp/strcasecmp: memcmp over the common prefix, then
+// THREEWAY_COMPARE on the clamped lengths — never the length difference
 var_dump(strncmp("Hello\0world", "Hello\0", 12));
 var_dump(strncmp("abc", "abcde", 5));
 var_dump(strncmp("abcde", "abc", 5));

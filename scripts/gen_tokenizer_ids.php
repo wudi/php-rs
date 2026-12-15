@@ -8,7 +8,7 @@
  *       crates/php-engine/src/builtins/tokenizer_ids.rs
  *
  * The `T_*` values are the reference build's: ext/tokenizer hands them out from
- * zend_language_parser.h, so they are not derivable from php-rs's own grammar
+ * the generated parser header, so they cannot be derived from the php-rs grammar
  * (lrpar numbers its terminals itself). The script reads the names out of
  * php-src's `ext/tokenizer/tokenizer_data.stub.php` (each `@cvalue T_...`)
  * and asks the reference PHP for each value, exactly like
@@ -107,7 +107,7 @@ $out .= "//! php scripts/gen_tokenizer_ids.php /path/to/reference/php \\\n";
 $out .= "//!     > crates/php-engine/src/builtins/tokenizer_ids.rs\n";
 $out .= "//! ```\n//!\n";
 $out .= "//! Do not edit by hand.\n\n";
-$out .= "/// `T_*` name -> value (`zend_language_parser.h` of the reference build).\n";
+$out .= "/// `T_*` name -> value from the reference parser header.\n";
 $out .= "static IDS: &[(&str, i64)] = &[\n";
 foreach ($id as $n => $v) {
     $out .= "    ({$w($n)}, $v),\n";

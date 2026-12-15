@@ -1,4 +1,4 @@
-//! php-engine: a PHP 8.5 compiler and virtual machine modelled on Zend.
+//! The php-rs compiler and virtual machine for PHP 8.5.
 //!
 //! Pipeline: php-parser AST → `compile` (op arrays) → `vm` (executor).
 //! Builtin implementations and their Rust declarations live in `builtins`.

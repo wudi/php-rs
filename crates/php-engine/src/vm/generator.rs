@@ -1,4 +1,4 @@
-//! Generators (`zend_generators.c`). A suspended generator owns its frame;
+//! Generators (`generators.c`). A suspended generator owns its frame;
 //! resuming pushes the frame back onto the stack and runs a nested execute
 //! until the next YIELD (which moves the frame back) or the end.
 
@@ -27,7 +27,7 @@ pub enum Delegate {
 
 pub struct GeneratorData {
     pub frame: Option<Frame>,
-    /// `zend_generator->func`: survives the frame so
+    /// `generator->func`: survives the frame so
     /// `ReflectionGenerator::getFunction` works after termination
     pub func: Option<crate::func::FuncRef>,
     pub state: GenState,
@@ -38,7 +38,7 @@ pub struct GeneratorData {
     pub send_target: Operand,
     pub retval: Zval,
     pub delegate: Option<Delegate>,
-    /// ZEND_GENERATOR_DO_INIT: the next resumption must not advance a delegate
+    /// GENERATOR_DO_INIT: the next resumption must not advance a delegate
     /// that already has a value
     pub do_init: bool,
     /// the generator advanced beyond its first yield (rewind forbidden)
@@ -49,17 +49,17 @@ pub struct GeneratorData {
     pub parent: Option<crate::object::WeakZObj>,
     /// the generator this one delegates to (`node.child`)
     pub child: Option<crate::object::WeakZObj>,
-    /// ZEND_GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
+    /// GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
     pub forced_close: bool,
     /// exception injected by `Generator::throw` into this generator
-    /// (`zend_generator_throw_exception` targets the innermost one)
+    /// (`generator_throw_exception` targets the innermost one)
     pub pending_throw: Option<ZObj>,
     /// the Closure object this generator was invoked as. Released with the
-    /// generator object, not when its frame finishes (`zend_generator_free_storage`)
+    /// generator object, not when its frame finishes (`generator_free_storage`)
     pub closure: Option<ZObj>,
 }
 
-/// `ZEND_GENERATOR_FORCED_CLOSE` on generators parked on a fiber that is
+/// `GENERATOR_FORCED_CLOSE` on generators parked on a fiber that is
 /// being destroyed. Their `finally` still runs, but `yield` / `yield from`
 /// in it is an error (GH-9916).
 pub fn mark_frames_forced_close(frames: &[Frame]) {
@@ -380,7 +380,7 @@ impl Vm<'_> {
         .flatten()
     }
 
-    /// `zend_generator_update_current`: step a delegating generator past its
+    /// `generator_update_current`: step a delegating generator past its
     /// `yield from` once the delegate has finished. `fi` is the parent's frame
     /// on the VM stack (`None` while it is parked in the generator).
     fn promote_delegate(&mut self, parent: &ZObj, inner: &ZObj, fi: Option<usize>) {
@@ -502,7 +502,7 @@ impl Vm<'_> {
         }
     }
 
-    /// Resume a generator once (`zend_generator_resume`). The `yield from`
+    /// Resume a generator once (`generator_resume`). The `yield from`
     /// chain is walked iteratively and its frames are lifted onto the VM
     /// stack instead of recursing on the Rust stack, so the depth is not
     /// limited by the native stack (yield_from_deep_recursion.phpt).
@@ -638,7 +638,7 @@ impl Vm<'_> {
             }
             if let Some(ex) = throw.take().or(pending) {
                 self.throw(ex);
-                // `zend_generator_throw_exception` frees an array / iterator
+                // `generator_throw_exception` frees an array / iterator
                 // delegate while the generator frame is current, so a destructor
                 // it runs is attributed to the `yield from` (GH-14387)
                 self.discard_yield_values(&cur);
@@ -667,7 +667,7 @@ impl Vm<'_> {
                 (fin, has_del)
             })
             .unwrap_or((true, false));
-            // exit()/fatal: Zend's zend_bailout longjmps out of the delegate's
+            // exit()/fatal: PHP's bailout longjmps out of the delegate's
             // frame, so the delegating parent never looks at the aborted
             // delegate and no ClosedGeneratorException is raised
             if self.bailout || self.exiting {
@@ -722,8 +722,8 @@ impl Vm<'_> {
         }
     }
 
-    /// `ZEND_ACC_RETURN_REFERENCE` of the generator's function
-    /// (zend_generator_get_iterator's by-reference check).
+    /// `ACC_RETURN_REFERENCE` of the generator's function
+    /// (generator_get_iterator's by-reference check).
     pub fn gen_yields_by_ref(o: &ZObj) -> bool {
         with_gen(o, |g| {
             g.func
@@ -742,7 +742,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn gen_current_opt(o: &ZObj, want_key: bool) -> (Zval, Zval) {
-        // `Generator::current`/`key` read `zend_generator_get_current`: the
+        // `Generator::current`/`key` read `generator_get_current`: the
         // leaf of the yield-from tree, so an outer generator sees advances
         // another consumer made on the shared inner generator
         let leaf = Self::gen_innermost(o);
@@ -803,7 +803,7 @@ impl Vm<'_> {
         with_gen(o, |g| g.func.clone()).flatten()
     }
 
-    /// `zend_generator_get_current`: follow `yield from` down to the innermost
+    /// `generator_get_current`: follow `yield from` down to the innermost
     /// generator that is currently suspended.
     pub fn gen_innermost(o: &ZObj) -> ZObj {
         let mut cur = o.clone();
@@ -899,7 +899,7 @@ impl Vm<'_> {
             && !with_gen(&inner, |g| g.returned).unwrap_or(true)
     }
 
-    /// `zend_generator_get_current` may resume when the delegated generator
+    /// `generator_get_current` may resume when the delegated generator
     /// was aborted. `current`/`key`/`valid` are otherwise pure reads.
     pub fn gen_refresh_current(&mut self, o: &ZObj) {
         let st = Self::gen_state(o);
@@ -910,7 +910,7 @@ impl Vm<'_> {
             self.gen_resume(o, None, None);
             return;
         }
-        // `zend_generator_get_current` promotes a delegating generator whose
+        // `generator_get_current` promotes a delegating generator whose
         // leaf returned: it becomes the current element (update_current)
         if let Some(inner) = Self::delegate_gen(o)
             && Self::gen_state(&inner) == GenState::Finished
@@ -997,7 +997,7 @@ impl Vm<'_> {
         });
     }
 
-    /// `zend_generator_dtor_storage`: a suspended generator being destroyed
+    /// `generator_dtor_storage`: a suspended generator being destroyed
     /// runs the finally block enclosing its current position.
     pub(crate) fn generator_dtor(&mut self, o: &ZObj) {
         self.parked_chain = None;
@@ -1042,7 +1042,7 @@ impl Vm<'_> {
                 if let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1 {
                     frame.slots[t as usize] = Zval::Undef;
                 }
-                // zend_generator_cleanup_unfinished_execution: temps whose
+                // generator_cleanup_unfinished_execution: temps whose
                 // live range ends before the finally are released now. A
                 // fast_call slot of an enclosing try stays: its FAST_RET is
                 // past this finally and still holds the pending exception
@@ -1076,7 +1076,7 @@ impl Vm<'_> {
             cur = i.checked_sub(1);
         }
         // A generator without an enclosing finally still owns unfinished
-        // calls. Retire their arguments in Zend's inner-to-outer stack order
+        // calls. Retire their arguments in PHP's inner-to-outer stack order
         // before releasing the rest of the parked frame.
         while let Some(call) = frame.calls.pop() {
             drop(call);
@@ -1085,7 +1085,7 @@ impl Vm<'_> {
         self.gen_close(o);
     }
 
-    /// A `NEW` whose `DO_FCALL` has not run yet. `zend_object_store_ctor_failed`
+    /// A `NEW` whose `DO_FCALL` has not run yet. `object_store_ctor_failed`
     /// skips the destructor.
     fn mark_unfinished_ctors(frame: &Frame) {
         let Some(oa) = &frame.oa else { return };
@@ -1110,8 +1110,8 @@ impl Vm<'_> {
 
     /// Release the temps a suspended generator frame still holds
     /// (`cleanup_live_vars`: its live ranges are exactly the slots the op
-    /// array has defined at this point). CVs stay, as Zend keeps them until
-    /// `zend_generator_close` frees the frame.
+    /// array has defined at this point). CVs stay, as PHP keeps them until
+    /// `generator_close` frees the frame.
     fn cleanup_live_temps(frame: &mut Frame, finally_op: u32) {
         let Some(oa) = frame.oa.clone() else { return };
         let op_num = frame.ip as usize;
@@ -1140,7 +1140,7 @@ impl Vm<'_> {
                 *v = Zval::Undef;
             }
         }
-        // ZEND_LIVE_LOOP: an abandoned foreach releases its iterator (and the
+        // LIVE_LOOP: an abandoned foreach releases its iterator (and the
         // array it walks) here, so its elements' destructors run before the
         // finally block, not after it (bug #71980). A loop whose FE_FREE is
         // past the finally is still running and stays.
@@ -1183,7 +1183,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_generator_close`.
+    /// `generator_close`.
     fn gen_close(&mut self, o: &ZObj) {
         let f = with_gen(o, |g| {
             g.state = GenState::Finished;
@@ -1195,7 +1195,7 @@ impl Vm<'_> {
             g.frame.clone()
         })
         .flatten();
-        // zend_generator_close cleans the frame up before freeing it, so a
+        // generator_close cleans the frame up before freeing it, so a
         // destructor the finally block left pending runs here (bug #71980)
         drop(f);
         if crate::object::dtors_pending() {
@@ -1238,7 +1238,7 @@ impl Vm<'_> {
         let mut placeholder = false;
         if let Some(g) = Self::frame_gen(&f) {
             // a `yield from` still suspended on this generator keeps the last
-            // yielded value (`zend_generator_update_current` copies it before
+            // yielded value (`generator_update_current` copies it before
             // the finished generator drops its own)
             let (value, key, parent) = with_gen(&g, |gd| {
                 (
@@ -1259,7 +1259,7 @@ impl Vm<'_> {
                     }
                 });
             }
-            // ZEND_GENERATOR_RETURN leaves EG(current_execute_data) on the
+            // GENERATOR_RETURN leaves EG(current_execute_data) on the
             // delegator's `execute_fake` placeholder while the delegate's
             // frame (and its CVs' destructors) is cleaned up
             placeholder = parent.as_ref().is_some_and(|p| {
@@ -1334,9 +1334,9 @@ impl Vm<'_> {
                         Some(i) => i,
                         None => return,
                     };
-                    // zend_generator_iterator_* resume a Generator directly, so
+                    // generator_iterator_* resume a Generator directly, so
                     // driving one through Generator->next() would put frames in
-                    // the trace that Zend never has; delegate to it instead
+                    // the trace that PHP never has; delegate to it instead
                     if Self::is_generator(&it) {
                         Delegate::Gen(it)
                     } else {
@@ -1529,7 +1529,7 @@ impl Vm<'_> {
             return;
         };
         if Self::is_generator(&it) {
-            // `zend_generator_get_iterator` + `zend_generator_rewind`
+            // `generator_get_iterator` + `generator_rewind`
             if Self::gen_state(&it) == GenState::Finished {
                 self.throw_error("Exception", "Cannot traverse an already closed generator");
                 return;

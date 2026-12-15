@@ -1,6 +1,6 @@
 <?php
 // $o->p =& $r on a magic/hooked property: the getter runs first, then the
-// engine refuses to bind its value (zend_execute.c:3678).
+// engine refuses to bind its value (execute.c:3678).
 class Magic {
     public $data = [];
     public function __get($n) {

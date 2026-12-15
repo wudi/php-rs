@@ -1,5 +1,5 @@
 <?php
-// php_usort sorts a duplicate (zend_array_dup), so a comparison callback
+// php_usort sorts a duplicate (array_dup), so a comparison callback
 // still reaches the original array while it runs; sort()/ksort() mutate in
 // place and reset the hash first, so their callbacks see no keys.
 class Sorter {

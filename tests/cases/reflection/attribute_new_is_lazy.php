@@ -1,6 +1,6 @@
 <?php
 // A `new` inside an attribute argument allocates nothing until the attribute
-// is asked for its arguments, so object handles keep Zend's numbering
+// is asked for its arguments, so object handles keep PHP's numbering
 #[Attribute]
 class MyAttribute {
     public function __construct(public $x, public $y) {}

@@ -1,4 +1,4 @@
-//! Expressions (`zend_compile_expr` and the var fetch machinery).
+//! Expressions (`compile_expr` and the var fetch machinery).
 
 use php_ast::{
     Arg, ArrayItem, ArraySyntax, BinOp, CanonCast, CastKind, EncapsPart, Expr, ExprKind,
@@ -16,22 +16,22 @@ pub const FETCH_GLOBAL: u32 = 1;
 // SEND_* `ext` holds the 1-based argument number in the low 24 bits (a
 // mysqli_stmt_bind_param() call can carry 65522 of them); flags sit above it.
 /// SendVarEx flag: the value comes from a function call. A value return is a
-/// TMP (`ZEND_SEND_VAL_EX`, Error); a by-ref return stays a reference.
+/// TMP (`SEND_VAL_EX`, Error); a by-ref return stays a reference.
 pub const SEND_FROM_CALL: u32 = 1 << 24;
 /// SendVal flag: runtime by-ref check (SEND_VAL_EX)
 pub const SEND_VAL_EX: u32 = 1 << 25;
-/// SendVal flag: ZEND_SEND_USER, a by-ref parameter warns and wraps
+/// SendVal flag: SEND_USER, a by-ref parameter warns and wraps
 pub const SEND_USER: u32 = 1 << 26;
 /// FUNC_ARG fetch whose dimension starts from a temporary expression.
 pub const SEND_TEMP_WRITE: u32 = 1 << 27;
-/// SendVarEx flag: operand is FETCH_THIS (Zend's SEND_VAR_EX, no Notice).
+/// SendVarEx flag: operand is FETCH_THIS (PHP's SEND_VAR_EX, no Notice).
 pub const SEND_THIS: u32 = 1 << 28;
 /// The argument number mask in a SEND_* `ext`.
 pub const SEND_ARGS: u32 = 0xff_ffff;
 /// BindLexical flags
 pub const BIND_REF: u32 = 1;
 pub const BIND_IMPLICIT: u32 = 2;
-/// `zend_compile_expr`'s write-context wording: a method or static call is
+/// `compile_expr`'s write-context wording: a method or static call is
 /// reported as a method, every other call as a function
 pub(crate) fn write_ctx_call_msg(e: &Expr) -> &'static str {
     if matches!(
@@ -50,7 +50,7 @@ pub const ISEMPTY: u32 = 1;
 pub const SC_EXPR: u32 = 0;
 pub const SC_ISSET: u32 = 1;
 pub const SC_EMPTY: u32 = 2;
-/// ZEND_JMP_NULL_BP_VAR_IS: no undefined-variable warning
+/// JMP_NULL_BP_VAR_IS: no undefined-variable warning
 pub const SC_BP_VAR_IS: u32 = 4;
 /// Cast ext values
 pub const CAST_NULL: u32 = 0;
@@ -85,19 +85,19 @@ pub(crate) enum WTarget {
     Global(Operand),
 }
 
-/// `zend_vm_set_opcode_handler`'s commutative rule: operand kinds sort as
+/// `vm_set_opcode_handler`'s commutative rule: operand kinds sort as
 /// UNUSED(0) < CONST(1) < TMP(2) < VAR(4) < CV(8), and op1 < op2 swaps.
 fn commutative_swap(lk: u8, rk: u8) -> bool {
     lk < rk
 }
 
-/// `zend_try_ct_eval_binary_op` for the numeric operators: both operands are
-/// constants, and `zend_binary_op_produces_error` holds, so the fold emits
+/// `try_ct_eval_binary_op` for the numeric operators: both operands are
+/// constants, and `binary_op_produces_error` holds, so the fold emits
 /// no warning and cannot throw. Comparisons and array union stay unfolded.
 fn ct_eval_binary(op: BinOp, a: &Zval, b: &Zval) -> Option<Zval> {
     use crate::vm::ops::{Num, fits_long, is_numeric_str};
 
-    // zendi_try_get_long / zendi_try_get_double
+    // try_get_long / try_get_double
     fn num(v: &Zval) -> Option<Num> {
         match v {
             Zval::Long(l) => Some(Num::Long(*l)),
@@ -108,7 +108,7 @@ fn ct_eval_binary(op: BinOp, a: &Zval, b: &Zval) -> Option<Zval> {
             _ => None,
         }
     }
-    // zend_is_op_long_compatible: the value survives a lossless cast to long
+    // is_op_long_compatible: the value survives a lossless cast to long
     fn exact_long(v: &Zval) -> Option<i64> {
         match num(v)? {
             Num::Long(l) => Some(l),
@@ -323,8 +323,8 @@ impl<'e> Compiler<'e> {
         )
     }
 
-    /// The expressions `zend_compile_expr` leaves in a VAR operand rather
-    /// than a TMP (zend_compile.c:3866, 4922).
+    /// The expressions `compile_expr` leaves in a VAR operand rather
+    /// than a TMP (compile.c:3866, 4922).
     fn is_tmp_var(e: &Expr) -> bool {
         matches!(
             &e.kind,
@@ -356,7 +356,7 @@ impl<'e> Compiler<'e> {
     /// Compile an expression for its value (BP_VAR_R).
     pub(crate) fn compile_expr_ex(&mut self, e: &Expr, discard: bool) -> CResult<Operand> {
         self.line = e.line;
-        // `??=` memoization (zend_compile_memoized_expr)
+        // `??=` memoization (compile_memoized_expr)
         if let Some(m) = &self.memo {
             if m.compile {
                 let saved = self.memo.take();
@@ -394,7 +394,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Str(s) => Ok(self.lit_str(s)),
             ExprKind::Encaps(parts) => self.compile_encaps(parts, line),
             ExprKind::ShellExec(parts) => {
-                // zend_compile_shell_exec: E_DEPRECATED at compile time.
+                // compile_shell_exec: E_DEPRECATED at compile time.
                 self.compile_warning(
                     crate::vm::errors::E::DEPRECATED,
                     "The backtick (`) operator is deprecated, use shell_exec() instead",
@@ -475,7 +475,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Unary(op, a) => self.compile_unary(*op, a),
             ExprKind::And(a, b) | ExprKind::Or(a, b) => {
                 let is_and = matches!(e.kind, ExprKind::And(..));
-                // `zend_compile_short_circuiting`: a constant left operand
+                // `compile_short_circuiting`: a constant left operand
                 // that decides the result emits no code for the right side
                 // (the ast is still built, so classes declared there exist
                 // only if the right side is compiled)
@@ -517,8 +517,8 @@ impl<'e> Compiler<'e> {
                 Ok(r)
             }
             ExprKind::Conditional(cond, then, els) => {
-                // `zend_compile_conditional`: a nested ternary on the left
-                // needs parentheses. Zend keeps this as a flag on the inner
+                // `compile_conditional`: a nested ternary on the left
+                // needs parentheses. PHP keeps this as a flag on the inner
                 // conditional; we keep a Parenthesized node instead.
                 if let ExprKind::Conditional(_, imid, _) = &cond.kind {
                     match (imid.is_some(), then.is_some()) {
@@ -572,7 +572,7 @@ impl<'e> Compiler<'e> {
             ExprKind::PostInc(t) => self.compile_incdec(t, INC_POST, line),
             ExprKind::PostDec(t) => self.compile_incdec(t, DEC_POST, line),
             ExprKind::Cast(kind, a) => {
-                // `zend_compile_cast`: the old spelling still casts, with a
+                // `compile_cast`: the old spelling still casts, with a
                 // deprecation naming both forms
                 let kind = match *kind {
                     CastKind::NonCanonical(c) => {
@@ -624,8 +624,8 @@ impl<'e> Compiler<'e> {
                 }
                 // the inner expression keeps its result (RETURN_VALUE_USED), so
                 // a #[\NoDiscard] call is not reported; the value is freed by an
-                // explicit FREE carrying ZEND_FREE_VOID_CAST
-                // (zend_compile.c:5771)
+                // explicit FREE carrying FREE_VOID_CAST
+                // (compile.c:5771)
                 let v = self.compile_expr(a)?;
                 if matches!(v, Operand::Tmp(_) | Operand::Path) {
                     self.emit_ext(Opcode::Free, v, Operand::Unused, Operand::Unused, 4);
@@ -636,9 +636,9 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::Silence(a) => {
                 let t = self.emit_tmp(Opcode::BeginSilence, Operand::Unused, Operand::Unused);
-                // For @$var Zend forces a FETCH so the CV read happens inside
-                // the silenced section (zend_compile_silence).
-                // `zend_compile_silence` looks through parentheses: `@($x)`
+                // For @$var PHP forces a FETCH so the CV read happens inside
+                // the silenced section (compile_silence).
+                // `compile_silence` looks through parentheses: `@($x)`
                 // takes the same FETCH path as `@$x`
                 let inner = match &a.kind {
                     ExprKind::Parenthesized(i) => i.as_ref(),
@@ -658,7 +658,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Instanceof(a, class) => {
                 let v = self.compile_expr(a)?;
                 if let Operand::Const(_) = v {
-                    // zend_compile_instanceof: a constant operand is false
+                    // compile_instanceof: a constant operand is false
                     return Ok(self.lit(Zval::Bool(false)));
                 }
                 let (c, ext) = self.compile_class_ref(class)?;
@@ -736,7 +736,7 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::YieldFrom(a) => {
                 self.check_yield_allowed(line)?;
-                // zend_compile_yield_from (zend_compile.c): the delegate's
+                // compile_yield_from (compile.c): the delegate's
                 // values would have to be forwarded by reference
                 if self.cur().returns_ref {
                     return err(
@@ -745,7 +745,7 @@ impl<'e> Compiler<'e> {
                     );
                 }
                 let v = self.compile_expr(a)?;
-                // `zend_emit_op` stores `CG(zend_lineno)` as it stands after
+                // `emit_op` stores `CG(lineno)` as it stands after
                 // the operand, not the `yield from` keyword. A multi-line
                 // `new class` leaves the line of `new`.
                 Ok(self.emit_tmp(Opcode::YieldFrom, v, Operand::Unused))
@@ -772,7 +772,7 @@ impl<'e> Compiler<'e> {
                 }
                 EncapsPart::Expr(e) => self.compile_expr(e)?,
                 EncapsPart::DollarCurly(e, var_var) => {
-                    // zend_compile_encaps_list warns only for the AST shapes
+                    // compile_encaps_list warns only for the AST shapes
                     // the grammar produces for `${...}`
                     let msg = if *var_var {
                         Some(
@@ -783,7 +783,7 @@ impl<'e> Compiler<'e> {
                             .then_some("Using ${var} in strings is deprecated, use {$var} instead")
                     };
                     if let Some(m) = msg {
-                        // `zend_compile_expr_inner` does not move `CG(zend_lineno)`
+                        // `compile_expr_inner` does not move `CG(lineno)`
                         // onto the `${` child, so the warning stays on the
                         // enclosing string (the heredoc body, not the inner expr).
                         self.compile_warning(crate::vm::errors::E::DEPRECATED, m, line);
@@ -805,7 +805,7 @@ impl<'e> Compiler<'e> {
     }
 
     /// Try to build a constant array at compile time.
-    /// `zend_try_ct_eval_class_name`: a plain `Name::class` folds to its
+    /// `try_ct_eval_class_name`: a plain `Name::class` folds to its
     /// resolved class-name string, like php-src, so `[A::class, 'm']` is a
     /// compile-time (immutable) array literal and not a GC-counted runtime one.
     /// self/parent/static stay runtime (`compile_class_name_fetch`).
@@ -845,7 +845,7 @@ impl<'e> Compiler<'e> {
                 return Ok(None);
             }
             if it.unpack {
-                // `zend_try_ct_eval_array`: an unpacked constant array is
+                // `try_ct_eval_array`: an unpacked constant array is
                 // merged here; any other constant type is a compile error
                 let Some(v) = Self::literal_value(&it.value) else {
                     return Ok(None);
@@ -886,7 +886,7 @@ impl<'e> Compiler<'e> {
                         Zval::Long(l) => Key::Int(l),
                         Zval::Str(s) => Key::from_zstr(&s),
                         Zval::Bool(b) => Key::Int(b as i64),
-                        // ZEND_ADD_ARRAY_ELEMENT reports the null offset at
+                        // ADD_ARRAY_ELEMENT reports the null offset at
                         // run time, so such a literal must not be folded
                         Zval::Null => return Ok(None),
                         Zval::Double(d)
@@ -905,7 +905,7 @@ impl<'e> Compiler<'e> {
 
     /// Strings stored in a literal array are not in the op array's literal
     /// table: only the empty string and single characters are interned
-    /// (zend_empty_string / ZSTR_CHAR), the rest are ordinary strings.
+    /// (empty_string / ZSTR_CHAR), the rest are ordinary strings.
     fn intern_elem(v: Zval) -> Zval {
         match v {
             Zval::Str(s) if s.len() <= 1 => Zval::Str(ZStr::interned(s.rc())),
@@ -968,7 +968,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// An `ZEND_AST_ARRAY_ELEM` node's line: its first child, the key when
+    /// An `AST_ARRAY_ELEM` node's line: its first child, the key when
     /// there is one.
     pub(crate) fn array_item_line(it: &ArrayItem) -> u32 {
         it.key.as_ref().map_or(it.value.line, |k| k.line)
@@ -976,7 +976,7 @@ impl<'e> Compiler<'e> {
 
     fn compile_array(&mut self, items: &[Option<ArrayItem>], line: u32) -> CResult<Operand> {
         if let Some(pos) = items.iter().position(|i| i.is_none()) {
-            // `zend_try_ct_eval_array`: report at the line of the last
+            // `try_ct_eval_array`: report at the line of the last
             // non-empty element
             let ln = items[..pos]
                 .iter()
@@ -1044,11 +1044,11 @@ impl<'e> Compiler<'e> {
         }
         let _ = line;
         let (primary, fallback) = self.resolve_const_name(name);
-        // zend_try_ct_eval_const: a constant that already exists is inlined as
+        // try_ct_eval_const: a constant that already exists is inlined as
         // a CONST operand (its namespaced name only; the global fallback stays
         // a runtime lookup).
         if let Some(v) = self.env.ct_eval_const(&primary) {
-            // zend_new_interned_string_request copies a shared string before
+            // new_interned_string_request copies a shared string before
             // interning it. A literal must not add an owner to a dynamic
             // constant that remains visible through constant().
             if let Zval::Str(s) = &v
@@ -1075,7 +1075,7 @@ impl<'e> Compiler<'e> {
                 let d = match f.iter().rposition(|&c| c == b'/') {
                     Some(0) => b"/".to_vec(),
                     Some(p) => f[..p].to_vec(),
-                    // zend_try_ct_eval_magic_const: dirname "." becomes getcwd()
+                    // try_ct_eval_magic_const: dirname "." becomes getcwd()
                     None => std::env::current_dir()
                         .map(|d| d.to_string_lossy().into_owned().into_bytes())
                         .unwrap_or_else(|_| b".".to_vec()),
@@ -1118,7 +1118,7 @@ impl<'e> Compiler<'e> {
                 match f.kind {
                     FnKind::Main => Zval::empty_str(),
                     // a class constant compiled from inside a function is not
-                    // "in" that function (zend_compile.c T_METHOD_C)
+                    // "in" that function (compile.c T_METHOD_C)
                     FnKind::Function if self.class_ctx.last().is_some() => Zval::empty_str(),
                     FnKind::Method => {
                         let cname = self
@@ -1148,8 +1148,8 @@ impl<'e> Compiler<'e> {
         // fold string concatenation of literals
         let l = self.compile_expr(a)?;
         let r = self.compile_expr(b)?;
-        // `zend_compile_binary_op` folds two constant operands; the result is
-        // then IS_CONST, which `zend_compile_class_name` rejects
+        // `compile_binary_op` folds two constant operands; the result is
+        // then IS_CONST, which `compile_class_name` rejects
         if let (Operand::Const(li), Operand::Const(ri)) = (l, r) {
             let va = self.cur().literals[li as usize].clone();
             let vb = self.cur().literals[ri as usize].clone();
@@ -1163,7 +1163,7 @@ impl<'e> Compiler<'e> {
             BinOp::Greater | BinOp::GreaterOrEqual => {
                 self.emit(code, r, l, t);
             }
-            // zend_compile_binary_op: a constant array operand of `.` gets a
+            // compile_binary_op: a constant array operand of `.` gets a
             // CAST to string emitted before the CONCAT, so its "Array to string
             // conversion" warning (and any Error it raises) comes first
             BinOp::Concat => {
@@ -1171,7 +1171,7 @@ impl<'e> Compiler<'e> {
                 let r = self.concat_cast_const(r);
                 self.emit(code, l, r, t);
             }
-            // ZEND_VM `COMMUTATIVE`: zend_vm_set_opcode_handler swaps the
+            // VM `COMMUTATIVE`: vm_set_opcode_handler swaps the
             // operands of a commutative op when op1's kind sorts before op2's
             // (UNUSED < CONST < TMP < VAR < CV), so "array * stdClass"
             // reports stdClass first
@@ -1251,7 +1251,7 @@ impl<'e> Compiler<'e> {
     }
 
     fn compile_pipe(&mut self, a: &Expr, b: &Expr, line: u32) -> CResult<Operand> {
-        // `zend_compile_pipe`: a bare arrow function on the right needs
+        // `compile_pipe`: a bare arrow function on the right needs
         // parentheses to show where the pipeline ends
         if matches!(b.kind, ExprKind::ArrowFn(_)) {
             return err(
@@ -1473,7 +1473,7 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::MethodCall(obj, name, args)
             | ExprKind::NullsafeMethodCall(obj, name, args) => {
-                // `??=` memoizes the call (`zend_compile_var` on a method
+                // `??=` memoizes the call (`compile_var` on a method
                 // call). The write path then reuses that value.
                 let ptr = e as *const Expr;
                 if self.memo.as_ref().is_some_and(|m| !m.compile)
@@ -1488,7 +1488,7 @@ impl<'e> Compiler<'e> {
                     return Ok(o);
                 }
                 let recording = self.memo.as_ref().is_some_and(|m| m.compile);
-                // `zend_compile_method_call`: a short-circuiting chain makes
+                // `compile_method_call`: a short-circuiting chain makes
                 // the callable conversion fatal
                 if args.is_none()
                     && (matches!(e.kind, ExprKind::NullsafeMethodCall(..))
@@ -1500,7 +1500,7 @@ impl<'e> Compiler<'e> {
                     );
                 }
                 // nested calls compile with memoization off, matching
-                // `zend_compile_memoized_expr`
+                // `compile_memoized_expr`
                 let saved_memo = if recording { self.memo.take() } else { None };
                 let compiled = (|| {
                     let nullsafe = matches!(e.kind, ExprKind::NullsafeMethodCall(..));
@@ -1615,7 +1615,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_compile_method_call` / `zend_compile_static_call`: unlike a
+    /// `compile_method_call` / `compile_static_call`: unlike a
     /// property name, a constant method name is not converted to string.
     fn compile_method_name(&mut self, name: &MemberName, line: u32) -> CResult<Operand> {
         match name {
@@ -1676,7 +1676,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// Class reference operand + fetch kind ext (`zend_compile_class_ref`).
+    /// Class reference operand + fetch kind ext (`compile_class_ref`).
     /// Class operand of a static fetch that continues the surrounding
     /// nullsafe chain. A nested `compile_chain_root` must not patch the
     /// JMP_NULL until the static fetch itself has been emitted.
@@ -1688,7 +1688,7 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn compile_class_ref(&mut self, class: &Expr) -> CResult<(Operand, u32)> {
-        // Zend's parser has no parenthesis node, so `('Foo')::x` is the same
+        // PHP's parser has no parenthesis node, so `('Foo')::x` is the same
         // class ref as `'Foo'::x`
         let class = Self::unparen(class);
         match &class.kind {
@@ -1717,7 +1717,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Str(s) => Ok((self.lit_str(s), fetch_class::DEFAULT)),
             _ => {
                 let v = self.compile_expr(class)?;
-                // zend_compile_class_ref: a class operand folded to a
+                // compile_class_ref: a class operand folded to a
                 // non-string constant is a compile-time error
                 if let Operand::Const(i) = v
                     && !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_)))
@@ -1730,7 +1730,7 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn check_class_scope(&self, which: &str, line: u32) -> CResult<()> {
-        // zend_is_scope_known: a file/eval body inherits the including scope
+        // is_scope_known: a file/eval body inherits the including scope
         // and a closure can be rebound, so those resolve self/parent/static at
         // run time instead of failing the compilation
         let in_closure = matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow);
@@ -1792,7 +1792,7 @@ impl<'e> Compiler<'e> {
             }
         }
         // the name is compiled as an ordinary expression; FETCH_CLASS_CONSTANT
-        // rejects a non-string at runtime (zend_compile_class_const)
+        // rejects a non-string at runtime (compile_class_const)
         let n = match name {
             MemberName::Ident(s) => self.lit_str(s),
             MemberName::Expr(e) => self.compile_expr(e)?,
@@ -1844,8 +1844,8 @@ impl<'e> Compiler<'e> {
             ExprKind::Str(s) => Ok(self.lit_str(s)),
             _ => {
                 // a numeric literal is a ZVAL node, so it reaches
-                // zend_try_compile_const_expr_resolve_class_name (Illegal);
-                // every other folded constant hits zend_compile_class_name
+                // try_compile_const_expr_resolve_class_name (Illegal);
+                // every other folded constant hits compile_class_name
                 if matches!(class.kind, ExprKind::Int(_) | ExprKind::Float(_)) {
                     return err("Illegal class name", line);
                 }
@@ -1904,7 +1904,7 @@ impl<'e> Compiler<'e> {
                 if Self::contains_nullsafe(base) {
                     return err("Can't use nullsafe operator in write context", line);
                 }
-                // `zend_separate_if_call_and_write`: only a specially compiled
+                // `separate_if_call_and_write`: only a specially compiled
                 // builtin leaves a TMP; a DO_FCALL result stays a VAR
                 if self.call_is_special(base, false) {
                     return err(
@@ -2232,7 +2232,7 @@ impl<'e> Compiler<'e> {
         if Self::is_call(e) {
             return self.compile_expr(e);
         }
-        // `$this` has no variable slot: Zend emits FETCH_THIS for BP_VAR_W too,
+        // `$this` has no variable slot: PHP emits FETCH_THIS for BP_VAR_W too,
         // and only assignment targets are rejected (is_this_fetch)
         if matches!(&e.kind, ExprKind::Var(n) if n == b"this") {
             let t = self.emit_tmp(Opcode::FetchThis, Operand::Unused, Operand::Unused);
@@ -2309,22 +2309,22 @@ impl<'e> Compiler<'e> {
             if items.iter().all(|i| i.is_none()) {
                 return err("Cannot use empty list", line);
             }
-            // `zend_propagate_list_refs`: a by-ref element anywhere makes the
+            // `propagate_list_refs`: a by-ref element anywhere makes the
             // whole right-hand side a write-mode fetch (`BP_VAR_W`) followed by
             // `MAKE_REF`, so the source variable or property itself becomes a
-            // reference (zend_compile.c:3523)
+            // reference (compile.c:3523)
             let takes_ref = Self::list_has_refs(items);
             let v = if takes_ref {
-                // `zend_is_variable_or_call` only gates the error; a literal
+                // `is_variable_or_call` only gates the error; a literal
                 // target is still compiled as a write fetch
                 if !Self::is_variable(value) && !Self::is_call(value) {
                     return err("Cannot assign reference to non referenceable value", line);
                 }
-                // `zend_assert_not_short_circuited(expr_ast)`
+                // `assert_not_short_circuited(expr_ast)`
                 if Self::contains_nullsafe(value) {
                     return err("Cannot take reference of a nullsafe chain", line);
                 }
-                // `zend_compile_var(..., BP_VAR_W, 1)` + `MAKE_REF`; a call
+                // `compile_var(..., BP_VAR_W, 1)` + `MAKE_REF`; a call
                 // result stays a VAR, and `MAKE_REF` copies it as-is
                 match self.compile_fetch_ref(value)? {
                     o @ Operand::Tmp(_) => o,
@@ -2336,7 +2336,7 @@ impl<'e> Compiler<'e> {
                 self.emit(Opcode::QmAssign, v, Operand::Unused, t);
                 t
             } else {
-                // `expr_ast->kind == ZEND_AST_VAR`: a plain CV is copied first
+                // `expr_ast->kind == AST_VAR`: a plain CV is copied first
                 // so `list($a, $b) = $a` reads the old value; any other
                 // expression keeps whatever operand it produced
                 let v = self.compile_expr(value)?;
@@ -2351,12 +2351,12 @@ impl<'e> Compiler<'e> {
                 }
             };
             self.compile_list_assign(items, v, line, *syntax)?;
-            // `zend_compile_list_assign(result = NULL)` discards the source
+            // `compile_list_assign(result = NULL)` discards the source
             return Ok(v);
         }
         let mut d = Vec::new();
         let t = self.compile_write_target(target, &mut d)?;
-        // `zend_compile_expr_with_potential_assign_to_self`: `$a[0] = $a`
+        // `compile_expr_with_potential_assign_to_self`: `$a[0] = $a`
         // evaluates the right `$a` (a copy) before the write separates the
         // array, so the element is a copy rather than the array itself.
         let v = if matches!(target.kind, ExprKind::Dim(..)) && Self::assigns_to_self(target, value)
@@ -2368,14 +2368,14 @@ impl<'e> Compiler<'e> {
         } else {
             self.compile_expr(value)?
         };
-        // zend_compile_assign (ZEND_AST_VAR) resets CG(zend_lineno) to the
+        // compile_assign (AST_VAR) resets CG(lineno) to the
         // target's line before emitting ASSIGN, so a multi-line value (e.g. a
         // closure) does not leak its end line into the following ops.
         self.line = target.line;
         Ok(self.emit_assign(t, v, d, discard))
     }
 
-    /// `zend_is_assign_to_self`: the write target's base variable and the
+    /// `is_assign_to_self`: the write target's base variable and the
     /// assigned expression are the same plain variable.
     fn assigns_to_self(mut target: &Expr, value: &Expr) -> bool {
         let ExprKind::Var(src) = &value.kind else {
@@ -2432,7 +2432,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// `zend_propagate_list_refs`: a nested list containing a by-ref element
+    /// `propagate_list_refs`: a nested list containing a by-ref element
     /// makes the element that holds it a by-ref fetch too, so the reference
     /// reaches inside the nested array.
     pub(crate) fn list_has_refs(items: &[Option<ArrayItem>]) -> bool {
@@ -2442,7 +2442,7 @@ impl<'e> Compiler<'e> {
         })
     }
 
-    /// `[$a, 'k' => $b, [$c]] = $src` (`zend_compile_list_assign`).
+    /// `[$a, 'k' => $b, [$c]] = $src` (`compile_list_assign`).
     pub(crate) fn compile_list_assign(
         &mut self,
         items: &[Option<ArrayItem>],
@@ -2458,7 +2458,7 @@ impl<'e> Compiler<'e> {
             .is_some_and(|i| i.key.is_some());
         let mut has_elems = false;
         let mut idx = 0i64;
-        // zend_error reports at CG(zend_lineno), which compiling the previous
+        // error reports at CG(lineno), which compiling the previous
         // element's key/value left behind
         let mut elem_line = None;
         for it in items {
@@ -2498,10 +2498,10 @@ impl<'e> Compiler<'e> {
             elem_line = Some(it.value.line);
             self.verify_list_assign_target(&it.value, style, line)?;
             let elem = self.new_tmp();
-            // `zend_compile_list_assign`: `elem_ast->attr` selects the by-ref
-            // fetch — `ZEND_FETCH_DIM_W` when the container is a CV and
-            // `ZEND_FETCH_LIST_W` otherwise — and is followed by `MAKE_REF`.
-            // `zend_propagate_list_refs` has already set that flag on an
+            // `compile_list_assign`: `elem_ast->attr` selects the by-ref
+            // fetch — `FETCH_DIM_W` when the container is a CV and
+            // `FETCH_LIST_W` otherwise — and is followed by `MAKE_REF`.
+            // `propagate_list_refs` has already set that flag on an
             // element whose nested list holds a by-ref leaf.
             let nested_ref =
                 matches!(&it.value.kind, ExprKind::Array(_, inner) if Self::list_has_refs(inner));
@@ -2520,7 +2520,7 @@ impl<'e> Compiler<'e> {
             match &it.value.kind {
                 ExprKind::Array(inner_style, inner) => {
                     // the recursive call uses each inner element's own attr,
-                    // which `zend_propagate_list_refs` already filled in
+                    // which `propagate_list_refs` already filled in
                     self.compile_list_assign(inner, elem, it.value.line, *inner_style)?;
                     self.emit(Opcode::Free, elem, Operand::Unused, Operand::Unused);
                 }
@@ -2550,7 +2550,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// `zend_verify_list_assign_target`: a nested list target must repeat the
+    /// `verify_list_assign_target`: a nested list target must repeat the
     /// enclosing syntax, and every other element must be writable.
     fn verify_list_assign_target(
         &self,
@@ -2571,7 +2571,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// `zend_can_write_to_variable`: unwrap dim/prop chains and accept a
+    /// `can_write_to_variable`: unwrap dim/prop chains and accept a
     /// variable or call base, unless the chain short-circuits.
     fn can_write_to_variable(e: &Expr) -> bool {
         if Self::contains_nullsafe(e) {
@@ -2581,7 +2581,7 @@ impl<'e> Compiler<'e> {
         while let ExprKind::Dim(b, _) | ExprKind::Prop(b, _) = &a.kind {
             a = b;
         }
-        // `zend_is_call` also counts `|>`, whose result is a function value
+        // `is_call` also counts `|>`, whose result is a function value
         Self::is_variable(a) || Self::is_call(a) || matches!(a.kind, ExprKind::Pipe(..))
     }
 
@@ -2589,7 +2589,7 @@ impl<'e> Compiler<'e> {
         if let ExprKind::Array(..) = &target.kind {
             return err("Cannot assign reference to non referenceable value", line);
         }
-        // `zend_compile_assign_ref`: `$var =& $GLOBALS`
+        // `compile_assign_ref`: `$var =& $GLOBALS`
         if Self::is_globals_var(source) {
             return err("Cannot acquire reference to $GLOBALS", line);
         }
@@ -2602,7 +2602,7 @@ impl<'e> Compiler<'e> {
         if Self::contains_nullsafe(source) {
             return err("Cannot take reference of a nullsafe chain", line);
         }
-        // `zend_compile_assign_ref`: a specially compiled builtin result is a TMP
+        // `compile_assign_ref`: a specially compiled builtin result is a TMP
         if self.call_is_special(source, false) {
             return err(
                 "Cannot use result of built-in function in write context",
@@ -2985,7 +2985,7 @@ impl<'e> Compiler<'e> {
             .find(|f| f.name.as_bytes().eq_ignore_ascii_case(primary.as_bytes()))
     }
 
-    /// `zend_compile_args`: a variable passed to a by-value parameter is
+    /// `compile_args`: a variable passed to a by-value parameter is
     /// compiled in read context, so an empty `[]` in it is fatal.
     fn check_arg_read_context(&self, args: &[Arg], proto: &Func) -> CResult<()> {
         for (i, a) in args.iter().enumerate() {
@@ -3043,7 +3043,7 @@ impl<'e> Compiler<'e> {
                             return Ok(self.lit(Zval::Long(bytes.len() as i64)));
                         }
                         let value = self.compile_expr(&arg.value)?;
-                        // Keep the operand's line, as Zend does: an
+                        // Keep the operand's line, as PHP does: an
                         // undefined CV in a multiline call warns there.
                         let result = self.new_tmp();
                         self.emit_ext(opcode, value, Operand::Unused, result, extra);
@@ -3121,7 +3121,7 @@ impl<'e> Compiler<'e> {
         })
     }
 
-    /// Calls Zend compiles to dedicated opcodes / with compile-time checks.
+    /// Calls PHP compiles to dedicated opcodes / with compile-time checks.
     fn try_compile_special_call(
         &mut self,
         lc: &[u8],
@@ -3155,20 +3155,20 @@ impl<'e> Compiler<'e> {
             }
             b"call_user_func" | b"call_user_func_array" if !args.is_empty() => {
                 // the special compile needs the callee in CG(function_table)
-                // (zend_compile.c:5215): disable_functions removed it
+                // (compile.c:5215): disable_functions removed it
                 if !self.env.function_exists(lc) {
                     return Ok(None);
                 }
                 let spread = lc == b"call_user_func_array";
-                // zend_try_compile_special_func declines unpack/named args
+                // try_compile_special_func declines unpack/named args
                 if args.iter().any(|a| a.unpack || a.name.is_some()) {
                     return Ok(None);
                 }
-                // zend_compile_func_cuf(a) fails on the argument count alone
+                // compile_func_cuf(a) fails on the argument count alone
                 if spread && args.len() != 2 {
                     return Ok(None);
                 }
-                // zend_try_compile_ct_bound_init_user_func: the literal name
+                // try_compile_ct_bound_init_user_func: the literal name
                 // of an already declared function becomes INIT_FCALL; any
                 // other callable is resolved at runtime by INIT_USER_CALL, in
                 // the caller's frame rather than an internal cuf call
@@ -3203,7 +3203,7 @@ impl<'e> Compiler<'e> {
                     let arr = self.compile_expr(&args[1].value)?;
                     self.emit(Opcode::SendArray, arr, Operand::Unused, Operand::Unused);
                 } else {
-                    // ZEND_SEND_USER (zend_compile_func_cuf): every argument is
+                    // SEND_USER (compile_func_cuf): every argument is
                     // a plain expression, and a by-ref parameter warns and is
                     // wrapped instead of raising SEND_VAL_EX's Error
                     for (i, a) in args[1..].iter().enumerate() {
@@ -3234,7 +3234,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_compile_func_sprintf`: a constant `%s`/`%d`/`%%`-only format with
+    /// `compile_func_sprintf`: a constant `%s`/`%d`/`%%`-only format with
     /// one argument per placeholder becomes a rope, so the string conversions
     /// happen in the caller's frame and no sprintf frame shows up in a trace.
     fn try_compile_sprintf(&mut self, args: &[Arg], line: u32) -> CResult<Option<Operand>> {
@@ -3249,7 +3249,7 @@ impl<'e> Compiler<'e> {
             return Ok(Some(e));
         }
         // the format is checked against the real function: an alias may name
-        // another function entirely (zend_compile_call resolves the name)
+        // another function entirely (compile_call resolves the name)
         if self
             .use_fn
             .get(b"sprintf".as_slice())
@@ -3315,7 +3315,7 @@ impl<'e> Compiler<'e> {
         Ok(Some(r))
     }
 
-    /// `zend_compile_func_sprintf`'s rope pattern: a short constant format
+    /// `compile_func_sprintf`'s rope pattern: a short constant format
     /// using only %s/%d/%% with one value per placeholder.
     fn rope_format(fmt: &[u8], nvals: usize) -> bool {
         if fmt.len() >= 256 {
@@ -3369,7 +3369,7 @@ impl<'e> Compiler<'e> {
         Ok(r)
     }
 
-    /// SEND_* ops for an argument list (`zend_compile_args`).
+    /// SEND_* ops for an argument list (`compile_args`).
     pub(crate) fn compile_args(&mut self, args: &[Arg]) -> CResult<()> {
         let mut uses_named = false;
         let mut uses_unpack = false;
@@ -3411,7 +3411,7 @@ impl<'e> Compiler<'e> {
                 let val = self.compile_expr(v)?;
                 self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
             } else if Self::is_variable(v) && !Self::contains_nullsafe(v) {
-                // zend_compile.c:3852: $this is FETCH_THIS + SEND_VAR_EX, not a
+                // compile.c:3852: $this is FETCH_THIS + SEND_VAR_EX, not a
                 // FUNC_ARG write target ("Cannot re-assign $this"). SEND_VAR_EX
                 // wraps the IS_VAR in a reference for a by-ref parameter, with
                 // no Notice, which is what WP_Upgrader::init() relies on.
@@ -3492,8 +3492,8 @@ impl<'e> Compiler<'e> {
             } else {
                 let val = self.compile_expr(v)?;
                 if Self::is_tmp_var(v) || Self::list_assign_makes_var(v) {
-                    // ZEND_SEND_VAR_NO_REF: the Notice is a runtime decision
-                    // (zend_compile.c:3866). A by-ref list assignment compiles
+                    // SEND_VAR_NO_REF: the Notice is a runtime decision
+                    // (compile.c:3866). A by-ref list assignment compiles
                     // to a MAKE_REF, an IS_VAR operand; a plain one stays IS_TMP.
                     self.emit_ext(Opcode::SendVarEx, val, name_op, Operand::Unused, argno);
                 } else {
@@ -3510,13 +3510,13 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// Does Zend compile this call to a TMP/CONST operand rather than the
-    /// IS_VAR of a DO_FCALL? `zend_try_compile_special_func` and the frameless
+    /// Does PHP compile this call to a TMP/CONST operand rather than the
+    /// IS_VAR of a DO_FCALL? `try_compile_special_func` and the frameless
     /// icall handlers both leave a TMP, so a by-ref parameter raises the
-    /// Error instead of SEND_VAR_NO_REF's Notice (zend_compile.c:3889, 5224).
+    /// Error instead of SEND_VAR_NO_REF's Notice (compile.c:3889, 5224).
     ///
-    /// `in_r` is Zend's compile type: `chr`/`ord` are only special in BP_VAR_R
-    /// (zend_compile.c:5025); a write/FUNC_ARG context keeps the IS_VAR call.
+    /// `in_r` is PHP's compile type: `chr`/`ord` are only special in BP_VAR_R
+    /// (compile.c:5025); a write/FUNC_ARG context keeps the IS_VAR call.
     fn call_is_special(&self, e: &Expr, in_r: bool) -> bool {
         let ExprKind::Call(callee, Some(args)) = &e.kind else {
             return false;
@@ -3560,7 +3560,7 @@ impl<'e> Compiler<'e> {
             b"func_num_args" | b"func_get_args" => n == 0 && self.cur_kind() != FnKind::Main,
             b"array_key_exists" => n == 2,
             b"sprintf" => matches!(a0, Some(ExprKind::Str(f)) if Self::rope_format(f, n - 1)),
-            // frameless icalls (ZEND_FRAMELESS_FUNCTION registrations)
+            // frameless icalls (FRAMELESS_FUNCTION registrations)
             b"dechex" | b"is_numeric" => n == 1,
             b"min" | b"max" | b"str_contains" | b"str_starts_with" | b"preg_match"
             | b"property_exists" => n == 2,
@@ -3608,7 +3608,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_compile_parent_property_hook_call`: `parent::$prop::get()/set()`
+    /// `compile_parent_property_hook_call`: `parent::$prop::get()/set()`
     /// is only valid for the property/hook currently being compiled.
     fn check_parent_hook_call(
         &mut self,
@@ -3655,7 +3655,7 @@ impl<'e> Compiler<'e> {
     }
 
     /// `parent::$prop::get()` / `parent::$prop::set()` inside a property hook
-    /// (`zend_compile_parent_property_hook_call`): (property name, hook kind).
+    /// (`compile_parent_property_hook_call`): (property name, hook kind).
     fn parent_hook_call(class: &Expr, name: &MemberName) -> Option<(ZStr, u32)> {
         let ExprKind::StaticProp(parent, prop) = &class.kind else {
             return None;
@@ -3696,7 +3696,7 @@ impl<'e> Compiler<'e> {
         line: u32,
     ) -> CResult<Operand> {
         let (c, ext) = match Self::parent_hook_call(class, name) {
-            // `zend_compile_parent_property_hook_call` checks run before the call
+            // `compile_parent_property_hook_call` checks run before the call
             Some((prop, kind)) => {
                 self.check_parent_hook_call(&prop, kind, args, line)?;
                 (self.lit_str(&prop), kind | PARENT_HOOK)
@@ -3718,7 +3718,7 @@ impl<'e> Compiler<'e> {
 
     fn compile_new(&mut self, class: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
         // `new int` is an ordinary "Class \"int\" not found", not a reserved-name
-        // compile error (`zend_compile_new` does not assert the class name).
+        // compile error (`compile_new` does not assert the class name).
         let (c, ext) = self.compile_class_ref(class)?;
         self.compile_new_with_class(c, ext, args, line)
     }
@@ -3730,7 +3730,7 @@ impl<'e> Compiler<'e> {
         args: Option<&[Arg]>,
         line: u32,
     ) -> CResult<Operand> {
-        // `zend_compile_call_common`: `new Foo(...)`
+        // `compile_call_common`: `new Foo(...)`
         let Some(args) = args else {
             return err("Cannot create Closure for new expression", line);
         };
@@ -3778,7 +3778,7 @@ impl<'e> Compiler<'e> {
         let v = match value {
             None => Operand::Unused,
             Some(v) => {
-                // `zend_compile_yield`: `zend_assert_not_short_circuited`
+                // `compile_yield`: `assert_not_short_circuited`
                 if by_ref && Self::is_variable(v) && Self::contains_nullsafe(v) {
                     return err("Cannot take reference of a nullsafe chain", v.line);
                 }

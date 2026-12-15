@@ -1,9 +1,9 @@
-//! Cycle collector (`zend_gc.c`): synchronous Bacon-Rajan trial deletion
+//! Cycle collector (`gc.c`): synchronous Bacon-Rajan trial deletion
 //! over objects, arrays and references, driven by a buffer of possible
 //! roots. Objects become possible roots when a handle to them is dropped
 //! without freeing them (refcount decremented to non-zero); references are
 //! tracked from creation. Counting, destructor handling (run destructors,
-//! keep their objects for a second pass) and free order follow Zend, which
+//! keep their objects for a second pass) and free order follow PHP, which
 //! makes `gc_collect_cycles()` results and handle reuse match.
 
 #![forbid(unsafe_code)]
@@ -35,7 +35,7 @@ pub struct GcStats {
     pub free_ns: u64,
 }
 
-/// `zend_hrtime()`: a monotonic nanosecond clock.
+/// `hrtime()`: a monotonic nanosecond clock.
 fn hrtime() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
@@ -66,7 +66,7 @@ thread_local! {
     static STATS: RefCell<GcStats> = RefCell::new(GcStats::default());
     /// `GC_G(activated_at)`: `gc_reset()`'s timestamp
     static ACTIVATED_AT: Cell<u64> = const { Cell::new(0) };
-    /// arrays that are compile-time literals (Zend's immutable arrays)
+    /// arrays that are compile-time literals (PHP's immutable arrays)
     static IMMUTABLE: RefCell<FastHashSet<usize>> = RefCell::new(Default::default());
 }
 
@@ -83,7 +83,7 @@ fn get_flag(bit: u8) -> bool {
     GC_FLAGS.with(|f| f.get() & bit != 0)
 }
 
-/// A buffer entry. Zend keeps the bare `zend_refcounted*`, and the owner
+/// A buffer entry. PHP keeps the bare `refcounted*`, and the owner
 /// removes its slot when it is freed (`GC_REMOVE_FROM_BUFFER`). Weak handles
 /// express that non-owning lifetime without recovering an Rc from an address.
 /// `None` is an unused slot (`GC_UNUSED`): removal leaves a hole, it does not
@@ -169,7 +169,7 @@ fn defer_overflow(item: Overflow) {
     crate::object::request_safepoint();
 }
 
-/// `zend_vm_stack_free_args` frees argument zvals with `zval_ptr_dtor_nogc`,
+/// `vm_stack_free_args` frees argument zvals with `zval_ptr_dtor_nogc`,
 /// which does not call `gc_check_possible_root`; releasing them in Rust must
 /// not register a possible root the reference never had.
 #[inline]
@@ -334,7 +334,7 @@ pub fn take_pending() -> bool {
     })
 }
 
-/// A root-buffer overflow is waiting for the next safepoint. Zend collects
+/// A root-buffer overflow is waiting for the next safepoint. PHP collects
 /// synchronously inside the `gc_possible_root` call instead, so whatever the
 /// interrupted destruction does afterwards happens after the collection.
 pub fn is_pending() -> bool {
@@ -418,7 +418,7 @@ pub fn status() -> (i64, i64, usize, usize) {
     (runs, collected, THRESHOLD.with(|t| t.get()), roots)
 }
 
-/// `zend_gc_get_status`'s four `zend_hrtime_t` fields, in seconds.
+/// `gc_get_status`'s four `hrtime_t` fields, in seconds.
 pub fn times() -> (f64, f64, f64, f64) {
     let (collector, dtor, free) = STATS.with(|s| {
         let s = s.borrow();
@@ -697,7 +697,7 @@ fn children(graph: &Graph, k: Key, out: &mut Vec<Key>) -> bool {
                 if o.flags.get() & oflags::FREE_CALLED != 0 {
                     return false;
                 }
-                // zend_lazy_object_get_gc: a lazy object's collectable values
+                // lazy_object_get_gc: a lazy object's collectable values
                 // are its initializer (or an initialized proxy's instance),
                 // plus a properties table when it was materialized
                 if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0 {
@@ -784,7 +784,7 @@ fn extra_children(graph: &Graph, o: &ZObject, out: &mut Vec<Key>, visible: bool)
 }
 
 /// The order `free_obj` releases an object's values: the dynamic properties
-/// table first, then the declared slots (`zend_object_std_dtor`).
+/// table first, then the declared slots (`object_std_dtor`).
 fn destroy_children(graph: &Graph, k: Key, out: &mut Vec<Key>) {
     {
         if let Some(StrongNode::Obj(o)) = graph.upgrade(k) {
@@ -1124,7 +1124,7 @@ impl Collector {
     }
 
     /// Returns the number of garbage objects and arrays (references are
-    /// not counted, like Zend).
+    /// not counted, like PHP).
     fn collect_white(&mut self, root: Key, garbage: &mut Vec<Key>, work: &mut Traversal) -> usize {
         let stack = &mut work.stack;
         let mut count = 0;
@@ -1312,7 +1312,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_gc_collect_cycles`.
+    /// `gc_collect_cycles`.
     pub fn gc_collect_cycles(&mut self) -> i64 {
         self.gc_collect_cycles_inner(false)
     }
@@ -1445,7 +1445,7 @@ impl Vm<'_> {
         }
         set_flag(GC_FLAG_COLLECTING, true);
         STATS.with(|s| s.borrow_mut().runs += 1);
-        // Zend's GC uses its own allocator arena, not request memory: these
+        // PHP's GC uses its own allocator arena, not request memory: these
         // Rust maps must not count against memory_limit or trip a second OOM.
         let _gc_pause = crate::mem::pause();
         let mut c = Collector {
@@ -1524,7 +1524,7 @@ impl Vm<'_> {
         // and the next refcount drop is often the value array, not the key.
         // Arrays are not roots, so keep the key buffered or the cycle is
         // invisible to the next collection (gh10043-005). Consuming `roots`
-        // here also matches Zend: their handles are gone before the
+        // here also matches PHP: their handles are gone before the
         // destructors run, so a destructor sees itself at refcount 1.
         let mut weak_alive: Vec<ZObj> = Vec::new();
         for rc in roots {

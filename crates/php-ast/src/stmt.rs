@@ -38,13 +38,13 @@ pub struct Attribute {
     pub args: Vec<Arg>,
     /// `#[Foo(...)]`: the first-class-callable argument list.
     pub fcc: bool,
-    /// source line of the attribute's name (`zend_attribute.lineno`)
+    /// source line of the attribute's name (`attribute.lineno`)
     pub line: u32,
     /// the `Name(...)` declaration, without the group's `#[`/`]`
     pub span: Span,
 }
 
-/// A `zend_modifier_list_to_flags` / `zend_add_class_modifier` error. Zend
+/// A `modifier_list_to_flags` / `add_class_modifier` error. PHP
 /// throws these as `CompileError` while the member is parsed; the parser has
 /// no way to report that, so it is recorded for the compiler to raise.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -117,9 +117,9 @@ pub struct PropertyHook {
     pub name: Bytes,
     pub params: Option<Vec<Param>>,
     pub body: HookBody,
-    /// first line of the hook (`zend_ast_decl.start_lineno`)
+    /// first line of the hook (`ast_decl.start_lineno`)
     pub line: u32,
-    /// line of the closing brace or semicolon (`zend_ast_decl.end_lineno`)
+    /// line of the closing brace or semicolon (`ast_decl.end_lineno`)
     pub end_line: u32,
     /// the hook's name token
     pub name_span: Span,
@@ -154,7 +154,7 @@ pub struct UseItem {
 pub struct ConstItem {
     pub name: Bytes,
     pub value: Expr,
-    /// `#[...]` on a top-level `const` statement (Zend attaches one list to
+    /// `#[...]` on a top-level `const` statement (PHP attaches one list to
     /// the whole declaration)
     pub attrs: Vec<Attribute>,
     /// the constant name token
@@ -173,7 +173,7 @@ pub struct SwitchCase {
     /// `None` is `default`.
     pub cond: Option<Expr>,
     pub body: Vec<Stmt>,
-    /// the case label ended with `;` (`ZEND_ALT_CASE_SYNTAX`): deprecated
+    /// the case label ended with `;` (`ALT_CASE_SYNTAX`): deprecated
     pub semicolon: bool,
     /// line of the `case`/`default` keyword
     pub line: u32,
@@ -247,7 +247,7 @@ pub struct ClassDecl {
     pub kw_line: u32,
     /// last line of the declaration (its closing `}`)
     pub end_line: u32,
-    /// `zend_add_class_modifier` / `zend_add_anonymous_class_modifier` error
+    /// `add_class_modifier` / `add_anonymous_class_modifier` error
     pub mod_err: Option<ModifierError>,
     /// line `mod_err` is reported on
     pub mod_err_line: u32,
@@ -262,7 +262,7 @@ pub struct PropDecl {
     pub doc: Option<Bytes>,
     pub default: Option<Expr>,
     pub hooks: Option<Vec<PropertyHook>>,
-    /// line of the `$name` (`zend_compile_prop_decl` diagnostics)
+    /// line of the `$name` (`compile_prop_decl` diagnostics)
     pub line: u32,
     /// the `$name` token
     pub name_span: Span,
@@ -377,7 +377,7 @@ pub enum StmtKind {
     Foreach {
         subject: Expr,
         key: Option<Expr>,
-        /// `foreach ($a as &$k => ...)`: a compile error (zend_compile.c:6118)
+        /// `foreach ($a as &$k => ...)`: a compile error (compile.c:6118)
         key_by_ref: bool,
         value: Expr,
         by_ref: bool,

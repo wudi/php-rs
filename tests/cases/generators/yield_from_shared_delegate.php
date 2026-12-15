@@ -1,7 +1,7 @@
 <?php
 // Two generators delegating to the same generator: once it returns, the
 // delegating generator becomes the current element and keeps showing the
-// delegate's last value (`zend_generator_update_current` copies it), while the
+// delegate's last value (`generator_update_current` copies it), while the
 // `yield from` result receives the delegate's return value.
 function gen($a = 0)
 {

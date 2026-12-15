@@ -10,7 +10,7 @@
 //!
 //! Do not edit by hand.
 
-/// `T_*` name -> value (`zend_language_parser.h` of the reference build).
+/// `T_*` name -> value from the reference parser header.
 static IDS: &[(&str, i64)] = &[
     ("T_ABSTRACT", 322),
     ("T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG", 409),

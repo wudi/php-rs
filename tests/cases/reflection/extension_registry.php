@@ -1,23 +1,25 @@
 <?php
 // Every reported PHP module has one identity and version across introspection.
-echo implode(',', get_loaded_extensions()), "\n";
-echo implode(',', get_loaded_extensions(true)), "\n";
+require __DIR__ . '/module_label.inc';
+echo implode(',', array_map('moduleLabel', get_loaded_extensions())), "\n";
+echo implode(',', array_map('moduleLabel', get_loaded_extensions(true))), "\n";
 foreach (get_loaded_extensions() as $name) {
     $upper = strtoupper($name);
     $extension = new ReflectionExtension($upper);
     var_dump(
-        $name,
+        moduleLabel($name),
         extension_loaded($name),
         extension_loaded($upper),
-        $extension->getName(),
+        moduleLabel($extension->getName()),
+        $extension->getName() === $name,
         phpversion($upper),
         $extension->getVersion()
     );
 }
 
-// Only get_extension_funcs accepts "zend" as an alias for Core.
+// Only get_extension_funcs accepts the legacy alias for Core.
 var_dump(get_extension_funcs('zend') === get_extension_funcs('Core'));
-foreach (['', 'zend', 'opcache', 'unknown-extension', "json\0tail", "json\0"] as $name) {
+foreach (['', 'zend', 'opcache-missing', 'unknown-extension', "json\0tail", "json\0"] as $name) {
     var_dump(extension_loaded($name), phpversion($name));
     if ($name !== 'zend') {
         var_dump(get_extension_funcs($name));

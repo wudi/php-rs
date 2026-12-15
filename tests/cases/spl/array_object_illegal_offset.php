@@ -1,5 +1,5 @@
 <?php
-// zend_illegal_container_offset through spl_array (ext/spl/spl_array.c)
+// illegal_container_offset through spl_array (ext/spl/spl_array.c)
 $ao = new ArrayObject([1, 2, 3]);
 foreach (['read', 'write', 'ref', 'isset', 'unset'] as $op) {
     try {

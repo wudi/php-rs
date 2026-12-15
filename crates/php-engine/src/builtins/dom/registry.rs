@@ -176,7 +176,7 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         return Some(None);
     }
     // `dom_write_property` verifies the declared type of every property
-    // handler before calling it (`zend_verify_property_type`)
+    // handler before calling it (`verify_property_type`)
     if let Some(info) = o.ce().props.get(name)
         && let Some(ty) = &info.ty
     {

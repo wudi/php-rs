@@ -1,7 +1,7 @@
 <?php
 // A failed include() raises its warning before the included frame exists, so
 // debug_backtrace inside the error handler still sees the caller sitting on
-// the include op: Zend repeats that frame as an `include()` pseudo frame.
+// the include op: PHP repeats that frame as an `include()` pseudo frame.
 function handler($no, $str, $file, $line) {
     foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $i => $frame) {
         echo $i, ": ", $frame['function'] ?? '(none)', "\n";

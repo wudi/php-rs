@@ -1,5 +1,5 @@
 <?php
-// iterator_to_array() stores keys through zend_symtable_update: a float key
+// iterator_to_array() stores keys through symtable_update: a float key
 // loses precision (deprecation) and a null key becomes "" (deprecation)
 // before the array key is rejected.
 function gen()

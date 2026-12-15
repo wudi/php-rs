@@ -3,7 +3,7 @@
 use php_ast::{Stmt, StmtKind, UseKind};
 use php_lexer::TokenKind as K;
 
-use crate::{Cst, ParseNode, zend_y};
+use crate::{Cst, ParseNode, rules};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenRole {
@@ -66,7 +66,7 @@ pub(crate) fn formatting_syntax(
     program: &[Stmt],
 ) -> FormattingSyntax {
     use TokenRole::*;
-    use zend_y::*;
+    use rules::*;
 
     let mut syntax = FormattingSyntax::default();
     let mut pending = vec![(tree.root(), None, false)];
@@ -299,7 +299,7 @@ enum HeaderBlock {
 }
 
 fn terminal<'a>(tree: &Cst<'_>, source: &'a [u8], node: &ParseNode) -> Option<&'a [u8]> {
-    let zend_y::Node::Term { token } = node else {
+    let rules::Node::Term { token } = node else {
         return None;
     };
     Some(tree.token(*token).text(source))
@@ -318,7 +318,7 @@ fn collect_control_gaps(
     nodes: &[ParseNode],
     syntax: &mut FormattingSyntax,
 ) {
-    use zend_y::*;
+    use rules::*;
     if !matches!(
         rule,
         R_STATEMENT | R_IF_STMT_WITHOUT_ELSE | R_ALT_IF_STMT_WITHOUT_ELSE
@@ -467,7 +467,7 @@ fn collect_boolean_breaks(
 }
 
 fn is_infix_expression(tree: &Cst<'_>, source: &[u8], nodes: &[ParseNode]) -> bool {
-    use zend_y::Node;
+    use rules::Node;
     matches!(
         nodes,
         [
@@ -484,7 +484,7 @@ fn collect_inheritance_gaps(
     nodes: &[ParseNode],
     syntax: &mut FormattingSyntax,
 ) -> bool {
-    use zend_y::*;
+    use rules::*;
     let Some([keyword, names]) = nodes.iter().find_map(|child| {
         let Node::Nonterm { ridx, .. } = child else {
             return None;
@@ -549,7 +549,7 @@ fn collect_list_gaps(
     nodes: &[ParseNode],
     syntax: &mut FormattingSyntax,
 ) -> bool {
-    use zend_y::*;
+    use rules::*;
 
     let delimiter =
         |node: &ParseNode, spelling: &[u8]| terminal(tree, source, node) == Some(spelling);

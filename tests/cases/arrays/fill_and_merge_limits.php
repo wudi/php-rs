@@ -1,7 +1,7 @@
 <?php
 // array_fill: a count of 0 returns an empty array whatever $start is, and a
 // table past HT_MAX_SIZE aborts before allocating (array.c:2809-2850,
-// zend_hash.c:123)
+// hash.c:123)
 var_dump(array_fill(0, 0, true));
 var_dump(array_fill(0.0, 0.0, 'x'));
 var_dump(array_fill(-5, 3, 'x'));

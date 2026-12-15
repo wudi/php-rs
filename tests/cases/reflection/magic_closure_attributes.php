@@ -1,5 +1,5 @@
 <?php
-// zend_get_call_trampoline_func copies __call/__callStatic's attributes and
+// get_call_trampoline_func copies __call/__callStatic's attributes and
 // deprecated flag onto the closure a magic callable creates
 class Clazz {
     #[\Deprecated]

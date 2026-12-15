@@ -1,7 +1,7 @@
 //! ext/pdo (`ext/pdo/pdo_dbh.c`, `pdo_stmt.c`) plus the `PdoDriver` boundary.
 //!
 //! The driver interface mirrors `pdo_dbh_methods`/`pdo_stmt_methods`: a driver
-//! owns the connection and prepared statements, this module owns the Zend
+//! owns the connection and prepared statements, this module owns the PHP
 //! surface (ZPP-shaped argument handling, fetch modes, error modes). Drivers
 //! are `Rc<dyn PdoDriver>` stored in the PDO object's native state; the sqlite
 //! one lives in `pdo_sqlite.rs` over the same `libsqlite3-sys` bindings as
@@ -115,7 +115,7 @@ fn sqlstate_desc(code: &[u8]) -> Option<&'static str> {
 // ---- driver boundary ---------------------------------------------------------
 
 /// A bound parameter (`struct pdo_bound_param_data`). `value` keeps the
-/// reference for `bindParam`, as Zend does with `ZVAL_COPY`.
+/// reference for `bindParam`, as PHP does with `ZVAL_COPY`.
 #[derive(Clone)]
 pub struct BoundParam {
     pub paramno: i64,
@@ -150,7 +150,7 @@ pub trait PdoDriver: crate::object::NativeData {
     /// being destroyed rolls back an open transaction. There is no VM here to
     /// report a failed rollback to, and php ignores it too.
     fn rollback_on_close(&self) {}
-    /// `pdo_dbh_free_storage` also closes the driver's connection. Zend frees
+    /// `pdo_dbh_free_storage` also closes the driver's connection. PHP frees
     /// the dbh even when a PDOStatement object is still alive from a cycle;
     /// without this, a worker thread leaks one server connection per request.
     /// Required rather than defaulted: a new driver that forgets it would
@@ -356,7 +356,7 @@ impl Db {
 impl Drop for Db {
     fn drop(&mut self) {
         // A PDOStatement can keep `Rc<Db>` alive in a reference cycle that the
-        // collector has not run yet. Zend's `pdo_dbh_free_storage` closes the
+        // collector has not run yet. PHP's `pdo_dbh_free_storage` closes the
         // connection when the dbh is freed, not when the driver object is.
         if let Some(d) = self.driver.borrow().as_ref() {
             d.close_connection();
@@ -424,7 +424,7 @@ pub struct Stmt {
     /// `pdo_parse_params`. Present means the query uses the `?` style.
     pub bound_param_map: RefCell<Option<BoundParameterMap>>,
     /// `pdo_parse_params` failed and already reported: `execute` returns false
-    /// without raising the error a second time, as Zend's early return does
+    /// without raising the error a second time, as PHP's early return does
     pub parse_failed: Cell<bool>,
     /// the `driver_options` array `prepare()` was given (pgsql reads its
     /// cursor/prefetch/emulation options from it)
@@ -521,7 +521,7 @@ pub struct StmtObj {
 
 /// State of a `PDORow` (`pdo_row_t`): the statement whose current row it
 /// shows. The row object holds no values; `row_prop_read` calls `fetch_value`
-/// on the statement, as Zend does.
+/// on the statement, as PHP does.
 pub struct RowObj {
     pub stmt: Option<ZObj>,
 }
@@ -771,7 +771,7 @@ fn sweep_expired_idle() {
     }
 }
 
-/// `php_request_shutdown`: Zend frees the dbh (and its connection) even when
+/// `php_request_shutdown`: PHP frees the dbh (and its connection) even when
 /// userland still references the PDO object from a static property or a cycle.
 pub fn close_request_connections() {
     let dbs = REQUEST_DBS.with(|d| std::mem::take(&mut *d.borrow_mut()));
@@ -1505,7 +1505,7 @@ fn long_param(vm: &mut Vm, v: &Zval, argno: usize) -> Option<i64> {
         Zval::Str(s) => match crate::vm::ops::is_numeric_str(&s, false) {
             Some(_) => Some(crate::vm::ops::to_long(&Zval::Str(s))),
             None => {
-                // `pdo_get_long_param` uses `zend_type_error`, not the
+                // `pdo_get_long_param` uses `type_error`, not the
                 // argument-prefixed helper
                 let _ = argno;
                 vm.type_error(format!(
@@ -1651,7 +1651,7 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 );
                 return false;
             };
-            // `zend_argument_type_error(value_arg_num, ...)`: the message
+            // `argument_type_error(value_arg_num, ...)`: the message
             // carries the argument prefix
             let type_err = |vm: &mut Vm, msg: &str| {
                 vm.arg_type_error(argno, msg);
@@ -3282,7 +3282,7 @@ fn fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         Some(b"stdClass".to_vec())
     };
-    // `ZEND_NUM_ARGS()` reports how many arguments the caller supplied.
+    // `NUM_ARGS()` reports how many arguments the caller supplied.
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let ctor_args: Option<Zval> = if nargs > 1 && !arg(args, 1).is_null() {
         Some(arg(args, 1))
@@ -4162,7 +4162,7 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 // ---- iteration ---------------------------------------------------------------
 
-/// `zend_create_internal_iterator_zval` for a PDOStatement.
+/// `create_internal_iterator_zval` for a PDOStatement.
 fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((o, _st)) = this_stmt(vm) else {
         return Zval::Null;
@@ -4512,7 +4512,7 @@ pub fn ctor_refusal(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
     true
 }
 
-/// `zend_objects_not_comparable`: PDO, PDOStatement and PDORow all install it.
+/// `objects_not_comparable`: PDO, PDOStatement and PDORow all install it.
 pub fn not_comparable(o: &ZObj) -> bool {
     let lc = o.ce().lcname.as_bytes();
     [b"pdo".as_slice(), b"pdostatement", b"pdorow"]

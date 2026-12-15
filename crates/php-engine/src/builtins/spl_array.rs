@@ -166,7 +166,7 @@ fn obj_table(obj: &ZObj) -> ZArray {
 /// moved the table entries around rather than the slots.
 ///
 /// shortcut: `prop_order` is a snapshot, so a later unset+re-add keeps the
-/// old position where Zend would move the key to the end; upgrade if a test
+/// old position where PHP would move the key to the end; upgrade if a test
 /// needs it.
 fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
     let mut dyn_props = ZArray::new();
@@ -209,7 +209,7 @@ fn store_copy(o: &ZObj) -> ZArray {
     }
 }
 
-/// `zend_proptable_to_symtable`: numeric-string keys become int keys.
+/// `proptable_to_symtable`: numeric-string keys become int keys.
 pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
     match store(o) {
         Store::Arr(_, a) => (*a).clone(),
@@ -286,7 +286,7 @@ fn obj_unset(obj: &ZObj, key: &Key) {
 }
 
 /// `spl_array_get_hash_table_ptr`: an object backing store initializes when
-/// lazy, and a proxy's real instance replaces it (`zend_lazy_object_init`).
+/// lazy, and a proxy's real instance replaces it (`lazy_object_init`).
 /// Returns the object whose properties are the table, or None when the
 /// initializer threw (the caller then sees the empty sentinel array).
 fn resolve_store_back(vm: &mut Vm, obj: &ZObj) -> Option<ZObj> {
@@ -331,7 +331,7 @@ pub(crate) fn store_push(o: &ZObj, v: Zval) {
             drop(a.native_push(v));
         }
         Store::Obj(obj) => {
-            // shortcut: next index recomputed from the int keys (Zend keeps a
+            // shortcut: next index recomputed from the int keys (PHP keeps a
             // counter that survives deletions); upgrade if a test needs it.
             let next = obj_table(&obj)
                 .iter()
@@ -383,7 +383,7 @@ pub(crate) fn it_rewind(o: &ZObj) {
 }
 
 /// `spl_array_read_dimension_ex(BP_VAR_W)`: the store slot an `ASSIGN_REF`
-/// writes into (Zend returns `ZVAL_INDIRECT`). None = the generic ArrayAccess
+/// writes into (PHP returns `ZVAL_INDIRECT`). None = the generic ArrayAccess
 /// path applies (overridden offsetGet, a missing `[]` offset, sorting).
 pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super::classes::DimSlot> {
     let d = d?;
@@ -475,7 +475,7 @@ fn it_current_ref_inner(mut vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)
 
 /// `spl_array_it_move_forward`.
 pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
-    // zend_hash_move_forward_ex stops at nNumUsed, so a later append can put
+    // hash_move_forward_ex stops at nNumUsed, so a later append can put
     // the cursor back in range (bug77903)
     let n = iter_len_vm(vm, o);
     with_data(o, |d| d.pos = (d.pos + 1).min(n));
@@ -519,7 +519,7 @@ fn array_as_props(o: &ZObj) -> bool {
     with_data(o, |d| d.flags & SPL_ARRAY_ARRAY_AS_PROPS != 0).unwrap_or(false)
 }
 
-/// `ARRAY_AS_PROPS` set and `zend_std_has_property(..., ZEND_PROPERTY_EXISTS)`
+/// `ARRAY_AS_PROPS` set and `std_has_property(..., PROPERTY_EXISTS)`
 /// false. A property the current scope cannot see counts as absent (the
 /// handler then falls back to the dimension instead of raising a visibility
 /// error).
@@ -611,7 +611,7 @@ pub(crate) fn unset_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 /// `spl_array_has_property` with `ARRAY_AS_PROPS`. `exists` is
-/// `ZEND_PROPERTY_EXISTS` (true for `property_exists`, which reports a key
+/// `PROPERTY_EXISTS` (true for `property_exists`, which reports a key
 /// holding NULL as present).
 pub(crate) fn has_property(
     vm: &mut Vm,
@@ -649,7 +649,7 @@ pub(crate) fn has_property(
 
 /// `spl_array_read_dimension_ex` under BP_VAR_IS for a class that overrides
 /// neither accessor: the store answers, so `offsetExists`/`offsetGet` are not
-/// called (Zend passes `check_inherited` and finds no override to run).
+/// called (PHP passes `check_inherited` and finds no override to run).
 pub(crate) fn read_dim_is(vm: &mut Vm, o: &ZObj, d: &Zval) -> Option<Zval> {
     if !is_spl_array(o) || overrides(o, b"offsetget") || overrides(o, b"offsetexists") {
         return None;
@@ -751,7 +751,7 @@ fn zval_to_key(v: &Zval) -> Key {
     }
 }
 
-/// `zend_illegal_container_offset`'s `type` argument.
+/// `illegal_container_offset`'s `type` argument.
 #[derive(Clone, Copy)]
 pub(crate) enum OffsetCtx {
     Read,
@@ -795,7 +795,7 @@ pub(crate) fn read_dim_w(
         return None;
     }
     let Some(d) = d else {
-        // read_dimension returns uninitialized for a NULL offset, which Zend
+        // read_dimension returns uninitialized for a NULL offset, which PHP
         // reports like any other temporary result
         indirect_modification_notice(vm, o);
         return Some(Zval::Undef);
@@ -852,7 +852,7 @@ pub(crate) fn read_dim_w(
     }
 }
 
-/// `get_hash_key` + `zend_illegal_container_offset`: None means the offset type
+/// `get_hash_key` + `illegal_container_offset`: None means the offset type
 /// is illegal and the TypeError has been thrown.
 fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
     let v = v.deref();
@@ -866,7 +866,7 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
         }
         Zval::Bool(b) => Key::Int(*b as i64),
         // get_hash_key: IS_RESOURCE warns, IS_DOUBLE loses precision with a
-        // deprecation (zend_dval_to_lval_safe)
+        // deprecation (dval_to_lval_safe)
         Zval::Double(d) => Key::Int(vm.dval_to_lval_safe(*d)),
         Zval::Resource(r) => {
             vm.warn(format!(
@@ -954,7 +954,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
     let empty = ArrayHandle::new(ZArray::new());
     let (storage, back) = match array.deref() {
         Zval::Arr(a) => {
-            // array.deref() is this operation's temporary owner. Zend reuses
+            // array.deref() is this operation's temporary owner. PHP reuses
             // only an otherwise unique argument table; shared input is duped.
             let storage = if ArrayHandle::strong_count(&a) == 2 {
                 a
@@ -1031,12 +1031,12 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     // the args vec is nparams wide after default filling, so "given" must come
-    // from ZEND_NUM_ARGS, not has_arg (spl_array.c:1006, 1016, 1022)
+    // from NUM_ARGS(), not has_arg (spl_array.c:1006, 1016, 1022)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs == 0 {
         return Zval::Null; /* nothing to do */
     }
-    // zend_parse_parameters("|AlC") validates every argument before the body
+    // parse_parameters("|AlC") validates every argument before the body
     let flags = match arg(args, 1) {
         Zval::Long(i) => i,
         _ => 0,

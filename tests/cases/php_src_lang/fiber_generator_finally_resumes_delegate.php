@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/fibers/gh9916-011.phpt
+// php-src engine test: fibers/gh9916-011.phpt
 $gen = (function() {
     $x = new stdClass;
     print "Before yield\n";

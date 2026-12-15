@@ -203,7 +203,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
         return Zval::Bool(false);
     };
     // exec's $output: present non-array -> replaced with a fresh array
-    // (zend_try_array_init); present array -> appended to.
+    // (try_array_init); present array -> appended to.
     if let Some(Zval::Ref(r)) = args.get(1).as_deref()
         && !matches!(&*r.borrow(), Zval::Arr(_))
     {
@@ -712,7 +712,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let mut block = Vec::new();
         for (k, v) in env.iter() {
             // Numeric and empty keys supply a complete NAME=value entry.
-            // Convert first, as Zend omits values that stringify to empty.
+            // Convert first, as PHP omits values that stringify to empty.
             let Some(val) = vm.to_zstr(&v.deref()) else {
                 return Zval::Bool(false);
             };

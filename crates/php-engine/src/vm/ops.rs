@@ -1,4 +1,4 @@
-//! Operators and conversions (`zend_operators.c`).
+//! Operators and conversions (`operators.c`).
 
 #![forbid(unsafe_code)]
 
@@ -39,7 +39,7 @@ fn is_ws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-/// Parse the longest decimal float prefix (`zend_strtod`): returns the
+/// Parse the longest decimal float prefix (`strtod`): returns the
 /// value and the number of bytes consumed (0 if no number).
 pub fn strtod_prefix(b: &[u8]) -> (f64, usize) {
     let mut i = 0;
@@ -189,7 +189,7 @@ pub fn fits_long(d: f64) -> bool {
     d.is_nan() || (-9223372036854775808.0..9223372036854775808.0).contains(&d)
 }
 
-/// `zend_dval_to_lval_slow`: modular conversion.
+/// `dval_to_lval_slow`: modular conversion.
 pub fn dval_to_lval_mod(d: f64) -> i64 {
     let two64 = 18446744073709551616.0f64;
     let mut dmod = d % two64;
@@ -199,7 +199,7 @@ pub fn dval_to_lval_mod(d: f64) -> i64 {
     dmod as u64 as i64
 }
 
-/// Silent `zend_dval_to_lval_silent`.
+/// Silent `dval_to_lval_silent`.
 pub fn dval_to_lval_silent(d: f64) -> i64 {
     if !d.is_finite() {
         0
@@ -269,7 +269,7 @@ fn skip_ws(s: &[u8]) -> &[u8] {
     &s[i..]
 }
 
-/// `zend_is_true` without diagnostics.
+/// `is_true` without diagnostics.
 pub fn truthy(v: &Zval) -> bool {
     match v {
         Zval::Undef | Zval::Null | Zval::Indirect(_) => false,
@@ -279,7 +279,7 @@ pub fn truthy(v: &Zval) -> bool {
         Zval::Str(s) => !(s.is_empty() || s.as_bytes() == b"0"),
         Zval::Arr(a) => !a.is_empty(),
         Zval::Obj(o) => {
-            // zend_object_is_true -> cast_object(_IS_BOOL); the hook is pure
+            // object_is_true -> cast_object(_IS_BOOL); the hook is pure
             // (no vm access needed)
             crate::builtins::classes::object_bool_cast(o)
         }
@@ -288,7 +288,7 @@ pub fn truthy(v: &Zval) -> bool {
     }
 }
 
-/// `zend_is_identical`.
+/// `is_identical`.
 pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
     match (a, b) {
         (Zval::Ref(r), _) => {
@@ -308,7 +308,7 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
             if ArrayHandle::ptr_eq(x, y) {
                 return true;
             }
-            // zend_hash_compare checks GC_IS_RECURSIVE before the element
+            // hash_compare checks GC_IS_RECURSIVE before the element
             // count, so a cycle is an error even when the lengths differ
             let id = ArrayHandle::as_ptr(x) as usize;
             if COMPARING.with(|c| c.borrow().contains(&id)) {
@@ -322,7 +322,7 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
             if x.len() != y.len() {
                 return false;
             }
-            // same order, same keys, identical values; like zend_hash_compare,
+            // same order, same keys, identical values; like hash_compare,
             // a cycle back into an array under comparison is an error
             COMPARING.with(|c| c.borrow_mut().push(id));
             let r = x.iter().zip(y.iter()).all(|((ka, va), (kb, vb))| {
@@ -414,7 +414,7 @@ impl StringBitwise {
     }
 }
 
-/// `zend_binary_strcmp` normalized to -1/0/1.
+/// `binary_strcmp` normalized to -1/0/1.
 pub fn strcmp_norm(a: &[u8], b: &[u8]) -> i32 {
     match a.cmp(b) {
         std::cmp::Ordering::Less => -1,
@@ -434,7 +434,7 @@ fn threeway(a: f64, b: f64) -> i32 {
     }
 }
 
-/// `zendi_smart_strcmp`.
+/// `smart_strcmp`.
 pub fn smart_strcmp(s1: &[u8], s2: &[u8]) -> i32 {
     if let (Some(n1), Some(n2)) = (is_numeric_str(s1, false), is_numeric_str(s2, false)) {
         let d1 = match n1.num {
@@ -515,7 +515,7 @@ fn increment_suffix(bytes: &mut [u8]) {
     }
 }
 
-/// `zend_string_increment` (perl-style "a" -> "b", "Az" -> "Ba").
+/// `string_increment` (perl-style "a" -> "b", "Az" -> "Ba").
 pub fn str_increment(s: &[u8]) -> ByteBuffer {
     let prefix = increment_prefix(s);
     let mut bytes = ByteBuffer::with_capacity(prefix.len() + s.len());
@@ -551,7 +551,7 @@ pub(crate) fn pure_truthy(v: &Zval) -> Option<bool> {
 }
 
 impl Vm<'_> {
-    /// `zend_is_true` (8.5 warns when NAN is coerced).
+    /// `is_true` (8.5 warns when NAN is coerced).
     pub fn is_true(&mut self, v: &Zval) -> bool {
         if let Zval::Double(d) = v
             && d.is_nan()
@@ -561,7 +561,7 @@ impl Vm<'_> {
         truthy(v)
     }
 
-    /// `zend_dval_to_lval` with the 8.5 out-of-range warning.
+    /// `dval_to_lval` with the 8.5 out-of-range warning.
     pub fn dval_to_lval(&mut self, d: f64) -> i64 {
         if !d.is_finite() {
             self.warn(format!(
@@ -580,7 +580,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_dval_to_lval_safe`: also deprecates fractional parts.
+    /// `dval_to_lval_safe`: also deprecates fractional parts.
     pub fn dval_to_lval_safe(&mut self, d: f64) -> i64 {
         let l = self.dval_to_lval(d);
         if (l as f64) != d && fits_long(d) {
@@ -776,7 +776,7 @@ impl Vm<'_> {
         self.type_error(format!("Unsupported operand types: {ta} {op} {tb}"));
     }
 
-    /// `zendi_try_convert_scalar_to_number`: None = TypeError raised.
+    /// `try_convert_scalar_to_number`: None = TypeError raised.
     fn coerce_number(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<Num> {
         match v {
             Zval::Long(l) => Some(Num::Long(*l)),
@@ -818,9 +818,9 @@ impl Vm<'_> {
         }
     }
 
-    /// `zendi_try_get_long`: string operands of `%`, `<<`, `>>`, `&`, `|`
+    /// `try_get_long`: string operands of `%`, `<<`, `>>`, `&`, `|`
     /// and `^` saturate silently and then report the precision loss as a
-    /// float-*string* deprecation (zend_operators.c).
+    /// float-*string* deprecation (operators.c).
     fn coerce_int_operand(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<i64> {
         match v {
             Zval::Long(l) => Some(*l),
@@ -910,7 +910,7 @@ impl Vm<'_> {
                 }
                 match code {
                     Opcode::Add => {
-                        // array union (zend_binary_op_add)
+                        // array union (binary_op_add)
                         if let (Arr(x), Arr(y)) = (a.deref(), b.deref()) {
                             let mut r = (*x).clone();
                             for (k, v) in y.iter() {
@@ -1009,7 +1009,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `%` on ints (zend_mod_operator after `zendi_try_get_long`).
+    /// `%` on ints (mod_operator after `try_get_long`).
     fn arith_mod(&mut self, a: &Zval, b: &Zval) -> Zval {
         let Some(x) = self.coerce_int_operand(a, "%", a, b) else {
             return Zval::Undef;
@@ -1169,10 +1169,10 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_compare`.
+    /// `compare`.
     #[inline]
     pub fn compare(&mut self, a: &Zval, b: &Zval) -> i32 {
-        // ZEND_COMPARE_OBJECTS only initializes when both sides can be objects;
+        // COMPARE_OBJECTS only initializes when both sides can be objects;
         // skip all cloning on the dominant non-object path.
         if !matches!(a, Zval::Obj(_) | Zval::Ref(_)) || !matches!(b, Zval::Obj(_) | Zval::Ref(_)) {
             return self.compare_inner(a, b);
@@ -1182,7 +1182,7 @@ impl Vm<'_> {
         self.compare_inner(&a, &b)
     }
 
-    /// `ZEND_COMPARE_OBJECTS` only initializes when both sides are objects
+    /// `COMPARE_OBJECTS` only initializes when both sides are objects
     /// (the property tables are what gets compared); an object/scalar compare
     /// casts the object instead.
     fn deferred_lazy_value(&mut self, v: &Zval, other: &Zval) -> Zval {
@@ -1263,14 +1263,14 @@ impl Vm<'_> {
                 if let Some(r) = crate::builtins::classes::object_compare(self, a, b) {
                     return r;
                 }
-                // zend_std_compare_objects -> zend_std_get_properties_ex: both
+                // std_compare_objects -> std_get_properties_ex: both
                 // lazy objects initialize before the tables are compared
                 let la = self.deferred_lazy_value(a, b);
                 let lb = self.deferred_lazy_value(b, a);
                 return self.compare_objects(la.as_obj().unwrap(), lb.as_obj().unwrap());
             }
             if let Bool(_) = other {
-                // zend_compare: cast_object(_IS_BOOL) first; on failure object
+                // compare: cast_object(_IS_BOOL) first; on failure object
                 // compares as true
                 if let Some(v) = crate::builtins::classes::object_cast_number(
                     self,
@@ -1294,7 +1294,7 @@ impl Vm<'_> {
                 return r;
             }
             // object vs scalar: cast object to the other's type (no lazy
-            // initialization: zend_std_compare_objects is not reached)
+            // initialization: std_compare_objects is not reached)
             let casted = match &other {
                 Str(_) => {
                     if object.ce().magic.tostring.is_some() {
@@ -1355,7 +1355,7 @@ impl Vm<'_> {
                 return 1;
             }
             // an array keeps its type through the conversion, and the retry
-            // orders it after every scalar (zend_operators.c:2442); recursing
+            // orders it after every scalar (operators.c:2442); recursing
             // here would compare the same pair again
             if matches!(a, Arr(_)) {
                 return 1;
@@ -1426,7 +1426,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_compare_arrays` (`zend_hash_compare`, unordered).
+    /// `compare_arrays` (`hash_compare`, unordered).
     pub fn compare_arrays(&mut self, x: &ArrayHandle, y: &ArrayHandle) -> i32 {
         if ArrayHandle::ptr_eq(x, y) {
             return 0;
@@ -1480,7 +1480,7 @@ impl Vm<'_> {
             self.plain_error("Nesting level too deep - recursive dependency?");
             return 1;
         }
-        // Dynamic properties make `zend_std_compare_objects` compare the
+        // Dynamic properties make `std_compare_objects` compare the
         // property hashtables. That stack check reports "during comparison";
         // the object-handler wording is only for the declared-property walk.
         let via_properties_table = a.dyn_props.borrow().is_some() || b.dyn_props.borrow().is_some();
@@ -1584,7 +1584,7 @@ impl Vm<'_> {
             }
             Zval::Str(s) => {
                 // `increment_string` warns for every non-numeric string,
-                // alphanumeric or not (zend_operators.c:2624)
+                // alphanumeric or not (operators.c:2624)
                 let deprecation =
                     "Increment on non-numeric string is deprecated, use str_increment() instead";
                 if s.is_empty() {
@@ -1622,7 +1622,7 @@ impl Vm<'_> {
                 {
                     return Zval::Long(l + 1);
                 }
-                // BcMath\Number: increment_function tries do_operation(ZEND_ADD, 1)
+                // BcMath\Number: increment_function tries do_operation(ADD, 1)
                 let one = Zval::Long(1);
                 if let Some(v) =
                     crate::builtins::classes::object_do_operation(self, Opcode::Add, v, &one)
@@ -1692,7 +1692,7 @@ impl Vm<'_> {
                 {
                     return Zval::Long(l - 1);
                 }
-                // BcMath\Number: decrement_function tries do_operation(ZEND_SUB, 1)
+                // BcMath\Number: decrement_function tries do_operation(SUB, 1)
                 let one = Zval::Long(1);
                 if let Some(v) =
                     crate::builtins::classes::object_do_operation(self, Opcode::Sub, v, &one)
@@ -1716,11 +1716,11 @@ impl Vm<'_> {
         match v {
             Zval::Arr(_) => v.clone(),
             Zval::Undef | Zval::Null => Zval::new_arr(),
-            // `(array)`: zend_get_properties_no_lazy_init, so a lazy object
+            // `(array)`: get_properties_no_lazy_init, so a lazy object
             // contributes its current (uninitialized) property table. A class
             // with hooked properties reads its handler table — the backing
             // slots — without running the get hooks.
-            // `zend_cast_zval_to_array`: a Closure is not unwrapped into its
+            // `cast_zval_to_array`: a Closure is not unwrapped into its
             // property table, it becomes element 0 like any other value
             Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure" => {
                 Zval::arr(ZArray::from_list(vec![v.clone()]))
@@ -1895,7 +1895,7 @@ fn compare_long_to_string(l: i64, s: &[u8]) -> i32 {
     }
 }
 
-/// `_zendi_convert_scalar_to_number_silent`.
+/// `_convert_scalar_to_number_silent`.
 fn convert_scalar_to_number_silent(v: &Zval) -> Zval {
     match v {
         Zval::Undef | Zval::Null | Zval::Bool(false) => Zval::Long(0),
@@ -1916,7 +1916,7 @@ fn convert_scalar_to_number_silent(v: &Zval) -> Zval {
     }
 }
 
-/// Type name used in "Unsupported operand types" (`zend_zval_type_name`).
+/// Type name used in "Unsupported operand types" (`zval_type_name`).
 pub fn binop_type_name(v: &Zval) -> String {
     match v {
         Zval::Obj(o) => o.class_name().c_str(),
@@ -1935,7 +1935,7 @@ impl Zval {
     }
 }
 
-/// Convert a Zval into an array key (`zend_fetch_dimension_address_inner`
+/// Convert a Zval into an array key (`fetch_dimension_address_inner`
 /// key handling, without diagnostics). None for illegal offset types.
 pub fn zval_to_key_silent(v: &Zval) -> Option<Key> {
     match v {

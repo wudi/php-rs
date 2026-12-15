@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/generators/yield_from_multi_tree_exception.phpt
+// php-src engine test: generators/yield_from_multi_tree_exception.phpt
 
 function from($levels) {
     foreach (range(0, 2 << $levels) as $v) {

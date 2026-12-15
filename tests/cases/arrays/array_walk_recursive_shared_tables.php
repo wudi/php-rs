@@ -1,5 +1,5 @@
 <?php
-// Zend guards the reference chain, not the array table pointer: sibling
+// PHP guards the reference chain, not the array table pointer: sibling
 // elements may share one table after copy-on-write and must not look like
 // recursion (array.c:1567). WordPress's WP_Query cache-key args hit this.
 $shared = ['a' => 1, 'b' => 2];

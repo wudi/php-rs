@@ -1,6 +1,6 @@
 <?php
 // Every get_iterator() call takes an object-store handle for its C-level
-// wrapper (zend_iterator_init), even though no PHP object is created, so the
+// wrapper (iterator_init), even though no PHP object is created, so the
 // handles that follow are numbered around them. The wrapper is released after
 // the wrapped object when a level is popped.
 function p(string $label): void

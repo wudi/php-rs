@@ -82,7 +82,7 @@ pub(super) fn check_file(
                 })
             {
                 extensions.insert(php_string(if extension == "zend-opcache" {
-                    "zend opcache"
+                    "opcache"
                 } else {
                     extension
                 }));

@@ -1,4 +1,4 @@
-//! AST → source text (`zend_ast_export`), used for `assert()` messages and
+//! AST → source text (`ast_export`), used for `assert()` messages and
 //! reflection default values.
 
 use php_ast::{
@@ -146,7 +146,7 @@ fn export_arg(s: &mut Vec<u8>, a: &Arg, ind: usize) {
     ex(s, &a.value, 0, ind);
 }
 
-/// `zend_ast_export_attributes`: `newlines` prints one attribute per line
+/// `ast_export_attributes`: `newlines` prints one attribute per line
 /// (class and member declarations), otherwise they share a line.
 fn attrs(s: &mut Vec<u8>, list: &[Attribute], ind: usize, newlines: bool) {
     for a in list {
@@ -167,9 +167,9 @@ fn attrs(s: &mut Vec<u8>, list: &[Attribute], ind: usize, newlines: bool) {
     }
 }
 
-/// `ZEND_MODIFIER_TARGET_METHOD` order: visibility, static, abstract, final.
+/// `MODIFIER_TARGET_METHOD` order: visibility, static, abstract, final.
 fn method_modifiers(s: &mut Vec<u8>, m: &Modifiers) {
-    // a member with no visibility modifier carries ZEND_ACC_PUBLIC
+    // a member with no visibility modifier carries ACC_PUBLIC
     if m.public || !m.protected && !m.private {
         push(s, "public ");
     } else if m.protected {
@@ -188,7 +188,7 @@ fn method_modifiers(s: &mut Vec<u8>, m: &Modifiers) {
     }
 }
 
-/// `zend_ast_export_visibility` for properties and class constants.
+/// `ast_export_visibility` for properties and class constants.
 fn visibility(s: &mut Vec<u8>, m: &Modifiers, setters: bool) {
     if m.public || !m.protected && !m.private {
         push(s, "public ");
@@ -208,8 +208,8 @@ fn visibility(s: &mut Vec<u8>, m: &Modifiers, setters: bool) {
     }
 }
 
-/// `zend_ast_export_hook_list`: a hook prints a visibility only when it is
-/// not plain public (`zend_ast_export_visibility` for `ZEND_AST_PROPERTY_HOOK`
+/// `ast_export_hook_list`: a hook prints a visibility only when it is
+/// not plain public (`ast_export_visibility` for `AST_PROPERTY_HOOK`
 /// has no default), then `final`, then the name.
 fn hook_list(s: &mut Vec<u8>, hooks: &[PropertyHook], ind: usize) {
     push(s, " {\n");
@@ -623,7 +623,7 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
         }
         StmtKind::Class(c) => {
             // the exporter ends a class node with a newline of its own, so the
-            // statement wrapper's newline leaves a blank line (as Zend does)
+            // statement wrapper's newline leaves a blank line (as PHP does)
             class_decl(s, c, ind, false);
             s.push(b'\n');
             false
@@ -777,7 +777,7 @@ fn stmt(s: &mut Vec<u8>, st: &Stmt, ind: usize) {
     s.push(b'\n');
 }
 
-/// `ZEND_AST_FUNC_DECL`: attributes on their own lines, then the signature and
+/// `AST_FUNC_DECL`: attributes on their own lines, then the signature and
 /// a body ending in a newline of its own.
 fn func_decl(s: &mut Vec<u8>, f: &FuncDecl, ind: usize) {
     attrs(s, &f.attrs, ind, true);
@@ -800,7 +800,7 @@ fn func_decl(s: &mut Vec<u8>, f: &FuncDecl, ind: usize) {
     s.push(b'\n');
 }
 
-/// `ZEND_AST_METHOD`: like a function, with the modifiers before `function`.
+/// `AST_METHOD`: like a function, with the modifiers before `function`.
 fn method_decl(s: &mut Vec<u8>, m: &Method, ind: usize) {
     attrs(s, &m.attrs, ind, true);
     method_modifiers(s, &m.modifiers);
@@ -828,7 +828,7 @@ fn method_decl(s: &mut Vec<u8>, m: &Method, ind: usize) {
     }
 }
 
-/// `ZEND_AST_CONST_DECL`.
+/// `AST_CONST_DECL`.
 fn const_list(s: &mut Vec<u8>, items_: &[ConstItem], ind: usize) {
     if let Some(first) = items_.first() {
         attrs(s, &first.attrs, ind, true);
@@ -844,7 +844,7 @@ fn const_list(s: &mut Vec<u8>, items_: &[ConstItem], ind: usize) {
     }
 }
 
-/// `zend_ast_export_class_no_header`.
+/// `ast_export_class_no_header`.
 fn class_decl(s: &mut Vec<u8>, c: &ClassDecl, ind: usize, anon: bool) {
     if !anon {
         attrs(s, &c.attrs, ind, true);
@@ -875,7 +875,7 @@ fn class_decl(s: &mut Vec<u8>, c: &ClassDecl, ind: usize, anon: bool) {
         push(s, ": ");
         export_type(s, t);
     }
-    // `zend_ast_export_class_no_header`: an interface's parent list is
+    // `ast_export_class_no_header`: an interface's parent list is
     // child[1] and prints after "extends", the same word child[0] uses. A
     // class or enum prints child[1] after "implements".
     if c.kind == ClassKind::Interface {
@@ -911,7 +911,7 @@ fn class_decl(s: &mut Vec<u8>, c: &ClassDecl, ind: usize, anon: bool) {
     s.push(b'}');
 }
 
-/// `zend_ast_export_stmt` around each member: indent, the member, then `;`
+/// `ast_export_stmt` around each member: indent, the member, then `;`
 /// where the member is not a declaration, and a newline.
 fn class_member(s: &mut Vec<u8>, m: &Member, ind: usize) {
     indent(s, ind);
@@ -1106,7 +1106,7 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             s.push(b']');
         }
         ExprKind::Const(n) => {
-            // Zend's declaration printer reads the folded RECV_INIT zval, so
+            // PHP's declaration printer reads the folded RECV_INIT zval, so
             // the case-insensitive constants print canonically lowercase
             let t = &n.text;
             let strip = t.strip_prefix(b"\\").unwrap_or(t);
@@ -1196,7 +1196,7 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         ExprKind::ClassConst(c, n) => {
             class_ref(s, c, ind);
             push(s, "::");
-            // `zend_ast_export_class_const_name`: a string that is a valid
+            // `ast_export_class_const_name`: a string that is a valid
             // variable name (and not "class") prints bare, so `C::{'foo'}`
             // comes back as `C::foo`. Anything else stays in braces.
             match n {
@@ -1347,7 +1347,7 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
             push(s, " instanceof ");
             class_ref(s, c, ind);
         }
-        // `zend_ast_export` prints every clone as the `\clone()` function.
+        // `ast_export` prints every clone as the `\clone()` function.
         ExprKind::Clone(a) => {
             push(s, "\\clone(");
             ex(s, a, 0, ind);
@@ -1497,7 +1497,7 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         }
         ExprKind::Parenthesized(a) => {
             // `'(' expr ')'` keeps the inner node. An arrow function records
-            // that it was parenthesized (`ZEND_PARENTHESIZED_ARROW_FUNC`) and
+            // that it was parenthesized (`PARENTHESIZED_ARROW_FUNC`) and
             // the export reprints those parentheses; every other expression
             // drops them.
             if matches!(a.kind, ExprKind::ArrowFn(_)) {

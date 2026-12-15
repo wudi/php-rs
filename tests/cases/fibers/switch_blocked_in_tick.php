@@ -1,6 +1,6 @@
 <?php
-// A tick function may not switch fibers (ZEND_TICKS calls
-// zend_fiber_switch_block, zend_vm_def.h:8037), so Fiber::suspend() from one
+// A tick function may not switch fibers (TICKS calls
+// fiber_switch_block, vm_def.h:8037), so Fiber::suspend() from one
 // raises FiberError.
 declare(ticks=1);
 

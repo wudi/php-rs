@@ -1,4 +1,4 @@
-//! `HashTable` (`zend_hash.c`): an insertion-ordered map from int/string keys
+//! `HashTable` (`hash.c`): an insertion-ordered map from int/string keys
 //! to zvals, with a packed mode for list-like arrays.
 //!
 //! Buckets live in `data` in insertion order; deleted entries become
@@ -28,7 +28,7 @@ pub enum Key {
 }
 
 impl Key {
-    /// `ZEND_HANDLE_NUMERIC_STR`: canonical decimal integer strings become
+    /// `HANDLE_NUMERIC_STR`: canonical decimal integer strings become
     /// int keys ("123", "-5"; not "0123", "-0", " 1", "1.0").
     pub fn from_bytes(b: &[u8]) -> Key {
         match numeric_key(b) {
@@ -64,7 +64,7 @@ impl From<&str> for Key {
     }
 }
 
-/// `_zend_handle_numeric_str_ex`.
+/// `_handle_numeric_str_ex`.
 #[inline]
 pub fn numeric_key(b: &[u8]) -> Option<i64> {
     match b.first()? {
@@ -315,7 +315,7 @@ struct ArrayBody {
     /// separate so an explicitly stored i64::MIN remains distinguishable.
     next_free: i64,
     next_free_present: bool,
-    /// Zend's add-new property walks can append buckets with the same name.
+    /// PHP's add-new property walks can append buckets with the same name.
     has_duplicate_keys: bool,
     /// `nInternalPointer` (position into `data`).
     ip: u32,
@@ -328,38 +328,38 @@ struct ArrayBody {
     /// Identity of this table. A COW copy keeps it; a table built by a
     /// function (php_splice's output, a fresh assignment) gets a new one. A
     /// foreach cursor re-seeds from `ip` when it changes, standing in for
-    /// `zend_hash_iterator_pos_ex` seeing a different HashTable.
+    /// `hash_iterator_pos_ex` seeing a different HashTable.
     iter_id: u64,
     /// Bumped when a trailing delete shrinks `nNumUsed`. Foreach cursors
     /// that sat one past the old end clamp to `shrink_to`, which is where
-    /// the next insert lands (`zend_hash_iterators_clamp_max`).
+    /// the next insert lands (`hash_iterators_clamp_max`).
     shrink_gen: u32,
     shrink_to: u32,
     /// Bumped by `array_splice`. `splice_map[old_pos]` is the cursor's bucket
-    /// index in the rebuilt table (`php_splice`'s `zend_hash_iterators_update`).
+    /// index in the rebuilt table (`php_splice`'s `hash_iterators_update`).
     splice_gen: u32,
     splice_map: CursorMap,
     /// Allocation this table was duplicated from, if any. A foreach cursor
     /// follows a copy of its table to the same position
-    /// (`zend_array_dup_ht_iterators`); a different table re-seeds from `ip`.
+    /// (`array_dup_ht_iterators`); a different table re-seeds from `ip`.
     copy_src: Option<NonZeroUsize>,
-    /// Rust-only identity of the current logical Zend bucket allocation.
+    /// Rust-only identity of the current logical PHP bucket allocation.
     bucket_storage: Option<Rc<BucketStorage>>,
     /// While this table is being sorted its hash chains are gone
-    /// (`HT_HASH_RESET`), so every key lookup misses (zend_hash.c:3231).
-    /// Bit 0: hash reset. Bits 1–6: log2 of Zend's bucket capacity.
+    /// (`HT_HASH_RESET`), so every key lookup misses (hash.c:3231).
+    /// Bit 0: hash reset. Bits 1–6: log2 of PHP's bucket capacity.
     /// Bit 7: native bucket storage initialized (independent of Vec reserve).
     /// Capacity is tracked independently of Vec's allocator/realloc behavior.
     storage_flags: Cell<u8>,
 }
 
 impl ArrayBody {
-    /// `zend_array_dup`: a reference held only by the table being copied is
+    /// `array_dup`: a reference held only by the table being copied is
     /// unwrapped, unless it points at this table (`$a[] = &$a`). That
     /// self-reference is shared so a later write through it is visible in
     /// every copy (bug #69376).
     fn copy(&self, source: *const ZArray) -> ArrayBody {
-        // zend_array_dup resets an empty copy to uninitialized minimum-size
+        // array_dup resets an empty copy to uninitialized minimum-size
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         let empty = self.n_live == 0;
@@ -420,7 +420,7 @@ fn unshare_ref(v: &Zval) -> Zval {
     dup_bucket_val(std::ptr::null(), v)
 }
 
-/// `zend_array_dup_value`: unwrap a reference only this table holds, but keep
+/// `array_dup_value`: unwrap a reference only this table holds, but keep
 /// one whose value is the table being copied.
 fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
     if let Zval::Ref(r) = v
@@ -436,8 +436,8 @@ fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
 }
 
 /// A value copied out of a bucket for a *new* table: a reference the source
-/// table alone holds is unwrapped, as `zend_array_dup_value` does
-/// (zend_hash.c:2314). The source keeps its reference.
+/// table alone holds is unwrapped, as `array_dup_value` does
+/// (hash.c:2314). The source keeps its reference.
 pub fn unref_copy(v: &Zval) -> Zval {
     unshare_ref(v)
 }
@@ -453,7 +453,7 @@ impl Drop for ArrayBody {
     /// per-level frame overflows the 8 MB main stack around 50k-100k nest
     /// levels (`for (...) $a = [$a];` at shutdown). Unwrap the chain
     /// iteratively instead, in the glue's order: forward within a table, a
-    /// child's whole subtree before the next bucket (`zend_hash_destroy`).
+    /// child's whole subtree before the next bucket (`hash_destroy`).
     fn drop(&mut self) {
         use crate::zval::Zval as Z;
 
@@ -521,7 +521,7 @@ impl Drop for ArrayBody {
     }
 }
 
-/// `zend_hash_iterators_lower_pos` for the single cursor `at`.
+/// `hash_iterators_lower_pos` for the single cursor `at`.
 fn splice_lower(at: usize, start: usize, n_used: usize) -> usize {
     if at >= start && at < n_used {
         at
@@ -530,7 +530,7 @@ fn splice_lower(at: usize, start: usize, n_used: usize) -> usize {
     }
 }
 
-/// Delete one bucket the way `_zend_hash_packed_del_val` does, including the
+/// Delete one bucket the way `_hash_packed_del_val` does, including the
 /// tail clamp of a cursor that sat on the discarded end.
 fn splice_del(undef: &mut [bool], idx: usize, n_used: &mut usize, iter_at: &mut usize) {
     undef[idx] = true;
@@ -800,8 +800,8 @@ impl ArrayBody {
         Some(self.val_slot_mut(position).exclusive_mut())
     }
 
-    /// `zend_hash_sort_internal`: hash chains are unusable until the sort
-    /// finishes and `zend_hash_rehash` runs, so lookups miss meanwhile.
+    /// `hash_sort_internal`: hash chains are unusable until the sort
+    /// finishes and `hash_rehash` runs, so lookups miss meanwhile.
     pub fn set_hash_reset(&self, on: bool) {
         self.storage_flags
             .set((self.storage_flags.get() & !1) | u8::from(on));
@@ -853,7 +853,7 @@ impl ArrayBody {
     }
     /// Keep the table's identity across an in-place rebuild (a sort): the
     /// HashTable stays the same object, only bucket positions move, so a
-    /// foreach cursor relocates instead of restarting (Zend/zend_hash.c:3250).
+    /// foreach cursor relocates instead of restarting (hash.c:3250).
     pub fn inherit_identity(&mut self, old: &ArrayBody, reuse_buffer: bool) {
         if matches!(&self.data, ArrayData::Packed(slots) if slots.capacity() != 0) {
             self.grow_bucket_capacity(old.bucket_capacity());
@@ -945,7 +945,7 @@ impl ArrayBody {
     }
 
     /// Force hash mode: `unserialize()` can never produce a packed array
-    /// (var_unserializer.re calls `zend_hash_real_init_mixed`).
+    /// (var_unserializer.re calls `hash_real_init_mixed`).
     pub fn make_hash(&mut self) {
         self.convert_to_hash();
     }
@@ -1109,7 +1109,7 @@ impl ArrayBody {
         };
         let old_ip = self.ip as usize;
         let had_holes = self.n_live as usize != slots.len();
-        // Conversion replaces Zend's packed allocation with mixed buckets.
+        // Conversion replaces PHP's packed allocation with mixed buckets.
         // Allocate before releasing the source buffer.
         let mut buckets = OwnedVec::with_capacity(slots.capacity().max(self.n_live as usize));
         let mut new_ip = None;
@@ -1138,7 +1138,7 @@ impl ArrayBody {
     }
 
     fn maybe_compact(&mut self) {
-        // zend_hash_do_fresize: only a full table is compacted/resized. A
+        // hash_do_fresize: only a full table is compacted/resized. A
         // compaction reuses the buffer; growth allocates another buffer.
         if self.data.len() >= self.bucket_capacity() {
             let live = self.n_live as usize;
@@ -1150,7 +1150,7 @@ impl ArrayBody {
         }
     }
 
-    /// Remove tombstones (`zend_hash_rehash`), keeping the internal pointer.
+    /// Remove tombstones (`hash_rehash`), keeping the internal pointer.
     pub fn compact(&mut self) {
         if self.n_live as usize == self.data.len() {
             return;
@@ -1350,7 +1350,7 @@ impl ArrayBody {
                 let h = hash_key(&buckets[p].key);
                 ix.remove(h, |&q| q as usize == p);
                 let old = buckets[p].val.remove();
-                // Zend releases a deleted string key even when its bucket remains a
+                // PHP releases a deleted string key even when its bucket remains a
                 // hole. Retaining that owner until compaction changes refcounts/usage.
                 drop(buckets[p].key.replace(Key::Int(0)));
                 old
@@ -1390,7 +1390,7 @@ impl ArrayBody {
             if self.ip as usize > new_len {
                 self.ip = new_len as u32;
             }
-            // `zend_hash_iterators_clamp_max`: a cursor one past the old end
+            // `hash_iterators_clamp_max`: a cursor one past the old end
             // follows nNumUsed down, so the element appended next is visited
             self.shrink_to = new_len as u32;
             self.shrink_gen = self.shrink_gen.wrapping_add(1);
@@ -1653,7 +1653,7 @@ impl ArrayBody {
 
     // ---- misc ---------------------------------------------------------------
 
-    /// `zend_array_is_list`.
+    /// `array_is_list`.
     #[inline]
     pub fn is_list(&self) -> bool {
         match &self.data {
@@ -1933,7 +1933,7 @@ mod bucket_token_tests {
     use super::*;
 
     #[test]
-    fn tokens_follow_zend_buffer_growth_not_vec_reallocation() {
+    fn tokens_follow_bucket_growth_not_vec_reallocation() {
         let mut table = ZArray::new();
         table.set(Key::from("x"), Zval::Long(1));
         let token = table.bucket_token(0);

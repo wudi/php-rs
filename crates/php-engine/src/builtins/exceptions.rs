@@ -1,4 +1,4 @@
-//! Exception / Error / ErrorException (`zend_exceptions.c`).
+//! Exception / Error / ErrorException (`exceptions.c`).
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::args::Arguments as CallArgs;
@@ -11,7 +11,7 @@ fn this(vm: &Vm) -> ZObj {
     vm.this().expect("exception method without $this")
 }
 
-/// `zend_update_property_num_checked` (zend_exceptions.c:271): write the slot
+/// `update_property_num_checked` (exceptions.c:271): write the slot
 /// directly, unless the property carries a hook, in which case the normal
 /// write path runs it (and a throwing hook aborts the constructor).
 fn update_prop_checked(vm: &mut Vm, o: &ZObj, slot: usize, name: &[u8], v: Zval) -> bool {
@@ -26,14 +26,14 @@ fn update_prop_checked(vm: &mut Vm, o: &ZObj, slot: usize, name: &[u8], v: Zval)
         .is_some()
 }
 
-/// `zend_update_exception_properties` (zend_exceptions.c:335): message, code
+/// `update_exception_properties` (exceptions.c:335): message, code
 /// and previous, in that order; a throwing hook stops the chain.
 fn exc_construct_base(vm: &mut Vm, args: &mut CallArgs, previous: Option<Zval>) -> bool {
     let o = this(vm);
     if has_arg(args, 0) && !update_prop_checked(vm, &o, EX_MESSAGE, b"message", arg(args, 0)) {
         return false;
     }
-    // zend_update_exception_properties leaves a subclass's default code
+    // update_exception_properties leaves a subclass's default code
     // intact when the optional argument is omitted or explicitly zero.
     if has_arg(args, 1)
         && !matches!(arg(args, 1), Zval::Long(0))
@@ -72,14 +72,14 @@ fn exc_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn error_exception_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // ErrorException::__construct (zend_exceptions.c:403): the shared
+    // ErrorException::__construct (exceptions.c:403): the shared
     // update first (previous is argument 6), then severity/file/line
     let prev = has_arg(args, 5).then(|| arg(args, 5));
     if !exc_construct_base(vm, args, prev) {
         return Zval::Null;
     }
     let o = this(vm);
-    // zend_parse_parameters default: omitted severity is E_ERROR
+    // parse_parameters default: omitted severity is E_ERROR
     let severity = if has_arg(args, 2) {
         arg(args, 2)
     } else {
@@ -108,7 +108,7 @@ fn get_message(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), EX_MESSAGE)
 }
 fn get_code(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    // `Exception::getCode` is `zend_read_property_ex` scoped to the exception
+    // `Exception::getCode` is `read_property_ex` scoped to the exception
     // base (`i_get_exception_base`), not to the object's own class. A subclass
     // scope misses the protected `code` and reads a dynamic property instead,
     // which is how a rejected unserialize of an array into `code` came back as
@@ -158,7 +158,7 @@ fn get_trace_as_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    // `Exception::__wakeup`'s CHECK_EXC_TYPE (zend_exceptions.c:397): `message`
+    // `Exception::__wakeup`'s CHECK_EXC_TYPE (exceptions.c:397): `message`
     // must be a string and `code` a long or a string. Anything else is unset,
     // so a later read warns instead of returning the bad value (gh25299).
     // The other properties are typed and rejected while unserializing.
@@ -175,7 +175,7 @@ fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 /// Drop a declared exception slot back to uninitialized, the way
-/// `zend_unset_property` does for a bad `__wakeup` value.
+/// `unset_property` does for a bad `__wakeup` value.
 fn unset_ex_prop(o: &crate::object::ZObj, slot: usize) {
     let mut props = o.props.borrow_mut();
     if slot < props.len() {

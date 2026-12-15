@@ -1,5 +1,5 @@
-//! Errors and exceptions (`zend_error`, `php_error_cb`, `zend_exceptions.c`,
-//! `zend_fetch_debug_backtrace`).
+//! Errors and exceptions (`error`, `php_error_cb`, `exceptions.c`,
+//! `fetch_debug_backtrace`).
 
 use crate::array::ArrayHandle;
 use std::rc::Rc;
@@ -30,7 +30,7 @@ pub mod E {
     pub const ALL: i64 = 30719;
     /// `E_DONT_BAIL`: report the error but let the request carry on. php-src
     /// passes it for an ini handler's failure during module startup
-    /// (`zend_register_ini_entries_ex`), which runs before
+    /// (`register_ini_entries_ex`), which runs before
     /// `module_initialized` is true (main.c:1544), so `php_error_cb` does not
     /// bail out and the script still runs. The exit status is still 255.
     pub const DONT_BAIL: i64 = 32768;
@@ -96,7 +96,7 @@ fn clear_trace_args(o: &ZObj) {
     }
 }
 
-/// `zend_exception_set_previous`: append `prev` at the end of `ex`'s chain,
+/// `exception_set_previous`: append `prev` at the end of `ex`'s chain,
 /// unless that would close a cycle (`ex` already reachable from `prev`), in
 /// which case `prev` is dropped. A cycle here is what made a `finally` that
 /// rethrows the in-flight exception render forever (bug70944).
@@ -108,11 +108,11 @@ pub fn set_previous(ex: &ZObj, prev: &ZObj) {
         return;
     }
     let mut cur = ex.clone();
-    // Zend's do-while has no bound; a chain a user built by hand (reflection
+    // PHP's do-while has no bound; a chain a user built by hand (reflection
     // on `previous`) can still be cyclic, so keep a guard.
     for _ in 0..10000 {
         // walk prev's ancestors: finding `cur` there means appending would
-        // close a cycle, and Zend drops the whole added chain
+        // close a cycle, and PHP drops the whole added chain
         let mut ancestor = ex_prop(prev, EX_PREVIOUS);
         for _ in 0..10000 {
             let Zval::Obj(a) = ancestor else { break };
@@ -137,10 +137,10 @@ pub fn set_previous(ex: &ZObj, prev: &ZObj) {
 }
 
 impl Vm<'_> {
-    /// `zend_error`: raise a non-exception diagnostic at the current location.
+    /// `error`: raise a non-exception diagnostic at the current location.
     pub fn error(&mut self, level: i64, msg: impl AsRef<str>) {
         let (file, line) = self.current_location();
-        // get_filename_lineno: zend_get_executed_filename_ex() returning NULL
+        // get_filename_lineno: get_executed_filename_ex() returning NULL
         // reports "Unknown", not the "[no active file]" of the public API
         let file = if file.as_bytes() == b"[no active file]" {
             ZStr::from("Unknown")
@@ -153,7 +153,7 @@ impl Vm<'_> {
     pub fn warn(&mut self, msg: impl AsRef<str>) {
         self.error(E::WARNING, msg)
     }
-    /// `zend_error` with a message that is not valid UTF-8 (a filename or
+    /// `error` with a message that is not valid UTF-8 (a filename or
     /// table name echoed back from the caller).
     pub fn error_bytes(&mut self, level: i64, msg: &[u8]) {
         let (file, line) = self.current_location();
@@ -367,8 +367,8 @@ impl Vm<'_> {
         }
         // fatal_error_backtraces=0 (run-tests' default) omits the trace
         let traces = self.fatal_traces();
-        // `zend_exception_error` reports a ParseError/CompileError through
-        // `zend_error_cb` directly, so it never carries a backtrace
+        // `exception_error` reports a ParseError/CompileError through
+        // `error_cb` directly, so it never carries a backtrace
         let backtrace = if is_fatal && level != E::PARSE && traces {
             Some(self.backtrace_string())
         } else {
@@ -620,10 +620,10 @@ impl Vm<'_> {
         o
     }
 
-    /// `zend_default_exception_new`: file, line and trace at creation.
+    /// `default_exception_new`: file, line and trace at creation.
     pub fn init_exception_object(&mut self, o: &ZObj) {
         let (file, line) = self.current_location();
-        // zend_default_exception_new: `EG(exception_ignore_args) ? IGNORE_ARGS : 0`
+        // default_exception_new: `EG(exception_ignore_args) ? IGNORE_ARGS : 0`
         let ignore_args = self.ini_on(b"zend.exception_ignore_args");
         let trace = self.debug_backtrace(0, false, ignore_args);
         set_ex_prop(o, EX_FILE, Zval::Str(file));
@@ -631,7 +631,7 @@ impl Vm<'_> {
         set_ex_prop(o, EX_TRACE, Zval::arr(trace));
     }
 
-    /// Throw an exception object (`zend_throw_exception_internal`).
+    /// Throw an exception object (`throw_exception_internal`).
     pub fn throw(&mut self, ex: ZObj) {
         if self.unwind_exit_pending() {
             return;
@@ -702,11 +702,11 @@ impl Vm<'_> {
     pub fn value_error(&mut self, msg: impl AsRef<str>) {
         self.throw_error("ValueError", msg)
     }
-    /// `zend_type_error` for a message that is not valid UTF-8.
+    /// `type_error` for a message that is not valid UTF-8.
     pub fn type_error_bytes(&mut self, msg: &[u8]) {
         self.throw_error_bytes("TypeError", msg)
     }
-    /// `zend_value_error` for a message that is not valid UTF-8.
+    /// `value_error` for a message that is not valid UTF-8.
     pub fn value_error_bytes(&mut self, msg: &[u8]) {
         self.throw_error_bytes("ValueError", msg)
     }
@@ -714,7 +714,7 @@ impl Vm<'_> {
         self.throw_error("Error", msg)
     }
 
-    /// `zend_exception_uncaught_error`: turn the pending exception into an
+    /// `exception_uncaught_error`: turn the pending exception into an
     /// `E_ERROR` whose message is `"{prefix}: Uncaught {exception}"`.
     pub fn exception_uncaught_error(&mut self, prefix: &str) {
         let Some(ex) = self.exception.take() else {
@@ -799,7 +799,7 @@ impl Vm<'_> {
 
     // ---- backtraces ------------------------------------------------------------------------
 
-    /// `zend_fetch_debug_backtrace`. `skip` drops that many innermost frames.
+    /// `fetch_debug_backtrace`. `skip` drops that many innermost frames.
     pub fn debug_backtrace(
         &mut self,
         skip: usize,
@@ -814,7 +814,7 @@ impl Vm<'_> {
         out
     }
 
-    /// `zend_fetch_debug_backtrace` over an explicit stack: `stack` replaces
+    /// `fetch_debug_backtrace` over an explicit stack: `stack` replaces
     /// the live frames (ReflectionFiber / ReflectionGenerator).
     pub fn debug_backtrace_from(
         &mut self,
@@ -836,7 +836,7 @@ impl Vm<'_> {
         ignore_args: bool,
     ) -> ZArray {
         let mut out = ZArray::new();
-        // zend_builtin_functions.c:1930: the const-expression override adds a
+        // builtin_functions.c:1930: the const-expression override adds a
         // fake frame for the point the evaluation was triggered from
         if let Some((ofile, oline)) = self.const_expr_loc.clone()
             && !self.const_expr_no_frame
@@ -878,7 +878,7 @@ impl Vm<'_> {
                 continue;
             }
             let call = &self.frames[idx];
-            // `-a`'s persistent shell scope is not a caller: Zend runs the
+            // `-a`'s persistent shell scope is not a caller: PHP runs the
             // shell's eval code with prev_execute_data == NULL
             let mut pi = idx;
             let prev = loop {
@@ -902,7 +902,7 @@ impl Vm<'_> {
             // after the main script returned (shutdown), it is no longer a caller
             let main_done = self.main_finished;
             match prev {
-                // `zend_user_exception_handler` runs the handler from a fresh
+                // `user_exception_handler` runs the handler from a fresh
                 // top-level call frame, so the caller has no file/line
                 _ if call.flags & fflags::EXC_HANDLER != 0 => {}
                 Some(p) if p.is_user() && !(main_done && p.flags & fflags::MAIN != 0) => {
@@ -934,12 +934,12 @@ impl Vm<'_> {
             }
             // A failed include() raises its warning before the included frame
             // exists, so the error handler's caller still sits on the
-            // INCLUDE_OR_EVAL op. Zend repeats the callback frame as an
+            // INCLUDE_OR_EVAL op. PHP repeats the callback frame as an
             // `include()` pseudo frame for it (fake_frame in
-            // zend_fetch_debug_backtrace) -- but only for a
-            // ZEND_CALL_TOP_FUNCTION frame, never for an include/eval frame.
+            // fetch_debug_backtrace) -- but only for a
+            // CALL_TOP_FUNCTION frame, never for an include/eval frame.
             let is_pseudo = call.flags & (fflags::INCLUDE | fflags::EVAL | fflags::MAIN) != 0;
-            // zend_fetch_debug_backtrace fakes the include() frame only when
+            // fetch_debug_backtrace fakes the include() frame only when
             // the caller is the op that is still running. After the main
             // script returned (shutdown), its leftover frame is no caller.
             let fake_kind = if call.flags & fflags::NESTED != 0
@@ -974,7 +974,7 @@ impl Vm<'_> {
                     frame.set(Key::from("args"), Zval::arr(args.clone()));
                 }
             } else {
-                // no caller at all: the eval is the top of the stack and Zend
+                // no caller at all: the eval is the top of the stack and PHP
                 // never names it, only the frames it called
                 let kind = if prev.is_none() {
                     None
@@ -1055,7 +1055,7 @@ impl Vm<'_> {
             if let Some(f) = fake_frame {
                 out.push(f);
             }
-            // zend_fetch_debug_backtrace: the next pseudo include() frame's
+            // fetch_debug_backtrace: the next pseudo include() frame's
             // argument is the file this frame was called from
             include_filename = filename;
             if idx == 0 {
@@ -1067,7 +1067,7 @@ impl Vm<'_> {
     }
 
     /// The include pseudo-function name for a frame whose current op is
-    /// INCLUDE_OR_EVAL (`zend_fetch_debug_backtrace`'s include_kind switch).
+    /// INCLUDE_OR_EVAL (`fetch_debug_backtrace`'s include_kind switch).
     fn include_kind_at(f: &crate::vm::Frame) -> Option<&'static str> {
         let oa = f.oa.as_ref()?;
         let op = oa.ops.get((f.ip as usize).saturating_sub(1))?;
@@ -1079,14 +1079,14 @@ impl Vm<'_> {
             2 => "include_once",
             3 => "require",
             4 => "require_once",
-            // ZEND_EVAL: the pseudo frame is not named
+            // EVAL: the pseudo frame is not named
             _ => return None,
         })
     }
 
     /// Arguments passed to frame `idx` (`debug_backtrace_get_args`).
     /// `frame_args` with `#[\SensitiveParameter]` parameters wrapped in
-    /// SensitiveParameterValue, as `zend_fetch_debug_backtrace` does.
+    /// SensitiveParameterValue, as `fetch_debug_backtrace` does.
     fn frame_args_redacted(&mut self, idx: usize) -> ZArray {
         let mut a = self.frame_args(idx);
         let func = self.frames[idx].func.clone();
@@ -1138,7 +1138,7 @@ impl Vm<'_> {
 
     pub fn frame_args(&self, idx: usize) -> ZArray {
         let mut a = self.frame_args_positional(idx);
-        // Extra named params live outside ZEND_CALL_NUM_ARGS; only a
+        // Extra named params live outside CALL_NUM_ARGS; only a
         // debug trace shows them, and only for a variadic function.
         let f = &self.frames[idx];
         if f.func.is_variadic()
@@ -1151,13 +1151,13 @@ impl Vm<'_> {
         a
     }
 
-    /// The positional arguments only (`ZEND_CALL_NUM_ARGS`), as
+    /// The positional arguments only (`CALL_NUM_ARGS`), as
     /// `func_get_args` and `func_get_arg` see them.
     pub fn frame_args_positional(&self, idx: usize) -> ZArray {
         let f = &self.frames[idx];
         let mut a = ZArray::new();
         if !f.is_user() {
-            // `debug_backtrace_get_args` walks ZEND_CALL_NUM_ARGS — the count
+            // `debug_backtrace_get_args` walks CALL_NUM_ARGS — the count
             // actually passed — not the default-filled args array
             let count = (f.num_args as usize).min(f.args.len());
             for i in 0..count {
@@ -1195,10 +1195,10 @@ impl Vm<'_> {
 
     /// The current backtrace formatted like `Exception::getTraceAsString`.
     pub fn backtrace_string(&mut self) -> String {
-        // zend_error_cb: a fatal's stack uses EG(exception_ignore_args)
+        // error_cb: a fatal's stack uses EG(exception_ignore_args)
         let ignore = self.ini_on(b"zend.exception_ignore_args");
         let mut bt = self.debug_backtrace(0, false, ignore);
-        // zend_handle_delayed_oom throws an unwind exit: the VM discards the
+        // handle_delayed_oom throws an unwind exit: the VM discards the
         // userland frames below the call that reached the interrupt, leaving
         // only that call in the fatal's trace (trace_to_string adds {main})
         if self.oom_unwind {
@@ -1215,14 +1215,14 @@ impl Vm<'_> {
 
     /// Run the installed `set_exception_handler` callback for `ex`, if any.
     /// Returns the exception still to report, or `None` when a handler
-    /// consumed it (`zend_user_exception_handler` + the recursion in
-    /// `zend_call_function`'s tail).
+    /// consumed it (`user_exception_handler` + the recursion in
+    /// `call_function`'s tail).
     fn exception_handler_round(&mut self, mut ex: ZObj, severity: i64) -> Option<ZObj> {
         if severity != E::ERROR {
             return Some(ex);
         }
         loop {
-            // zend_is_unwind_exit: an exit skips the handler entirely
+            // is_unwind_exit: an exit skips the handler entirely
             if ex.flags() & crate::object::oflags::EXIT_EXCEPTION != 0 {
                 return None;
             }
@@ -1245,7 +1245,7 @@ impl Vm<'_> {
                     return None;
                 }
                 None => {
-                    // Zend's restore step: the saved handler comes back only
+                    // PHP's restore step: the saved handler comes back only
                     // when the call left no handler installed
                     if self.exception_handler.is_undef() {
                         self.exception_handler =
@@ -1256,7 +1256,7 @@ impl Vm<'_> {
                 Some(next) if self.exception_handler.is_undef() => {
                     // the handler threw without installing a replacement; the
                     // recursion finds no handler and reports it right away
-                    // (zend_throw_exception_internal's !execute_data branch)
+                    // (throw_exception_internal's !execute_data branch)
                     return Some(next);
                 }
                 // a replacement was installed: it takes the handler's exception
@@ -1265,7 +1265,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_exception_error` / user exception handler.
+    /// `exception_error` / user exception handler.
     pub fn uncaught_exception_with(&mut self, severity: i64) {
         let Some(ex) = self.exception.take() else {
             return;
@@ -1277,7 +1277,7 @@ impl Vm<'_> {
         if self.exiting && self.bailout {
             return;
         }
-        // set_exception_handler: `zend_user_exception_handler` (zend.c:1944),
+        // set_exception_handler: `user_exception_handler`,
         // with the recursion its callee performs. The running handler is
         // pushed and unset for the call, so one a handler installs itself
         // stays current (GH-13446). An exception the handler throws is handed
@@ -1318,7 +1318,7 @@ impl Vm<'_> {
             if !hidden {
                 self.echo_bytes(&s);
             }
-            // zend_error_cb sets EG(exit_status) = 255 for E_PARSE/E_COMPILE_ERROR
+            // error_cb sets EG(exit_status) = 255 for E_PARSE/E_COMPILE_ERROR
             self.exit_status = 255;
             // php_error_cb: a hidden fatal still fails the request
             if hidden && !self.headers_sent && self.response_code <= 200 {
@@ -1326,16 +1326,16 @@ impl Vm<'_> {
             }
             return;
         }
-        // __toString of the exception (user overridable). Zend unwraps a
-        // by-reference return here (`zend_unwrap_reference`), so `&__toString`
-        // reaches the same string path. `zend_exception_error` calls it as a
-        // top-level function (`zend_call_known_instance_method`), so the frame
+        // __toString of the exception (user overridable). PHP unwraps a
+        // by-reference return here (`unwrap_reference`), so `&__toString`
+        // reaches the same string path. `exception_error` calls it as a
+        // top-level function (`call_known_instance_method`), so the frame
         // has no caller: the trace shows "[internal function]" and anything it
         // creates inside the internal Exception::__toString has no active file.
         self.exc_handler_call = true;
-        // zend_get_executed_filename walks to the first user frame; while
+        // get_executed_filename walks to the first user frame; while
         // `__toString` runs as a top-level call that frame is the internal
-        // method itself, so Zend finds none and reports "[no active file]"
+        // method itself, so PHP finds none and reports "[no active file]"
         let saved_main = self.main_finished;
         self.main_finished = true;
         let s = self
@@ -1343,8 +1343,8 @@ impl Vm<'_> {
             .map(|v| v.unref());
         self.main_finished = saved_main;
         self.exc_handler_call = false;
-        // A __toString that throws leaves its exception pending where Zend's
-        // `zend_exception_error` returned it to the request shutdown code,
+        // A __toString that throws leaves its exception pending where PHP's
+        // `exception_error` returned it to the request shutdown code,
         // which reports that one as the uncaught exception instead
         if self.exception.is_some() {
             self.uncaught_exception_with(severity);
@@ -1366,7 +1366,7 @@ impl Vm<'_> {
         } else {
             file
         };
-        // `zend_error_va(E_ERROR | E_DONT_BAIL, "Uncaught %S\n  thrown")`
+        // `error_va(E_ERROR | E_DONT_BAIL, "Uncaught %S\n  thrown")`
         // records this text for `error_get_last()`, without the "in file" tail
         crate::metrics::record_exception_uncaught();
         let mut recorded = b"Uncaught ".to_vec();
@@ -1411,7 +1411,7 @@ impl Vm<'_> {
     }
 }
 
-/// Display name for messages: "Class::method" or "func", matching Zend's %s on get_active_function_or_method_name.
+/// Display name for messages: "Class::method" or "func", matching PHP's %s on get_active_function_or_method_name.
 pub fn func_display_name(f: &crate::func::Func) -> String {
     match f.scope {
         Some(id) => {
@@ -1442,7 +1442,7 @@ fn func_trace_name(f: &crate::func::Func) -> ZStr {
     f.name.clone()
 }
 
-/// `zend_trace_to_string` (include_main).
+/// `trace_to_string` (include_main).
 pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
@@ -1453,7 +1453,7 @@ pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
         };
         match frame {
             Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
-            // zend_trace_to_string: a non-array frame is skipped with a warning
+            // trace_to_string: a non-array frame is skipped with a warning
             _ => {
                 let i = match &*k {
                     Key::Int(i) => *i,
@@ -1576,7 +1576,7 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
             }
         }
         Zval::Resource(r) => {
-            // zend_trace args render resources like output buffering
+            // trace args render resources like output buffering
             s.extend_from_slice(format!("Resource id #{}", r.id).as_bytes());
             s.extend_from_slice(b", ");
         }

@@ -1,4 +1,4 @@
-//! Delayed variance obligation resolution (`zend_inheritance.c`).
+//! Delayed variance obligation resolution (`inheritance.c`).
 
 use std::rc::Rc;
 
@@ -10,7 +10,7 @@ use super::Vm;
 use super::errors::E;
 
 /// A signature check held back because a class it names was not loaded
-/// (`variance_obligation`, zend_inheritance.c:3110).
+/// (`variance_obligation`, inheritance.c:3110).
 pub enum VarianceObligation {
     Compatibility {
         child: FuncRef,
@@ -47,7 +47,7 @@ impl Vm<'_> {
             }
             self.find_class(&name);
             if self.exception.is_some() {
-                // `zend_exception_uncaught_error("During inheritance of %s, while autoloading %s")`
+                // `exception_uncaught_error("During inheritance of %s, while autoloading %s")`
                 self.exception_uncaught_error(&format!(
                     "During inheritance of {}, while autoloading {}",
                     ce.name.c_str(),
@@ -154,7 +154,7 @@ impl Vm<'_> {
 
     /// `check_unrecoverable_load_failure`: a class that variance already
     /// depended on cannot be removed from the table and re-thrown as a
-    /// catchable exception (`zend_inheritance.c`).
+    /// catchable exception (`inheritance.c`).
     pub(super) fn check_unrecoverable_load_failure(
         &mut self,
         id: crate::class::ClassId,
@@ -202,7 +202,7 @@ impl Vm<'_> {
             // `emit_incompatible_method_error`: a still-pending autoload name
             // yields "Could not check ... because class X is not available".
             // When every delayed name was already tried and the check is still
-            // unresolved (cycles / unlinked_instanceof giving up), Zend reports
+            // unresolved (cycles / unlinked_instanceof giving up), PHP reports
             // a plain incompatibility instead (`infinite_recursion.phpt`).
             let missing = self
                 .delayed_autoloads

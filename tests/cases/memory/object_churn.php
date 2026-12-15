@@ -1,6 +1,6 @@
 <?php
 // A discarded object is freed at once: churning them must not grow the heap.
-// The NEW op's ZEND_LIVE_NEW range is static per op array; recording it on the
+// The NEW op's LIVE_NEW range is static per op array; recording it on the
 // frame once per execution leaked 8 bytes per `new`. Measured inside the
 // churning frame (the live range dies with it) and generously bounded: the
 // leak was megabytes, the one-time class/allocator setup is a few KB.

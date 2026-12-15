@@ -40,7 +40,7 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> (Vec<DumpEntry>, Option<usiz
     }
     if let Some(f) = o.ce().magic.debug_info.clone() {
         let r = vm.call_method_func(o.clone(), f, vec![]);
-        // `zend_std_get_debug_info` unwraps a returned reference before the
+        // `std_get_debug_info` unwraps a returned reference before the
         // array check (`&__debugInfo()` is legal)
         let r = r.map(|v| v.deref());
         return match r {
@@ -49,7 +49,7 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> (Vec<DumpEntry>, Option<usiz
                 Some(a.len()),
             ),
             Some(Zval::Null) => {
-                // zend_std_get_debug_info: null is an empty property list, and
+                // std_get_debug_info: null is an empty property list, and
                 // returning it is deprecated
                 let name = String::from_utf8_lossy(display_class_name(o));
                 vm.deprecated(format!(
@@ -66,9 +66,9 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> (Vec<DumpEntry>, Option<usiz
             None => (Vec::new(), Some(0)),
         };
     }
-    // `zend_std_get_properties_for(DEBUG)` never builds the hooked table: it
+    // `std_get_properties_for(DEBUG)` never builds the hooked table: it
     // falls through to `get_debug_info`, which returns `get_properties` —
-    // the backing slots with references intact (zend_std_get_properties_for)
+    // the backing slots with references intact (std_get_properties_for)
     if let Some(a) = super::classes::object_properties_hook(vm, o, true, false) {
         return (
             a.map_entries(|k, v| (k.clone(), v.clone(), None)),
@@ -108,7 +108,7 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<DumpEntry> {
         if v.is_undef() {
             // a lazy slot is only listed with a type: the debug table keeps
             // the indirect entry, and var.c prints it only for a prop_info
-            // (zend_get_typed_property_info_for_slot)
+            // (get_typed_property_info_for_slot)
             if let Some(t) = &info.ty {
                 out.push((key, Zval::Undef, Some(t.to_string_plain())));
             }
@@ -127,7 +127,7 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<DumpEntry> {
     keyed.into_iter().map(|(_, e)| e).collect()
 }
 
-/// `zend_array_count` of the rebuilt property table. Until
+/// `array_count` of the rebuilt property table. Until
 /// `HASH_FLAG_HAS_EMPTY_IND` is set, `nNumOfElements` still counts a declared
 /// slot whose value was unset while its destructor runs.
 fn prop_table_count(o: &ZObj, props: &[DumpEntry]) -> usize {
@@ -254,7 +254,7 @@ fn var_dump_into(
                 return;
             }
             vm.ext.dump_objects.push(p);
-            // Zend leaves SimpleXML's views in `sxe->properties`, which dies
+            // PHP leaves SimpleXML's views in `sxe->properties`, which dies
             // when this object's dump ends (see simplexml::dump_mark)
             #[cfg(feature = "ext-libxml")]
             let views = crate::builtins::simplexml::dump_mark();
@@ -263,7 +263,7 @@ fn var_dump_into(
                 n
             } else if super::lazy::is_lazy_uninit(o) && o.dyn_props.borrow().is_some() {
                 // A materialized properties table keeps its declared slots even
-                // once unset; `zend_array_count` does not re-subtract them
+                // once unset; `array_count` does not re-subtract them
                 // unless HASH_FLAG_HAS_EMPTY_IND was set when they were built.
                 o.ce().slots.iter().filter(|i| !i.is_virtual()).count()
                     + o.dyn_props.borrow().as_ref().map_or(0, |d| d.len())
@@ -370,7 +370,7 @@ fn var_dump(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     for a in args.iter() {
         let v = a.clone();
         let out = var_dump_bytes(vm, &v);
-        // zend_error_noreturn in zend_std_get_debug_info bails out before the
+        // error_noreturn in std_get_debug_info bails out before the
         // dump is written
         if vm.bailout {
             break;
@@ -447,7 +447,7 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
         }
         Zval::Str(s) => buf.extend_from_slice(s),
         Zval::Long(l) => buf.extend_from_slice(l.to_string().as_bytes()),
-        // Zend prints doubles straight into the buffer (smart_str_append_double
+        // PHP prints doubles straight into the buffer (smart_str_append_double
         // with precision), skipping zval->string conversion, so NAN never warns.
         Zval::Double(d) => {
             buf.extend_from_slice(fmt::format_double_prec(*d, vm.precision).as_bytes())
@@ -628,7 +628,7 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 buf.extend_from_slice(&ce.name);
                 buf.extend_from_slice(b"::__set_state(array(\n");
             }
-            // ZEND_PROP_PURPOSE_VAR_EXPORT: the hooked table, whose entries
+            // PROP_PURPOSE_VAR_EXPORT: the hooked table, whose entries
             // name private/protected members unmangled
             let arr = if super::classes::hooked_props(o) {
                 vm.hooked_object_props(o, crate::vm::objects::HookedProps::VarExport)
@@ -703,8 +703,8 @@ fn var_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 // ---- debug_zval_dump ----------------------------------------------------------------------------------
 
 /// `php_debug_zval_dump`. `literal` = the value came from an op array literal,
-/// so its interned strings are Zend's interned strings. `borrowed` is how many
-/// extra references this dumper itself holds (Zend passes zval pointers), which
+/// so its interned strings are PHP's interned strings. `borrowed` is how many
+/// extra references this dumper itself holds (PHP passes zval pointers), which
 /// must not show up in the printed refcount.
 /// Whether two zvals hold the same refcounted value (so both count as holders).
 fn same_referent(a: &Zval, b: &Zval) -> bool {
@@ -760,7 +760,7 @@ fn debug_zval_dump_into(
             }
         }
         Zval::Arr(a) => {
-            // var.c:367: `zend_empty_array` is immutable and never refcounted;
+            // var.c:367: `empty_array` is immutable and never refcounted;
             // any other literal is separated on first write, so it is a plain
             // array here
             let interned = a.is_empty() && literal;
@@ -812,12 +812,12 @@ fn debug_zval_dump_into(
                 return;
             }
             vm.ext.dump_objects.push(p);
-            // the dump's own property clones inflate the count; Zend reads the
+            // the dump's own property clones inflate the count; PHP reads the
             // slot itself, so take it before `debug_props` copies them
             let mut own_rc = o.refcount();
             // `spl_fixedarray_object_get_properties_for` copies the elements
             // into a temporary table with Z_TRY_ADDREF_P, so an element that is
-            // the object itself is an extra holder Zend counts
+            // the object itself is an extra holder PHP counts
             if super::spl_fixed::is_fixed(o) {
                 own_rc += super::spl_fixed::self_element_count(o);
             }
@@ -841,7 +841,7 @@ fn debug_zval_dump_into(
                 )
                 .as_bytes(),
             );
-            // Zend iterates the property slots in place; a clone of the same
+            // PHP iterates the property slots in place; a clone of the same
             // value still sitting in `props` is an extra holder it never sees
             let mut props = props;
             for i in 0..props.len() {
@@ -886,11 +886,11 @@ fn debug_zval_dump_into(
                     out.extend_from_slice(format!("uninitialized({t})\n").as_bytes());
                     continue;
                 }
-                // Zend dumps the property slot itself (no ref); `props` holds
+                // PHP dumps the property slot itself (no ref); `props` holds
                 // one clone. A handler's temporary array instead owns its
-                // entries, so Zend counts that reference. An initialized
+                // entries, so PHP counts that reference. An initialized
                 // proxy's entries are its debug table's values
-                // (`["instance"]`), so that clone *is* Zend's table entry.
+                // (`["instance"]`), so that clone *is* PHP's table entry.
                 // shortcut: refcounts inside one shared object graph can be off
                 // by one, upgrade when a test needs them exact
                 let borrowed = if handler_count.is_some()
@@ -1069,7 +1069,7 @@ fn get_resource_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
 }
 
-/// `get_resources()` (zend_builtin_functions.c:1578): every live resource, by
+/// `get_resources()` (builtin_functions.c:1578): every live resource, by
 /// id; the optional type filters on the resource type name.
 fn get_resources(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let want = if has_arg(a, 0) {
@@ -1237,7 +1237,7 @@ fn settype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Bool(false);
     }
-    // `ZEND_REF_HAS_TYPE_SOURCES`: the conversion happens on a copy and the
+    // `REF_HAS_TYPE_SOURCES`: the conversion happens on a copy and the
     // result goes through the typed-property check (type.c:96)
     if r.has_sources() {
         let r = r.clone();

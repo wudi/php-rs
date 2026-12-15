@@ -145,7 +145,7 @@ fn num_args(vm: &Vm) -> usize {
     vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0)
 }
 
-/// `ZEND_VALUE_ERROR_INVALID_FIELD`.
+/// `VALUE_ERROR_INVALID_FIELD`.
 fn field_ok(vm: &mut Vm, field: i64, argno: usize) -> bool {
     if !(0..FIELD_COUNT).contains(&field) {
         vm.arg_value_error(argno, "must be a valid field");
@@ -154,7 +154,7 @@ fn field_ok(vm: &mut Vm, field: i64, argno: usize) -> bool {
     true
 }
 
-/// `ZEND_VALUE_ERROR_OUT_OF_BOUND_VALUE`.
+/// `VALUE_ERROR_OUT_OF_BOUND_VALUE`.
 fn int32_arg(vm: &mut Vm, v: i64, argno: usize) -> Option<i32> {
     if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
         vm.arg_value_error(argno, "must be between -2147483648 and 2147483647");
@@ -163,7 +163,7 @@ fn int32_arg(vm: &mut Vm, v: i64, argno: usize) -> Option<i32> {
     Some(v as i32)
 }
 
-/// `ZEND_VALUE_ERROR_INVALID_DAY_OF_WEEK`.
+/// `VALUE_ERROR_INVALID_DAY_OF_WEEK`.
 fn dow_ok(vm: &mut Vm, v: i64, argno: usize) -> Option<i32> {
     if !(DOW_MIN..=DOW_MAX).contains(&v) {
         vm.arg_value_error(argno, "must be a valid day of the week");
@@ -1520,7 +1520,7 @@ fn coerce_manual(vm: &mut Vm, a: &CallArgs, i: usize, m: u32) -> Option<Zval> {
     vm.coerce_arg(&v, &TypeDecl::simple(m), strict, true, &func, i + 1, None)
 }
 
-/// `zend_parse_parameters("lll|lll")`.
+/// `parse_parameters("lll|lll")`.
 fn coerce_manual_long(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<i64> {
     let v = coerce_manual(vm, a, i, mask::LONG)?;
     Some(to_long(&v))

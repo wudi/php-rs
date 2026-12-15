@@ -1380,7 +1380,7 @@ fn connection_status(h: *mut PGconn) -> &'static [u8] {
     }
 }
 
-/// `ZEND_ATOL` (strtoll: leading space, sign, then digits).
+/// `ATOL` (strtoll: leading space, sign, then digits).
 fn atol(s: &[u8]) -> i64 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r') {

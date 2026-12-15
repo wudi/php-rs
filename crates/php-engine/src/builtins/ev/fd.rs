@@ -321,7 +321,7 @@ unsafe extern "C" fn stream_cast_seek(
                 .vm
                 .warn(format!("{name}(): Stream does not support seeking"));
         }
-        // Zend reports the seek status through the offset pointer in this cookie.
+        // PHP reports the seek status through the offset pointer in this cookie.
         let status = if result == Some(true) { 0 } else { -1 };
         unsafe { *offset = i64::from(status) };
         status

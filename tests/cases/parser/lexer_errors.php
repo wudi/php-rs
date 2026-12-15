@@ -1,7 +1,7 @@
 <?php
-// Scanner errors are Parse errors: Zend raises them from the lexer, the parse
+// Scanner errors are Parse errors: PHP raises them from the lexer, the parse
 // fails at the T_ERROR token, and the message names the line the scanner
-// reached (`CG(zend_lineno)`), which for a `\u{...}` escape is the end of its
+// reached (`CG(lineno)`), which for a `\u{...}` escape is the end of its
 // string chunk rather than the line the escape sits on.
 function parse_error_of(string $code): string {
     try {

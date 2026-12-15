@@ -1,5 +1,5 @@
 <?php
-// zend_exception_set_previous: a finally block that rethrows the in-flight
+// exception_set_previous: a finally block that rethrows the in-flight
 // exception must not close the chain into a cycle (bug70944).
 try {
     $e = new Exception("Foo");

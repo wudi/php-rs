@@ -17,7 +17,7 @@ pub struct WeakMapData {
 pub(super) struct WeakMapBody {
     pub(super) entries: Vec<(WeakZObj, Zval)>,
     // Dense Rust rows retain their original charged allocation. Native bucket
-    // offsets remain separate, including holes until Zend would compact them.
+    // offsets remain separate, including holes until PHP would compact them.
     // Empty positions means every row already has its dense native offset.
     positions: Vec<usize>,
     used: usize,
@@ -29,7 +29,7 @@ pub(super) struct WeakMapBody {
 impl WeakMapData {
     pub(super) fn from_entries(entries: Vec<(WeakZObj, Zval)>) -> Self {
         let used = entries.len();
-        // zend_weakmap_clone_obj copies entries into a newly initialized hash,
+        // weakmap_clone_obj copies entries into a newly initialized hash,
         // rather than copying the source's spare capacity or deleted buckets.
         let capacity = used
             .checked_next_power_of_two()
@@ -78,7 +78,7 @@ impl WeakMapBody {
 
     pub(super) fn push(&mut self, key: WeakZObj, value: Zval) {
         if self.used == self.capacity {
-            // zend_hash_do_fresize: enough holes compact in the same buffer;
+            // hash_do_fresize: enough holes compact in the same buffer;
             // otherwise a distinct doubled buffer is allocated, then rehashed.
             let len = self.entries.len();
             if self.used <= len + (len >> 5) {

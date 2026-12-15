@@ -3,7 +3,7 @@
 use php_ast::Span;
 use php_lexer::{Token, TokenKind as K};
 
-use crate::zend_y::*;
+use crate::rules::*;
 use crate::{Cst, ParseNode};
 
 type Release = (u16, u16);

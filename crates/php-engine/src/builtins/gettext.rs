@@ -78,7 +78,7 @@ fn check_msgid_len(n: usize) -> Option<LenErr> {
     (n > MAX_MSGID).then_some(LenErr::TooLong)
 }
 
-/// Report the length check's failure the way `zend_argument_value_error` does.
+/// Report the length check's failure the way `argument_value_error` does.
 fn len_error(vm: &mut Vm, argno: usize, e: LenErr) -> bool {
     match e {
         LenErr::TooLong => vm.arg_value_error(argno, "is too long"),

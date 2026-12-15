@@ -1,5 +1,5 @@
 <?php
-// Zend GH-9916 006: exit() inside a `yield from` delegate bails out of the
+// php-src GH-9916 006: exit() inside a `yield from` delegate bails out of the
 // request; the delegating parent never inspects the aborted delegate, so no
 // ClosedGeneratorException is raised.
 $gen = (function () {

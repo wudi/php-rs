@@ -1,11 +1,11 @@
-//! Fibers (`zend_fibers.c`).
+//! Fibers (`fibers.c`).
 //!
 //! Each fiber runs on its own native stack (a `corosensei` coroutine), so
 //! suspension works at any depth, including inside callbacks of builtins.
 //! The VM frame stack is shared: while a fiber runs, `vm.frames` holds the
 //! main frame followed by the fiber's frames, and the resumer's frames above
 //! the main frame are parked in the fiber (`caller_frames`). Backtraces
-//! splice the parked frames back in, which mirrors Zend linking the fiber's
+//! splice the parked frames back in, which mirrors PHP linking the fiber's
 //! bottom frame to the resumer (`stack_bottom->prev_execute_data`).
 
 #![forbid(unsafe_code)]
@@ -25,7 +25,7 @@ use crate::vm::{Call, Frame, RequestRecovery, Vm, VmState, fflags};
 use crate::zval::{ZStr, Zval};
 
 const FIBER_STACK_SIZE: usize = 8 << 20;
-/// A stack that only just passes Zend's minimum cannot hold our deeper Rust
+/// A stack that only just passes PHP's minimum cannot hold our deeper Rust
 /// frames; the VM's own overflow check reports the overflow, not the guard
 /// page.
 const FIBER_STACK_MIN: usize = 256 << 10;
@@ -38,7 +38,7 @@ pub enum Status {
     Dead,
 }
 
-/// Value passed across a context switch (`zend_fiber_transfer`).
+/// Value passed across a context switch (`fiber_transfer`).
 pub struct Transfer {
     value: Zval,
     /// `value` is an exception object to throw on the other side
@@ -151,7 +151,7 @@ fn fiber_error(vm: &mut Vm, msg: &str) -> Zval {
     Zval::Null
 }
 
-/// `zend_fiber_switch_blocked()`: inside a tick or signal handler.
+/// `fiber_switch_blocked()`: inside a tick or signal handler.
 fn switch_blocked(vm: &mut Vm) -> bool {
     if vm.ext.fiber_switch_blocking > 0 {
         fiber_error(vm, "Cannot switch fibers in current execution context");
@@ -210,12 +210,12 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         f.constructed = true;
     });
-    // reading `$this` is not a read of the object (Zend does not incref it)
+    // reading `$this` is not a read of the object (PHP does not incref it)
     o.drop_borrow();
     Zval::Null
 }
 
-/// `zend_fiber_resume_internal` + `zend_fiber_delegate_transfer_result`.
+/// `fiber_resume_internal` + `fiber_delegate_transfer_result`.
 fn switch_into(vm: &mut Vm, o: &ZObj, input: Transfer) -> Zval {
     switch_into_ex(vm, o, input, true)
 }
@@ -254,9 +254,9 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
         fiber_er.unwrap_or_else(|| vm.ext.ini_error_reporting.unwrap_or(crate::vm::E::ALL));
 
     // the fiber runs on its own stack: its limit replaces EG(stack_limit)
-    // (zend_fibers.c:603). The closure sets it on first entry; later entries
+    // (fibers.c:603). The closure sets it on first entry; later entries
     // restore the one saved when the fiber suspended, like
-    // zend_fiber_restore_vm_state (zend_fibers.c:152).
+    // fiber_restore_vm_state (fibers.c:152).
     let saved_limit = vm.stack_limit;
     if let Some(lim) = with_fiber(o, |f| f.stack_limit)
         && lim != 0
@@ -351,11 +351,11 @@ fn start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     start_with(vm, &o, call, args.to_values(), false)
 }
 
-/// `zend_fiber_init_context` + `zend_fiber_resume_internal`, shared by
+/// `fiber_init_context` + `fiber_resume_internal`, shared by
 /// `Fiber::start()` and the collector's destructor fiber (`gc_dtor_fiber`).
 fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: bool) -> Zval {
-    // zend_fiber_stack_allocate (zend_fibers.c:210): one guard page plus one
-    // page of stack. The stack runs Rust frames, so a stack that passes Zend's
+    // fiber_stack_allocate (fibers.c:210): one guard page plus one
+    // page of stack. The stack runs Rust frames, so a stack that passes PHP's
     // check still keeps our own floor (`FIBER_STACK_MIN`).
     let min = crate::mem::real_page() * 2;
     let wanted = vm.ext.fiber_stack_size.unwrap_or(FIBER_STACK_SIZE);
@@ -394,7 +394,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
             let _xml = super::xmlrw::VmGuard::enter(vm);
             // only a weak handle here: a suspended fiber must stay collectable
             let fiber = || weak.upgrade().map(ZObj::from_rc);
-            // EG(stack_limit) counts from this stack now (zend_fibers.c:604);
+            // EG(stack_limit) counts from this stack now (fibers.c:604);
             // this closure runs at the top of it
             vm.stack_limit = crate::vm::fiber_stack_limit(size);
             let mut entry = Frame::new(vm.dummy_func(), None);
@@ -412,7 +412,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
                 None
             } else {
                 let r = vm.invoke_call_values(call, args);
-                // `zend_fiber_release_callable`: the callback is released
+                // `fiber_release_callable`: the callback is released
                 // before the fiber switches back. Dropping it can fill the
                 // root buffer, and that collection (and a destructor's
                 // exception) still belongs to this `Fiber::start`.
@@ -473,7 +473,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
     o.set_flag(oflags::NATIVE_DTOR);
     // The fiber's frames live on its own stack, outside every GC-visible
     // zval, so the fiber itself must be a possible root: it is the only
-    // holder its suspended frames can reach (zend_fiber_object_gc). From here
+    // holder its suspended frames can reach (fiber_object_gc). From here
     // on it can reference itself (`$f = Fiber::getCurrent()`).
     crate::vm::gc::possible_root(o.rc());
     crate::metrics::record_fiber_start();
@@ -506,7 +506,7 @@ fn gc_dtor_pop() -> Option<ZObj> {
 }
 
 /// `gc_destructor_fiber`: call the collector's destructors, then suspend until
-/// the next collection resumes the fiber (zend_gc.c:2333).
+/// the next collection resumes the fiber (gc.c:2333).
 fn gc_dtor_run(vm: &mut Vm, yielder: &FiberYielder) {
     loop {
         GC_DTOR_RUNNING.with(|r| r.set(true));
@@ -528,7 +528,7 @@ fn gc_dtor_run(vm: &mut Vm, yielder: &FiberYielder) {
         }
         GC_DTOR_QUEUE.with(|q| *q.borrow_mut() = None);
         GC_DTOR_RUNNING.with(|r| r.set(false));
-        // `zend_fiber_suspend(fiber, NULL, NULL)`: the collector resumes us at
+        // `fiber_suspend(fiber, NULL, NULL)`: the collector resumes us at
         // the next collection. If a destructor suspended us instead, the flag
         // is still set and the caller starts a fresh fiber for the rest.
         suspend_with_state(
@@ -539,7 +539,7 @@ fn gc_dtor_run(vm: &mut Vm, yielder: &FiberYielder) {
                 error: false,
             },
         );
-        // `fiber->flags & ZEND_FIBER_FLAG_DESTROYED`: shutdown is unwinding
+        // `fiber->flags & FIBER_FLAG_DESTROYED`: shutdown is unwinding
         // the collector's fiber; forget it and return
         if let Some(me) = GC_DTOR_FIBER.with(|f| f.borrow().clone())
             && with_fiber(&me, |f| f.destroyed).unwrap_or(false)
@@ -676,7 +676,7 @@ fn get_current(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     }
 }
 
-/// `gc_call_destructors_in_fiber` (zend_gc.c:1955): run the garbage's
+/// `gc_call_destructors_in_fiber` (gc.c:1955): run the garbage's
 /// destructors on the collector's own fiber, so a destructor may suspend
 /// without corrupting the collector. `garbage` are the objects whose
 /// destructors still have to run, in collection order.
@@ -712,7 +712,7 @@ pub fn gc_call_destructors_in_fiber(vm: &mut Vm, garbage: Vec<ZObj>) {
         // the fiber has executed until its suspension
         if GC_DTOR_RUNNING.with(|r| r.get()) {
             // A destructor suspended the fiber. The collector releases its
-            // reference (`zend_object_release(&fiber->std)`); when that was the
+            // reference (`object_release(&fiber->std)`); when that was the
             // last one, destroying the fiber runs the suspended destructor's
             // finally blocks right here, before the next destructor starts.
             // A fiber the application still holds stays suspended instead.
@@ -768,7 +768,7 @@ fn resume_gc_dtor(vm: &mut Vm, f: &ZObj) {
     );
 }
 
-/// The internal `gc_destructor_fiber` function (zend_gc.c:2368).
+/// The internal `gc_destructor_fiber` function (gc.c:2368).
 fn gc_dtor_func() -> crate::func::Func {
     crate::func::Func {
         name: ZStr::from("gc_destructor_fiber"),
@@ -788,7 +788,7 @@ fn gc_dtor_func() -> crate::func::Func {
     }
 }
 
-/// `zend_fiber_object_destroy`: unwind a suspended fiber with a graceful
+/// `fiber_object_destroy`: unwind a suspended fiber with a graceful
 /// exit (finally blocks run, catch blocks don't).
 pub fn destroy(vm: &mut Vm, o: &ZObj) {
     if status(o) != Status::Suspended {
@@ -798,7 +798,7 @@ pub fn destroy(vm: &mut Vm, o: &ZObj) {
     let ge = vm.new_exception(b"Exception", b"", 0);
     ge.set_flag(oflags::GRACEFUL_EXIT);
     with_fiber(o, |f| {
-        // The generator is still on this fiber's stack (`ZEND_GENERATOR_IN_FIBER`).
+        // The generator is still on this fiber's stack (`GENERATOR_IN_FIBER`).
         // Destroying the fiber runs its finally, and that finally may not yield.
         crate::vm::generator::mark_frames_forced_close(&f.saved_frames);
         f.destroyed = true;
@@ -906,14 +906,14 @@ pub fn fiber_status(o: &ZObj) -> Status {
 }
 
 /// The zvals a suspended fiber holds reachable only through its own stack
-/// (`zend_fiber_object_gc`): its frames, the pending callable and the result.
+/// (`fiber_object_gc`): its frames, the pending callable and the result.
 pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
     f(&d.callable, None);
     f(&d.result, None);
     // `fci.object`: for [A::class, 'm'] or "A::m" created in a method of A,
     // the callable resolves to the caller's $this, which the fiber holds until
     // the call is released. Report it so a fiber stored on that object is a
-    // collectable cycle (zend_fiber_get_gc_callable).
+    // collectable cycle (fiber_get_gc_callable).
     if let Some(c) = &d.call
         && let Some(t) = &c.this
     {
@@ -973,7 +973,7 @@ pub fn fiber_frames(vm: &Vm, o: &ZObj) -> Vec<Frame> {
         };
         if !last {
             // the entry frame is `Fiber::start`'s caller; a backtrace reports
-            // its line from the calling op (`zend_fiber->fci` has no opline)
+            // its line from the calling op (`fiber->fci` has no opline)
             if frames
                 .first()
                 .is_some_and(|f| f.flags & fflags::FIBER_ENTRY != 0)

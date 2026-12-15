@@ -2923,8 +2923,8 @@ fn res_kind<'a>(
     v: &'a Zval,
     want_dir: bool,
 ) -> Option<std::cell::Ref<'a, ResourceKind>> {
-    // zend_parse_parameters("r") + zend_fetch_resource both throw TypeError
-    // (zend_list.c:99); zend_list_close on the wrong kind throws as well
+    // parse_parameters("r") + fetch_resource both throw TypeError
+    // (list.c:99); list_close on the wrong kind throws as well
     let name = vm.current_function_name();
     let what = if want_dir {
         "Zip Directory"

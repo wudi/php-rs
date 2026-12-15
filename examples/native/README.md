@@ -38,8 +38,8 @@ Export `phprs_module_v1`. Return an immutable, library-lived descriptor with the
 ABI version, structure size, `PHPRS_THREAD_SAFE`, module identity, declarations
 and callbacks. The entry point only supplies metadata. Acquire native resources
 in initialization callbacks. All descriptor pointers, spans and callbacks must
-be valid; libraries are trusted native code. This is the **php-rs ABI**, so Zend
-extension binaries need source adaptation to this header.
+be valid; libraries are trusted native code. To port a PHP engine extension to the **php-rs ABI**, adapt its
+source to this header and rebuild it.
 
 The host validates versions, sizes, flags, table bounds, dependencies, declarations
 and registration collisions before initialization. Libraries remain resident for

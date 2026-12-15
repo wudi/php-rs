@@ -1,4 +1,4 @@
-//! Constant expression evaluation (`zend_ast_evaluate`).
+//! Constant expression evaluation (`ast_evaluate`).
 
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ fn class_file(ce: &Rc<ClassEntry>) -> ZStr {
 }
 
 impl Vm<'_> {
-    /// `zend_check_method_accessible` for a const-expression FCC: a
+    /// `check_method_accessible` for a const-expression FCC: a
     /// non-public method needs the exact declaring scope.
     fn method_accessible_for(f: &crate::func::Func, scope: Option<&Rc<ClassEntry>>) -> bool {
         if f.flags & crate::func::acc::PUBLIC != 0 {
@@ -32,8 +32,8 @@ impl Vm<'_> {
                 .is_some_and(|root| super::objects::check_protected(&root, scope))
     }
 
-    /// `zend_ast_evaluate` for `ZEND_AST_STATIC_CALL` with a
-    /// `ZEND_AST_CALLABLE_CONVERT` argument list: every check here happens
+    /// `ast_evaluate` for `AST_STATIC_CALL` with a
+    /// `AST_CALLABLE_CONVERT` argument list: every check here happens
     /// before the closure exists, so `__callStatic` never hides them.
     fn fcc_static_call(
         &mut self,
@@ -92,7 +92,7 @@ impl Vm<'_> {
             }
         }
         let mut c = super::Call::new(f);
-        // `zend_create_fake_closure(fptr, fptr->scope, called_scope, NULL)`
+        // `create_fake_closure(fptr, fptr->scope, called_scope, NULL)`
         c.called_scope = Some(ce.clone());
         Some(c)
     }
@@ -142,8 +142,8 @@ impl Vm<'_> {
     }
 
     /// `root`: `zval_update_constant_with_ctx` stores a bare unresolved name
-    /// as ZEND_AST_CONSTANT and fetches it directly, without the lineno
-    /// override an enclosing `zend_ast_evaluate_ex` would install.
+    /// as AST_CONSTANT and fetches it directly, without the lineno
+    /// override an enclosing `ast_evaluate_ex` would install.
     pub fn eval_const_expr_ex(
         &mut self,
         e: &CExpr,
@@ -151,7 +151,7 @@ impl Vm<'_> {
         called: Option<&Rc<ClassEntry>>,
         root: bool,
     ) -> Option<Zval> {
-        // zend_ast_evaluate_ex: an enclosing class puts every node under the
+        // ast_evaluate_ex: an enclosing class puts every node under the
         // declaring file and that node's line.
         let override_loc = scope.is_some()
             && !matches!(e, CExpr::Lit(_))
@@ -207,18 +207,18 @@ impl Vm<'_> {
                 };
                 let ce = self.cclass(class, scope, called)?;
                 // an "Undefined constant" here names the class as written
-                // (zend_constants.c:344). `zend_get_constant_ex` reports the
+                // (constants.c:344). `get_constant_ex` reports the
                 // deprecation even while a constant expression is evaluated,
                 // guarded against recursion (GH-17711); the silent flag only
                 // covers class-constant evaluation itself, so the guard here
                 // is a stack check around the diagnostic
-                // const-expr fetches are `zend_get_class_constant_ex`: they mark
+                // const-expr fetches are `get_class_constant_ex`: they mark
                 // the constant visited. The VM opcode does not.
 
                 self.class_constant_named(&ce, &n, scope, false, src, true)?
             }
             CExpr::ClassName(c) => {
-                // `ZEND_AST_CLASS_NAME`: no scope always says "self", even for
+                // `AST_CLASS_NAME`: no scope always says "self", even for
                 // `parent::class`. A missing parent says "use", not "access".
                 if scope.is_none() {
                     self.plain_error("Cannot use \"self\" when no class scope is active");
@@ -305,7 +305,7 @@ impl Vm<'_> {
             CExpr::Array(items, _) => {
                 let mut arr = ZArray::new();
                 for it in items {
-                    // `zend_ast_evaluate_ex` (zend_ast.c:844) evaluates the
+                    // `ast_evaluate_ex` (ast.c:844) evaluates the
                     // element's key before its value, so an undefined constant
                     // in the key wins
                     let key = match &it.key {
@@ -362,7 +362,7 @@ impl Vm<'_> {
                     return Some(Zval::Null);
                 }
                 let k = self.eval_const_expr(k, scope, called)?;
-                // `zend_ast.c` ZEND_AST_DIM: objects are rejected in const exprs
+                // `ast.c` AST_DIM: objects are rejected in const exprs
                 // (ArrayAccess / offsetGet never runs here)
                 if matches!(c, Zval::Obj(_)) {
                     self.plain_error("Cannot use [] on objects in constant expression");
@@ -477,7 +477,7 @@ impl Vm<'_> {
                         return None;
                     }
                     // a non-object container warns and yields null; only a
-                    // non-enum object is a hard error (zend_ast.c:1202)
+                    // non-enum object is a hard error (ast.c:1202)
                     other => {
                         let t = match other {
                             Zval::Undef | Zval::Null => "null".to_string(),
@@ -521,7 +521,7 @@ impl Vm<'_> {
             CExpr::FuncRef {
                 name, attr, cache, ..
             } => {
-                // `zend_ast_evaluate`: the resolved `fptr` is memoized on the
+                // `ast_evaluate`: the resolved `fptr` is memoized on the
                 // AST node; an unqualified name inside a namespace falls back
                 // to the global function only while it is the one found
                 let mut f = cache.borrow().clone();

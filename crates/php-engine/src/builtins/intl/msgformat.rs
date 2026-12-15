@@ -128,7 +128,7 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
 }
 
 /// The messages of these helpers quote the offending bytes verbatim
-/// (msgformat_helpers.cpp spprintf's the raw zend_string), so they cannot go
+/// (msgformat_helpers.cpp spprintf's the raw string), so they cannot go
 /// through the `&str`-typed helpers above.
 fn errors_set_bytes(vm: &mut Vm, o: &ZObj, code: i32, msg: &[u8]) {
     let name = vm.current_function_name();
@@ -889,7 +889,7 @@ fn do_parse(vm: &mut Vm, o: &ZObj, src: &[u8]) -> Zval {
             2 => Zval::Long(unsafe { icu::phprs_msgfmt_val_i64(h, i) }),
             3 => {
                 let n = unsafe { icu::phprs_msgfmt_val_i64(h, i) };
-                // php: `aInt64 < -ZEND_LONG_MAX`, i.e. only INT64_MIN
+                // php: `aInt64 < -LONG_MAX`, i.e. only INT64_MIN
                 if n == i64::MIN {
                     Zval::Double(n as f64)
                 } else {

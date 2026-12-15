@@ -295,7 +295,7 @@ pub(super) fn is_date_kind(kind: &str) -> bool {
 
 /// `to_xml_datetime_ex` for integer timestamps: local wall time + TZ (`Z`/offset).
 fn encode_date_int(kind: &str, timestamp: i64) -> Result<String, String> {
-    // Mirror Zend's strftime formats, then the `p`-style offset (`+00:00` → `Z`).
+    // Mirror PHP's strftime formats, then the `p`-style offset (`+00:00` → `Z`).
     let fmt: &[u8] = match kind {
         "dateTime" => br"Y-m-d\TH:i:sp",
         "time" => b"H:i:sp",

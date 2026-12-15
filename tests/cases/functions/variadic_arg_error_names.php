@@ -1,6 +1,6 @@
 <?php
 // the variadic parameter has no arg_info, so its arguments never carry a
-// "($name)" suffix (zend_execute_API.c:643)
+// "($name)" suffix (execute_API.c:643)
 try { array_diff([1], 2); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
 try { array_merge(2); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
 try { array_replace([1], 2); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }

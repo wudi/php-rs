@@ -65,7 +65,7 @@ impl UserStream {
 }
 
 /// The result of one userland callback: the return value, or None when the
-/// method does not exist (the C `zend_call_method_if_exists` FAILURE).
+/// method does not exist (the C `call_method_if_exists` FAILURE).
 pub enum Called {
     Missing,
     Value(Zval),
@@ -145,7 +145,7 @@ impl UserStream {
             Called::Value(value) => value,
         };
         let bytes = Self::coerce_read_value(vm, &result);
-        // Zend releases the stream_read result as part of converting it,
+        // PHP releases the stream_read result as part of converting it,
         // before reporting an oversized result or asking about EOF.
         drop(result);
         vm.run_dtors_keep_exception();
@@ -515,7 +515,7 @@ impl UserStream {
         }
     }
 
-    /// `zend_is_callable` on a wrapper method (userspace.c:946).
+    /// `is_callable` on a wrapper method (userspace.c:946).
     pub fn has_method(&self, method: &str) -> bool {
         match self.obj.borrow().clone() {
             Some(o) => o.ce().methods.contains_key(method.as_bytes()),

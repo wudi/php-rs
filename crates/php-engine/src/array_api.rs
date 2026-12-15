@@ -261,7 +261,7 @@ impl ZArray {
         let entries = entries.into_iter();
         let mut body = ArrayBody::with_capacity(entries.size_hint().0);
         for (key, value) in entries {
-            // Like Zend's add-new, an existing key ends up in two buckets
+            // Like PHP's add-new, an existing key ends up in two buckets
             // and ordinary lookup finds the one appended last.
             if body.find_pos(&key).is_some() {
                 body.convert_to_hash();

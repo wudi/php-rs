@@ -349,7 +349,7 @@ fn utf8_decode(s: &[u8], target: Encoding) -> Vec<u8> {
     }
 }
 
-/// `zend_str_toupper` (ASCII only).
+/// `str_toupper` (ASCII only).
 fn ascii_upper(s: &mut [u8]) {
     for c in s.iter_mut() {
         c.make_ascii_uppercase();
@@ -1329,7 +1329,7 @@ fn xml_parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Long(ret)
 }
 
-/// `zend_try_array_init` on a by-reference argument.
+/// `try_array_init` on a by-reference argument.
 fn array_init_arg(v: &Zval) -> bool {
     if let Zval::Ref(r) = v {
         let mut slot = r.borrow_mut();

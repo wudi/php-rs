@@ -1,6 +1,6 @@
 <?php
-// ZEND_RETURN drops an unused return value before leaving the frame
-// (zend_vm_def.h:4524), so a destructor it triggers still sees the callee on
+// RETURN drops an unused return value before leaving the frame
+// (vm_def.h:4524), so a destructor it triggers still sees the callee on
 // the trace; during shutdown main.c:1967 has cleared the execute data, so the
 // script is no longer a caller ([internal function]).
 class D

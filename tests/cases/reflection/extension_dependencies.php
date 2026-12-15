@@ -1,8 +1,9 @@
 <?php
 // Dependency spelling and ordering belong to the module entry, even for a
+require __DIR__ . '/module_label.inc';
 // module whose Rust implementation is split across several files.
 foreach (get_loaded_extensions() as $name) {
-    echo $name, "\n";
+    echo moduleLabel($name), "\n";
     var_dump((new ReflectionExtension($name))->getDependencies());
 }
 

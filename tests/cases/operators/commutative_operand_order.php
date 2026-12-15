@@ -1,5 +1,5 @@
 <?php
-// ZEND_VM COMMUTATIVE: the operands of *.&,|,^,xor,==,=== are swapped at
+// VM COMMUTATIVE: the operands of *.&,|,^,xor,==,=== are swapped at
 // compile time when op1's kind sorts before op2's (UNUSED < CONST < TMP <
 // VAR < CV), and the "Unsupported operand types" message follows the swap.
 class Thing {}

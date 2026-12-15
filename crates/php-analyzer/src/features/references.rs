@@ -247,7 +247,7 @@ pub(crate) fn indexed_target_at(
     Some((symbol.target(server, file, true)?, symbol.span()))
 }
 
-/// Resolves the symbol under the cursor, in Zend's order: a declaration name,
+/// Resolves the symbol under the cursor, in PHP's order: a declaration name,
 /// then a member access, then a named reference, then a local variable.
 pub(crate) fn target_at(server: &Server, path: &Path, offset: usize) -> Option<Target> {
     let analysis = server.analyses.get(path)?;

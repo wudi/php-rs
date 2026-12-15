@@ -68,7 +68,7 @@ fn set_obj_error(o: &ZObj, code: i32, msg: Option<String>) {
     });
 }
 
-/// `zend_parse_method_parameters(..., "O", &object, Collator_ce_ptr)`: a
+/// `parse_method_parameters(..., "O", &object, Collator_ce_ptr)`: a
 /// method gets `$this`, a procedural call its first argument (which the
 /// wrapper functions pass through the same slot).
 fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {

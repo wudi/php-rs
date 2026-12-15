@@ -1,4 +1,4 @@
-//! Class/object functions (Zend builtins, SPL helpers).
+//! Class/object functions (PHP builtins, SPL helpers).
 
 #![forbid(unsafe_code)]
 
@@ -47,7 +47,7 @@ pub static SENSITIVE_PARAMETER_VALUE: BuiltinClass = BuiltinClass::new(
 
 pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
 
-// ---- Zend/zend_weakrefs.c -------------------------------------------------------------------
+// ---- weakrefs.c -------------------------------------------------------------------
 
 /// A `WeakZObj` in the object's native slot; `get()` upgrades it.
 struct WeakRefData(WeakZObj);
@@ -64,7 +64,7 @@ fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     o.set_flag(crate::object::oflags::HAS_WEAK);
     let weak = o.downgrade();
-    // zend_weakref_find: a referent has at most one WeakReference
+    // weakref_find: a referent has at most one WeakReference
     let known = WEAKREFS.with(|m| m.borrow().clone());
     let existing = (|| {
         for x in &known {
@@ -114,7 +114,7 @@ fn weakref_get(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `zend_weakref_get_properties_for(DEBUG)`: `["object" => $obj]` while the
+/// `weakref_get_properties_for(DEBUG)`: `["object" => $obj]` while the
 /// referent is alive.
 pub fn debug_props_weakref(o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
@@ -143,7 +143,7 @@ pub static WEAK_REFERENCE: BuiltinClass = BuiltinClass {
 };
 
 fn weakref_ctor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    // zend_weakrefs.c: weakref_constructor
+    // weakrefs.c: weakref_constructor
     vm.plain_error(
         "Direct instantiation of WeakReference is not allowed, use WeakReference::create instead",
     );
@@ -151,7 +151,7 @@ fn weakref_ctor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 use super::weakmap_storage::WeakMapBody;
-/// `zend_weakmap`: weak keys, strong values, insertion ordered.
+/// `weakmap`: weak keys, strong values, insertion ordered.
 pub use super::weakmap_storage::WeakMapData;
 
 thread_local! {
@@ -241,7 +241,7 @@ pub(crate) fn for_each_map_entry(
     });
 }
 
-/// `zend_weakrefs_notify`: a freed object's WeakMap entry (and its value) is
+/// `weakrefs_notify`: a freed object's WeakMap entry (and its value) is
 /// released with it. The value is dropped outside the map's borrow.
 pub fn notify_freed(o: &crate::object::ZObject) {
     let p = o as *const crate::object::ZObject;
@@ -322,7 +322,7 @@ fn with_live_map<R>(o: &ZObj, f: impl FnOnce(&mut WeakMapBody) -> R) -> Option<R
     Some(result)
 }
 
-/// `zend_weakmap_clone_obj`: the entries are copied (same weak keys).
+/// `weakmap_clone_obj`: the entries are copied (same weak keys).
 pub fn clone_data(o: &ZObj) -> Option<Extra> {
     if !is_weakmap(o) {
         return None;
@@ -418,7 +418,7 @@ fn weakmap_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(n)
 }
 
-/// `zend_weakmap_write_dimension`: append is an error, keys must be objects,
+/// `weakmap_write_dimension`: append is an error, keys must be objects,
 /// an existing key keeps its position.
 pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
     let Some(key) = key else {
@@ -439,7 +439,7 @@ pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
     drop(replaced);
 }
 
-/// `zend_weakmap_read_dimension`: `None`-mode is a read; `want_ref` makes the
+/// `weakmap_read_dimension`: `None`-mode is a read; `want_ref` makes the
 /// stored value a reference (BP_VAR_W/RW).
 pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is: bool) -> Zval {
     let Some(key) = key else {
@@ -453,7 +453,7 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
         let i = find(d, &key)?;
         let cur = d.entries[i].1.clone();
         if want_ref {
-            // `zend_weakmap_read_dimension`: ZVAL_MAKE_REF, then the caller's
+            // `weakmap_read_dimension`: ZVAL_MAKE_REF, then the caller's
             // ZVAL_UNREF turns a single-owner result back into a value
             return Some(match cur {
                 Zval::Ref(_) => cur,
@@ -478,7 +478,7 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
     }
 }
 
-/// `zend_weakmap_read_dimension` for the VM's W/RW fetch: the entry's zval is
+/// `weakmap_read_dimension` for the VM's W/RW fetch: the entry's zval is
 /// returned directly (`ZVAL_MAKE_REF` + the caller's `ZVAL_UNREF` cancel out
 /// when nothing else holds the reference, leaving a plain value).
 pub(crate) fn read_dim_slot(
@@ -489,7 +489,7 @@ pub(crate) fn read_dim_slot(
     let key = key_arg(vm, key?)?;
     let (slot, retired) = with_live_map(map, |d| {
         let i = find(d, &key)?;
-        // zend_fetch_dimension_address unwraps a sole-owner reference returned
+        // fetch_dimension_address unwraps a sole-owner reference returned
         // by the handler. Move its payload without another PHP owner, then
         // release its sources/registry metadata after the map borrow ends.
         let retired = if matches!(&d.entries[i].1, Zval::Ref(reference) if reference.refcount() == 1) {
@@ -622,7 +622,7 @@ pub fn weakmap_iter_rewind(o: &ZObj) {
     o.native(|d: &mut WeakMapIterData| d.pos = 0);
 }
 
-/// `zend_weakmap_get_properties_for(DEBUG)`: a list of `["key", "value"]`
+/// `weakmap_get_properties_for(DEBUG)`: a list of `["key", "value"]`
 /// pairs.
 pub fn debug_props(map: &ZObj) -> ZArray {
     let mut out = ZArray::new();
@@ -659,7 +659,7 @@ pub static WEAK_MAP: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-// ---- zend_attributes.c ---------------------------------------------------------------------
+// ---- attributes.c ---------------------------------------------------------------------
 
 fn set_prop(o: &ZObj, i: usize, v: Zval) {
     if let Some(slot) = o.props.borrow_mut().get_mut(i) {
@@ -749,8 +749,8 @@ fn nodiscard_ctor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-/// `zend_update_property_ex` on a readonly property: the second write throws
-/// (zend_attributes.c's `The assignment might fail due to 'readonly'`).
+/// `update_property_ex` on a readonly property: the second write throws
+/// (attributes.c's `The assignment might fail due to 'readonly'`).
 fn set_readonly_prop(vm: &mut Vm, o: &ZObj, slot: usize, name: &str, v: Zval) -> Option<()> {
     let prop = o.ce().props.get(name.as_bytes())?;
     if prop.is_readonly() {
@@ -801,7 +801,7 @@ fn get_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !has_arg(args, 0) {
         match caller_scope(vm) {
             Some(s) => {
-                // zend_builtin_functions.c:637: still allowed, but deprecated
+                // builtin_functions.c:637: still allowed, but deprecated
                 vm.deprecated("Calling get_class() without arguments is deprecated");
                 if vm.exception.is_some() {
                     return Zval::Null;
@@ -868,7 +868,7 @@ fn get_called_class(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `zend_check_property_access` for an unmangled property name: failure when
+/// `check_property_access` for an unmangled property name: failure when
 /// the name resolves to a non-public property in the current scope.
 fn shadowed_unmangled(
     vm: &mut Vm,
@@ -950,7 +950,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         o
     };
-    // `zend_get_properties_for(ZEND_PROP_PURPOSE_GET_OBJECT_VARS)`: a class
+    // `get_properties_for(PROP_PURPOSE_GET_OBJECT_VARS)`: a class
     // with hooked properties builds its table from the property info. An
     // object with its own `get_properties` handler (SimpleXMLElement) keeps
     // handing its table back as is, without the scope filtering.
@@ -961,8 +961,8 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         let entries = table.iter().filter_map(|(k, v)| {
             let Key::Str(s) = &*k else { return None };
-            // `zend_check_property_access` runs on the table's own key, then
-            // `zend_unmangle_property_name_ex` names the result
+            // `check_property_access` runs on the table's own key, then
+            // `unmangle_property_name_ex` names the result
             let (cls, plain) = crate::vm::objects::unmangle(s.as_bytes());
             let visible = match cls {
                 None => true,
@@ -1001,7 +1001,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if !vm.prop_visible(info, &ce, scope.as_ref()) {
             continue;
         }
-        // `zend_check_property_access` on an unmangled name fails when the
+        // `check_property_access` on an unmangled name fails when the
         // scope's property is private or protected: the child's public
         // property, and a dynamic one, are shadowed.
         if info.flags & acc::PUBLIC != 0
@@ -1010,7 +1010,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             continue;
         }
         let key = Key::Str(info.name.clone());
-        // `zend_hash_str_add_new`: the first writer wins.
+        // `hash_str_add_new`: the first writer wins.
         // A reference nothing else holds was copied by value above
         // (`Z_REFCOUNT == 1`), so a later write to the property does not
         // show up in this array (bug 71336).
@@ -1055,9 +1055,9 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    // `zend_get_properties_no_lazy_init` uses the std properties table, not
+    // `get_properties_no_lazy_init` uses the std properties table, not
     // `get_properties_for` (which is what an array cast goes through), and
-    // `zend_proptable_to_symtable` turns a numeric name into an int key.
+    // `proptable_to_symtable` turns a numeric name into an int key.
     #[cfg(all(unix, feature = "ext-ev"))]
     let props = super::ev::properties(vm, &o, false).unwrap_or_else(|| vm.object_props_no_init(&o));
     #[cfg(not(all(unix, feature = "ext-ev")))]
@@ -1191,9 +1191,9 @@ fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let own = f.scope == Some(ce.id);
         return Zval::Bool(matches!(arg(args, 0), Zval::Obj(_)) || !private || own);
     }
-    // `zend_get_closure_invoke_method` is a handler, not a function-table
+    // `get_closure_invoke_method` is a handler, not a function-table
     // entry, so method_exists() special-cases it for both the class name and
-    // an object (zend_builtin_functions.c)
+    // an object (builtin_functions.c)
     if ce.lcname.as_bytes() == b"closure" && m == b"__invoke" {
         return Zval::Bool(true);
     }
@@ -1252,7 +1252,7 @@ fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if let Some(o) = obj {
         // an ancestor's private property is visible to the calling scope
-        // (`zend_std_has_property` ZEND_PROPERTY_EXISTS)
+        // (`std_has_property` PROPERTY_EXISTS)
         let name = ZStr::from_slice(&p);
         let scope = caller_scope(vm);
         return Zval::Bool(vm.property_exists_scoped(&o, &name, scope.as_ref()));
@@ -1332,7 +1332,7 @@ fn is_subclass_of(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 /// `get_declared_class_impl`: the declaring entry keeps `ce->name`; an alias
-/// key (`IS_ALIAS_PTR`) is the lowercased name `zend_register_class_alias_ex`
+/// key (`IS_ALIAS_PTR`) is the lowercased name `register_class_alias_ex`
 /// stored, so the same class entry is listed again under that spelling.
 fn declared_name(key: &ZStr, ce: &ClassEntry) -> Zval {
     if ce.lcname.as_bytes() == key.as_bytes() {
@@ -1383,7 +1383,7 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
             .iter()
             .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
             .filter(|(_, c)| c.is_interface())
-            // Zend walks EG(class_table), where each interface appears once;
+            // PHP walks EG(class_table), where each interface appears once;
             // ours is also listed in INTERFACES above, and a builtin interface
             // enters class_order when a class first needs it
             .filter(|(n, _)| {
@@ -1505,7 +1505,7 @@ fn spl_object_hash(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 /// One entry of `spl_autoload_functions` (`autoload_func_info`): the handler
 /// is resolved when it is registered, at the scope of the registering user
 /// code, so a later autoload calls the same function even if that scope is
-/// gone (`zend_is_callable_ex` uses the first parent user frame).
+/// gone (`is_callable_ex` uses the first parent user frame).
 #[derive(Clone)]
 pub struct Autoloader {
     pub func: crate::func::FuncRef,
@@ -1808,7 +1808,7 @@ fn iterator_to_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                         | Zval::Null
                         | Zval::Bool(_)
                         | Zval::Double(_) => {
-                            // zend_symtable_update: the key goes through
+                            // symtable_update: the key goes through
                             // zval_get_long / the null-offset deprecation
                             match vm.dim_to_key(&k, crate::vm::execute::DimCtx::Write) {
                                 Some(key) => {
@@ -1881,7 +1881,7 @@ fn iterator_apply(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Long(n)
 }
 
-/// `zend_get_object_type`: the lower-case kind word for a class entry.
+/// `get_object_type`: the lower-case kind word for a class entry.
 fn class_kind_name(ce: &crate::class::ClassEntry) -> &'static str {
     if ce.is_trait() {
         "trait"
@@ -1910,11 +1910,11 @@ fn class_alias(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         ));
         return Zval::Bool(false);
     };
-    // `zend_hash_add(CG(class_table), ...)` fails only for a name already
+    // `hash_add(CG(class_table), ...)` fails only for a name already
     // declared, so an internal class that has not been loaded yet is free
-    // (zend_API.c:3654)
+    // (API.c:3654)
     let lc = ZStr::new(alias.to_ascii_lowercase());
-    // `zend_assert_valid_class_name(lcname, "a class alias")`
+    // `assert_valid_class_name(lcname, "a class alias")`
     if crate::compile::RESERVED_CLASS_NAMES
         .iter()
         .any(|r| r.as_bytes() == lc.as_bytes())
@@ -1944,9 +1944,9 @@ fn class_alias(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         || crate::builtins::classes::is_builtin_class(vm, &lc)
             && vm.find_class_noload(&lc).is_some()
     {
-        // `zend_class_redeclaration_error_ex(E_WARNING, alias_name, ce)`: the
+        // `class_redeclaration_error_ex(E_WARNING, alias_name, ce)`: the
         // class in the message is the one being aliased, not the entry that
-        // already owns the name (zend_builtin_functions.c class_alias).
+        // already owns the name (builtin_functions.c class_alias).
         let alias_name = String::from_utf8_lossy(&alias);
         let msg = if ce.is_internal() {
             format!("Cannot redeclare {} {alias_name}", class_kind_name(&ce))
@@ -2005,7 +2005,7 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         ArrayHandle::new(ZArray::new())
     };
-    // `zend_get_executed_scope` skips internal frames (array_map, this
+    // `get_executed_scope` skips internal frames (array_map, this
     // function) and uses the user frame that created the call. A first-class
     // `clone(...)` made inside a method therefore still sees that method's
     // private `__clone`.
@@ -2160,7 +2160,7 @@ impl crate::object::NativeData for WeakMapData {
 }
 
 impl crate::object::NativeData for WeakMapIterData {
-    // Zend/zend_weakrefs.c: weakmap iterator get_gc is NULL.
+    // weakrefs.c: weakmap iterator get_gc is NULL.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {

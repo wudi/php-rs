@@ -1,9 +1,9 @@
 //! `php-fpm.conf` parsing and validation (`sapi/fpm/fpm/fpm_conf.c`).
 //!
-//! The ini dialect is Zend's (`zend_parse_ini_string` with
-//! `ZEND_INI_SCANNER_NORMAL`): sections, `key = value`, `key[] = value`,
+//! The ini dialect is PHP's (`parse_ini_string` with
+//! `INI_SCANNER_NORMAL`): sections, `key = value`, `key[] = value`,
 //! `include = glob`, quoted strings, and inline comments. Unknown entries are
-//! errors, so the parser keeps Zend's messages and line numbers.
+//! errors, so the parser keeps PHP's messages and line numbers.
 //!
 //! `-tt` (`fpm_conf_dump`) prints the whole effective configuration; the field
 //! order and the `undefined` placeholders are part of the output the FPM tests
@@ -685,7 +685,7 @@ impl Parser {
     fn entry(&mut self, name: &str, value: Option<&str>) -> R {
         let Some(value) = value else {
             let msg = format!(
-                "[{}:{}] value is NULL for a ZEND_INI_PARSER_ENTRY",
+                "[{}:{}] value is NULL for an INI entry",
                 self.file, self.line
             );
             return Err(self.fail(msg, level::ERROR));
@@ -709,18 +709,18 @@ impl Parser {
     }
 }
 
-/// The parts of one ini line Zend's scanner reports.
+/// The parts of one ini line PHP's scanner reports.
 enum IniLine {
     Section(String),
     Entry(String, Option<String>),
     Array(String, String, String),
-    /// a syntax error Zend reports as a parse failure (the caller prints the
+    /// a syntax error PHP reports as a parse failure (the caller prints the
     /// `syntax error` line itself)
     Bad,
     Skip,
 }
 
-/// Parse one line the way `zend_parse_ini_string` (NORMAL scanner) does for
+/// Parse one line the way `parse_ini_string` (NORMAL scanner) does for
 /// the syntax FPM configs use: `[section]`, `key = value`, `key[] = value`,
 /// `;`/`#` comments, quoted strings, and `on`/`off` left as strings.
 fn parse_ini_line(line: &str) -> IniLine {
@@ -739,7 +739,7 @@ fn parse_ini_line(line: &str) -> IniLine {
     };
     let mut key = raw_key.trim().to_string();
     let raw_trimmed = raw_val.trim();
-    // single quotes suppress ${VAR} expansion (zend_ini_scanner)
+    // single quotes suppress ${VAR} expansion (ini_scanner)
     let single_quoted = raw_trimmed.starts_with('\'');
     let mut value = unquote(raw_trimmed);
     // an unquoted value ends at an inline comment marker preceded by space
@@ -759,7 +759,7 @@ fn parse_ini_line(line: &str) -> IniLine {
     IniLine::Entry(key, Some(value))
 }
 
-/// `zend_ini_get_var`: `${NAME}` and `${NAME:-fallback}` from the environment.
+/// `ini_get_var`: `${NAME}` and `${NAME:-fallback}` from the environment.
 /// An unset name with no fallback expands to an empty string.
 fn expand_ini_env(value: &str) -> String {
     let b = value.as_bytes();

@@ -199,8 +199,8 @@ fn an_uncaught_exception_is_a_warning_and_the_shell_continues() {
 
 #[test]
 fn an_undefined_variable_warns_like_any_other_snippet() {
-    // The shell scope is Zend's global symbol table, not a reference: an
-    // undefined CV still reports itself (`zend_attach_symbol_table`).
+    // The shell scope is PHP's global symbol table, not a reference: an
+    // undefined CV still reports itself (`attach_symbol_table`).
     check(
         shell("undef", b"echo $nope;\n"),
         "Interactive shell\n\n\nWarning: Undefined variable $nope in php shell code on line 1\n",

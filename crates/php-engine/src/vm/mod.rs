@@ -1,4 +1,4 @@
-//! The executor (`zend_execute.c` / `zend_vm_def.h`).
+//! The executor (`execute.c` / `vm_def.h`).
 
 #![deny(unsafe_code)]
 
@@ -69,26 +69,26 @@ pub mod fflags {
     pub const HOOK: u32 = 1 << 9;
     /// shutdown / destructor call: don't report as nested
     pub const DTOR: u32 = 1 << 10;
-    /// bottom frame of a fiber (`zend_fiber_function`)
+    /// bottom frame of a fiber (`fiber_function`)
     pub const FIBER_ENTRY: u32 = 1 << 11;
     /// ... whose resumer is not linked (fiber being destroyed)
     pub const FIBER_UNLINKED: u32 = 1 << 12;
-    /// `ZEND_ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
+    /// `ACC_CALL_VIA_TRAMPOLINE` frame (attribute newInstance): a dummy
     /// user frame carrying the file/line an internal caller fakes for the trace
     pub const TRAMPOLINE: u32 = 1 << 13;
-    /// `ZEND_CALL_DYNAMIC`: the callee was a value (`$f()`), not a name
+    /// `CALL_DYNAMIC`: the callee was a value (`$f()`), not a name
     pub const DYNAMIC: u32 = 1 << 14;
     /// `set_exception_handler` call: a top-level frame with no caller location
     pub const EXC_HANDLER: u32 = 1 << 15;
     /// user error handler: its caller is the user op that raised the warning,
-    /// not the builtin frame Zend never pushes for a frameless icall
+    /// not the builtin frame PHP never pushes for a frameless icall
     pub const ERROR_HANDLER: u32 = 1 << 18;
     /// `-a`'s persistent shell scope: the snippet frames' caller
     /// (`readline_cli.c:readline_shell_run`'s NULL scope)
     pub const SHELL: u32 = 1 << 16;
     /// include/eval frame whose CVs are attached to the caller's variables
-    /// (`ZEND_CALL_HAS_SYMBOL_TABLE`): a CV aliased to an UNDEF cell is an
-    /// undefined variable, exactly like Zend's plain UNDEF CV slot
+    /// (`CALL_HAS_SYMBOL_TABLE`): a CV aliased to an UNDEF cell is an
+    /// undefined variable, exactly like PHP's plain UNDEF CV slot
     pub const ATTACHED: u32 = 1 << 17;
     /// a delegating generator's frame standing in for
     /// `orig_generator->execute_fake` while its delegate is cleaned up: the
@@ -119,8 +119,8 @@ pub struct Call {
     pub is_ctor: bool,
     /// the function was found via a dynamic callable (`$f()`, callbacks)
     pub dynamic: bool,
-    /// `ZEND_CALL_HAS_EXTRA_NAMED_PARAMS`: a magic trampoline saw a named
-    /// argument it cannot pass on (`zend_closure_call_magic`)
+    /// `CALL_HAS_EXTRA_NAMED_PARAMS`: a magic trampoline saw a named
+    /// argument it cannot pass on (`closure_call_magic`)
     pub extra_named: bool,
     /// The caller supplied its own receiver implicitly.
     pub implicit_this: bool,
@@ -152,7 +152,7 @@ pub enum Seg {
     Dim(Option<Zval>),
     /// `[cv]`. Read at use time, after the container has been observed:
     /// an undefined-variable handler must not see a container that was
-    /// fetched only after it ran (`zend_fetch_dimension_address_read`).
+    /// fetched only after it ran (`fetch_dimension_address_read`).
     DimCv(u32),
     Obj(Zval),
 }
@@ -213,7 +213,7 @@ pub struct FrameCold {
     /// after the current generator's frame).
     pub prev: Option<frame_owner::OwnedFrame>,
     /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
-    /// like Zend's ZEND_LIVE_SILENCE live ranges
+    /// like PHP's LIVE_SILENCE live ranges
     pub silence: call_buffer::FrameControlBuffer<(u32, i64)>,
 }
 
@@ -382,9 +382,9 @@ pub struct Constant {
     /// declared name with the namespace part canonicalized (the hashtable key
     /// lowercases it; `ReflectionConstant::getName` needs the real spelling)
     pub name: ZStr,
-    /// `zend_constant.filename`: the file a user constant was defined in
+    /// `constant.filename`: the file a user constant was defined in
     pub filename: Option<ZStr>,
-    /// `zend_constant.attributes`
+    /// `constant.attributes`
     pub attrs: Vec<crate::func::AttrDecl>,
 }
 
@@ -404,7 +404,7 @@ pub struct ObBuffer {
     pub data: crate::byte_buffer::ByteBuffer,
     pub callback: Option<Zval>,
     pub chunk_size: usize,
-    /// Zend's handler flags are a C int; the input API still accepts a PHP long.
+    /// PHP's handler flags are a C int; the input API still accepts a PHP long.
     pub flags: i32,
     pub name: ZStr,
     /// PHP_OUTPUT_HANDLER_DISABLED: a handler that threw is no longer called
@@ -463,7 +463,7 @@ pub struct FpmWorkerHooks {
 pub struct ServerRequest {
     /// `sapi_cli_server_register_variables`'s `$_SERVER` entries, in order
     pub server: Vec<(Vec<u8>, Vec<u8>)>,
-    /// the request headers, lowercased name => value (Zend's `headers`)
+    /// the request headers, lowercased name => value (PHP's `headers`)
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// `getallheaders()`'s array: the headers in their original case
     pub headers_original_case: Vec<(Vec<u8>, Vec<u8>)>,
@@ -525,7 +525,7 @@ pub struct VmState {
         crate::class::ClassId,
         Vec<crate::vm::classes::VarianceObligation>,
     >,
-    /// class ids with `ZEND_ACC_UNRESOLVED_VARIANCE`: linked, but their
+    /// class ids with `ACC_UNRESOLVED_VARIANCE`: linked, but their
     /// inherited signatures are still unchecked
     pub unresolved_variance: crate::array::FastHashSet<crate::class::ClassId>,
     /// `CG(unlinked_uses)`: classes a variance check observed while they
@@ -544,10 +544,10 @@ pub struct VmState {
     /// fetch of that constant must not report it again
     pub deprecating: Vec<ZStr>,
     /// `EG(filename_override)`/`EG(lineno_override)` while a class constant or
-    /// property default is evaluated (zend_ast.c:569): exceptions raised there
+    /// property default is evaluated (ast.c:569): exceptions raised there
     /// report the declaring file and the AST's own line
     pub const_expr_loc: Option<(ZStr, u32)>,
-    /// `zend_get_attribute_object` evaluates the attribute arguments before it
+    /// `get_attribute_object` evaluates the attribute arguments before it
     /// pushes its declaration-site frame, so a backtrace taken then carries
     /// the override's file/line but no `[constant expression]` frame
     pub const_expr_no_frame: bool,
@@ -563,15 +563,15 @@ pub struct VmState {
     pub(crate) parallel_input_opened: Option<bool>,
     #[cfg(feature = "ext-parallel")]
     pub(crate) parallel_interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// `EG(delayed_oom)`: the soft memory limit was crossed, but Zend keeps
+    /// `EG(delayed_oom)`: the soft memory limit was crossed, but PHP keeps
     /// running until the main script or a PHP call reaches its interrupt.
     pub delayed_oom: Option<crate::mem::DelayedOom>,
     /// This thread's `safepoint` word, polled after every opcode.
     pub(crate) safepoint: crate::safepoint::Flags,
-    /// `php -r` uses zend_eval_string: it has no zend_execute_script hook at
+    /// `php -r` uses eval_string: it has no execute_script hook at
     /// its end, so an OOM left pending by the eval body is not reported
     pub direct_mode: bool,
-    /// a delayed OOM is being raised: Zend unwinds the userland stack first,
+    /// a delayed OOM is being raised: PHP unwinds the userland stack first,
     /// so the fatal's trace keeps only the allocating call
     pub oom_unwind: bool,
     pub ob: Vec<ObBuffer>,
@@ -657,7 +657,7 @@ pub struct VmState {
     pub in_error_handler: u32,
     /// the next user call is `set_exception_handler`'s (a top-level frame)
     pub exc_handler_call: bool,
-    /// the next call is the user error handler (`zend_error`'s `call_user_function`)
+    /// the next call is the user error handler (`error`'s `call_user_function`)
     pub error_handler_call: bool,
     pub recording_errors: Option<Vec<RecordedError>>,
     pub bypass_error_handler: bool,
@@ -666,10 +666,10 @@ pub struct VmState {
     pub included: crate::array::FastHashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: crate::array::FastHashMap<ZStr, ZStr>,
-    /// `zend_ini_entry.modified` with PHP_INI_SYSTEM: names a
+    /// `ini_entry.modified` with PHP_INI_SYSTEM: names a
     /// `php_admin_value`/`php_admin_flag` locked so a later `.user.ini` or
     /// `ini_set` cannot change them (`fpm_php_apply_defines_ex` with
-    /// ZEND_INI_SYSTEM). Keyed by the lower-cased directive name.
+    /// INI_SYSTEM). Keyed by the lower-cased directive name.
     pub ini_system: std::collections::HashSet<ZStr>,
     /// the startup configuration hash (`PG(configuration_hash)`): what
     /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
@@ -696,7 +696,7 @@ pub struct VmState {
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
     /// `EG(ticks_count)`
     pub ticks_count: u32,
-    /// `zend_fiber_switch_blocking` (zend_fibers.c:187): non-zero inside a
+    /// `fiber_switch_blocking` (fibers.c:187): non-zero inside a
     /// tick function / signal dispatcher, where a switch must fail
     pub fiber_switch_blocking: u32,
     /// `spl_autoload_functions`: the resolved handler, its object and the
@@ -747,7 +747,7 @@ pub struct VmState {
     /// this class instead of reporting them (main.c:1368).
     pub error_throw: Option<&'static [u8]>,
     /// the typed property an `ASSIGN_REF` target resolved to
-    /// (`zend_assign_to_property_reference`'s prop_info)
+    /// (`assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<crate::class::PropInfoRef>,
     /// lowercase builtin function name -> handler (shared Rc, COW on `disable_functions`)
     pub builtin_fns:
@@ -792,14 +792,14 @@ pub struct VmState {
     /// the shutdown close: closed ones stay here as a weak ref that no longer
     /// upgrades
     pub resources: Vec<std::rc::Weak<crate::resource::Resource>>,
-    /// Streams an internal include opened through a user wrapper. Zend keeps
+    /// Streams an internal include opened through a user wrapper. PHP keeps
     /// them in EG(regular_list) until the file handle is destroyed, so a
     /// read that bails leaves them for the shutdown close (gh19844).
     pub include_streams: Vec<std::rc::Rc<crate::resource::Resource>>,
     /// `FG(default_context)`, created on first use
     pub default_context: Option<Zval>,
     /// `auto_globals_jit` superglobals the compiler has referenced
-    /// (`zend_is_auto_global`): created when the main frame starts
+    /// (`is_auto_global`): created when the main frame starts
     jit_globals: std::cell::RefCell<Vec<Vec<u8>>>,
 }
 
@@ -1106,7 +1106,7 @@ impl Vm<'_> {
             return Err(crate::builtins::extensions::RegistryError::MissingCore);
         }
         // a fresh engine: `gc_reset()` starts the collector's clock. The CLI
-        // applies `-d` values after building the Vm, so `zend.enable_gc=0`
+        // applies `-d` values after building the Vm, so disabling GC
         // still overrides the reset's default.
         crate::vm::gc::reset();
         crate::metrics::record_vm_start();
@@ -1298,7 +1298,7 @@ impl Vm<'_> {
             true,
         );
         // REGISTER_INI_ENTRIES also runs the stack handlers on their defaults,
-        // so `zend_call_stack_init` computes the limit even without `-d`
+        // so `call_stack_init` computes the limit even without `-d`
         for k in ["zend.max_allowed_stack_size", "zend.reserved_stack_size"] {
             let _ = crate::builtins::errfuncs::ini_set_impl(
                 &mut vm,
@@ -1390,7 +1390,7 @@ impl Vm<'_> {
             return Some(f.clone());
         }
         if let Some(&handler) = self.builtin_fns.get(key) {
-            // An internal function entry lives in Zend's persistent heap, so its
+            // An internal function entry lives in PHP's persistent heap, so its
             // first call does not show up in memory_get_usage()
             let _persistent = crate::mem::pause();
             let f = crate::builtins::declarations::make_builtin_func(self, key, handler);
@@ -1450,8 +1450,8 @@ impl Vm<'_> {
         let mut buffer = [0; 128];
         let lc = lowercase_lookup_name(name, &mut buffer);
         if self.linking.contains_key(lc.as_ref()) {
-            // `zend_lookup_class_ex` returns NULL for an entry that is not
-            // LINKED; only `zend_lookup_class_allow_unlinked` sees it
+            // `lookup_class_ex` returns NULL for an entry that is not
+            // LINKED; only `lookup_class_allow_unlinked` sees it
             return None;
         }
         self.find_linked_class(&lc)
@@ -1464,8 +1464,8 @@ impl Vm<'_> {
         crate::builtins::classes::load_builtin_class(self, key)
     }
 
-    /// `zend_lookup_class_ex(..., ZEND_FETCH_CLASS_ALLOW_UNLINKED |
-    /// ZEND_FETCH_CLASS_NO_AUTOLOAD)`: the signature checker and
+    /// `lookup_class_ex(..., FETCH_CLASS_ALLOW_UNLINKED |
+    /// FETCH_CLASS_NO_AUTOLOAD)`: the signature checker and
     /// `unlinked_instanceof` are the only users. Observing an unlinked or
     /// nearly-linked entry records it in `CG(unlinked_uses)`.
     pub fn find_class_allow_unlinked(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
@@ -1482,9 +1482,9 @@ impl Vm<'_> {
         Some(ce)
     }
 
-    /// `zend_lookup_class`: declared classes, then autoloaders.
+    /// `lookup_class`: declared classes, then autoloaders.
     pub fn find_class(&mut self, name: &[u8]) -> Option<Rc<ClassEntry>> {
-        // `zend_lookup_class_ex` finds the entry in the class table but, since
+        // `lookup_class_ex` finds the entry in the class table but, since
         // this fetch did not ask for an unlinked class, returns NULL right
         // there -- before the autoload section.
         let name = name.strip_prefix(b"\\").unwrap_or(name);
@@ -1514,7 +1514,7 @@ impl Vm<'_> {
             return None;
         }
         let lc = ZStr::new(key.into_owned());
-        // `zend_lookup_class_ex`'s `EG(in_autoload)` guard: a name whose
+        // `lookup_class_ex`'s `EG(in_autoload)` guard: a name whose
         // autoloader already runs still reaches the other loaders. When that
         // outer autoload was the one linking a class that failed, the nested
         // fetch reports the failure against the name that was asked for.
@@ -1522,7 +1522,7 @@ impl Vm<'_> {
             return None;
         }
         self.autoloading.insert(lc.clone());
-        // `zend_lookup_class_ex` clears the const-expression location for the
+        // `lookup_class_ex` clears the const-expression location for the
         // duration of the autoload, so errors inside the loader report the
         // loader's file and line
         let saved_loc = self.const_expr_loc.take();
@@ -1556,7 +1556,7 @@ impl Vm<'_> {
         self.classes.get(&lc).cloned()
     }
 
-    /// `spl_perform_autoload`'s `zend_call_known_function`: the registered
+    /// `spl_perform_autoload`'s `call_known_function`: the registered
     /// handler runs directly, without re-resolving the callable (so a
     /// protected method registered from its own class is called, not
     /// `__call`).
@@ -1578,7 +1578,7 @@ impl Vm<'_> {
             .or_else(|| self.builtin_constants.map.get(key))
     }
 
-    /// `zend_deprecated_constant` at the current location.
+    /// `deprecated_constant` at the current location.
     pub fn deprecated_constant(&mut self, name: &[u8]) {
         let entry = self
             .get_constant_entry(name)
@@ -1590,7 +1590,7 @@ impl Vm<'_> {
                 })
             })
             .cloned();
-        // the message may read this very constant: Zend builds the suffix once,
+        // the message may read this very constant: PHP builds the suffix once,
         // so a re-entrant report of the same constant is skipped
         let id = ZStr::from_slice(name);
         if self.deprecating.contains(&id) {
@@ -1698,7 +1698,7 @@ impl Vm<'_> {
         self.define_constant_ex(name, value, internal, Vec::new())
     }
 
-    /// `zend_register_constant`: the namespace part of the key is lowercased,
+    /// `register_constant`: the namespace part of the key is lowercased,
     /// the constant's own name keeps its case.
     pub fn define_constant_ex(
         &mut self,
@@ -1771,7 +1771,7 @@ impl Vm<'_> {
         self.ob_running = false;
         self.output_activated = false;
         self.ob.clear();
-        // The handler frame holds the callback Zend only borrows. Dropping it
+        // The handler frame holds the callback PHP only borrows. Dropping it
         // frees captured variables (gh20906) and an invokable object's last
         // reference (gh20352). `$this` stays so the fatal's trace still prints
         // `->`. Destructors are only queued by Drop, and the fatal below sets
@@ -1813,10 +1813,10 @@ impl Vm<'_> {
         !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
     }
 
-    /// The innermost user frame's file and line (`zend_get_executed_filename`).
-    /// After the main script returned its frame is still on the stack but Zend
+    /// The innermost user frame's file and line (`get_executed_filename`).
+    /// After the main script returned its frame is still on the stack but PHP
     /// cleared `EG(current_execute_data)`, so the walk finds nothing and
-    /// reports "[no active file]" (zend_execute_API.c:660).
+    /// reports "[no active file]" (execute_API.c:660).
     pub fn executed_location(&self) -> (ZStr, u32) {
         let idx = self
             .frames
@@ -1833,7 +1833,7 @@ impl Vm<'_> {
     }
 
     /// `EX(opline)` for the op about to run: the VM's interrupt check fires
-    /// after a handler and before that op executes (`zend_interrupt_helper`
+    /// after a handler and before that op executes (`interrupt_helper`
     /// saves the upcoming opline), so a timeout reports its line.
     pub fn next_location(&self) -> (ZStr, u32) {
         let idx = self
@@ -1869,7 +1869,7 @@ impl Vm<'_> {
         self.frames.last().and_then(|f| f.this.clone())
     }
 
-    /// `zend_get_this_object` (zend_execute_API.c:1329): skip internal
+    /// `get_this_object` (execute_API.c:1329): skip internal
     /// functions without a class scope; anything else ends the search.
     pub fn this_object(&self) -> Option<ZObj> {
         for f in self.frames.iter().rev() {
@@ -1892,7 +1892,7 @@ impl Vm<'_> {
     }
 
     /// `EX(prev_execute_data)`, skipping internal frames with no counterpart
-    /// in a Zend backtrace. `None` once the main script returned, when Zend has
+    /// in a PHP backtrace. `None` once the main script returned, when PHP has
     /// cleared `EG(current_execute_data)`.
     pub fn caller_frame(&self) -> Option<usize> {
         let n = self.frames.len();
@@ -1906,7 +1906,7 @@ impl Vm<'_> {
         Some(n - 1)
     }
 
-    /// `EX(prev_execute_data) && (ZEND_CALL_INFO(ex) & ZEND_CALL_CODE)`:
+    /// `EX(prev_execute_data) && (CALL_INFO(ex) & CALL_CODE)`:
     /// whether the caller is a non-function frame: the main script, an
     /// include/eval body or a closure's top level.
     pub fn caller_is_code_frame(&self, fi: usize) -> bool {
@@ -1916,7 +1916,7 @@ impl Vm<'_> {
 
     /// Where a name lives for frame `fi`: the owning frame and its CV slot, or
     /// `None` for the frame's dynamic symbol table. An include/eval shares the
-    /// caller's symbol table (zend_execute.c:4513), so a name that is not one
+    /// caller's symbol table (execute.c:4513), so a name that is not one
     /// of its own CVs resolves against the includer.
     fn var_owner(&self, fi: usize, name: &[u8]) -> (usize, Option<u32>) {
         let mut i = fi;
@@ -2001,7 +2001,7 @@ impl Vm<'_> {
         } else {
             ZArray::new()
         };
-        // Zend's main symbol table is one hash: CVs and dynamic names share
+        // PHP's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.
         let (early, late) = match f.cold.as_deref() {
@@ -2201,7 +2201,7 @@ impl Vm<'_> {
         self.exit_status
     }
 
-    /// `php -r`: `zend_eval_string_ex(exec_direct, NULL, "Command line code", 1)`
+    /// `php -r`: `eval_string_ex(exec_direct, NULL, "Command line code", 1)`
     /// (sapi/cli/php_cli.c:990). The code is scanned as if it followed an open
     /// tag, so a leading `<?php` is a syntax error and `?>` still works.
     pub fn run_direct(&mut self, code: &str) -> i32 {
@@ -2405,9 +2405,9 @@ impl Vm<'_> {
 
     /// `php_lint_script` over an in-memory source (`-l` from stdin).
     pub fn lint_source(&mut self, src: &[u8], filename: &[u8]) -> i32 {
-        // `zend_compile_file` reports a compile error through zend_error_cb;
+        // `compile_file` reports a compile error through error_cb;
         // a parse error arrives as a ParseError the lint path reports with
-        // `zend_exception_error(EG(exception), E_ERROR)` (main.c:2838)
+        // `exception_error(EG(exception), E_ERROR)` (main.c:2838)
         self.main_file = ZStr::from_slice(filename);
         self.main_finished = false;
         if !self.start_request() {
@@ -2497,7 +2497,7 @@ impl Vm<'_> {
                 self.ini_script(b"auto_append_file"),
             )
         };
-        // Initialize Zend OPcache (INI validation, blacklist, file cache, restart).
+        // Initialize OPcache (INI validation, blacklist, file cache, restart).
         crate::builtins::opcache::startup(self);
         if self.bailout || self.exiting {
             return None;
@@ -2574,12 +2574,12 @@ impl Vm<'_> {
                 }
                 if self.exception.is_none() && !self.bailout && !self.exiting {
                     self.execute(0);
-                    // zend_execute_script (files) reports an OOM left pending
-                    // by the script; zend_eval_string (`php -r`) does not
+                    // execute_script (files) reports an OOM left pending
+                    // by the script; eval_string (`php -r`) does not
                     if !self.direct_mode {
                         self.handle_delayed_oom();
                     }
-                    // zend_execute has returned: EG(current_execute_data) is
+                    // execute has returned: EG(current_execute_data) is
                     // NULL, so post-main calls have no caller script frame
                     self.main_finished = true;
                     if self.exception.is_some() && !self.exiting {
@@ -2609,7 +2609,7 @@ impl Vm<'_> {
     }
 
     /// The `auto_prepend_file`/`auto_append_file` value, resolved like
-    /// `php_execute_script_ex`'s `zend_stream_init_filename`: an empty string
+    /// `php_execute_script_ex`'s `stream_init_filename`: an empty string
     /// means "none", anything else is a path or a wrapper URL.
     fn ini_script(&self, name: &[u8]) -> Option<Vec<u8>> {
         match self.ini.get(name) {
@@ -2619,7 +2619,7 @@ impl Vm<'_> {
     }
 
     /// Run one of those ini scripts, in the request that is already open.
-    /// `zend_execute_script` resolves the path, so include_path applies and a
+    /// `execute_script` resolves the path, so include_path applies and a
     /// missing file is a fatal "Failed opening ... for inclusion".
     fn run_ini_script(&mut self, path: &[u8]) {
         let resolved = self.resolve_include_path(0, path);
@@ -2782,7 +2782,7 @@ impl Vm<'_> {
         self.ob_start(None, chunk, 112, ZStr::from("default output handler"));
     }
 
-    /// `zend_attach_symbol_table`: a main script's CVs take the value of the
+    /// `attach_symbol_table`: a main script's CVs take the value of the
     /// same-named global, and the rest stay in the symbol table.
     fn attach_symbols(&mut self, syms: ZArray) {
         for (k, v) in syms.iter() {
@@ -2816,7 +2816,7 @@ impl Vm<'_> {
     /// php_hash_environment / php_register_server_variables for the CLI.
     fn init_superglobals(&mut self) {
         use crate::array::Key;
-        // php_build_argv runs before zend_activate_auto_globals, so argv/argc
+        // php_build_argv runs before activate_auto_globals, so argv/argc
         // come first in $GLOBALS
         let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
         let argc = argv.len() as i64;
@@ -2923,8 +2923,8 @@ impl Vm<'_> {
         drop(self.var_replace(0, b"_SERVER", server));
     }
 
-    /// `zend_is_auto_global`: a jit auto-global is created at the first
-    /// compiled reference to it (main/php_variables.c, zend_compile.c:1974).
+    /// `is_auto_global`: a jit auto-global is created at the first
+    /// compiled reference to it (main/php_variables.c, compile.c:1974).
     /// The CLI creates `$_SERVER` up front and `argv`/`argc` before that, so
     /// those keep their order; `$_ENV`/`$_REQUEST` appear when first named.
     pub fn activate_auto_global(&self, name: &[u8]) {
@@ -2946,7 +2946,7 @@ impl Vm<'_> {
     pub(crate) fn create_jit_globals(&mut self) {
         let pending: Vec<Vec<u8>> = std::mem::take(&mut *self.jit_globals.borrow_mut());
         for name in pending {
-            // zend_is_auto_global only calls the create hook for an inactive
+            // is_auto_global only calls the create hook for an inactive
             // auto-global. A script that already assigned $_REQUEST (WordPress's
             // wp_magic_quotes) must keep its value when a later include first
             // names the superglobal (phpinfo.rs:1517 depends on the same rule).
@@ -3100,7 +3100,7 @@ impl Vm<'_> {
             }
             // `php_auto_globals_create_server`: register_argc_argv derives
             // argv/argc from the query string under server SAPIs (deprecated).
-            // Zend emits the notice with the lineno of the first `$_SERVER`
+            // PHP emits the notice with the lineno of the first `$_SERVER`
             // access (often a dead helper that still anchors the auto-global);
             // we eagerly build $_SERVER at request start, so attribute the
             // notice to the first `$_SERVER` in the main file when present.
@@ -3353,11 +3353,11 @@ impl Vm<'_> {
         // produced no output, so a registered header callback still runs
         // (main/output.c:181)
         self.send_headers();
-        // main.c:2013: zend_deactivate() -> zend_ini_deactivate runs after the
+        // main.c:2013: deactivate() -> ini_deactivate runs after the
         // extensions' RSHUTDOWN
         crate::builtins::errfuncs::ini_deactivate(self);
-        // zend_shutdown_executor_values closes every resource in reverse
-        // insertion order (zend_execute_API.c:277): a stream's write chain is
+        // shutdown_executor_values closes every resource in reverse
+        // insertion order (execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()
         self.close_resources();
         self.extensions.clone().post_request_shutdown(self);
@@ -3366,8 +3366,8 @@ impl Vm<'_> {
         let _ = self.out.flush();
     }
 
-    /// `zend_close_rsrc_list`: the resource list, newest first. A
-    /// `stream_close()` that bails does not stop it: Zend catches the bailout
+    /// `close_rsrc_list`: the resource list, newest first. A
+    /// `stream_close()` that bails does not stop it: PHP catches the bailout
     /// and retries the list, so the remaining streams still close.
     fn close_resources(&mut self) {
         // Release BG(last_http_headers) before closing open streams so a
@@ -3377,7 +3377,7 @@ impl Vm<'_> {
         let had_exiting = self.exiting;
         let mut bailed = false;
         let mut exited = false;
-        // zend_close_rsrc_list walks the list newest first and restarts from
+        // close_rsrc_list walks the list newest first and restarts from
         // the top when a destructor registers a resource (an include inside a
         // user wrapper's stream_close), so STDERR outlives those callbacks
         loop {
@@ -3400,7 +3400,7 @@ impl Vm<'_> {
                 }
             };
             // a pending bailout or exit from the script must not keep the
-            // userland close from running (zend_close_rsrc_list retries)
+            // userland close from running (close_rsrc_list retries)
             self.bailout = false;
             self.exiting = false;
             match filter {
@@ -3435,19 +3435,19 @@ impl Vm<'_> {
                 self.memory_overflow();
                 self.report_oom_now();
             }
-            // zend_call_function's tail interrupt check reports an OOM the
+            // call_function's tail interrupt check reports an OOM the
             // shutdown function queued, and bails out of the whole list
             if self.delayed_oom.is_some() && !self.bailout {
                 self.handle_delayed_oom();
             }
             if self.exception.is_some() && !self.exiting {
                 self.uncaught_exception();
-                // E_ERROR bails out of `zend_hash_apply`, so the remaining
+                // E_ERROR bails out of `hash_apply`, so the remaining
                 // shutdown functions are skipped (basic_functions.c:1650)
                 return;
             }
             // exit() bails out of the shutdown-function list
-            // (`php_call_shutdown_functions`'s zend_try); destructors still run
+            // (`php_call_shutdown_functions`'s try); destructors still run
             if self.bailout || self.exiting {
                 return;
             }
@@ -3456,14 +3456,14 @@ impl Vm<'_> {
         }
     }
 
-    /// The ZEND_TICKS handler (zend_vm_def.h:8028).
+    /// The TICKS handler (vm_def.h:8028).
     pub fn run_ticks(&mut self, ticks: u32) {
         self.ticks_count += 1;
         if self.ticks_count < ticks {
             return;
         }
         self.ticks_count = 0;
-        // `zend_fiber_switch_block()`: a tick handler may not switch fibers
+        // `fiber_switch_block()`: a tick handler may not switch fibers
         self.ext.fiber_switch_blocking += 1;
         // pcntl's RINIT registers its dispatcher with php_add_tick_function, so
         // it runs before any register_tick_function callback
@@ -3480,8 +3480,8 @@ impl Vm<'_> {
                     self.tick_functions[i].0.clone(),
                     self.tick_functions[i].1.clone(),
                 );
-                // ZEND_TICKS: a tick function may not switch fibers
-                // (zend_vm_def.h:8037)
+                // TICKS: a tick function may not switch fibers
+                // (vm_def.h:8037)
                 self.fiber_switch_blocking += 1;
                 self.call_value(&cb, args);
                 self.fiber_switch_blocking -= 1;
@@ -3498,7 +3498,7 @@ impl Vm<'_> {
         self.ext.fiber_switch_blocking -= 1;
     }
 
-    /// `shutdown_destructors` + `zend_objects_store_call_destructors`.
+    /// `shutdown_destructors` + `objects_store_call_destructors`.
     pub fn call_global_destructors(&mut self) {
         self.in_shutdown = true;
         self.exiting = false;
@@ -3571,7 +3571,7 @@ impl Vm<'_> {
         }
         // remaining objects in creation (handle) order. The sweep repeats
         // because `objects->top` grows while it runs: an object a destructor
-        // creates is destructed by the same loop (zend_objects_API.c:46), and
+        // creates is destructed by the same loop (objects_API.c:46), and
         // it gets a fresh handle (`EG_FLAGS_OBJECT_STORE_NO_REUSE`).
         crate::object::set_no_reuse(true);
         loop {
@@ -3613,7 +3613,7 @@ impl Vm<'_> {
         crate::object::set_no_dtors(true);
     }
 
-    /// `zend_object_make_lazy`'s "reset an object" destructor call
+    /// `object_make_lazy`'s "reset an object" destructor call
     /// (`obj->handlers->dtor_obj(obj)`), which also covers native handlers.
     pub fn call_destructor_now(&mut self, o: &ZObj) {
         if o.flags() & crate::object::oflags::NATIVE_DTOR != 0 {
@@ -3626,7 +3626,7 @@ impl Vm<'_> {
     }
 
     /// Close streams whose last reference was dropped without `fclose()`:
-    /// Zend's resource destructor still runs the write chain's closing flush
+    /// PHP's resource destructor still runs the write chain's closing flush
     /// and the wrapper's `stream_close`. True when it closed at least one.
     fn drain_stream_dtors(&mut self) -> bool {
         let streams = crate::resource::take_stream_dtors();
@@ -3691,13 +3691,13 @@ impl Vm<'_> {
         if self.bailout || self.abandoning {
             return;
         }
-        // zend_objects_destroy_object: only callable from an accessible scope;
+        // objects_destroy_object: only callable from an accessible scope;
         // during shutdown (no current execute data) it is skipped with a warning.
         if d.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) != 0 {
             let vis = objects::visibility_str(d.flags);
             let name = o.class_name().c_str().to_string();
             if self.in_shutdown {
-                // no current execute data: Zend warns and skips the destructor
+                // no current execute data: PHP warns and skips the destructor
                 self.error_at(
                     errors::E::WARNING,
                     &format!(
@@ -3733,7 +3733,7 @@ impl Vm<'_> {
                 return;
             }
         }
-        // a pending exception is preserved and chained like zend_objects_destroy_object
+        // a pending exception is preserved and chained like objects_destroy_object
         let saved = self.exception.take();
         let saved_exiting = self.exiting;
         if saved_exiting {
@@ -3749,9 +3749,9 @@ impl Vm<'_> {
             }
         }
         if self.exception.is_some() && self.frames.len() <= 1 && self.in_shutdown {
-            // zend_exception_error(E_ERROR) bails out of
-            // `zend_objects_store_call_destructors`, so no further destructor
-            // runs (zend_execute_API.c:268)
+            // exception_error(E_ERROR) bails out of
+            // `objects_store_call_destructors`, so no further destructor
+            // runs (execute_API.c:268)
             self.uncaught_exception();
             self.bailout = true;
             self.exiting = true;
@@ -3779,7 +3779,7 @@ pub fn set_reserved_stack(size: usize) {
 }
 
 /// `OnUpdateReservedStackSize` default: 32K, plus the alloca limit on
-/// platforms where php-src defines `ZEND_ALLOCA_MAX_SIZE` (all but Apple).
+/// platforms where php-src defines `ALLOCA_MAX_SIZE` (all but Apple).
 fn default_reserved_stack() -> usize {
     if cfg!(target_os = "macos") {
         32 * 1024
@@ -3792,14 +3792,14 @@ pub fn max_allowed_stack() -> i64 {
     MAX_ALLOWED.with(|m| m.get())
 }
 
-/// `zend_call_stack_position`: an approximation of the current stack pointer.
+/// `call_stack_position`: an approximation of the current stack pointer.
 #[inline(always)]
 pub fn stack_position() -> usize {
     let a = 0u8;
     std::hint::black_box(&a) as *const u8 as usize
 }
 
-/// `zend_call_stack_init` + `zend_call_stack_limit` for `size` (0 = detect
+/// `call_stack_init` + `call_stack_limit` for `size` (0 = detect
 /// the stack size, -1 = unchecked). Cached in the thread-local so every
 /// check is a single comparison.
 pub fn stack_limit(size: i64) -> usize {
@@ -3811,7 +3811,7 @@ pub fn stack_limit(size: i64) -> usize {
     if size == -1 {
         return 0;
     }
-    // `zend_call_stack_get`: the real stack top, so the reserved size is a
+    // `call_stack_get`: the real stack top, so the reserved size is a
     // full reserve and not partly spent by the init frame
     let (base, native_size) = STACK_BOUNDS.with(|bounds| {
         if bounds.get().0 == 0 {
@@ -3841,8 +3841,8 @@ pub fn stack_limit(size: i64) -> usize {
     below + reserved
 }
 
-/// `zend_fiber_stack_limit`: a fiber stack's own limit, `reserved` bytes
-/// above its bottom (`zend_fibers.c:338`).
+/// `fiber_stack_limit`: a fiber stack's own limit, `reserved` bytes
+/// above its bottom (`fibers.c:338`).
 pub fn fiber_stack_limit(size: usize) -> usize {
     let reserved = RESERVED.with(|r| match r.get() {
         0 => default_reserved_stack(),
@@ -3853,12 +3853,12 @@ pub fn fiber_stack_limit(size: usize) -> usize {
 }
 
 impl Vm<'_> {
-    /// `zend_call_stack_overflowed(EG(stack_limit))` followed by
-    /// `zend_call_stack_size_error`: recursive builtin helpers call this at
+    /// `call_stack_overflowed(EG(stack_limit))` followed by
+    /// `call_stack_size_error`: recursive builtin helpers call this at
     /// entry and stop when it reports true.
-    /// `zend_forbid_dynamic_call`: extract()/compact()/func_get_args() and
+    /// `forbid_dynamic_call`: extract()/compact()/func_get_args() and
     /// friends reach into the caller's variables, which a `$f()` call cannot
-    /// name (zend_API.h:901).
+    /// name (API.h:901).
     pub fn forbid_dynamic_call(&mut self) -> bool {
         let Some(f) = self.frames.last() else {
             return false;
@@ -3871,13 +3871,13 @@ impl Vm<'_> {
         true
     }
 
-    /// `zend_call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
+    /// `call_stack_overflowed(EG(stack_limit))`: the bare predicate, for
     /// call sites that report exhaustion their own way (json sets
     /// JSON_ERROR_DEPTH, var.c prints "nesting level too deep").
     ///
     /// The reserved size alone (32K by default) is too little for a Rust
     /// frame's error path, so the check fires this much earlier; the message
-    /// still reports Zend's `stack_base - stack_limit`.
+    /// still reports PHP's `stack_base - stack_limit`.
     pub fn stack_overflowed(&self) -> bool {
         const RUST_HEADROOM: usize = 128 * 1024;
         self.stack_limit != 0 && stack_position() <= self.stack_limit.saturating_add(RUST_HEADROOM)
@@ -3893,7 +3893,7 @@ impl Vm<'_> {
     }
 }
 
-/// `zend_call_stack_size_error`: throws the "Maximum call stack size" Error.
+/// `call_stack_size_error`: throws the "Maximum call stack size" Error.
 pub fn stack_size_error(vm: &mut Vm) {
     let limit = vm.stack_limit;
     let base = STACK_BOUNDS.with(|bounds| bounds.get().0);
@@ -3917,7 +3917,7 @@ pub fn make_ref(slot: &mut Zval) -> ZRef {
     }
 }
 
-/// `<SHEBANG>"#!".*{NEWLINE}` (zend_language_scanner.l:2287): skip the line,
+/// `<SHEBANG>"#!".*{NEWLINE}` (language_scanner.l:2287): skip the line,
 /// then rescan in INITIAL. Without a newline the whole buffer is consumed, so
 /// nothing is left to parse.
 pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {

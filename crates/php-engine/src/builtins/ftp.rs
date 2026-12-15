@@ -2567,7 +2567,7 @@ fn ftp_get_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `ZEND_TRY_ASSIGN_REF_*`: assign an out parameter, ignoring a non-reference.
+/// `TRY_ASSIGN_REF_*`: assign an out parameter, ignoring a non-reference.
 fn set_ref(args: &CallArgs, i: usize, v: Zval) {
     if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
@@ -2822,7 +2822,7 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
     php_function!("ftp", ftp_close(
         php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
     ) -> bool),
-    // `ZEND_RAW_FENTRY("ftp_quit", zif_ftp_close, ...)`: the same handler
+    // `RAW_FENTRY("ftp_quit", zif_ftp_close, ...)`: the same handler
     php_function!("ftp", "ftp_quit" => ftp_close(
         php_param!(ftp: [crate::types::TypeDecl { mask: 0, classes: vec![crate::types::TypeClass::Name(crate::zval::ZStr::from_slice(b"FTP\x5cConnection"))] }])
     ) -> bool),

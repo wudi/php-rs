@@ -1,6 +1,6 @@
 [package]
 name = "php-parser"
-description = "PHP 8.5 parser (Zend yacc grammar driven by the php-lexer token stream)"
+description = "PHP 8.5 parser driven by the php-lexer token stream"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -950,7 +950,7 @@ fn is_tz(o: &ZObj) -> bool {
 pub fn object_properties(vm: &mut Vm, o: &ZObj) -> Option<ZArray> {
     let a = date_properties(vm, o)?;
     // slots and dynamic properties come first, then the computed ones
-    // (`zend_std_get_properties` before the fields the extension adds)
+    // (`std_get_properties` before the fields the extension adds)
     let mut m = ZArray::new();
     let ce = o.ce().clone();
     let props = o.props.borrow();
@@ -1237,7 +1237,7 @@ pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             Some(if same { 0 } else { 1 })
         }
         // `date_interval_compare_objects`: P1M and P30D have no defined order,
-        // so intervals are never comparable (ZEND_UNCOMPARABLE is 1)
+        // so intervals are never comparable (UNCOMPARABLE is 1)
         (false, false) if is_interval(x) && is_interval(y) => {
             vm.warn("Cannot compare DateInterval objects");
             Some(1)
@@ -2972,7 +2972,7 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     r.i = long(b"i", -1);
     r.s = long(b"s", -1);
     if let Some(v) = a.get_str(b"f") {
-        // `zend_dval_to_lval` warns and wraps when the value is out of range
+        // `dval_to_lval` warns and wraps when the value is out of range
         r.us = vm.dval_to_lval(crate::vm::ops::to_double(&v) * 1_000_000.0);
     }
     r.weekday = long(b"weekday", -1) as c_int;
@@ -3065,7 +3065,7 @@ fn interval_create_from_date_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Some((pos, ch, msg)) = first_error(err) {
         free_errors(err);
         let ch = if ch == 0 { b' ' } else { ch };
-        // zend_throw_error() adds no function-name prefix
+        // throw_error() adds no function-name prefix
         let mut m = b"Unknown or bad format (".to_vec();
         m.extend_from_slice(&s);
         m.extend_from_slice(format!(") at position {pos} (").as_bytes());
@@ -3248,7 +3248,7 @@ fn period_from_iso(vm: &mut Vm, o: &ZObj, func: &str, s: &[u8]) -> bool {
     let had_error = err.is_null() || unsafe { (*err).error_count } > 0;
     free_errors(err);
     if had_error {
-        // `zend_throw_exception_ex`: no "func():" prefix here
+        // `throw_exception_ex`: no "func():" prefix here
         vm.throw_error(
             "DateMalformedPeriodStringException",
             format!("Unknown or bad format ({})", String::from_utf8_lossy(s)),
@@ -3626,7 +3626,7 @@ pub struct PeriodIterData {
     period: Option<ZObj>,
     index: i64,
     rewound: bool,
-    /// `zend_iterator_init` takes a store handle for the C-level wrapper, so
+    /// `iterator_init` takes a store handle for the C-level wrapper, so
     /// the iterator costs two handles (wrapper, then InternalIterator)
     _wrapper: Option<crate::object::IterHandle>,
 }
@@ -3702,7 +3702,7 @@ fn period_iter_rewind(vm: &mut Vm, o: &ZObj) -> bool {
     true
 }
 
-/// `zend_internal_iterator_ensure_rewound`.
+/// `internal_iterator_ensure_rewound`.
 fn period_iter_ensure(vm: &mut Vm, o: &ZObj) -> bool {
     if o.native(|d: &mut PeriodIterData| d.rewound)
         .unwrap_or(false)

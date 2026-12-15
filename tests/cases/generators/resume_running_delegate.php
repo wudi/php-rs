@@ -1,5 +1,5 @@
 <?php
-// Zend GH-19306: a generator suspended inside a fiber is still CURRENTLY_RUNNING,
+// php-src GH-19306: a generator suspended inside a fiber is still CURRENTLY_RUNNING,
 // so resuming the delegating generator reports the error instead of stepping
 // into the aborted delegate.
 class It implements IteratorAggregate

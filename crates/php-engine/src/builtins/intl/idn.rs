@@ -27,7 +27,7 @@ fn to_46(vm: &mut Vm, a: &mut CallArgs, to_ascii: bool) -> Zval {
     } else {
         INTL_IDNA_VARIANT_UTS46
     };
-    // `zend_try_array_init($idna_info)`: the caller's array is emptied first,
+    // `try_array_init($idna_info)`: the caller's array is emptied first,
     // even when the conversion later fails
     let info_ref = match a.get(3).as_deref() {
         Some(Zval::Ref(r)) => {

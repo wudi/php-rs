@@ -1291,7 +1291,7 @@ fn sqlite_handle(db: &Rc<Db>) -> Option<Rc<SqliteDb>> {
 }
 
 /// `pdo_sqlite_create_function_internal`.
-/// Freeze a callable with the registering scope, as `zend_fcc` does, so a
+/// Freeze a callable with the registering scope, as `fcc` does, so a
 /// private method stays callable from sqlite.
 fn scoped_callable(vm: &mut Vm, cb: Zval) -> Zval {
     if matches!(&cb, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure") {

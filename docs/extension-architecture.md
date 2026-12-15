@@ -25,7 +25,7 @@ The following orders are deliberately distinct:
 - Dependency activation puts present dependencies before dependents.
 - VM-local installation preserves the existing constants, stdio and native-hook
   setup sequence. These callbacks install engine data; they are not process MINIT.
-- Request shutdown reverses the dependency-sorted module registry, as Zend's
+- Request shutdown reverses the dependency-sorted module registry, as PHP's
   handler collection does. This runs pcntl cleanup before session shutdown;
   module registration numbers are reflection metadata rather than hook order.
 - Function reflection uses generated reference registration order; class
@@ -149,7 +149,7 @@ Accepted startup values are kept separately from the raw configuration hash.
 `ini_get_all` reports this master value, runtime writes change only the local
 value, and `ini_restore` replays the accepted master. A rejected runtime restore
 keeps the current value; request shutdown forces restoration even when a callback
-rejects it, matching `zend_restore_ini_entry_cb`. Reflection, module info and
+rejects it. Reflection, module info and
 `phpinfo` expose the custom module's directives and permissions.
 
 `with_classes` takes `ClassDefinition` records: a registered name, declaration
@@ -255,7 +255,7 @@ Rust object payloads implement `object::NativeData` and can be attached through
 objects, and registers a native destructor with the VM when provided. `trace`
 reports every strong PHP reference the payload owns exactly once. `gc_trace`
 normally delegates to `trace`; builtin compatibility exceptions can expose the narrower set that
-Zend's handler exposes. The collector uses that policy while discovering cycles,
+PHP's handler exposes. The collector uses that policy while discovering cycles,
 and full tracing while ranking release order. Request teardown dismantles all
 payloads even when PHP GC is disabled.
 
@@ -293,7 +293,7 @@ The loader checks the descriptor prefix before reading its body, validates its
 version, size, thread-safety flag and tables, copies declaration metadata, and
 caches success/failure by canonical path. Libraries stay resident for the host
 process. Registry preparation validates dependencies and collisions before any
-process initializer runs. These libraries use the php-rs ABI; Zend extension
+process initializer runs. These libraries use the php-rs ABI; PHP engine extension
 binaries have a different ABI.
 
 Contexts validate thread, executing native frame and API reentry ownership.
@@ -455,7 +455,7 @@ The extension SDK implements the following contracts:
   across the boundary. Stable ABI support is separate from request isolation.
 - [x] Implement loading and compatibility validation for that php-rs ABI. Libraries
   stay loaded for the host lifetime while objects or callbacks can reference
-  their code. Zend extension binaries are a different ABI.
+  their code. PHP engine extensions use a different ABI.
 - [x] Supply working Rust and C extension examples, authoring/build instructions,
   and tests for invalid ABI versions, dependency failures, isolation, GC roots,
   callback reentry, cleanup and repeated requests.

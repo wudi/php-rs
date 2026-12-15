@@ -1,5 +1,5 @@
 <?php
-// ReflectionZendExtension: no zend extension is loaded, so every name is
+// No engine extension is loaded, so every name is
 // reported as missing (NUL bytes included)
 try {
     new ReflectionZendExtension("foo\0bar");

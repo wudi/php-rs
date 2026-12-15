@@ -257,7 +257,7 @@ fn get_prompt(vm: &mut Vm, block: &str, last: char) -> Vec<u8> {
                 if let Some(cap) = vm.sapi_capture.take() {
                     out.extend_from_slice(&cap);
                 }
-                // `zend_try` swallows an exit or a fatal in the prompt code
+                // `try` swallows an exit or a fatal in the prompt code
                 vm.exiting = false;
                 vm.bailout = false;
                 i = end;
@@ -540,7 +540,7 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
         }
         vm.repl_eval(&code);
         code.clear();
-        // `zend_try` catches exit/die and a fatal bailout: the shell goes on
+        // `try` catches exit/die and a fatal bailout: the shell goes on
         vm.exiting = false;
         vm.bailout = false;
         if vm.sapi_pager.is_none() && vm.sapi_last_char != 0 && vm.sapi_last_char != b'\n' {
@@ -595,7 +595,7 @@ fn readline_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::arr(out);
     }
     let what = vm.zval_to_bytes_silent(&arg(a, 0));
-    // the frame's count predates the default fill, so it is ZEND_NUM_ARGS():
+    // the frame's count predates the default fill, so it is NUM_ARGS():
     // `$value` defaults to null and a filler null must not read as a setter
     let passed = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0) > 1;
     let eq = |s: &[u8]| what.eq_ignore_ascii_case(s);

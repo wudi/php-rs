@@ -267,7 +267,7 @@ pub use common::FUNCS;
 /// The engine's class registry asks here for the intl entries (classes.rs).
 pub use classes::clone_data;
 
-/// `zend_parse_method_parameters`'s object slot: `$this` for a method, the
+/// `parse_method_parameters`'s object slot: `$this` for a method, the
 /// first argument for the procedural alias.
 pub fn common_obj(vm: &crate::vm::Vm, a: &CallArgs) -> Option<crate::object::ZObj> {
     match vm.this() {

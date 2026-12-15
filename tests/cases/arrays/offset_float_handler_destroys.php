@@ -1,6 +1,6 @@
 <?php
 // A float array offset can warn, and that warning's error handler can destroy
-// the array under the lookup (zend_find_array_dim_slow's GC_TRY_ADDREF guard).
+// the array under the lookup (find_array_dim_slow's GC_TRY_ADDREF guard).
 set_error_handler(function ($no, $str) {
     global $ary;
     $ary = null;

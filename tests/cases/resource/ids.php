@@ -1,7 +1,7 @@
 <?php
-// Zend's resource ids are monotonic: an internal stream open spends one even
+// PHP's resource ids are monotonic: an internal stream open spends one even
 // when the stream is closed before PHP sees it, so each probe reports the ids
-// consumed between two fopen() calls (zend_list.c:36).
+// consumed between two fopen() calls (list.c:36).
 function id() {
     $r = fopen(__FILE__, "r");
     preg_match('/#(\d+)/', (string)$r, $m);

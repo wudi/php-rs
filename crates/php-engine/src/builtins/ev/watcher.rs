@@ -258,7 +258,7 @@ impl Callback {
 
 fn retain_replaced_callback(vm: &mut Vm, callback: Option<Rc<Callback>>) {
     // PECL overwrites the function info without releasing its previous
-    // objects. Their destructors run during Zend request shutdown.
+    // objects. Their destructors run during PHP request shutdown.
     if let Some(callback) = callback
         && let Ok(request) = vm.extension_state(b"ev")
     {
@@ -438,7 +438,7 @@ pub(super) fn dispatch(
         return;
     }
     if let Some(callback) = callback {
-        // Zend's trampoline for __call or __callStatic declares zero arguments.
+        // PHP's trampoline for __call or __callStatic declares zero arguments.
         let count = if callback.call.magic_name.is_some() {
             0
         } else {
@@ -452,7 +452,7 @@ pub(super) fn dispatch(
         } else {
             handle.stop();
         }
-        // Zend discards the callback's result before inspecting the exception
+        // PHP discards the callback's result before inspecting the exception
         // and before libev advances to the next pending event.
         vm.run_dtors_keep_exception();
     }

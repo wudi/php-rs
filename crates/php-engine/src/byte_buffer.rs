@@ -52,7 +52,7 @@ impl ByteBuffer {
         Self { bytes, allocation }
     }
 
-    /// A raw emalloc payload, without a zend_string header. Allocation kind
+    /// A raw emalloc payload, without a string header. Allocation kind
     /// belongs to this buffer rather than the next unrelated Rust allocation.
     pub(crate) fn with_raw_capacity(capacity: usize) -> Self {
         let mut buffer = Self::new();

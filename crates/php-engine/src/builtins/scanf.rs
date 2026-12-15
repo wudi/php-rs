@@ -303,7 +303,7 @@ fn parse_int(text: &str, base: u32, unsigned: bool) -> Zval {
     let digits = digits.trim_start_matches("0x").trim_start_matches("0X");
     let mag = u64::from_str_radix(digits, base.max(2)).unwrap_or(u64::MAX);
     if unsigned {
-        // `(zend_long) strtoull(...)`: a negative result is printed unsigned
+        // `(int64_t) strtoull(...)`: a negative result is printed unsigned
         let u = if neg { mag.wrapping_neg() } else { mag };
         let v = u as i64;
         if v < 0 {

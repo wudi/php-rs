@@ -194,10 +194,10 @@ pub(crate) fn embedded_stub(vm: &mut Vm, fname: &[u8], image: &[u8]) -> Option<V
     };
     if is_zip || is_tar {
         // zip/tar (including .phar.tar.gz): compile `.phar/stub.php`. A
-        // `.phar.zip` that is not an executable phar has no stub — Zend still
+        // `.phar.zip` that is not an executable phar has no stub — PHP still
         // attempts the open (warning) then falls through to the raw bytes.
         let Some(stub) = stub else {
-            // Zend's `phar_compile_file` opens `phar://…/.phar/stub.php` with
+            // PHP's `phar_compile_file` opens `phar://…/.phar/stub.php` with
             // REPORT_ERRORS; a data zip/tar yields this exact caption, then
             // falls through to compiling the raw on-disk bytes.
             let url = format!(
@@ -217,7 +217,7 @@ pub(crate) fn embedded_stub(vm: &mut Vm, fname: &[u8], image: &[u8]) -> Option<V
         entry_content(&raw, &stub, &arch_fname).ok()
     } else if compression != 0 {
         // classic phar under gzip/bz2: compile the decompressed image so
-        // `__HALT_COMPILER()` stops at the manifest, as Zend's stream reader
+        // `__HALT_COMPILER()` stops at the manifest, as PHP's stream reader
         // does with the temporary uncompressed fp
         vm.ext
             .phar
@@ -1112,7 +1112,7 @@ fn lists_of(a: &Archive, prefix: &[u8], include_mounts: bool) -> Vec<Vec<u8>> {
 /// `phar_wrapper_unlink`.
 ///
 /// Returns one or more warning payloads (without the `unlink(): ` prefix).
-/// Zend's `phar_parse_url` opens the archive for read modes; a parse/open
+/// PHP's `phar_parse_url` opens the archive for read modes; a parse/open
 /// failure is logged and then followed by `phar error: unlink failed`
 /// (stream.c:671-674).
 pub fn unlink(vm: &mut Vm, url: &[u8]) -> Result<(), Vec<String>> {

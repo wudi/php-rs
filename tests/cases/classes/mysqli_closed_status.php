@@ -1,5 +1,5 @@
 <?php
-// A failed constructor leaves MYSQLI_RESOURCE unset in Zend, so both
+// A failed constructor leaves MYSQLI_RESOURCE unset in PHP, so both
 // close() and query() report "already closed", not "not fully initialized".
 mysqli_report(MYSQLI_REPORT_OFF);
 $c = @new mysqli('!!! invalid host !!!', 'root', '', 'test', 1);

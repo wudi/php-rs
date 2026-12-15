@@ -1514,7 +1514,7 @@ fn request_info(pool: &Pool, req: &FpmRequest, fixed: &ResolvedRequest) -> Serve
         settled_uri
     };
     push_server(&mut server, b"PHP_SELF", &php_self);
-    // Zend's fcgi_hash_set prepends each PARAM onto `h->list`, so
+    // PHP's fcgi_hash_set prepends each PARAM onto `h->list`, so
     // `fcgi_loadenv` / `getallheaders` walk params in reverse arrival order.
     let mut headers = Vec::new();
     let mut original = Vec::new();

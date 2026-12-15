@@ -45,7 +45,7 @@ function f() {}') as $tok) {
     printf("%-14s %-9s L%d pos%d\n", $tok->getTokenName(), $tok->isIgnorable() ? 'ignorable' : 'meaningful', $tok->line, $tok->pos);
 }
 
-// ---- TOKEN_PARSE retags keywords used as identifiers (zend_lex_tstring)
+// ---- TOKEN_PARSE retags keywords used as identifiers (lex_tstring)
 foreach (token_get_all('<?php X::class; X::continue; class X { const CONTINUE = 1; }', TOKEN_PARSE) as $t) {
     if (is_array($t)) {
         if ($t[0] !== T_WHITESPACE) {

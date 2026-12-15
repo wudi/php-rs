@@ -498,7 +498,7 @@ pub(crate) fn read_dir(
         }
     };
     // the control stream, the passive data stream and the dirstream itself
-    // are all registered streams that opendir() discards/keeps in Zend
+    // are all registered streams that opendir() discards/keeps in PHP
     crate::resource::burn_resource_id(vm);
     crate::resource::burn_resource_id(vm);
     let mut tmp = Tmp::new();

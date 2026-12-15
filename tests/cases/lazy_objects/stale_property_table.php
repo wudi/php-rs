@@ -1,6 +1,6 @@
 <?php
 // A ghost's first dynamic write during the initializer duplicates the
-// property table Zend had addref'd; table views keep that snapshot while the
+// property table PHP had addref'd; table views keep that snapshot while the
 // declared slots keep changing.
 #[AllowDynamicProperties]
 class C {

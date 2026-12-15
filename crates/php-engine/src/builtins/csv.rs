@@ -58,7 +58,7 @@ fn char_arg(vm: &mut Vm, v: Option<Zval>, arg_num: usize) -> Result<Option<u8>, 
 
 fn fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
-    // num_args snapshotted before default fill (ZEND_NUM_ARGS semantics)
+    // num_args snapshotted before default fill (NUM_ARGS() semantics)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -328,7 +328,7 @@ fn is_space(c: u8) -> bool {
 
 fn fputcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
-    // num_args snapshotted before default fill (ZEND_NUM_ARGS semantics)
+    // num_args snapshotted before default fill (NUM_ARGS() semantics)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);

@@ -1,7 +1,7 @@
-//! `memory_limit` enforcement: allocation owners feed a model of Zend's
-//! memory manager (`Zend/zend_alloc.c`).
+//! `memory_limit` enforcement: allocation owners feed a model of PHP's
+//! memory manager.
 //!
-//! Zend compares the limit against `real_size`: whole 2 MB chunks backing small
+//! PHP compares the limit against `real_size`: whole 2 MB chunks backing small
 //! and large runs, plus page-aligned mappings for huge requests. The counters
 //! here reproduce that shape, so `memory_get_usage()`, `memory_get_usage(true)`
 //! and the fatal error's "(tried to allocate N bytes)" land in the reference's
@@ -124,7 +124,7 @@ pub fn reset_peak() {
 /// CLI server keeps serving under the limit (`oom_request_parsing_next_request`).
 /// Returns whether this request crossed the soft limit.
 pub fn charge_huge_request_body(n: usize) -> bool {
-    if zend_size(n) <= MAX_LARGE {
+    if string_allocation_size(n) <= MAX_LARGE {
         return false;
     }
     note_alloc(n);
@@ -188,7 +188,7 @@ pub(crate) fn note_opaque_free(n: usize, raw: bool, id: std::num::NonZeroU64) {
 pub fn demand(request: usize) -> bool {
     demand_impl(request, false)
 }
-/// A non-fallible emalloc preflight also checks Zend's hard budget.
+/// A non-fallible emalloc preflight also checks PHP's hard budget.
 pub fn demand_infallible(request: usize) -> bool {
     demand_impl(request, true)
 }
@@ -197,13 +197,13 @@ fn demand_impl(request: usize, infallible: bool) -> bool {
     heap_shadow::run(|model| model.demand_model(request, infallible));
     with_model(|model| model.demand_model(request, infallible))
 }
-/// A raw emalloc preflight excludes zend_string overhead.
+/// A raw emalloc preflight excludes string overhead.
 pub fn demand_raw(request: usize) -> bool {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.demand_raw_model(request));
     with_model(|model| model.demand_raw_model(request))
 }
-/// `zend_mm_check_limit` with an explicit `add_size` (e.g. a huge realloc
+/// `mm_check_limit` with an explicit `add_size` (e.g. a huge realloc
 /// growth delta). The soft trip reports that delta, not a fresh mapping.
 pub fn demand_add(add_size: usize) -> bool {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
@@ -232,7 +232,7 @@ pub fn demand_string(request: usize) -> bool {
 }
 
 pub(crate) fn demand_string_bytes(length: usize) -> bool {
-    demand_string(length.saturating_add(ZEND_OVERHEAD))
+    demand_string(length.saturating_add(STRING_OVERHEAD))
 }
 /// Lowering the limit below the live real heap fails.
 pub fn set_limit(value: usize) -> bool {
@@ -260,12 +260,12 @@ pub fn take_overflow() -> Option<usize> {
 /// Both migrated Rc header kinds fit in a small bin. They cannot be a large
 /// run's tail, so no pointer/logical allocation identity is needed.
 pub(crate) fn charge_header(size: usize, raw: bool) {
-    debug_assert!(zend_size_kind(size, raw) <= MAX_SMALL);
+    debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
     note_alloc_kind(size, raw, 0);
 }
 
 pub(crate) fn release_header(size: usize, raw: bool) {
-    debug_assert!(zend_size_kind(size, raw) <= MAX_SMALL);
+    debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
     note_free_kind(size, raw, 0);
 }
 
@@ -322,7 +322,7 @@ pub(crate) fn owned_packed_bucket_scope() -> OwnedAllocationScope {
 }
 
 /// The first soft trip, with the file/line and limit captured when it
-/// happened (`EG(delayed_oom)`: Zend stores the error in the heap, then an
+/// happened (`EG(delayed_oom)`: PHP stores the error in the heap, then an
 /// interrupt reports it after the allocating opcode has finished).
 #[derive(Clone)]
 pub struct DelayedOom {
@@ -333,7 +333,7 @@ pub struct DelayedOom {
 }
 
 impl crate::vm::Vm<'_> {
-    /// `zend_mm_hard_limit_error`: fprintf(stderr) then _exit(137), with no
+    /// `mm_hard_limit_error`: fprintf(stderr) then _exit(137), with no
     /// error handling, trace or shutdown. Output already written stays.
     pub fn memory_overflow(&mut self) {
         #[cfg(all(test, feature = "heap-accounting-shadow"))]
@@ -352,8 +352,8 @@ impl crate::vm::Vm<'_> {
         std::process::exit(137);
     }
 
-    /// `zend_mm_safe_error`: a builtin tripped the limit. Zend's
-    /// `ZEND_VM_FCALL_INTERRUPT_CHECK` reports it as soon as the internal call
+    /// `mm_safe_error`: a builtin tripped the limit. PHP's
+    /// `VM_FCALL_INTERRUPT_CHECK` reports it as soon as the internal call
     /// returns, with the builtin frame still on the stack for the trace.
     pub fn report_oom_now(&mut self) {
         let Some(tried) = take_overflow() else {
@@ -374,7 +374,7 @@ impl crate::vm::Vm<'_> {
         };
         // the allocator is out of memory, so unlocked buffered output is dropped
         self.ob_discard_unlocked();
-        // zend_handle_delayed_oom / FCALL interrupt: drop any in-flight
+        // handle_delayed_oom / FCALL interrupt: drop any in-flight
         // exception before the Fatal so error_at does not first emit
         // "Warning: Uncaught …" (gh22585 SoapClient bailout).
         self.exception = None;
@@ -391,7 +391,7 @@ impl crate::vm::Vm<'_> {
         let _ = take_overflow();
     }
 
-    /// `zend_mm_delayed_verror`: queue a soft trip from a VM opcode. Ordinary
+    /// `mm_delayed_verror`: queue a soft trip from a VM opcode. Ordinary
     /// opcodes have no interrupt check in the hybrid VM, so only a call or the
     /// end of the main script reports it. `before` is the opline that was
     /// executing, not the one the allocator failed inside.
@@ -410,8 +410,8 @@ impl crate::vm::Vm<'_> {
         });
     }
 
-    /// `zend_handle_delayed_oom`: report the queued error at a safepoint.
-    /// Zend throws an unwind exit first, so the fatal's trace keeps only the
+    /// `handle_delayed_oom`: report the queued error at a safepoint.
+    /// PHP throws an unwind exit first, so the fatal's trace keeps only the
     /// call that reached the interrupt and no user exception handler runs.
     pub fn handle_delayed_oom(&mut self) {
         let Some(oom) = self.delayed_oom.take() else {
@@ -420,7 +420,7 @@ impl crate::vm::Vm<'_> {
         if self.bailout {
             return;
         }
-        // zend_handle_delayed_oom drops the exception in flight before the
+        // handle_delayed_oom drops the exception in flight before the
         // unwind exit; php_error_cb then discards unlocked output buffers
         self.exception = None;
         self.ob_discard_unlocked();
@@ -453,7 +453,7 @@ thread_local! {
 
 const FAST_FPM_BIT: u32 = 1 << 31;
 
-/// Enable or disable lightweight FPM accounting (skips per-object Zend heap
+/// Enable or disable lightweight FPM accounting (skips per-object PHP heap
 /// bin simulation when `memory_limit` is large, automatically disabled if a
 /// script lowers `memory_limit` below 64 MiB).
 pub fn set_fast_fpm_accounting(enabled: bool) {
@@ -484,7 +484,7 @@ impl Drop for Infallible {
 
 /// Stop charging this thread's allocations (and their frees) to the heap.
 ///
-/// Zend parses and compiles in one pass, freeing each statement's AST as it
+/// PHP parses and compiles in one pass, freeing each statement's AST as it
 /// goes, so a file's parse tree never reaches `memory_limit`; this engine
 /// keeps the whole tree alive at once, so its bytes are left out of the model.
 pub fn pause() -> Pause {
@@ -510,12 +510,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_sizes_match_zend() {
-        // str_repeat("x", 20 * 1024 * 1024) reports 20971552 in Zend
-        assert_eq!(zend_size(20971520), 20971552);
-        // a 1 MB zend_string needs 257 pages
-        assert_eq!(pages_for(zend_size(1048576)) * PAGE, 1052672);
-        assert_eq!(pages_for(zend_size(20971520)), 5121);
+    fn request_sizes_include_string_overhead() {
+        // str_repeat("x", 20 * 1024 * 1024) reports 20971552 in PHP
+        assert_eq!(string_allocation_size(20971520), 20971552);
+        // a 1 MB string needs 257 pages
+        assert_eq!(pages_for(string_allocation_size(1048576)) * PAGE, 1052672);
+        assert_eq!(pages_for(string_allocation_size(20971520)), 5121);
     }
 
     #[test]

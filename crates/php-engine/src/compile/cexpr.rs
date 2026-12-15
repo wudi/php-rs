@@ -1,4 +1,4 @@
-//! Constant expressions: AST → `CExpr` (`zend_compile_const_expr`).
+//! Constant expressions: AST → `CExpr` (`compile_const_expr`).
 
 use php_ast::{ArraySyntax, CastKind, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
 
@@ -80,8 +80,8 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_compile_const_expr_class_const` rewrites the name node and marks
-    /// it `ZEND_NAME_FQ` whenever resolution changed the spelling, so the
+    /// `compile_const_expr_class_const` rewrites the name node and marks
+    /// it `NAME_FQ` whenever resolution changed the spelling, so the
     /// export prints a leading `\`.
     fn name_attr(n: &php_ast::Name, resolved: &ZStr) -> NameAttr {
         if n.kind == NameKind::FullyQualified || resolved.as_bytes() != n.text {
@@ -93,8 +93,8 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_compile_const_expr_fcc` marks a name it resolved to a fully
-    /// qualified one as `ZEND_NAME_FQ`, so the export prints a leading `\`.
+    /// `compile_const_expr_fcc` marks a name it resolved to a fully
+    /// qualified one as `NAME_FQ`, so the export prints a leading `\`.
     fn func_name_attr(&self, n: &php_ast::Name) -> NameAttr {
         let fq = match n.kind {
             NameKind::FullyQualified | NameKind::Relative => true,
@@ -116,7 +116,7 @@ impl<'e> Compiler<'e> {
                         }
                         b"parent" => {
                             self.check_class_scope("parent", line)?;
-                            // `zend_ensure_valid_class_fetch_type` for a
+                            // `ensure_valid_class_fetch_type` for a
                             // `::class` name; `parent::CONST` stays unresolved
                             // and fails at run time instead
                             if what == "class"
@@ -132,7 +132,7 @@ impl<'e> Compiler<'e> {
                             return Ok(CClass::Parent);
                         }
                         b"static" => {
-                            // `zend_compile_const_expr_class_const` says
+                            // `compile_const_expr_class_const` says
                             // "static::"; the class-reference path says "static"
                             return err(
                                 if what == "constant" {
@@ -173,8 +173,8 @@ impl<'e> Compiler<'e> {
             ExprKind::Float(f) => CExpr::Lit(Zval::Double(*f)),
             ExprKind::Str(s) => CExpr::Lit(Zval::Str(ZStr::from_slice(s))),
             ExprKind::Const(n) | ExprKind::Name(n) => {
-                // zend_compile_const_expr_const: the constant node becomes
-                // ZEND_AST_CONSTANT with the current lineno, so the enclosing
+                // compile_const_expr_const: the constant node becomes
+                // AST_CONSTANT with the current lineno, so the enclosing
                 // DECLARE_CONST op keeps this line
                 self.line = line;
                 if n.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__")
@@ -231,7 +231,7 @@ impl<'e> Compiler<'e> {
                             );
                         }
                         ExprKind::Name(_) => self.cclass(c, line, "class")?,
-                        // `zend_compile_const_expr_class_name`
+                        // `compile_const_expr_class_name`
                         _ => {
                             return err(
                                 "(expression)::class cannot be used in constant expressions",
@@ -259,7 +259,7 @@ impl<'e> Compiler<'e> {
                         other => CExpr::ClassName(other),
                     });
                 }
-                // `zend_eval_const_expr` folds a constant class expression
+                // `eval_const_expr` folds a constant class expression
                 // first: a non-string constant is the compile "Illegal class
                 // name" when the member name is a constant string, and the
                 // thrown "Class name must be..." otherwise. A constant string
@@ -288,7 +288,7 @@ impl<'e> Compiler<'e> {
                     None => self.cclass(c, line, "constant")?,
                 };
                 // the name a const-expr error prints: `self`/`parent` verbatim,
-                // otherwise the resolved class name (zend_compile.c:11344)
+                // otherwise the resolved class name (compile.c:11344)
                 let src = match (&class, &c.kind) {
                     (CClass::Named { name, .. }, _) => name.clone(),
                     (_, ExprKind::Name(nm)) => ZStr::from_slice(&nm.text),
@@ -344,7 +344,7 @@ impl<'e> Compiler<'e> {
                 let mut out = Vec::new();
                 for (i, it) in items.iter().enumerate() {
                     let Some(it) = it else {
-                        // `zend_try_ct_eval_array`: report at the line of the
+                        // `try_ct_eval_array`: report at the line of the
                         // last non-empty element
                         let ln = items[..i]
                             .iter()
@@ -412,7 +412,7 @@ impl<'e> Compiler<'e> {
                     _ => return err("Cannot use dynamic class name in constant expression", line),
                 };
                 let mut a = Vec::new();
-                // `zend_compile_const_expr_args`
+                // `compile_const_expr_args`
                 let mut seen_named = false;
                 for arg in args {
                     if arg.unpack {
@@ -446,11 +446,11 @@ impl<'e> Compiler<'e> {
                 line,
             },
             ExprKind::Cast(k, a) => {
-                // `zend_eval_const_expr`, CAST with IS_NULL
+                // `eval_const_expr`, CAST with IS_NULL
                 if *k == CastKind::Null {
                     return err("The (unset) cast is no longer supported", line);
                 }
-                // `zend_compile_const_expr_cast`: only with `allow_dynamic`
+                // `compile_const_expr_cast`: only with `allow_dynamic`
                 if *k == CastKind::Object && !allow_new {
                     return err("Object casts are not supported in this context", line);
                 }
@@ -475,7 +475,7 @@ impl<'e> Compiler<'e> {
             ExprKind::Call(callee, None) => {
                 let (name, attr) = match &callee.kind {
                     ExprKind::Name(n) => (self.resolve_function_name(n).0, self.func_name_attr(n)),
-                    // `zend_eval_const_expr` has already folded a literal
+                    // `eval_const_expr` has already folded a literal
                     // callee into a zval; anything else is still an AST node
                     _ => match Self::literal_value(callee) {
                         Some(Zval::Str(s)) => (s, NameAttr::Fq),

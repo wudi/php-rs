@@ -371,7 +371,7 @@ fn long_of(args: &CallArgs, i: usize, default: i64) -> i64 {
     }
 }
 
-/// `ZEND_TRY_ASSIGN_REF_*`: assign an out parameter, ignoring a non-reference.
+/// `TRY_ASSIGN_REF_*`: assign an out parameter, ignoring a non-reference.
 fn set_ref(args: &CallArgs, i: usize, v: Zval) {
     if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
@@ -748,7 +748,7 @@ fn openssl_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let iv = bytes_of(vm, args, 4);
     let aad = bytes_of(vm, args, 6);
     let tag_len = long_of(args, 7, 16);
-    // Zend tests the zval pointer: only an omitted $tag is the missing-tag case, an explicit
+    // PHP tests the zval pointer: only an omitted $tag is the missing-tag case, an explicit
     // null still receives the tag. Use the count from before argument preparation filled in defaults.
     let nargs = vm
         .frames
@@ -2296,7 +2296,7 @@ fn pkey_curve_25519(name: &str, a: &ZArray) -> (*mut sys::EVP_PKEY, bool) {
         if bld.is_null() {
             return (std::ptr::null_mut(), false);
         }
-        // Zend keys the fromdata branch and is_private off the *presence* of the array keys
+        // PHP keys the fromdata branch and is_private off the *presence* of the array keys
         let has_priv = a.get_str(b"priv_key").is_some();
         let has_pub = a.get_str(b"pub_key").is_some();
         for key in ["priv_key", "pub_key"] {
@@ -2474,7 +2474,7 @@ fn x509_from_param_arg(
         Zval::Str(_) | Zval::Obj(_) => {}
         _ => return None,
     }
-    // zend_parse_parameters' OBJ_OR_STR slot, then zval_try_get_string: the
+    // parse_parameters' OBJ_OR_STR slot, then zval_try_get_string: the
     // conversion raises the "could not be converted to string" Error itself.
     let data = vm.to_zstr(v).map(|s| s.to_vec())?;
     let bytes = if is_file_url(&data) {
@@ -2850,7 +2850,7 @@ fn openssl_pkey_get_private(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_pkey_free(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    // Zend's implementation only validates the argument.
+    // PHP's implementation only validates the argument.
     Zval::Null
 }
 
@@ -6471,7 +6471,7 @@ fn openssl_pkcs12_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
         let out = Zval::arr(certs);
-        // zend_try_array_init: a reference bound to a typed property verifies
+        // try_array_init: a reference bound to a typed property verifies
         // the assignment (and throws) instead of being silently replaced.
         let assigned = match args.get(1).as_deref() {
             Some(Zval::Ref(r)) if r.has_sources() => {
@@ -6715,7 +6715,7 @@ fn openssl_seal(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     let iv_len = unsafe { sys::EVP_CIPHER_iv_length(cipher) }.max(0) as usize;
-    // Zend tests the zval pointer, so an explicitly passed null is fine; only an omitted
+    // PHP tests the zval pointer, so an explicitly passed null is fine; only an omitted
     // argument is the ValueError case. Use the count from before argument preparation filled in defaults.
     let nargs = vm
         .frames

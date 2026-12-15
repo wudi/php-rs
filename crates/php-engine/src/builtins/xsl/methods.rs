@@ -86,7 +86,7 @@ fn parameter_key(vm: &mut Vm, argno: usize, ns: &[u8], name: &[u8]) -> Option<Ve
 fn param_set(o: &ZObj, key: Vec<u8>, value: ZStr) {
     with(o, |d| {
         let mut params = d.parameters.borrow_mut();
-        // zend_hash_update keeps the position of an existing key
+        // hash_update keeps the position of an existing key
         match params.iter_mut().find(|(k, _)| *k == key) {
             Some(slot) => slot.1 = value,
             None => params.push((key, value)),

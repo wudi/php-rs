@@ -1,6 +1,6 @@
-//! Objects (`zend_object`) and the object store (`zend_objects_API.c`).
+//! Objects and the object store (`objects_API.c`).
 //!
-//! Handles are allocated like Zend's object store: freed handles are reused
+//! Handles are allocated like PHP's object store: freed handles are reused
 //! LIFO. Destructors run when the last reference goes away: dropping the
 //! last `ZObj` of an object with `__destruct` resurrects it into a queue the
 //! VM drains between opcodes (so the destructor runs at the same point in
@@ -55,9 +55,9 @@ pub mod oflags {
     pub const IN_SHUTDOWN: u32 = 1 << 5;
     /// native dtor_obj handler (generators run pending finally blocks)
     pub const NATIVE_DTOR: u32 = 1 << 6;
-    /// zend_create_graceful_exit(): unwinds through finally, never caught
+    /// create_graceful_exit(): unwinds through finally, never caught
     pub const GRACEFUL_EXIT: u32 = 1 << 7;
-    /// zend_create_unwind_exit(): unwinds local values, skipping catch and finally
+    /// create_unwind_exit(): unwinds local values, skipping catch and finally
     pub const UNWIND_EXIT: u32 = 1 << 8;
     pub const EXIT_EXCEPTION: u32 = GRACEFUL_EXIT | UNWIND_EXIT;
     /// freed by the cycle collector (IS_OBJ_FREE_CALLED)
@@ -69,8 +69,8 @@ pub mod oflags {
     pub const PROPS_EMPTY_IND: u32 = 1 << 11;
     /// `GC_PROTECT_RECURSION` while `==` walks this object's properties
     pub const COMPARING: u32 = 1 << 12;
-    /// the declared values were copied into `dyn_props` (Zend duplicated the
-    /// property table that `zend_lazy_object_init` had addref'd): the copy is
+    /// the declared values were copied into `dyn_props` (PHP duplicated the
+    /// property table that `lazy_object_init` had addref'd): the copy is
     /// what table views see, the slots keep changing
     pub const PROPS_FROZEN: u32 = 1 << 13;
     /// Sticky bit: this object was registered in the lazy-objects store at least
@@ -117,7 +117,7 @@ pub trait NativeData: Any {
         false
     }
 
-    /// Zend's visible collection policy. A few upstream handlers deliberately
+    /// PHP's visible collection policy. A few upstream handlers deliberately
     /// expose fewer edges than they own. Such compatibility exceptions must be
     /// explicit at the type, with a source reference; request teardown still
     /// dismantles the payload unconditionally, even with GC disabled.
@@ -252,7 +252,7 @@ pub struct ZObject {
     pub guards: RefCell<Vec<(ZStr, u8)>>,
     /// per-slot flags (`SLOT_*`)
     pub slot_flags: RefCell<smallvec::SmallVec<[u8; 8]>>,
-    /// property-table order after a sort reordered it (`zend_array_sort` moves
+    /// property-table order after a sort reordered it (`array_sort` moves
     /// the HashTable entries, not the values); `None` = slot order then dynamics
     pub prop_order: RefCell<Option<Vec<Key>>>,
     /// the object's property table's `nInternalPointer` (reset/next/prev)
@@ -340,7 +340,7 @@ struct Store {
     serials: Vec<u64>,
     objects: OwnedVec<Option<KernelWeak<ZObject>>>,
     free: Vec<u32>,
-    // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
+    // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `objects_store_call_destructors`
     // a freed handle is NOT put back on the free list.
     no_reuse: bool,
 }
@@ -359,7 +359,7 @@ impl Store {
     }
 }
 
-/// `zend_objects_store_init(&EG(objects_store), 1024)`: the store starts with
+/// `objects_store_init(&EG(objects_store), 1024)`: the store starts with
 /// its initial buckets inside the request baseline, so the first objects a
 /// script creates do not show up in memory_get_usage(). Called from
 /// `start_request`, just before the request's `mem::calibrate()`.
@@ -382,7 +382,7 @@ thread_local! {
     static DTOR_QUEUE: RefCell<Vec<KernelRc<ZObject>>> = const { RefCell::new(Vec::new()) };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
-    /// under `free_obj` in Zend, so such a value's handle is reused first.
+    /// under `free_obj` in PHP, so such a value's handle is reused first.
     static DEFERRED_HANDLES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// destructors are not queued during shutdown's final free
     static NO_DTORS: Cell<bool> = const { Cell::new(false) };
@@ -431,7 +431,7 @@ impl ZObj {
         if self.0.flags.get() & oflags::DESTRUCTOR_CALLED == 0
             && (self.0.ce.magic.dtor.is_some() || self.0.flags.get() & oflags::NATIVE_DTOR != 0)
             && !NO_DTORS.try_with(|n| n.get()).unwrap_or(true)
-            // zend_objects_destroy_object: a lazy object has no destructor of
+            // objects_destroy_object: a lazy object has no destructor of
             // its own; a proxy's real instance runs its own when released
             && self.0.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0
         {
@@ -579,7 +579,7 @@ impl Drop for ZObject {
             // index now belong to another request (including lazy/weak state).
             return;
         }
-        // `zend_object_std_dtor` first calls zend_weakrefs_notify: the entry a
+        // `object_std_dtor` first calls weakrefs_notify: the entry a
         // WeakMap holds for this object dies here, releasing its value (whose
         // destructor therefore runs now, not at the next map operation)
         // class statics outlive the request and are dropped with the class
@@ -592,16 +592,16 @@ impl Drop for ZObject {
         if has_weak {
             crate::builtins::classobj::notify_freed(self);
         }
-        // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
+        // `object_std_dtor` -> lazy_object_del_info: the handle is
         // about to be reused, so its lazy state must not linger
         if had_lazy {
             crate::builtins::lazy::del_handle(self.handle);
         }
-        // `zend_objects_store_del` removes the object from the GC root buffer
+        // `objects_store_del` removes the object from the GC root buffer
         if has_gc {
             crate::vm::gc::remove_root(&self.gc_idx);
         }
-        // `zend_objects_store_del`: free_obj (releasing the properties, and
+        // `objects_store_del`: free_obj (releasing the properties, and
         // with them nested objects) runs before the handle is put on the
         // free list.
         if has_ref {
@@ -616,7 +616,7 @@ impl Drop for ZObject {
         drop(props);
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));
-        // A value with a destructor is only queued here; Zend's `free_obj`
+        // A value with a destructor is only queued here; PHP's `free_obj`
         // runs that destructor (and frees its handle) before the object's own
         // handle goes on the free list, so ours waits for the queue to drain.
         let defer_handle = ((has_weak || has_compound)
@@ -861,7 +861,7 @@ pub(crate) fn take_dtor_queue() -> Vec<KernelRc<ZObject>> {
     DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
-/// Free-list pushes delayed across `zend_weakrefs_notify`. Call after the
+/// Free-list pushes delayed across `weakrefs_notify`. Call after the
 /// destructor queue has been drained.
 pub fn flush_deferred_handles() {
     let hs = DEFERRED_HANDLES.with(|d| std::mem::take(&mut *d.borrow_mut()));
@@ -926,7 +926,7 @@ pub fn reset_store() {
     crate::safepoint::assign(crate::safepoint::DTORS, false);
 }
 
-/// `zend_iterator_init` takes a handle from the store for the C-level iterator
+/// `iterator_init` takes a handle from the store for the C-level iterator
 /// wrapper even though no PHP object is created. Handles taken this way are
 /// released (LIFO, like any other) when the returned token is dropped.
 pub struct IterHandle(u32);

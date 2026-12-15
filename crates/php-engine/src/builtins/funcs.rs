@@ -1,4 +1,4 @@
-//! Function handling (`ext/standard/basic_functions.c`, Zend builtins)
+//! Function handling (`ext/standard/basic_functions.c`, PHP builtins)
 //! plus the Closure and Generator classes.
 
 use crate::args::Arguments as CallArgs;
@@ -113,8 +113,8 @@ pub(crate) fn callback_type_error(vm: &mut Vm, cb: &Zval, argno: usize, nullable
     vm.arg_type_error(argno, &format!("{what}, {reason}"));
 }
 
-/// The `zend_fcall_info_init` diagnostic for a non-callable value
-/// (`zend_is_callable_at_frame` + `zend_is_callable_check_func`).
+/// The `fcall_info_init` diagnostic for a non-callable value
+/// (`is_callable_at_frame` + `is_callable_check_func`).
 pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<String> {
     match cb.deref() {
         Zval::Str(s) => {
@@ -155,7 +155,7 @@ pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<S
             let (Some(t), Some(m)) = (a.get_int(0), a.get_int(1)) else {
                 return Some("array callback has to contain indices 0 and 1".into());
             };
-            // `zend_is_callable_at_frame` checks both members' types before it
+            // `is_callable_at_frame` checks both members' types before it
             // resolves the class
             if !matches!(t.deref(), Zval::Obj(_) | Zval::Str(_)) {
                 return Some("first array member is not a valid class name or object".into());
@@ -163,12 +163,12 @@ pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<S
             let Zval::Str(mname) = m.deref() else {
                 return Some("second array member is not a valid method".into());
             };
-            // `zend_fcall_info_init` validates the class member first
+            // `fcall_info_init` validates the class member first
             let (obj_ce, ce) = match t.deref() {
                 Zval::Obj(o) => (Some(o.ce().clone()), o.ce().clone()),
                 Zval::Str(cn) => {
                     // ZPP's is_callable already autoloaded. A second lookup
-                    // must not (zend_fcall_info_init reuses that error),
+                    // must not (fcall_info_init reuses that error),
                     // except self/parent/static, whose deprecation is reported
                     // on this pass because the check suppressed it.
                     let relative = matches!(
@@ -201,7 +201,7 @@ pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<S
             };
             // `["Class", "Parent::method"]`: the member names its own class,
             // relative to the first member, which must be a subclass of it
-            // (`zend_is_callable_check_func`, zend_API.c:3919)
+            // (`is_callable_check_func`, API.c:3919)
             let (ce, mname) = match crate::vm::calls::find_double_colon(&mname) {
                 Some(p) => {
                     let cname = ZStr::from_slice(&mname[..p]);
@@ -217,8 +217,8 @@ pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<S
                             c.name.to_string_lossy()
                         ));
                     }
-                    // `zend_is_callable_check_func` reports the array form
-                    // (zend_API.c:3950); ZPP's own fcall_info_init does not
+                    // `is_callable_check_func` reports the array form
+                    // (API.c:3950); ZPP's own fcall_info_init does not
                     // suppress deprecations
                     vm.deprecated(format!(
                         "Callables of the form [\"{}\", \"{}\"] are deprecated",
@@ -235,7 +235,7 @@ pub(crate) fn validate_reason(vm: &mut Vm, cb: &Zval, _argno: usize) -> Option<S
     }
 }
 
-/// `zend_is_callable_check_class`'s failure text for a name that did not
+/// `is_callable_check_class`'s failure text for a name that did not
 /// resolve. `scope` is the scope the name was resolved against: the calling
 /// frame's, or the array member's own class.
 fn callable_class_reason(scope: Option<&Rc<crate::class::ClassEntry>>, name: &ZStr) -> String {
@@ -250,7 +250,7 @@ fn callable_class_reason(scope: Option<&Rc<crate::class::ClassEntry>>, name: &ZS
     }
 }
 
-/// `zend_is_callable_check_func`'s method diagnostics: abstract, static
+/// `is_callable_check_func`'s method diagnostics: abstract, static
 /// mismatch, then visibility.
 fn method_reason(
     vm: &mut Vm,
@@ -262,10 +262,10 @@ fn method_reason(
     let fi = vm.caller_frame_idx();
     let scope = vm.scope_of(fi);
     let Some(f) = ce.methods.get(lc.as_slice()).cloned() else {
-        // `zend_std_get_static_method`'s `get_static_method_fallback`: a
+        // `std_get_static_method`'s `get_static_method_fallback`: a
         // `__callstatic`, or `__call` when the calling frame's `$this` is an
         // instance of the class, answers for a missing method
-        // (zend_object_handlers.c:2017)
+        // (object_handlers.c:2017)
         if ce.magic.callstatic.is_some() {
             return String::new();
         }
@@ -344,10 +344,10 @@ fn call_user_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
-    // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
+    // INIT_USER_CALL checks the resolved function's #\NoDiscard when the
     // caller's own opline discards the result; the builtin's result is always
     // dropped, so a caller statement that uses it is the only case excluded
-    // ZEND_INIT_USER_CALL checks the resolved function's #\NoDiscard when the
+    // INIT_USER_CALL checks the resolved function's #\NoDiscard when the
     // caller discards the builtin's result; a dynamic `$f(...)` call runs the
     // builtin without that check
     vm.nodiscard_at_init_call(&call, vm.frames.last().map(|f| f.flags));
@@ -474,7 +474,7 @@ fn get_defined_vars(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
     // the statics table itself, not a copy: the unreference check below reads
-    // the reference's refcount as the table holds it (zend_closures.c:649)
+    // the reference's refcount as the table holds it (closures.c:649)
     let info = Vm::closure_data(o, |c| {
         (c.func.clone(), c.this.clone(), c.statics.clone(), c.fake)
     });
@@ -482,8 +482,8 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
         return a;
     };
     if fake {
-        // ZEND_ACC_FAKE_CLOSURE: the dump says "function", and file/line are
-        // omitted (zend_closures.c:614)
+        // ACC_FAKE_CLOSURE: the dump says "function", and file/line are
+        // omitted (closures.c:614)
         let name = match f.scope {
             Some(s) => {
                 let mut v = crate::class::class_by_id(s).name.to_vec();
@@ -506,8 +506,8 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
         };
         a.set(Key::from("name"), Zval::Str(name));
     }
-    // zend_closure_get_debug_info adds the static table for any user function
-    // body, fake closures included (zend_closures.c:639)
+    // closure_get_debug_info adds the static table for any user function
+    // body, fake closures included (closures.c:639)
     if let Some(oa) = f.op_array() {
         if !oa.filename.is_empty() && !fake {
             a.set(Key::from("file"), Zval::Str(oa.filename.clone()));
@@ -517,9 +517,9 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
             let mut st = ZArray::new();
             let statics = statics.borrow();
             for (i, d) in oa.statics.iter().enumerate() {
-                // `zend_closure_get_debug_info`: a reference with no other
+                // `closure_get_debug_info`: a reference with no other
                 // holder is dumped by value. A declared static that has not
-                // run its initializer yet is an UNDEF placeholder in Zend's
+                // run its initializer yet is an UNDEF placeholder in PHP's
                 // table, which the debug view reports as NULL. An unbound
                 // implicit arrow-fn capture is not in the table at all.
                 let v = match statics.get(i) {
@@ -547,7 +547,7 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
     if !f.params.is_empty() {
         let mut p = ZArray::new();
         for pi in &f.params {
-            // ZEND_ARG_SEND_MODE prefixes a by-ref parameter with '&'
+            // ARG_SEND_MODE prefixes a by-ref parameter with '&'
             let mut k = if pi.by_ref {
                 b"&$".to_vec()
             } else {
@@ -568,7 +568,7 @@ pub fn closure_debug_info(_vm: &mut Vm, o: &ZObj) -> ZArray {
 }
 
 /// A real closure duplicates the static table it was made from; a fake one
-/// keeps sharing the source function's (zend_create_closure_ex).
+/// keeps sharing the source function's (create_closure_ex).
 fn clone_statics(src: &crate::vm::closure::Statics, fake: bool) -> crate::vm::closure::Statics {
     if fake {
         return src.clone();
@@ -614,7 +614,7 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         Zval::Obj(o) => Some(o.clone()),
         _ => None,
     };
-    // `zend_valid_closure_binding`
+    // `valid_closure_binding`
     if let Some(t) = &new_this_obj {
         if is_static {
             vm.warn("Cannot bind an instance to a static closure, this will be an error in PHP 9");
@@ -663,7 +663,7 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         Some(t) => Some(t.ce().clone()),
         None => new_scope.clone(),
     };
-    // `zend_create_closure_ex`: binding an object without a scope gives the
+    // `create_closure_ex`: binding an object without a scope gives the
     // closure a dummy scope of Closure
     let new_scope = match (&new_scope, &new_this_obj) {
         (None, Some(_)) => vm.find_class(b"Closure"),
@@ -816,9 +816,9 @@ fn closure_from_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     }
-    // `zend_create_closure_from_callable`: the resolution is done with
+    // `create_closure_from_callable`: the resolution is done with
     // IS_CALLABLE_SUPPRESS_DEPRECATIONS and its own diagnostics
-    // (zend_closures.c:340), so a failure reports "Failed to create closure
+    // (closures.c:340), so a failure reports "Failed to create closure
     // from callable: <reason>" rather than ZPP's callback message.
     let fi = vm.caller_frame_idx();
     if !vm.is_callable_at(&cb, None, fi, true) {
@@ -840,7 +840,7 @@ fn closure_from_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `Closure::__invoke`, also the handler of `zend_get_closure_invoke_method`'s
+/// `Closure::__invoke`, also the handler of `get_closure_invoke_method`'s
 /// trampoline (reflection): the running `$this` is the closure.
 pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = vm.this() else {
@@ -882,12 +882,12 @@ fn closure_get_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `zend_closure_call_magic`: the internal function a closure made from a
+/// `closure_call_magic`: the internal function a closure made from a
 /// `__call`/`__callStatic` trampoline wraps. Its name is the requested
 /// method, so it calls the scope's `__call`/`__callStatic` with that name and
-/// the collected arguments (zend_closures.c:290). The engine's `__call`
+/// the collected arguments (closures.c:290). The engine's `__call`
 /// dispatch has already folded the caller's arguments into the second
-/// parameter, so the frame's arguments are exactly the two Zend passes on.
+/// parameter, so the frame's arguments are exactly the two PHP passes on.
 pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((scope, is_static)) = vm
         .frames
@@ -985,7 +985,7 @@ fn gen_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 fn gen_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
-    // valid() calls zend_generator_get_current, which resumes an aborted
+    // valid() calls generator_get_current, which resumes an aborted
     // yield-from before checking the generator is still suspended
     vm.gen_refresh_current(&g);
     Zval::Bool(vm.exception.is_none() && Vm::gen_state(&g) != GenState::Finished)
@@ -1031,7 +1031,7 @@ fn gen_throw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // `Generator::throw` injects into the leaf, then resumes the generator
-    // the call was made on (zend_generators.c:1058)
+    // the call was made on (generators.c:1058)
     let root = Vm::gen_innermost(&g);
     if Vm::gen_state(&root) == GenState::Running {
         vm.plain_error("Cannot resume an already running generator");
@@ -1050,7 +1050,7 @@ fn gen_throw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn gen_get_return(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
-    // getReturn() starts the generator (zend_generators.c:1090)
+    // getReturn() starts the generator (generators.c:1090)
     vm.gen_ensure_initialized(&g);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -1105,7 +1105,7 @@ impl Vm<'_> {
 /// `php_canonicalize_version` (versioning.c:28): `[-_+]` -> `.`, and a dot
 /// between a digit and a non-digit.
 fn canonicalize_version(v: &[u8]) -> Cow<'_, [u8]> {
-    // Dotted numeric versions already have the separators Zend would emit.
+    // Dotted numeric versions already have the separators PHP would emit.
     if v.first().is_some_and(u8::is_ascii_digit)
         && v.last().is_some_and(u8::is_ascii_digit)
         && v.iter().all(|byte| byte.is_ascii_digit() || *byte == b'.')

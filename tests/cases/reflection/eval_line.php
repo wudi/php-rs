@@ -1,6 +1,6 @@
 <?php
 // A heredoc's AST line is where its body starts, so `eval(<<<E ... E)` reports
-// the body line, not the `eval(` line (`zend_ast_create_zval_with_lineno`).
+// the body line, not the `eval(` line (`ast_create_zval_with_lineno`).
 eval(<<<'A'
 class A {
 }

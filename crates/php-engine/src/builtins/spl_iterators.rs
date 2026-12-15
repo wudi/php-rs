@@ -1,6 +1,6 @@
 //! SPL delegating iterators (`ext/spl/spl_iterators.c`).
 //!
-//! `DitData` mirrors Zend's `spl_dual_it_object`; `RiiData` mirrors
+//! `DitData` mirrors PHP's `spl_dual_it_object`; `RiiData` mirrors
 //! `spl_recursive_it_object` (RecursiveIteratorIterator / RecursiveTreeIterator).
 //! Both forward their work to the wrapped inner iterator by name.
 
@@ -83,7 +83,7 @@ pub(crate) struct DitData {
     inner_ce: Option<Rc<ClassEntry>>,
     current_data: Zval,
     current_key: Zval,
-    /// `zend_user_iterator.value`: the inner `current()` result, kept until
+    /// `user_iterator.value`: the inner `current()` result, kept until
     /// the inner iterator is rewound or moved forward
     inner_current: Zval,
     pos: i64,
@@ -99,7 +99,7 @@ pub(crate) struct DitData {
     /// AppendIterator's cursor into `zarrayit`
     append_pos: usize,
     /// `inner.iterator` / `u.append.iterator`: the C-level wrapper each
-    /// `get_iterator()` call takes a handle for (`zend_iterator_init`)
+    /// `get_iterator()` call takes a handle for (`iterator_init`)
     inner_h: Option<IterHandle>,
     append_h: Option<IterHandle>,
     regex: Option<ZStr>,
@@ -234,7 +234,7 @@ fn dit_free(d: &mut DitData) {
     d.zchildren = Zval::Undef;
 }
 
-/// The inner iterator uses `zend_user_it_get_iterator` once any of the five
+/// The inner iterator uses `user_it_get_iterator` once any of the five
 /// Iterator methods is a user function; that wrapper caches `current()`.
 fn user_iterator(ce: &ClassEntry) -> bool {
     [&b"rewind"[..], b"valid", b"key", b"current", b"next"]
@@ -242,7 +242,7 @@ fn user_iterator(ce: &ClassEntry) -> bool {
         .any(|m| ce.methods.get(*m).is_some_and(|f| f.is_user()))
 }
 
-/// `zend_user_it_get_current_data`: a user iterator's value is fetched once
+/// `user_it_get_current_data`: a user iterator's value is fetched once
 /// per position (`iter->value`), so repeated current() calls do not run the
 /// method again.
 fn inner_current(vm: &mut Vm, d: &mut DitData) -> Option<Zval> {
@@ -257,7 +257,7 @@ fn inner_current(vm: &mut Vm, d: &mut DitData) -> Option<Zval> {
     Some(d.inner_current.clone())
 }
 
-/// `zend_user_it_move_forward` / `zend_user_it_rewind`: both drop the cached
+/// `user_it_move_forward` / `user_it_rewind`: both drop the cached
 /// value before running the method.
 fn inner_move(vm: &mut Vm, d: &mut DitData, name: &[u8]) {
     d.inner_current = Zval::Undef;
@@ -1277,7 +1277,7 @@ fn append_push(d: &DitData, v: Zval) {
 /// `spl_append_it_next_iterator`.
 fn append_next_iterator(vm: &mut Vm, d: &mut DitData) -> bool {
     dit_free(d);
-    // `zend_iterator_dtor(inner.iterator)` before the next `get_iterator()`
+    // `iterator_dtor(inner.iterator)` before the next `get_iterator()`
     d.inner = Zval::Undef;
     d.inner_ce = None;
     d.inner_h = None;
@@ -2322,10 +2322,10 @@ fn rii_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-/// `zend_implement_iterator`: a RecursiveIteratorIterator subclass that
+/// `implement_iterator`: a RecursiveIteratorIterator subclass that
 /// declares none of the Iterator methods keeps the C-level iterator, whose
 /// calls from foreach are frameless. Any declaration switches the class to
-/// `zend_user_it_get_iterator`, which calls the methods through the table
+/// `user_it_get_iterator`, which calls the methods through the table
 /// (adding an `[internal function]` frame for the inherited internal ones).
 fn rii_native(o: &ZObj) -> bool {
     let ce = o.ce();

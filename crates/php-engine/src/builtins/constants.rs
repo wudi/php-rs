@@ -446,7 +446,7 @@ pub fn lazy_constant(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
         let (file, _) = vm.current_location();
         return vm.halt_offsets.get(&file).map(|o| Zval::Long(*o as i64));
     }
-    // `zend_get_special_const`: true/false/null resolve case-insensitively
+    // `get_special_const`: true/false/null resolve case-insensitively
     // even though only `TRUE`/`FALSE`/`NULL` are registered
     match name.len() {
         4 if name.eq_ignore_ascii_case(b"true") => Some(Zval::Bool(true)),
@@ -524,7 +524,7 @@ fn copy_constant_array(
 }
 
 /// `self` / `parent` / `static` in `defined()` and `constant()`
-/// (`zend_get_class_constant_ex`). `None` is "not a class" (error already
+/// (`get_class_constant_ex`). `None` is "not a class" (error already
 /// thrown when `silent` is false).
 fn fetch_const_class(vm: &mut Vm, name: &[u8], silent: bool) -> Option<Rc<ClassEntry>> {
     let lc = name.to_ascii_lowercase();
@@ -567,7 +567,7 @@ fn fetch_const_class(vm: &mut Vm, name: &[u8], silent: bool) -> Option<Rc<ClassE
     }
 }
 
-/// `zend_get_called_scope`: the late-bound class, skipping unscoped builtins.
+/// `get_called_scope`: the late-bound class, skipping unscoped builtins.
 fn called_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
     for f in vm.frames.iter().rev() {
         if let Some(o) = &f.this {
@@ -592,7 +592,7 @@ fn defined(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         let Some(c) = ce.consts.get(&name[p + 2..]).cloned() else {
             return Zval::Bool(false);
         };
-        // `zend_get_constant_ex` with ZEND_FETCH_CLASS_SILENT: inaccessible
+        // `get_constant_ex` with FETCH_CLASS_SILENT: inaccessible
         // constants are reported as undefined, not an error
         // a trait constant is never fetched directly, even silently
         // (`defined('T::C')` is false)
@@ -616,7 +616,7 @@ fn defined(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 return Zval::Bool(false);
             }
         }
-        // `defined()` still evaluates an AST constant (`zend_get_constant_ex`),
+        // `defined()` still evaluates an AST constant (`get_constant_ex`),
         // so a cycle throws. The silent flag only suppresses the deprecation.
         if c.value.borrow().is_undef() && c.expr.is_some() {
             let fi = vm.caller_frame_idx();
@@ -646,7 +646,7 @@ fn constant(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         };
         let fi = vm.caller_frame_idx();
         let scope = vm.scope_of(fi);
-        // `constant()` is `zend_get_class_constant_ex`: the fetched constant is
+        // `constant()` is `get_class_constant_ex`: the fetched constant is
         // marked, and the error spells the class as it was written.
         return vm
             .class_constant_named(&ce, &name[p + 2..], scope.as_ref(), false, &name[..p], true)
@@ -668,7 +668,7 @@ fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     let mut all = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();
-    // zend_constant.module_number: an internal constant belongs to the module
+    // constant.module_number: an internal constant belongs to the module
     // recorded in its registration metadata. Enumerate categories in
     // registration order, starting with Core.
     let mut modules: Vec<(&'static str, crate::array::ZArray)> =
@@ -681,7 +681,7 @@ fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     {
         if let Some(c) = vm.get_constant_entry(k) {
             // the hashtable key lowercases a namespaced name; the arrays
-            // report `zend_constant.name`, which keeps its spelling
+            // report `constant.name`, which keeps its spelling
             all.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
             if !c.internal {
                 user.set(crate::array::Key::Str(c.name.clone()), c.value.clone());
@@ -714,7 +714,7 @@ fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     if categorize {
         let mut out = crate::array::ZArray::new();
-        // a module with no constants is left out (zend_hash_copy over the
+        // a module with no constants is left out (hash_copy over the
         // module registry skips an empty table)
         for (m, arr) in modules {
             if m != "Core" && arr.is_empty() {

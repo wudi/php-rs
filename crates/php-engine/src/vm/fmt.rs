@@ -1,7 +1,7 @@
-//! Number formatting: `zend_gcvt` (echo / var_dump / var_export doubles),
+//! Number formatting: `gcvt` (echo / var_dump / var_export doubles),
 //! `smart_str_append_long`, and the digit generation behind printf.
 
-/// Digits and decimal-point position of `f` (`zend_dtoa`).
+/// Digits and decimal-point position of `f` (`dtoa`).
 /// `ndigit` = None → mode 0 (shortest round-trip), Some(n) → mode 2 (n
 /// significant digits, correctly rounded, trailing zeros removed).
 /// Returns (negative, digits, decpt); `f` must be finite.
@@ -27,12 +27,12 @@ pub fn dtoa(f: f64, ndigit: Option<usize>) -> (bool, String, i32) {
     (neg, digits, exp + 1)
 }
 
-/// `zend_gcvt(value, precision, '.', exp_char)`; precision -1 = mode 0.
+/// `gcvt(value, precision, '.', exp_char)`; precision -1 = mode 0.
 pub fn gcvt(f: f64, precision: i32, exp_char: char) -> String {
     gcvt_dp(f, precision, exp_char, b'.')
 }
 
-/// `zend_gcvt(value, precision, dec_point, exp_char)`; `dec_point` is the
+/// `gcvt(value, precision, dec_point, exp_char)`; `dec_point` is the
 /// `LC_NUMERIC` radix only for `printf("%g")`/`"%G"`.
 pub fn gcvt_dp(f: f64, precision: i32, exp_char: char, dec_point: u8) -> String {
     if f.is_nan() {
@@ -109,7 +109,7 @@ pub fn gcvt_dp(f: f64, precision: i32, exp_char: char, dec_point: u8) -> String 
     out
 }
 
-/// `zend_double_to_str` with precision (echo/string conversion).
+/// `double_to_str` with precision (echo/string conversion).
 pub fn format_double_prec(f: f64, precision: i32) -> String {
     gcvt(f, if precision == 0 { 1 } else { precision }, 'E')
 }

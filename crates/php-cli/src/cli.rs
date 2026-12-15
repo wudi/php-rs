@@ -37,7 +37,7 @@ pub struct Cli {
     #[arg(long = "re", visible_alias = "rextension", value_name = "name")]
     pub reflection_extension: Option<String>,
 
-    /// Show information about a Zend extension
+    /// Show information about an engine extension
     #[arg(long = "rz", visible_alias = "rzendextension", value_name = "name")]
     pub reflection_zend_extension: Option<String>,
 

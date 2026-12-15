@@ -1,5 +1,5 @@
-//! Type declarations at runtime: `zend_check_type`, weak/strict scalar
-//! coercion (`zend_verify_scalar_type_hint`), and the arg/return/property
+//! Type declarations at runtime: `check_type`, weak/strict scalar
+//! coercion (`verify_scalar_type_hint`), and the arg/return/property
 //! error messages.
 
 use std::rc::Rc;
@@ -30,14 +30,14 @@ pub(super) fn plain_type_mask(value: &Zval) -> u32 {
     }
 }
 
-/// `i_zend_verify_type_assignable_zval`'s answer for a reference source.
+/// `i_verify_type_assignable_zval`'s answer for a reference source.
 pub(crate) enum RefAssign {
     Accept,
     Coerce,
     Reject,
 }
 
-/// `zend_throw_auto_init_in_prop_error`: a `[]` write would turn the
+/// `throw_auto_init_in_prop_error`: a `[]` write would turn the
 /// uninitialized property into an array, which its type forbids.
 pub(crate) fn auto_init_array_error(vm: &mut Vm, info: &PropInfo) {
     let decl = crate::class::class_by_id(info.ce);
@@ -52,7 +52,7 @@ pub(crate) fn auto_init_array_error(vm: &mut Vm, info: &PropInfo) {
     ));
 }
 
-/// `zend_throw_auto_init_in_ref_error`: the same through a reference.
+/// `throw_auto_init_in_ref_error`: the same through a reference.
 pub(crate) fn auto_init_array_in_ref_error(vm: &mut Vm, info: &PropInfo) {
     let decl = crate::class::class_by_id(info.ce);
     vm.type_error(format!(
@@ -150,7 +150,7 @@ impl Vm<'_> {
                 if m & mask::STRING != 0 {
                     return true;
                 }
-                // zend_check_type_slow: a callable-typed parameter resolves the
+                // check_type_slow: a callable-typed parameter resolves the
                 // value too, emitting the self/parent/static deprecation. An
                 // internal function suppresses it (IS_CALLABLE_SUPPRESS_DEPRECATIONS),
                 // its ZPP reports it once instead.
@@ -171,7 +171,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_verify_scalar_type_hint`: Ok(coerced) or Err (no exception raised
+    /// `verify_scalar_type_hint`: Ok(coerced) or Err (no exception raised
     /// unless a deprecation handler threw).
     pub(crate) fn coerce_scalar(&mut self, v: &Zval, m: u32, ctx: &TypeCtx) -> Option<Zval> {
         if ctx.strict {
@@ -286,7 +286,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_parse_arg_long_weak`: Some(Some(l)) ok, Some(None) not
+    /// `parse_arg_long_weak`: Some(Some(l)) ok, Some(None) not
     /// convertible, None exception.
     pub(crate) fn parse_arg_long_weak(&mut self, v: &Zval) -> Option<Option<i64>> {
         Some(match v {
@@ -374,9 +374,9 @@ impl Vm<'_> {
         t.to_string_resolved(sn.as_deref(), pn.as_deref(), called.as_deref(), false)
     }
 
-    /// Zend's `call_user_func`/`_array` special compile becomes INIT_USER_CALL,
+    /// PHP's `call_user_func`/`_array` special compile becomes INIT_USER_CALL,
     /// which raises its callback TypeError even with an exception pending;
-    /// ordinary ZPP suppresses it (zend_API.c:372). A dynamic call takes the
+    /// ordinary ZPP suppresses it (API.c:372). A dynamic call takes the
     /// plain INIT_DYNAMIC_CALL path, so it does not chain.
     fn cuf_direct(&self, func: &Func) -> bool {
         let n = func.name.as_bytes();
@@ -440,7 +440,7 @@ impl Vm<'_> {
                     return None;
                 }
                 if self.exception.is_none() {
-                    // callable params report Zend's fcall-init diagnostics
+                    // callable params report PHP's fcall-init diagnostics
                     if internal && t.mask & crate::types::mask::CALLABLE != 0 {
                         crate::builtins::funcs::callback_type_error(
                             self,
@@ -668,15 +668,15 @@ impl Vm<'_> {
     }
 
     /// Assignment through a reference bound to typed properties
-    /// (`zend_verify_ref_assignable_zval`): the value must satisfy each bound
+    /// (`verify_ref_assignable_zval`): the value must satisfy each bound
     /// type and coerce to the same value for all of them.
     pub(crate) fn assign_to_typed_ref(&mut self, r: &ZRef, v: Zval) -> Zval {
         let strict = self.frame_strict(self.user_frame_idx().unwrap_or(0));
         self.assign_to_typed_ref_strict(r, v, strict)
     }
 
-    /// `zend_assign_to_typed_ref_ex`: `strict` is the assigning code's
-    /// `strict_types` flag (ZEND_CATCH always passes true).
+    /// `assign_to_typed_ref_ex`: `strict` is the assigning code's
+    /// `strict_types` flag (CATCH always passes true).
     pub(crate) fn assign_to_typed_ref_strict(&mut self, r: &ZRef, v: Zval, strict: bool) -> Zval {
         let sources: Vec<PropInfoRef> = r.0.sources.borrow().clone();
         let mut coerced: Option<Zval> = None;
@@ -744,7 +744,7 @@ impl Vm<'_> {
         value
     }
 
-    /// `zend_throw_ref_type_error_zval`.
+    /// `throw_ref_type_error_zval`.
     pub(crate) fn ref_assign_type_error(&mut self, info: &PropInfoRef, t: &TypeDecl, v: &Zval) {
         if self.exception.is_some() {
             return;
@@ -759,7 +759,7 @@ impl Vm<'_> {
         ));
     }
 
-    /// `zend_verify_property_type_error`: the plain "Cannot assign ... to
+    /// `verify_property_type_error`: the plain "Cannot assign ... to
     /// property ..." form.
     pub(crate) fn prop_assign_type_error(&mut self, info: &PropInfoRef, t: &TypeDecl, v: &Zval) {
         if self.exception.is_some() {
@@ -779,7 +779,7 @@ impl Vm<'_> {
         self.weak_scalar(v, m)
     }
 
-    /// `i_zend_verify_type_assignable_zval`.
+    /// `i_verify_type_assignable_zval`.
     pub(crate) fn ref_assignable(
         &mut self,
         v: &Zval,
@@ -808,7 +808,7 @@ impl Vm<'_> {
         RefAssign::Coerce
     }
 
-    /// `zend_verify_weak_scalar_type_hint`: coerce to one of the scalar bits,
+    /// `verify_weak_scalar_type_hint`: coerce to one of the scalar bits,
     /// ignoring strict_types (typed reference assignment is always weak here).
     fn weak_scalar(&mut self, v: &Zval, m: u32) -> Option<Zval> {
         let ctx = TypeCtx {
@@ -821,7 +821,7 @@ impl Vm<'_> {
         self.coerce_scalar(v, m, &ctx)
     }
 
-    /// `zend_throw_ref_type_error_type`: a reference already held by another
+    /// `throw_ref_type_error_type`: a reference already held by another
     /// typed property cannot be bound to `info`.
     pub(crate) fn ref_type_error_type(&mut self, held: &PropInfo, info: &PropInfoRef, v: &Zval) {
         if self.exception.is_some() {
@@ -841,7 +841,7 @@ impl Vm<'_> {
         ));
     }
 
-    /// `zend_magic_get_property_type_inconsistency_error`.
+    /// `magic_get_property_type_inconsistency_error`.
     pub(crate) fn __get_type_inconsistency_error(
         &mut self,
         info: &PropInfoRef,
@@ -862,7 +862,7 @@ impl Vm<'_> {
         ));
     }
 
-    /// `zend_throw_conflicting_coercion_error`.
+    /// `throw_conflicting_coercion_error`.
     fn conflicting_coercion_error(&mut self, p1: &PropInfoRef, p2: &PropInfoRef, v: &Zval) {
         if self.exception.is_some() {
             return;

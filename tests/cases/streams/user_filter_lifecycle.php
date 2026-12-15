@@ -1,7 +1,7 @@
 <?php
 // php_user_filter call sequence: the closing flush, `$this->stream`
 // (user_filters.c:126) and onClose() at both fclose and shutdown
-// (streams.c:469, zend_list.c:66).
+// (streams.c:469, list.c:66).
 class probe extends php_user_filter
 {
     public function onCreate(): bool

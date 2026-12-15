@@ -1,5 +1,5 @@
 <?php
-// ReflectionProperty: mangled names, getModifiers ZEND_ACC bit values,
+// ReflectionProperty: mangled names, getModifiers modifier bit values,
 // isDynamic, virtual/abstract hooked properties, abstract methods are user
 class C {
     public $a;

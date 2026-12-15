@@ -1,7 +1,7 @@
 <?php
 // Builtin ZPP fast path: arguments that already have the declared type must
 // skip coercion, and the ones that do not must still be coerced or rejected
-// exactly like Zend's zend_parse_parameters.
+// exactly like PHP's parse_parameters.
 var_dump(strlen("abc"), strlen(123), strlen(1.0), strlen(true), strlen(null));
 var_dump(str_repeat("ab", 2), str_repeat("ab", "3"));
 var_dump(str_contains("abc", "b"), str_contains("abc", 1));

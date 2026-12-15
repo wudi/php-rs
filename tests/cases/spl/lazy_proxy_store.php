@@ -1,5 +1,5 @@
 <?php
-// spl_array_get_hash_table_ptr runs zend_lazy_object_init() on an uninitialized
+// spl_array_get_hash_table_ptr runs lazy_object_init() on an uninitialized
 // lazy proxy backing store, so the first element access realizes it. The
 // debug view and the getFlags/getIteratorClass accessors never reach the hash
 // table, so they leave the proxy uninitialized.

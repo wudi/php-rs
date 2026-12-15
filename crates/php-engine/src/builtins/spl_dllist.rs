@@ -1,6 +1,6 @@
 //! SPL SplDoublyLinkedList / SplQueue / SplStack (`ext/spl/spl_dllist.c`).
 //!
-//! Elements carry a node id so the cursor survives mutations: like Zend's
+//! Elements carry a node id so the cursor survives mutations: like PHP's
 //! `traverse_pointer`, a removed node ends the iteration, while pushes and
 //! other removals are seen live.
 
@@ -140,7 +140,7 @@ fn this_dll(vm: &Vm) -> Option<ZObj> {
     is_dll(&o).then_some(o)
 }
 
-/// True when `ce` still uses the native iterator. `zend_implement_iterator`
+/// True when `ce` still uses the native iterator. `implement_iterator`
 /// switches to the user-iterator protocol as soon as a subclass overrides any
 /// of the five Iterator methods.
 pub(crate) fn native_iter(ce: &ClassEntry) -> bool {
@@ -515,7 +515,7 @@ fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
                 break;
             };
             let v = with_dll(&o, |d| d.items[i].1.clone()).unwrap_or(Zval::Null);
-            // Zend takes `next` before serializing: an element freed by the
+            // PHP takes `next` before serializing: an element freed by the
             // current element's own __serialize() ends the walk.
             let next = with_dll(&o, |d| d.items.get(i + 1).map(|(i, _)| *i)).flatten();
             buf.push(b':');

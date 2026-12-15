@@ -854,7 +854,7 @@ traces and suspended calls.
 Type checks that coerce a scalar also update the positional or named
 frame entry so that argument inspection sees the converted value.
 Errors in named extras use the argument number following the positional
-arguments, as in `ZEND_RECV_VARIADIC`.
+arguments, as in the variadic argument handler.
 
 The following medians use nanoseconds per invocation on ARM64 macOS.
 The baseline includes the preceding callback and multibyte changes.

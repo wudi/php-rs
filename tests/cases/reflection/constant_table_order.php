@@ -1,7 +1,7 @@
 <?php
 // CE_CONSTANTS_TABLE order: a user class lists its own constants first and
 // inherits afterwards, while an internal class declares its constants after
-// zend_do_inheritance, so inherited names keep the earlier slot.
+// do_inheritance, so inherited names keep the earlier slot.
 class P { const PC = 1; private const PP = 9; }
 interface I { const IC = 2; }
 class C extends P implements I { const CC = 3; }

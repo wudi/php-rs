@@ -1,6 +1,6 @@
 <?php
 // A generator suspended inside `yield from` reports the YIELD_FROM line, which
-// Zend emits with the line the operand's compilation ends on
+// PHP emits with the line the operand's compilation ends on
 function outer() {
     yield 0;
     yield from (function () {

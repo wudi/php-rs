@@ -118,7 +118,7 @@ pub fn apply_request_ini(
         php_engine::builtins::errfuncs::startup_ini(vm, k, v);
     }
     php_engine::builtins::errfuncs::startup_ini_finish(vm);
-    // `fpm_php_apply_defines_ex(..., ZEND_INI_SYSTEM)`: lock the admin names.
+    // `fpm_php_apply_defines_ex(..., INI_SYSTEM)`: lock the admin names.
     // A handler that rejects the value (precision < -1) does not change
     // `modifiable`, so a later `.user.ini` can still set it.
     for kv in &pool.php_admin_values {
@@ -419,7 +419,7 @@ fn test_config(loaded: &conf::Loaded, verbose: usize, log: &Log) -> i32 {
         return EXIT_CONFIG;
     }
     if verbose > 1 {
-        // `-tt` prints each php_value as Zend's INI scanner reads it, so
+        // `-tt` prints each php_value as PHP's INI scanner reads it, so
         // `E_ALL` shows up as its value
         let mut vm = crate::worker::build_vm(&crate::worker::Job {
             path: String::new(),
@@ -1005,7 +1005,7 @@ fn maybe_opcache_admin_warning(args: &Args, pool: &Pool, log: &Log) {
         .any(|kv| kv.key.eq_ignore_ascii_case("opcache.enable") && !off(&kv.value));
     if cli_off && admin_on {
         log.warning(
-            "Zend OPcache can't be temporarily enabled. Are you using php_admin_value[opcache.enable]=1 in an individual pool's configuration?",
+            "Opcache can't be temporarily enabled. Are you using php_admin_value[opcache.enable]=1 in an individual pool's configuration?",
         );
     }
 }

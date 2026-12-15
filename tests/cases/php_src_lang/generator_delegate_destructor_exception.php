@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/generators/gh15275-006.phpt
+// php-src engine test: generators/gh15275-006.phpt
 
 class It implements \IteratorAggregate
 {

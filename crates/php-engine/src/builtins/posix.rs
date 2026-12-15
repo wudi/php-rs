@@ -46,7 +46,7 @@ fn last_error(vm: &mut Vm, e: i32) {
 /// (INT_MIN/INT_MAX on this platform).
 fn check_pid(vm: &mut Vm, pid: i64, argno: usize, lower: i64, upper: i64) -> bool {
     if pid < lower || pid > upper {
-        // posix.c passes the bounds through ZEND_LONG_FMT ("%lld"): the
+        // posix.c passes the bounds through LONG_FMT ("%lld"): the
         // optimized arm64 build zero-extends the int argument into the
         // vararg slot, so a negative INT_MIN lower bound is printed as 2^31
         let shown = if lower < 0 && upper == libc::c_int::MAX as i64 {
@@ -273,7 +273,7 @@ fn times(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 /// `Err(())` means a warning/error was emitted and the caller returns false.
 fn fd_arg(vm: &mut Vm, v: &Zval, func: &str, want_coerce: bool) -> Result<Option<RawFd>, ()> {
     let Zval::Resource(r) = v else {
-        // the manual ZPP: zend_parse_arg_long (weak coercion), then on failure
+        // the manual ZPP: parse_arg_long (weak coercion), then on failure
         // the value-name warning; ttyname continues with zval_get_long
         let coerced = match v.deref() {
             Zval::Long(l) => Some(l),
@@ -287,7 +287,7 @@ fn fd_arg(vm: &mut Vm, v: &Zval, func: &str, want_coerce: bool) -> Result<Option
         };
         if coerced.is_none() {
             if matches!(v.deref(), Zval::Null) {
-                // zend_parse_arg_long_weak: IS_NULL -> zend_null_arg_deprecated
+                // parse_arg_long_weak: IS_NULL -> null_arg_deprecated
                 vm.deprecated(format!(
                     "{func}(): Passing null to parameter #1 ($file_descriptor) of type int is deprecated"
                 ));
@@ -719,7 +719,7 @@ fn pathconf(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     zl(r as i64)
 }
 
-/// `posix_fpathconf`'s arg parsing (posix.c: zend_argument_type_error, not the
+/// `posix_fpathconf`'s arg parsing (posix.c: argument_type_error, not the
 /// manual-ZPP warning path ttyname/isatty take).
 fn fd_arg_fpathconf(vm: &mut Vm, v: &Zval) -> Result<Option<RawFd>, ()> {
     let Zval::Resource(r) = v else {

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 // Transitional compatibility amount: the former 64-byte Reference plus its
-// 16-byte Rc header. This is the existing model's request, not sizeof(zend_reference).
+// 16-byte Rc header. This is the existing model's request, not sizeof(reference).
 const REFERENCE_REQUEST: usize = 80;
 // Preserve the original Rc<Vec<u8>> request; buffer provenance is Rust metadata.
 #[cfg(test)]
@@ -209,7 +209,7 @@ impl BufferAllocation {
         let kind = self.state & 7;
         let raw = kind == 3 || kind == 4;
         let (old_size, new_size) = if kind == 4 {
-            // Rust retains the key slot for safe borrows even though Zend's
+            // Rust retains the key slot for safe borrows even though PHP's
             // packed allocation stores just each zval and two hash slots.
             let request = |bytes| if bytes == 0 { 0 } else { bytes / 2 + 8 };
             (request(old_size), request(new_size))

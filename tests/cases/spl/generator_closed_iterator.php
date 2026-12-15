@@ -1,7 +1,7 @@
 <?php
 // A finished generator has no execute_data: constructing any SPL delegating
 // iterator over it, or appending it to an AppendIterator, throws
-// "Cannot traverse an already closed generator" (zend_generator_get_iterator).
+// "Cannot traverse an already closed generator" (generator_get_iterator).
 function g()
 {
     yield 1;

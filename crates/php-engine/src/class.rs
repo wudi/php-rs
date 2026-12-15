@@ -1,4 +1,4 @@
-//! Class entries (`zend_class_entry`), property info and class constants.
+//! Class entries, property info and class constants.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,7 @@ use crate::zval::{ZStr, Zval};
 /// Index into the class arena (`classes()`), stable for the whole run.
 pub type ClassId = u32;
 
-/// `ZEND_ACC_*` class flags.
+/// `ACC_*` class flags.
 pub mod cflags {
     pub const INTERFACE: u32 = 1 << 0;
     pub const TRAIT: u32 = 1 << 1;
@@ -50,7 +50,7 @@ pub struct PropInfo {
     pub ty: Option<TypeDecl>,
     /// declaring class
     pub ce: ClassId,
-    /// Taken into `ce.defaults` once it is materialized (`zend_compile.c`
+    /// Taken into `ce.defaults` once it is materialized (`compile.c`
     /// consumes the literal, so the default table is its only holder).
     pub default: RefCell<Option<CExpr>>,
     pub has_default: bool,
@@ -210,7 +210,7 @@ pub struct ClassEntryData {
     pub(crate) has_internal_handlers: bool,
     /// enum case objects (by case name), created lazily
     pub enum_cases: RefCell<IndexMap<ZStr, Zval>>,
-    /// `zend_enum_build_backed_enum_table` succeeded for this class
+    /// `enum_build_backed_enum_table` succeeded for this class
     pub backed_ok: Cell<bool>,
 }
 
@@ -503,8 +503,8 @@ pub fn register_next_class(ce: Rc<ClassEntry>) -> bool {
     })
 }
 
-/// The *unlinked* view of a class being linked (`zend_lookup_class_ex` with
-/// `ZEND_FETCH_CLASS_ALLOW_UNLINKED`): own name, parent and declared
+/// The *unlinked* view of a class being linked (`lookup_class_ex` with
+/// `FETCH_CLASS_ALLOW_UNLINKED`): own name, parent and declared
 /// interfaces, but no methods or properties. `instanceof` on it is what lets a
 /// covariant `self`/own-class return type satisfy a signature check mid-link.
 pub fn register_unlinked(

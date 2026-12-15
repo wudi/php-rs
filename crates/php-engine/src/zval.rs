@@ -1,5 +1,5 @@
-//! `zval` and friends (`zend_types.h`): the tagged value, byte strings and
-//! `zend_reference` boxes. Arrays live in `array.rs`, objects in `object.rs`.
+//! `zval` and friends (`types.h`): the tagged value, byte strings and
+//! `reference` boxes. Arrays live in `array.rs`, objects in `object.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +20,7 @@ pub use crate::kernel::string::StringHandle;
 mod string_table;
 pub(crate) use string_table::StringTable;
 
-/// A refcounted, copy-on-write byte string (`zend_string`).
+/// A refcounted, copy-on-write byte string.
 #[derive(Clone)]
 pub struct ZStr(StringHandle);
 
@@ -76,7 +76,7 @@ impl ZStr {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self(StringHandle::with_capacity(capacity))
     }
-    /// zend_string_init_fast reuses the empty and single-byte strings.
+    /// string_init_fast reuses the empty and single-byte strings.
     #[inline]
     pub(crate) fn from_slice_fast(bytes: &[u8]) -> Self {
         match bytes {
@@ -96,7 +96,7 @@ impl ZStr {
         thread_local!(static EMPTY: ZStr = ZStr::with_flags(Vec::new(), true, false));
         EMPTY.with(|e| e.clone())
     }
-    /// Zend uses a permanent empty string and one interned string per byte.
+    /// PHP uses a permanent empty string and one interned string per byte.
     pub(crate) fn interned_empty() -> ZStr {
         thread_local! {
             static EMPTY: ZStr = {
@@ -117,7 +117,7 @@ impl ZStr {
         BYTES.with(|bytes| bytes[usize::from(byte)].clone())
     }
 
-    /// Empty and one-byte strings are interned (`zend_string_finit_fast`).
+    /// Empty and one-byte strings are interned (`string_finit_fast`).
     pub fn finit_fast(v: Vec<u8>) -> ZStr {
         if v.len() <= 1 {
             let valid = v.first().is_none_or(|c| *c < 0x80);
@@ -171,7 +171,7 @@ impl ZStr {
         self.0.extend_exact(suffix);
     }
 
-    /// zend_long_to_str shares the ten digit strings.
+    /// long_to_str shares the ten digit strings.
     #[inline]
     pub(crate) fn from_integer(value: i64) -> Self {
         if (0..=9).contains(&value) {
@@ -326,10 +326,10 @@ impl From<&[u8]> for ZStr {
     }
 }
 
-/// `zend_reference`: a shared box that several variables alias.
+/// `reference`: a shared box that several variables alias.
 pub struct Reference {
     pub val: RefCell<Zval>,
-    /// Typed properties this reference is bound to (`ZEND_REF_TYPE_SOURCES`).
+    /// Typed properties this reference is bound to (`REF_TYPE_SOURCES`).
     pub sources: RefCell<Vec<crate::class::PropInfoRef>>,
     /// A declaration may belong to multiple object slots after a clone
     /// or a second binding. Ordinary external aliases do not set this bit.
@@ -454,7 +454,7 @@ pub enum Zval {
     Obj(ZObj),
     Ref(ZRef),
     Resource(Rc<Resource>),
-    /// An indirect property bucket copied out of Zend's hooked iterator.
+    /// An indirect property bucket copied out of PHP's hooked iterator.
     Indirect(Rc<IndirectProperty>),
 }
 
@@ -499,7 +499,7 @@ pub struct IndirectProperty {
 impl IndirectProperty {
     #[cfg(all(unix, feature = "ext-ev"))]
     pub(crate) fn value(object: &ZObj, slot: u32) -> Zval {
-        let initial_type = object.props.borrow()[slot as usize].zend_type_info();
+        let initial_type = object.props.borrow()[slot as usize].type_bits();
         let object = object.downgrade();
         let _metadata = crate::mem::pause();
         Zval::Indirect(Rc::new(Self {
@@ -518,11 +518,11 @@ impl IndirectProperty {
         };
         props
             .get(self.slot as usize)
-            .map_or(self.initial_type, Zval::zend_type_info)
+            .map_or(self.initial_type, Zval::type_bits)
     }
 }
 
-/// `IS_*` type codes, for `zend_get_type_by_const` style dispatch.
+/// `IS_*` type codes, for `get_type_by_const` style dispatch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ty {
     Undef,
@@ -539,9 +539,9 @@ pub enum Ty {
 }
 
 impl Zval {
-    /// Zend's zval type tag and flags. An indirect iterator value can expose
+    /// PHP's zval type tag and flags. An indirect iterator value can expose
     /// these bits through a cast without accessing the original slot address.
-    fn zend_type_info(&self) -> u32 {
+    fn type_bits(&self) -> u32 {
         match self {
             Zval::Undef => 0,
             Zval::Null => 1,
@@ -620,7 +620,7 @@ impl Zval {
         }
     }
 
-    /// `zend_get_type_by_const`/`zend_zval_type_name`: "int", "string", ...
+    /// `get_type_by_const`/`zval_type_name`: "int", "string", ...
     pub fn type_name(&self) -> &'static str {
         match self {
             Zval::Undef | Zval::Null => "null",
@@ -636,7 +636,7 @@ impl Zval {
         }
     }
 
-    /// `zend_zval_value_name`: like `type_name` but objects give their class
+    /// `zval_value_name`: like `type_name` but objects give their class
     /// and booleans give "true"/"false".
     pub fn value_name(&self) -> String {
         match self {

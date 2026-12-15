@@ -52,7 +52,7 @@ fn md5_crypt(pw: &[u8], salt: &[u8]) -> Vec<u8> {
         ctx.extend_from_slice(&final_[..pl.min(16)]);
         pl = pl.saturating_sub(16);
     }
-    // Zend zeroes `final` before this loop, so the odd branch appends a NUL
+    // PHP zeroes `final` before this loop, so the odd branch appends a NUL
     // byte rather than the first digest byte.
     let mut i = pw.len();
     while i != 0 {
@@ -1119,7 +1119,7 @@ fn crypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),
     };
-    // Zend pads the salt with '$' to PHP_MAX_SALT_LEN before dispatching
+    // PHP pads the salt with '$' to PHP_MAX_SALT_LEN before dispatching
     let n = salt_in.len().min(MAX_SALT_LEN);
     let mut salt = [b'$'; MAX_SALT_LEN];
     salt[..n].copy_from_slice(&salt_in[..n]);

@@ -688,7 +688,7 @@ unsafe extern "C" fn output_bytes(data: *const i8, len: usize) -> usize {
     len
 }
 
-type ZendWrite = unsafe extern "C" fn(*const i8, usize) -> usize;
+type WriteCallback = unsafe extern "C" fn(*const i8, usize) -> usize;
 
 unsafe extern "C" {
     fn php_rs_ffi_scalar_type(kind: u8) -> *mut FfiType;
@@ -719,5 +719,5 @@ unsafe extern "C" {
     fn zend_hash_func(data: *const i8, len: usize) -> u64;
     fn zend_str_tolower(data: *mut i8, len: usize);
     static zend_printf: *mut c_void;
-    static mut zend_write: Option<ZendWrite>;
+    static mut zend_write: Option<WriteCallback>;
 }

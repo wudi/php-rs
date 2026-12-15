@@ -1791,7 +1791,7 @@ fn decode_typed_value(
         }
         // Still on the stack → cycle. Object self-href becomes a shared
         // SoapValue::Reference (bug55323 *RECURSION*). Array self-href must
-        // fault (GHSA-rgrp href-cycle); Zend keeps walking until depth trips,
+        // fault (GHSA-rgrp href-cycle); PHP keeps walking until depth trips,
         // which overflows the native stack here, so fault immediately.
         if context.active.contains(&node) {
             let array_type = encoding_attribute(doc, node, "arrayType");
@@ -1939,7 +1939,7 @@ fn decode_node(
             Vec::new()
         };
         if dimensions.len() > arrays::MAX_RANK {
-            // Zend has no rank ceiling; to_zval_array array_init's intermediates
+            // PHP has no rank ceiling; to_zval_array array_init's intermediates
             // until memory_limit (oom_soapclient_call / soapcall). Avoid
             // 1000-deep Rust recursion: charge large runs until the next 2 MiB
             // chunk won't fit (tried=2097152).

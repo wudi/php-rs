@@ -1,6 +1,6 @@
 <?php
 // A value-returning call is an IS_VAR: reaching a by-ref parameter takes
-// ZEND_SEND_VAR_NO_REF's Notice and the call proceeds on a wrapped temporary.
+// SEND_VAR_NO_REF's Notice and the call proceeds on a wrapped temporary.
 function give() {
     return [1, 2];
 }

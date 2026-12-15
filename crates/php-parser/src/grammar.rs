@@ -1,4 +1,4 @@
-//! Strict shift/reduce driver for the generated Zend grammar tables.
+//! Strict shift/reduce driver for the generated PHP grammar tables.
 
 use lrlex::DefaultLexeme;
 use lrpar::Lexeme;

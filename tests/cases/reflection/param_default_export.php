@@ -1,6 +1,6 @@
 <?php
 // ReflectionParameter::__toString() exports the constant expression like
-// zend_ast_export: resolved class names get a leading `\`, `new` keeps its
+// ast_export: resolved class names get a leading `\`, `new` keeps its
 // `()`, and the folded form of literals is printed
 namespace N;
 

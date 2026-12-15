@@ -353,7 +353,7 @@ impl StringHandle {
         }
     }
 
-    /// Append `suffix` requesting exact capacity (matching `zend_string_extend`
+    /// Append `suffix` requesting exact capacity (matching `string_extend`
     /// behavior for `Concat` OOM accounting).
     #[inline]
     pub(crate) fn extend_exact(&mut self, suffix: &[u8]) {

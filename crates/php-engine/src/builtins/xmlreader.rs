@@ -375,7 +375,7 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
     }
 }
 
-/// `has_property`: `empty` selects ZEND_PROPERTY_NOT_EMPTY over ISS​ET.
+/// `has_property`: `empty` selects PROPERTY_NOT_EMPTY over ISS​ET.
 pub fn has_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -> Option<bool> {
     if !is_reader(o) {
         return None;

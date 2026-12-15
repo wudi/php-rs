@@ -196,7 +196,7 @@ pub(crate) fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Initialize process-wide LC_CTYPE once, serialized with other libc locale
-/// operations. Zend resets this category during process startup.
+/// operations. PHP resets this category during process startup.
 pub(crate) fn initialize_ctype() {
     static INITIALIZED: std::sync::Once = std::sync::Once::new();
     INITIALIZED.call_once(|| {
@@ -319,7 +319,7 @@ fn localeconv(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 
-/// The items Zend's `nl_langinfo()` accepts. macOS `_langinfo.h` defines them
+/// The items PHP's `nl_langinfo()` accepts. macOS `_langinfo.h` defines them
 /// contiguously CODESET(0)..CRNCYSTR(56), and PHP's `#ifdef` whitelist covers
 /// every one of those.
 #[cfg(target_os = "macos")]

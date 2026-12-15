@@ -228,7 +228,7 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     with_fs(&o, |d| {
         d.phar = Some(a.clone());
     });
-    // zend_call_known_instance_method(RecursiveDirectoryIterator::__construct):
+    // call_known_instance_method(RecursiveDirectoryIterator::__construct):
     // call the parent Func so warnings say RDI, not Phar::__construct.
     const SKIPDOTS_UNIX: i64 = 0x1000 | 0x2000;
     let flags_val = flags.unwrap_or(SKIPDOTS_UNIX);
@@ -1165,7 +1165,7 @@ fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = require_local_name(vm, args) else {
         return Zval::Null;
     };
-    // Zend looks up the raw key; a leading `/` does not match a normalized
+    // PHP looks up the raw key; a leading `/` does not match a normalized
     // manifest entry (phar_magic_dir_prefix.phpt).
     if mounted_entry_stat(vm, &a, &name).is_some() {
         return Zval::Bool(true);
@@ -2916,7 +2916,7 @@ fn extract_entry(
     let target = root.join(relative_path);
     let display = format!("{}/{}", e(dest), e(&relative));
     // virtual_file_ex rejects path_length >= MAXPATHLEN-1 with EINVAL
-    // (zend_virtual_cwd.c:1018, phar_object.c:4228-4231). Message uses the
+    // (virtual_cwd.c:1018, phar_object.c:4228-4231). Message uses the
     // full destination path plus a literal "...", not a 50-byte truncation.
     if name.len() >= max_path.saturating_sub(1) {
         let entry_shown = if name.len() > 50 {

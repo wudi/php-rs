@@ -1,7 +1,7 @@
 <?php
 // func_num_args/func_get_args/func_get_arg look at `EX(prev_execute_data)`:
 // the caller must be a function, not the main script or a closure's top level.
-// func_get_arg validates its offset before that check (zend_builtin_functions.c:266).
+// func_get_arg validates its offset before that check (builtin_functions.c:266).
 function show(callable $f): void {
     try {
         var_dump($f());

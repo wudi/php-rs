@@ -1,5 +1,5 @@
 <?php
-// zend_compile_params sets CG(zend_lineno) to each parameter's own line, so
+// compile_params sets CG(lineno) to each parameter's own line, so
 // the "Optional parameter ... before required parameter" deprecation reports
 // the optional parameter's line, not the function declaration's.
 function a(

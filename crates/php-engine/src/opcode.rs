@@ -1,4 +1,4 @@
-//! Opcodes and op arrays (`zend_vm_opcodes.h`, `zend_compile.h`).
+//! Opcodes and op arrays (`vm_opcodes.h`, `compile.h`).
 
 #![forbid(unsafe_code)]
 
@@ -80,7 +80,7 @@ pub enum Opcode {
     /// op1 = target (cv/path), op2 = value; ext = BinOp
     AssignOp,
     /// op1 = target, op2 = source (both cv/path); a reference bind.
-    /// ext = 1: the source is a call (`ZEND_RETURNS_FUNCTION`), so a
+    /// ext = 1: the source is a call (`RETURNS_FUNCTION`), so a
     /// by-value result assigns through the target instead
     AssignRef,
     /// op1 = container path/cv, op2 = dim (Unused = append), value in `ext` slot via OpData
@@ -599,7 +599,7 @@ impl Op {
     }
 }
 
-/// A try/catch/finally region (`zend_try_catch_element`), op indexes.
+/// A try/catch/finally region (`try_catch_element`), op indexes.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TryCatch {
     pub try_op: u32,
@@ -625,7 +625,7 @@ pub mod path_base {
     pub const GLOBAL: u32 = 4;
 }
 
-/// Class-reference kinds for `FetchClass`/static calls (`ZEND_FETCH_CLASS_*`).
+/// Class-reference kinds for `FetchClass`/static calls (`FETCH_CLASS_*`).
 pub mod fetch_class {
     pub const DEFAULT: u32 = 0;
     pub const SELF: u32 = 1;
@@ -634,7 +634,7 @@ pub mod fetch_class {
 }
 
 /// `InitStaticMethodCall` ext bit for `parent::$prop::get()/set()`: op1 is the
-/// property name, and the low bit of `ext` is the hook kind (`ZEND_INIT_PARENT_PROPERTY_HOOK_CALL`).
+/// property name, and the low bit of `ext` is the hook kind (`INIT_PARENT_PROPERTY_HOOK_CALL`).
 pub const PARENT_HOOK: u32 = 1 << 8;
 
 /// A static variable declared in a function body.
@@ -1185,7 +1185,7 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
-    /// `ZEND_INIT_FCALL` runtime cache, lazily allocated per op index on first write.
+    /// `INIT_FCALL` runtime cache, lazily allocated per op index on first write.
     pub fn_cache: std::cell::RefCell<Vec<Option<FuncRef>>>,
     /// Second global target per dynamic site. Allocate only when a site
     /// resolves a different user function in the same request.
@@ -1205,7 +1205,7 @@ pub struct OpArray {
     /// Last write per TMP slot for suspended generator cleanup. Empty for
     /// ordinary frames, which never consult this index.
     pub tmp_def: std::collections::HashMap<u32, usize>,
-    /// `ZEND_LIVE_NEW` ranges, sorted by `start`: the TMP slots that hold a
+    /// `LIVE_NEW` ranges, sorted by `start`: the TMP slots that hold a
     /// half-constructed object. `start` is the op after the `NEW`, `call` the
     /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
     pub new_live: Vec<NewLive>,
@@ -1802,7 +1802,7 @@ pub struct NewLive {
 }
 
 impl OpArray {
-    /// The cached function of `INIT_FCALL` op `i` (`ZEND_INIT_FCALL`'s
+    /// The cached function of `INIT_FCALL` op `i` (`INIT_FCALL`'s
     /// `RUN_TIME_CACHE`).
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<FuncRef> {

@@ -1,6 +1,6 @@
 <?php
 // requires: sockets
-// SO_LINGER / SO_*TIMEO accept objects via ZEND_PROP_PURPOSE_ARRAY_CAST,
+// SO_LINGER / SO_*TIMEO accept objects via PROP_PURPOSE_ARRAY_CAST,
 // so ArrayObject storage and declared object properties both work; an
 // uninitialized typed property is treated as a missing key, and l_linger
 // is range-checked against USHRT_MAX.

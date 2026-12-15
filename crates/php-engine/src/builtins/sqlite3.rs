@@ -91,7 +91,7 @@ impl DbShared {
         }
     }
 
-    /// `zend_llist_clean(&free_list)`: every live statement is finalized and
+    /// `llist_clean(&free_list)`: every live statement is finalized and
     /// left un-initialised, so its object reports "already closed".
     fn finalize_statements(&self) {
         for w in std::mem::take(&mut *self.free_list.borrow_mut()) {
@@ -133,7 +133,7 @@ struct CollCb {
 }
 
 struct BoundParam {
-    /// the hash key C replaces the parameter under (`zend_hash_index_del` then
+    /// the hash key C replaces the parameter under (`hash_index_del` then
     /// update by name or index)
     key: Key,
     number: c_int,
@@ -572,7 +572,7 @@ fn fetch_one(
             out.set(Key::Int(i as i64), data.clone());
         }
         if mode & 1 != 0 {
-            // zend_symtable_update: a numeric column name becomes an int key
+            // symtable_update: a numeric column name becomes an int key
             // and a repeated name keeps the last column
             let name = r
                 .column_names
@@ -1744,7 +1744,7 @@ fn stmt_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(st) = stmt_exists(vm, &o) else {
         return Zval::Null;
     };
-    // zend_llist_del_element runs the free-list dtor, which finalizes
+    // llist_del_element runs the free-list dtor, which finalizes
     let me = Rc::as_ptr(&st);
     st.db
         .free_list
@@ -1887,7 +1887,7 @@ fn stmt_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     };
     let mut bound = st.bound.borrow_mut();
-    // zend_hash_index_del(hash, param_number), then update by name or index
+    // hash_index_del(hash, param_number), then update by name or index
     bound.retain(|p| p.key != Key::Int(number as i64));
     match bound.iter().position(|p| p.key == key) {
         Some(i) => {
@@ -2385,7 +2385,7 @@ impl crate::object::NativeData for DbObj {
 }
 
 impl crate::object::NativeData for StmtObj {
-    // ext/sqlite3/sqlite3.c: statement uses zend_std_get_gc.
+    // ext/sqlite3/sqlite3.c: statement uses std_get_gc.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
@@ -2405,7 +2405,7 @@ impl crate::object::NativeData for StmtShared {
 }
 
 impl crate::object::NativeData for ResultObj {
-    // ext/sqlite3/sqlite3.c: result uses zend_std_get_gc.
+    // ext/sqlite3/sqlite3.c: result uses std_get_gc.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {

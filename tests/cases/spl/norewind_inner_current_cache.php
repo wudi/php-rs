@@ -1,5 +1,5 @@
 <?php
-// zend_user_it_get_current_data caches the inner iterator's current() value
+// user_it_get_current_data caches the inner iterator's current() value
 // until the next rewind()/next(), so NoRewindIterator::current() does not run
 // it twice for the same position.
 class ArrayIteratorEx extends ArrayIterator
@@ -22,7 +22,7 @@ foreach ($it as $v) {
     var_dump($v);
 }
 
-// a seek() also invalidates the cached value (zend_user_it_invalidate_current)
+// a seek() also invalidates the cached value (user_it_invalidate_current)
 class SeekableEx extends ArrayIterator implements SeekableIterator
 {
     function seek($i): void { echo __METHOD__, "($i)\n"; $this->i = $i; }

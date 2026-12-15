@@ -1,6 +1,6 @@
 <?php
 // getInterfaceNames order: declared interfaces first, then their ancestors in
-// reverse (`zend_do_implement_interfaces`); enum UnitEnum/BackedEnum go last
+// reverse (`do_implement_interfaces`); enum UnitEnum/BackedEnum go last
 interface T {}
 interface S1 extends T {}
 interface S2 extends T {}

@@ -1,5 +1,5 @@
 <?php
-// zend_check_string_offset / zend_wrong_string_offset_error.
+// check_string_offset / wrong_string_offset_error.
 $s = 'abc';
 var_dump(isset($s['  1']), $s['  1'] ?? 'miss');
 var_dump(isset($s['1a']), $s['1a'] ?? 'miss');

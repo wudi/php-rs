@@ -1,5 +1,5 @@
 <?php
-// zend_closure_get_debug_info: declared-but-uninitialized statics are NULL,
+// closure_get_debug_info: declared-but-uninitialized statics are NULL,
 // implicit arrow-function captures are absent, by-ref params carry "&".
 $f = function ($a, &$b) {
     static $unset;

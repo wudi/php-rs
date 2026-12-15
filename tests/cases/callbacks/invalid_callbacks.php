@@ -1,5 +1,5 @@
 <?php
-// zend_fcall_info_init diagnostics for non-callable arguments
+// fcall_info_init diagnostics for non-callable arguments
 class foo
 {
     private function bar()

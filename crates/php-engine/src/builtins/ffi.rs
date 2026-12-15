@@ -98,7 +98,7 @@ fn object_data(object: &ZObj) -> Option<CData> {
     object.native(|data: &mut CData| data.clone())
 }
 
-/// `zend_ffi_cdata_clone_obj`: copy the bytes into a new owned allocation.
+/// `ffi_cdata_clone_obj`: copy the bytes into a new owned allocation.
 pub(crate) fn clone_cdata(vm: &mut Vm, object: &ZObj) -> Option<Extra> {
     let Some(data) = object_data(object) else {
         return Some(Extra::None);
@@ -534,7 +534,7 @@ impl CData {
     }
 
     fn field_view(address: &Address, ty: &Type, field: &Field) -> Option<Self> {
-        // Zend's bit-field helpers measure first_bit from the record base.
+        // PHP's bit-field helpers measure first_bit from the record base.
         // The layout offset is still used by CType reflection.
         let start_byte = field.bits.map_or(field.offset, |bits| bits.start / 8);
         let mut view = Self::view(

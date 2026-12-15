@@ -31,7 +31,7 @@ const SQL_DBMS_VER: unixodbc::SQLUSMALLINT = 18;
 const SQL_ATTR_CURSOR_SCROLLABLE: unixodbc::SQLINTEGER = -1;
 const SQL_SCROLLABLE: unixodbc::SQLULEN = 1;
 const PDO_CURSOR_FWDONLY: i64 = 0;
-/// `LONG_COLUMN_BUFFER_SIZE`: Zend page size minus string-header overhead.
+/// `LONG_COLUMN_BUFFER_SIZE`: PHP page size minus string-header overhead.
 const LONG_COLUMN_BUFFER_SIZE: usize = 4096 - 32;
 const PDO_ODBC_TYPE: &str = "unixODBC";
 

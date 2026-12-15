@@ -2,7 +2,7 @@
 //! and Prometheus/PHP telemetry (`phprs_pdo_pool_*`).
 //!
 //! Each PHP worker thread owns its thread-local `PERSISTENT` PDO handle cache
-//! (preserving Zend's zero-lock single-threaded driver ownership for SQLite,
+//! (preserving PHP's zero-lock single-threaded driver ownership for SQLite,
 //! MySQL, PostgreSQL, and DBLib), while this module coordinates:
 //! - Process-wide atomic metrics (`open_connections`, `hits`, `misses`,
 //!   `liveness_failures`, `idle_evictions`, `lru_evictions`, `txn_rollbacks`,
@@ -34,7 +34,7 @@ pub const SERVE_DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
 /// Runtime bounds for the persistent PDO connection pool.
 ///
 /// A value of `0` disables the corresponding limit (the default for plain
-/// `php -n` CLI invocations, ensuring zero behavioral divergence from Zend).
+/// `php -n` CLI invocations, ensuring zero behavioral divergence from PHP).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PdoPoolConfig {
     pub max_per_worker: usize,

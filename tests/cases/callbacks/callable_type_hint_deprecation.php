@@ -1,6 +1,6 @@
 <?php
 // A callable-typed parameter resolves the value while checking it, which emits
-// the self/parent/static deprecation (zend_check_type_slow).
+// the self/parent/static deprecation (check_type_slow).
 class A {
     public function foo() {}
 }

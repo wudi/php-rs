@@ -97,7 +97,7 @@ pub struct State {
     pub field_oids: HashMap<u32, Vec<u8>>,
     pub table_oids: HashMap<u32, Vec<u8>>,
     /// `EG(persistent_list)`: hash -> the shared `PGconn`, outliving the
-    /// request the way Zend's persistent resources do
+    /// request the way PHP's persistent resources do
     pub persistent: Vec<(Vec<u8>, Rc<Persistent>)>,
     /// `PGG(num_links)` / `PGG(num_persistent)`, for `phpinfo()`
     pub num_links: i64,
@@ -253,7 +253,7 @@ pub struct ResultObj {
     shared: Rc<ResultShared>,
 }
 
-/// `pgLofp`: a large-object descriptor. Zend frees nothing here, so neither do
+/// `pgLofp`: a large-object descriptor. PHP frees nothing here, so neither do
 /// we; `pg_lo_close()` is the only thing that closes the descriptor.
 pub struct LobObj {
     conn: Cell<*mut PGconn>,
@@ -331,7 +331,7 @@ fn docref_notice(vm: &mut Vm, msg: &[u8]) {
     docref(vm, crate::vm::E::NOTICE, msg);
 }
 
-/// `zend_throw_error(NULL, "No PostgreSQL connection opened yet")`.
+/// `throw_error(NULL, "No PostgreSQL connection opened yet")`.
 const NO_LINK: &str = "No PostgreSQL connection opened yet";
 /// `CHECK_PGSQL_LINK`.
 const CLOSED_LINK: &str = "PostgreSQL connection has already been closed";
@@ -1412,7 +1412,7 @@ pub fn pg_set_error_context_visibility(vm: &mut Vm, args: &mut CallArgs) -> Zval
     }
 }
 
-/// `zend_wrong_parameters_count_error(min, max)`: "expects at least/exactly/at
+/// `wrong_parameters_count_error(min, max)`: "expects at least/exactly/at
 /// most N argument(s), M given".
 fn wrong_param_count(vm: &mut Vm, func: &str, min: usize, max: usize, given: usize) {
     let word = if min == max {
@@ -1742,7 +1742,7 @@ fn field_name_for(vm: &mut Vm, conn: *mut PGconn, oid: c_uint) -> Vec<u8> {
     found
 }
 
-/// `PGSQL_RETURN_OID`: a `zend_long` if it fits, else a decimal string.
+/// `PGSQL_RETURN_OID`: a PHP integer if it fits, else a decimal string.
 fn oid_value(oid: c_uint) -> Zval {
     Zval::Long(oid as i64)
 }
@@ -2081,7 +2081,7 @@ fn fetch_hash(vm: &mut Vm, args: &mut CallArgs, result_type: i64, into_object: b
     if !into_object {
         return Zval::arr(row_arr);
     }
-    // `object_init_ex` + `zend_merge_properties` + the constructor
+    // `object_init_ex` + `merge_properties` + the constructor
     let ce = ce.unwrap_or_else(|| vm.find_class_noload(b"stdclass").unwrap());
     let Some(o) = vm.instantiate(&ce) else {
         return Zval::Null;
@@ -3232,7 +3232,7 @@ pub fn pg_lo_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     oid_value(created)
 }
 
-/// One accepted `zend_parse_parameters_ex(..., QUIET, spec, ...)` attempt for
+/// One accepted `parse_parameters_ex(..., QUIET, spec, ...)` attempt for
 /// the large-object overloads: the connection (if the spec names one) and the
 /// coerced OID or string payload.
 enum LoSpec {
@@ -3242,7 +3242,7 @@ enum LoSpec {
     Str(Vec<u8>),
 }
 
-/// `zend_parse_parameters_ex(ZEND_PARSE_PARAMS_QUIET, ...)` for an `"O?"`
+/// `parse_parameters_ex(PARSE_PARAMS_QUIET, ...)` for an `"O?"`
 /// spec: does argument 0 bind as a `PgSql\Connection`? Returns the handle and
 /// the index the payload starts at.
 fn lo_try_conn(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<(ZObj, usize)> {
@@ -3266,7 +3266,7 @@ fn lo_try_conn(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<(ZObj, usize)> 
     }
 }
 
-/// `zend_parse_parameters_ex(QUIET, "l")`: bind argument `at` as a long,
+/// `parse_parameters_ex(QUIET, "l")`: bind argument `at` as a long,
 /// applying ZPP's coercions (and their deprecations) without throwing.
 fn lo_try_long(vm: &mut Vm, args: &CallArgs, at: usize) -> Option<i64> {
     let v = arg(args, at).deref();
@@ -3291,7 +3291,7 @@ fn lo_try_long(vm: &mut Vm, args: &CallArgs, at: usize) -> Option<i64> {
     }
 }
 
-/// `zend_parse_parameters_ex(QUIET, "S")`: bind argument `at` as a string,
+/// `parse_parameters_ex(QUIET, "S")`: bind argument `at` as a string,
 /// applying the null-to-string deprecation. `S` (unlike `s`) converts numbers,
 /// so `pg_lo_unlink($conn, -1)` reaches `is_valid_oid_string("-1")`.
 fn lo_try_string(vm: &mut Vm, args: &CallArgs, at: usize) -> Option<Vec<u8>> {
@@ -3382,7 +3382,7 @@ pub fn pg_lo_unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-/// `zend_argument_count_error("Requires %d or %d arguments, %d given", ...)`.
+/// `argument_count_error("Requires %d or %d arguments, %d given", ...)`.
 fn count_error(vm: &mut Vm, min: usize, max: usize, given: usize) {
     vm.throw_error(
         "ArgumentCountError",
@@ -4237,7 +4237,7 @@ fn convert_values(
             }
         };
         let func = vm.current_function_name();
-        // the per-type `zend_type_error(...)` at the end of each case; the
+        // the per-type `type_error(...)` at the end of each case; the
         // "must be of type" text differs per family, exactly as pgsql.c writes
         // each one (8.5.11)
         let type_err = |vm: &mut Vm, need: &str| {
@@ -4590,10 +4590,10 @@ fn convert_values(
             Conv::Fail => {
                 // an escaping failure already reported its notice; only a
                 // genuine type mismatch adds the TypeError (pgsql.c's
-                // `if (escape_err) notice; else zend_type_error(...)`)
+                // `if (escape_err) notice; else type_error(...)`)
                 if !escape_failed {
                     // a case may have thrown its own ValueError first (the
-                    // bool string check); Zend then raises the TypeError over
+                    // bool string check); PHP then raises the TypeError over
                     // it, keeping the first as `previous`
                     match dt {
                         DataType::Bool => type_err(vm, "string|null|int|bool"),

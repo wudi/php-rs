@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/generators/backtrace_multi_yield_from.phpt
+// php-src engine test: generators/backtrace_multi_yield_from.phpt
 
 function gen() {
     yield 1;

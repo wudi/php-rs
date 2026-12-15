@@ -592,7 +592,7 @@ struct VlvInfo {
 
 // ---- module globals -------------------------------------------------------------------------
 
-/// `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (php_ldap.h:39). `max_links` is not
+/// `BEGIN_MODULE_GLOBALS(ldap)` (php_ldap.h:39). `max_links` is not
 /// cached: `-d ldap.max_links=N` must take effect, so it is read from the INI
 /// on every connect.
 pub struct LdapState {
@@ -892,7 +892,7 @@ fn berval_arg(v: &mut Vec<u8>) -> *mut Berval {
 // ---- connect / bind ------------------------------------------------------------------------
 
 fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // ZEND_NUM_ARGS(): the count the caller passed, before registered defaults were
+    // NUM_ARGS(): the count the caller passed, before registered defaults were
     // filled in (ldap_connect($uri) must not look like the deprecated 2-arg form)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     // this build is OpenLDAP: ZPP is "|s!l", and more than two arguments are
@@ -1174,7 +1174,7 @@ fn do_search(vm: &mut Vm, args: &mut CallArgs, scope: c_int) -> Zval {
     let link = arg(args, 0);
     let base = arg(args, 1);
     let filter = arg(args, 2);
-    // ZEND_NUM_ARGS(): the defaults the VM filled in are not arguments
+    // NUM_ARGS(): the defaults the VM filled in are not arguments
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
 
     let attrs = if has_arg(args, 3) {
@@ -1747,7 +1747,7 @@ fn entry_to_array(ld: *mut c_void, entry: *mut c_void, lower_keys: bool) -> (Zva
             unsafe { ldapc_value_free_len(vals) };
         }
         let name = unsafe { CStr::from_ptr(attribute).to_bytes().to_vec() };
-        // `zend_str_tolower(attribute, attr_len)` lowercases in place, so both
+        // `str_tolower(attribute, attr_len)` lowercases in place, so both
         // the hash key and the numeric index use the lowercased name
         let key = if lower_keys {
             name.to_ascii_lowercase()
@@ -2709,7 +2709,7 @@ fn control_from_array(vm: &mut Vm, c: &ZArray, ld: *mut c_void) -> Option<*mut L
         .query(&Key::Str(ZStr::from("iscritical")), truthy)
         .unwrap_or(false);
     // The raw value bytes must outlive ldap_control_create, which only copies
-    // them with dupval; `keep` owning them is what the C code's zend_string is.
+    // them with dupval; `keep` owning them is what the C code's string is.
     // `keep` owns the bytes the berval points at until ldap_control_create
     // has copied them
     let (_keep, encoded, value): (Vec<u8>, Option<Encoded>, *mut Berval) =
@@ -3424,7 +3424,7 @@ fn ldap_get_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(2, "must be a valid LDAP option");
         return Zval::Null;
     };
-    // `ZEND_TRY_ASSIGN_REF_LONG(retval, val)`: the third argument is by
+    // `TRY_ASSIGN_REF_LONG(retval, val)`: the third argument is by
     // reference, so read the slot un-dereferenced
     if has_arg(args, 2)
         && let Zval::Ref(r) = (*args.at(2)).clone()
@@ -3558,7 +3558,7 @@ fn option_string(vm: &mut Vm, v: &Zval) -> Option<CString> {
 
 // ---- parse result / reference / exop --------------------------------------------------------
 
-/// `ZEND_TRY_ASSIGN_REF_*`: write an output argument through its reference.
+/// `TRY_ASSIGN_REF_*`: write an output argument through its reference.
 fn set_out(args: &mut CallArgs, i: usize, v: Zval) {
     if let Some(slot) = args.get(i) {
         let target = slot.to_value();
@@ -4912,7 +4912,7 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
 crate::native_leaf!(ResultData, ResultData { result: _ });
 
 impl crate::object::NativeData for LinkData {
-    // ext/ldap/ldap.c: LDAP objects use zend_std_get_gc.
+    // ext/ldap/ldap.c: LDAP objects use std_get_gc.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
@@ -4925,7 +4925,7 @@ impl crate::object::NativeData for LinkData {
 }
 
 impl crate::object::NativeData for EntryData {
-    // ext/ldap/ldap.c: LDAP objects use zend_std_get_gc.
+    // ext/ldap/ldap.c: LDAP objects use std_get_gc.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {

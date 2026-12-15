@@ -1,5 +1,5 @@
 //! Decoding of literal token text into values (numbers and string escapes),
-//! following `zend_scan_escape_string` and the number rules in the scanner.
+//! following `scan_escape_string` and the number rules in the scanner.
 
 use std::borrow::Cow;
 
@@ -14,7 +14,7 @@ fn radix_overflow_float(digits: &str, radix: u32) -> f64 {
     digits.bytes().fold(0.0, |value, c| {
         let digit = (c as char).to_digit(radix).unwrap_or(0) as f64;
         if matches!(radix, 2 | 8) {
-            // zend_bin_strtod/zend_oct_strtod spell this as
+            // bin_strtod/oct_strtod spell this as
             // `(value * radix + c) - '0'`. The intermediate rounding before
             // the subtraction is observable for literals near 2^64.
             (value * radix as f64 + c as f64) - b'0' as f64
@@ -81,7 +81,7 @@ pub fn unescape_single(text: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encodes by hand like `zend_scan_escape_string`: surrogates come out as
+/// Encodes by hand like `scan_escape_string`: surrogates come out as
 /// CESU-8 rather than being rejected.
 fn push_utf8(out: &mut Vec<u8>, cp: u32) {
     match cp {

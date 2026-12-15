@@ -1,4 +1,4 @@
-//! Zend/zend_highlight.c: `highlight_string()` / `highlight_file()`.
+//! highlight.c: `highlight_string()` / `highlight_file()`.
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
@@ -15,7 +15,7 @@ fn ini(vm: &Vm, name: &str) -> Vec<u8> {
         .to_vec()
 }
 
-/// `zend_html_putc`: `<`, `>` and `&` are escaped, a tab becomes four spaces.
+/// `html_putc`: `<`, `>` and `&` are escaped, a tab becomes four spaces.
 fn html_puts(out: &mut Vec<u8>, st: &[u8]) {
     for &c in st {
         match c {
@@ -28,7 +28,7 @@ fn html_puts(out: &mut Vec<u8>, st: &[u8]) {
     }
 }
 
-/// `zend_highlight`: colours follow the token kind, and a `<span>` is opened
+/// `highlight`: colours follow the token kind, and a `<span>` is opened
 /// only when the colour changes.
 pub fn highlight(vm: &Vm, src: &[u8]) -> Vec<u8> {
     let html = ini(vm, "highlight.html");
@@ -65,7 +65,7 @@ pub fn highlight(vm: &Vm, src: &[u8]) -> Vec<u8> {
                 continue;
             }
             // in non-parser mode only the value-carrying tokens below get a
-            // zval, so Zend's `default:` arm gives everything else the keyword
+            // zval, so PHP's `default:` arm gives everything else the keyword
             // colour
             K::String
             | K::StringVarname
@@ -98,7 +98,7 @@ pub fn highlight(vm: &Vm, src: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `zend_strip`: whitespace runs collapse to one space, comments vanish, and
+/// `strip`: whitespace runs collapse to one space, comments vanish, and
 /// an open/close tag keeps its trailing newline.
 pub fn strip(src: &[u8]) -> Vec<u8> {
     use php_lexer::TokenKind as K;
@@ -118,7 +118,7 @@ pub fn strip(src: &[u8]) -> Vec<u8> {
                 continue;
             }
             // a comment leaves prev_space alone: the whitespace on either
-            // side of it still collapses to one space (zend_highlight.c:180)
+            // side of it still collapses to one space (highlight.c:180)
             K::Comment | K::DocComment => continue,
             K::EndHeredoc => {
                 out.extend_from_slice(t.text(src));

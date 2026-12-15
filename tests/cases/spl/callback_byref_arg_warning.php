@@ -1,5 +1,5 @@
 <?php
-// `zend_call_function`: a by-value argument handed to a by-ref parameter
+// `call_function`: a by-value argument handed to a by-ref parameter
 // warns "must be passed by reference, value given" and is wrapped in a
 // reference, so the callee's write does not reach the caller's variable.
 function f(&$x)

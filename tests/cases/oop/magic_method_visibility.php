@@ -1,6 +1,6 @@
 <?php
 // A non-public magic method still compiles, with a warning naming the class
-// and method (zend_API.c:2801). Only the methods Zend checks warn.
+// and method (API.c:2801). Only the methods PHP checks warn.
 class Priv {
     private function __unset($a) {}
     protected function __invoke() {}

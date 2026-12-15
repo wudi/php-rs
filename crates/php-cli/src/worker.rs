@@ -36,7 +36,7 @@ pub struct Job {
 
 /// What a request produced. `output` is what a SAPI would send as the body
 /// (warnings included — the engine formats those into the output stream, like
-/// Zend's display_errors). `stderr` is the request's error-log stream:
+/// PHP's display_errors). `stderr` is the request's error-log stream:
 /// `error_log()` and "Could not open input file", which the reference writes
 /// to fd 2. The differential harness compares them merged; a server would put
 /// `stderr` in its log and `output` in the response.
@@ -173,7 +173,7 @@ pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm<'sta
     crate::load_http_pool(&mut vm);
     crate::load_task_queue(&mut vm);
     vm.argv = job.argv.iter().map(|a| ZStr::from(a.as_str())).collect();
-    // Zend applies ini values in registration order, not in `-d` order:
+    // PHP applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
     // and the mbstring handlers run before internal_encoding
     let rank = |k: &str| match k.trim() {

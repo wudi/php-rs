@@ -172,11 +172,11 @@ impl<const N: usize> Aligned<N> {
     }
 }
 
-/// php-src keeps the WHATWG parser state in `ZEND_TLS` globals for the whole
+/// php-src keeps the WHATWG parser state in `TLS` globals for the whole
 /// request (RINIT). The interpreter is single threaded and a process is one
 /// request, so the equivalent is a leaked thread-local created on first use.
 ///
-/// shortcut: the state is never destroyed (`POST_ZEND_DEACTIVATE` equivalent),
+/// shortcut: the state is never destroyed (`post-deactivation` equivalent),
 /// upgrade if php-rs ever serves more than one request per process.
 struct LxbState {
     mraw: Aligned<24>,
@@ -255,12 +255,12 @@ fn str_zval(b: &[u8]) -> Zval {
     Zval::Str(ZStr::from_slice(b))
 }
 
-/// `ZEND_TRY_ASSIGN_REF_TMP`: write into a by-ref argument.
+/// `TRY_ASSIGN_REF_TMP`: write into a by-ref argument.
 fn assign_ref(vm: &mut Vm, slot: &Zval, v: &Zval) -> bool {
     let Zval::Ref(r) = slot else {
         return true;
     };
-    // `ZEND_TRY_ASSIGN_REF_TMP`: a reference into a typed property rejects
+    // `TRY_ASSIGN_REF_TMP`: a reference into a typed property rejects
     // the array with a TypeError instead of writing it.
     vm.assign_to_typed_ref(r, v.clone());
     vm.exception.is_none()
@@ -273,7 +273,7 @@ fn want_errors(args: &CallArgs, idx: usize) -> bool {
     matches!(args.get(idx).as_deref(), Some(Zval::Ref(_)))
 }
 
-/// `Z_CE_P(ZEND_THIS)` for a static call, `Z_OBJCE_P(ZEND_THIS)` otherwise.
+/// `Z_CE_P(THIS)` for a static call, `Z_OBJCE_P(THIS)` otherwise.
 fn called_class(vm: &mut Vm, fallback: &str) -> Option<Rc<ClassEntry>> {
     if let Some(c) = vm.frames.last().and_then(|f| f.called_scope.clone()) {
         return Some(c);
@@ -299,7 +299,7 @@ fn invalid_serialization(vm: &mut Vm, class: &str) -> Zval {
     Zval::Null
 }
 
-/// `zend_update_property` on a declared readonly slot (first write wins).
+/// `update_property` on a declared readonly slot (first write wins).
 fn set_ro_prop(o: &ZObj, name: &[u8], v: Zval) {
     let ce = o.ce().clone();
     if let Some(i) = ce.slots.iter().position(|p| p.name.as_bytes() == name) {
@@ -589,7 +589,7 @@ fn clean_path(path: &str, authority: bool, relative: bool) -> String {
     path
 }
 
-/// `port_str_to_zend_long_checked`.
+/// `port_str_to_long_checked`.
 fn port_to_long(port: &str) -> i64 {
     let significant = port.trim_start_matches('0');
     if significant.is_empty() {
@@ -1604,7 +1604,7 @@ fn invalid_url_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
-    // `zend_update_exception_properties`: message if given, code if non-zero,
+    // `update_exception_properties`: message if given, code if non-zero,
     // previous if given.
     let message = arg(args, 0);
     if let Zval::Str(s) = &message

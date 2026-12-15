@@ -1,5 +1,5 @@
 <?php
-// zend_compile_func_sprintf: a constant %s/%d/%% format with one argument per
+// compile_func_sprintf: a constant %s/%d/%% format with one argument per
 // placeholder compiles to a rope, so no sprintf frame shows up in a trace
 function f($v) {
     return sprintf("%s-%d", $v, 5);

@@ -2168,7 +2168,7 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             };
         }
         // UDP segmentation offload size, 0 disables it. php passes a
-        // zend_long, so optlen is sizeof(long) even though the kernel reads an
+        // int64_t, so optlen is sizeof(long) even though the kernel reads an
         // int (sockets.c:2342).
         #[cfg(target_os = "linux")]
         if optname == UDP_SEGMENT_OPT {
@@ -2187,7 +2187,7 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             };
         }
         if level == libc::SOL_SOCKET && optname == libc::SO_LINGER {
-            // zend_get_properties_for(..., ZEND_PROP_PURPOSE_ARRAY_CAST):
+            // get_properties_for(..., PROP_PURPOSE_ARRAY_CAST):
             // ArrayObject/ArrayIterator expose their backing store here.
             let ht = match &val {
                 Zval::Arr(a) => (**a).clone(),
@@ -2251,7 +2251,7 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             } else {
                 "SO_SNDTIMEO"
             };
-            // ZEND_PROP_PURPOSE_ARRAY_CAST (same as SO_LINGER).
+            // PROP_PURPOSE_ARRAY_CAST (same as SO_LINGER).
             let ht = match &val {
                 Zval::Arr(a) => (**a).clone(),
                 Zval::Obj(o) => {

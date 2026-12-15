@@ -152,7 +152,7 @@ impl Vm<'_> {
         let free = size - used;
         if free <= b.len() {
             let grow = initbuf(buf.chunk_size).max(initbuf(b.len() - free));
-            // this is `safe_erealloc` of a raw buffer, not a zend_string
+            // this is `safe_erealloc` of a raw buffer, not a string
             // A moved/cleaned buffer has no allocation yet. Reallocation of
             // an existing buffer retains its raw kind.
             if size == 0 {
@@ -612,10 +612,10 @@ impl Vm<'_> {
                 self.deprecated(format!("{who}(): {msg}"));
             }
         }
-        // Zend clears OG(running) here, then reports and disables
+        // PHP clears OG(running) here, then reports and disables
         self.ob_running = was_running;
         self.ob.truncate(saved_len.max(level + 1));
-        // Zend clears DISABLED again once the handler returns (it is still on
+        // PHP clears DISABLED again once the handler returns (it is still on
         // the stack), so the next flush runs it once more (main/output.c:986)
         if let Some(b) = self.ob.get_mut(level) {
             b.disabled = false;
@@ -623,7 +623,7 @@ impl Vm<'_> {
         // a handler that threw is disabled (main/output.c: FAILURE): its
         // buffer, plus whatever the exception handler echoed into it, becomes
         // the output. With no execute data (shutdown) that handler runs here,
-        // inside zend_call_function's tail (GH-10695)
+        // inside call_function's tail (GH-10695)
         if threw {
             if let Some(b) = self.ob.get_mut(level) {
                 b.disabled = true;
@@ -632,7 +632,7 @@ impl Vm<'_> {
                 let has_handler = !self.exception_handler.is_undef();
                 self.uncaught_exception();
                 if !has_handler {
-                    // zend_exception_error prints the report into the buffer
+                    // exception_error prints the report into the buffer
                     // that is still active, then bails out: the buffer is
                     // dropped, report included (main.c:1987)
                     self.ob.clear();
@@ -694,7 +694,7 @@ impl Vm<'_> {
         } else {
             0x4000
         };
-        // `php_output_handler_init`: a raw `emalloc`, no zend_string header
+        // `php_output_handler_init`: a raw `emalloc`, no string header
         self.ob.push(ObBuffer {
             data: ByteBuffer::with_raw_capacity(init),
             callback,

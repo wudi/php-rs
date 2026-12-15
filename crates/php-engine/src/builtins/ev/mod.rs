@@ -928,7 +928,7 @@ fn property_groups(object: &ZObj, debug: bool) -> Option<[&'static [&'static [u8
 #[derive(Default)]
 struct PropertyState {
     table: Option<Rc<ZArray>>,
-    // The declared Zend slot is separate from the live native data value.
+    // The declared PHP slot is separate from the live native data value.
     standard_data: Zval,
     releasing_data: Option<ReleasingData>,
     walks: Vec<Weak<RefCell<WalkPropertySlots>>>,
@@ -1206,7 +1206,7 @@ fn materialize_properties(vm: &mut Vm, object: &ZObj, by_ref: bool) -> Option<Rc
         }
     }
     if by_ref {
-        // Zend creates iteration references in the materialized table. A
+        // PHP creates iteration references in the materialized table. A
         // native value is detached from the declared slot unless it already
         // carries the same reference (for example an explicitly aliased data).
         for name in names.into_iter().flatten() {

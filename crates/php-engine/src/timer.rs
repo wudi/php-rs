@@ -1,12 +1,12 @@
 //! Execution-time limits: `max_execution_time`, `set_time_limit()` and
-//! `hard_timeout` (`Zend/zend_execute_API.c`).
+//! `hard_timeout` (`execute_API.c`).
 //!
-//! Zend arms a one-shot interval timer (`zend_set_timeout_ex`). Its signal
+//! PHP arms a one-shot interval timer (`set_timeout_ex`). Its signal
 //! handler sets `EG(timed_out)` and `EG(vm_interrupt)`, re-arms the timer for
 //! `EG(hard_timeout)` seconds, and — when the VM has still not answered the
 //! previous expiry — prints the `N+M seconds exceeded (terminated)` line and
 //! `_exit(124)`. The VM's interrupt check in the running thread calls
-//! `zend_timeout()`, which raises the `E_ERROR` and bails out. Because the
+//! `timeout()`, which raises the `E_ERROR` and bails out. Because the
 //! handler re-armed the timer, the shutdown phase can expire again, which is
 //! why `tests/lang/045.phpt` prints the message twice.
 //!
@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 /// of requests, so the fast path stays one test of `armed`.
 pub const POLL_INTERVAL: u32 = 1024;
 
-/// `zend_set_timeout_ex` and `zend_max_execution_timer_settime` clamp anything
+/// `set_timeout_ex` and `max_execution_timer_settime` clamp anything
 /// larger (or negative) to 0 to keep the kernel from rejecting the interval.
 const MAX_SECONDS: i64 = 999_999_999;
 
@@ -111,7 +111,7 @@ impl ExecutionTimer {
         self.set_timeout(secs);
     }
 
-    /// `zend_set_timeout`: record the new limit and arm it from now.
+    /// `set_timeout`: record the new limit and arm it from now.
     pub fn set_timeout(&mut self, secs: i64) {
         self.set_soft(secs);
         self.clear();
@@ -160,12 +160,12 @@ impl ExecutionTimer {
         self.shared.hard.store(secs, Ordering::Relaxed);
     }
 
-    /// True once a request armed a limit (`zend_set_timeout` ran).
+    /// True once a request armed a limit (`set_timeout` ran).
     pub fn started(&self) -> bool {
         self.thread.is_some()
     }
 
-    /// Disarm (`zend_unset_timeout`): no deadline, and a firing nobody has
+    /// Disarm (`unset_timeout`): no deadline, and a firing nobody has
     /// answered yet is forgotten.
     fn clear(&mut self) {
         self.shared.timed_out.store(false, Ordering::Relaxed);
@@ -208,7 +208,7 @@ impl ExecutionTimer {
 
     /// Where execution is, for a hard timeout reported while this thread is
     /// inside a builtin. The line is the op the loop dispatched last, which is
-    /// what Zend's `zend_get_executed_lineno()` reports there. The file is
+    /// what PHP's `get_executed_lineno()` reports there. The file is
     /// compared on its bytes, so the copy happens only on a file switch; this
     /// runs once per [`POLL_INTERVAL`] opcodes and only while a limit is armed.
     pub fn publish(&self, file: &crate::zval::ZStr, line: u32) {
@@ -226,7 +226,7 @@ impl ExecutionTimer {
         self.shared.timed_out.load(Ordering::Relaxed)
     }
 
-    /// `zend_timeout()` clears the flag before it reports. Polling continues
+    /// `timeout()` clears the flag before it reports. Polling continues
     /// only while the hard timer the handler armed is still running; without
     /// one nothing can fire again, so the loop stops looking.
     pub fn answered(&mut self) {
@@ -234,7 +234,7 @@ impl ExecutionTimer {
         self.armed = self.hard_seconds() > 0;
     }
 
-    /// Request end (`zend_unset_timeout`, main.c:2031) and teardown, so no
+    /// Request end (`unset_timeout`, main.c:2031) and teardown, so no
     /// timer thread outlives the request.
     pub fn shutdown(&mut self) {
         self.clear();
@@ -362,7 +362,7 @@ fn directive(vm: &crate::vm::Vm, name: &[u8]) -> i64 {
     })
 }
 
-/// `zend_timeout_handler`'s hard branch (zend_execute_API.c:1518): report on
+/// `timeout_handler`'s hard branch (execute_API.c:1518): report on
 /// fd 2 and `_exit(124)`, skipping every buffer.
 #[cfg(not(target_os = "wasi"))]
 #[allow(
@@ -393,9 +393,9 @@ impl crate::vm::Vm<'_> {
     /// the caller must stop running ops.
     ///
     /// `at_target` means `ip` already names the opcode about to run: a taken
-    /// jump (`ZEND_VM_SET_OPCODE` checks the interrupt after installing the
+    /// jump (`VM_SET_OPCODE` checks the interrupt after installing the
     /// target). That opcode's line is what
-    /// `zend_get_executed_lineno()` reports. A sequential poll still names the
+    /// `get_executed_lineno()` reports. A sequential poll still names the
     /// opcode that just finished.
     #[inline]
     pub fn timer_tick(&mut self) -> bool {
@@ -495,7 +495,7 @@ impl crate::vm::Vm<'_> {
         false
     }
 
-    /// `zend_timeout()` (zend_execute_API.c:1457): the limit expired. Zend
+    /// `timeout()` (execute_API.c:1457): the limit expired. PHP
     /// disarms the soft timer first and leaves the one the handler re-armed
     /// for `hard_timeout`, so shutdown functions and destructors still run —
     /// under the hard limit, which is why `045.phpt` sees the message twice.

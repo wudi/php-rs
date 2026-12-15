@@ -1,5 +1,4 @@
-//! Contiguous L2-resident VM call-frame value stack (`VmStack`), modelled on
-//! Zend's `zend_vm_stack`.
+//! Contiguous L2-resident VM call-frame value stack (`VmStack`), modelled on the PHP VM stack.
 //!
 //! Active user frames bump-allocate their `Zval` slots directly on `VmStack` in
 //! ~1 ns (3 instructions, zero heap/slab lookup, zero `resize_undef` because

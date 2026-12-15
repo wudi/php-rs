@@ -1,5 +1,5 @@
 <?php
-// zend_ast.c:569: evaluating a constant expression reports the declaring
+// ast.c:569: evaluating a constant expression reports the declaring
 // class's file and the AST's own line, names the class as written, and adds
 // a [constant expression] frame for the point the fetch happened at
 // (bug77664).

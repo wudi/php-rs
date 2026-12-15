@@ -288,7 +288,7 @@ pub const INI_DEFAULTS: &[(&str, &str)] = &[
 ];
 
 /// The registered position of a directive, so `-d` values run in the order
-/// Zend applies them rather than the order they appear on the command line.
+/// PHP applies them rather than the order they appear on the command line.
 pub fn ini_rank(name: &str) -> Option<usize> {
     // session.trans_sid_tags/hosts are ext/standard's, registered after
     // session's own entries
@@ -368,7 +368,7 @@ fn check_states(vm: &mut Vm, startup: bool) -> bool {
     true
 }
 
-/// `zend_ini_parse_quantity_warn`, including its diagnostic.
+/// `ini_parse_quantity_warn`, including its diagnostic.
 fn parse_quantity_warn(vm: &mut Vm, name: &str, v: &[u8]) -> i64 {
     let (n, err) = super::errfuncs::parse_quantity(v);
     if let Some(e) = err {
@@ -453,7 +453,7 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool {
         vm.ext.session.error_prefix = None;
     }
     if startup && !ok {
-        // zend_register_ini_entries_ex: a rejected -d value is replaced by the
+        // register_ini_entries_ex: a rejected -d value is replaced by the
         // directive's own default
         if let Some(d) = ini_default(name) {
             vm.ini.insert(ZStr::from_slice(name), ZStr::from(d));
@@ -757,7 +757,7 @@ fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool 
     }
 }
 
-/// `zend_ini_parse_bool`.
+/// `ini_parse_bool`.
 fn ini_bool(v: &[u8]) -> bool {
     !matches!(v, b"" | b"0" | b"off" | b"Off" | b"false" | b"no" | b"none")
 }
@@ -930,7 +930,7 @@ fn log_unknown(vm: &mut Vm, level: i64, msg: &str) {
     vm.log_err(line.as_bytes());
 }
 
-/// `zend_error`/`php_error`: no docref, so no function-name prefix at all.
+/// `error`/`php_error`: no docref, so no function-name prefix at all.
 fn perr_plain(vm: &mut Vm, level: i64, msg: &str) {
     match vm.ext.session.error_prefix {
         Some(_) => vm.error_at(level, msg, ZStr::empty(), 0),
@@ -1117,7 +1117,7 @@ fn php_decode(vm: &mut Vm, data: &[u8]) -> bool {
         let name = data[p..p + bar].to_vec();
         let q = p + bar + 1;
         u.set_pos(q);
-        // Zend stores the raw value, so a top-level R: keeps its reference
+        // PHP stores the raw value, so a top-level R: keeps its reference
         match u.value_raw(vm) {
             Some(v) => {
                 set_session_var(vm, &name, v);
@@ -1156,7 +1156,7 @@ fn php_binary_decode(vm: &mut Vm, data: &[u8]) -> bool {
         let name = data[p + 1..p + 1 + namelen].to_vec();
         let q = p + namelen + 1;
         u.set_pos(q);
-        // Zend stores the raw value, so a top-level R: keeps its reference
+        // PHP stores the raw value, so a top-level R: keeps its reference
         match u.value_raw(vm) {
             Some(v) => {
                 set_session_var(vm, &name, v);
@@ -1199,8 +1199,8 @@ fn cancel_decode(vm: &mut Vm) {
     warn_decode_failed(vm);
 }
 
-/// Warning from `php_session_cancel_decode` / the `zend_catch` arm of
-/// `php_session_decode` (session.c:290–309). After a bailout Zend clears
+/// Warning from `php_session_cancel_decode` / the `catch` arm of
+/// `php_session_decode` (session.c:290–309). After a bailout PHP clears
 /// `EG(current_execute_data)`, so `php_error_docref(NULL, …)` prints
 /// `Unknown:` (no `()`), at `Unknown` line 0 — independent of
 /// `fatal_error_backtraces`. Lift `bailout` briefly so the printer runs.
@@ -1235,7 +1235,7 @@ fn session_decode(vm: &mut Vm, data: &[u8]) -> bool {
         cancel_decode(vm);
         return false;
     }
-    // `zend_catch` around the serializer (session.c:298): a bailout while the
+    // `catch` around the serializer (session.c:298): a bailout while the
     // data is decoded still cancels the session and reports the warning while
     // unwinding — same `Unknown:` docref as `php_session_cancel_decode`.
     if vm.bailout && vm.ext.session.status == Status::Active {
@@ -1354,7 +1354,7 @@ fn already_started_error(vm: &mut Vm, level: i64, msg: &str) {
 
 /// `php_session_remove_cookie`.
 fn remove_cookie(vm: &mut Vm) {
-    // shortcut: Zend deletes only cookies of this session name
+    // shortcut: PHP deletes only cookies of this session name
     // (SAPI_HEADER_DELETE_PREFIX); the CLI drops header lines anyway
     vm.header_remove_named(b"Set-Cookie");
 }
@@ -1833,7 +1833,7 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
     #[cfg(not(target_os = "wasi"))]
     let mut filemode = 0o600u32;
     if parts.len() > 1 {
-        // ZEND_STRTOL: a partial parse is accepted, only ERANGE fails
+        // STRTOL: a partial parse is accepted, only ERANGE fails
         let (v, erange) = strtol_c(&parts[0], 10);
         if erange {
             perr_plain(
@@ -1903,7 +1903,7 @@ fn call_handler(vm: &mut Vm, cb: &Zval, args: Vec<Zval>) -> Option<Zval> {
         return None;
     }
     if vm.exception.is_some() {
-        // zend_call_function refuses to run while an exception is pending, so
+        // call_function refuses to run while an exception is pending, so
         // a handler after a failed one does nothing (mod_user.c:35)
         return None;
     }
@@ -1912,7 +1912,7 @@ fn call_handler(vm: &mut Vm, cb: &Zval, args: Vec<Zval>) -> Option<Zval> {
     if vm.main_finished && vm.ext.session.rshutdown_done && vm.exception.is_some() {
         // at request shutdown EG(current_execute_data) is NULL, so a throw
         // reports the fatal and bails out of ps_call_handler before it clears
-        // the flag (zend_exceptions.c:217); the close then warns about recursion
+        // the flag (exceptions.c:217); the close then warns about recursion
         vm.uncaught_exception();
         vm.bailout = true;
         return None;
@@ -2739,7 +2739,7 @@ pub fn rinit(vm: &mut Vm) {
     }
     if vm.ext.session.auto_start {
         session_start_run(vm);
-        // no op_array runs during RINIT, so zend_get_executed_filename_ex()
+        // no op_array runs during RINIT, so get_executed_filename_ex()
         // is NULL and the "started from" location is not recorded
         vm.ext.session.session_started_filename = None;
         vm.ext.session.session_started_lineno = 0;
@@ -2756,7 +2756,7 @@ pub fn rshutdown(vm: &mut Vm) {
     vm.ext.session.error_prefix = Some("PHP Request Shutdown");
     if vm.ext.session.status == Status::Active {
         session_flush(vm, true);
-        // the zend_try around the flush catches a handler's fatal error
+        // the try around the flush catches a handler's fatal error
         // (session.c:2916), so shutdown continues and the close below runs
         vm.bailout = false;
     }
@@ -2806,7 +2806,7 @@ fn can_change(vm: &mut Vm, setting: &str, check_cookies: bool) -> bool {
     true
 }
 
-/// `zend_alter_ini_entry(name, ..., PHP_INI_USER, PHP_INI_STAGE_RUNTIME)`.
+/// `alter_ini_entry(name, ..., PHP_INI_USER, PHP_INI_STAGE_RUNTIME)`.
 fn alter_ini(vm: &mut Vm, name: &str, value: &[u8]) -> bool {
     let mut a = CallArgs::from([Zval::from(name), Zval::Str(ZStr::from_slice(value))]);
     !matches!(
@@ -3551,7 +3551,7 @@ fn session_set_save_handler(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         vm.ext.session.mod_user_class_name =
             Some(o.class_name().c_str().as_bytes().to_vec().into());
-        // Zend stores each handler as the callable array [obj, "method"]
+        // PHP stores each handler as the callable array [obj, "method"]
         let objv = Zval::Obj(o.clone());
         let method = |m: &str| {
             UserCb(Zval::arr(ZArray::from_list(vec![

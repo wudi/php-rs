@@ -1,6 +1,6 @@
 //! ext/standard/var.c (`serialize`) and var_unserializer.re (`unserialize`).
 //!
-//! The unserializer mirrors Zend's `var_hash`, whose entries are pointers to
+//! The unserializer mirrors PHP's `var_hash`, whose entries are pointers to
 //! the zval slots being filled so that `R:` can turn an already written slot
 //! into a reference after the fact. Here every slot that gets a var_hash
 //! entry is backed by an internal `ZRef` cell while parsing; slots that an
@@ -48,7 +48,7 @@ pub fn incomplete_class_name(o: &ZObj) -> Option<ZStr> {
     }
 }
 
-/// `zend_is_valid_class_name`.
+/// `is_valid_class_name`.
 fn valid_class_name(n: &[u8]) -> bool {
     n.iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'\\' || c >= 0x80)
@@ -430,7 +430,7 @@ pub(super) fn serialized_object(vm: &mut Vm, o: &ZObj) -> Option<SerializedObjec
                 return Some(SerializedObject::Null(false));
             }
         };
-        // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
+        // get_properties_for(PROP_PURPOSE_SERIALIZE) runs after
         // __sleep(), which may itself have initialized the object
         let resolved;
         let o = if crate::builtins::lazy::must_init(o)
@@ -439,7 +439,7 @@ pub(super) fn serialized_object(vm: &mut Vm, o: &ZObj) -> Option<SerializedObjec
             resolved = crate::builtins::lazy::init_lazy(vm, o)?;
             &resolved
         } else {
-            // `zend_get_properties_no_lazy_init`: an initialized proxy
+            // `get_properties_no_lazy_init`: an initialized proxy
             // still reports its real instance's table
             &crate::builtins::lazy::unwrap_instance(o.clone())
         };
@@ -447,7 +447,7 @@ pub(super) fn serialized_object(vm: &mut Vm, o: &ZObj) -> Option<SerializedObjec
         let entries = props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
         return Some(SerializedObject::Properties(object_name(o), entries));
     }
-    // zend_std_get_properties(): an initialized proxy reports its instance's
+    // std_get_properties(): an initialized proxy reports its instance's
     // table; otherwise initialize unless SKIP_INITIALIZATION_ON_SERIALIZE
     let resolved;
     let o = if crate::builtins::lazy::must_init(o) {
@@ -1299,7 +1299,7 @@ impl<'a> Parser<'a> {
             vm.deprecated("unserialize(): Unserializing the 'S' format is deprecated");
             s
         } else {
-            // zend_string_finit_fast reuses permanent empty and byte strings.
+            // string_finit_fast reuses permanent empty and byte strings.
             match &self.buf[payload_start..cur] {
                 [] => ZStr::interned_empty(),
                 [byte] => ZStr::one_byte(*byte),
@@ -1539,7 +1539,7 @@ impl<'a> Parser<'a> {
                     return self.finish_nested(p);
                 }
                 let mut arr = ZArray::with_capacity(elements as usize);
-                // var_unserializer.re: `zend_hash_real_init_mixed`
+                // var_unserializer.re: `hash_real_init_mixed`
                 arr.make_hash();
                 let ok = self.nested_array(vm, p, &mut arr, elements);
                 rval.set(Zval::arr(arr));
@@ -1917,7 +1917,7 @@ impl<'a> Parser<'a> {
         true
     }
 
-    /// `zend_verify_prop_assignable_by_ref` (strict) for a just parsed slot.
+    /// `verify_prop_assignable_by_ref` (strict) for a just parsed slot.
     fn verify_typed(&self, vm: &mut Vm, info: &crate::class::PropInfoRef, cell: &ZRef) -> bool {
         let t = info.ty.clone().unwrap();
         match cell.get() {

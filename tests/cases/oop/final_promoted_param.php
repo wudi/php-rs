@@ -1,6 +1,6 @@
 <?php
 // `final` alone promotes a constructor parameter (promotion_flags includes
-// ZEND_ACC_FINAL), and the property reports IS_FINAL
+// ACC_FINAL), and the property reports IS_FINAL
 class C {
     public function __construct(final $a, public $b, final public int $c = 1) {}
 }

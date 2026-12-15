@@ -903,7 +903,7 @@ fn mysql_parse_params(
     Ok(Some(out))
 }
 
-/// `zend_hash_str_find_ptr(params, name)` / `zend_hash_index_find_ptr`.
+/// `hash_str_find_ptr(params, name)` / `hash_index_find_ptr`.
 fn param_index<'a>(
     params: &'a [pdo::BoundParam],
     name: &[u8],
@@ -1316,7 +1316,7 @@ fn bit_value(raw: &[u8], _f: &Field) -> Zval {
         v = (v << 8) | b as u64;
     }
     // BIT is always unsigned; `ps_fetch_from_1_to_8_bytes` stringifies only a
-    // value above ZEND_LONG_MAX that came from a full 8-byte read
+    // value above LONG_MAX that came from a full 8-byte read
     if raw.len() < 8 || v <= i64::MAX as u64 {
         Zval::Long(v as i64)
     } else {
@@ -2661,7 +2661,7 @@ impl PdoStmt for MysqlStmtState {
         a.set(Key::from("flags"), Zval::arr(flags));
         a.set(Key::from("table"), Zval::Str(ZStr::new(f.table.clone())));
         // `pdo_mysql_stmt_describe` puts the field width and scale in the
-        // column description, which Zend then copies into the stock items;
+        // column description, which PHP then copies into the stock items;
         // `pdo::get_column_meta` fills those only when the driver left them
         // out, so supplying them here is what keeps `len`/`precision` right.
         a.set(Key::from("name"), Zval::Str(ZStr::new(f.name.clone())));

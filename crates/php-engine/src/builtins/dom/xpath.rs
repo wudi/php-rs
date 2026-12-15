@@ -449,11 +449,11 @@ pub fn register_php_function_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-/// Zend `smart_str` string-header + NUL overhead counted in growth steps.
+/// PHP `smart_str` string-header + NUL overhead counted in growth steps.
 const SMART_STR_OVERHEAD: usize = 25;
 
-/// Grow like `zend_smart_str.c`: 256-byte first block, then 4096-byte steps
-/// that include the zend_string header so the OOM size stays a chunk request.
+/// Grow like `smart_str.c`: 256-byte first block, then 4096-byte steps
+/// that include the string header so the OOM size stays a chunk request.
 fn smart_str_reserve(buf: &mut crate::byte_buffer::ByteBuffer, additional: usize) {
     let required = buf.len() + additional;
     let capacity = buf.capacity();
@@ -484,7 +484,7 @@ fn smart_str_push(buf: &mut crate::byte_buffer::ByteBuffer, byte: u8) {
 
 /// `DOMXPath::quote`: pick a quoting form that does not collide.
 ///
-/// The concat path mirrors Zend's `smart_str` growth so a huge mixed-quote
+/// The concat path mirrors PHP's `smart_str` growth so a huge mixed-quote
 /// input trips `memory_limit` with the same chunk-sized request.
 pub fn quote(s: &[u8]) -> Option<crate::byte_buffer::ByteBuffer> {
     use crate::byte_buffer::ByteBuffer;

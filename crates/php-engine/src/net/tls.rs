@@ -928,7 +928,7 @@ pub enum HandshakeStep {
     /// In progress; the peer's flight has not fully arrived yet (bool = the
     /// session wants writability).
     Want(PendingTls, bool),
-    /// A hard failure; the warning text is Zend-shaped (empty for ZERO_RETURN).
+    /// A hard failure with PHP warning text (empty for ZERO_RETURN).
     Failed(String),
 }
 

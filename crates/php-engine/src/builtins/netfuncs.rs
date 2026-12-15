@@ -1076,7 +1076,7 @@ fn dns_get_record(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         DNS_ANY
     };
     let raw = has_arg(args, 4) && crate::vm::ops::truthy(&arg(args, 4));
-    // zend_try_array_init on the two by-ref out params, before validation
+    // try_array_init on the two by-ref out params, before validation
     for i in [2, 3] {
         if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
             r.set(Zval::arr(ZArray::new()));
@@ -1266,7 +1266,7 @@ fn dns_get_mx(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(hostname) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
-    // zend_try_array_init on both out params
+    // try_array_init on both out params
     for i in [1, 2] {
         if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
             r.set(Zval::arr(ZArray::new()));
@@ -1357,7 +1357,7 @@ fn setcookie_impl(vm: &mut Vm, args: &mut CallArgs, is_raw: bool) -> Zval {
     let mut samesite: Option<Vec<u8>> = None;
     let mut partitioned = false;
 
-    // ZEND_NUM_ARGS: args is default-filled to nparams, so arity must come
+    // NUM_ARGS(): args is default-filled to nparams, so arity must come
     // from the frame (php_network.c setcookie)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs > 2 {
@@ -1704,7 +1704,7 @@ fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     // streams.c:1801: an mmap-able source takes the mapped-copy path, whose
-    // destination write is one fallible zend_string_frealloc for the whole
+    // destination write is one fallible string_frealloc for the whole
     // file. The 4 MB limit trips there, not in 8 KB chunks.
     let mmap = maxlen < 0
         && stream_of(vm, &from).is_some_and(|s| {

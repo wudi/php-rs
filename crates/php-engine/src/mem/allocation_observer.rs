@@ -79,7 +79,7 @@ fn allocation_tag() -> usize {
 }
 
 /// Charge the next allocation on this thread as a raw `emalloc` block (an
-/// output buffer), which carries no `zend_string` header.
+/// output buffer), which carries no string header.
 pub(crate) fn raw_next() {
     RAW_NEXT.with(|f| f.set(true));
 }

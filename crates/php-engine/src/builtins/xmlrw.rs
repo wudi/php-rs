@@ -9,7 +9,7 @@ use super::fs;
 use crate::vm::Vm;
 
 /// `MAXPATHLEN`: `tsrm_realpath_r` and `expand_filepath` reject a longer path
-/// (zend_virtual_cwd.c:1018), which is what makes xmlwriter's bug48204 fail.
+/// (virtual_cwd.c:1018), which is what makes xmlwriter's bug48204 fail.
 pub const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 
 thread_local! {
@@ -112,7 +112,7 @@ pub fn valid_file_path(vm: &Vm, source: &[u8], writer: bool) -> Option<Vec<u8>> 
         if writer {
             // the file's directory must exist; the file itself may not
             let mut dir = path.to_vec();
-            if fs::zend_dirname(&mut dir) > 0 && std::fs::metadata(fs::os_path(&dir)).is_err() {
+            if fs::dirname_in_place(&mut dir) > 0 && std::fs::metadata(fs::os_path(&dir)).is_err() {
                 return None;
             }
         }

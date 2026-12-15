@@ -1,6 +1,6 @@
 <?php
-// zendi_try_get_long: string operands of the integer operators saturate and
-// then report the loss as a float-*string* deprecation (zend_operators.c).
+// try_get_long: string operands of the integer operators saturate and
+// then report the loss as a float-*string* deprecation (operators.c).
 set_error_handler(function ($no, $str) {
     echo "err: $str\n";
 });

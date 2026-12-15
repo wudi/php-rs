@@ -4,8 +4,8 @@
 //! The C handler can only touch async-signal-safe state, so it appends to a
 //! fixed-size lock-free ring (`RING_*`) and sets `INTERRUPT` while
 //! asynchronous handling is on. The VM drains the ring at its safepoints
-//! (between opcodes and after a call), which is where Zend runs
-//! `zend_interrupt_function`.
+//! (between opcodes and after a call), which is where PHP runs
+//! `interrupt_function`.
 
 use crate::args::Arguments as CallArgs;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -130,7 +130,7 @@ unsafe extern "C" fn signal_handler(
 ) {
     let tail = RING_TAIL.load(Ordering::Relaxed);
     let head = RING_HEAD.load(Ordering::Acquire);
-    // out of spares: Zend drops the signal
+    // out of spares: PHP drops the signal
     if tail.wrapping_sub(head) >= RING {
         return;
     }
@@ -221,7 +221,7 @@ fn install(signo: libc::c_int, handler: libc::sighandler_t, restart: bool, mask_
         if libc::sigaction(signo, &act, std::ptr::null_mut()) != 0 {
             return false;
         }
-        // zend_sigaction unblocks the signal after installing: "unsure this signal is not blocked".
+        // sigaction unblocks the signal after installing: "unsure this signal is not blocked".
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, signo);
@@ -246,14 +246,14 @@ fn zs(v: Vec<u8>) -> Zval {
     Zval::Str(ZStr::new(v))
 }
 
-/// Assign a by-ref out parameter, as `ZEND_TRY_ASSIGN_REF_*` does.
+/// Assign a by-ref out parameter, as `TRY_ASSIGN_REF_*` does.
 fn set_ref(v: Option<&Zval>, val: Zval) {
     if let Some(Zval::Ref(r)) = v {
         r.set(val);
     }
 }
 
-/// `zend_try_array_init`: replace the by-ref out parameter with a fresh array.
+/// `try_array_init`: replace the by-ref out parameter with a fresh array.
 fn init_out_array(v: Option<&Zval>) {
     set_ref(v, Zval::arr(ZArray::new()));
 }
@@ -262,7 +262,7 @@ fn set_last_error(vm: &mut Vm, e: i32) {
     vm.ext.pcntl_mut().last_error = e;
 }
 
-/// `ZEND_NUM_ARGS()`: the args vec is default-filled up to `nparams`, so the
+/// `NUM_ARGS()`: the args vec is default-filled up to `nparams`, so the
 /// number the caller really passed lives on the frame.
 fn nargs(vm: &Vm) -> usize {
     vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0)
@@ -328,7 +328,7 @@ fn siginfo_to_zval(signo: i64, s: &SigInfo) -> ZArray {
             || x == libc::SIGSEGV as i64
             || x == libc::SIGBUS as i64 =>
         {
-            // the C casts si_addr to zend_long and stores it as a double
+            // the C casts si_addr to int64_t and stores it as a double
             a.set(Key::from_bytes(b"addr"), Zval::Double(s.addr as f64));
         }
         _ => {}
@@ -751,7 +751,7 @@ fn elem_string(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
 }
 
 fn exec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    // ZPP sees ZEND_NUM_ARGS(): the declared `= []` defaults are filled by the
+    // ZPP sees NUM_ARGS(): the declared `= []` defaults are filled by the
     // engine, but passing no `$env_vars` must inherit the environment rather
     // than exec with an empty one.
     let n = nargs(vm);
@@ -1057,7 +1057,7 @@ fn sigprocmask(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         ));
         return Zval::Bool(false);
     }
-    // zend_try_array_init always installs a fresh empty array
+    // try_array_init always installs a fresh empty array
     if has_arg(a, 2) {
         init_out_array(a.get(2).as_deref());
         let mut out = ZArray::new();

@@ -1,13 +1,13 @@
 //! OS open/fstat probe for include/require of non-regular paths.
 //!
-//! Lives outside `vm/` so the libc open/isatty sequence can keep Zend's
+//! Lives outside `vm/` so the libc open/isatty sequence can keep PHP's
 //! `ENOTTY` caption without lifting `deny(unsafe_code)` on the VM module.
 
 use std::path::Path;
 
 /// `plain_wrapper.c:1225`: open for include, reject `!S_ISREG`. On success the
 /// caller still reads through `ByteBuffer::read_file`; this only mirrors the
-/// stream open + isatty errno Zend leaves for the "Failed to open stream"
+/// stream open + isatty errno PHP leaves for the "Failed to open stream"
 /// caption.
 pub(crate) fn reject_non_regular(path: &Path) -> Result<(), String> {
     use crate::platform::OsStrExt;

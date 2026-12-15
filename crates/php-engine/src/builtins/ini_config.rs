@@ -96,16 +96,14 @@ pub(super) fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let module = match ext {
         None => None,
         Some(e) => {
-            let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
-            let recognized = vm.extension_registry().find(&e).is_some();
-            if !recognized {
+            let Some(definition) = vm.extension_registry().find(&e) else {
                 vm.warn(format!(
                     "ini_get_all(): Extension \"{}\" cannot be found",
                     String::from_utf8_lossy(&e)
                 ));
                 return Zval::Bool(false);
-            }
-            Some(name)
+            };
+            Some(definition.name)
         }
     };
     let mut names = ini_names(vm);
@@ -114,9 +112,9 @@ pub(super) fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         if !vm.extension_registry().ini_available(&n) {
             continue;
         }
-        if let Some(m) = &module {
+        if let Some(m) = module {
             let owner = vm.extension_registry().ini_module(&n).unwrap_or("standard");
-            if owner.to_ascii_lowercase() != *m {
+            if !owner.eq_ignore_ascii_case(m) {
                 continue;
             }
         }
@@ -467,11 +465,11 @@ pub(crate) fn ini_atoi(s: &[u8]) -> i64 {
     if neg { -v } else { v }
 }
 
-/// `zend_ini_get_constant`: a known constant is replaced by its string value,
+/// `ini_get_constant`: a known constant is replaced by its string value,
 /// anything else (`FOO`, `E_ALL.foo`, a name with ':') stays literal.
 fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
-    // shortcut: every constant is visible here; Zend has only Zend's and
-    // main's at this point (ext/standard's SORT_ASC is not yet defined)
+    // All constants are visible here. During PHP startup only engine and main
+    // constants exist at this point, before ext/standard defines SORT_ASC.
     if !w.contains(&b':')
         && let Some(c) = vm.lookup_constant(w, true)
     {
@@ -480,7 +478,7 @@ fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
     w.to_vec()
 }
 
-/// Zend's startup INI value scanner (`zend_ini_scanner.l` ST_VALUE) followed
+/// PHP's startup INI value scanner (`ini_scanner.l` ST_VALUE) followed
 /// by the value grammar: string pieces concatenate, `|`, `&`, `^` (left fold)
 /// and `~`, `!` combine them as C `int`s.
 pub fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
@@ -667,9 +665,9 @@ pub fn ini_eval(vm: &mut Vm, v: &[u8]) -> Vec<u8> {
     format!("{}", binary(&toks, &mut i)).into_bytes()
 }
 
-/// `zend_ini_parse_quantity` (signed): the digits are parsed with C `strtoul`
+/// `ini_parse_quantity` (signed): the digits are parsed with C `strtoul`
 /// semantics for the detected base, then scaled by a trailing K/M/G suffix.
-/// Returns the value and Zend's diagnostic, if any.
+/// Returns the value and PHP's diagnostic, if any.
 pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
     let mut start = 0;
     while start < v.len() && v[start].is_ascii_whitespace() {
@@ -710,7 +708,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
     if i >= s.len() || !s[i].is_ascii_digit() {
         return (0, no_digits());
     }
-    // ZEND_STRTOUL is called with base 0, so a leading zero means octal
+    // STRTOUL is called with base 0, so a leading zero means octal
     let mut base = if s[i] == b'0' { 8 } else { 10 };
     if s[i] == b'0' && !s.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
         if i + 1 == s.len() {
@@ -777,7 +775,7 @@ pub fn parse_quantity(v: &[u8]) -> (i64, Option<String>) {
             ),
         )
     };
-    // ZEND_INI_PARSE_QUANTITY_SIGNED
+    // INI_PARSE_QUANTITY_SIGNED
     let signed = if neg && val == i64::MAX as u64 + 1 {
         i64::MIN
     } else if val > i64::MAX as u64 {
@@ -884,7 +882,7 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
     }
 
     // `php_ini_parser_cb` stores every directive in the configuration hash;
-    // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
+    // `name[offset]=value` (INI_PARSER_POP_ENTRY) builds an array under
     // the bare name instead, and `ini_get` never sees it
     if let Some((bare, off)) = split_offset(name) {
         let _key = Key::from_bytes(bare.as_bytes());
@@ -910,7 +908,7 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
             crate::vm::gc::set_enabled(!matches!(value.trim(), "0" | "" | "off" | "Off" | "false"));
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }
-        // zend_disable_functions: PHP_INI_SYSTEM, so only -d reaches it
+        // disable_functions: PHP_INI_SYSTEM, so only -d reaches it
         "disable_functions" => {
             for f in value.split([',', ' ']).filter(|f| !f.is_empty()) {
                 let lc = f.to_ascii_lowercase();
@@ -966,8 +964,8 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
 /// unset mbstring.internal_encoding re-reads `internal_encoding` /
 /// `default_charset`, and the http output encoding is re-derived.
 pub fn startup_ini_finish(vm: &mut Vm) {
-    // `zend_multibyte_set_functions`: mbstring becomes the multibyte provider
-    // and re-parses zend.script_encoding, so an unknown name warns
+    // `multibyte_set_functions`: mbstring becomes the multibyte provider
+    // and re-parses the script encoding, so an unknown name warns
     let multibyte = vm.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
         !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
     });
@@ -1048,7 +1046,7 @@ pub fn startup_ini_finish(vm: &mut Vm) {
                 ZStr::from("Unknown"),
                 0,
             );
-            // main.c's zend_try catches this startup bailout: module startup
+            // main.c's try catches this startup bailout: module startup
             // fails, the CLI exits 1 and the script never runs.
             vm.exit_status = 1;
             vm.bailout = true;
@@ -1119,7 +1117,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
     if !vm.extension_registry().ini_available(&n) {
         return Zval::Bool(false);
     }
-    // `fpm_php_apply_defines_ex(..., ZEND_INI_SYSTEM)` locked the directive:
+    // `fpm_php_apply_defines_ex(..., INI_SYSTEM)` locked the directive:
     // a `.user.ini` (PHP_INI_PERDIR) or ini_set cannot change it.
     if !startup && vm.ini_system.contains(n.to_ascii_lowercase().as_slice()) {
         return Zval::Bool(false);
@@ -1181,7 +1179,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
         && n.as_slice() != b"session.trans_sid_hosts"
     {
         // a rejected value is not stored; at startup the handler has already
-        // put the directive's default back (zend_register_ini_entries_ex)
+        // put the directive's default back (register_ini_entries_ex)
         if !crate::builtins::session::ini_handler(vm, &n, vs.as_bytes(), startup) {
             return Zval::Bool(false);
         }
@@ -1255,7 +1253,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
                 );
             }
         }
-        // OnSetExceptionStringParamMaxLen (zend.c:175): only 0..=1000000 is
+        // OnSetExceptionStringParamMaxLen: only 0..=1000000 is
         // accepted, and the value is what trace arguments truncate at
         b"zend.exception_string_param_max_len" => {
             let i = ini_atoi(vs.as_bytes());
@@ -1313,9 +1311,9 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             vm.ext.date_timezone = vs.to_vec();
         }
         // OnUpdateMaxAllowedStackSize / OnUpdateReservedStackSize: they only
-        // move the limit `zend_call_stack_overflowed` compares against
+        // move the limit `call_stack_overflowed` compares against
         b"zend.max_allowed_stack_size" => {
-            // ZEND_INI_SYSTEM: only -d / the ini file may change it
+            // INI_SYSTEM: only -d / the ini file may change it
             if !startup {
                 return Zval::Bool(false);
             }
@@ -1343,7 +1341,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             crate::vm::set_reserved_stack(size.max(0) as usize);
             vm.stack_limit = crate::vm::stack_limit(crate::vm::max_allowed_stack());
         }
-        // OnUpdateFiberStackSize (zend.c:238): a negative quantity warns and is
+        // OnUpdateFiberStackSize: a negative quantity warns and is
         // refused, so the entry keeps its old value; 0 (or "no value") is
         // applied as-is and is below the stack minimum, failing start()
         b"fiber.stack_size" => {
@@ -1411,7 +1409,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
                 vm.open_basedir_expanded = Some(ZStr::new(resolved.join(&b':')));
             }
         }
-        // OnUpdateGCEnabled (zend.c:122): zend_ini_parse_bool, so "off" and
+        // OnUpdateGCEnabled: ini_parse_bool, so "off" and
         // "false" are also off
         b"zend.enable_gc" => {
             let s = String::from_utf8_lossy(vs.as_bytes()).to_ascii_lowercase();
@@ -1419,7 +1417,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
                 || crate::builtins::ini::atoi(vs.as_bytes()) != 0;
             crate::vm::gc::set_enabled(on);
         }
-        // OnUpdateScale (bcmath.c): zend_ini_parse_quantity_warn, 0..=INT_MAX
+        // OnUpdateScale (bcmath.c): ini_parse_quantity_warn, 0..=INT_MAX
         b"bcmath.scale" => {
             let (nv, warn) = parse_quantity(vs.as_bytes());
             if let Some(w) = warn {
@@ -1671,7 +1669,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
                     return old;
                 }
             }
-            // zend_set_memory_limit: lowering below the live heap warns and
+            // set_memory_limit: lowering below the live heap warns and
             // fails (the caller then keeps the old value)
             let want = if v < 0 { usize::MAX } else { v as usize };
             if !crate::mem::set_limit(want) {
@@ -1743,9 +1741,9 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
         }
         _ => {}
     }
-    // zend_alter_ini_entry_ex remembers the value an entry had before its first
-    // runtime change, so zend_ini_deactivate can re-run the handler with it
-    // (zend_ini.c:391); only the trans-sid handlers report anything there
+    // alter_ini_entry_ex remembers the value an entry had before its first
+    // runtime change, so ini_deactivate can re-run the handler with it
+    // (ini.c:391); only the trans-sid handlers report anything there
     if !startup
         && matches!(
             n.as_slice(),
@@ -1815,7 +1813,7 @@ fn ini_deprecated_name(vm: &mut Vm, startup: bool, msg: &str) {
     }
 }
 
-/// `zend_ini_deactivate` (zend_ini.c:130): every directive a runtime ini_set
+/// `ini_deactivate` (ini.c:130): every directive a runtime ini_set
 /// changed has its handler re-run with the value it had before the change.
 /// shortcut: only the two trans-sid handlers, the only ones that report at
 /// deactivate time, are replayed; upgrade if another handler gains a warning
@@ -1890,10 +1888,10 @@ pub(super) fn ini_restore(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let prev = vm.ini.remove(n.as_slice());
-    // zend_restore_ini_entry puts the startup value back — what `-d` and the
+    // restore_ini_entry puts the startup value back — what `-d` and the
     // ini file set (`PG(configuration_hash)`) — and a directive nothing
     // configured reverts to its built-in default. The handler then runs with
-    // that value (zend_restore_ini_entry_cb).
+    // that value (restore_ini_entry_cb).
     let startup = match vm.cfg.get(n.as_slice()) {
         Some(Zval::Str(s)) => s.clone(),
         _ => match ini_default(&n) {
@@ -1916,7 +1914,7 @@ pub(super) fn ini_restore(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // restoring is a runtime-stage change, so OnUpdateTimeout re-arms the
-    // timer (zend_restore_ini_entry_cb passes ZEND_INI_STAGE_RUNTIME)
+    // timer (restore_ini_entry_cb passes INI_STAGE_RUNTIME)
     if n == b"max_execution_time" {
         vm.timer.on_update_soft(ini_atoi(startup.as_bytes()), true);
     }

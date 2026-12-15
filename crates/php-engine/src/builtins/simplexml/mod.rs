@@ -2,7 +2,7 @@
 //!
 //! ## Ownership: SimpleXML is a *view* over a libxml2 node
 //!
-//! Zend's `php_sxe_object` holds `node` (a `php_libxml_node_ptr`) plus a
+//! PHP's `php_sxe_object` holds `node` (a `php_libxml_node_ptr`) plus a
 //! reference to the document's `php_libxml_ref_obj`; it never owns a tree.
 //! Two `SimpleXMLElement`s for the same node are therefore two *views*, and a
 //! `DOMElement` for the same node wraps the identical `xmlNodePtr`, which is
@@ -45,7 +45,7 @@ pub enum IterType {
     AttrList,
 }
 
-/// `php_sxe_object` minus the zend_object: the view state.
+/// `php_sxe_object` minus the object: the view state.
 pub struct SxeData {
     /// the viewed node; NULL for an object the constructor never initialised
     pub node: Cell<*mut ffi::xmlNode>,
@@ -62,7 +62,7 @@ pub struct SxeData {
     /// the per-object XPath context (`sxe->xpath`), created lazily
     pub xpath: Cell<*mut ffi::xmlXPathContext>,
     /// `sxe->properties`: the table `get_properties` (array cast, json,
-    /// var_export) built. Zend allocates it once and reuses it, so the views in
+    /// var_export) built. PHP allocates it once and reuses it, so the views in
     /// it live as long as the object does; the store free list and therefore
     /// every later `var_dump` handle depend on that.
     pub properties: RefCell<Option<crate::array::ZArray>>,
@@ -109,7 +109,7 @@ pub fn create_extra(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
 
 thread_local! {
     /// Views `var_dump()` materialised, held until the outermost dump returns.
-    /// Zend keeps these alive in `sxe->properties`, and the engine prints the
+    /// PHP keeps these alive in `sxe->properties`, and the engine prints the
     /// object handle (`#3`), so the views must not be freed while the dump
     /// runs or the next object would reuse their handle.
     static DUMP_VIEWS: RefCell<Vec<Zval>> = const { RefCell::new(Vec::new()) };
@@ -120,7 +120,7 @@ thread_local! {
     static DUMP_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Every view built while a `var_dump()` runs is held: Zend stores them in
+/// Every view built while a `var_dump()` runs is held: PHP stores them in
 /// `sxe->properties` and the dump prints object handles, so a view that died
 /// early would let the next one reuse its `#n`.
 pub fn dump_begin() {
@@ -136,7 +136,7 @@ pub fn dump_end() {
 
 /// Mark the dump's view list; `dump_release_to` frees what was added since.
 ///
-/// Zend keeps the views in the object's `sxe->properties` table, so they die
+/// PHP keeps the views in the object's `sxe->properties` table, so they die
 /// when `var_dump` releases that table at the end of the object's own dump --
 /// bottom-up, one level at a time, buckets forward. The store's LIFO free list
 /// makes that order visible in the handles the remaining output prints.

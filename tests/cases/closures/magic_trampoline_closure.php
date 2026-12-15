@@ -1,6 +1,6 @@
 <?php
 // A closure made from a `__call` trampoline wraps an internal variadic
-// wrapper named after the requested method (zend_closures.c:876). First-class
+// wrapper named after the requested method (closures.c:876). First-class
 // callable syntax keeps the variadic, so named arguments reach `__call`;
 // Closure::fromCallable copies no variadic flag and rejects them.
 class Test {

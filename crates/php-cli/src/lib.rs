@@ -544,7 +544,7 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm<'static> {
     load_http_pool(&mut vm);
     load_task_queue(&mut vm);
     load_pdo_pool(&mut vm);
-    // Zend applies ini values in registration order, not in `-d` order:
+    // PHP applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
     // and the mbstring handlers run before internal_encoding
     let rank = |k: &str| match k.trim() {

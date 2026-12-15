@@ -1,5 +1,5 @@
 <?php
-// `(expr)(args)` is ZEND_AST_CALL: the callee is evaluated once and called
+// `(expr)(args)` is AST_CALL: the callee is evaluated once and called
 // dynamically. It must not be compiled as a method/static call (that shape is
 // `$o->m(args)` / `C::m(args)` only).
 class D {

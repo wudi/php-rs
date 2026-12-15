@@ -63,7 +63,7 @@ pub enum CastKind {
     Bool,
     Null,
     /// the canonical cast a deprecated spelling maps to: `(integer)`,
-    /// `(boolean)`, `(double)` or `(binary)` (zend_compile_cast)
+    /// `(boolean)`, `(double)` or `(binary)` (compile_cast)
     NonCanonical(CanonCast),
 }
 

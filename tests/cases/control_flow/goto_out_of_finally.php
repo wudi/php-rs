@@ -1,5 +1,5 @@
 <?php
-// zend_check_finally_breakout: a goto may not leave its finally block.
+// check_finally_breakout: a goto may not leave its finally block.
 function foo() {
     try {
     } finally {

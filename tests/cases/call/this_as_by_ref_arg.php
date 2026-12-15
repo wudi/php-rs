@@ -1,5 +1,5 @@
 <?php
-// zend_compile.c:3852: $this compiles to FETCH_THIS + SEND_VAR_EX, so it can
+// compile.c:3852: $this compiles to FETCH_THIS + SEND_VAR_EX, so it can
 // be passed to a by-ref parameter. WP_Upgrader::init() does exactly this:
 // $this->skin->set_upgrader($this).
 class Skin {

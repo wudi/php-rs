@@ -1,5 +1,5 @@
 <?php
-// invokeArgs()/invoke() hand the array to zend_call_function, which copies
+// invokeArgs()/invoke() hand the array to call_function, which copies
 // each element as-is: a reference stays a reference (no by-ref warning)
 $bar = new DateTime();
 $args = [1, &$bar];

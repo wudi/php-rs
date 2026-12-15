@@ -17,7 +17,7 @@ struct Code {
 }
 
 /// `php_pack`'s format pre-pass: resolves every repeat count against the
-/// argument list and raises Zend's ValueErrors / warnings.
+/// argument list and raises PHP's ValueErrors / warnings.
 fn parse_codes(vm: &mut Vm, format: &[u8], args: &CallArgs) -> Option<Vec<Code>> {
     let num_args = args.len().saturating_sub(1);
     let mut out = Vec::new();

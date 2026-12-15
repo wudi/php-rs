@@ -13,7 +13,7 @@ use crate::types::{TypeClass, TypeDecl, mask};
 use crate::vm::{Call, Vm};
 use crate::zval::{ZRef, ZStr, Zval};
 
-/// `ZEND_ACC_PPP_SET_MASK`
+/// `ACC_PPP_SET_MASK`
 const PPP_SET_MASK: u32 = acc::PUBLIC_SET | acc::PROTECTED_SET | acc::PRIVATE_SET;
 
 /// Internal final classes whose php-src `create_object` refuses
@@ -42,7 +42,7 @@ const NO_CTORLESS: &[&[u8]] = &[
     b"weakreference",
 ];
 
-/// `ZEND_ACC_*` values as reflection exposes them.
+/// `ACC_*` values as reflection exposes them.
 mod zf {
     pub const PUBLIC: u32 = 1 << 0;
     pub const PROTECTED: u32 = 1 << 1;
@@ -59,11 +59,11 @@ mod zf {
     pub const PPP_SET_MASK: u32 = PUBLIC_SET | PROTECTED_SET | PRIVATE_SET;
 }
 
-/// Translate internal `acc` bits to the `ZEND_ACC_*` values reflection exposes
-/// (they differ: e.g. `STATIC` is 1<<3 here but 1<<4 in Zend).
-fn zend_flags(f: u32) -> u32 {
+/// Translate internal `acc` bits to the `ACC_*` values reflection exposes
+/// (they differ: e.g. `STATIC` is 1<<3 here but 1<<4 in PHP).
+fn reflection_flags(f: u32) -> u32 {
     let mut m = 0;
-    for (ours, zend) in [
+    for (ours, external) in [
         (acc::PUBLIC, zf::PUBLIC),
         (acc::PROTECTED, zf::PROTECTED),
         (acc::PRIVATE, zf::PRIVATE),
@@ -78,7 +78,7 @@ fn zend_flags(f: u32) -> u32 {
         (acc::PRIVATE_SET, zf::PRIVATE_SET),
     ] {
         if f & ours != 0 {
-            m |= zend;
+            m |= external;
         }
     }
     m
@@ -94,14 +94,14 @@ struct Data {
     prop: Option<PropInfoRef>,
     /// class constant reflection target
     k: Option<(Rc<ClassEntry>, Rc<ClassConst>)>,
-    /// `zend_attribute.args`: the unevaluated argument expressions. They are
+    /// `attribute.args`: the unevaluated argument expressions. They are
     /// evaluated on demand (`getArguments`, `newInstance`), so a `new` in an
     /// attribute does not allocate an object until it is asked for.
     attr: Option<ReflectedAttribute>,
     /// `attribute_reference`: line and file the attribute is declared at
     attr_line: u32,
     attr_file: Option<ZStr>,
-    /// `attribute_reference.target`: `ZEND_ATTRIBUTE_TARGET_*`
+    /// `attribute_reference.target`: `ATTRIBUTE_TARGET_*`
     attr_target: u32,
     /// `attribute_reference.attributes`: the declaration's whole list, for
     /// the repetition check
@@ -109,9 +109,9 @@ struct Data {
     /// `attribute_reference.scope`: the declaring class an attribute
     /// argument's `self::`/`parent::` resolves against
     attr_scope: Option<Rc<ClassEntry>>,
-    /// `zend_attribute.flags & ZEND_ATTRIBUTE_STRICT_TYPES`
+    /// `attribute.flags & ATTRIBUTE_STRICT_TYPES`
     attr_strict: bool,
-    /// `zend_attribute.validation_error`: an internal validator's error held
+    /// `attribute.validation_error`: an internal validator's error held
     /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
     attr_validation_error: Option<ZStr>,
     /// `intern->obj`: the closure instance being reflected
@@ -176,7 +176,7 @@ fn method(ce: &ClassEntry, name: &[u8]) -> Option<FuncRef> {
         .get(&ZStr::from_slice(name).to_ascii_lowercase())
         .cloned()
 }
-/// `zend_get_closure_invoke_method`: an internal `__invoke` carrying the
+/// `get_closure_invoke_method`: an internal `__invoke` carrying the
 /// closure's own signatures. Not an entry in `Closure`'s method table.
 pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<FuncRef> {
     let f = Vm::closure_data(o, |d| d.func.clone())?;
@@ -184,21 +184,21 @@ pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<FuncRef> {
     let mut inv = (*f).clone();
     inv.name = ZStr::from_slice(b"__invoke");
     inv.scope = Some(ce.id);
-    // `keep_flags` in zend_get_closure_invoke_method
+    // `keep_flags` in get_closure_invoke_method
     inv.flags = acc::PUBLIC
         | (f.flags
             & (acc::RETURN_REFERENCE | acc::VARIADIC | acc::HAS_RETURN_TYPE | acc::DEPRECATED));
-    // `zend_get_closure_invoke_method` sets it for every user closure body
+    // `get_closure_invoke_method` sets it for every user closure body
     if f.is_user() {
         inv.flags |= acc::USER_ARG_INFO;
     }
     inv.body = FuncBody::Builtin(super::funcs::closure_invoke);
     // the real signature lives on the closure object; the wrapper only stays
     // `__call`-trampoline variadic when its body is an internal handler that
-    // Zend's `zend_get_closure_invoke_method` would take over
+    // PHP's `get_closure_invoke_method` would take over
     Some(FuncRef::new(inv))
 }
-/// `zend_get_closure_invoke_method` on an uninitialized closure: an internal
+/// `get_closure_invoke_method` on an uninitialized closure: an internal
 /// `__invoke` with no parameters and no module.
 fn empty_closure_invoke(ce: &Rc<ClassEntry>) -> FuncRef {
     FuncRef::new(Func {
@@ -236,7 +236,7 @@ fn lookup_method(ce: &Rc<ClassEntry>, name: &[u8], obj: Option<&ZObj>) -> Option
 fn reflection_object(vm: &mut Vm, name: &[u8]) -> Option<ZObj> {
     vm.find_class(name).and_then(|ce| vm.instantiate(&ce))
 }
-/// `zend_reflection_class_factory`: enum classes get `ReflectionEnum`.
+/// `reflection_class_factory`: enum classes get `ReflectionEnum`.
 fn class_object(vm: &mut Vm, ce: Rc<ClassEntry>) -> Zval {
     let rname = if ce.is_enum() {
         b"reflectionenum".as_slice()
@@ -320,7 +320,7 @@ fn type_kind(ty: &TypeDecl) -> &'static [u8] {
         return b"reflectionnamedtype";
     }
     let m = ty.mask;
-    let pure = m & !mask::NULL; // ZEND_TYPE_PURE_MASK_WITHOUT_NULL
+    let pure = m & !mask::NULL; // TYPE_PURE_MASK_WITHOUT_NULL
     if ty.classes.iter().any(|c| matches!(c, TypeClass::Inter(_))) {
         // `A&B|null` is a union list, a bare `A&B` is not
         return if pure != 0 || m & mask::NULL != 0 || ty.classes.len() > 1 {
@@ -344,7 +344,7 @@ fn type_kind(ty: &TypeDecl) -> &'static [u8] {
 fn named_type(vm: &mut Vm, ty: &TypeDecl) -> Zval {
     type_object(vm, ty, true)
 }
-/// `ZEND_ATTRIBUTE_TARGET_*`
+/// `ATTRIBUTE_TARGET_*`
 pub(crate) mod target {
     pub const CLASS: u32 = 1 << 0;
     pub const FUNCTION: u32 = 1 << 1;
@@ -355,7 +355,7 @@ pub(crate) mod target {
     pub const CONST: u32 = 1 << 6;
 }
 
-/// `zend_get_attribute_target_names`.
+/// `get_attribute_target_names`.
 pub(crate) fn target_names(flags: u32) -> String {
     [
         "class",
@@ -580,10 +580,10 @@ fn rc_get_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     out
 }
 /// `_addmethod` filter test.
-/// Inverse of [`zend_flags`]: a user-supplied `ZEND_ACC_*` filter.
-fn from_zend_flags(m: u32) -> u32 {
+/// Inverse of [`reflection_flags`]: a user-supplied `ACC_*` filter.
+fn from_reflection_flags(m: u32) -> u32 {
     let mut f = 0;
-    for (zend, ours) in [
+    for (external, ours) in [
         (zf::PUBLIC, acc::PUBLIC),
         (zf::PROTECTED, acc::PROTECTED),
         (zf::PRIVATE, acc::PRIVATE),
@@ -596,7 +596,7 @@ fn from_zend_flags(m: u32) -> u32 {
         (zf::PROTECTED_SET, acc::PROTECTED_SET),
         (zf::PRIVATE_SET, acc::PRIVATE_SET),
     ] {
-        if m & zend != 0 {
+        if m & external != 0 {
             f |= ours;
         }
     }
@@ -612,7 +612,7 @@ fn rc_get_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let filter = match arg(args, 0) {
         Zval::Null => acc::PPP_MASK | acc::ABSTRACT | acc::FINAL | acc::STATIC,
-        Zval::Long(l) => from_zend_flags(l as u32),
+        Zval::Long(l) => from_reflection_flags(l as u32),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type ?int");
             return Zval::Null;
@@ -694,7 +694,7 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
                 let _ = vm.call_method_func(o.clone(), f, params);
             }
             if vm.exception.is_some() {
-                // `zend_object_store_ctor_failed`: the destructor is skipped
+                // `object_store_ctor_failed`: the destructor is skipped
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
             }
         }
@@ -968,7 +968,7 @@ fn ren_backed_case_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     Zval::Null
 }
-/// `reflection_prop_name`, checked for `unset()` as Zend does in
+/// `reflection_prop_name`, checked for `unset()` as PHP does in
 /// `getName`/`__toString`.
 fn rcc_prop_name(vm: &mut Vm) -> Option<ZStr> {
     let o = this(vm);
@@ -1022,7 +1022,7 @@ fn rcc_final(vm: &mut Vm, _: &mut CallArgs) -> Zval {
 fn rcc_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(
         k_with(vm, |_, k| {
-            (zend_flags(k.flags) & (zf::FINAL | zf::PPP_MASK)) as i64
+            (reflection_flags(k.flags) & (zf::FINAL | zf::PPP_MASK)) as i64
         })
         .unwrap_or(0),
     )
@@ -1089,7 +1089,7 @@ fn rc_get_property(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return property_object(vm, ce, name, None);
         }
     }
-    // `Class::$prop` names the class too (zend_lookup_class → autoload)
+    // `Class::$prop` names the class too (lookup_class → autoload)
     let mut short = name.clone();
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
         let cname = &name[..p];
@@ -1141,7 +1141,7 @@ fn rc_get_properties(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let filter = match arg(args, 0) {
         Zval::Null => acc::PPP_MASK | acc::STATIC,
-        Zval::Long(l) => from_zend_flags(l as u32),
+        Zval::Long(l) => from_reflection_flags(l as u32),
         _ => {
             vm.arg_error("TypeError", 1, "must be of type ?int");
             return Zval::Null;
@@ -1397,7 +1397,7 @@ pub fn debug_info(o: &ZObj) -> Option<ZArray> {
         }
         a.set(Key::Str(info.name.clone()), v.clone());
     }
-    // `get_properties` also returns the dynamic ones (`zend_std_get_properties`)
+    // `get_properties` also returns the dynamic ones (`std_get_properties`)
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
             a.set(k.clone(), v.clone());
@@ -1717,7 +1717,7 @@ fn rm_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             o
         }
     };
-    // ZEND_NUM_ARGS(), before the VM fills `$method = null`
+    // NUM_ARGS(), before the VM fills `$method = null`
     if vm.frames.last().map(|f| f.num_args) == Some(1) {
         vm.deprecated(
             "Calling ReflectionMethod::__construct() with 1 argument is deprecated, use ReflectionMethod::createFromMethodName() instead",
@@ -1778,7 +1778,7 @@ fn rm_construct_with(
         }
         return Zval::Null;
     };
-    // `instantiate_reflection_method` uses `zend_get_closure_invoke_method`
+    // `instantiate_reflection_method` uses `get_closure_invoke_method`
     // only for an object argument; otherwise the function table decides
     let found = match orig_obj {
         Some(_) => lookup_method(&ce, method_name, orig_obj.as_ref()),
@@ -1985,7 +1985,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
         args.slice(1..).to_values()
     } else {
         match arg(args, 1) {
-            // `zend_call_function` receives the array as named_params and
+            // `call_function` receives the array as named_params and
             // copies each element as-is, so references survive
             Zval::Arr(a) => {
                 if a.iter()
@@ -2200,7 +2200,7 @@ fn rm_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(
         get_func(&this(vm))
             .map(|f| {
-                (zend_flags(f.flags) & (zf::PPP_MASK | zf::STATIC | zf::ABSTRACT | zf::FINAL))
+                (reflection_flags(f.flags) & (zf::PPP_MASK | zf::STATIC | zf::ABSTRACT | zf::FINAL))
                     as i64
             })
             .unwrap_or(0),
@@ -2279,7 +2279,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 fn rf_invoke_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = match arg(args, 0) {
-        // `zend_call_function` copies each element as-is, so references survive
+        // `call_function` copies each element as-is, so references survive
         Zval::Arr(a) => a,
         _ => {
             vm.arg_error("TypeError", 1, "must be of type array");
@@ -2520,7 +2520,7 @@ fn rprop_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         .get(name.as_bytes())
         .filter(|p| p.flags & acc::PRIVATE == 0 || p.ce == ce.id)
         .cloned();
-    // `zend_hash_exists(classname_obj->handlers->get_properties(...), name)`:
+    // `hash_exists(classname_obj->handlers->get_properties(...), name)`:
     // an object whose class keeps its own property table (an internal class
     // such as DateInterval) always has a table, so the constructor accepts the
     // name and isLazy()/isInitialized() answer for the instance
@@ -2646,7 +2646,7 @@ fn static_value(vm: &mut Vm, id: crate::class::ClassId, p: &PropInfo) -> Zval {
         .map(|c| c.borrow().deref())
         .unwrap_or(Zval::Null);
     if v.is_undef() && p.ty.is_some() {
-        // `zend_read_static_property_ex` reports the uninitialized type
+        // `read_static_property_ex` reports the uninitialized type
         vm.plain_error(format!(
             "Typed static property {}::${} must not be accessed before initialization",
             ce.name.to_string_lossy(),
@@ -2690,7 +2690,7 @@ fn rprop_set_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let ce = crate::class::class_by_id(p.ce);
         vm.init_statics(&ce);
         if let Some(c) = ce.statics.get(p.slot as usize) {
-            // `zend_update_static_property_ex` writes through a bound reference
+            // `update_static_property_ex` writes through a bound reference
             let target = c.borrow().clone();
             match target {
                 Zval::Ref(r) => {
@@ -2788,7 +2788,7 @@ fn rprop_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // a dynamic property has no property_info: flags are PUBLIC
     Zval::Long(
         get_prop(&this(vm))
-            .map(|p| (zend_flags(p.flags) & KEEP) as i64)
+            .map(|p| (reflection_flags(p.flags) & KEEP) as i64)
             .unwrap_or(zf::PUBLIC as i64),
     )
 }
@@ -3090,7 +3090,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         .borrow()
         .get(i)
         .is_some_and(|f| f & crate::object::SLOT_LAZY != 0);
-    // reflection_property_set_raw_value -> zend_std_write_property: a readonly
+    // reflection_property_set_raw_value -> std_write_property: a readonly
     // slot that already holds a value refuses the second write
     if p.is_readonly() && !o.props.borrow()[i].is_undef() {
         vm.plain_error(format!(
@@ -3355,7 +3355,7 @@ fn rnt_get_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         (Some(t), legacy) => {
             let mut t = t;
             if legacy {
-                // `zend_type_to_string_without_null`
+                // `type_to_string_without_null`
                 t.mask &= !mask::NULL;
             }
             let s = t.to_string_resolved(None, None, None, true);
@@ -3441,7 +3441,7 @@ fn ra_target(vm: &mut Vm, _: &mut CallArgs) -> Zval {
 fn ra_is_repeated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(attr_repeated(&this(vm)).unwrap_or(false))
 }
-/// `zend_is_attribute_repeated` over the declaration's list.
+/// `is_attribute_repeated` over the declaration's list.
 fn attr_repeated(o: &ZObj) -> Option<bool> {
     data(o, |d| {
         let (name, _) = d.attr.as_ref()?;
@@ -3908,7 +3908,7 @@ fn zval_text(v: &Zval) -> String {
         _ => "Object".into(),
     }
 }
-/// `zend_zval_type_name`.
+/// `zval_type_name`.
 fn zval_type_name(v: &Zval) -> &'static str {
     match v {
         Zval::Null | Zval::Undef => "null",
@@ -3935,10 +3935,10 @@ fn default_text(vm: &mut Vm, e: &crate::constexpr::CExpr) -> String {
         _ => cexpr_text_consts(e, 0, Some(vm), false),
     }
 }
-/// `zend_ast_export` over a constant expression: `\`-prefixed class names,
+/// `ast_export` over a constant expression: `\`-prefixed class names,
 /// `new X()`, parenthesised by the same priorities.
 ///
-/// `zend_eval_const_expr` folds the AST before it is stored, so a foldable
+/// `eval_const_expr` folds the AST before it is stored, so a foldable
 /// subtree prints its value (`1 + 2` → `3`, `PHP_INT_MAX` → its number).
 /// `vm: None` skips folding (the fallback for a bare `CExpr`).
 fn cexpr_text(e: &crate::constexpr::CExpr, prio: i32, vm: Option<&mut Vm>) -> String {
@@ -4110,8 +4110,8 @@ fn cexpr_text_consts(
             pre(op, 240, 241, a, vm)
         }
         CExpr::Closure(f) => format!("Closure({})", f.name.to_string_lossy()),
-        // `ZEND_AST_CALL`/`ZEND_AST_STATIC_CALL` whose argument list is the
-        // `...` of `ZEND_AST_CALLABLE_CONVERT`
+        // `AST_CALL`/`AST_STATIC_CALL` whose argument list is the
+        // `...` of `AST_CALLABLE_CONVERT`
         CExpr::FuncRef { name, attr, .. } => {
             let bs = match attr {
                 crate::constexpr::NameAttr::Fq => "\\",
@@ -4130,7 +4130,7 @@ fn cexpr_text_consts(
         CExpr::Error(_) => String::new(),
     }
 }
-/// The `zend_eval_const_expr` / `zend_try_ct_eval_*` subset that produces a
+/// The `eval_const_expr` / `try_ct_eval_*` subset that produces a
 /// plain zval without side effects. Anything dynamic (class constants,
 /// `new`, dims on non-literals) keeps its AST spelling.
 fn fold_cexpr(vm: &mut Vm, e: &crate::constexpr::CExpr, consts: bool) -> Option<Zval> {
@@ -4151,7 +4151,7 @@ pub(crate) fn fold_cexpr_scoped(
             let x = fold_cexpr_scoped(vm, a, consts, scope)?;
             let y = fold_cexpr_scoped(vm, b, consts, scope)?;
             let code = crate::compile::expr::binop_code(*op);
-            // `zend_binary_op_produces_error`: only the numeric operators
+            // `binary_op_produces_error`: only the numeric operators
             // throw at compile time; anything else may still fold
             let numeric = matches!(
                 op,
@@ -4258,10 +4258,10 @@ pub(crate) fn fold_cexpr_scoped(
             }
             Some(Zval::arr(arr))
         }
-        // `ZEND_COMPILE_NO_CONSTANT_SUBSTITUTION` is set for parameter
+        // `COMPILE_NO_CONSTANT_SUBSTITUTION` is set for parameter
         // defaults (so `getDefaultValueConstantName` still works); attribute
         // arguments do substitute constants
-        // `zend_try_ct_eval_const` looks up the resolved name only: an
+        // `try_ct_eval_const` looks up the resolved name only: an
         // unqualified name inside a namespace stays unfolded
         CExpr::Const { name, .. } if consts => {
             let saved = vm.exception.take();
@@ -4283,7 +4283,7 @@ pub(crate) fn fold_cexpr_scoped(
             let v = vm.eval_const_expr(e, scope, scope);
             let _threw = vm.exception.is_some();
             vm.exception = saved;
-            // `zend_try_ct_eval_class_const` only substitutes a scalar or a
+            // `try_ct_eval_class_const` only substitutes a scalar or a
             // constant array; an array of enum cases keeps its AST
             match v {
                 Some(v) if !matches!(v, Zval::Arr(_)) => Some(v),
@@ -4303,7 +4303,7 @@ pub(crate) fn fold_cexpr_scoped(
             if matches!(x, Zval::Arr(_)) {
                 return None;
             }
-            // `zend_try_ct_eval_cast`: a double→string cast depends on the
+            // `try_ct_eval_cast`: a double→string cast depends on the
             // run-time `precision` setting
             if matches!(k, php_ast::CastKind::String) && matches!(x, Zval::Double(_)) {
                 return None;
@@ -4328,15 +4328,15 @@ pub(crate) fn fold_cexpr_scoped(
         _ => None,
     }
 }
-/// `zend_ast_export_name`: a string node prints without quotes.
+/// `ast_export_name`: a string node prints without quotes.
 fn cexpr_name(e: &crate::constexpr::CExpr, vm: Option<&mut Vm>) -> String {
     match e {
         crate::constexpr::CExpr::Lit(Zval::Str(s)) => s.to_string_lossy(),
         _ => cexpr_text(e, 0, vm),
     }
 }
-/// `zend_ast_export_ns_name` on a class reference: the const-expr form stores
-/// the resolved name with `ZEND_NAME_FQ`, so every resolved name prints `\`.
+/// `ast_export_ns_name` on a class reference: the const-expr form stores
+/// the resolved name with `NAME_FQ`, so every resolved name prints `\`.
 /// `new` always takes the resolved form, `Foo::BAR` keeps the bare spelling of
 /// an unqualified name at global scope.
 fn cexpr_class(c: &crate::constexpr::CClass, is_new: bool) -> String {
@@ -4354,7 +4354,7 @@ fn cexpr_class(c: &crate::constexpr::CClass, is_new: bool) -> String {
         CClass::Static => "static".into(),
     }
 }
-/// `zend_ast_export_zval`: nested literals print every array key.
+/// `ast_export_zval`: nested literals print every array key.
 fn ast_zval_text(v: &Zval) -> String {
     match v {
         Zval::Arr(a) => {
@@ -4375,7 +4375,7 @@ fn ast_zval_text(v: &Zval) -> String {
         _ => scalar_text(v),
     }
 }
-/// `zend_ast_export_quoted_str`.
+/// `ast_export_quoted_str`.
 fn ast_str_text(s: &ZStr) -> String {
     if s.as_bytes().iter().any(|&c| c < b' ') {
         format!("\"{}\"", ast_qstr(s.as_bytes(), b'"'))
@@ -4672,11 +4672,11 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
 }
 /// `fptr->common.prototype` (`do_inheritance_check_on_method`): the parent
 /// entry's own prototype, else the parent itself; each interface that declares
-/// the method overrides it (`zend_duplicate_function`).
+/// the method overrides it (`duplicate_function`).
 fn prototype_of(f: &Func, lookup: Option<&Rc<ClassEntry>>) -> Option<Rc<ClassEntry>> {
     // `intern->ce` is the class the method was looked up on. An inherited
     // method's own scope misses interfaces implemented only by the subclass
-    // (`zend_duplicate_function` copies the prototype from that class).
+    // (`duplicate_function` copies the prototype from that class).
     let start = match lookup {
         Some(c) => c.clone(),
         None => crate::class::class_by_id(f.scope?),
@@ -4694,7 +4694,7 @@ pub(crate) fn prototype_class(f: &Func) -> Option<Rc<ClassEntry>> {
     prototype_in(&ce, &f.name.to_ascii_lowercase(), 0)
 }
 /// `do_inheritance_check_on_method`'s `proto`, resolved to the method itself.
-/// Zend tests `proto->common.fn_flags & ZEND_ACC_ABSTRACT`, i.e. the *method*,
+/// PHP tests `proto->common.fn_flags & ACC_ABSTRACT`, i.e. the *method*,
 /// not whether its declaring class is abstract: an abstract class may declare
 /// a concrete constructor, which is still skipped by the constructor checks.
 pub(crate) fn prototype_method(f: &Func) -> Option<FuncRef> {
@@ -4875,7 +4875,7 @@ fn property_string(vm: &mut Vm, p: &PropInfoRef, name: Option<&ZStr>, indent: &s
     s.push('$');
     s.push_str(&name.unwrap_or(&p.name).to_string_lossy());
     // an untyped backed hooked property has no default expression but still
-    // reports NULL (`zend_verify_hooked_property`); a typed one reports none
+    // reports NULL (`verify_hooked_property`); a typed one reports none
     let hooked_untyped = p.has_hooks() && !p.is_virtual() && p.ty.is_none();
     if (p.has_default || hooked_untyped) && !p.is_virtual() {
         let ce = crate::class::class_by_id(p.ce);
@@ -5127,7 +5127,7 @@ fn class_string(vm: &mut Vm, ce: &Rc<ClassEntry>, obj: Option<&ZObj>, indent: &s
 fn is_iterateable(ce: &Rc<ClassEntry>) -> bool {
     is_iterator_like(ce) || ce.props.values().any(|p| p.has_hooks())
 }
-/// The `zend_user_it_get_*` half of `get_iterator`: only classes get one, and
+/// The `user_it_get_*` half of `get_iterator`: only classes get one, and
 /// the hooked-object iterator is not counted.
 fn is_iterator_like(ce: &Rc<ClassEntry>) -> bool {
     !ce.is_interface()
@@ -5230,7 +5230,7 @@ fn rc_is_anonymous(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.flags & cflags::ANON != 0))
 }
 fn rc_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    // ZEND_ACC_FINAL 32, ZEND_ACC_EXPLICIT_ABSTRACT_CLASS 64, ZEND_ACC_READONLY_CLASS 65536
+    // ACC_FINAL 32, ACC_EXPLICIT_ABSTRACT_CLASS 64, ACC_READONLY_CLASS 65536
     Zval::Long(get_class(&this(vm)).map_or(0, |c| {
         let mut m = 0;
         if c.is_final() {
@@ -5350,7 +5350,7 @@ fn rc_get_static_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
-    // `zend_update_class_constants(ce)`: a typed constant's value is checked
+    // `update_class_constants(ce)`: a typed constant's value is checked
     // before any static property is read
     if !vm.update_class_constants(&ce) {
         return Zval::Null;
@@ -5420,7 +5420,7 @@ fn rc_get_static_property_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let has_default = has_arg(args, 1);
-    // `zend_std_get_static_property(..., BP_VAR_IS)` never throws for the
+    // `std_get_static_property(..., BP_VAR_IS)` never throws for the
     // uninitialized case; the method reports it itself (without "static")
     match ce
         .props
@@ -5658,9 +5658,9 @@ fn fa_get_static_variables(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         for (i, s) in oa.statics.iter().enumerate() {
             // An unrun static holds the folded initializer, or an unevaluated
             // constant AST (which dumps as NULL) when it needs run time.
-            // `zend_hash_copy(…, zval_add_ref)`: the copy is one more holder,
+            // `hash_copy(…, zval_add_ref)`: the copy is one more holder,
             // so a reference only the table held is no longer shared and
-            // `var_dump` shows it by value, as Zend does.
+            // `var_dump` shows it by value, as PHP does.
             let v = match storage.borrow().get(i) {
                 Some(v) if !v.is_undef() => match v {
                     Zval::Ref(r) if r.refcount() == 1 => r.get(),
@@ -5838,10 +5838,10 @@ fn rp_get_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     class_object(vm, ce)
 }
 fn rp_allows_null(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    // `!ZEND_TYPE_IS_SET(type) || ZEND_TYPE_ALLOW_NULL(type)`
+    // `!TYPE_IS_SET(type) || TYPE_ALLOW_NULL(type)`
     Zval::Bool(with_param(vm, |p| p.ty.as_ref().is_none_or(|t| t.allows_null())).unwrap_or(false))
 }
-/// `ZEND_TYPE_PURE_MASK_WITHOUT_NULL`.
+/// `TYPE_PURE_MASK_WITHOUT_NULL`.
 fn pure_mask_without_null(t: &TypeDecl) -> u32 {
     t.mask & !mask::NULL
 }
@@ -5850,7 +5850,7 @@ fn rp_is_array(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(
         with_param(vm, |p| {
             p.ty.as_ref().is_some_and(|t| {
-                // BC for iterable: ZEND_TYPE_IS_ITERABLE_FALLBACK
+                // BC for iterable: TYPE_IS_ITERABLE_FALLBACK
                 t.mask & mask::ITERABLE == 0 && pure_mask_without_null(t) == mask::ARRAY
             })
         })
@@ -6031,7 +6031,7 @@ fn reflection_get_modifier_names(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let push = |out: &mut ZArray, s: &str| {
         out.push(Zval::Str(ZStr::from_slice(s.as_bytes())));
     };
-    // the argument is a ZEND_ACC_* bitfield (see `zend_flags`)
+    // the argument is a ACC_* bitfield (see `reflection_flags`)
     if m & zf::ABSTRACT != 0 {
         push(&mut out, "abstract");
     }
@@ -6560,7 +6560,7 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
     s.push_str(&format!("{indent}}}\n"));
     s
 }
-/// `zend_ini_entry->modifiable` as `_extension_string` spells it: the
+/// `ini_entry->modifiable` as `_extension_string` spells it: the
 /// `PHP_INI_*` access level, not the display name.
 fn ini_modifier(name: &str) -> &'static str {
     match name {
@@ -6579,7 +6579,7 @@ fn const_string(name: &str, v: &Zval, indent: &str, deprecated: bool) -> String 
         Zval::Arr(_) => "Array".to_string(),
         _ => zval_text(v),
     };
-    // `_const_string`: `ZEND_CONSTANT_DEPRECATED` adds ", deprecated" to the
+    // `_const_string`: `CONSTANT_DEPRECATED` adds ", deprecated" to the
     // flags when the constant has `#[\Deprecated]`.
     let flags = if deprecated {
         "<persistent, deprecated>"
@@ -6811,7 +6811,7 @@ fn rconst_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
-    // `zend_register_constant`'s key: a leading `\` is dropped and the
+    // `register_constant`'s key: a leading `\` is dropped and the
     // namespace part is lowercased
     let src = name.strip_prefix(b"\\").unwrap_or(&name);
     let key = match src.iter().rposition(|&c| c == b'\\') {
@@ -7210,7 +7210,7 @@ fn ra_new_instance(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     }
 }
 
-/// `zend_get_attribute_object`: construct the attribute's class, evaluating
+/// `get_attribute_object`: construct the attribute's class, evaluating
 /// its arguments with `scope` as the declaring class.
 pub(crate) fn build_attribute_object(
     vm: &mut Vm,
@@ -7222,7 +7222,7 @@ pub(crate) fn build_attribute_object(
     tgt: u32,
 ) -> Option<ZObj> {
     let mut a = ZArray::new();
-    // Zend's attribute construction runs before `zend_get_attribute_object`
+    // PHP's attribute construction runs before `get_attribute_object`
     // pushes its declaration-site frame, so a const-expression error here has
     // no `[constant expression]` frame of its own
     let saved_flag = std::mem::replace(&mut vm.const_expr_no_frame, true);
@@ -7246,7 +7246,7 @@ pub(crate) fn build_attribute_object(
     attribute_object(vm, name, Zval::arr(a), file, line, tgt, decl, scope)
 }
 
-/// `zend_get_attribute_object` for a `#[\Deprecated]` already validated at
+/// `get_attribute_object` for a `#[\Deprecated]` already validated at
 /// compile time: no repetition/target checks, and no declaration file.
 pub(crate) fn nodiscard_object(
     vm: &mut Vm,
@@ -7347,7 +7347,7 @@ fn attribute_object_ex(
         }
         return None;
     };
-    // `zend_attribute_attribute_get_flags`: `#[Attribute]`'s own `$flags`
+    // `attribute_attribute_get_flags`: `#[Attribute]`'s own `$flags`
     let Some(marker) = ce
         .attrs
         .iter()
@@ -7363,7 +7363,7 @@ fn attribute_object_ex(
         None => 127,
         Some(e) => match vm.eval_const_expr(e, Some(&ce), None) {
             Some(Zval::Long(l)) => {
-                // ZEND_ATTRIBUTE_FLAGS is (1<<8)-1: the repeatable bit counts
+                // ATTRIBUTE_FLAGS is (1<<8)-1: the repeatable bit counts
                 if l & !255 != 0 {
                     vm.plain_error("Invalid attribute flags specified");
                     return None;
@@ -7389,7 +7389,7 @@ fn attribute_object_ex(
         ));
         return None;
     }
-    // `zend_attribute.validation_error` is set only by
+    // `attribute.validation_error` is set only by
     // #[\DelayedTargetValidation] on an internal attribute
     if check_decl && let Some(e) = &decl.validation_error {
         vm.throw_error("Error", e.to_string_lossy());
@@ -7410,7 +7410,7 @@ fn attribute_object_ex(
         return None;
     }
     let o = vm.instantiate(&ce)?;
-    // `zend_std_get_constructor`: a non-public constructor is not callable
+    // `std_get_constructor`: a non-public constructor is not callable
     // from the attribute's declaration site, so it throws here and the object
     // is discarded
     if let Some(f) = ce.magic.ctor.clone()
@@ -7433,9 +7433,9 @@ fn attribute_object_ex(
         if !call.func.is_static() {
             call.this = Some(o.clone());
         }
-        // `zend_get_attribute_object` pushes a dummy user frame for the
+        // `get_attribute_object` pushes a dummy user frame for the
         // declaration site, so traces show where the attribute occurs; its
-        // fn_flags carry ZEND_ATTRIBUTE_STRICT_TYPES
+        // fn_flags carry ATTRIBUTE_STRICT_TYPES
         let strict = decl.strict_types;
         let pushed = match file {
             Some(f) => vm.push_trampoline_frame_strict(f, line, strict),
@@ -7625,9 +7625,9 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
-/// `ReflectionZendExtension::__construct`: no zend extension is loaded, so
+/// The engine extension constructor finds no loaded extension, so
 /// every name (NUL bytes included) is reported as missing.
-fn rzendext_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+fn reflection_engine_extension_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
         v => {
@@ -7647,7 +7647,7 @@ fn rzendext_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 pub static REFLECTION_ZEND_EXTENSION: BuiltinClass = BuiltinClass {
     name: "reflectionzendextension",
-    methods: &[("__construct", rzendext_construct)],
+    methods: &[("__construct", reflection_engine_extension_construct)],
     create: Some(create),
     no_new: false,
     no_clone: true,

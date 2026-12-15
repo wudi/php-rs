@@ -79,7 +79,7 @@ pub const FETCH_NUM: i64 = 2;
 
 // ---- module state -------------------------------------------------------------
 
-/// `ZEND_BEGIN_MODULE_GLOBALS(mysqli)`.
+/// `BEGIN_MODULE_GLOBALS(mysqli)`.
 pub struct MysqliState {
     pub report_mode: i64,
     pub num_links: i64,
@@ -529,7 +529,7 @@ fn zstr(b: &[u8]) -> Zval {
     Zval::Str(ZStr::from_slice(b))
 }
 
-/// `MYSQLI_RETURN_LONG_INT`: a `my_ulonglong` above `ZEND_LONG_MAX` becomes a
+/// `MYSQLI_RETURN_LONG_INT`: a `my_ulonglong` above `LONG_MAX` becomes a
 /// string.
 fn long_or_str(n: u64) -> Zval {
     if n < i64::MAX as u64 {
@@ -848,7 +848,7 @@ fn row_array(
             }
         };
         if num {
-            // `zend_hash_index_add`: a colliding assoc key must not replace
+            // `hash_index_add`: a colliding assoc key must not replace
             // the numeric slot (bug79084_collision).
             out.lookup_or_insert(Key::Int(i as i64), v.clone());
         }
@@ -1147,16 +1147,16 @@ fn fetch_object_into(
             | crate::class::cflags::ABSTRACT)
         != 0
     {
-        // `zend_throw_error(NULL, ...)` has no function-name prefix
+        // `throw_error(NULL, ...)` has no function-name prefix
         vm.plain_error(format!("Class {} cannot be instantiated", ce.name.c_str()));
         return Zval::Null;
     }
     let Some(o) = vm.instantiate(&ce) else {
         return Zval::Null;
     };
-    // zend_merge_properties: every row column becomes a property. The row's
+    // merge_properties: every row column becomes a property. The row's
     // numeric column name is still an int array key, but
-    // `zend_symtable_to_proptable` turns it into a string property name.
+    // `symtable_to_proptable` turns it into a string property name.
     if let Zval::Arr(a) = &row {
         let proptable = |a: &ZArray| {
             ZArray::from_entries(
@@ -1525,7 +1525,7 @@ fn link_prop_name(name: &[u8]) -> bool {
 }
 
 fn link_prop(vm: &mut Vm, o: &ZObj, c: &Conn, name: &[u8], quiet: bool) -> Option<Zval> {
-    // a name with no handler falls through to `zend_std_read_property`, so a
+    // a name with no handler falls through to `std_read_property`, so a
     // subclass's own properties stay reachable
     if !link_prop_name(name) {
         return None;
@@ -1796,7 +1796,7 @@ fn driver_prop(vm: &mut Vm, name: &[u8], quiet: bool) -> Option<Zval> {
 
 /// `mysqli_objects_new`'s `prop_handler` lookup walks up to the internal base
 /// class, so a user subclass gets the parent's handlers. This is that lookup:
-/// `while type != ZEND_INTERNAL_CLASS && parent != NULL`.
+/// `while type != INTERNAL_CLASS && parent != NULL`.
 fn base_kind(o: &ZObj) -> Option<&'static [u8]> {
     let mut ce = o.ce().clone();
     loop {
@@ -1860,7 +1860,7 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         }
         b"mysqli_driver" => match name.as_bytes() {
             b"report_mode" => {
-                // `zend_verify_property_type`: a numeric string, float or
+                // `verify_property_type`: a numeric string, float or
                 // bool coerces to int outside strict_types
                 let fi = vm.frames.len().saturating_sub(1);
                 let strict = vm.frame_strict(fi);
@@ -2855,7 +2855,7 @@ fn mysqli_connect_impl(vm: &mut Vm, args: &mut CallArgs, in_ctor: bool) -> Zval 
                 c
             }
         };
-        // `in_ctor && !ZEND_NUM_ARGS()`: a bare `new mysqli()` is `init()`
+        // `in_ctor && !NUM_ARGS()`: a bare `new mysqli()` is `init()`
         let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
         if nargs == 0 {
             if c.status.get() != Status::Unknown {
@@ -4392,7 +4392,7 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     true
 }
 
-/// `zend_array_is_list`.
+/// `array_is_list`.
 fn is_list(a: &ZArray) -> bool {
     a.iter()
         .enumerate()
@@ -4711,7 +4711,7 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(!vm.exception.is_some())
 }
 
-/// `ZEND_TRY_ASSIGN_VALUE_EX` for each bound result variable: the value is
+/// `TRY_ASSIGN_VALUE_EX` for each bound result variable: the value is
 /// assigned into the zval the caller passed by reference.
 fn write_bound_results(
     vm: &mut Vm,
@@ -5767,7 +5767,7 @@ fn result_get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             _wrapper: Some(wrapper),
         })),
     );
-    // no row is fetched here: `zend_create_internal_iterator_zval` only wraps
+    // no row is fetched here: `create_internal_iterator_zval` only wraps
     // the iterator, and rewind() does the first fetch (an unbuffered result
     // cannot skip a row, and a buffered one re-seeks on rewind)
     Zval::Obj(it)
@@ -7021,7 +7021,7 @@ impl crate::object::NativeData for ObjState {
         }
     }
 
-    // ext/mysqli/mysqli.c: mysqli objects use zend_std_get_gc.
+    // ext/mysqli/mysqli.c: mysqli objects use std_get_gc.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {

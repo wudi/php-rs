@@ -99,7 +99,7 @@ struct Opts {
     secret: Option<Vec<u8>>,
 }
 
-/// Read `['seed' => int, 'secret' => string]`, with Zend's deprecations.
+/// Read `['seed' => int, 'secret' => string]`, with PHP's deprecations.
 fn opts_from(vm: &mut Vm, algo: &str, options: Option<&Zval>) -> Option<Opts> {
     let Some(Zval::Arr(a)) = options else {
         return Some(Opts::default());
@@ -952,7 +952,7 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 });
                 return Zval::Null;
             }
-            // Zend's own context blob: a scalar of the wrong type inside the
+            // PHP's own context blob: a scalar of the wrong type inside the
             // state is reported at its byte offset (BYTE_OFFSET_POS_ERROR)
             let wrong = st
                 .iter()

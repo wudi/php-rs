@@ -1,6 +1,7 @@
 <?php
 // the reflected extension/class/interface/constant registry, as MINIT filled it
-echo implode(",", get_loaded_extensions(true)), "\n";
+require __DIR__ . '/module_label.inc';
+echo implode(",", array_map("moduleLabel", get_loaded_extensions(true))), "\n";
 var_dump(count(get_loaded_extensions()));
 define("USER_CONST", "test");
 var_dump(count(get_defined_constants()));

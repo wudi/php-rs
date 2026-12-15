@@ -125,7 +125,7 @@ impl Call {
 }
 
 /// Maximum frame depth before "Maximum call stack size" (approximation of
-/// zend.max_allowed_stack_size).
+/// the configured stack limit).
 pub(super) const MAX_FRAMES: usize = 50_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -136,7 +136,7 @@ enum CallableCheck {
 }
 
 /// " ($name)" for an argument error, empty when the arg has no arg_info
-/// (never for the variadic tail, zend_execute_API.c:643).
+/// (never for the variadic tail, execute_API.c:643).
 fn param_suffix(func: &Func, arg_num: usize) -> String {
     match func.arg_name(arg_num) {
         Some(p) => format!(" (${})", p.to_string_lossy()),
@@ -144,7 +144,7 @@ fn param_suffix(func: &Func, arg_num: usize) -> String {
     }
 }
 
-/// `zend_pass_function`: the dummy callee of `new` on a class with no
+/// `pass_function`: the dummy callee of `new` on a class with no
 /// constructor. Positional arguments are accepted and discarded; a named
 /// argument is "Unknown named parameter".
 fn pass_func() -> FuncRef {
@@ -364,7 +364,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `ZEND_INIT_USER_CALL` (`zend_compile_init_user_func`): the callee is a
+    /// `INIT_USER_CALL` (`compile_init_user_func`): the callee is a
     /// runtime callable, so it runs in the caller's frame instead of adding an
     /// internal `call_user_func` frame to the trace.
     pub(crate) fn op_init_user_call(&mut self, fi: usize, op: &Op) {
@@ -389,7 +389,7 @@ impl Vm<'_> {
         }
         let call = self.callable_to_call(fi, &v, false);
         if self.exception.is_some() {
-            // the resolution's deprecation handler threw: zend_is_callable_ex
+            // the resolution's deprecation handler threw: is_callable_ex
             // has no error text to report
             self.type_error(format!(
                 "{}(): Argument #1 ($callback) must be a valid callback, (null)",
@@ -417,7 +417,7 @@ impl Vm<'_> {
             return;
         }
         let v = self.rd(fi, op.op2);
-        // ZEND_INIT_DYNAMIC_CALL checks EG(exception) right after resolving an
+        // INIT_DYNAMIC_CALL checks EG(exception) right after resolving an
         // undefined CV: a throwing __get/error handler wins over "not callable"
         if self.exception.is_some() {
             return;
@@ -438,13 +438,13 @@ impl Vm<'_> {
                 }
                 fallback[ip] = Some(previous);
             }
-            // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
+            // INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
             self.push_call(fi, call);
         }
     }
 
-    /// Resolve a callable value into a pending call (`zend_init_dynamic_call_*`).
+    /// Resolve a callable value into a pending call (`init_dynamic_call_*`).
     pub fn callable_to_call(
         &mut self,
         fi: usize,
@@ -454,12 +454,12 @@ impl Vm<'_> {
         self.resolve_callable(fi, v, for_dynamic_call, false)
     }
 
-    /// Resolve a callback invoked through Zend's `zend_call_method`. A
+    /// Resolve a callback invoked through PHP's `call_method`. A
     /// receiver supplies the called scope, otherwise the lookup class does.
     #[cfg(all(unix, feature = "ext-ev"))]
     pub(crate) fn callable_to_method_call(&mut self, fi: usize, v: &Zval) -> Option<Call> {
         // PECL checks callability before publishing the callback. This is
-        // where Zend reports relative-name deprecations, even on failure.
+        // where PHP reports relative-name deprecations, even on failure.
         if !self.check_callable_at(v, None, fi, CallableCheck::NativeMethod)
             || self.callable_registration_interrupted()
         {
@@ -525,7 +525,7 @@ impl Vm<'_> {
                     Zval::Obj(o) => {
                         if let Some(p) = find_double_colon(&mname) {
                             // [$obj, 'Parent::method']: the member names its
-                            // own class (`zend_is_callable_check_func`)
+                            // own class (`is_callable_check_func`)
                             let cname = ZStr::from_slice(&mname[..p]);
                             // the member is relative to the object's class
                             let Some(ce) =
@@ -550,7 +550,7 @@ impl Vm<'_> {
                         };
                         if let Some(p) = find_double_colon(&mname) {
                             // ["Class", "Parent::method"]: the member names
-                            // its own class (`zend_is_callable_check_func`)
+                            // its own class (`is_callable_check_func`)
                             let qualifier = ZStr::from_slice(&mname[..p]);
                             // the member is relative to the first array member
                             let Some(parent) =
@@ -633,7 +633,7 @@ impl Vm<'_> {
     ) -> Option<Call> {
         let mut call = self.static_call_for(fi, ce, method, None)?;
         if use_lookup_scope {
-            // zend_is_callable_check_class only binds an ambient instance
+            // is_callable_check_class only binds an ambient instance
             // to an explicit class name if the registering scope extends it.
             if call.this.is_some()
                 && call.magic_name.is_none()
@@ -666,7 +666,7 @@ impl Vm<'_> {
 
     /// A dynamic `Class::method` or `['Class', 'method']` call never forwards
     /// `$this`. A non-static result, including a `__call` trampoline, is an
-    /// error (`zend_init_dynamic_call_string` / `_array`).
+    /// error (`init_dynamic_call_string` / `_array`).
     fn finish_dynamic_static(&mut self, dynamic: bool, c: Call) -> Option<Call> {
         if dynamic && !c.func.is_static() {
             let shown = match &c.magic_name {
@@ -786,7 +786,7 @@ impl Vm<'_> {
                 Some(c)
             }
             MethodLookup::NotFound => {
-                // object handlers may still answer (`zend_closure_get_method`)
+                // object handlers may still answer (`closure_get_method`)
                 if let Some(f) =
                     crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(name))
                 {
@@ -836,7 +836,7 @@ impl Vm<'_> {
         }
     }
 
-    /// INIT_STATIC_METHOD_CALL semantics (`zend_std_get_static_method`).
+    /// INIT_STATIC_METHOD_CALL semantics (`std_get_static_method`).
     pub(crate) fn static_call_for(
         &mut self,
         fi: usize,
@@ -890,7 +890,7 @@ impl Vm<'_> {
                     return Some(c);
                 }
                 // a throwing deprecation inside the fallback ends the lookup
-                // (`zend_std_get_static_method` returns NULL, handler raises)
+                // (`std_get_static_method` returns NULL, handler raises)
                 if self.exception.is_some() {
                     return None;
                 }
@@ -903,7 +903,7 @@ impl Vm<'_> {
                 return None;
             }
         };
-        // `zend_std_get_static_method` (zend_object_handlers.c:2070) runs this
+        // `std_get_static_method` (object_handlers.c:2070) runs this
         // check on whichever fbc it found, so the message names the trait's
         // own method; a throwing error handler aborts the call
         if ce.is_trait() {
@@ -961,7 +961,7 @@ impl Vm<'_> {
         if let Some(cs) = ce.magic.callstatic.clone() {
             // the check that names the trait runs on whatever fbc the fallback
             // returns, so `Foo::bar()` through a trait's `__callStatic` still
-            // reports Foo::bar (zend_object_handlers.c:2070)
+            // reports Foo::bar (object_handlers.c:2070)
             if ce.is_trait() {
                 self.deprecated(format!(
                     "Calling static trait method {}::{} is deprecated, it should only be called on a class using the trait",
@@ -1197,7 +1197,7 @@ impl Vm<'_> {
             },
             o => self.rd(fi, o),
         };
-        // ZEND_INIT_METHOD_CALL re-checks EG(exception) after reading an
+        // INIT_METHOD_CALL re-checks EG(exception) after reading an
         // undefined CV: a throwing error handler wins over the null-deref
         // message ("Undefined variable $foo", not "on null")
         if self.exception.is_some() {
@@ -1242,7 +1242,7 @@ impl Vm<'_> {
                     .is_some_and(|target| ZObj::ptr_eq(target, &o));
             self.frames[fi].calls.push(c);
         }
-        // ZEND_INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
+        // INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
         // frame (a plain `GC_DELREF` on the failure paths), so it never marks a
         // possible GC root: a `$f()->method()` temporary must not count.
         o.drop_borrow();
@@ -1256,7 +1256,7 @@ impl Vm<'_> {
         Some(name)
     }
 
-    /// `zend_get_call_trampoline_func`: the trampoline's `function_name` is the
+    /// `get_call_trampoline_func`: the trampoline's `function_name` is the
     /// requested method truncated at its first NUL byte (bug46238), and that
     /// is what `__call`/`__callStatic` receives as `$name`.
     fn trampoline_name(name: &[u8]) -> ZStr {
@@ -1286,7 +1286,7 @@ impl Vm<'_> {
             return;
         };
         let n = self.rd(fi, op.op2);
-        // ZEND_INIT_STATIC_METHOD_CALL checks EG(exception) after reading the
+        // INIT_STATIC_METHOD_CALL checks EG(exception) after reading the
         // method name (an undefined CV whose error handler threw wins)
         if self.exception.is_some() {
             return;
@@ -1295,9 +1295,9 @@ impl Vm<'_> {
             self.plain_error("Method name must be a string");
             return;
         };
-        // `zend_compile_static_call` turns a literal `__construct` name into
+        // `compile_static_call` turns a literal `__construct` name into
         // an UNUSED op2, and the handler then calls `ce->constructor`
-        // (zend_vm_def.h:3825): no `__callStatic` fallback
+        // (vm_def.h:3825): no `__callStatic` fallback
         if name.as_bytes().eq_ignore_ascii_case(b"__construct") {
             match ce.magic.ctor.clone() {
                 None => {
@@ -1305,12 +1305,12 @@ impl Vm<'_> {
                 }
                 Some(ctor) => {
                     let mut c = Call::new(ctor);
-                    // `ZEND_INIT_STATIC_METHOD_CALL`'s constructor branch
+                    // `INIT_STATIC_METHOD_CALL`'s constructor branch
                     // keeps `EX(This)` when it is an instance of the class
                     // (`parent::__construct()` from a child ctor)
                     let this = self.frames[fi].this.clone();
                     // a private constructor is only callable on the object's
-                    // own class (zend_vm_def.h:3831)
+                    // own class (vm_def.h:3831)
                     if let Some(t) = &this
                         && Some(t.ce().id) != c.func.scope
                         && c.func.flags & acc::PRIVATE != 0
@@ -1336,7 +1336,7 @@ impl Vm<'_> {
             return;
         }
         let looked_up = self.static_call_for(fi, &ce, &name, None);
-        // `zend_std_get_static_method` hands back NULL after a throwing
+        // `std_get_static_method` hands back NULL after a throwing
         // deprecation, and INIT_STATIC_METHOD_CALL then stops without a
         // second "undefined method" error
         if self.exception.is_some() {
@@ -1375,7 +1375,7 @@ impl Vm<'_> {
         self.frames[fi].calls.push(c);
     }
 
-    /// `ZEND_INIT_PARENT_PROPERTY_HOOK_CALL`: `parent::$prop::get()/set()` in a
+    /// `INIT_PARENT_PROPERTY_HOOK_CALL`: `parent::$prop::get()/set()` in a
     /// property hook. The parent's hook runs, or - when the parent has none -
     /// its backing slot is read/written directly.
     fn init_parent_hook_call(&mut self, fi: usize, op: &Op) {
@@ -1500,7 +1500,7 @@ impl Vm<'_> {
         match ce.magic.ctor.clone() {
             None => {
                 self.set(fi, op.result, Zval::Obj(o));
-                // `zend_pass_function`: no constructor still evaluates the
+                // `pass_function`: no constructor still evaluates the
                 // arguments. Zero arguments skip straight past DO_FCALL.
                 let next_is_call = self.frames[fi].oa.as_ref().is_some_and(|oa| {
                     oa.ops
@@ -1851,9 +1851,9 @@ impl Vm<'_> {
             self.plain_error("Cannot use temporary expression in write context");
             return;
         }
-        // ZEND_SEND_VAR_NO_REF / _EX: a temporary reaching a by-ref parameter
+        // SEND_VAR_NO_REF / _EX: a temporary reaching a by-ref parameter
         // is wrapped in a reference with a Notice instead of an Error
-        // (zend_vm_def.h:4988, 5019)
+        // (vm_def.h:4988, 5019)
         let no_ref = op.code == Opcode::SendVarEx
             && op.ext & (SEND_FROM_CALL | SEND_THIS) == 0
             && by_ref
@@ -1863,7 +1863,7 @@ impl Vm<'_> {
                 let v = self.rd(fi, op.op1);
                 let prefer = pidx.is_some_and(|i| func.arg_prefer_ref(i));
                 if by_ref && op.ext & SEND_USER != 0 {
-                    // ZEND_SEND_USER: a real by-ref parameter warns and is
+                    // SEND_USER: a real by-ref parameter warns and is
                     // wrapped. @prefer-ref (`array_multisort`) takes the value.
                     if !pidx.is_some_and(|i| func.arg_prefer_ref(i)) {
                         self.warn(format!(
@@ -1880,7 +1880,7 @@ impl Vm<'_> {
                 }
                 if by_ref && !prefer && op.ext & SEND_VAL_EX != 0 {
                     // a named arg that missed every parameter lands in the
-                    // variadic, which is arg #num_args+1 (zend_execute.c:5543)
+                    // variadic, which is arg #num_args+1 (execute.c:5543)
                     let shown = pidx.map(|i| i + 1).unwrap_or_else(|| {
                         if named.is_some() {
                             func.num_params() + 1
@@ -1910,9 +1910,9 @@ impl Vm<'_> {
                             // a by-ref return stays a reference
                             Zval::Ref(r) => Zval::Ref(r),
                             v if pidx.is_some_and(|i| func.arg_prefer_ref(i)) => v,
-                            // ZEND_SEND_VAR_NO_REF/_EX: a call result is an
+                            // SEND_VAR_NO_REF/_EX: a call result is an
                             // IS_VAR, so a value return is wrapped in a
-                            // reference with a Notice (zend_vm_def.h:4989)
+                            // reference with a Notice (vm_def.h:4989)
                             v => {
                                 self.notice("Only variables should be passed by reference");
                                 Zval::Ref(ZRef::new(v))
@@ -1979,7 +1979,7 @@ impl Vm<'_> {
                     }
                     None => {
                         let call = self.frames[fi].calls.last_mut().unwrap();
-                        // `zend_get_arg_offset_by_name`: every variadic
+                        // `get_arg_offset_by_name`: every variadic
                         // function collects an unknown name (the
                         // USER_ARG_INFO test there only skips the cache).
                         // ZPP later rejects names an internal variadic does
@@ -2011,7 +2011,7 @@ impl Vm<'_> {
     /// Read the pending path with BP_VAR_R semantics (FUNC_ARG by value).
     pub(crate) fn path_read(&mut self, fi: usize) -> Zval {
         let path = self.frames[fi].take_path();
-        // ZEND_FETCH_DIM_FUNC_ARG with UNUSED op2 rejects [] for reading
+        // FETCH_DIM_FUNC_ARG with UNUSED op2 rejects [] for reading
         // before evaluating an undefined CV base (optimize_func_calls_001).
         if matches!(path.segs.first(), Some(super::Seg::Dim(None))) {
             self.plain_error("Cannot use [] for reading");
@@ -2034,8 +2034,8 @@ impl Vm<'_> {
                 None => return Zval::Null,
             },
             super::PathBase::Static(cell, info) => {
-                // ZEND_FETCH_STATIC_PROP_FUNC_ARG dispatches to the R handler,
-                // which rejects an unset typed static (`zend_execute.c:3809`)
+                // FETCH_STATIC_PROP_FUNC_ARG dispatches to the R handler,
+                // which rejects an unset typed static (`execute.c:3809`)
                 let v = cell.borrow().deref();
                 if v.is_undef() && info.ty.is_some() {
                     self.uninit_static_prop(&info);
@@ -2067,7 +2067,7 @@ impl Vm<'_> {
                     .map(|name| self.fetch_obj_read(fi, &cur, &name, false)),
             };
             // The variable or $this only pins its receiver across the first
-            // fetch. Subsequent path values are owned Zend temporaries.
+            // fetch. Subsequent path values are owned PHP temporaries.
             if borrowed && let Zval::Obj(o) = cur {
                 o.drop_borrow();
             }
@@ -2082,7 +2082,7 @@ impl Vm<'_> {
         cur.unref()
     }
 
-    /// `ZEND_SEND_ARRAY`: spread a call_user_func_array() argument array.
+    /// `SEND_ARRAY`: spread a call_user_func_array() argument array.
     pub(crate) fn op_send_array(&mut self, fi: usize, op: &Op) {
         let v = self.rd(fi, op.op1).deref();
         let Zval::Arr(a) = v else {
@@ -2092,7 +2092,7 @@ impl Vm<'_> {
             ));
             return;
         };
-        // `zend_fcall_info_args_ex` copies each element as it stands, so a
+        // `fcall_info_args_ex` copies each element as it stands, so a
         // reference element is passed on as a reference (`ZVAL_COPY`)
         let items: Vec<(Option<ZStr>, Zval)> = a
             .iter()
@@ -2118,7 +2118,7 @@ impl Vm<'_> {
             let prefer = by_ref && pidx.is_some_and(|i| func.arg_prefer_ref(i));
             let v = if by_ref && !prefer && !v.is_ref() {
                 // a by-value element for a by-ref parameter warns and is
-                // wrapped (zend_vm_def.h:5540)
+                // wrapped (vm_def.h:5540)
                 self.warn(format!(
                     "{}(): Argument #{}{} must be passed by reference, value given",
                     super::errors::func_display_name(&func),
@@ -2130,7 +2130,7 @@ impl Vm<'_> {
                 v
             } else if call.magic_name.is_some() {
                 // the trampoline collects the caller's slots unchanged
-                // (`zend_copy_parameters_array`), references included
+                // (`copy_parameters_array`), references included
                 v
             } else {
                 v.deref()
@@ -2379,7 +2379,7 @@ impl Vm<'_> {
             return;
         }
         let call = self.frames[fi].calls.pop().unwrap();
-        // A userland call enters through `ZEND_VM_ENTER_EX`: its interrupt
+        // A userland call enters through `VM_ENTER_EX`: its interrupt
         // check fires before the callee's body, with the call frame on the VM
         // stack. An internal call checks after its handler instead, so its
         // output (e.g. a trigger_error warning) is still produced.
@@ -2422,12 +2422,12 @@ impl Vm<'_> {
         nested: bool,
     ) -> Option<Zval> {
         // the __call/__callStatic trampoline's function_name is the requested
-        // method (zend_std_get_method), which the diagnostics report
+        // method (std_get_method), which the diagnostics report
         let magic_name = call.magic_name.clone();
         // `Closure::fromCallable` of a magic method wraps
-        // `zend_closure_call_magic`, which passes no `fci.named_params`: a
+        // `closure_call_magic`, which passes no `fci.named_params`: a
         // named argument is rejected even though the real `__call` is
-        // variadic (zend_closures.c:303)
+        // variadic (closures.c:303)
         if call.extra_named
             && let Some(named) = &call.named
             && let Some(key) = named.keys().next()
@@ -2462,7 +2462,7 @@ impl Vm<'_> {
             return None;
         }
         if self.frames.len() >= MAX_FRAMES {
-            // generator frames are heap-allocated execute_data in Zend, not
+            // generator frames are heap-allocated execute_data in PHP, not
             // C stack: a `yield from` chain never reaches the stack limit
             let depth = self
                 .frames
@@ -2712,21 +2712,21 @@ impl Vm<'_> {
                 let mut args = self.frames[idx].args.share();
                 let r = h(self, &mut args);
                 drop(args);
-                // `ZEND_VM_FCALL_INTERRUPT_CHECK` runs after the internal
+                // `VM_FCALL_INTERRUPT_CHECK` runs after the internal
                 // call, with its frame still on the stack for the trace. An
                 // earlier queued OOM is reported here, not before the call.
                 if self.delayed_oom.is_some() {
                     self.handle_delayed_oom();
                     return None;
                 }
-                // Zend's bailout aborts inside the builtin, so its frame is
+                // PHP's bailout aborts inside the builtin, so its frame is
                 // still there for the fatal error's trace
                 if crate::mem::overflow_pending() {
                     self.memory_overflow();
                     self.report_oom_now();
                     return None;
                 }
-                // `ZEND_VM_FCALL_INTERRUPT_CHECK`: the check runs before the
+                // `VM_FCALL_INTERRUPT_CHECK`: the check runs before the
                 // call frame is freed, so a timeout raised here still shows
                 // the builtin in the trace
                 if self.timer.armed() && self.timer.expired() {
@@ -2740,11 +2740,11 @@ impl Vm<'_> {
                 {
                     self.release_failed_ctor(&o, fi);
                 }
-                // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
+                // `VM_FCALL_INTERRUPT_CHECK` after the internal call
                 // returns (and after every user-function call completes).
                 // It runs before the call frame is freed, so a handler the
                 // signal dispatcher runs still sees this builtin in its trace
-                // (zend_vm_def.h:4142).
+                // (vm_def.h:4142).
                 if crate::builtins::pcntl::interrupt_pending() {
                     crate::builtins::pcntl::dispatch_interrupt(self);
                     if self.exception.is_some() || self.exiting || self.bailout {
@@ -2762,8 +2762,8 @@ impl Vm<'_> {
                 if self.frames.len() <= idx {
                     return None;
                 }
-                // `ZEND_DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER` frees the return
-                // value before releasing `$this` (zend_vm_execute.h:2062/2067)
+                // `DO_FCALL_SPEC_RETVAL_UNUSED_HANDLER` frees the return
+                // value before releasing `$this` (vm_execute.h:2062/2067)
                 let r = if unused && !nested {
                     drop(r);
                     Zval::Undef
@@ -2780,8 +2780,8 @@ impl Vm<'_> {
                 } else {
                     ArgumentValues::default()
                 };
-                // `zend_vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
-                // (zend_vm_def.h:4145-4152), and Frame drops `this` before `args`
+                // `vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
+                // (vm_def.h:4145-4152), and Frame drops `this` before `args`
                 let mut call_args = std::mem::take(&mut self.frames[idx].args);
                 if self.args_pool.len() < 16 {
                     let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
@@ -2819,7 +2819,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_verify_constructor`'s promoted-parameter assignments for an
+    /// `verify_constructor`'s promoted-parameter assignments for an
     /// internal constructor (whose body lives in Rust, so it never ran the
     /// compiled `$this->prop = $param` sequence).
     fn assign_promoted_params(&mut self, o: &ZObj, f: &FuncRef, args: &[Zval]) {
@@ -2833,7 +2833,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_object_store_ctor_failed` cleanup for the NEW result temp.
+    /// `object_store_ctor_failed` cleanup for the NEW result temp.
     pub(crate) fn release_failed_ctor(&mut self, o: &ZObj, fi: usize) {
         o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
         if let Some(caller) = self.frames.get_mut(fi) {
@@ -2870,7 +2870,7 @@ impl Vm<'_> {
         unused: bool,
         magic_name: Option<&ZStr>,
     ) {
-        // a callback runs without a caller (`zend_deprecated_function` reports
+        // a callback runs without a caller (`deprecated_function` reports
         // "in Unknown on line 0" when the execute_data has no opline)
         let bare = self.exc_handler_call
             || self
@@ -2959,7 +2959,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `ZEND_INIT_USER_CALL` reports the resolved function's #\NoDiscard when
+    /// `INIT_USER_CALL` reports the resolved function's #\NoDiscard when
     /// the caller discards the result (`builtin_flags` is the running
     /// call_user_func frame, which records exactly that). Only a literal
     /// callee name compiles to that opcode; a dynamic call skips the check.
@@ -3108,8 +3108,8 @@ impl Vm<'_> {
             }
         }
         // named-arg gaps + defaults past the passed args: a defaulted param
-        // beyond args.len() must be filled too (zend_vm callers of
-        // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
+        // beyond args.len() must be filled too (vm callers of
+        // INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
         // as ER_EXISTS before). invoke/invokeArgs parse their own args.
         let defaults_end = if own_zpp || !bundled && min_args < required {
             n
@@ -3197,7 +3197,7 @@ impl Vm<'_> {
             }
         }
         // `Z_PARAM_VARIADIC` rejects a name nobody declares
-        // (`zend_unexpected_extra_named_error`). `Z_PARAM_VARIADIC_WITH_NAMED`
+        // (`unexpected_extra_named_error`). `Z_PARAM_VARIADIC_WITH_NAMED`
         // (call_user_func, Closure::call, Reflection invoke/newInstance)
         // collects those names and forwards them.
         if let Some(named) = named
@@ -3327,7 +3327,7 @@ impl Vm<'_> {
                     #[cfg(all(unix, feature = "ext-ev"))]
                     if preserve {
                         let original = if old.is_ref() { old.deref() } else { old };
-                        // Zend's numeric and boolean ZPP writes to a C local.
+                        // PHP's numeric and boolean ZPP writes to a C local.
                         // Preserve the source value in this native frame's slots.
                         let slots = &mut self.frames[idx].slots;
                         slots.resize_undef(i + 1);
@@ -3493,7 +3493,7 @@ impl Vm<'_> {
             }
             _ => {
                 // variadic: collect the remaining args. The frame keeps them
-                // too, like Zend's extra-arg slots (`func_get_args` reads them).
+                // too, like PHP's extra-arg slots (`func_get_args` reads them).
                 let extra = self.frames[fi].args.to_values();
                 // keep the names on the frame so backtraces still list them
                 let named = self.frames[fi].named_extra().cloned();
@@ -3508,7 +3508,7 @@ impl Vm<'_> {
                             else {
                                 return;
                             };
-                            // Zend checks the frame slot in place. Argument
+                            // PHP checks the frame slot in place. Argument
                             // inspection must see the coerced scalar too.
                             if checked.ty() != before {
                                 drop(self.frames[fi].args.replace(k, checked.clone()));
@@ -3714,8 +3714,8 @@ impl Vm<'_> {
             }
         };
         if ret.is_unused() && flags & fflags::NESTED == 0 {
-            // ZEND_RETURN drops an unused result before the locals, while
-            // the callee is visible on the backtrace (zend_vm_def.h:4524).
+            // RETURN drops an unused result before the locals, while
+            // the callee is visible on the backtrace (vm_def.h:4524).
             // A constructor also finishes leaving the frame if this throws.
             // The caller's live NEW range cleans up the failed construction.
             drop(v);
@@ -3763,7 +3763,7 @@ impl Vm<'_> {
                 ));
             // VERIFY_RETURN_TYPE is not emitted for void functions, so any
             // other implicit return is an error -- nullable and mixed included,
-            // since "none returned" is not null (zend_execute.c:1501)
+            // since "none returned" is not null (execute.c:1501)
             } else if !t.is_void() {
                 self.type_error(format!(
                     "{}(): Return value must be of type {}, none returned",
@@ -3794,7 +3794,7 @@ impl Vm<'_> {
         let t = frame.func.ret_type.as_ref().unwrap();
         let ret_cache = frame.oa.as_deref().map(|o| &o.ret_ce_cache);
         if accepts_plain_value_cached(t, &raw, ret_cache) {
-            // Zend's VERIFY_RETURN_TYPE checks the CV in place without
+            // PHP's VERIFY_RETURN_TYPE checks the CV in place without
             // materializing it, so the subsequent RETURN reads the still-undef
             // CV a second time (GH-16499).
             if let Some(i) = undef_cv
@@ -3847,7 +3847,7 @@ impl Vm<'_> {
 
     /// Run a prepared call with positional/named arguments.
     pub fn invoke_call_named(&mut self, mut call: Call, args: &ZArray) -> Option<Zval> {
-        // zend_call_function refuses a call while an OOM is pending, even
+        // call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error.
         if crate::mem::overflow_pending() || self.abandoning {
             return None;
@@ -4042,7 +4042,7 @@ impl Vm<'_> {
         mut call: Call,
         args: impl IntoIterator<Item = Zval>,
     ) -> Option<Zval> {
-        // zend_call_function refuses a call while an OOM is pending, even
+        // call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error, and
         // does not enter another PHP call once one has been handled.
         if crate::mem::overflow_pending() || self.bailout || self.abandoning {
@@ -4080,7 +4080,7 @@ impl Vm<'_> {
                     Zval::Ref(r) => Zval::Ref(r),
                     v if prefer => v,
                     v => {
-                        // `zend_call_function`: a by-value argument for a
+                        // `call_function`: a by-value argument for a
                         // by-ref parameter warns and is wrapped in a reference
                         let fname = super::errors::func_display_name(&call.func);
                         self.warn(format!(
@@ -4192,7 +4192,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_is_callable_ex` (syntax_only = false). Returns the callable
+    /// `is_callable_ex` (syntax_only = false). Returns the callable
     /// name for error messages via `name_out`.
     pub fn is_callable(&mut self, v: &Zval, name_out: Option<&mut ZStr>) -> bool {
         let fi = self.caller_frame_idx();
@@ -4212,7 +4212,7 @@ impl Vm<'_> {
         self.is_callable_at(v, name_out, fi, suppress)
     }
 
-    /// `zend_is_callable_at_frame`: `fi` is the frame whose scope resolves
+    /// `is_callable_at_frame`: `fi` is the frame whose scope resolves
     /// "self"/"parent"/"static" and private access.
     pub fn is_callable_at(
         &mut self,
@@ -4319,7 +4319,7 @@ impl Vm<'_> {
 
     /// self/parent/static callables look the method up on the resolved class
     /// but keep the caller's late static scope when it is an instance of that
-    /// class (`zend_is_callable_check_class`).
+    /// class (`is_callable_check_class`).
     fn forward_relative_scope(
         &self,
         fi: usize,
@@ -4359,7 +4359,7 @@ impl Vm<'_> {
         self.callable_class_in(name, suppress, scope, fi)
     }
 
-    /// `zend_is_callable_check_class` with an explicit scope: an array
+    /// `is_callable_check_class` with an explicit scope: an array
     /// callable's member ("parent::m") resolves against the first member's
     /// class, not the caller's.
     pub(crate) fn callable_class_in(
@@ -4377,7 +4377,7 @@ impl Vm<'_> {
         };
         let scope = scope?;
         // the deprecation is only reported once the name resolves
-        // (zend_is_callable_check_class checks "parent" first)
+        // (is_callable_check_class checks "parent" first)
         let resolved = match what {
             "self" => Some(scope),
             "parent" => scope.parent.clone(),
@@ -4430,7 +4430,7 @@ impl Vm<'_> {
         let name = ZStr::from_slice(&method[..separator]);
         let parent = self.callable_class_in(&name, true, Some(ce.clone()), fi)?;
         if check == CallableCheck::NativeMethod {
-            // zend_is_callable_check_func checks the class relationship
+            // is_callable_check_func checks the class relationship
             // before reporting the deprecated form, even if the method is missing.
             if !ce.instance_of(&parent) {
                 return None;
@@ -4484,7 +4484,7 @@ impl Vm<'_> {
             }
             None => match obj {
                 // the object handlers answer before `__call` does
-                // (`fcc->object->handlers->get_method`, zend_API.c:4013)
+                // (`fcc->object->handlers->get_method`, API.c:4013)
                 Some(o) => {
                     crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(m))
                         .is_some()
@@ -4525,7 +4525,7 @@ pub fn find_double_colon(s: &[u8]) -> Option<usize> {
     s.windows(2).position(|w| w == b"::")
 }
 
-/// `zend_get_callable_name_ex`.
+/// `get_callable_name_ex`.
 pub fn callable_name(v: &Zval) -> ZStr {
     match v {
         Zval::Str(s) => s.clone(),
@@ -4549,9 +4549,9 @@ pub fn callable_name(v: &Zval) -> ZStr {
             }
         }
         Zval::Obj(o) => {
-            // `zend_get_callable_name_ex`: a closure names its own function
+            // `get_callable_name_ex`: a closure names its own function
             // (the `{closure:...}` display name), anything else its __invoke
-            // (zend_API.c:4135)
+            // (API.c:4135)
             if o.ce().lcname.as_bytes() == b"closure"
                 && let Some(n) = Vm::closure_func_name(o)
             {

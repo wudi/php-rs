@@ -1,5 +1,5 @@
 <?php
-// A huge string allocation is reported page-aligned with the zend_string
+// A huge string allocation is reported page-aligned with the string
 // header included: 16 MiB of payload rounds up one page (4 KiB on Linux,
 // 16 KiB on Apple silicon), never the bare power-of-two payload.
 ini_set('memory_limit', '8M');

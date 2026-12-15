@@ -174,7 +174,7 @@ fn next_utf8_char(s: &[u8]) -> (u32, usize, bool) {
     (0, 1, false)
 }
 
-// Zend's string header and terminator count toward the smart_str capacity.
+// PHP's string header and terminator count toward the smart_str capacity.
 const STRING_OVERHEAD: usize = 25;
 
 #[derive(Default)]
@@ -206,7 +206,7 @@ impl ByteOutput for JsonOutput {
         if required < capacity || crate::mem::overflow_pending() {
             return;
         }
-        // zend_smart_str.c starts with a small allocation, then grows in
+        // smart_str.c starts with a small allocation, then grows in
         // 4096-byte steps including the string header and terminator.
         let request = if capacity == 0 && required <= 256 - STRING_OVERHEAD {
             256
@@ -391,7 +391,7 @@ fn unprotect(vm: &mut Vm, p: usize) {
 
 /// Entries of an object for encoding: (key, value); `None` value = skip.
 fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<ArraySnapshot<(Key, Zval)>> {
-    // ZEND_PROP_PURPOSE_JSON initializes a lazy object first
+    // PROP_PURPOSE_JSON initializes a lazy object first
     let o = if crate::builtins::lazy::must_init(o) {
         &crate::builtins::lazy::init_lazy(vm, o)?
     } else {
@@ -399,7 +399,7 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<ArraySnapshot<(Key, Zval)>> {
     };
     let ce = o.ce().clone();
     let mut out = ArraySnapshot::default();
-    // `zend_get_properties_for(ZEND_PROP_PURPOSE_JSON)`: a class with hooked
+    // `get_properties_for(PROP_PURPOSE_JSON)`: a class with hooked
     // properties builds its table from the property info (the encoder then
     // drops the mangled keys). Any other `get_properties` handler still owns
     // the table.
@@ -511,7 +511,7 @@ fn encode_array(
             }
             match object_entries(vm, o) {
                 Some(e) => {
-                    // Zend's interval handler separates its property table
+                    // PHP's interval handler separates its property table
                     // whenever an outer JSON frame still holds that table.
                     let id = if separate_properties {
                         e.as_ptr() as usize

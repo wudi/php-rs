@@ -121,7 +121,7 @@ fn bool_arg(args: &CallArgs, i: usize) -> bool {
 }
 
 fn set_ref(args: &CallArgs, i: usize, v: Zval) {
-    // ZEND_TRY_ASSIGN_REF_*: only write when the slot is a reference.
+    // TRY_ASSIGN_REF_*: only write when the slot is a reference.
     if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
     }
@@ -151,7 +151,7 @@ fn format_double_f(d: f64) -> String {
 }
 
 fn key_hex(key: i64) -> String {
-    // ZEND_XLONG_FMT = "%" PRIx64 — lowercase hex of the bit pattern.
+    // XLONG_FMT = "%" PRIx64 — lowercase hex of the bit pattern.
     format!("{:x}", key as u64)
 }
 
@@ -285,7 +285,7 @@ fn msg_set_queue(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn build_msgbuf(mtype: i64, payload: &[u8]) -> Vec<u8> {
-    // struct php_msgbuf { zend_long mtype; char mtext[1]; } plus message_len
+    // struct php_msgbuf { int64_t mtype; char mtext[1]; } plus message_len
     // extra bytes; memcpy copies message_len+1 including a trailing NUL.
     let mut buf = vec![0u8; std::mem::size_of::<i64>() + payload.len() + 1];
     buf[..std::mem::size_of::<i64>()].copy_from_slice(&mtype.to_ne_bytes());

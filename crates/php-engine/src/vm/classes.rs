@@ -1,4 +1,4 @@
-//! Class declaration and linking (`zend_inheritance.c`, `zend_do_link_class`),
+//! Class declaration and linking (`inheritance.c`, `do_link_class`),
 //! class constants, default properties and static members.
 
 use std::cell::{Cell, RefCell};
@@ -109,7 +109,7 @@ impl Vm<'_> {
     }
 
     /// A method-level link error is reported at the declaring method's line
-    /// (`func_filename`/`func_lineno` in zend_inheritance.c).
+    /// (`func_filename`/`func_lineno` in inheritance.c).
     fn func_error(&mut self, msg: String, f: &Func, decl: &ClassDecl) {
         let file = f
             .op_array()
@@ -119,7 +119,7 @@ impl Vm<'_> {
     }
 
     /// A trait `as`/`insteadof` rule error is reported at the class header
-    /// (`zend_traits_init_trait_structures` runs while the class links).
+    /// (`traits_init_trait_structures` runs while the class links).
     fn rule_error(&mut self, msg: String, decl: &ClassDecl) {
         self.link_error(msg, decl);
     }
@@ -192,7 +192,7 @@ impl Vm<'_> {
         if self.classes.contains_key(&lc)
             || (!internal && crate::builtins::classes::is_builtin_class(self, &lc))
         {
-            // `zend_class_redeclaration_error` (zend_API.c:456) names the kind
+            // `class_redeclaration_error` (API.c:456) names the kind
             // of the entry that already exists, not of the new declaration
             let prev = self.classes.get(&lc).cloned();
             let what = match prev.as_ref() {
@@ -222,7 +222,7 @@ impl Vm<'_> {
                     _ => "class",
                 },
             };
-            // zend_class_redeclaration_error names the existing entry, so the
+            // class_redeclaration_error names the existing entry, so the
             // original spelling (`stdClass`) wins over the new declaration.
             let old_name = prev.as_ref().map(|p| p.name.c_str()).unwrap_or_else(|| {
                 if let Some(definition) = self.extension_registry().class_definition(&lc) {
@@ -257,7 +257,7 @@ impl Vm<'_> {
             Some(ce) => ce,
             None => {
                 // a failed link removes the class from the table
-                // (`zend_hash_del` in zend_compile.c); the reserved slot keeps
+                // (`hash_del` in compile.c); the reserved slot keeps
                 // the name for diagnostics
                 self.linking.remove(&lc);
                 self.classes.remove(&lc);
@@ -267,12 +267,12 @@ impl Vm<'_> {
         };
         self.classes.insert(lc.clone(), ce.clone());
         self.class_order.push(lc.clone());
-        // `ZEND_ACC_NEARLY_LINKED` path only: a class without unresolved
+        // `ACC_NEARLY_LINKED` path only: a class without unresolved
         // variance must not drain `CG(delayed_autoloads)` — those names belong
         // to a class still mid-`load_delayed_classes` above us on the stack.
         if self.unresolved_variance.contains(&ce.id) && !self.finish_delayed_variance(&ce) {
             // Variance resolution is still part of linking: a failure here
-            // removes the class the same way a failed `zend_do_link_class`
+            // removes the class the same way a failed `do_link_class`
             // would (so an autoloader's trailing `var_dump(new Self)` never
             // runs against a half-linked entry).
             self.classes.remove(&lc);
@@ -326,9 +326,9 @@ impl Vm<'_> {
 
         let name = decl.name.clone();
         let mut flags = decl.flags;
-        // `do_bind_class`/`zend_do_link_class`: the class enters the class table
+        // `do_bind_class`/`do_link_class`: the class enters the class table
         // before its parent (or anything else) is fetched, so an autoloader it
-        // triggers can already see it -- unlinked, and (as in Zend) with its
+        // triggers can already see it -- unlinked, and (as in PHP) with its
         // parent only known by name.
         let id = reserve_class_id(&name);
         crate::class::register_unlinked_pending(id, &name, decl.parent.as_ref(), &decl.interfaces);
@@ -337,7 +337,7 @@ impl Vm<'_> {
             .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
         // A previous variance check may have recorded this CE in
         // `CG(unlinked_uses)` while it was still in the table from a failed
-        // attempt; clear that marker for a fresh link (zend_do_link_class).
+        // attempt; clear that marker for a fresh link (do_link_class).
         self.unlinked_uses.remove(&id);
         // parent
         let parent = match &decl.parent {
@@ -444,9 +444,9 @@ impl Vm<'_> {
         let mut ifaces: Vec<Rc<ClassEntry>> = Vec::new();
         let mut iface_names = decl.interfaces.clone();
         if decl.kind == php_ast::ClassKind::Enum {
-            // `zend_enum_add_interfaces`: UnitEnum/BackedEnum go last
+            // `enum_add_interfaces`: UnitEnum/BackedEnum go last
             if decl.flags & cflags::INTERNAL != 0 && decl.enum_backing != 0 {
-                // `zend_register_internal_enum` implements BackedEnum only
+                // `register_internal_enum` implements BackedEnum only
                 iface_names.push(ZStr::from("BackedEnum"));
             } else {
                 iface_names.push(ZStr::from("UnitEnum"));
@@ -518,7 +518,7 @@ impl Vm<'_> {
                 );
                 return None;
             }
-            // `zend_implement_backed_enum`: a pure enum cannot implement BackedEnum
+            // `implement_backed_enum`: a pure enum cannot implement BackedEnum
             if decl.kind == php_ast::ClassKind::Enum
                 && decl.enum_backing == 0
                 && ic.lcname.as_bytes() == b"backedenum"
@@ -533,7 +533,7 @@ impl Vm<'_> {
                 );
                 return None;
             }
-            // `zend_implement_throwable`: only a class whose root ancestor is
+            // `implement_throwable`: only a class whose root ancestor is
             // Exception or Error may implement Throwable; interfaces are
             // exempt (do_interface_implementation skips them)
             if decl.kind != php_ast::ClassKind::Interface && ic.lcname.as_bytes() == b"throwable" {
@@ -620,7 +620,7 @@ impl Vm<'_> {
                 }
             };
             if !tc.is_trait() {
-                // `zend_do_traits_method_binding` throws this, so the class
+                // `do_traits_method_binding` throws this, so the class
                 // link aborts with an uncaught Error instead of a compile fatal
                 self.throw_error_bytes(
                     "Error",
@@ -648,7 +648,7 @@ impl Vm<'_> {
                 return None;
             }
             if tc.flags & cflags::DEPRECATED != 0 {
-                // `zend_use_of_deprecated_trait` (zend_inheritance.c:3545);
+                // `use_of_deprecated_trait` (inheritance.c:3545);
                 // the message names the class that uses the trait
                 if let Some((since, message)) = deprecation_suffix(self, &tc.attrs, Some(&tc)) {
                     let mut msg = format!(
@@ -673,7 +673,7 @@ impl Vm<'_> {
         }
 
         // `add_stringable_interface` happens before inheritance checks in
-        // Zend, so the unlinked view used by variance must expose it too.
+        // PHP, so the unlinked view used by variance must expose it too.
         // traits cannot implement interfaces; Stringable is added to the
         // using class once the trait method is copied in (below)
         if decl.kind != php_ast::ClassKind::Trait
@@ -765,16 +765,16 @@ impl Vm<'_> {
             b.methods = p.methods.clone();
             b.interfaces = p.interfaces.clone();
         }
-        // `zend_do_inherit_interfaces`: an internal class appends the parent's
+        // `do_inherit_interfaces`: an internal class appends the parent's
         // interface list in reverse
         if decl.flags & cflags::INTERNAL != 0 {
             b.interfaces.reverse();
         }
 
-        // `zend_traits_init_trait_structures`: every `as`/`insteadof` rule is
+        // `traits_init_trait_structures`: every `as`/`insteadof` rule is
         // validated against the traits actually used, and `insteadof` builds one
         // exclusion set per trait. This runs before the parent is merged in, so
-        // a named class may be any class Zend can see, trait or not.
+        // a named class may be any class PHP can see, trait or not.
         let mut exclude_tables: Vec<Vec<ZStr>> = vec![Vec::new(); traits.len()];
         {
             let trait_num = |vm: &mut Vm, n: &ZStr| -> Result<usize, ()> {
@@ -943,7 +943,7 @@ impl Vm<'_> {
             }
         }
         own_props.extend(decl.props.iter().map(|p| (p.clone(), None)));
-        // `zend_do_traits_property_binding`: a trait property that collides
+        // `do_traits_property_binding`: a trait property that collides
         // with one the class already has must match it exactly, including the
         // default value. `origins` maps each inserted name to the class that
         // literally declared it, which is what the message names first.
@@ -983,8 +983,8 @@ impl Vm<'_> {
                 }
                 // only the class's own declarations and earlier trait
                 // properties collide; an inherited property is merely
-                // shadowed (`zend_do_traits_property_binding` sees only the
-                // table built so far, before `zend_do_inheritance`)
+                // shadowed (`do_traits_property_binding` sees only the
+                // table built so far, before `do_inheritance`)
                 // a default that is a trait's constant expression resolves
                 // its `self` against the trait, so two traits' identical
                 // expressions are only equal once both are bound to the class
@@ -992,7 +992,7 @@ impl Vm<'_> {
                     (Some(CExpr::Lit(x)), Some(CExpr::Lit(y))) => {
                         super::ops::is_identical(self, x, y)
                     }
-                    // the same expression: Zend's traits share the trait
+                    // the same expression: PHP's traits share the trait
                     // property's compiled form, so this is the same value
                     (
                         Some(CExpr::ClassConst {
@@ -1199,7 +1199,7 @@ impl Vm<'_> {
                 }
             }
             // a hooked child without a default inherits the parent's slot
-            // value, so it becomes backed too (`zend_verify_hooked_property`)
+            // value, so it becomes backed too (`verify_hooked_property`)
             if flags & acc::VIRTUAL != 0
                 && pd.default.is_none()
                 && parent_info.as_ref().is_some_and(|p| {
@@ -1209,7 +1209,7 @@ impl Vm<'_> {
             {
                 flags &= !acc::VIRTUAL;
             }
-            // `zend_verify_hooked_property`: a default value gives the
+            // `verify_hooked_property`: a default value gives the
             // property a slot, so a get-only hooked property still accepts
             // writes to it. The parent's slot only counts when the parent
             // itself was backed (otherwise VIRTUAL survives and the default
@@ -1268,7 +1268,7 @@ impl Vm<'_> {
                         if ph.is_abstract() && property_has_operation(flags, i) {
                             continue;
                         }
-                        // `zend_duplicate_function` keeps the parent's
+                        // `duplicate_function` keeps the parent's
                         // scope, so the abstract method is reported as
                         // `P::$prop::set`, not `C::$prop::set`
                         *hook = Some(ph);
@@ -1319,7 +1319,7 @@ impl Vm<'_> {
                     return None;
                 }
             }
-            // `zend_verify_property_hook_variance`: the declared set hook's
+            // `verify_property_hook_variance`: the declared set hook's
             // value parameter must accept the property type; a class it names
             // delays the check until the delayed autoloads have run
             if pd.hooks[1].is_some()
@@ -1370,7 +1370,7 @@ impl Vm<'_> {
                     }
                 }
             }
-            // `zend_verify_hooked_property`: a get hook returning by reference
+            // `verify_hooked_property`: a get hook returning by reference
             // on a backed property that also has a set hook is rejected
             if flags & acc::VIRTUAL == 0
                 && hooks[0].as_ref().is_some_and(|g| g.returns_ref())
@@ -1386,7 +1386,7 @@ impl Vm<'_> {
                 );
                 return None;
             }
-            // `zend_do_bind_traits`: a trait's hooks are re-bound to the
+            // `do_bind_traits`: a trait's hooks are re-bound to the
             // using class (so `self` inside them is the class, not the trait)
             for h in hooks.iter_mut().flatten() {
                 if let Some(tid) = h.trait_scope {
@@ -1425,7 +1425,7 @@ impl Vm<'_> {
             }
             b.props.insert(pd.name.clone(), info);
         }
-        // `zend_inheritance_check_override` for hooks: an `#[\Override]` that
+        // `inheritance_check_override` for hooks: an `#[\Override]` that
         // inheritance did not satisfy has no matching parent hook (traits are
         // exempt, as their hooks are re-bound into the using class)
         for pi in b.props.values() {
@@ -1666,7 +1666,7 @@ impl Vm<'_> {
             own.insert(m.name.to_ascii_lowercase(), FuncRef::new(f));
         }
         // A trait's abstract method is a requirement: the method that ends up
-        // in the class must satisfy it (`zend_add_trait_method`). This runs
+        // in the class must satisfy it (`add_trait_method`). This runs
         // before the parent is merged in, so an inherited method must satisfy
         // the requirement as well (gh14009_002).
         {
@@ -1712,7 +1712,7 @@ impl Vm<'_> {
                 // the trait's abstract declaration is a requirement, already
                 // checked above against the inherited method; the inherited
                 // method stays and the abstract never reaches the class
-                // (zend_inheritance.c:2384)
+                // (inheritance.c:2384)
                 if f.is_abstract() && f.trait_scope.is_some() && !pf.is_abstract() {
                     continue;
                 }
@@ -1736,7 +1736,7 @@ impl Vm<'_> {
         }
 
         // User classes with no interface declarations take the same reverse
-        // inheritance path. Otherwise zend_do_implement_interfaces copies
+        // inheritance path. Otherwise do_implement_interfaces copies
         // the parent's resolved list in its existing order.
         if decl.flags & cflags::INTERNAL == 0 && ifaces.is_empty() {
             b.interfaces.reverse();
@@ -1746,7 +1746,7 @@ impl Vm<'_> {
         // compile time for user classes (`add_stringable_interface`), inserted
         // first for internal ones (`do_register_internal_class`). `ce->__tostring`
         // is filled by method binding, so a `__toString` imported from a trait
-        // counts here too (zend_inheritance.c:3739).
+        // counts here too (inheritance.c:3739).
         let own_tostring = b.methods.contains_key("__tostring".as_bytes());
         if own_tostring
             && decl.kind != php_ast::ClassKind::Trait
@@ -1762,7 +1762,7 @@ impl Vm<'_> {
             }
         }
 
-        // `zend_do_implement_interfaces`: declared interfaces first (parent
+        // `do_implement_interfaces`: declared interfaces first (parent
         // interfaces were copied above), then each one's ancestors in reverse
         for ic in &ifaces {
             if !b.interfaces.iter().any(|y| y.id == ic.id) {
@@ -1776,7 +1776,7 @@ impl Vm<'_> {
                 }
             }
         }
-        // `zend_implement_iterator` / `zend_implement_aggregate`: a class
+        // `implement_iterator` / `implement_aggregate`: a class
         // (or enum) cannot implement both; interfaces may extend both
         if matches!(
             decl.kind,
@@ -2051,7 +2051,7 @@ impl Vm<'_> {
             }
         }
 
-        // enum builtin methods; `zend_register_internal_enum` registers them
+        // enum builtin methods; `register_internal_enum` registers them
         // before the interfaces are implemented, so they come first
         if decl.kind == php_ast::ClassKind::Enum {
             if !crate::builtins::enums::add_enum_methods(
@@ -2073,7 +2073,7 @@ impl Vm<'_> {
             }
         }
 
-        // `zend_verify_abstract_class`. An explicitly abstract class only
+        // `verify_abstract_class`. An explicitly abstract class only
         // checks private abstract methods: the others were requirements on the
         // trait, and a subclass may satisfy them even when they are private
         // (abstract_method_6). Abstract methods the class declared itself
@@ -2089,7 +2089,7 @@ impl Vm<'_> {
                 })
                 .cloned()
                 .collect();
-            // `zend_verify_abstract_class`: only an explicitely abstract
+            // `verify_abstract_class`: only an explicitely abstract
             // class skips the property walk (`!is_explicit_abstract` guards it)
             if !is_explicit_abstract {
                 for pi in b.props.values() {
@@ -2118,7 +2118,7 @@ impl Vm<'_> {
                     list.push_str(", ...");
                 }
                 let plural = if n == 1 { "" } else { "s" };
-                // zend_verify_abstract_class: an anonymous class or enum can
+                // verify_abstract_class: an anonymous class or enum can
                 // never be abstract; the name is printed as a C string, which
                 // cuts the anon suffix at its NUL
                 let can_be_abstract = decl.kind != php_ast::ClassKind::Enum && !name.contains(&0);
@@ -2156,7 +2156,7 @@ impl Vm<'_> {
             );
             return None;
         }
-        // `zend_implement_traversable`: must also implement Iterator or
+        // `implement_traversable`: must also implement Iterator or
         // IteratorAggregate (E_CORE_ERROR reports Unknown on line 0)
         if decl.kind != php_ast::ClassKind::Interface
             && flags & cflags::ABSTRACT == 0
@@ -2186,7 +2186,7 @@ impl Vm<'_> {
             flags |= cflags::IMPLICIT_ABSTRACT;
         }
 
-        // ZEND_ACC_NOT_SERIALIZABLE covers internal declarations, anonymous
+        // ACC_NOT_SERIALIZABLE covers internal declarations, anonymous
         // classes, and descendants of classes with this flag.
         let lc_name = name.to_ascii_lowercase();
         if decl.flags & cflags::ANON != 0
@@ -2212,9 +2212,9 @@ impl Vm<'_> {
         {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
-        // Zend's function_table / constants_table are child-first: inherited
+        // PHP's function_table / constants_table are child-first: inherited
         // entries are appended after the class's own. An internal class
-        // declares its constants after `zend_do_inheritance`, so its inherited
+        // declares its constants after `do_inheritance`, so its inherited
         // entries keep the earlier slot instead.
         b.methods = own_first(b.methods, |f: &FuncRef| f.scope == Some(id));
         if decl.flags & cflags::INTERNAL == 0 {
@@ -2346,7 +2346,7 @@ impl Vm<'_> {
                 decl.line_start,
             );
         }
-        // `zend_verify_enum` after traits/interfaces are bound
+        // `verify_enum` after traits/interfaces are bound
         if decl.kind == php_ast::ClassKind::Enum && !self.verify_enum(&ce, decl) {
             return None;
         }
@@ -2375,7 +2375,7 @@ impl Vm<'_> {
         Some(ce)
     }
 
-    /// `zend_verify_enum`: properties, forbidden magic methods, Serializable.
+    /// `verify_enum`: properties, forbidden magic methods, Serializable.
     fn verify_enum(&mut self, ce: &Rc<ClassEntry>, decl: &ClassDecl) -> bool {
         let cn = ce.name.c_str();
         for (pn, pi) in &ce.props {
@@ -2430,8 +2430,8 @@ impl Vm<'_> {
         true
     }
 
-    /// `zend_inheritance_check_override`: an `#[\Override]` member must
-    /// override or implement something. Zend clears ZEND_ACC_OVERRIDE while
+    /// `inheritance_check_override`: an `#[\Override]` member must
+    /// override or implement something. PHP clears ACC_OVERRIDE while
     /// inheriting; here the same matches are looked up after the fact.
     fn check_override(
         &mut self,
@@ -2635,7 +2635,7 @@ impl Vm<'_> {
                             nf.scope = Some(id);
                             nf.trait_scope = Some(t.id);
                             nf.flags |= acc::TRAIT_CLONE;
-                            // `zend_add_magic_method`: an alias named
+                            // `add_magic_method`: an alias named
                             // `__construct` takes the constructor slot
                             if al.eq_ignore_ascii_case(b"__construct") {
                                 nf.flags |= acc::CTOR;
@@ -2647,7 +2647,7 @@ impl Vm<'_> {
                             if flags & acc::FINAL != 0 {
                                 nf.flags |= acc::FINAL;
                             }
-                            // `zend_traits_check_private_final_inheritance`
+                            // `traits_check_private_final_inheritance`
                             if nf.flags & acc::FINAL != 0
                                 && nf.flags & acc::PPP_MASK == acc::PRIVATE
                                 && f.flags & acc::FINAL == 0
@@ -2717,8 +2717,8 @@ impl Vm<'_> {
                             if flags & acc::FINAL != 0 {
                                 nf.flags |= acc::FINAL;
                             }
-                            // `zend_traits_check_private_final_inheritance`
-                            // `zend_traits_check_private_final_inheritance`: the
+                            // `traits_check_private_final_inheritance`
+                            // `traits_check_private_final_inheritance`: the
                             // copy is private+final but the trait's method was
                             // not already final
                             let _ = before;
@@ -2954,7 +2954,7 @@ impl Vm<'_> {
     }
 
     /// `do_inheritance_check_on_method` (subset). `child_scope`/`parent_scope`
-    /// stand in for Zend's separate scope arguments: a trait's `self` resolves
+    /// stand in for PHP's separate scope arguments: a trait's `self` resolves
     /// to the using class in error messages (`fixup_trait_scope`) but its
     /// declaration keeps the literal `self`/`parent` of the trait.
     /// `ce_id` is the class currently being linked — used to park
@@ -2983,10 +2983,10 @@ impl Vm<'_> {
         {
             return true;
         }
-        // Zend's messages name the parent scope with the child's method name
+        // PHP's messages name the parent scope with the child's method name
         // (original case) and the child's effective scope as the class
         let scope_name = |s: Option<u32>| s.map(|id| class_by_id(id).name.c_str());
-        // `ZEND_FN_SCOPE_NAME` reads the function's own scope, which for a
+        // `FN_SCOPE_NAME` reads the function's own scope, which for a
         // trait method is still the trait here
         let parent_method = match scope_name(parent.scope.or(parent_scope)) {
             Some(s) => format!("{}::{}", s, child.name.c_str()),
@@ -3147,7 +3147,7 @@ impl Vm<'_> {
 
 pub use super::classes_variance::VarianceObligation;
 
-/// Zend appends inherited members after the class's own, so a listing walks
+/// PHP appends inherited members after the class's own, so a listing walks
 /// own entries first (in declaration order) then the inherited ones.
 fn own_first<T>(map: IndexMap<ZStr, T>, own: impl Fn(&T) -> bool) -> IndexMap<ZStr, T> {
     let mut mine = IndexMap::with_capacity_and_hasher(map.len(), Default::default());
@@ -3219,7 +3219,7 @@ fn vis_rank(flags: u32) -> u8 {
 }
 
 /// Rank of a `PPP_SET_MASK` visibility: private(set) 2, protected(set) 1,
-/// public(set) 0 (`zend_visibility_to_set_visibility` order).
+/// public(set) 0 (`visibility_to_set_visibility` order).
 fn set_rank(flags: u32) -> u8 {
     if flags & acc::PRIVATE_SET != 0 {
         2
@@ -3301,7 +3301,7 @@ pub(crate) fn deprecation_suffix(
         return Some((String::new(), String::new()));
     }
     // the arguments go through the real constructor, so a bad one raises its
-    // TypeError exactly as `zend_get_attribute_object` would
+    // TypeError exactly as `get_attribute_object` would
     let o = crate::builtins::reflection::deprecated_object(vm, a, scope)?;
     let read = |name: &[u8]| match o.ce().props.get(name) {
         Some(p) => match o.props.borrow().get(p.slot as usize) {

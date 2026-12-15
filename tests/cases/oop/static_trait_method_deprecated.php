@@ -1,7 +1,7 @@
 <?php
 // Calling a static method on the trait itself is deprecated, and the message
 // names the trait. A throwing error handler aborts the call before any
-// "undefined method" error (zend_object_handlers.c:2070).
+// "undefined method" error (object_handlers.c:2070).
 set_error_handler(function (int $errno, string $errstr) {
     throw new ErrorException($errstr, 0, $errno);
 });

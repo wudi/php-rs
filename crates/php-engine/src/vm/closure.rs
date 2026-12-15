@@ -1,4 +1,4 @@
-//! Closures (`zend_closures.c`) and static/global/lexical variable binding.
+//! Closures (`closures.c`) and static/global/lexical variable binding.
 
 #![forbid(unsafe_code)]
 
@@ -31,7 +31,7 @@ struct StaticVariables {
 
 /// Static variable storage: `op_array.static_variables_ptr`. A real closure
 /// duplicates the function's table; a fake closure shares it with the
-/// function it was made from (zend_create_closure_ex).
+/// function it was made from (create_closure_ex).
 #[derive(Clone)]
 pub struct Statics(Rc<StaticVariables>);
 
@@ -48,7 +48,7 @@ impl Statics {
     pub(crate) fn duplicate(&self) -> Self {
         let source = self.borrow();
         // A static slot can be the only owner of the reference created by
-        // BIND_STATIC. Zend copies its value when duplicating the table.
+        // BIND_STATIC. PHP copies its value when duplicating the table.
         let values = crate::args::ArgumentValues::from_exact_iter(
             source.iter().map(crate::builtins::array::dup_value),
         );
@@ -92,7 +92,7 @@ pub struct ClosureData {
     /// for `__call` trampolines: the method name
     pub magic_name: Option<ZStr>,
     /// `Closure::fromCallable` of a magic method: the wrapper cannot forward
-    /// a named argument (`zend_closure_call_magic` passes no named_params)
+    /// a named argument (`closure_call_magic` passes no named_params)
     pub extra_named: bool,
 }
 
@@ -129,7 +129,7 @@ impl Deref for ClosurePayload {
 }
 
 /// The line a closure was defined on, which a `use ($undefined)` warning
-/// reports (`zend_compile_closure_binding` keeps the closure's line).
+/// reports (`compile_closure_binding` keeps the closure's line).
 pub fn closure_lexical_line(c: &ZObj) -> u32 {
     Vm::closure_data(c, |d| d.func.line_start).unwrap_or(0)
 }
@@ -170,7 +170,7 @@ impl Vm<'_> {
 
     pub fn new_closure(&mut self, data: ClosureData) -> ZObj {
         let ce = self.closure_ce();
-        // `zend_create_closure_ex` copies the function and sets CLOSURE on the
+        // `create_closure_ex` copies the function and sets CLOSURE on the
         // copy, so every Closure object's body carries it. Skip the clone when
         // the caller already prepared the flags on a fresh FuncRef.
         let need_closure = data.func.flags & acc::CLOSURE == 0;
@@ -191,9 +191,9 @@ impl Vm<'_> {
         ZObj::new(ce, Vec::new(), Extra::Closure(ClosurePayload::boxed(data)))
     }
 
-    /// `zend_create_closure_ex`'s static-variable table: a real closure
+    /// `create_closure_ex`'s static-variable table: a real closure
     /// duplicates the function's, a fake closure reuses the function's own.
-    /// `zend_eval_const_expr` folds a literal initializer into the table at
+    /// `eval_const_expr` folds a literal initializer into the table at
     /// compile time, so it is there before the body ever runs.
     fn initial_statics(&mut self, f: &Func, fake: bool) -> Statics {
         let Some(oa) = f.op_array() else {
@@ -244,7 +244,7 @@ impl Vm<'_> {
             nf.scope = target_scope;
             nf.flags |= acc::CLOSURE;
             if scope.is_some() {
-                // zend_create_closure_ex: a scoped closure is public
+                // create_closure_ex: a scoped closure is public
                 nf.flags |= acc::PUBLIC;
             }
             FuncRef::new(nf)
@@ -286,7 +286,7 @@ impl Vm<'_> {
         })
     }
 
-    /// `zend_create_fake_closure`: a closure bound to `scope`/`called`.
+    /// `create_fake_closure`: a closure bound to `scope`/`called`.
     pub fn make_fake_closure(
         &mut self,
         f: FuncRef,
@@ -313,14 +313,14 @@ impl Vm<'_> {
         self.closure_from_call_ex(call, true)
     }
 
-    /// `keep_variadic` is `zend_closure_from_frame` (first-class callables)
-    /// versus `zend_create_closure_from_callable` (`Closure::fromCallable`),
+    /// `keep_variadic` is `closure_from_frame` (first-class callables)
+    /// versus `create_closure_from_callable` (`Closure::fromCallable`),
     /// which copies only the static/deprecated flags and no arginfo.
     pub(crate) fn closure_from_call_ex(&mut self, call: Call, keep_variadic: bool) -> Option<ZObj> {
         if let Some(c) = &call.closure {
             return Some(c.clone());
         }
-        // `zend_closure_from_frame`: a Closure's own `__invoke` trampoline
+        // `closure_from_frame`: a Closure's own `__invoke` trampoline
         // yields the same closure, not one wrapping it
         if let Some(t) = &call.this
             && t.ce().lcname.as_bytes() == b"closure"
@@ -331,8 +331,8 @@ impl Vm<'_> {
         let f = call.func.clone();
         let scope = f.scope.map(crate::class::class_by_id);
         let statics = self.initial_statics(&f, true);
-        // `zend_closure_from_frame` on a `__call`/`__callStatic` trampoline:
-        // the closure wraps an internal `zend_closure_call_magic` function
+        // `closure_from_frame` on a `__call`/`__callStatic` trampoline:
+        // the closure wraps an internal `closure_call_magic` function
         // whose only argument is the variadic `$arguments` array. The
         // `Closure::fromCallable` form copies no variadic flag and cannot
         // accept a named argument (see `extra_named`).
@@ -356,9 +356,9 @@ impl Vm<'_> {
         }))
     }
 
-    /// `zend_closure_call_magic`'s function: an internal, variadic
+    /// `closure_call_magic`'s function: an internal, variadic
     /// `$arguments` wrapper named after the requested method
-    /// (zend_closures.c:876).
+    /// (closures.c:876).
     fn magic_trampoline_func(
         f: &FuncRef,
         name: &ZStr,
@@ -370,12 +370,12 @@ impl Vm<'_> {
         p.variadic = true;
         p.ty = Some(TypeDecl::simple(mask::MIXED | mask::ANY));
         let mut flags = acc::PUBLIC | acc::USER_ARG_INFO
-            // `zend_get_call_trampoline_func` copies these from __call/__callStatic
+            // `get_call_trampoline_func` copies these from __call/__callStatic
             | (f.flags
                 & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD));
         let mut params = Vec::new();
-        // `zend_closure_from_frame` wraps an internal variadic function, so a
-        // named argument reaches the variadic; `zend_create_closure_from_callable`
+        // `closure_from_frame` wraps an internal variadic function, so a
+        // named argument reaches the variadic; `create_closure_from_callable`
         // copies no variadic flag and rejects one
         if keep_variadic {
             flags |= acc::VARIADIC;
@@ -392,7 +392,7 @@ impl Vm<'_> {
             required: 0,
             ret_type: None,
             body: FuncBody::Builtin(crate::builtins::funcs::closure_call_magic),
-            // attributes outlive the trampoline (zend_object_handlers.c:1786)
+            // attributes outlive the trampoline (object_handlers.c:1786)
             attrs: f.attrs.clone(),
             doc: None,
             line_start: 0,
@@ -403,9 +403,9 @@ impl Vm<'_> {
         })
     }
 
-    /// `zend_get_callable_name_ex` for a Closure object: the function's own
+    /// `get_callable_name_ex` for a Closure object: the function's own
     /// name, or `Scope::method` for a closure created from a method
-    /// (ZEND_ACC_FAKE_CLOSURE with a scope, zend_API.c:4135).
+    /// (ACC_FAKE_CLOSURE with a scope, API.c:4135).
     pub fn closure_func_name(o: &ZObj) -> Option<ZStr> {
         let (fake, scope, name) = Self::closure_data(o, |c| {
             (
@@ -630,7 +630,7 @@ impl Vm<'_> {
             return;
         };
         let r = self.var_ref(0, &name);
-        // ZEND_BIND_GLOBAL defines an UNDEF global as NULL (zend_vm_def.h:8725)
+        // BIND_GLOBAL defines an UNDEF global as NULL (vm_def.h:8725)
         if r.get().is_undef() {
             r.set(Zval::Null);
         }

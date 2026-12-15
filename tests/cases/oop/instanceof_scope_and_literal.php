@@ -1,5 +1,5 @@
 <?php
-// Zend's `new stdClass instanceof self` throw happens at run time; a constant
+// PHP's `new stdClass instanceof self` throw happens at run time; a constant
 // instanceof operand is a compile-time false instead of an error.
 var_dump("abc" instanceof stdClass);
 try {

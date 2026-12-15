@@ -1,6 +1,6 @@
 <?php
 // A trait's abstract method is a requirement the method that ends up in the
-// class must satisfy: its signature (`zend_add_trait_method`), and an inherited
+// class must satisfy: its signature (`add_trait_method`), and an inherited
 // method counts as an implementation. `self` in the trait resolves to the using
 // class for the check and for the message.
 trait Types {

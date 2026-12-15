@@ -121,7 +121,7 @@ unsafe fn load_library(
         let symbol = unsafe { libc::dlsym(handle, c"phprs_module_v1".as_ptr()) };
         if symbol.is_null() {
             return Err(LoadError(
-                "missing phprs_module_v1 entry point (Zend extension binaries use a different ABI)"
+                "missing phprs_module_v1 entry point (PHP engine extensions use a different ABI)"
                     .into(),
             ));
         }

@@ -1,4 +1,4 @@
-//! Namespace and `use` aware name resolution, following Zend's rules.
+//! Namespace and `use` aware name resolution, following PHP's rules.
 //!
 //! References are stored as written (plus the namespace context they appear
 //! in) and resolved against the index at query time, so indexing order does

@@ -4,7 +4,7 @@
 
 ## 1. Architecture
 
-- **Zero-Lock Per-Worker Ownership**: Each PHP worker thread in `php-rs serve` (and each background task worker in `TaskWorkerPool`) owns its thread-local `ThreadPdoPool` (`crates/php-engine/src/builtins/pdo.rs`), preserving Zend's single-threaded driver ownership for SQLite, MySQL, PostgreSQL, and DBLib with zero cross-thread lock contention.
+- **Zero-Lock Per-Worker Ownership**: Each PHP worker thread in `php-rs serve` (and each background task worker in `TaskWorkerPool`) owns its thread-local `ThreadPdoPool` (`crates/php-engine/src/builtins/pdo.rs`), preserving PHP's single-threaded driver ownership for SQLite, MySQL, PostgreSQL, and DBLib with zero cross-thread lock contention.
 - **Process-Wide Atomic Telemetry & Policy** ([`crates/php-engine/src/pdo_pool.rs`](../crates/php-engine/src/pdo_pool.rs)):
   - Process-wide atomics track `open_connections`, `hits`, `misses`, `liveness_failures`, `idle_evictions`, `lru_evictions`, `txn_rollbacks`, `clears`, and `clear_generation`.
   - When a worker thread exits cleanly (e.g., on `SIGTERM`), `ThreadPdoPool::drop` closes all cached native handles and decrements `open_connections` so gauges never drift.

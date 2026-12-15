@@ -449,7 +449,7 @@ pub fn prop_dim_write(
 
     let it = with(o, |d| d.iter_type.get()).unwrap_or(IterType::None);
     // A numeric dimension always addresses the element list, whatever the
-    // access mode the call site passed (Zend's `long_dim` label).
+    // access mode the call site passed (PHP's `long_dim` label).
     if member_long.is_some() && it != IterType::AttrList {
         access_mode = AccessMode::Elements;
     }
@@ -752,7 +752,7 @@ unsafe extern "C" {
 
 fn change_node_zval(node: *mut ffi::xmlNode, value: &[u8]) {
     // `xmlNodeSetContent` re-parses entities, so the value needs the same
-    // escaping Zend applies through `xmlEncodeEntitiesReentrant`.
+    // escaping PHP applies through `xmlEncodeEntitiesReentrant`.
     let c = cstr(value);
     let buffer =
         unsafe { xmlEncodeEntitiesReentrant(ffi::php_dom_shim_node_doc(node), c.as_ptr()) };
@@ -1029,7 +1029,7 @@ fn properties_add(arr: &mut crate::array::ZArray, key: &[u8], value: Zval) {
 /// before calling, so only those two report "not properly initialized".
 pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::ZArray> {
     // `sxe->properties`: the reference keeps one table per object and
-    // `zend_hash_clean`s it at the start of every non-debug build, so the
+    // `hash_clean`s it at the start of every non-debug build, so the
     // views it held are released then, not when the object dies. Allocate it
     // on the first call and reuse it after that. `__debugInfo` gets its own.
     let cached = !is_debug && with(o, |d| d.properties.borrow().is_some()).unwrap_or(false);
@@ -1069,7 +1069,7 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
                         crate::array::Key::from_bytes(&name),
                         Zval::Str(ZStr::from_slice(&s)),
                     );
-                    // `ZEND_HAS_OOM()`: the allocator tripped the limit, and
+                    // `HAS_OOM()`: the allocator tripped the limit, and
                     // the walk below would keep building the table to the end
                     if crate::mem::overflow_pending() {
                         return Some(crate::array::ZArray::new());
@@ -1163,7 +1163,7 @@ pub fn prop_hash(vm: &mut Vm, o: &ZObj, is_debug: bool) -> Option<crate::array::
         }
         node = next_in_hash(o, node, use_iter);
         if crate::mem::overflow_pending() {
-            // `ZEND_HAS_OOM()`: return an empty table rather than the partial
+            // `HAS_OOM()`: return an empty table rather than the partial
             // one, the reference's `oom:` label cleans `rv` first
             return Some(crate::array::ZArray::new());
         }
@@ -1368,7 +1368,7 @@ pub(crate) fn property_location(
         return Some(Loc::Err);
     }
     match mode {
-        // `ZEND_FETCH_OBJ_UNSET` on an intermediate segment: only the final
+        // `FETCH_OBJ_UNSET` on an intermediate segment: only the final
         // unset goes through `sxe_property_delete`, so read without creating.
         FetchMode::Unset => {
             let v = prop_dim_read(

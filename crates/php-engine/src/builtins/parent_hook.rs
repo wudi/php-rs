@@ -1,4 +1,4 @@
-//! `zend_get_property_hook_trampoline`: the internal function behind
+//! `get_property_hook_trampoline`: the internal function behind
 //! `parent::$prop::get()/set()` when the parent property has no hook.
 
 use crate::args::Arguments as CallArgs;
@@ -53,12 +53,12 @@ fn prop_name(vm: &Vm) -> Option<ZStr> {
     (start <= end).then(|| ZStr::from_slice(&name[start..end]))
 }
 
-/// `zend_parent_hook_get_trampoline`: `read_property` with no `__get`.
+/// `parent_hook_get_trampoline`: `read_property` with no `__get`.
 fn parent_hook_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(o), Some(prop)) = (vm.this(), prop_name(vm)) else {
         return Zval::Null;
     };
-    // `zend_wrong_parameters_none_error()`: the trampoline takes no argument
+    // `wrong_parameters_none_error()`: the trampoline takes no argument
     if !args.is_empty() {
         vm.throw_error("ArgumentCountError", arity_error(vm, "get", 0, args.len()));
         return Zval::Null;
@@ -67,7 +67,7 @@ fn parent_hook_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     vm.read_backing_property(&o, &prop)
 }
 
-/// `zend_parent_hook_set_trampoline`: `write_property` with no `__set`.
+/// `parent_hook_set_trampoline`: `write_property` with no `__set`.
 fn parent_hook_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(o), Some(prop)) = (vm.this(), prop_name(vm)) else {
         return Zval::Null;

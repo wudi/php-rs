@@ -61,7 +61,7 @@ pub fn class_alias(lcname: &[u8]) -> Option<&'static str> {
 }
 
 /// Extension name a builtin class/function belongs to (`Core`, `standard`,
-/// `Reflection`, ...), as `zend_module_entry.name` reports it.
+/// `Reflection`, ...), as `module_entry.name` reports it.
 pub fn module_name(lcname: &[u8]) -> Option<&'static str> {
     let k = std::str::from_utf8(lcname).ok()?;
     let i = MODULES.binary_search_by(|(n, _)| (*n).cmp(k)).ok()?;
@@ -117,7 +117,7 @@ pub fn is_virtual_prop(lcname: &[u8], prop: &[u8]) -> bool {
     })
 }
 
-/// Zend arginfo represents `iterable` as `Traversable|array`. Normalize an
+/// PHP arginfo represents `iterable` as `Traversable|array`. Normalize an
 /// internal declaration to that same type.
 pub(crate) fn expand_internal_type(t: &mut crate::types::TypeDecl) {
     use crate::types::{TypeClass, mask};

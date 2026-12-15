@@ -72,7 +72,7 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], value: &[u8], startup: bool) -> boo
             vm.ext.intl_mut().default_locale = Some(String::from_utf8_lossy(value).into_owned());
         }
         b"intl.error_level" => {
-            // zend_ini_parse_quantity_warn, then the deprecation the handler
+            // ini_parse_quantity_warn, then the deprecation the handler
             // raises for a non-zero result
             let v = crate::builtins::errfuncs::parse_quantity(value).0;
             if v != 0 {

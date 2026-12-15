@@ -1,8 +1,8 @@
 <?php
 // spl_fixedarray_object_get_properties_for drops the elements only for
-// ZEND_PROP_PURPOSE_GET_OBJECT_VARS; spl_array_get_properties_for hands back
+// PROP_PURPOSE_GET_OBJECT_VARS; spl_array_get_properties_for hands back
 // the backing store only for ARRAY_CAST/VAR_EXPORT/JSON. Everything else falls
-// through to zend_std_get_properties_for.
+// through to std_get_properties_for.
 $ao = new ArrayObject(['x' => 1]);
 $ao->foo = 2;
 var_dump(get_object_vars($ao));

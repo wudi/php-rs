@@ -1,8 +1,8 @@
 <?php
-// zend_implement_iterator keeps RecursiveIteratorIterator's C-level iterator
+// implement_iterator keeps RecursiveIteratorIterator's C-level iterator
 // while the subclass declares none of the Iterator methods, and foreach calls
 // that iterator without a call frame. Declaring one switches the class to
-// zend_user_it_get_iterator, which calls every method through the table, so
+// user_it_get_iterator, which calls every method through the table, so
 // the inherited internal ones show up as an [internal function] frame.
 class NoOverrides extends RecursiveIteratorIterator
 {

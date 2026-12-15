@@ -60,3 +60,29 @@ fn info_and_ffi_present_php_rs_without_changing_php_version_apis() {
         format!("{PHP_VERSION}\n4.5.14-dev\nphp-rs {version}\n")
     );
 }
+
+#[test]
+fn opcache_uses_one_product_name_across_module_and_function_lookups() {
+    let modules = stdout(CLI, &["-n", "-m"]);
+    assert_eq!(modules.lines().filter(|line| *line == "Opcache").count(), 2);
+    let info = stdout(CLI, &["-n", "--ri", "opcache"]);
+    assert!(info.lines().any(|line| line == "Opcache"), "{info}");
+    assert!(info.contains("opcache.enable =>"), "{info}");
+    let output = stdout(
+        CLI,
+        &[
+            "-n",
+            "-r",
+            r#"
+            echo (new ReflectionExtension("OPCACHE"))->getName(), "\n";
+            echo (new ReflectionFunction("opcache_reset"))->getExtensionName(), "\n";
+            echo opcache_get_configuration()["version"]["opcache_product_name"], "\n";
+            var_dump(extension_loaded("Opcache"), isset(ini_get_all("opcache")["opcache.enable"]));
+            "#,
+        ],
+    );
+    assert_eq!(
+        output,
+        "Opcache\nOpcache\nOpcache\nbool(true)\nbool(true)\n"
+    );
+}

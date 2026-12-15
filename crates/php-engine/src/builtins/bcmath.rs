@@ -152,7 +152,7 @@ fn num2str(n: &Bc, scale: usize) -> Vec<u8> {
 fn zstr(vm: &mut Vm, n: &Bc, scale: usize) -> Zval {
     let sign = n.neg && !n.is_zero_for_scale(n.scale.min(scale));
     let len = n.n_len() + usize::from(sign) + usize::from(scale > 0) + scale;
-    // Zend allocates the full result (24-byte string header and trailing NUL)
+    // PHP allocates the full result (24-byte string header and trailing NUL)
     // before writing its digits. Check that request before growing a buffer.
     if crate::mem::demand_infallible((len + 25).next_multiple_of(8)) {
         vm.memory_overflow();
@@ -1141,7 +1141,7 @@ pub fn number_isset_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -
         return None;
     }
     match name.as_bytes() {
-        // virtual props: read the hook value, then zend_is_true / != null
+        // virtual props: read the hook value, then is_true / != null
         b"value" => {
             let s = value_str(_vm, o);
             Some(if empty {
@@ -1448,7 +1448,7 @@ pub fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     let oa = parse_operand(vm, a, None, true);
     let ob = parse_operand(vm, b, None, false);
     let (Some((n1, _)), Some((n2, _))) = (oa, ob) else {
-        return Some(1); // ZEND_UNCOMPARABLE
+        return Some(1); // UNCOMPARABLE
     };
     Some(n1.cmp(&n2, n1.scale.max(n2.scale)))
 }
@@ -1456,7 +1456,7 @@ pub fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
 // ---- Number methods -----------------------------------------------------------------------
 
 /// `BCMATH_PARAM_NUMBER_OR_STR_OR_LONG`: the argument must be Number|string|int
-/// (weak coercion for floats/bools); errors with Zend's message otherwise.
+/// (weak coercion for floats/bools); errors with PHP's message otherwise.
 fn method_operand(
     vm: &mut Vm,
     args: &CallArgs,
@@ -1896,7 +1896,7 @@ fn number_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn number_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fail = |vm: &mut Vm| -> Zval {
-        // zend_throw_exception_ex(NULL, ...): the base Exception class
+        // throw_exception_ex(NULL, ...): the base Exception class
         vm.throw_error(
             "Exception",
             "Invalid serialization data for BcMath\\Number object",

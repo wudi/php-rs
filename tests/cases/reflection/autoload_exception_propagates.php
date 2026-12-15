@@ -1,5 +1,5 @@
 <?php
-// `zend_lookup_class` keeps the exception an autoloader threw, so the
+// `lookup_class` keeps the exception an autoloader threw, so the
 // Reflection* constructors must not replace it with "Class ... does not exist"
 // (reflection_class_object_ctor's RETURN_THROWS, php_reflection.c:4201).
 $dir = sys_get_temp_dir() . '/php-rs-autoload-' . getmypid();

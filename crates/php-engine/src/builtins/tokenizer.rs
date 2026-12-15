@@ -4,9 +4,9 @@
 //! to exactly one token (whitespace and comments included), and each token
 //! carries its start line and byte span.
 //!
-//! `TOKEN_PARSE` is the one mode the plain scanner cannot serve. Zend feeds the
+//! `TOKEN_PARSE` is the one mode the plain scanner cannot serve. PHP feeds the
 //! source through the real parser and lets it retag tokens through
-//! `zend_lex_tstring` (`ON_FEEDBACK`), which is why `X::class` yields a
+//! `lex_tstring` (`ON_FEEDBACK`), which is why `X::class` yields a
 //! `T_STRING` "class" while `class X` keeps `T_CLASS`.
 //! `php_parser::feedback()` replays those retags onto the scanner's stream.
 //!
@@ -32,7 +32,7 @@ const TOKEN_PARSE: i64 = 1;
 
 // ---- token ids -------------------------------------------------------------
 
-/// `token_id` for a scanner kind: the `T_*` value `zend_language_parser.y`
+/// `token_id` for a scanner kind: the `T_*` value the PHP grammar
 /// gives it, or the byte itself for one-character tokens (`token_get_all()`
 /// returns those as plain strings).
 fn kind_id(kind: TokenKind) -> i64 {
@@ -60,8 +60,8 @@ fn short_tags(vm: &Vm) -> bool {
 
 // ---- TOKEN_PARSE -----------------------------------------------------------
 
-/// The scanner errors Zend's `TOKEN_PARSE` path raises as `ParseError`s, plus
-/// the casts it only warns about. Zend raises them while scanning, so they are
+/// The scanner errors PHP's `TOKEN_PARSE` path raises as `ParseError`s, plus
+/// the casts it only warns about. PHP raises them while scanning, so they are
 /// ordered by byte offset against the parser's own failure.
 struct ScanIssues {
     /// fatal: the string literal escapes are invalid, or `(real)` was removed
@@ -70,7 +70,7 @@ struct ScanIssues {
     deprecated: Vec<(usize, u32, String)>,
 }
 
-/// The non-canonical casts of `zend_language_scanner.l` (the canonical
+/// The non-canonical casts of the PHP scanner (the canonical
 /// spellings are `(int)`, `(float)`, `(string)`, `(bool)`). `(real)` is not
 /// here: the lexer already reports it as a scanner error.
 fn cast_issue(src: &[u8], t: &Token) -> Option<String> {
@@ -96,7 +96,7 @@ fn cast_issue(src: &[u8], t: &Token) -> Option<String> {
     ))
 }
 
-/// Zend's scanner order: a cast's warning is raised when the cast token is
+/// PHP's scanner order: a cast's warning is raised when the cast token is
 /// scanned, and a string's escape errors when the literal is decoded (which
 /// the lexer does while scanning it). `php_lexer` collects the latter
 /// separately, so both lists are merged by offset.
@@ -138,7 +138,7 @@ fn throw_parse_error(vm: &mut Vm, msg: &str, line: u32) {
 // ---- the two tokenizers ----------------------------------------------------
 
 /// `tokenize_common()` with `flags & TOKEN_PARSE == 0`: the plain scanner's
-/// tokens. This path never throws (`zend_clear_exception()`).
+/// tokens. This path never throws (`clear_exception()`).
 fn tokenize_plain(vm: &Vm, src: &[u8]) -> Vec<Token> {
     php_lexer::tokenize_with(src, short_tags(vm))
 }
@@ -147,7 +147,7 @@ fn tokenize_plain(vm: &Vm, src: &[u8]) -> Vec<Token> {
 /// fatals win if they come first, then the deprecations are reported and the
 /// parser's error is thrown. `None` means the caller gets no value (thrown).
 fn tokenize_parse(vm: &mut Vm, src: &[u8]) -> Option<Vec<Token>> {
-    // TOKEN_PARSE allocates Zend's parser stack and AST arena on the request heap.
+    // TOKEN_PARSE allocates PHP's parser stack and AST arena on the request heap.
     if crate::mem::demand(src.len().saturating_add(4096)) {
         return None;
     }
@@ -155,7 +155,7 @@ fn tokenize_parse(vm: &mut Vm, src: &[u8]) -> Option<Vec<Token>> {
     let issues = scan_issues(src, &tokens, &lex_errors);
     let parsed = php_parser::feedback(src, short_tags(vm));
     // the parser stops at the first token it cannot shift; a scanner fatal at
-    // or before that token is the error Zend reports
+    // or before that token is the error PHP reports
     let parse_at = match &parsed {
         Err(e) => Some((e.offset, e.line, e.message.clone(), e.scanner)),
         Ok(_) => None,
@@ -221,7 +221,7 @@ fn add_token(vm: &mut Vm, out: &mut ZArray, src: &[u8], t: &Token, class: Option
         };
         return;
     };
-    // `zend_objects_new(token_class)`: every default property (a subclass may
+    // `objects_new(token_class)`: every default property (a subclass may
     // add more) is initialized, then the four token slots are filled with
     // `ZVAL_LONG`/`ZVAL_STR` (no type check and no readonly guard, exactly
     // like `add_token()`)
@@ -278,7 +278,7 @@ fn token_id(vm: &mut Vm) -> Option<i64> {
     let v = token_slot(vm, &o, 0, "id", &class)?;
     match v {
         Zval::Long(l) => Some(l),
-        // `ZEND_ASSERT(Z_TYPE_P(id) == IS_LONG)` in the reference
+        // `ASSERT(Z_TYPE_P(id) == IS_LONG)` in the reference
         _ => Some(0),
     }
 }
@@ -299,7 +299,7 @@ fn tokenize_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Long(l) => l,
         _ => 0,
     };
-    // `zend_get_called_scope(execute_data)`: `MyPhpToken::tokenize()` builds
+    // `get_called_scope(execute_data)`: `MyPhpToken::tokenize()` builds
     // MyPhpToken objects
     let class = vm
         .frames
@@ -361,7 +361,7 @@ fn write_slot(o: &ZObj, i: usize, v: Zval) {
     }
 }
 
-/// `ZEND_ASSERT(Z_TYPE_P(id) == IS_LONG)`: `php_token_get_id` returns the
+/// `ASSERT(Z_TYPE_P(id) == IS_LONG)`: `php_token_get_id` returns the
 /// declared slot, which ZPP keeps an int.
 fn is_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let kind = arg(args, 0);
@@ -468,7 +468,7 @@ fn to_string_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `zend_zval_value_name()`: what `Z_PARAM_ZVAL` errors call the value. An
+/// `zval_value_name()`: what `Z_PARAM_ZVAL` errors call the value. An
 /// object is named by its class (`stdClass`), as in every ZPP message.
 fn type_name(v: &Zval) -> String {
     match v {

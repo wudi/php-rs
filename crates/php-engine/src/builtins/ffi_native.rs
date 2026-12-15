@@ -505,7 +505,7 @@ fn invoke(
     let mut result = Value { opaque: 0 };
     // SAFETY: backing arguments remain live and aligned. libffi implements the
     // ABI described by the caller's C declaration. The guard lets a callee
-    // reenter for zend_write or a PHP closure.
+    // reenter for write or a PHP closure.
     let status = {
         let _guard = FfiGuard::enter(vm);
         unsafe {

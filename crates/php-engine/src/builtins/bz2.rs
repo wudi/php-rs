@@ -279,7 +279,7 @@ fn bz_stream(vm: &mut Vm, handle: BzHandle, mode: &[u8], fname: &str) -> Stream 
 // ------------------------------------------------------------------ bzopen()
 
 fn bzopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // zend_parse_parameters "zs": the mode is checked before the file argument
+    // parse_parameters "zs": the mode is checked before the file argument
     let mode = if has_arg(args, 1) {
         vm.zval_to_bytes_silent(&arg(args, 1))
     } else {
@@ -495,7 +495,7 @@ fn bzcompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     // the destination is sized for the worst case the libbz2 docs promise
     let chunk_len = source.len() + source.len() / 100 + 600;
-    // MIN(ZSTR_MAX_LEN, UINT_MAX) (zend_string.h:108)
+    // MIN(ZSTR_MAX_LEN, UINT_MAX) (string.h:108)
     let min = u32::MAX as u64;
     if (chunk_len as u64) < source.len() as u64 || chunk_len as u64 > min {
         vm.arg_value_error(

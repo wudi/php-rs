@@ -1,6 +1,6 @@
 <?php
 // `list($a, $b) = $scalar` warns "Cannot use <type> as array" once per element
-// (Zend's is_list branch of zend_fetch_dimension_address_read); a string
+// (PHP's is_list branch of fetch_dimension_address_read); a string
 // container warns too, unlike `$s[0]`.
 foreach ([20, 1.5, "str", true, false, null] as $v) {
     list($a, $b) = $v;

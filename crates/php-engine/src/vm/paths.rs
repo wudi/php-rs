@@ -23,16 +23,16 @@ use crate::zval::{ZRef, ZStr, Zval};
 pub enum FetchMode {
     W,
     Rw,
-    /// `FETCH_DIM_RW` with `ZEND_FETCH_DIM_INCDEC`: a string container is
+    /// `FETCH_DIM_RW` with `FETCH_DIM_INCDEC`: a string container is
     /// "Cannot increment/decrement string offsets", not an array error.
     IncDec,
-    /// `BP_VAR_R` read made on behalf of a compound write (Zend's overloaded
+    /// `BP_VAR_R` read made on behalf of a compound write (PHP's overloaded
     /// incdec/assign-op helpers): unknown keys and magic properties are read
     /// silently, there is no "Indirect modification" notice.
     RwQuiet,
     Unset,
-    /// `FETCH_OBJ_W (ref)` / `ZEND_FETCH_REF`: the slot itself becomes a
-    /// reference (`zend_handle_fetch_obj_flags`).
+    /// `FETCH_OBJ_W (ref)` / `FETCH_REF`: the slot itself becomes a
+    /// reference (`handle_fetch_obj_flags`).
     Ref,
     /// the target of an `ASSIGN_REF`: the property is fetched with
     /// `get_property_ptr_ptr(BP_VAR_W)`, which unlike a read leaves an
@@ -56,7 +56,7 @@ pub(crate) enum Keep {
     Array(ArrayHandle),
     /// the slot just resolved belongs to this declared property: a following
     /// `[]` write must check whether the type allows an array
-    /// (`zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE)
+    /// (`handle_fetch_obj_flags`' FETCH_DIM_WRITE)
     Prop(PropInfoRef),
 }
 
@@ -165,7 +165,7 @@ pub(crate) fn follow_declared(object: &ZObj, index: usize, keep: &mut Vec<Keep>)
 }
 
 /// The caller has already performed lookup/insertion. Capture only the
-/// logical Zend buffer/offset; no key or PHP value owner is cloned.
+/// logical PHP buffer/offset; no key or PHP value owner is cloned.
 pub(crate) fn dynamic_location(object: &ZObj, position: usize, keep: &mut [Keep]) -> Slot {
     let bucket = object
         .dyn_props
@@ -296,7 +296,7 @@ impl Vm<'_> {
     }
 
     /// `container_is_object` is set when this path is the object of
-    /// ASSIGN_OBJ / UNSET_OBJ, so its last dim is `ZEND_FETCH_DIM_OBJ`.
+    /// ASSIGN_OBJ / UNSET_OBJ, so its last dim is `FETCH_DIM_OBJ`.
     fn resolve_path_in(&mut self, fi: usize, mode: FetchMode, container_is_object: bool) -> WLoc {
         let path = self.frames[fi].take_path();
         let mut keep: Vec<Keep> = Vec::new();
@@ -392,10 +392,10 @@ impl Vm<'_> {
         let mut segs = path.segs.into_iter();
         while let Some(seg) = segs.next() {
             let last = segs.as_slice().is_empty();
-            // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
+            // `FETCH_DIM_OBJ`: a dim whose result is fetched as a property
             let as_object = matches!(segs.as_slice().first(), Some(Seg::Obj(_)))
                 || (last && container_is_object);
-            // Zend frees an IS_VAR temporary as soon as the next fetch consumed
+            // PHP frees an IS_VAR temporary as soon as the next fetch consumed
             // it (FREE_OP1), not at the end of the whole chain. The difference
             // is visible in SimpleXML's object handles: a view kept alive until
             // the end of the path gives back its store slot in the opposite
@@ -426,7 +426,7 @@ impl Vm<'_> {
         WLoc { loc, keep }
     }
 
-    /// `zend_wrong_string_offset_error`: `ZEND_FETCH_DIM_OBJ` vs `ZEND_FETCH_DIM_DIM`.
+    /// `wrong_string_offset_error`: `FETCH_DIM_OBJ` vs `FETCH_DIM_DIM`.
     fn string_offset_container_error(&mut self, as_object: bool) {
         self.plain_error(if as_object {
             "Cannot use string offset as an object"
@@ -435,7 +435,7 @@ impl Vm<'_> {
         });
     }
 
-    /// `zend_check_string_offset` for `BP_VAR_UNSET`. `true` means the key is a
+    /// `check_string_offset` for `BP_VAR_UNSET`. `true` means the key is a
     /// legal offset, so the caller still throws the nested-fetch error. An
     /// illegal key has already thrown "Cannot unset string offsets".
     fn unset_string_key_continues(&mut self, k: Option<&Zval>) -> bool {
@@ -613,13 +613,13 @@ impl Vm<'_> {
                 }
             }
             Kind::String => {
-                // `zend_check_string_offset`: a numeric prefix warns about the
+                // `check_string_offset`: a numeric prefix warns about the
                 // trailing data and then fails as a write target; an unset
                 // says "Cannot unset string offsets"; anything else is the
                 // "[] operator not supported" error for a read-write fetch and
                 // "Cannot use string offset as an array" otherwise
                 if mode == FetchMode::Unset {
-                    // `zend_check_string_offset` then `zend_wrong_string_offset`.
+                    // `check_string_offset` then `wrong_string_offset`.
                     // An illegal key throws "Cannot unset string offsets" and
                     // that exception suppresses the follow-up. A numeric key is
                     // a nested fetch, so the error is about using the offset
@@ -629,7 +629,7 @@ impl Vm<'_> {
                     }
                     return Loc::Err;
                 }
-                // `zend_fetch_dimension_address` on a string appends nothing,
+                // `fetch_dimension_address` on a string appends nothing,
                 // and any other offset is not an array. The offset conversion
                 // runs first: its warning or TypeError precedes the error.
                 if let Some(k) = &k {
@@ -638,12 +638,12 @@ impl Vm<'_> {
                 if k.is_none() {
                     self.plain_error("[] operator not supported for strings");
                 } else if self.exception.is_none() {
-                    // zend_wrong_string_offset_error returns early on a
-                    // pending exception (Zend/zend_execute.c:1760).
+                    // wrong_string_offset_error returns early on a
+                    // pending exception (execute.c:1760).
                     if mode == FetchMode::IncDec {
                         self.plain_error("Cannot increment/decrement string offsets");
                     } else if matches!(mode, FetchMode::Ref | FetchMode::RefAssign) {
-                        // ZEND_FETCH_DIM_REF / ZEND_FETCH_LIST_W
+                        // FETCH_DIM_REF / FETCH_LIST_W
                         self.plain_error("Cannot create references to/from string offsets");
                     } else {
                         self.string_offset_container_error(as_object);
@@ -702,7 +702,7 @@ impl Vm<'_> {
         };
         match v {
             Zval::Obj(o) => {
-                // `zend_fetch_dimension_address` on a hooked property: a
+                // `fetch_dimension_address` on a hooked property: a
                 // read-only fetch only produces a temporary that has no
                 // lasting effect, everything else goes to read_property.
                 // The keep clone waits until after the fetch: a deprecation
@@ -1006,8 +1006,8 @@ impl Vm<'_> {
             ))),
             o => match self.rd_raw(fi, o) {
                 Zval::Ref(r) => Some(Zval::Ref(r)),
-                // ZEND_ASSIGN_REF's ZEND_RETURNS_FUNCTION case: the notice
-                // comes from zend_wrong_assign_to_variable_reference, which
+                // ASSIGN_REF's RETURNS_FUNCTION case: the notice
+                // comes from wrong_assign_to_variable_reference, which
                 // runs only once the LHS resolved, so an LHS error wins
                 v if op.ext & 1 != 0 => {
                     by_value = true;
@@ -1047,7 +1047,7 @@ impl Vm<'_> {
                             self.assign_to_slot(p, src.clone());
                         }
                         Loc::Err => return,
-                        // the fetch was not a real slot (`zend_execute.c:3678`)
+                        // the fetch was not a real slot (`execute.c:3678`)
                         _ => {
                             self.plain_error("Cannot assign by reference to overloaded object");
                             return;
@@ -1113,7 +1113,7 @@ impl Vm<'_> {
                         if self.exception.is_some() {
                             return;
                         }
-                        // ZEND_ASSIGN_REF: the fetch left a NULL (not an
+                        // ASSIGN_REF: the fetch left a NULL (not an
                         // indirect) in a VAR operand
                         if matches!(w.loc, Loc::Err) {
                             self.plain_error(
@@ -1191,7 +1191,7 @@ impl Vm<'_> {
                         }
                         let owner = CellOwner::new(cell);
                         let p = Slot::cell(&owner);
-                        // `zend_fetch_reference`: the ref keeps the typed
+                        // `fetch_reference`: the ref keeps the typed
                         // property as a source so writes are checked
                         self.ref_prop = Some(info);
                         WLoc {
@@ -1208,7 +1208,7 @@ impl Vm<'_> {
             Some(seg) => {
                 self.frames[fi].cold_mut().path = path;
                 // the popped segment is the write; a property means the
-                // prefix was fetched as an object (`ZEND_FETCH_DIM_OBJ`)
+                // prefix was fetched as an object (`FETCH_DIM_OBJ`)
                 let as_obj = matches!(seg, Seg::Obj(_));
                 let mut w = self.resolve_path_in(fi, FetchMode::W, as_obj);
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
@@ -1216,7 +1216,7 @@ impl Vm<'_> {
                     Seg::Dim(k) => {
                         let l = self.step_dim_noref(loc, k, &mut w.keep);
                         // an ArrayAccess offsetGet leaves a plain temporary,
-                        // and ZEND_ASSIGN_REF's VAR operand is not an indirect
+                        // and ASSIGN_REF's VAR operand is not an indirect
                         if mode == FetchMode::RefAssign
                             && matches!(l, Loc::Temp(_))
                             && self.exception.is_none()
@@ -1313,7 +1313,7 @@ impl Vm<'_> {
                 if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
                     return Loc::Ptr(p.into());
                 }
-                // zend_fetch_dimension_address: read_dimension sees the NULL
+                // fetch_dimension_address: read_dimension sees the NULL
                 // offset of `&$a[]`, and a non-reference result only warns
                 match self.array_access_get_w(&o, k.as_ref(), FetchMode::Ref) {
                     Zval::Undef => Loc::Err,
@@ -1322,7 +1322,7 @@ impl Vm<'_> {
                 }
             }
             Kind::String => {
-                // `zend_fetch_dimension_address`: the offset is checked before
+                // `fetch_dimension_address`: the offset is checked before
                 // the reference error, so an illegal offset warns first
                 if let Some(k) = &k {
                     let _ = self.string_offset(k, false, true);
@@ -1378,7 +1378,7 @@ impl Vm<'_> {
                 if mode == FetchMode::RefAssign || mode == FetchMode::Ref {
                     self.ref_prop.clone_from(&info);
                 }
-                // ZEND_FETCH_REF binds the property to the reference
+                // FETCH_REF binds the property to the reference
                 if mode == FetchMode::Ref
                     && let (Loc::Ptr(p), Some(info)) = (&loc, info)
                 {
@@ -1422,7 +1422,7 @@ impl Vm<'_> {
                     && p.read(self, Zval::is_undef)
                     && !t.allows_null()
                 {
-                    // `ZEND_FETCH_REF` refuses an uninitialized non-nullable
+                    // `FETCH_REF` refuses an uninitialized non-nullable
                     // typed static
                     self.plain_error(format!(
                         "Cannot access uninitialized non-nullable property {}::${} by reference",
@@ -1447,7 +1447,7 @@ impl Vm<'_> {
             }
             // a `&get` hook or a `&__get()` already produced the reference:
             // use it as-is, but a typed property it answers for still checks
-            // the value (`zend_verify_prop_assignable_by_ref_ex`, MAGIC_GET)
+            // the value (`verify_prop_assignable_by_ref_ex`, MAGIC_GET)
             Loc::Temp(Zval::Ref(r)) => {
                 if let Some(info) = info
                     && let Some(t) = &info.ty
@@ -1503,13 +1503,13 @@ impl Vm<'_> {
                             }
                         }
                     }
-                    // no type source is added: `zend_std_read_property` only
+                    // no type source is added: `std_read_property` only
                     // verifies (and coerces) the MAGIC_GET value
                 }
                 Some(r)
             }
             Loc::Temp(v) => {
-                // `zend_verify_prop_assignable_by_ref_ex` (MAGIC_GET): a
+                // `verify_prop_assignable_by_ref_ex` (MAGIC_GET): a
                 // `__get()`-supplied value bound to an unset typed property is
                 // coerced to that property's type
                 if let Some(info) = info
@@ -1531,7 +1531,7 @@ impl Vm<'_> {
 
     /// `ASSIGN_REF` to a typed property: verify the value against the
     /// property type (coercing weakly) before the reference is bound
-    /// (`zend_assign_to_typed_property_reference`).
+    /// (`assign_to_typed_property_reference`).
     fn check_typed_ref_target(
         &mut self,
         fi: usize,
@@ -1541,7 +1541,7 @@ impl Vm<'_> {
         let Some(t) = &info.ty else { return true };
         let v = r.get().deref();
         let strict = self.frame_strict(fi);
-        // `zend_verify_prop_assignable_by_ref_ex`: a reference already held by
+        // `verify_prop_assignable_by_ref_ex`: a reference already held by
         // typed properties is checked, not coerced, against this one
         let held = r.0.sources.borrow().first().cloned();
         if let Some(held) = held {
@@ -1584,7 +1584,7 @@ impl Vm<'_> {
     }
 
     /// A `[]` write would promote `p` to an array: refuse when a typed
-    /// property constrains it (`zend_verify_ref_array_assignable` /
+    /// property constrains it (`verify_ref_array_assignable` /
     /// `check_type_array_assignable`). Raises the TypeError and returns true.
     fn promotion_forbidden(&mut self, keep: &[Keep], p: &Slot) -> bool {
         let mut prop: Option<PropInfoRef> = None;
@@ -1682,7 +1682,7 @@ impl Vm<'_> {
             self.assign_to_array_slot(array, position, Zval::Long(value));
             return;
         }
-        // ZEND_ASSIGN_DIM reads the container (op1) first and the offset
+        // ASSIGN_DIM reads the container (op1) first and the offset
         // (op2) second, which is the order the undefined-variable warnings use
         let w = self.container(
             fi,
@@ -1854,7 +1854,7 @@ impl Vm<'_> {
             drop(p.replace(self, Zval::new_arr()));
         }
         // A string container is captured before the offset is read.
-        // `zend_assign_to_string_offset` addrefs the string, then the
+        // `assign_to_string_offset` addrefs the string, then the
         // undefined-offset warning may replace the variable; a refcount of
         // one afterwards means that owner dropped it and the write is
         // abandoned. An interned string stays shared, so also notice when
@@ -1869,7 +1869,7 @@ impl Vm<'_> {
             o => Some(self.rd(fi, o)),
         };
         // OP_DATA keeps its reference until the array has been separated:
-        // Zend dereferences it after SEPARATE_ARRAY, so `$a[] = $tmp` with
+        // PHP dereferences it after SEPARATE_ARRAY, so `$a[] = $tmp` with
         // `$tmp` a reference to `$a` appends `$a` itself, not a copy.
         let v = read_op_data(self);
         if self.exception.is_some() {
@@ -1904,7 +1904,7 @@ impl Vm<'_> {
         // The offset and RHS have been evaluated. Release the guard before
         // writing so a uniquely owned string can be changed in place.
         drop(held_str);
-        // `zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
+        // `handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
         // container is promoted to an array, which a typed property (or a
         // reference held by one) may forbid
         if let Loc::Ptr(p) = &w.loc
@@ -1961,7 +1961,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_assign_to_dim` on the container at `p`.
+    /// `assign_to_dim` on the container at `p`.
     pub(crate) fn assign_dim_at(
         &mut self,
         p: impl Into<Slot>,
@@ -2016,7 +2016,7 @@ impl Vm<'_> {
                 {
                     return None;
                 }
-                // Zend dereferences a CV/TMP OP_DATA only after SEPARATE_ARRAY,
+                // PHP dereferences a CV/TMP OP_DATA only after SEPARATE_ARRAY,
                 // so a reference to the container itself appends the very
                 // same array (`$a[] = &$a`), not a copy.
                 self.assign_dim_array_entry(p, k, v, produce_result)
@@ -2222,7 +2222,7 @@ impl Vm<'_> {
                 self.compound_assign_slot(slot, code, v, &keep)
             }
             Kind::String => {
-                // `zend_binary_assign_op_dim_slow`: convert the offset first
+                // `binary_assign_op_dim_slow`: convert the offset first
                 // (its warning or TypeError comes first), then fail with the
                 // assign-op error unless that conversion threw
                 if let Some(k) = &key {
@@ -2261,7 +2261,7 @@ impl Vm<'_> {
         let compound = op.code == Opcode::AssignObjOp;
         // promoted ctor params use ext=1 for by-ref assignment
         let by_ref = !compound && op.ext == 1;
-        // `ZEND_ASSIGN_OBJ` reads OP_DATA before OP2, so `$this->$p = $v`
+        // `ASSIGN_OBJ` reads OP_DATA before OP2, so `$this->$p = $v`
         // warns about `$v` before `$p`
         let v = if by_ref {
             self.rd_raw(fi, data)
@@ -2356,7 +2356,7 @@ impl Vm<'_> {
             && (compound || info.ty.is_some())
         {
             // compound ops are "indirectly modify"; a typed plain assign is
-            // `zend_assign_to_typed_prop`'s "modify"
+            // `assign_to_typed_prop`'s "modify"
             let operation = if compound {
                 "indirectly modify"
             } else {
@@ -2368,7 +2368,7 @@ impl Vm<'_> {
         let owner = CellOwner::new(cell.clone());
         let cell_slot = Slot::cell(&owner);
         // a reference stored in the static slot keeps its type sources, so the
-        // assignment must go through `zend_assign_to_variable_ex` on the slot
+        // assignment must go through `assign_to_variable_ex` on the slot
         let mut keep = vec![Keep::Cell(owner)];
         let held = {
             cell_slot.read(self, |value| match value {
@@ -2386,7 +2386,7 @@ impl Vm<'_> {
             }
             let nv = match (&held, &info.ty) {
                 (_, Some(t)) => {
-                    // `zend_assign_to_typed_prop` checks the declared type first
+                    // `assign_to_typed_prop` checks the declared type first
                     let nv = match self.coerce_prop_value(&info, t, nv) {
                         Some(v) => v,
                         None => return,
@@ -2668,9 +2668,9 @@ impl Vm<'_> {
         };
         let p = match w.loc {
             Loc::Ptr(p) => p,
-            // ZEND_UNSET_DIM on a temporary container: an object goes through
+            // UNSET_DIM on a temporary container: an object goes through
             // unset_dimension, and any other value that could not give up a
-            // slot is the "non-array variable" error (zend_execute.c:3027)
+            // slot is the "non-array variable" error (execute.c:3027)
             Loc::Temp(t) => {
                 match t {
                     Zval::Obj(o) => self.array_access_unset(&o, &key),

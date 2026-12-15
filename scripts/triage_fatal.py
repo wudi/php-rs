@@ -5,7 +5,7 @@ agree byte for byte, and in particular the cases where the reference produces a
 fatal error (compile/link time) and php-rs does not.
 
 `scripts/phpt.py` calls such a case `stale` when the test's own expectation is
-also wrong, which hides "we accept code Zend rejects". This script looks at the
+also wrong, which hides "we accept code PHP rejects". This script looks at the
 two interpreters directly and ignores `--EXPECT--`.
 
 Usage:

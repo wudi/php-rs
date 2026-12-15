@@ -145,7 +145,7 @@ pub(crate) fn property_location(
     mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
     // a compound assignment reads with BP_VAR_R, which is allowed
-    // (zend_fetch_property_address: `read_type = ... BP_VAR_R`)
+    // (fetch_property_address: `read_type = ... BP_VAR_R`)
     if !is_validated(o, name)
         || matches!(
             mode,

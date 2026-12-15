@@ -1,7 +1,7 @@
 //! SPL SplHeap / SplMinHeap / SplMaxHeap / SplPriorityQueue
 //! (`ext/spl/spl_heap.c`).
 //!
-//! A binary heap stored exactly as Zend stores it: `elements[0]` is the top,
+//! A binary heap stored exactly as PHP stores it: `elements[0]` is the top,
 //! `insert` sifts up and `delete_top` sifts down. Because a comparator that
 //! throws leaves the sift half done, the flags (corrupted / write-locked) are
 //! modelled too and decide which later operations are refused.
@@ -64,7 +64,7 @@ fn create(_vm: &mut Vm, ce: &Rc<ClassEntry>) -> Extra {
     }
     let pqueue = anchor.lcname.as_bytes() == b"splpriorityqueue";
     let min = anchor.lcname.as_bytes() == b"splminheap";
-    // `inherited`: only then does Zend cache the user comparator
+    // `inherited`: only then does PHP cache the user comparator
     let fptr_cmp = !Rc::ptr_eq(&anchor, ce)
         && ce.methods.get(b"compare".as_slice()).is_some_and(|f| {
             f.scope

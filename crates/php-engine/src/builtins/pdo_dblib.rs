@@ -793,7 +793,7 @@ impl DblibStmt {
         match coltype {
             SYBDECIMAL | SYBNUMERIC | SYBMONEY | SYBMONEY4 | SYBMONEYN | SYBREAL | SYBFLT8
             | SYBINT4 | SYBINT2 | SYBINT1 | SYBBIT => self.db.stringify(),
-            // 64-bit zend_long holds a DBBIGINT, so only ATTR_STRINGIFY_FETCHES
+            // A 64-bit PHP integer holds a DBBIGINT, so only ATTR_STRINGIFY_FETCHES
             SYBINT8 => self.db.stringify(),
             SYBMSDATETIME2 | SYBDATETIME | SYBDATETIME4 => self.db.datetime_convert.get(),
             _ => false,

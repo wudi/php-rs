@@ -46,8 +46,8 @@ fn strlen(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// ext/standard/url.c `php_url_encode_impl`; `raw` keeps `~` and encodes space.
 pub(crate) fn url_encode(st: &[u8], raw: bool) -> ByteBuffer {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    // php_url_encode_helper: zend_string_safe_alloc(3, len, 0, false), then
-    // zend_string_truncate — so `memory_limit` sees a 3x request (gh15179)
+    // php_url_encode_helper: string_safe_alloc(3, len, 0, false), then
+    // string_truncate — so `memory_limit` sees a 3x request (gh15179)
     let mut out = ByteBuffer::with_capacity(3 * st.len());
     for &c in st {
         if !raw && c == b' ' {
@@ -413,7 +413,7 @@ fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let is_delim = |b: u8| tok.as_bytes().contains(&b);
     let mut p = *pos;
     if p >= src.len() {
-        // past the end: false, but the state stays set (Zend only frees it
+        // past the end: false, but the state stays set (PHP only frees it
         // when the delimiter skip runs off the end)
         return Zval::Bool(false);
     }
@@ -433,15 +433,15 @@ fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(out)
 }
 
-/// `ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(l))`: the 24-byte string header,
-/// `l` bytes and the trailing NUL, rounded to 8. `l` comes from a `zend_long`,
+/// `MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(l))`: the 24-byte string header,
+/// `l` bytes and the trailing NUL, rounded to 8. `l` comes from a PHP integer,
 /// so the sum stays below 2^64.
 fn string_offset(l: u64) -> u64 {
     (24 + l + 1 + 7) & !7u64
 }
 
-/// `zend_string_safe_falloc(nmemb, size, l)`'s byte request, or None when the
-/// size_t sum wraps (Zend's integer-overflow fatal).
+/// `string_safe_falloc(nmemb, size, l)`'s byte request, or None when the
+/// size_t sum wraps (PHP's integer-overflow fatal).
 fn string_request(nmemb: u64, size: u64, l: u64) -> Option<usize> {
     let request = nmemb.checked_mul(size)?.checked_add(string_offset(l))?;
     Some(request as usize)
@@ -628,7 +628,7 @@ fn strrpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
         }
         search(h.len()).filter(|&p| p as i64 >= off)
     } else {
-        // -ZEND_LONG_MAX is the smallest accepted offset
+        // -LONG_MAX is the smallest accepted offset
         if off == i64::MIN || -off > len {
             vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
             return Zval::Null;
@@ -804,8 +804,8 @@ fn str_replace_one(
     let hay = normalized(subject, ci);
     let needle = normalized(search, ci);
     // php_str_to_str_ex counts the matches first, then asks for the whole
-    // result at once: `zend_string_safe_falloc` (fallible) when it grows,
-    // `zend_string_alloc` (the length can only shrink) otherwise.
+    // result at once: `string_safe_falloc` (fallible) when it grows,
+    // `string_alloc` (the length can only shrink) otherwise.
     let n = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()).count();
     if n == 0 {
         return None;
@@ -955,7 +955,7 @@ fn str_pad(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let total = len as usize - st.len();
-    // `zend_string_safe_falloc(1, len, num_pad_chars)`: the whole result is
+    // `string_safe_falloc(1, len, num_pad_chars)`: the whole result is
     // requested up front, so an impossible size trips the limit right here
     let Some(request) = string_request(1, st.len() as u64, total as u64) else {
         string_overflow(vm, 1, st.len() as u64, total as u64);
@@ -1137,7 +1137,7 @@ fn hebrev(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if str_len == 0 {
         return zs(Vec::new());
     }
-    // Zend writes backwards from the end of an str_len buffer.
+    // PHP writes backwards from the end of an str_len buffer.
     let mut heb = vec![0u8; str_len];
     // C reads the NUL terminator just past the end while scanning
     let at = |i: usize| st.get(i).copied().unwrap_or(0);
@@ -1356,7 +1356,7 @@ fn strrev(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(v)
 }
 
-/// `zend_binary_strncmp`: `memcmp` over the common prefix, so the sign *and
+/// `binary_strncmp`: `memcmp` over the common prefix, so the sign *and
 /// magnitude* match the C library's, then a three-way length compare —
 /// strcmp() (not `<=>`) returns this unnormalized.
 pub(crate) fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
@@ -1371,7 +1371,7 @@ pub(crate) fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
     if ret != 0 {
         return ret as i64;
     }
-    // ZEND_THREEWAY_COMPARE: a length difference yields -1/1, not its magnitude
+    // THREEWAY_COMPARE: a length difference yields -1/1, not its magnitude
     let (l1, l2) = (n.min(a.len()), n.min(b.len()));
     (l1 > l2) as i64 - (l1 < l2) as i64
 }
@@ -1415,7 +1415,7 @@ fn strncasecmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = s(args, 0);
     let c = s(args, 1);
     let n = n as usize;
-    // zend_binary_strncasecmp returns the lowercased byte difference
+    // binary_strncasecmp returns the lowercased byte difference
     let common = n.min(a.len()).min(c.len());
     for i in 0..common {
         let d = a[i].to_ascii_lowercase() as i32 - c[i].to_ascii_lowercase() as i32;
@@ -1685,7 +1685,7 @@ fn nl2br(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let xhtml = b(args, 1, true);
     let br: &[u8] = if xhtml { b"<br />" } else { b"<br>" };
     // PHP_FUNCTION(nl2br): count replacements, then one
-    // `zend_string_safe_falloc(repl_cnt, repl_len, ZSTR_LEN(str), fallible)`.
+    // `string_safe_falloc(repl_cnt, repl_len, ZSTR_LEN(str), fallible)`.
     let mut repl_cnt = 0u64;
     let mut i = 0;
     while i < st.len() {
@@ -2293,7 +2293,7 @@ fn parse_str(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(Zval::Ref(r)) = output.as_deref() else {
         return Zval::Null;
     };
-    // zend_try_array_init always installs a fresh array, discarding any
+    // try_array_init always installs a fresh array, discarding any
     // previous value
     let mut arr = ZArray::new();
     parse_str_into(vm, &input, &mut arr);
@@ -2340,7 +2340,7 @@ fn stripslashes(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(out)
 }
 
-/// `php_char_to_str_ex`: one-byte key, fallible `zend_string_safe_falloc`
+/// `php_char_to_str_ex`: one-byte key, fallible `string_safe_falloc`
 /// of `char_count * (to_len - 1) + ZSTR_LEN(str)` when the result grows.
 fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
     let char_count = memchr::memchr_iter(from, st).count();
@@ -2356,7 +2356,7 @@ fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
         }
         return Zval::Str(ZStr::from_buffer(out));
     }
-    // zend_string_safe_falloc(char_count, to_len - 1, ZSTR_LEN(str), fallible)
+    // string_safe_falloc(char_count, to_len - 1, ZSTR_LEN(str), fallible)
     let Some(request) = string_request(char_count as u64, (to.len() - 1) as u64, st.len() as u64)
     else {
         string_overflow(
@@ -2389,7 +2389,7 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     // strtr() is frameless: the 2-arg form parses $from as array, the 3-arg
     // form as string, so the reported type differs by arity. The args vec is
-    // default-filled to nparams, so the arity comes from ZEND_NUM_ARGS.
+    // default-filled to nparams, so the arity comes from NUM_ARGS().
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs <= 2 {
         let Zval::Arr(map) = arg(args, 1) else {
@@ -2445,7 +2445,7 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Str(st);
         }
         pairs.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-        // php_strtr_array_ex: smart_str growth checks ZEND_HAS_OOM() per match.
+        // php_strtr_array_ex: smart_str growth checks HAS_OOM() per match.
         let mut out = ByteBuffer::new();
         let mut i = 0;
         'outer: while i < st.len() {
@@ -2517,7 +2517,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> ByteBuffer {
-        // Zend clamps the offset to [0, len] and then the length so that
+        // PHP clamps the offset to [0, len] and then the length so that
         // offset + length never exceeds len (unlike substr(), which only
         // clamps the end).
         let slen = sv.len() as i64;
@@ -2619,7 +2619,7 @@ fn wordwrap(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Str(text);
     }
     // The multi-character / forced-cut path sizes the whole result up front
-    // (`zend_string_safe_falloc`), so an impossible size trips the limit
+    // (`string_safe_falloc`), so an impossible size trips the limit
     // before the loop runs.
     if !(brk.len() == 1 && !cut) {
         let req = if width > 0 {
@@ -2701,7 +2701,7 @@ fn chunk_split(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if n as usize > st.len() {
         // BC: shorter-than-chunk strings come back with just the ending, and
-        // the whole result is requested in one `zend_string_safe_falloc`
+        // the whole result is requested in one `string_safe_falloc`
         let Some(req) = string_request(st.len() as u64, 1, end.len() as u64) else {
             string_overflow(vm, st.len() as u64, 1, end.len() as u64);
             return Zval::Null;
@@ -3393,7 +3393,7 @@ fn number_format(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         b",".to_vec()
     };
     // ints (and doubles of >= 2^52, which have no fractional part left) take
-    // Zend's integer path: `(zend_long)` truncation, then long rounding
+    // PHP's integer path: `(int64_t)` truncation, then long rounding
     let out = match num {
         Zval::Long(l) => number_format_long(l, dec, &dp, &ts),
         Zval::Double(d) if d.abs() >= 4503599627370496.0 && crate::vm::ops::fits_long(d) => {
@@ -3716,7 +3716,7 @@ fn substr_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let x = &h[o as usize..];
     // string.c:6252: no length means the longer of the two remainders
     let cl = cmp_len.unwrap_or_else(|| n.len().max(x.len()));
-    // zend_binary_str(n)casecmp_l: raw byte difference, then three-way length
+    // binary_str(n)casecmp_l: raw byte difference, then three-way length
     let common = cl.min(x.len()).min(n.len());
     for i in 0..common {
         let (a, c) = (x[i], n[i]);

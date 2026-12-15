@@ -292,7 +292,7 @@ fn set_persistence(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if value == 1 || value == 2 {
         // SOAP_PERSISTENCE_SESSION | SOAP_PERSISTENCE_REQUEST
-        // Session is always a built-in module in php-rs (zend module_registry check).
+        // Session is always a built-in module in php-rs (module_registry check).
         state(vm, &object, |state| state.persistence = value);
     } else {
         vm.arg_value_error(
@@ -567,7 +567,7 @@ fn send_fault(vm: &mut Vm, object: &ZObj, version: SoapVersion, response: String
     send(vm, object, version, response, true);
 }
 
-/// `soap_real_error_handler` for SoapServer + `ZEND_HAS_OOM`: turn the soft
+/// `soap_real_error_handler` for SoapServer + `HAS_OOM`: turn the soft
 /// trip into a SOAP Fault (no displayed Fatal) and consume the overflow so the
 /// FCALL interrupt does not report it again.
 fn send_oom_fault(vm: &mut Vm, object: &ZObj, version: SoapVersion, send_errors: bool) -> Zval {

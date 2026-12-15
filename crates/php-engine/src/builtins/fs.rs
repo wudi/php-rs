@@ -101,7 +101,7 @@ pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
 }
 
 /// Same check, with the docref name include/require use instead of the
-/// caller (`php_error_docref` during `ZEND_INCLUDE_OR_EVAL`).
+/// caller (`php_error_docref` during `INCLUDE_OR_EVAL`).
 pub(crate) fn open_basedir_violation_named(vm: &Vm, path: &[u8], func: &str) -> Option<String> {
     let detail = open_basedir_detail(vm, path)?;
     Some(format!("{func}(): {detail}"))
@@ -130,7 +130,7 @@ pub(crate) fn open_basedir_detail(vm: &Vm, path: &[u8]) -> Option<String> {
     let resolved = expand_filepath(vm, path, None).unwrap_or_default();
     for base in bd.split(|&b| b == b':') {
         // expand_filepath resolves a relative entry (and an empty one, which
-        // Zend's loop treats as one) against the cwd; without this a basedir
+        // PHP's loop treats as one) against the cwd; without this a basedir
         // like "." expanded to "/" and allowed everything
         let base = abs_path(vm, base);
         let Some(expanded) = expand_kept_tail(&base, 0) else {
@@ -186,7 +186,7 @@ fn absolute_path<'a>(cwd: &[u8], p: &'a [u8]) -> Cow<'a, [u8]> {
     }
 }
 
-// ---- Group A: path strings (string.c:php_basename, zend_compile.c:zend_dirname) ----
+// ---- Group A: path strings (string.c:php_basename, compile.c:dirname) ----
 
 /// php_basename (string.c:1368), ASCII-compatible locale path only.
 pub(crate) fn php_basename(s: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -215,9 +215,9 @@ fn basename_slice<'a>(s: &'a [u8], suffix: &[u8]) -> &'a [u8] {
     &s[start..end]
 }
 
-/// zend_dirname (zend_compile.c:2177): mutates `path` in place and returns the
+/// dirname (compile.c:2177): mutates `path` in place and returns the
 /// new length. One level only; the caller loops for `$levels`.
-pub(crate) fn zend_dirname(path: &mut Vec<u8>) -> usize {
+pub(crate) fn dirname_in_place(path: &mut Vec<u8>) -> usize {
     let len = path.len();
     if len == 0 {
         return 0;
@@ -273,7 +273,7 @@ fn dirname(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut left = levels;
     loop {
         let before = path.len();
-        zend_dirname(&mut path);
+        dirname_in_place(&mut path);
         left -= 1;
         // string.c:1533: stop once a level removed nothing
         if path.len() >= before || left == 0 {
@@ -303,7 +303,7 @@ fn pathinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if opt & 1 != 0 {
         // string.c:1606: an empty dirname (the path itself is empty) is omitted
         let mut d = path.to_vec();
-        zend_dirname(&mut d);
+        dirname_in_place(&mut d);
         if !d.is_empty() {
             a.set(Key::from_bytes(b"dirname"), Zval::Str(ZStr::new(d)));
         }
@@ -345,7 +345,7 @@ pub(crate) struct RealpathCacheEntry {
     expires: i64,
 }
 
-/// `realpath_cache_add` (zend_virtual_cwd.c:389): a resolved absolute path,
+/// `realpath_cache_add` (virtual_cwd.c:389): a resolved absolute path,
 /// with `expires = t + ttl`. The realpath walk adds every existing path
 /// component, which is what `realpath_cache_get()` lists.
 pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool) {
@@ -398,7 +398,7 @@ fn realpath_cache_get(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         // the bucket key is FNV-1a over the requested path
         let key = realpath_cache_key(path);
         // filestat.c:1119 reports an unsigned key as a long, or a double when
-        // it does not fit (zend_long is 64-bit here, so always a long)
+        // it does not fit (PHP integers are 64-bit here, so the value always fits)
         if key <= i64::MAX as u64 {
             e.set(Key::from("key"), Zval::Long(key as i64));
         } else {
@@ -415,7 +415,7 @@ fn realpath_cache_get(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(out)
 }
 
-/// `realpath_cache_key` (zend_virtual_cwd.c:331): 64-bit FNV-1a.
+/// `realpath_cache_key` (virtual_cwd.c:331): 64-bit FNV-1a.
 fn realpath_cache_key(path: &[u8]) -> u64 {
     let mut h: u64 = 2166136261;
     for &b in path {
@@ -427,7 +427,7 @@ fn realpath_cache_key(path: &[u8]) -> u64 {
 
 fn realpath_cache_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     // sizeof(realpath_cache_bucket) + path_len + 1, plus realpath_len + 1
-    // when the resolved name differs (zend_virtual_cwd.c:391)
+    // when the resolved name differs (virtual_cwd.c:391)
     let n: usize = vm
         .realpath_cache
         .iter()
@@ -444,12 +444,12 @@ fn realpath_cache_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 
 fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
-    // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
+    // VCWD_REALPATH resolves "" as the cwd (virtual_cwd.c:virtual_realpath)
     let full = match path.is_empty() {
         true => Cow::Owned(vm.cwd.as_bytes().to_vec()),
         false => absolute_path(&vm.cwd, &path),
     };
-    // zend_virtual_cwd.c:592: the walk consults BG(realpath_cache) first, so a
+    // virtual_cwd.c:592: the walk consults BG(realpath_cache) first, so a
     // path resolved earlier keeps its answer until the bucket expires or
     // clearstatcache(true, ...) drops it
     let now = crate::builtins::datetime::now_secs();
@@ -475,12 +475,12 @@ fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             realpath_cache_store(vm, &full, &full, is_dir, realpath_cache_expiry(vm, now));
             full.as_ref().to_vec()
         } else {
-            // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
+            // virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
             // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
             // non-existent final component fails even when the target exists.
             match tsrm_realpath_with_kind(&full) {
                 Some((p, is_dir)) => {
-                    // Zend passes the same timestamp through the recursive walk.
+                    // PHP passes the same timestamp through the recursive walk.
                     let expires = realpath_cache_expiry(vm, now);
                     for prefix in realpath_prefixes(&p) {
                         realpath_cache_store(vm, prefix, prefix, true, expires);
@@ -503,7 +503,7 @@ fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::new(resolved))
 }
 
-// Zend lstat's the final component before recursively resolving its parent.
+// PHP calls `lstat` on the final component before resolving its parent.
 // A cached canonical parent makes that recursion unnecessary. Symlinks still
 // go through the resolver, which reads and resolves their targets.
 fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
@@ -520,7 +520,7 @@ fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
     (!metadata.file_type().is_symlink()).then(|| metadata.is_dir())
 }
 
-/// `tsrm_realpath_r` (zend_virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
+/// `tsrm_realpath_r` (virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
 struct FastRealpathEntry {
     resolved: Option<Vec<u8>>,
     expires: std::time::Instant,
@@ -686,7 +686,7 @@ fn split_comps(path: &[u8]) -> Vec<&[u8]> {
 
 fn file_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
-    // Z_PARAM_PATH: a null byte is a ValueError (zend_API.c:305)
+    // Z_PARAM_PATH: a null byte is a ValueError (API.c:305)
     if path.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Bool(false);
@@ -751,7 +751,7 @@ fn file_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 read_body(vm, &mut s, offset, length)
             };
             // a user filter's stream stays open until the function is done
-            // with it, and Zend closes it here rather than at a safepoint
+            // with it, and PHP closes it here rather than at a safepoint
             crate::builtins::streams::close_stream(vm, &r, false);
             finish_read(vm, read, offset)
         }
@@ -838,7 +838,7 @@ pub(crate) fn read_body(
 
 fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
-    // Z_PARAM_PATH: a null byte is a ValueError (zend_API.c:305)
+    // Z_PARAM_PATH: a null byte is a ValueError (API.c:305)
     if path.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Bool(false);
@@ -2148,7 +2148,7 @@ fn filetype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn clearstatcache(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // An omitted path reaches Zend as NULL and clears the entire cache
+    // An omitted path reaches PHP as NULL and clears the entire cache
     // (`filestat.c:697` clears `CurrentStatFile` unconditionally).
     // filestat.c:727: $clear_realpath_cache decides whether the realpath
     // buckets go too; the first argument defaults to false
@@ -2498,10 +2498,10 @@ fn copy_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     for (path, which) in [(&from, "first"), (&to, "second")] {
         // `php_stream_stat_path_ex` returning -1 (an open_basedir rejection is
         // the only case that reports it) ends the copy before any stream opens;
-        // a path that merely does not exist is stat_result == 1, which Zend
+        // a path that merely does not exist is stat_result == 1, which PHP
         // treats as FAILURE as well, so both fall through here
         let Some(b) = stat_path_quiet(vm, "copy", path, &Some(ctx.clone())) else {
-            // The QUIET stat reports nothing of its own. Zend's copy() ends
+            // The QUIET stat reports nothing of its own. PHP's copy() ends
             // here (file.c:1450), but the caller still sees the stream error
             // the failed open would have produced.
             let plain_path = !path.starts_with(b"data:")
@@ -2935,7 +2935,7 @@ fn now_secs() -> i64 {
 #[cfg(not(target_os = "wasi"))]
 fn umask(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let old = vm.ext.umask;
-    // file.c:1492 tests ZEND_NUM_ARGS(), so a filled-in default mask is ignored
+    // file.c:1492 tests NUM_ARGS(), so a filled-in default mask is ignored
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs > 0 {
         vm.ext.umask = crate::vm::ops::to_long(&arg(args, 0)) as u32 & 0o777;
@@ -2971,7 +2971,7 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
         }
         None => abs_path(vm, path),
     };
-    // zend_virtual_cwd rejects results that do not fit MAXPATHLEN (bug77396).
+    // virtual_cwd rejects results that do not fit MAXPATHLEN (bug77396).
     if full.len() >= crate::platform::PATH_MAX as usize {
         return None;
     }
@@ -2982,7 +2982,7 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
     Some(out)
 }
 
-/// The `CWD_FILEPATH` walk of `tsrm_realpath_r` (zend_virtual_cwd.c:489):
+/// The `CWD_FILEPATH` walk of `tsrm_realpath_r` (virtual_cwd.c:489):
 /// existing components are canonicalized, the first one that is missing is
 /// kept as written along with everything after it, so `nope/../f.txt` survives
 /// while a trailing slash still requires the last component to be a directory.
@@ -3113,7 +3113,7 @@ fn symlink_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     let mut dirname = source.clone();
-    let n = zend_dirname(&mut dirname);
+    let n = dirname_in_place(&mut dirname);
     dirname.truncate(n);
     let Some(dest) = expand_filepath(vm, &target, Some(&dirname)) else {
         vm.warn("symlink(): No such file or directory");
@@ -3158,7 +3158,7 @@ fn linkinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // link.c:85 checks the name's directory, not the name itself
     let mut dirname = path.clone();
-    let n = zend_dirname(&mut dirname);
+    let n = dirname_in_place(&mut dirname);
     dirname.truncate(n);
     if check_open_basedir(vm, &dirname) {
         return Zval::Long(-1);
@@ -3346,7 +3346,7 @@ pub(crate) fn dir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std:
 
 /// `php_stream_opendir` as the callers that discard the stream use it
 /// (scandir, SPL): the stream is closed at once, but the id it registered
-/// stays spent (zend_list.c:36).
+/// stays spent (list.c:36).
 pub(crate) fn dir_entries_burning(
     vm: &mut Vm,
     path: &[u8],
@@ -3434,7 +3434,7 @@ fn dir_this_handle(vm: &mut Vm) -> Option<Zval> {
         vm.plain_error("Internal directory stream has been altered");
         return None;
     };
-    // a closed resource no longer has the stream type (zend_resource_dtor)
+    // a closed resource no longer has the stream type (resource_dtor)
     let is_stream = matches!(r.kind.try_borrow().as_deref(), Ok(ResourceKind::Stream(_)));
     if !is_stream {
         let fname = vm.current_function_name();
@@ -4049,7 +4049,7 @@ fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if has_arg(args, 2)
         && let Zval::Ref(r) = &(*args.at(2))
     {
-        // ZEND_TRY_ASSIGN_REF_LONG(wouldblock, 0) before the lock attempt
+        // TRY_ASSIGN_REF_LONG(wouldblock, 0) before the lock attempt
         *r.0.val.borrow_mut() = Zval::Long(0);
     }
     use std::os::fd::AsRawFd;
@@ -4284,7 +4284,7 @@ fn delete_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// fscanf: a line at a time through `php_sscanf_internal` (file.c:929).
 fn fscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
-    // zend_fetch_resource2 with the File-Handle type name (file.c:945)
+    // fetch_resource2 with the File-Handle type name (file.c:945)
     if let Zval::Resource(r) = &v
         && r.borrow_stream().is_none()
     {
@@ -4345,7 +4345,7 @@ fn ftok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
-    // zend_argument_must_not_be_empty_error(1)
+    // argument_must_not_be_empty_error(1)
     if path_bytes.is_empty() {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
@@ -4364,7 +4364,7 @@ fn ftok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         vm.warn(format!("ftok(): ftok() failed - {}", os_error_text(code)));
     }
-    // key_t is a signed 32-bit int; PHP returns it as zend_long.
+    // key_t is a signed 32-bit int; PHP returns it as an integer.
     Zval::Long(i64::from(key))
 }
 

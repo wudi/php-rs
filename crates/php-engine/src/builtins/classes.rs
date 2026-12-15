@@ -586,7 +586,7 @@ pub(crate) fn inherited_methods(
 
 /// Materialize and link an internal class.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
-    // Internal class entries are persistent in Zend (registered in MINIT), so
+    // Internal class entries are persistent in PHP (registered in MINIT), so
     // their lazy materialization here must not show up in memory_get_usage().
     let _persistent = crate::mem::pause();
     if vm.fpm_fast_cache {
@@ -760,7 +760,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     }
     for p in &mut d.props {
         p.doc = p.doc.take().filter(exposed_doc);
-        // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
+        // gen_stub marks @virtual properties with ACC_VIRTUAL
         // (BcMath\Number's value/scale have no backing slot)
         if crate::builtins::declarations::is_virtual_prop(
             lc,
@@ -795,7 +795,7 @@ fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
 
 // ---- hook dispatch (all default to "not handled") -------------------------------------------
 
-/// `zend_closure_get_method`: a closure object answers `__invoke` from its
+/// `closure_get_method`: a closure object answers `__invoke` from its
 /// own function, which the class table does not contain.
 pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
     #[cfg(not(target_os = "wasi"))]
@@ -1076,7 +1076,7 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
     super::spl_array::unset_property(vm, o, name).is_some()
 }
 
-/// `has_property` with `ZEND_PROPERTY_EXISTS` (property_exists): true even for
+/// `has_property` with `PROPERTY_EXISTS` (property_exists): true even for
 /// a null value.
 pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> {
     #[cfg(all(unix, feature = "ext-ev"))]
@@ -1096,7 +1096,7 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
     if let Some(r) = super::bcmath::number_property_exists(vm, o, name) {
         return Some(r);
     }
-    // xmlreader_has_property with ZEND_PROPERTY_EXISTS
+    // xmlreader_has_property with PROPERTY_EXISTS
     #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::xmlreader::property_exists(vm, o, name) {
         return Some(r);
@@ -1258,7 +1258,7 @@ pub fn object_bool_cast(o: &ZObj) -> bool {
 }
 
 pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
-    // `zendi_try_convert_scalar_to_number`: cast_object(_IS_NUMBER) decides.
+    // `try_convert_scalar_to_number`: cast_object(_IS_NUMBER) decides.
     #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(_o) {
         return match super::simplexml::properties::cast_number(_vm, _o, NumWant::Number) {
@@ -1302,7 +1302,7 @@ pub fn object_bw_not(vm: &mut Vm, a: &Zval) -> Option<Zval> {
     Some(operation(vm, &object))
 }
 
-/// `zend_closure_compare`: two fake closures are equal when they wrap the same
+/// `closure_compare`: two fake closures are equal when they wrap the same
 /// callable; anything else compares by identity.
 fn closure_compare(x: &ZObj, y: &ZObj) -> i32 {
     let (dx, dy) = match (
@@ -1407,7 +1407,7 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             if x.ce().lcname.as_bytes() == b"closure" {
                 return Some(closure_compare(x, y));
             }
-            // zend_objects_not_comparable: Socket / AddressInfo / PDO / SysV objects
+            // objects_not_comparable: Socket / AddressInfo / PDO / SysV objects
             let lc = x.ce().lcname.as_bytes();
             if lc == b"socket"
                 || lc == b"addressinfo"
@@ -1474,7 +1474,7 @@ pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
     {
         return Some(Some(value));
     }
-    // sxe_object_cast: `zend_std_cast_object_tostring` first, so a subclass's
+    // sxe_object_cast: `std_cast_object_tostring` first, so a subclass's
     // own `__toString` wins over the element text
     #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(_o) {
@@ -1518,7 +1518,7 @@ pub fn object_properties_hook(
     if o.ce().lcname.as_bytes() == b"sensitiveparametervalue" {
         return Some(ZArray::new());
     }
-    // zend_lazy_object_debug_info: an initialized proxy reports ["instance"]
+    // lazy_object_debug_info: an initialized proxy reports ["instance"]
     if for_debug && o.flags() & crate::object::oflags::LAZY_PROXY != 0 {
         return super::lazy::proxy_debug_info(o);
     }
@@ -1546,7 +1546,7 @@ pub fn object_properties_hook(
         if let Some(v) = super::dom::registry::debug_props(vm, o) {
             let mut a = ZArray::new();
             for (k, val, _) in std {
-                // `zend_std_get_properties` lists initialized slots only
+                // `std_get_properties` lists initialized slots only
                 if val.is_undef() {
                     continue;
                 }
@@ -1559,7 +1559,7 @@ pub fn object_properties_hook(
         }
     }
     if super::classobj::is_weakmap(o) && for_debug {
-        // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
+        // weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
         return Some(super::classobj::debug_props(o));
     }
     if o.ce().lcname.as_bytes() == b"weakreference" && for_debug {
@@ -1578,7 +1578,7 @@ pub fn object_properties_hook(
     }
     // `mysqli_object_get_debug_info` is only wired to `get_debug_info`, so
     // just DEBUG sees the virtual property table; every other purpose falls
-    // through to `zend_std_get_properties_for` (declared + dynamic slots).
+    // through to `std_get_properties_for` (declared + dynamic slots).
     #[cfg(feature = "ext-mysqli")]
     if for_debug && let Some(a) = super::mysqli::object_properties(vm, o) {
         return Some(a);
@@ -1616,7 +1616,7 @@ pub fn object_properties_hook(
     if super::spl_array::is_spl_array(o) && !super::spl_array::std_prop_list(o) {
         // spl_array_get_properties_for: only ARRAY_CAST, VAR_EXPORT and JSON
         // see the backing store; GET_OBJECT_VARS and debug fall through to
-        // `zend_std_get_properties_for`
+        // `std_get_properties_for`
         if !for_debug && !purpose_object_vars {
             // spl_array_get_hash_table initializes an object store first
             super::spl_array::init_store(vm, o);
@@ -1624,15 +1624,15 @@ pub fn object_properties_hook(
         }
         return None;
     }
-    // `zend_hooked_object_build_properties` (a class with hooked properties)
-    // is not a handler: `zend_std_get_properties_for` builds that table per
+    // `hooked_object_build_properties` (a class with hooked properties)
+    // is not a handler: `std_get_properties_for` builds that table per
     // purpose, and each consumer asks for its own (see hooked_props_for).
     None
 }
 
 /// `ce->num_hooked_props`: the class declares (or inherited) a hooked property.
 pub(crate) fn hooked_props(o: &ZObj) -> bool {
-    // only a user-land class reaches zend_hooked_object_build_properties; an
+    // only a user-land class reaches hooked_object_build_properties; an
     // internal class with native properties keeps its own handler
     if o.ce().flags & crate::class::cflags::INTERNAL != 0 {
         return false;
@@ -1659,7 +1659,7 @@ pub(crate) fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<Di
         return super::spl_array::ref_slot(vm, o, d);
     }
     if super::classobj::is_weakmap(o) {
-        // zend_weakmap_read_dimension(BP_VAR_W): the entry's zval itself
+        // weakmap_read_dimension(BP_VAR_W): the entry's zval itself
         return super::classobj::read_dim_slot(vm, o, d);
     }
     None
@@ -1788,7 +1788,7 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
         return Some(v);
     }
     if super::classobj::is_weakmap(o) {
-        // `zend_weakmap_read_dimension`: a missing key in BP_VAR_IS is
+        // `weakmap_read_dimension`: a missing key in BP_VAR_IS is
         // uninitialized, in BP_VAR_R an error
         return Some(super::classobj::read_dim(vm, o, Some(d), false, is));
     }
@@ -1805,7 +1805,7 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     }
     if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_read_dim(o) {
         let Zval::Obj(key) = d.deref() else {
-            // zend_std_read_dimension -> offsetGet
+            // std_read_dimension -> offsetGet
             return None;
         };
         return Some(super::spl_storage::read_dim(vm, o, &key, is));
@@ -1975,7 +1975,7 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 }
 
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
-    // ResourceBundle overrides read_dimension only: zend_std_has_dimension
+    // ResourceBundle overrides read_dimension only: std_has_dimension
     // finds no offsetExists function and reports the object as non-array
     #[cfg(feature = "ext-intl")]
     if super::intl::resourcebundle::is_resourcebundle(o) {
@@ -2400,7 +2400,7 @@ pub fn native_iterate(
     None
 }
 
-/// `zend_implement_iterator` keeps an internal `get_iterator` only while no
+/// `implement_iterator` keeps an internal `get_iterator` only while no
 /// Iterator method is overridden; otherwise the VM has to call them.
 fn iterator_overridden(it: &ZObj) -> bool {
     let ce = it.ce();

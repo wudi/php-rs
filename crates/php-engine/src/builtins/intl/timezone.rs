@@ -822,7 +822,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     })))
 }
 
-/// `TimeZone_compare_objects`: `ZEND_UNCOMPARABLE` (1) unless the ICU zones
+/// `TimeZone_compare_objects`: `UNCOMPARABLE` (1) unless the ICU zones
 /// compare equal, which `TimeZone::operator==` decides by id.
 pub fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     let (Zval::Obj(x), Zval::Obj(y)) = (a, b) else {

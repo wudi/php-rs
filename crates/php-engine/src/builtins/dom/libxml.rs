@@ -2,7 +2,7 @@
 //! error list and the entity-loader toggles.
 //!
 //! `libxml_use_internal_errors(true)` installs libxml2's global structured
-//! error handler, exactly as Zend does. libxml2 prefers it over a parser
+//! error handler, exactly as PHP does. libxml2 prefers it over a parser
 //! context's `sax->error`, so every parse path (dom, SimpleXML, ext/xml,
 //! XMLReader, libxslt) reports into `LIBXML(error_list)` instead of a PHP
 //! warning without each path knowing about the flag.

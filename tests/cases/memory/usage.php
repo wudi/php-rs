@@ -11,7 +11,7 @@ printf("peakreal=2M: %d\n", memory_get_peak_usage(true) === 2 * 1024 * 1024);
 $s = str_repeat("x", 1024 * 1024);
 $grown = memory_get_usage() - $base;
 // one 1 MB string plus bookkeeping: 1M rounded up to a page plus the
-// zend_string header
+// string header
 printf("grew in range: %d\n", $grown >= 1024 * 1024 && $grown < 1100 * 1024);
 printf("real still 2M: %d\n", memory_get_usage(true) === 2 * 1024 * 1024);
 printf("peak tracks: %d\n", memory_get_peak_usage() >= $base + $grown);

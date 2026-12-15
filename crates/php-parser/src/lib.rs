@@ -1,7 +1,7 @@
-//! PHP 8.5 parser: the `php-lexer` token stream feeds a Zend-derived yacc
-//! grammar (`src/zend.y`, generated from
-//! `Zend/zend_language_parser.y` with actions stripped). The generic parse
-//! tree is then converted into a `php_ast` program in `tree.rs`.
+//! The PHP 8.5 parser feeds the `php-lexer` token stream to the yacc grammar
+//! in `src/grammar.y`, derived from the upstream PHP grammar with its
+//! semantic actions removed. `tree.rs` converts the generic parse tree into
+//! a `php_ast` program.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,7 @@ mod cst;
 mod grammar;
 mod legacy_syntax;
 pub mod lit;
+mod parse_error;
 mod token_roles;
 pub(crate) mod tree;
 mod versioned_syntax;
@@ -149,8 +150,6 @@ fn strip_indent(text: &[u8], indent: usize, at_line_start: bool) -> Vec<u8> {
 /// Heredoc/nowdoc body: strip the closing label's indentation and the final
 /// newline, then decode escapes (heredoc only). `start`/`end` are the
 /// `<<<LABEL` and closing-label token texts.
-mod zend_err;
-
 pub(crate) fn heredoc_parts(
     start: &[u8],
     _end: &[u8],
@@ -197,20 +196,20 @@ pub(crate) fn heredoc_parts(
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct ParseError {
-    /// 0 means the scanner had no compiled filename (Zend reports the
+    /// 0 means the scanner had no compiled filename (PHP reports the
     /// executing location instead).
     pub line: u32,
     pub message: String,
     /// Byte offset where scanning stopped, and whether it came from a scanner
     /// error (a `T_ERROR` token) rather than the parser giving up. TOKEN_PARSE
-    /// needs both to replay Zend's warning order: the scanner reports through
-    /// `zend_error` as it reaches each token, and the parser stops at the
+    /// needs both to replay PHP's warning order: the scanner reports through
+    /// `error` as it reaches each token, and the parser stops at the
     /// first token it cannot shift.
     pub offset: usize,
     pub scanner: bool,
 }
 
-/// Bison's parser stack cap (`YYMAXDEPTH` in zend_language_parser.c): the
+/// Bison's parser stack cap (`YYMAXDEPTH` in language_parser.c): the
 /// shift that would exceed it aborts the parse with "memory exhausted".
 const YYMAXDEPTH: usize = 10000;
 
@@ -275,7 +274,7 @@ fn input_diagnostics(
     for t in tokens {
         match t.kind {
             K::BadCharacter => {
-                // T_BAD_CHARACTER appears in no rule; Zend names the bad byte.
+                // T_BAD_CHARACTER appears in no rule; PHP names the bad byte.
                 lex_errors.push(php_lexer::LexError {
                     line: t.line,
                     message: format!(
@@ -300,7 +299,7 @@ fn input_diagnostics(
             return Err(name.into_owned());
         }
     }
-    // the first error in source order is the one Zend reports
+    // the first error in source order is the one PHP reports
     lex_errors.sort_by_key(|e| e.offset);
     Ok(InputDiagnostics {
         lex_errors,
@@ -364,7 +363,7 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
         }
     }
     // a scanner error raised before the token the parser gave up on is the
-    // error Zend reports (the scanner's T_ERROR token fails the parse there).
+    // error PHP reports (the scanner's T_ERROR token fails the parse there).
     // A nesting error at end of input is raised while scanning past the last
     // token, so it wins whenever the parser also failed at end of input.
     let parse_fail = result.as_ref().err().map(|l| {
@@ -404,7 +403,7 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
             let ids = &*TERMINAL_IDS;
             let (start, len, tok) = (lexeme.span().start(), lexeme.span().len(), lexeme.tok_id());
             let at_eof = start >= src.len() || !ids.values().any(|&id| id == tok);
-            // Errors at end of file are reported on the last line. Zend reports
+            // Errors at end of file are reported on the last line. PHP reports
             // the scanner's lineno, which has already counted the newlines
             // inside the offending token (a T_START_HEREDOC ends on the next
             // line), so use the token's end.
@@ -436,7 +435,7 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
                 for (&k, &v) in ids {
                     names[v as usize] = k;
                 }
-                clause = zend_err::expecting_clause(&stream, &names);
+                clause = parse_error::expecting_clause(&stream, &names);
             }
             // `namespace NAMEspace\xyz` is scanned as a namespace-relative
             // name. Bison reports the only valid namespace-declaration
@@ -451,7 +450,7 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
             }
             let message = format!(
                 "syntax error, unexpected {}{clause}",
-                zend_err::unexpected(name, text, at_eof)
+                parse_error::unexpected(name, text, at_eof)
             );
             Err(ParseError {
                 line,
@@ -474,7 +473,7 @@ pub fn check_with(src: &[u8], short_tags: bool) -> Result<(), ParseError> {
     parse_grammar::<grammar::Check>(src, &tokens, errors, false)
 }
 
-/// One `zend_lex_tstring` retag: the token at byte `start` becomes `T_STRING`.
+/// One `lex_tstring` retag: the token at byte `start` becomes `T_STRING`.
 /// `ON_FEEDBACK` replaces the token whose text is the identifier, searching
 /// backwards, so the byte offset identifies it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -482,7 +481,7 @@ pub struct Feedback {
     pub start: usize,
 }
 
-/// Parse `src` and report the `ON_FEEDBACK` retags (`zend_lex_tstring`) the
+/// Parse `src` and report the `ON_FEEDBACK` retags (`lex_tstring`) the
 /// grammar's semantic actions perform. `TOKEN_PARSE` needs them: the parser
 /// turns keywords used as identifiers (`X::class`, `const CONTINUE = 1`) into
 /// `T_STRING` tokens, and their text is unchanged.
@@ -492,7 +491,7 @@ pub fn feedback(src: &[u8], short_tags: bool) -> Result<Vec<Feedback>, ParseErro
     Ok(feedback_walk(&tree, src))
 }
 
-/// Grammar rules whose semantic action calls `zend_lex_tstring`, and the
+/// Grammar rules whose semantic action calls `lex_tstring`, and the
 /// child that holds the retagged token: `identifier`, `function_name`,
 /// `function_call` and the member/property names all retag their own head,
 /// while `trait_alias`'s action (`trait_method_reference T_AS

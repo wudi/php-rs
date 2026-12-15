@@ -1,5 +1,5 @@
 <?php
-// Engine generation, state serialization and cloning must match Zend byte for
+// Engine generation, state serialization and cloning must match PHP byte for
 // byte (ext/random/tests/02_engine's reference vectors).
 use Random\Engine\Mt19937;
 use Random\Engine\PcgOneseq128XslRr64;

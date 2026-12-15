@@ -1,6 +1,6 @@
 //! `IntlIterator` (common_enum.cpp): the object several ext/intl calls return
 //! instead of an array. The C implementation wraps a `StringEnumeration` in a
-//! `zend_object_iterator`; here the materialized values are the state and the
+//! `object_iterator`; here the materialized values are the state and the
 //! five Iterator methods reproduce the same sequence.
 
 use super::error_reset;
@@ -26,7 +26,7 @@ pub struct IterData {
 pub struct PartsData {
     pub bi: Zval,
     pub key_type: i64,
-    /// `zend_object_iterator.index`
+    /// `object_iterator.index`
     pub index: i64,
     /// `zoi_break_iter_parts.index_right`
     pub index_right: i64,

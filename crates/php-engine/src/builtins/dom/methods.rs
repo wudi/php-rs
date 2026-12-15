@@ -2974,7 +2974,7 @@ fn check_node_list_types(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
             _ => false,
         };
         if !ok {
-            // `zend_zval_type_name`: objects name their class, bools stay "bool"
+            // `zval_type_name`: objects name their class, bools stay "bool"
             let given = match &d {
                 Zval::Obj(n) => n.class_name().c_str(),
                 _ => d.type_name().to_owned(),
@@ -4567,7 +4567,7 @@ pub fn text_split_text(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // text.c:143 -- only a node that already has a parent gets the sibling;
     // xmlAddNextSibling on a parentless node frees it, leaving `nnode` dangling
     if !node_parent(n).is_null() {
-        // Zend flips the type to element so libxml2's merge does not absorb
+        // PHP flips the type to element so libxml2's merge does not absorb
         // the new node into the one being split
         unsafe {
             ffi::php_dom_shim_set_node_type(newnode, XML_ELEMENT_NODE);
@@ -4724,7 +4724,7 @@ pub fn list_get_iterator(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(ce) = vm.find_class(b"InternalIterator") else {
         return Zval::Null;
     };
-    // `zend_create_internal_iterator_zval`: the C iterator takes its wrapper
+    // `create_internal_iterator_zval`: the C iterator takes its wrapper
     // slot first, then `get_item(0)`, and only then the visible
     // InternalIterator object is allocated. Build it like the other internal
     // iterator producers so the shared create hook does not take a slot too.
@@ -4861,8 +4861,8 @@ pub fn xpath_quote(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
-    // Simple quote forms allocate one fallible zend_string up front; the
-    // concat form grows through accounted buffers like Zend's smart_str.
+    // Simple quote forms allocate one fallible string up front; the
+    // concat form grows through accounted buffers like PHP's smart_str.
     if (!bytes.contains(&b'\'') || !bytes.contains(&b'"'))
         && crate::mem::demand_string(bytes.len().saturating_add(2))
     {
@@ -5428,7 +5428,7 @@ fn modern_parse(vm: &mut Vm, a: &mut CallArgs, mode: LoadMode, html: bool) -> Zv
                 // `DOM_DOCUMENT_MALFORMED` in `load_from_helper`
                 throw_dom_err_msg(vm, DomErr::Syntax, "XML fragment is not well-formed", true);
             } else if mode == LoadMode::File {
-                // `zend_throw_exception_ex(NULL, 0, ...)` in both document.c
+                // `throw_exception_ex(NULL, 0, ...)` in both document.c
                 // and xml_document.c: a plain Exception, also for HTML
                 let msg = format!("Cannot open file '{}'", String::from_utf8_lossy(&source));
                 vm.throw_error("Exception", msg);

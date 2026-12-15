@@ -1,6 +1,6 @@
 <?php
-// `zend_check_magic_method_implementation` runs after the body compiles, at
-// the declaration line, in Zend's own check order.
+// `check_magic_method_implementation` runs after the body compiles, at
+// the declaration line, in PHP's own check order.
 $cases = [
     'class A { static protected function __toString($a, $b) {} }',
     'class A { static function __serialize($a) {} }',

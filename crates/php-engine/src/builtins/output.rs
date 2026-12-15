@@ -97,7 +97,7 @@ fn ob_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if let Some(c) = &cb {
         if !vm.is_callable(c, None) {
-            // zend_fcall_info_init's error string, e.g. `class C does not
+            // fcall_info_init's error string, e.g. `class C does not
             // have a method "f"`, is the warning php_output_start_user emits
             let reason = super::funcs::validate_reason(vm, c, 1)
                 .unwrap_or_else(|| "no array or string given".to_string());
@@ -107,7 +107,7 @@ fn ob_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         name = crate::vm::calls::callable_name(c);
         if let Zval::Obj(o) = c {
-            // zend_fcall_info_init names a closure by its "{closure:file:line}"
+            // fcall_info_init names a closure by its "{closure:file:line}"
             if let Some(n) = Vm::closure_data(o, |cd| cd.func.name.clone()) {
                 name = n;
             }
@@ -321,7 +321,7 @@ fn ob_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             Key::from("type"),
             Zval::Long(if b.callback.is_some() { 1 } else { 0 }),
         );
-        // Zend's handler->flags: the ability flags plus STARTED|PROCESSED once
+        // PHP's handler->flags: the ability flags plus STARTED|PROCESSED once
         // a user handler ran (main/output.c:1053). 0x100 is our own "START was
         // sent" marker, which handler->flags never carries.
         let mut flags = b.flags & !0x100;

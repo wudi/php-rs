@@ -116,7 +116,7 @@ fn ensure<'a>(cbs: &'a mut Callbacks, ns: &[u8]) -> &'a mut Ns {
     &mut cbs.namespaces[last].1
 }
 
-/// Why `zend_is_callable_ex` refused a value, for the `%s` of its message.
+/// Why `is_callable_ex` refused a value, for the `%s` of its message.
 /// shortcut: only the shapes the suites exercise (string / anything else).
 pub fn not_callable(v: &Zval) -> String {
     match v.deref() {
@@ -438,7 +438,7 @@ fn dispatch(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, name: &[u8], params: 
     match mode {
         MODE_ALL => {
             let f = Zval::Str(ZStr::from_slice(name));
-            // zend_call_function runs zend_is_callable_ex first and throws
+            // call_function runs is_callable_ex first and throws
             // `Invalid callback %s, %s` instead of "undefined function"
             if !vm.is_callable(&f, None) {
                 // Callable resolution can run an autoloader that throws.

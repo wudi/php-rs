@@ -1,4 +1,4 @@
-//! Functions (`zend_function`): user op arrays and builtin handlers, with
+//! Functions: user op arrays and builtin handlers, with
 //! their arginfo.
 
 #![forbid(unsafe_code)]
@@ -15,7 +15,7 @@ use crate::types::TypeDecl;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-/// `ZEND_ACC_*` flags (functions and members).
+/// `ACC_*` flags (functions and members).
 pub mod acc {
     pub const PUBLIC: u32 = 1 << 0;
     pub const PROTECTED: u32 = 1 << 1;
@@ -45,7 +45,7 @@ pub mod acc {
     pub const STATIC_CLOSURE: u32 = 1 << 20;
     /// method copied in from a trait
     pub const TRAIT_CLONE: u32 = 1 << 21;
-    /// property redeclared/changed visibility (`ZEND_ACC_CHANGED`)
+    /// property redeclared/changed visibility (`ACC_CHANGED`)
     pub const CHANGED: u32 = 1 << 22;
     /// builtin: may be called with a variable number of args beyond arginfo
     pub const USER_ARG_INFO: u32 = 1 << 23;
@@ -59,7 +59,7 @@ pub mod acc {
     pub const FAKE_CLOSURE: u32 = 1 << 27;
     /// abstract via interface (methods only)
     pub const IMPLICIT_ABSTRACT: u32 = 1 << 28;
-    /// internal method: `@tentative-return-type` (ZEND_ACC_TENTATIVE_RETURN_TYPE)
+    /// internal method: `@tentative-return-type` (ACC_TENTATIVE_RETURN_TYPE)
     pub const TENTATIVE_RETURN_TYPE: u32 = 1 << 29;
     /// Bundled string query that can run on exact arguments without a frame.
     pub(crate) const FAST_STRING_QUERY: u32 = 1 << 30;
@@ -73,10 +73,10 @@ pub struct AttrDecl {
     pub name: ZStr,
     pub args: Vec<(Option<ZStr>, CExpr)>,
     pub line: u32,
-    /// `ZEND_ATTRIBUTE_STRICT_TYPES`: the attribute was written in a
+    /// `ATTRIBUTE_STRICT_TYPES`: the attribute was written in a
     /// strict_types file, so `newInstance()` calls its constructor strictly
     pub strict_types: bool,
-    /// `zend_attribute.validation_error`: an internal validator's error held
+    /// `attribute.validation_error`: an internal validator's error held
     /// back by `#[\DelayedTargetValidation]`, thrown by `newInstance()`
     pub validation_error: Option<ZStr>,
 }
@@ -94,7 +94,7 @@ pub struct ParamInfo {
     pub attrs: Vec<AttrDecl>,
     /// constructor promotion flags (acc::PUBLIC... | PROMOTED), 0 if not promoted
     pub promoted: u32,
-    /// ZEND_SEND_PREFER_REF: by reference if possible, else by value
+    /// SEND_PREFER_REF: by reference if possible, else by value
     pub prefer_ref: bool,
 }
 
@@ -550,8 +550,8 @@ impl Func {
             self.params.len()
         }
     }
-    /// Zend's arg name for `arg_num` (1-based): the variadic parameter has no
-    /// arg_info, so it never contributes a name (zend_execute_API.c:643).
+    /// PHP's arg name for `arg_num` (1-based): the variadic parameter has no
+    /// arg_info, so it never contributes a name (execute_API.c:643).
     pub fn arg_name(&self, arg_num: usize) -> Option<&ZStr> {
         let i = arg_num.checked_sub(1)?;
         if i >= self.num_params() {

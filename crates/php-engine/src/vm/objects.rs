@@ -1,4 +1,4 @@
-//! Object handlers (`zend_object_handlers.c`): properties, methods,
+//! Object handlers (`object_handlers.c`): properties, methods,
 //! instantiation, cloning, casts, ArrayAccess.
 
 #![forbid(unsafe_code)]
@@ -306,25 +306,25 @@ impl PropertyWrite {
     }
 }
 
-/// Result of `zend_get_property_offset`.
+/// Result of `get_property_offset`.
 pub(crate) enum PropLookup {
     Slot(usize, PropInfoRef),
     Dynamic,
     Hooked(PropInfoRef),
     /// visibility violation (info for the message); None is a name starting
-    /// with "\0" (`zend_bad_property_name`)
+    /// with "\0" (`bad_property_name`)
     Wrong(Option<PropInfoRef>),
 }
 
-/// Which `ZEND_PROP_PURPOSE_*` consumer reads the hooked property table;
+/// Which `PROP_PURPOSE_*` consumer reads the hooked property table;
 /// they differ in whether the get hook runs and how a mangled key is named.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HookedProps {
-    /// `ZEND_PROP_PURPOSE_JSON`: read_property, mangled names skipped
+    /// `PROP_PURPOSE_JSON`: read_property, mangled names skipped
     Json,
-    /// `ZEND_PROP_PURPOSE_VAR_EXPORT`: read_property, unmangled names
+    /// `PROP_PURPOSE_VAR_EXPORT`: read_property, unmangled names
     VarExport,
-    /// `ZEND_PROP_PURPOSE_GET_OBJECT_VARS`: read_property, unmangled names
+    /// `PROP_PURPOSE_GET_OBJECT_VARS`: read_property, unmangled names
     ObjectVars(Option<ClassId>),
 }
 
@@ -358,7 +358,7 @@ pub(crate) fn prop_prototype_of(info: &PropInfo) -> Rc<ClassEntry> {
     best
 }
 
-/// `zend_check_protected`.
+/// `check_protected`.
 pub fn check_protected(ce: &ClassEntry, scope: Option<&Rc<ClassEntry>>) -> bool {
     let Some(scope) = scope else { return false };
     let mut c = Some(ce);
@@ -378,12 +378,12 @@ pub fn check_protected(ce: &ClassEntry, scope: Option<&Rc<ClassEntry>>) -> bool 
     false
 }
 
-/// Root class declaring a method (`zend_get_function_root_class`).
+/// Root class declaring a method (`get_function_root_class`).
 fn root_class(f: &Func) -> Option<Rc<ClassEntry>> {
     f.scope.map(crate::class::class_by_id)
 }
 
-/// `zend_get_function_root_class(fn)` for an inherited method: Zend follows
+/// `get_function_root_class(fn)` for an inherited method: PHP follows
 /// `fn->prototype`, which is the topmost ancestor that declares the method
 /// (`child->prototype = parent->prototype ?: parent`). This VM has no
 /// prototype field, so walk the parent chain instead.
@@ -426,7 +426,7 @@ impl Vm<'_> {
         self.frames.get(fi).and_then(|f| f.scope.clone())
     }
 
-    /// `zend_get_property_offset`.
+    /// `get_property_offset`.
     pub(crate) fn prop_lookup(
         &mut self,
         ce: &Rc<ClassEntry>,
@@ -436,7 +436,7 @@ impl Vm<'_> {
         self.prop_lookup_inner(ce, name, scope, false)
     }
 
-    /// `zend_get_property_offset`. `silent` is set for `BP_VAR_IS`, `isset`,
+    /// `get_property_offset`. `silent` is set for `BP_VAR_IS`, `isset`,
     /// and a class that has the corresponding magic method.
     pub(crate) fn prop_lookup_inner(
         &mut self,
@@ -446,7 +446,7 @@ impl Vm<'_> {
         silent: bool,
     ) -> PropLookup {
         let Some(info) = ce.props.get(name).cloned() else {
-            // zend_get_property_offset: an undeclared "\0..." name is never a
+            // get_property_offset: an undeclared "\0..." name is never a
             // dynamic property (it would collide with the mangled names)
             if name.first() == Some(&0) {
                 return PropLookup::Wrong(None);
@@ -592,13 +592,13 @@ impl Vm<'_> {
                         name = unmangled;
                     }
                 }
-                // `zend_check_property_access(zobj, name, false)`; the table
+                // `check_property_access(zobj, name, false)`; the table
                 // uses the *prototype's* visibility, so a private property
                 // shadowed by a public one in a child is no longer reachable
                 if !self.prop_name_accessible(&ce, &name, scope) {
                     continue;
                 }
-                // zend_hash_update_ptr: the later (child) declaration replaces
+                // hash_update_ptr: the later (child) declaration replaces
                 // the value but keeps the position the key already had
                 let display = ZStr::from_slice(unmangle(name.as_bytes()).1);
                 if let Some(k) = keys.iter_mut().find(|k| k.key == name) {
@@ -638,7 +638,7 @@ impl Vm<'_> {
         out
     }
 
-    /// `zend_check_property_access`: may `scope` see the table entry `name`?
+    /// `check_property_access`: may `scope` see the table entry `name`?
     /// Used by `zho_build_properties_ex(check_access)` and FE_FETCH.
     pub(crate) fn prop_name_accessible(
         &mut self,
@@ -647,7 +647,7 @@ impl Vm<'_> {
         scope: Option<&Rc<ClassEntry>>,
     ) -> bool {
         if name.as_bytes().first() != Some(&0) {
-            // unmangled: `zend_get_property_info` then the public check
+            // unmangled: `get_property_info` then the public check
             return match self.prop_lookup_inner(ce, name.as_bytes(), scope, true) {
                 PropLookup::Dynamic => true,
                 PropLookup::Wrong(_) => false,
@@ -858,7 +858,7 @@ impl Vm<'_> {
         match v {
             Zval::Obj(o) => {
                 let scope = self.scope_of(fi);
-                // a `&get` hook returns a reference, and ZEND_FETCH_OBJ_R
+                // a `&get` hook returns a reference, and FETCH_OBJ_R
                 // leaves it in place (the reference is the fetched zval)
                 self.read_property(o, name, scope.as_ref(), is)
             }
@@ -882,7 +882,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_std_read_property`.
+    /// `std_read_property`.
     pub fn read_property(
         &mut self,
         o: &ZObj,
@@ -949,7 +949,7 @@ impl Vm<'_> {
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
                 // a lazily-initialized slot initializes the object before
-                // __get() can see it (zend_std_read_property's uninit_error)
+                // __get() can see it (std_read_property's uninit_error)
                 if Self::must_init_slot(o, Some(&info)) {
                     return self.read_uninit_prop(o, name, scope, is, Some(&info));
                 }
@@ -973,7 +973,7 @@ impl Vm<'_> {
             }
             PropLookup::Wrong(info) => {
                 // the magic isset/get sequence runs before the wrong-offset
-                // error (zend_std_read_property)
+                // error (std_read_property)
                 if is && ce.magic.isset.is_some() && !Self::guard_active(o, name, GUARD_ISSET) {
                     return self.read_property_magic(o, name, is, false, None);
                 }
@@ -1025,7 +1025,7 @@ impl Vm<'_> {
         r
     }
 
-    /// `zend_lazy_object_must_init(obj) && (Z_PROP_FLAG_P(slot) & IS_PROP_LAZY)`:
+    /// `lazy_object_must_init(obj) && (Z_PROP_FLAG_P(slot) & IS_PROP_LAZY)`:
     /// the slot named by a hooked property still needs initialization, and we
     /// are not inside that property's own hook.
     fn lazy_in_hook(&mut self, o: &ZObj, name: &ZStr) -> bool {
@@ -1040,7 +1040,7 @@ impl Vm<'_> {
             .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
     }
 
-    /// `zend_check_property_access`: a private slot is reachable only from the
+    /// `check_property_access`: a private slot is reachable only from the
     /// class that declares it (the reflection `fake_scope` case).
     fn private_slot_in_scope(
         _o: &ZObj,
@@ -1129,7 +1129,7 @@ impl Vm<'_> {
                     _ => return Zval::Null,
                 }
             } else {
-                // zend_std_read_property: an active isset guard skips the
+                // std_read_property: an active isset guard skips the
                 // issetter; with no (or a guarded) __get it falls through
                 // to uninit_error, which initializes a lazy object
             }
@@ -1140,7 +1140,7 @@ impl Vm<'_> {
             let v = self
                 .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
                 .unwrap_or(Zval::Null);
-            // `zend_verify_prop_assignable_by_ref_ex` with the MAGIC_GET
+            // `verify_prop_assignable_by_ref_ex` with the MAGIC_GET
             // context: __get() must return something the unset property's
             // type accepts
             if self.exception.is_none()
@@ -1157,8 +1157,8 @@ impl Vm<'_> {
                 };
                 if t.mask & crate::types::mask::MIXED == 0 && !self.type_accepts(&v, t, &ctx) {
                     // a weakly coercible scalar is converted to the
-                    // declared type (`zend_verify_prop_assignable_by_ref_ex`
-                    // coerces through i_zend_verify_type_assignable_zval)
+                    // declared type (`verify_prop_assignable_by_ref_ex`
+                    // coerces through i_verify_type_assignable_zval)
                     let saved = self.exception.take();
                     let coerced = self.coerce_prop_value_strict(info, t, v.clone(), strict);
                     self.exception = saved;
@@ -1181,7 +1181,7 @@ impl Vm<'_> {
             return v;
         }
         // magic accessors examined the object without initializing it; the
-        // lazy property still does (zend_std_read_property uninit_error)
+        // lazy property still does (std_read_property uninit_error)
         self.read_uninit_prop(o, name, None, is, info)
     }
 
@@ -1296,7 +1296,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_std_write_property`. Returns the assigned value.
+    /// `std_write_property`. Returns the assigned value.
     pub fn write_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, v: Zval) -> Option<Zval> {
         self.write_property_at_site(fi, o, name, v, 0)
     }
@@ -1353,7 +1353,7 @@ impl Vm<'_> {
             PropLookup::Slot(i, info) => {
                 let cur_undef = o.props.borrow()[i].is_undef();
                 // an uninitialized lazy slot behaves like an unset one for
-                // __set(): the guard runs first (zend_std_write_property)
+                // __set(): the guard runs first (std_write_property)
                 let lazy_undef = cur_undef && crate::builtins::lazy::must_init(o);
                 if ((cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
                     || (lazy_undef && !Self::guard_active(o, name, GUARD_SET)))
@@ -1375,7 +1375,7 @@ impl Vm<'_> {
                     }
                     return Some(v);
                 }
-                // zend_std_write_property's lazy_init: a declared slot that
+                // std_write_property's lazy_init: a declared slot that
                 // still carries IS_PROP_LAZY initializes the object, then the
                 // write is retried on the real instance
                 if cur_undef
@@ -1391,7 +1391,7 @@ impl Vm<'_> {
                 }
                 let v = match &info.ty {
                     Some(t) => {
-                        // `zend_std_write_property` ADDREFs across type
+                        // `std_write_property` ADDREFs across type
                         // verification so `__toString()` cannot free the object
                         // out from under the write
                         let before = o.refcount();
@@ -1495,7 +1495,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_asymmetric_property_has_set_access`: the declaring class or, for
+    /// `asymmetric_property_has_set_access`: the declaring class or, for
     /// protected(set), any scope related to the *prototype's* class (the
     /// topmost ancestor declaring the property).
     pub(crate) fn has_set_access(info: &PropInfo, scope: Option<&Rc<ClassEntry>>) -> bool {
@@ -1516,7 +1516,7 @@ impl Vm<'_> {
 
     /// Fetch of a static property for a write that is not a plain assignment
     /// (`++`, `+=`, `&$prop`, `$prop[]`, `$prop =&`). An object value is
-    /// separated and the write lands on the object (`zend_fetch_static_prop_helper`).
+    /// separated and the write lands on the object (`fetch_static_prop_helper`).
     /// Unset of an uninitialized value is silent. Anything else is
     /// "indirectly modify".
     pub(crate) fn static_indirect_forbidden(
@@ -1613,7 +1613,7 @@ impl Vm<'_> {
             return Some(false);
         }
         if !allows_dynamic(&ce) {
-            // `zend_deprecated_dynamic_property` ADDREFs, then throws if the
+            // `deprecated_dynamic_property` ADDREFs, then throws if the
             // handler released the last user reference
             let before = o.refcount();
             self.deprecated(format!(
@@ -1647,7 +1647,7 @@ impl Vm<'_> {
     /// Dynamic property creation during unserialize (`process_nested_object_data`).
     pub(crate) fn check_dynamic_creation_unser(&mut self, o: &ZObj, name: &[u8]) -> Option<bool> {
         // object_properties_load reports a property_info it looked up, which
-        // is ZEND_WRONG_PROPERTY_INFO (printed as an empty name) for a name
+        // is WRONG_PROPERTY_INFO (printed as an empty name) for a name
         // that is not declared; the "::$1" form comes from the integer-key
         // branch, which passes the key through raw.
         let ce = o.ce().clone();
@@ -1723,7 +1723,7 @@ impl Vm<'_> {
                 Some(r.get())
             }
             // a hooked property has no bindable slot: read_property's value
-            // cannot be the target of the reference (`zend_execute.c:3678`)
+            // cannot be the target of the reference (`execute.c:3678`)
             PropLookup::Hooked(info) => {
                 if !self.in_property_hook(o, name, true) {
                     let n = info.name.clone();
@@ -1778,7 +1778,7 @@ impl Vm<'_> {
             PropLookup::Slot(i, info) => {
                 // a hooked property resolves through read_property, which runs
                 // the get hook instead of exposing the backing slot
-                // (zend_object_handlers.c:814)
+                // (object_handlers.c:814)
                 if info.has_hooks() {
                     if mode == FetchMode::Ref {
                         return self.hooked_ref_location(o, &info);
@@ -1817,7 +1817,7 @@ impl Vm<'_> {
                 if undef {
                     let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
                     // a lazy slot initializes the object before __get() sees
-                    // it (zend_std_get_property_ptr_ptr calls lazy_init first)
+                    // it (std_get_property_ptr_ptr calls lazy_init first)
                     if Self::must_init_slot(o, Some(&info)) {
                         let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                             return Loc::Err;
@@ -1905,7 +1905,7 @@ impl Vm<'_> {
                             // get_property_ptr_ptr never reports an
                             // uninitialized typed property
                             FetchMode::RefAssign => {}
-                            // ZEND_FETCH_REF: only a non-nullable type refuses
+                            // FETCH_REF: only a non-nullable type refuses
                             FetchMode::Ref if !t.allows_null() => {
                                 self.plain_error(format!(
                                     "Cannot access uninitialized non-nullable property {}::${} by reference",
@@ -1924,7 +1924,7 @@ impl Vm<'_> {
                                 & (crate::types::mask::ARRAY | crate::types::mask::MIXED)
                                 == 0 =>
                             {
-                                // `zend_std_get_property_ptr_ptr` promotes only
+                                // `std_get_property_ptr_ptr` promotes only
                                 // when the type allows arrays (`check_type_array_assignable`)
                                 if t.mask & crate::types::mask::NULL != 0 {
                                     crate::vm::typecheck::auto_init_array_error(self, &info);
@@ -1962,7 +1962,7 @@ impl Vm<'_> {
                     if mode == FetchMode::RefAssign {
                         // get_property_ptr_ptr(BP_VAR_W) gives up on a hooked
                         // property and read_property's value is not bindable
-                        // (zend_execute.c:3678) -- but the get hook still runs
+                        // (execute.c:3678) -- but the get hook still runs
                         self.plain_error("Cannot assign by reference to overloaded object");
                         return Loc::Err;
                     }
@@ -2018,7 +2018,7 @@ impl Vm<'_> {
                     && ce.magic.get.is_some()
                     && (Self::guard_active(&inst, name, GUARD_GET) || ce.magic.set.is_some())
                 {
-                    // `zend_std_get_property_ptr_ptr` passes its own IN_GET
+                    // `std_get_property_ptr_ptr` passes its own IN_GET
                     // guard on to the instance: the instance's __get() running
                     // here is a recursive call, so its guard is already set
                     let forward_get = ce.magic.get.is_some()
@@ -2040,7 +2040,7 @@ impl Vm<'_> {
                     let quiet = mode == FetchMode::RwQuiet;
                     return self.magic_get_for_write(o, name, quiet);
                 }
-                // zend_std_get_property_ptr_ptr's dynamic branch initializes a
+                // std_get_property_ptr_ptr's dynamic branch initializes a
                 // lazy object before creating the property
                 if crate::builtins::lazy::must_init(o) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
@@ -2049,7 +2049,7 @@ impl Vm<'_> {
                     keep.push(Keep::obj(inst.clone()));
                     // The IN_GET guard that let us through is set on the
                     // instance too: its own __get() is a recursive call and
-                    // must not run again (zend_std_get_property_ptr_ptr).
+                    // must not run again (std_get_property_ptr_ptr).
                     let guard =
                         ce.magic.get.is_some() && !Self::guard_active(&inst, name, GUARD_GET);
                     if guard {
@@ -2064,7 +2064,7 @@ impl Vm<'_> {
                 // BP_VAR_UNSET still inserts a null dynamic property, so
                 // `unset($a->b->c)` leaves `$a->b` as null. The undefined
                 // property warning is R/RW only; the creation deprecation
-                // comes from the insert (zend_std_get_property_ptr_ptr).
+                // comes from the insert (std_get_property_ptr_ptr).
                 match self.check_dynamic_creation(o, name) {
                     Some(true) => {}
                     _ => return Loc::Err,
@@ -2093,15 +2093,15 @@ impl Vm<'_> {
                     return self.hooked_read_result(o, name, mode, v);
                 }
                 // backed property: inside its own hook the backing slot is
-                // addressed directly (`zend_should_call_hook` is false),
-                // otherwise read_property runs the hook (zend_object_handlers.c:814)
+                // addressed directly (`should_call_hook` is false),
+                // otherwise read_property runs the hook (object_handlers.c:814)
                 if self.in_property_hook(o, name, !matches!(mode, FetchMode::RwQuiet)) {
                     let i = info.slot as usize;
                     return Loc::Ptr(super::paths::declared_location(o, i, keep));
                 }
                 // a `&get` hook's reference: bind the backing slot to it so a
                 // write through the reference reaches the slot, and the dump
-                // shows the slot as a reference (zend_fetch_reference)
+                // shows the slot as a reference (fetch_reference)
                 if mode == FetchMode::Ref {
                     let v = self.read_hooked_property(o, &info, name, false);
                     if self.exception.is_some() {
@@ -2119,7 +2119,7 @@ impl Vm<'_> {
                 }
                 // read_property runs the get hook; nothing bindable comes
                 // back. A `&get` hook's reference is the exception
-                // (`zend_fetch_reference`: get_property_ptr_ptr gives up and
+                // (`fetch_reference`: get_property_ptr_ptr gives up and
                 // read_property's result is the reference itself).
                 let v = self.read_hooked_property(o, &info, name, false);
                 if self.exception.is_some() {
@@ -2127,7 +2127,7 @@ impl Vm<'_> {
                 }
                 // a hooked property is not read here: get_property_ptr_ptr
                 // gives up and the caller's read_property runs the get hook
-                // (`zend_execute.c:3614`), so no ZVAL_DEREF of a `&get`
+                // (`execute.c:3614`), so no ZVAL_DEREF of a `&get`
                 // reference happens on this path
                 if mode == FetchMode::RefAssign {
                     self.plain_error("Cannot assign by reference to overloaded object");
@@ -2155,7 +2155,7 @@ impl Vm<'_> {
     }
 
     /// What `read_property`'s hooked branch leaves for a write-mode fetch
-    /// (`zend_object_handlers.c:829`/`:879`): a reference or an object is a
+    /// (`object_handlers.c:829`/`:879`): a reference or an object is a
     /// temporary the caller may write through, anything else is the
     /// "Indirect modification" error. Read modes keep the plain value.
     fn hooked_read_result(&mut self, o: &ZObj, name: &ZStr, mode: FetchMode, v: Zval) -> Loc {
@@ -2173,10 +2173,10 @@ impl Vm<'_> {
         Loc::Err
     }
 
-    /// `$x = &$o->p` on a hooked property (ZEND_FETCH_REF): get_property_ptr_ptr
+    /// `$x = &$o->p` on a hooked property (FETCH_REF): get_property_ptr_ptr
     /// gives up, so read_property runs the get hook with BP_VAR_W. A `&get`
     /// hook hands its reference back; any other value is the ordinary
-    /// write-mode fetch result (`zend_execute.c:3486`).
+    /// write-mode fetch result (`execute.c:3486`).
     fn hooked_ref_location(&mut self, o: &ZObj, info: &PropInfoRef) -> Loc {
         let v = self.read_hooked_property(o, info, &info.name, false);
         if self.exception.is_some() {
@@ -2210,7 +2210,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `$x = &$o->p` (`FETCH_OBJ_W` with `ZEND_FETCH_REF`): the slot itself,
+    /// `$x = &$o->p` (`FETCH_OBJ_W` with `FETCH_REF`): the slot itself,
     /// plus the typed property that will be bound to the new reference.
     pub(crate) fn property_slot_for_ref(
         &mut self,
@@ -2231,7 +2231,7 @@ impl Vm<'_> {
         // property_location follows refs; we need the slot itself
         if let Loc::Ptr(_) = loc {
             // a lazy proxy's own slot is always UNDEF; the reference belongs
-            // to the real instance (zend_std_get_property_ptr_ptr -> lazy_init)
+            // to the real instance (std_get_property_ptr_ptr -> lazy_init)
             if o.flags() & crate::object::oflags::LAZY_PROXY != 0
                 && crate::builtins::lazy::initialized(o)
             {
@@ -2242,11 +2242,11 @@ impl Vm<'_> {
             let scope = self.scope_of(fi);
             let ce = o.ce().clone();
             // property_location already reported the static-as-instance
-            // notice (Zend's get_property_ptr_ptr looks the property up once)
+            // notice (PHP's get_property_ptr_ptr looks the property up once)
             match self.prop_lookup_inner(&ce, name, scope.as_ref(), true) {
                 // a hooked property has no addressable slot: get_property_ptr_ptr
                 // gives up and read_property supplies the value, which the
-                // caller cannot bind (`zend_execute.c:3678`)
+                // caller cannot bind (`execute.c:3678`)
                 PropLookup::Slot(_, info) if mode != FetchMode::Ref && info.has_hooks() => {}
                 // get_property_ptr_ptr initializes a lazy slot before it hands
                 // out a pointer to it
@@ -2286,7 +2286,7 @@ impl Vm<'_> {
                 // `&get` hook's Loc::Ptr points into the reference it
                 // returned, which is what the caller must bind to. Inside the
                 // property's own hook the backing slot is the target
-                // (`zend_should_call_hook` is false there).
+                // (`should_call_hook` is false there).
                 PropLookup::Hooked(info)
                     if mode == FetchMode::Ref
                         || (!info.is_virtual() && self.in_property_hook(o, name, true)) =>
@@ -2303,7 +2303,7 @@ impl Vm<'_> {
         }
         // an unset typed property answered by `__get()`: the value read_property
         // returned still carries the property's declared type
-        // (`zend_std_read_property`'s prop_info argument)
+        // (`std_read_property`'s prop_info argument)
         if mode != FetchMode::Unset
             && matches!(loc, Loc::Temp(_))
             && let Some(me) = {
@@ -2486,7 +2486,7 @@ impl Vm<'_> {
                 };
                 // a failed increment leaves the value alone, but the write
                 // still runs and its error chains the pending one as
-                // `previous` (zend_post_incdec_overloaded_property)
+                // `previous` (post_incdec_overloaded_property)
                 let new = if self.exception.is_some() {
                     old.clone()
                 } else {
@@ -2504,7 +2504,7 @@ impl Vm<'_> {
 
     // ---- isset / unset --------------------------------------------------------------------------
 
-    /// `has_property` with `ZEND_PROPERTY_EXISTS`: a declared property counts
+    /// `has_property` with `PROPERTY_EXISTS`: a declared property counts
     /// even when its value is null (array.c:4700 does the EXISTS check first).
     pub fn property_exists_scoped(
         &mut self,
@@ -2527,7 +2527,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_std_has_property`.
+    /// `std_has_property`.
     pub fn isset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, check_empty: bool) -> bool {
         let scope = self.scope_of(fi);
         self.isset_property_scoped(o, name, scope.as_ref(), check_empty)
@@ -2560,7 +2560,7 @@ impl Vm<'_> {
         }
         let ce = o.ce().clone();
         // an initialized proxy forwards into the instance's own __isset guard
-        // (`zend_std_has_property` lazy_init; the instance guard is re-set so
+        // (`std_has_property` lazy_init; the instance guard is re-set so
         // its recursive `isset($this->$name)` does not re-enter __isset)
         if ce.magic.isset.is_some()
             && let Some(inst) = self.lazy_proxy_instance(o)
@@ -2605,7 +2605,7 @@ impl Vm<'_> {
                                 }
                                 // no __get: `retval` stays uninitialized, which
                                 // empty() sees as an empty value
-                                // (zend_object_handlers.c:928)
+                                // (object_handlers.c:928)
                                 None => true,
                             };
                         }
@@ -2616,7 +2616,7 @@ impl Vm<'_> {
                             return false;
                         };
                         // retry with the same guards, so the instance's own
-                        // __isset is not re-entered (zend_std_has_property)
+                        // __isset is not re-entered (std_has_property)
                         let set_guard = Self::guard_active(o, name, GUARD_ISSET);
                         let get_guard = Self::guard_active(o, name, GUARD_GET);
                         if !set_guard && !get_guard {
@@ -2650,7 +2650,7 @@ impl Vm<'_> {
                 .and_then(|d| d.query_str(name, Zval::clone))
                 .map(|v| v.deref()),
             PropLookup::Hooked(info) => {
-                // `zend_std_has_property` runs the get hook *without* a
+                // `std_has_property` runs the get hook *without* a
                 // lazy_init first: a ghost whose hook never touches its own
                 // backing slot stays uninitialized by isset()
                 // isset()/empty() run the get hook (not guarded, unlike
@@ -2666,7 +2666,7 @@ impl Vm<'_> {
                         return false;
                     }
                 } else if self.in_property_hook(o, name, false) {
-                    // inside this property's own hook, `zend_call_get_hook`
+                    // inside this property's own hook, `call_get_hook`
                     // falls back to the backing slot rather than re-entering
                     let i = info.slot as usize;
                     let v = o.props.borrow()[i].clone();
@@ -2715,7 +2715,7 @@ impl Vm<'_> {
                     return !v.is_some_and(|v| self.is_true(&v));
                 }
                 // no __get: the result stays uninitialized, so empty()
-                // sees an empty value (zend_object_handlers.c:928)
+                // sees an empty value (object_handlers.c:928)
                 return true;
             }
             return true;
@@ -2748,7 +2748,7 @@ impl Vm<'_> {
         check_empty
     }
 
-    /// `zend_std_unset_property`.
+    /// `std_unset_property`.
     pub fn unset_property(&mut self, fi: usize, o: &ZObj, name: &ZStr) {
         if crate::builtins::serialize::is_incomplete_obj(o) {
             crate::builtins::serialize::incomplete_throw(self, o, "modify a property");
@@ -2771,7 +2771,7 @@ impl Vm<'_> {
         self.unset_property_at(o, name, scope.as_ref(), fi);
     }
 
-    /// The body of `zend_std_unset_property` (also used for proxy forwarding).
+    /// The body of `std_unset_property` (also used for proxy forwarding).
     fn unset_property_at(
         &mut self,
         o: &ZObj,
@@ -2904,9 +2904,9 @@ impl Vm<'_> {
         name: &ZStr,
         is: bool,
     ) -> Zval {
-        // zend_std_read_property's uninit_error: a lazy backing slot that is
+        // std_read_property's uninit_error: a lazy backing slot that is
         // neither virtual nor in its own hook initializes the object first
-        // (this runs before the get hook, as in zend_std_read_property)
+        // (this runs before the get hook, as in std_read_property)
         if !info.is_virtual() && Self::must_init_slot(o, Some(info)) && !self.lazy_in_hook(o, name)
         {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
@@ -2978,7 +2978,7 @@ impl Vm<'_> {
         scope: Option<&Rc<ClassEntry>>,
     ) -> Option<Zval> {
         let in_hook = self.in_property_hook(o, name, true);
-        // zend_std_write_property checks the set visibility before it calls
+        // std_write_property checks the set visibility before it calls
         // the set hook and before a plain backing-slot write
         if info.flags & acc::PPP_SET_MASK != 0 && !Self::has_set_access(info, scope) {
             self.asymmetric_visibility_error(info, "modify", scope);
@@ -2992,7 +2992,7 @@ impl Vm<'_> {
                 Some(v)
             }
             _ => {
-                // zend_std_write_property's lazy_init: a lazy backing slot
+                // std_write_property's lazy_init: a lazy backing slot
                 // initializes the object before the (simple) write
                 if !info.is_virtual() && Self::must_init_slot(o, Some(info)) {
                     let inst = crate::builtins::lazy::init_lazy(self, o)?;
@@ -3019,7 +3019,7 @@ impl Vm<'_> {
 
     /// The parent-hook trampoline's `read_property`: it runs inside the hook
     /// of the overriding property, so the parent property's own hook would be
-    /// re-entered; `zend_should_call_hook` sees `$this` and skips it.
+    /// re-entered; `should_call_hook` sees `$this` and skips it.
     pub(crate) fn read_backing_property(&mut self, o: &ZObj, name: &ZStr) -> Zval {
         let ce = o.ce().clone();
         match self.prop_lookup(&ce, name, Some(&ce)) {
@@ -3054,7 +3054,7 @@ impl Vm<'_> {
         }
     }
 
-    /// The parent-hook trampoline's `write_property` (`zend_should_call_hook`).
+    /// The parent-hook trampoline's `write_property` (`should_call_hook`).
     pub(crate) fn write_backing_property(
         &mut self,
         o: &ZObj,
@@ -3082,7 +3082,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_is_in_hook`: the current frame is any hook of this property
+    /// `is_in_hook`: the current frame is any hook of this property
     /// (`prop_info->prototype == parent_info->prototype`) whose `$this` is
     /// this object.
     fn in_property_hook(&self, o: &ZObj, name: &[u8], _set: bool) -> bool {
@@ -3104,7 +3104,7 @@ impl Vm<'_> {
 
     // ---- static properties ----------------------------------------------------------------------
 
-    /// Resolve a static property cell (`zend_fetch_static_property_address`).
+    /// Resolve a static property cell (`fetch_static_property_address`).
     pub(crate) fn static_prop_cell(
         &mut self,
         fi: usize,
@@ -3159,7 +3159,7 @@ impl Vm<'_> {
         if !self.init_statics(ce) {
             return None;
         }
-        // `zend_std_get_static_property`: visibility is checked before the
+        // `std_get_static_property`: visibility is checked before the
         // static flag, so a private instance property says "cannot access"
         // rather than "undeclared static".
         let info = match ce.props.get(name) {
@@ -3206,7 +3206,7 @@ impl Vm<'_> {
             return None;
         }
         if ce.flags & cflags::TRAIT != 0 && !self.const_eval_silent {
-            // zend_std_read_static_property: a trait has no class storage of
+            // std_read_static_property: a trait has no class storage of
             // its own to read
             self.deprecated(format!(
                 "Accessing static trait property {}::${} is deprecated, it should only be accessed on a class using the trait",
@@ -3218,7 +3218,7 @@ impl Vm<'_> {
         Some((cell, info))
     }
 
-    /// `zend_typed_property_uninitialized_access` for a static property: a
+    /// `typed_property_uninitialized_access` for a static property: a
     /// read (`BP_VAR_R`/`BP_VAR_RW`) of an unset typed static is an Error.
     pub(crate) fn uninit_static_prop(&mut self, info: &PropInfo) {
         let decl = crate::class::class_by_id(info.ce);
@@ -3231,7 +3231,7 @@ impl Vm<'_> {
 
     // ---- methods ------------------------------------------------------------------------------------
 
-    /// `zend_std_get_method`: returns the function to call (possibly the
+    /// `std_get_method`: returns the function to call (possibly the
     /// `__call` trampoline: Err(Some(__call))) or raises an Error.
     pub(crate) fn find_method(
         &mut self,
@@ -3242,10 +3242,10 @@ impl Vm<'_> {
         self.find_method_ex(obj_ce, name, scope, false)
     }
 
-    /// `late_static` is `zend_std_get_static_method`: `static::` does not
+    /// `late_static` is `std_get_static_method`: `static::` does not
     /// substitute the calling scope's private method the way an instance
-    /// call does (`zend_get_parent_private_method` lives only in
-    /// `zend_std_get_method`).
+    /// call does (`get_parent_private_method` lives only in
+    /// `std_get_method`).
     pub(crate) fn find_method_ex(
         &mut self,
         obj_ce: &Rc<ClassEntry>,
@@ -3337,7 +3337,7 @@ impl Vm<'_> {
             if f.scope != scope.map(|s| s.id) {
                 if f.flags & acc::CHANGED != 0 && !late_static {
                     // the calling scope's own private method wins over the
-                    // inherited prototype (`zend_get_parent_private_method`)
+                    // inherited prototype (`get_parent_private_method`)
                     if let Some(s) = scope
                         && obj_ce.instance_of(s)
                         && let Some(pf) = s.methods.get(lc)
@@ -3514,7 +3514,7 @@ impl Vm<'_> {
                 return None;
             }
             if b.no_new {
-                // `zend_closures.c` vs `zend_generators.c`/`zend_fibers.c`
+                // `closures.c` vs `generators.c`/`fibers.c`
                 if ce.name.as_bytes().eq_ignore_ascii_case(b"closure") {
                     self.plain_error(format!(
                         "Instantiation of class {} is not allowed",
@@ -3536,7 +3536,7 @@ impl Vm<'_> {
         if !self.ensure_class_constants(ce) {
             return None;
         }
-        // `zend_update_class_constants` also evaluates static-property ASTs,
+        // `update_class_constants` also evaluates static-property ASTs,
         // so `new` reports an undefined constant in the default
         if !self.init_statics(ce) {
             return None;
@@ -3570,14 +3570,14 @@ impl Vm<'_> {
         v.clone()
     }
 
-    /// `zend_objects_clone_obj` + __clone.
+    /// `objects_clone_obj` + __clone.
     pub fn clone_object(&mut self, o: &ZObj) -> Option<ZObj> {
         let fi = self.frames.len() - 1;
         let scope = self.scope_of(self.user_frame_idx().unwrap_or(fi));
         self.clone_object_scoped(o, scope.as_ref())
     }
 
-    /// ZEND_CLONE / clone(): `scope` is the executing class scope.
+    /// CLONE / clone(): `scope` is the executing class scope.
     pub fn clone_object_scoped(
         &mut self,
         o: &ZObj,
@@ -3633,7 +3633,7 @@ impl Vm<'_> {
             crate::builtins::lazy::init_lazy(self, o)?;
         }
         if lazy {
-            // zend_lazy_object_clone: a proxy clones the proxy shell and its
+            // lazy_object_clone: a proxy clones the proxy shell and its
             // real instance, and never calls __clone
             return crate::builtins::lazy::clone_object(self, o);
         }
@@ -3683,7 +3683,7 @@ impl Vm<'_> {
 
     // ---- casts ------------------------------------------------------------------------------------------
 
-    /// `zend_std_cast_object_tostring`.
+    /// `std_cast_object_tostring`.
     pub fn object_to_string(&mut self, o: &ZObj) -> Option<ZStr> {
         if let Some(r) = crate::builtins::classes::object_cast_string(self, o) {
             return r;
@@ -3691,7 +3691,7 @@ impl Vm<'_> {
         match o.ce().magic.tostring.clone() {
             Some(f) => {
                 let r = self.call_method_func(o.clone(), f, Vec::new())?;
-                // zend_std_cast_object_tostring unwraps a reference return
+                // std_cast_object_tostring unwraps a reference return
                 match r.deref() {
                     Zval::Str(s) => Some(s),
                     other => {
@@ -3707,7 +3707,7 @@ impl Vm<'_> {
                 }
             }
             None => {
-                // zend_std_cast_object_tostring raises this only while no
+                // std_cast_object_tostring raises this only while no
                 // exception is pending: a comparator that keeps converting
                 // after the first failure must not chain a second Error
                 if self.exception.is_none() {
@@ -3723,7 +3723,7 @@ impl Vm<'_> {
 
     /// Properties as an array with mangled names (`(array)` cast,
     /// `get_properties`), slots first then dynamic. The cast reads the
-    /// handlers' table directly (`ZEND_PROP_PURPOSE_ARRAY_CAST`), so a hooked
+    /// handlers' table directly (`PROP_PURPOSE_ARRAY_CAST`), so a hooked
     /// property shows its backing slot, not the get hook's value.
     pub fn object_to_array(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
         // a shadowed private property has one slot per declaring class, so the
@@ -3733,7 +3733,7 @@ impl Vm<'_> {
         } else {
             self.object_raw_props(o, for_debug)
         };
-        // zend_proptable_to_symtable: a numeric-string property name becomes
+        // proptable_to_symtable: a numeric-string property name becomes
         // an integer key on the way into a symtable
         let mut out = ZArray::with_capacity(a.len());
         for (k, v) in a.iter() {
@@ -3746,7 +3746,7 @@ impl Vm<'_> {
         out
     }
 
-    /// The property table itself (`ZEND_PROP_PURPOSE_VAR_EXPORT`): a dynamic
+    /// The property table itself (`PROP_PURPOSE_VAR_EXPORT`): a dynamic
     /// property keeps its name as a string key, even a numeric one.
     pub fn object_raw_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
         // a class with hooks builds its own table, and for VAR_EXPORT the
@@ -3761,7 +3761,7 @@ impl Vm<'_> {
         if crate::builtins::classes::hooked_props(o) {
             return self.hooked_object_props(o, HookedProps::VarExport);
         }
-        // ZEND_PROP_PURPOSE_VAR_EXPORT initializes a lazy object
+        // PROP_PURPOSE_VAR_EXPORT initializes a lazy object
         if crate::builtins::lazy::must_init(o) {
             let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
                 return ZArray::new();
@@ -3779,7 +3779,7 @@ impl Vm<'_> {
         self.object_std_props(o, false)
     }
 
-    /// `convert_to_array` (zend_operators.c:843): a Closure is not unwrapped
+    /// `convert_to_array` (operators.c:843): a Closure is not unwrapped
     /// into its property table, it becomes element 0; everything else is the
     /// `(array)` cast.
     pub fn convert_to_array(&mut self, v: &Zval) -> ZArray {
@@ -3797,14 +3797,14 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_get_properties_no_lazy_init` as a mangled-name array: the
-    /// `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`).
-    /// The `(array)` cast (`ZEND_PROP_PURPOSE_ARRAY_CAST`): as
-    /// `zend_get_properties_for`, it goes through the object's
+    /// `get_properties_no_lazy_init` as a mangled-name array: the
+    /// `(array)` cast (`PROP_PURPOSE_ARRAY_CAST`).
+    /// The `(array)` cast (`PROP_PURPOSE_ARRAY_CAST`): as
+    /// `get_properties_for`, it goes through the object's
     /// `get_properties` handler — SimpleXML's `sxe_get_properties` and the
     /// DOM/XMLReader views are non-std tables that only exist there.
     pub fn object_to_array_no_init(&mut self, o: &ZObj) -> ZArray {
-        // ZEND_PROP_PURPOSE_ARRAY_CAST reads the handlers' table, so a hooked
+        // PROP_PURPOSE_ARRAY_CAST reads the handlers' table, so a hooked
         // property shows its backing slot rather than the get hook's value
         let a = if Self::use_standard_hooked_cast(o) {
             self.object_slot_table(o)
@@ -3813,7 +3813,7 @@ impl Vm<'_> {
         {
             hooked
         } else {
-            // no properties hash yet: `zend_std_build_object_properties_array`
+            // no properties hash yet: `std_build_object_properties_array`
             return self.std_array_cast(o);
         };
         let mut out = ZArray::with_capacity(a.len());
@@ -3837,7 +3837,7 @@ impl Vm<'_> {
 
     /// `(array)` of a std object whose properties hash was never built.
     /// A reference held only by the property is copied as its value
-    /// (`zend_std_build_object_properties_array`).
+    /// (`std_build_object_properties_array`).
     fn std_array_cast(&mut self, o: &ZObj) -> ZArray {
         if o.flags() & crate::object::oflags::LAZY_PROXY != 0
             && crate::builtins::lazy::initialized(o)
@@ -3847,7 +3847,7 @@ impl Vm<'_> {
         }
         let ce = o.ce().clone();
         // a dynamic property builds the properties hash, and that path keeps
-        // the reference (`zend_proptable_to_symtable`)
+        // the reference (`proptable_to_symtable`)
         let unwrap_sole = o.dyn_props.borrow().is_none();
         let mut entries = Vec::new();
         let props = o.props.borrow();
@@ -3880,7 +3880,7 @@ impl Vm<'_> {
         out
     }
 
-    /// `zend_get_properties_no_lazy_init`: the property table without
+    /// `get_properties_no_lazy_init`: the property table without
     /// triggering initialization; an initialized proxy forwards to its
     /// real instance.
     pub fn object_props_no_init(&mut self, o: &ZObj) -> ZArray {
@@ -3890,7 +3890,7 @@ impl Vm<'_> {
             let inst = crate::builtins::lazy::get_instance(o);
             return self.object_props_no_init(&inst);
         }
-        // zend_std_get_properties: the object's own declared + dynamic
+        // std_get_properties: the object's own declared + dynamic
         // properties, without any `get_properties` handler
         self.object_std_props(o, true)
     }
@@ -4058,7 +4058,7 @@ impl Vm<'_> {
 
     /// The declared + dynamic properties, without any `get_properties` handler.
     ///
-    /// `for_debug` selects `ZEND_PROP_PURPOSE_DEBUG`, which does not
+    /// `for_debug` selects `PROP_PURPOSE_DEBUG`, which does not
     /// initialize a lazy object; every other purpose does.
     pub fn object_std_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
         self.object_std_props_with(o, for_debug, None)
@@ -4083,7 +4083,7 @@ impl Vm<'_> {
             let key = Key::Str(mangle_prop_name(info));
             let v = &props[info.slot as usize];
             let value = if v.is_undef() {
-                // Zend's standard table retains the bucket for an unset slot.
+                // PHP's standard table retains the bucket for an unset slot.
                 let Some(value) = overlay.and_then(|table| table.query(&key, Zval::clone)) else {
                     continue;
                 };
@@ -4096,7 +4096,7 @@ impl Vm<'_> {
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             // integer keys survive here: object_properties_load inserts them
-            // with zend_hash_index_update during unserialize
+            // with hash_index_update during unserialize
             for (k, v) in d.iter() {
                 entries.push((k.clone(), v.clone()));
             }

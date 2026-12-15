@@ -1373,7 +1373,7 @@ impl<'a> ImageInfo<'a> {
                 }
                 match value {
                     Some(v) => {
-                        // zend_strnlen(value, length)
+                        // strnlen(value, length)
                         let lim = length.min(v.len());
                         let n = match v[..lim].iter().position(|&c| c == 0) {
                             Some(p) => p,
@@ -3700,7 +3700,7 @@ impl ImageInfo<'_> {
     }
 }
 
-/// `zend_multibyte_encoding_converter` as EXIF uses it: a bad encoding name or
+/// `multibyte_encoding_converter` as EXIF uses it: a bad encoding name or
 /// unconvertible input drops back to the raw bytes.
 fn convert_bytes(to: &[u8], from: &[u8], input: &[u8]) -> Option<Vec<u8>> {
     let to = lookup_enc(to)?;
@@ -4030,7 +4030,7 @@ fn image_type_to_mime_type(t: i32) -> &'static str {
 // =====================================================================================
 
 /// `exif_read_data`'s and `exif_thumbnail`'s opening of a path: `STREAM_MUST_SEEK
-/// | IGNORE_PATH` and *no* REPORT_ERRORS, so a failed open prints only Zend's
+/// | IGNORE_PATH` and *no* REPORT_ERRORS, so a failed open prints only PHP's
 /// "Unable to open file".
 fn open_exif_path(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Stream> {
     if path.is_empty() {
@@ -4464,7 +4464,7 @@ fn exif_thumbnail(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::new(data))
 }
 
-/// `ZEND_TRY_ASSIGN_REF_LONG`: a reference is written, anything else ignored.
+/// `TRY_ASSIGN_REF_LONG`: a reference is written, anything else ignored.
 fn set_ref(v: &Zval, val: Zval) {
     if let Zval::Ref(r) = v {
         r.set(val);
@@ -4703,7 +4703,7 @@ fn svg_dimension(value: &str) -> Option<(u32, String)> {
     if digits.is_empty() || !unit.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return None;
     }
-    // PHP parses a signed zend_long and stores the result in an unsigned int.
+    // PHP parses a signed integer and stores the result in an unsigned int.
     let dimension = digits.parse::<i64>().unwrap_or(i64::MAX) as u32;
     let unit = if unit.is_empty() { "px" } else { unit };
     Some((dimension, unit.to_owned()))
@@ -5651,7 +5651,7 @@ fn getimagesize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let use_info = args.len() > 1;
     let mut info_arr = crate::array::ZArray::new();
     if use_info {
-        // zend_try_array_init() clears the output before opening the file;
+        // try_array_init() clears the output before opening the file;
         // releasing its previous value may run user destructors.
         if !try_init_output_array(vm, args, 1, Zval::arr(info_arr.clone())) {
             return Zval::Null;
@@ -5689,13 +5689,13 @@ fn getimagesizefromstring(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-/// `ZEND_TRY_ASSIGN_REF`: write through the caller's reference when the
+/// `TRY_ASSIGN_REF`: write through the caller's reference when the
 /// argument is by-ref, otherwise just update the local slot.
 fn write_output_arg(vm: &mut Vm, args: &mut CallArgs, idx: usize, v: Zval) {
     if !replace_output_arg(args, idx, v) {
         return;
     }
-    // zend_try_array_init() releases the old value synchronously, before the
+    // try_array_init() releases the old value synchronously, before the
     // builtin continues to open or inspect the image.
     vm.run_dtors();
 }
@@ -5722,7 +5722,7 @@ fn try_init_output_array(vm: &mut Vm, args: &mut CallArgs, idx: usize, v: Zval) 
     let Some(slot) = args.get(idx) else {
         return false;
     };
-    // zend_try_array_init() destroys the previous value while the output zval
+    // try_array_init() destroys the previous value while the output zval
     // is NULL. A destructor that reads the same referenced variable observes
     // null, and a thrown exception prevents the new array from being stored.
     if let Zval::Ref(r) = &*slot {

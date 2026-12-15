@@ -107,7 +107,7 @@ pub unsafe extern "C" fn php_rs_lexbor_malloc(size: usize) -> *mut c_void {
     track_alloc(size);
     charge_alloc(size, out as usize);
     if crate::mem::overflow_pending() {
-        // Soft trip after a successful charge: keep Zend's "allocate then
+        // Soft trip after a successful charge: keep PHP's "allocate then
         // notice" shape for small/page growth while still returning the block
         // so lexbor can finish or fail on the next request.
     }
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn php_rs_lexbor_realloc(dst: *mut c_void, size: usize) ->
     let size = size.max(1);
     let old_base = unsafe { base_of(dst) };
     let old_size = unsafe { stored_size(old_base) };
-    // Zend grow checks `new_mapped - old_mapped` (`zend_mm_check_limit`) and
+    // On growth PHP checks `new_mapped - old_mapped` (`mm_check_limit`) and
     // reports that page delta. Preflighting the full new size made HTML
     // convert's work_list report multi-megabyte "tried to allocate" values.
     // A +128 work_list expand is 40960 bytes; prefer at least that grow's own

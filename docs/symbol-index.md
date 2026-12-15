@@ -98,9 +98,8 @@ Identical build inputs produce identical bytes. [Index implementation](../crates
 - **Classes, interfaces, traits, enums and functions.** Strip the leading
   `\` and lowercase ASCII characters. At runtime, a stack-allocated
   `[u8; 128]` buffer keeps key normalization off the heap.
-- **Constants.** `canonicalize_const_key` follows
-  `zend_register_constant` by lowercasing the namespace and preserving the
-  short name's case. For example, `\APP\CONFIG\MAX_ITEMS` resolves to
+- **Constants.** `canonicalize_const_key` lowercases the namespace and
+  preserves the case of the short name. For example, `\APP\CONFIG\MAX_ITEMS` resolves to
   `App\Config\MAX_ITEMS`. The lowercase short name in
   `\app\config\max_items` refers to a different key.
 

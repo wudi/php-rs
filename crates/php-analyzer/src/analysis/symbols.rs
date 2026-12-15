@@ -3092,7 +3092,7 @@ impl Walker<'_> {
                 );
             }
             ExprKind::StaticProp(class, name) => {
-                // `Foo::$bar` is a property fetch, not a variable read. Zend
+                // `Foo::$bar` is a property fetch, not a variable read. PHP
                 // parses the `$bar` as a simple variable expression; record it
                 // as a member reference so navigation and diagnostics see it.
                 self.expr(class);

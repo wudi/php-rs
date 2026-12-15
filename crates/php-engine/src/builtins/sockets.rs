@@ -224,7 +224,7 @@ fn timeout_or_default(vm: &Vm, args: &CallArgs, i: usize) -> f64 {
 /// `PHP_TIMEOUT_ULL_MAX / 1000000`: the largest accepted timeout in seconds.
 const TIMEOUT_MAX: f64 = u64::MAX as f64 / 1000000.0;
 
-/// Assign a by-ref argument, ignoring a non-reference (ZEND_TRY_ASSIGN_REF).
+/// Assign a by-ref argument, ignoring a non-reference (TRY_ASSIGN_REF).
 fn set_ref(args: &CallArgs, i: usize, v: Zval) {
     if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
@@ -1184,8 +1184,8 @@ fn stream_socket_client(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Err((code, msg)) => {
             // transports.c allocates the stream before connecting, so a failed
             // connect still spends its resource id: php_stream_xport_create's
-            // failure path closes the stream, and zend_list never reuses an
-            // index (zend_list.c:36).
+            // failure path closes the stream, and list never reuses an
+            // index (list.c:36).
             crate::resource::burn_resource_id(vm);
             // network.c prints a resolution failure as its own warning first
             if msg.starts_with("php_network_getaddresses:") {
@@ -1747,7 +1747,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut CallArgs, persistent: bool) -> Zval {
         }
         Err((code, msg)) => {
             // fsock.c's php_stream_xport_create allocates the stream first, so
-            // a failed connect spends its resource id (zend_list.c:36)
+            // a failed connect spends its resource id (list.c:36)
             crate::resource::burn_resource_id(vm);
             if msg.starts_with("php_network_getaddresses:") {
                 vm.warn(format!("{fname}(): {msg}"));

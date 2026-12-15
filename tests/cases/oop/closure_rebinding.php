@@ -1,5 +1,5 @@
 <?php
-// Rebinding validation (zend_valid_closure_binding), fromCallable's own
+// Rebinding validation (valid_closure_binding), fromCallable's own
 // diagnostics, fake-closure static variables, and attribute closures' names.
 
 function freefn($a) {}

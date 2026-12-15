@@ -289,7 +289,7 @@ fn limits(vm: &Vm) -> (i64, i64) {
     )
 }
 
-/// the match-limits of `_php_mb_onig_search` (`!ZEND_LONG_UINT_OVFL`)
+/// the match-limits of `_php_mb_onig_search` (`!LONG_UINT_OVFL`)
 fn set_mp_search(vm: &Vm, mp: *mut sys::OnigMatchParam) {
     let (stack, retry) = limits(vm);
     let fits = |v: i64| (0..=u32::MAX as i64).contains(&v);

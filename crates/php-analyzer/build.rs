@@ -1100,6 +1100,10 @@ fn language_level(expr: &Expr) -> Option<Minor> {
 // In other extensions, an unqualified @since normally describes the
 // package's release and does not constrain the target PHP interpreter.
 fn php_doc_versions(file: &str) -> bool {
+    // The upstream stub directory uses the product name of its PHP build.
+    if file.ends_with("/OPcache.php") {
+        return true;
+    }
     matches!(
         file.split('/').next().unwrap_or(""),
         "Core"
@@ -1171,7 +1175,6 @@ fn php_doc_versions(file: &str) -> bool {
             | "xmlrpc"
             | "xmlwriter"
             | "xsl"
-            | "Zend OPcache"
             | "zip"
             | "zlib"
     )

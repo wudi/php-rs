@@ -193,7 +193,7 @@ impl ReturnBuf {
 
     /// `i_smart_str_erealloc` + fallible huge page charging.
     fn grow_to(&mut self, need: usize) -> bool {
-        // zend_smart_str.c: SMART_STR_OVERHEAD / START_SIZE / PAGE
+        // smart_str.c: SMART_STR_OVERHEAD / START_SIZE / PAGE
         const OVERHEAD: usize = 25;
         const START_LEN: usize = 256 - OVERHEAD;
         const PAGE: usize = 4096;
@@ -2966,7 +2966,7 @@ fn curl_multi_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let max = i32::MAX as f64 / 1000.0;
     if !(0.0..=max).contains(&timeout) {
-        // zend_argument_value_error(..., "%f", INT_MAX / 1000.0)
+        // argument_value_error(..., "%f", INT_MAX / 1000.0)
         vm.arg_value_error(2, &format!("must be between 0 and {max:.6}"));
         return Zval::Null;
     }

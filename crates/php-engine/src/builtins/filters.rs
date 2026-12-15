@@ -644,7 +644,7 @@ fn run_user(
     // callback, only a warning is raised
     let held = f.borrow().stream.as_ref().and_then(|w| w.upgrade());
     let saved_nofclose = held.as_ref().map(|r| r.no_fclose.replace(true));
-    // has_property(ZEND_PROPERTY_EXISTS) counts a dynamic property too
+    // has_property(PROPERTY_EXISTS) counts a dynamic property too
     let has_stream = obj.ce().props.contains_key(&name)
         || obj
             .dyn_props

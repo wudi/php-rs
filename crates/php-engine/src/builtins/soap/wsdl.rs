@@ -3026,7 +3026,7 @@ fn schema_metadata(definitions: &[Definition]) -> Result<Schema, String> {
             );
         }
     }
-    // Mirrors zend_hash_num_elements(sdl->types) while descriptions are built:
+    // Mirrors hash_num_elements(sdl->types) while descriptions are built:
     // each named type and each list/union anonymous member increments it.
     let mut types_registered = 0usize;
     for (definition, schema) in schemas {

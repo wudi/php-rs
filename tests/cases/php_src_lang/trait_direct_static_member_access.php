@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/traits/direct_static_member_access.phpt
+// php-src engine test: traits/direct_static_member_access.phpt
 
 trait T {
     public static $foo;

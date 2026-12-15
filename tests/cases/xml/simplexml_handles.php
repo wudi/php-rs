@@ -1,6 +1,6 @@
 <?php
 // The object handles var_dump prints: SimpleXML views take store slots in the
-// order Zend allocates and frees them. A chain fetch frees each intermediate
+// order PHP allocates and frees them. A chain fetch frees each intermediate
 // view as soon as the next fetch has read it, foreach's wrapper slot is taken
 // before rewind() builds the first child, and the get_properties table stays
 // on the object (so an array cast's views outlive the cast).

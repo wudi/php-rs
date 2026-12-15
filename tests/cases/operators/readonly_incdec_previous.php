@@ -1,6 +1,6 @@
 <?php
 // increment_function's error stays pending, then the readonly write error
-// chains it as `previous` (zend_post_incdec_overloaded_property).
+// chains it as `previous` (post_incdec_overloaded_property).
 class T {
     public readonly object $p;
     public readonly int $i;

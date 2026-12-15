@@ -88,7 +88,7 @@ unsafe extern "C" fn out_write(ctx: *mut c_void, buffer: *const c_char, len: c_i
 }
 
 unsafe extern "C" fn out_close(ctx: *mut c_void) -> c_int {
-    // php-src frees the smart_str here (streams: `zend_list_delete`)
+    // php-src frees the smart_str here (streams: `list_delete`)
     drop(unsafe { Box::from_raw(ctx as *mut WriterOut) });
     0
 }
@@ -196,7 +196,7 @@ fn done(ret: c_int) -> Zval {
 
 // ---- construction ----------------------------------------------------------------------------
 
-/// `object_init_with_constructor(Z_CE_P(ZEND_THIS), 0, NULL)`: the class the
+/// `object_init_with_constructor(Z_CE_P(THIS), 0, NULL)`: the class the
 /// static method was called on, its constructor run if it has one.
 fn new_static(vm: &mut Vm, ptr: ffi::xmlTextWriterPtr, out: *mut WriterOut, memory: bool) -> Zval {
     let Some(ce) = vm.frames.last().and_then(|f| f.called_scope.clone()) else {

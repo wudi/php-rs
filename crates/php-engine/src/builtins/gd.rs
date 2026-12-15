@@ -3040,7 +3040,7 @@ fn matrix_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<[f64; 6]> 
     }
     let mut m = [0f64; 6];
     for (i, cell) in m.iter_mut().enumerate() {
-        // zend_hash_index_find_deref: a reference element resolves to its value
+        // hash_index_find_deref: a reference element resolves to its value
         match a.get_int(i as i64).map(|z| z.deref().clone()) {
             Some(z @ (Zval::Long(_) | Zval::Double(_) | Zval::Str(_))) => {
                 *cell = crate::vm::ops::to_double(&z)

@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn array_headers_cow_box_copies_and_extraction_match_physical_observations() {
         use crate::array::{ArrayHandle, BoxArray, ZArray};
-        // Zend reserves eight zvals and two hash slots for these packed copies.
+        // PHP reserves eight zvals and two hash slots for these packed copies.
         const PACKED_REQUEST: usize = 8 * 16 + 8;
         reset_request();
         calibrate();

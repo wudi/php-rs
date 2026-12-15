@@ -44,7 +44,7 @@ pub(super) fn number_temporaries(ops: &mut [Op], cvs: u32, count: u32) -> (u32, 
     let mut new_live = Vec::new();
     for ip in 0..ops.len() {
         let op = &ops[ip];
-        // ZEND_FREE_ON_RETURN attributes exceptions to the loop's own free.
+        // FREE_ON_RETURN attributes exceptions to the loop's own free.
         // A nested loop's tail may itself have a forwarding distance.
         if matches!(op.code, Opcode::Free | Opcode::FeFree)
             && op.ext & 1 != 0

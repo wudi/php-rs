@@ -1141,7 +1141,7 @@ fn levenshtein(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         set_error(vm, "Error converting input string to UTF-16");
         return Zval::Bool(false);
     };
-    // `ZEND_HAS_OOM()`: the conversion's allocation tripped memory_limit, and
+    // `HAS_OOM()`: the conversion's allocation tripped memory_limit, and
     // the O(n^2) loop below would run to completion before the VM noticed.
     if crate::mem::overflow_pending() {
         return Zval::Null;

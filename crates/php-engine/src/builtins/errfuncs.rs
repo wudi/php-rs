@@ -10,7 +10,7 @@ use crate::vm::ops::to_long;
 use crate::vm::{E, Vm};
 use crate::zval::{ZStr, Zval};
 
-/// `ZEND_FUNCTION(exit)`. `die` is the same function.
+/// `exit()`. `die` is the same function.
 pub(crate) fn exit_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if vm.exception.is_some() || vm.bailout || vm.is_exiting() {
         return Zval::Null;
@@ -344,7 +344,7 @@ fn register_tick_function(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 fn unregister_tick_function(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cb = arg(a, 0);
-    // zend_fcc_equals: same function (or same object + method)
+    // fcc_equals: same function (or same object + method)
     let key = crate::vm::calls::callable_name(&cb);
     if let Some(i) = vm
         .tick_functions
@@ -368,7 +368,7 @@ pub use super::ini_config::*;
 fn set_include_path(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let old = vm.include_path.clone();
     let new = vm.to_zstr(&arg(a, 0)).unwrap_or_default();
-    // zend_alter_ini_entry_ex with PHP_INI_USER: an empty value is refused
+    // alter_ini_entry_ex with PHP_INI_USER: an empty value is refused
     // and the old one stays
     if new.is_empty() {
         return Zval::Bool(false);
@@ -495,8 +495,8 @@ fn gc_enabled(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Bool(crate::vm::gc::enabled())
 }
 fn gc_enable(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    // zend_builtin_functions.c:186: both go through the INI entry, so
-    // ini_get('zend.enable_gc') follows
+    // builtin_functions.c:186: both go through the INI entry, so
+    // ini_get() reflects the new GC state
     set_gc_ini(vm, "1");
     Zval::Null
 }
@@ -505,7 +505,7 @@ fn gc_disable(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-/// `zend_alter_ini_entry_chars("zend.enable_gc", ...)`: OnUpdateGCEnabled.
+/// Keep the GC setting and the collector state in sync.
 fn set_gc_ini(vm: &mut Vm, value: &str) {
     crate::vm::gc::set_enabled(value != "0");
     vm.ini
@@ -802,7 +802,7 @@ pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 }
 
 /// Module version reported by phpversion(). Unlike the other module lookups,
-/// zend_get_module_version uses strlen(), so a NUL terminates the module name.
+/// get_module_version uses strlen(), so a NUL terminates the module name.
 pub fn extension_version(extension: &[u8]) -> Option<&'static str> {
     let end = extension
         .iter()
@@ -826,8 +826,8 @@ fn phpversion(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::from(super::constants::PHP_VERSION)
 }
 
-fn zend_version(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    // ZEND_VERSION of the pinned PHP 8.5.14-dev reference.
+fn engine_version(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
+    // VERSION of the pinned PHP 8.5.14-dev reference.
     Zval::from("4.5.14-dev")
 }
 
@@ -1373,15 +1373,15 @@ fn extension_loaded(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 // Keep the existing Rust API available while callers move to the registry.
 pub use super::extensions::EXTENSIONS;
 
-/// `get_loaded_extensions()` (zend_builtin_functions.c): PHP modules in
-/// module_registry order, or the separate Zend extension list.
+/// `get_loaded_extensions()` (builtin_functions.c): PHP modules in
+/// module_registry order, or the separate engine extension list.
 fn get_loaded_extensions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    let zend = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
+    let engine_only = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     Zval::arr(
         vm.extension_registry()
             .definitions()
             .iter()
-            .filter(|module| !zend || module.is_zend_extension)
+            .filter(|module| !engine_only || module.is_zend_extension)
             .map(|module| Zval::from(module.name))
             .collect(),
     )
@@ -1473,10 +1473,10 @@ fn get_current_user(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::empty())
 }
 
-/// `get_extension_funcs()` (Zend/zend_builtin_functions.c:2263).
+/// `get_extension_funcs()` (builtin_functions.c:2263).
 fn get_extension_funcs(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-    // Zend accepts this historical alias only for get_extension_funcs().
+    // PHP accepts this historical alias only for get_extension_funcs().
     let name = if name == b"zend" {
         b"Core".as_slice()
     } else {
@@ -1586,7 +1586,7 @@ fn ignore_user_abort(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Long(old as i64)
 }
 
-/// `zend_ini_parse_bool` (zend_ini.c:563).
+/// `ini_parse_bool` (ini.c:563).
 pub(super) fn ini_parse_bool(s: &[u8]) -> bool {
     let ci = |w: &[u8]| s.len() == w.len() && s.eq_ignore_ascii_case(w);
     if ci(b"true") || ci(b"yes") || ci(b"on") {
@@ -1679,7 +1679,7 @@ fn headers_sent(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if let Some(Zval::Ref(r)) = a.first().as_deref() {
         if r.has_sources() {
             // typed reference: the new string is stored before the old
-            // value's destructor (`zend_try_assign_typed_ref_string`)
+            // value's destructor (`try_assign_typed_ref_string`)
             r.set(Zval::Str(file));
         } else {
             // `zval_ptr_safe_dtor` nulls the zval before the destructor, so
@@ -1754,7 +1754,7 @@ const ASSERT_WARNING: usize = 2;
 const ASSERT_EXCEPTION: usize = 3;
 
 /// `assert()` (assert.c:175). A call the compiler recognizes skips this when
-/// `zend.assertions <= 0`; a dynamic one reaches it and returns true then.
+/// assertions are disabled; a dynamic one reaches it and returns true then.
 fn assert_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if !vm.ext.assert_flags[ASSERT_ACTIVE] || vm.assertions <= 0 {
         return Zval::Bool(true);
@@ -1815,7 +1815,7 @@ fn assert_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     if vm.ext.assert_flags[ASSERT_BAIL] {
         // the callback may have thrown. Report that as a warning, then
-        // stop the request (assert.c: zend_exception_error + unwind_exit)
+        // stop the request (assert.c: exception_error + unwind_exit)
         if vm.exception.is_some() {
             vm.uncaught_exception_with(E::WARNING);
         }
@@ -1861,7 +1861,7 @@ fn assert_options(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let old = vm.ext.assert_flags[idx];
     if set {
         // the string goes through the INI handler, so ini_get() agrees, but
-        // ZEND_INI_STAGE_ASSERT_OPTIONS suppresses the deprecation
+        // INI_STAGE_ASSERT_OPTIONS suppresses the deprecation
         let s = vm.zval_to_bytes_silent(&arg(a, 1));
         vm.ext.assert_no_deprecate += 1;
         let name = match idx {
@@ -1952,7 +1952,7 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
     php_function!("standard", memory_reset_peak_usage() -> void),
     php_function!("standard", php_sapi_name() -> (false|string)),
     php_function!("standard", phpversion(php_param!(extension: (null|string) = php_default!(null))) -> (false|string)),
-    php_function!("Core", zend_version() -> string),
+    php_function!("Core", "zend_version" => engine_version() -> string),
     #[cfg(not(target_os = "wasi"))]
     php_function!("standard", php_uname(
         php_param!(mode: string = ("'a'", crate::constexpr::CExpr::Lit(crate::zval::Zval::Str(crate::zval::ZStr::from_slice(b"a")))))
@@ -2033,7 +2033,7 @@ mod tests {
     use super::*;
 
     /// `-d error_log=...`: the startup ini scanner substitutes constants and
-    /// folds the bit operators (`zend_ini_scanner.l` ST_VALUE)
+    /// folds the bit operators (`ini_scanner.l` ST_VALUE)
     #[test]
     fn ini_value_scanner() {
         let mut vm = Vm::new();

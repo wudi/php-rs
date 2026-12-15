@@ -235,7 +235,7 @@ fn is_space(c: u8) -> bool {
 
 /// `BG(ctype_string)`: the current `LC_CTYPE` name, `None` for the C locale
 /// (string.c:5054, "C locale is represented as NULL"). A `setlocale(LC_CTYPE)`
-/// only sets it; `zend_reset_lc_ctype_locale()` at startup does not (main.c:2297).
+/// only sets it; `reset_lc_ctype_locale()` at startup does not (main.c:2297).
 fn ctype_string() -> Option<Vec<u8>> {
     CURRENT_CTYPE.with(|c| c.borrow().clone())
 }
@@ -819,8 +819,8 @@ fn remember_valid_utf8(s: &ZStr) {
 fn substr(s: &[u8], a: usize, b: usize) -> Zval {
     if b < a {
         // `populate_match_value_str` subtracts the PCRE2 offsets in size_t.
-        // `end < start` wraps to a huge length, and `zend_string_safe_falloc`
-        // dies in `zend_mm_panic` (`SIZE_MAX * 1 + 32`, no Fatal error line).
+        // `end < start` wraps to a huge length, and `string_safe_falloc`
+        // dies in `mm_panic` (`SIZE_MAX * 1 + 32`, no Fatal error line).
         let len = b.wrapping_sub(a);
         let overhead = (24u64 + 1 + 7) & !7;
         if len.checked_add(overhead as usize).is_none() {
@@ -977,7 +977,7 @@ fn match_impl(
 ) -> Zval {
     let subject: &[u8] = subject_str;
     if let Some(sp) = subpats {
-        // zend_try_array_init releases the old payload with the untyped
+        // try_array_init releases the old payload with the untyped
         // output set to null. A destructor can read it or reenter PCRE.
         let empty = Zval::new_arr();
         if let Zval::Ref(r) = sp

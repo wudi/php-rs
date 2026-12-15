@@ -1572,7 +1572,7 @@ fn get_storage(vm: &mut Vm, arg: i64) -> Result<Option<Zval>, ()> {
             return Err(());
         }
     };
-    // zend_is_auto_global: $_ENV is created at its first reference
+    // is_auto_global: $_ENV is created at its first reference
     vm.activate_auto_global(slot);
     vm.create_jit_globals();
     Ok(match vm.var_get(0, slot) {

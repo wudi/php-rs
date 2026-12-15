@@ -1,4 +1,4 @@
-//! Allocation-free Zend heap-model arithmetic over an explicit state value.
+//! Allocation-free PHP heap-model arithmetic over an explicit state value.
 //!
 //! A bank belongs to one worker/request. Reads and mutations use this value
 //! directly; neither an allocator callback nor a shadow comparison selects a
@@ -39,15 +39,15 @@ pub(super) const BASE_I: usize = 11;
 pub(super) const BASE_REAL_I: usize = 12;
 pub(super) const N: usize = 13;
 pub(super) const PAGE: usize = 4096;
-/// Zend maps small/large runs in 2 MiB chunks, reserving the first page.
+/// PHP maps small/large runs in 2 MiB chunks, reserving the first page.
 pub(super) const CHUNK: usize = 2 * 1024 * 1024;
 pub(super) const CHUNK_PAGES: usize = CHUNK / PAGE - 1;
 pub(super) const MAX_SMALL: usize = 3072;
 pub(crate) const MAX_LARGE: usize = CHUNK - PAGE;
-/// A zend_string header and its trailing NUL, absent from a Rust byte buffer.
-pub(super) const ZEND_OVERHEAD: usize = 25;
+/// A string header and its trailing NUL, absent from a Rust byte buffer.
+pub(super) const STRING_OVERHEAD: usize = 25;
 /// Retain the existing compatibility scale: Rust zvals/hash slots occupy
-/// roughly twice Zend's space. Large/huge payloads are charged in full.
+/// roughly twice PHP's space. Large/huge payloads are charged in full.
 pub(super) const SMALL_SCALE: usize = 2;
 /// Reference startup usage and occupied pages used by legacy calibration.
 pub(super) const REF_BASE: usize = 489_000;
@@ -59,9 +59,9 @@ pub(super) struct Model {
     tail: AllocationIdentity,
 }
 
-fn use_zend_alloc() -> bool {
-    static USE_ZEND_ALLOC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USE_ZEND_ALLOC.get_or_init(|| {
+fn use_request_heap() -> bool {
+    static USE_REQUEST_HEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE_REQUEST_HEAP.get_or_init(|| {
         std::env::var_os("USE_ZEND_ALLOC").as_deref() != Some(std::ffi::OsStr::new("0"))
     })
 }
@@ -115,7 +115,7 @@ impl Model {
     }
 
     pub(super) fn real_usage(&self) -> usize {
-        if !use_zend_alloc() {
+        if !use_request_heap() {
             return self.usage();
         }
         self.real_raw().saturating_sub(self.values[BASE_REAL_I]) + CHUNK
@@ -174,7 +174,7 @@ impl Model {
         if INFALLIBLE.with(|depth| depth.get() != 0) {
             self.record_hard(tried);
         }
-        // the first failing request is the one Zend reports
+        // the first failing request is the one PHP reports
         if self.values[OVERFLOW_I] == 0 {
             self.values[OVERFLOW_I] = tried;
         }
@@ -191,8 +191,8 @@ impl Model {
         if pages <= free {
             self.values[FREE_PAGES_I] = free - pages;
         } else {
-            // Zend needs a whole new chunk: the limit check, which is against the
-            // chunk size (zend_mm_chunk_alloc_int), whatever the request was
+            // PHP needs a whole new chunk: the limit check, which is against the
+            // chunk size (mm_chunk_alloc_int), whatever the request was
             if CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
                 self.record_overflow(CHUNK);
             }
@@ -202,7 +202,7 @@ impl Model {
     }
 
     pub(super) fn note_alloc_kind(&mut self, n: usize, raw: bool, ptr: AllocationIdentity) {
-        let req = zend_size_kind(n, raw);
+        let req = allocation_size(n, raw);
         if req > MAX_LARGE {
             // huge: a page-aligned mapping, checked against the whole limit
             let mapped = align(req, real_page());
@@ -212,9 +212,10 @@ impl Model {
             self.add(HUGE_BYTES_I, mapped);
             self.tail = AllocationIdentity::None;
         } else if req > MAX_SMALL {
-            // large run: whole pages from the chunk, Zend's check on a new chunk
+            // large run: whole pages from the chunk, PHP's check on a new chunk
             let pages = pages_for(req);
-            if !use_zend_alloc() && pages * PAGE > self.values[LIMIT_I].saturating_sub(self.usage())
+            if !use_request_heap()
+                && pages * PAGE > self.values[LIMIT_I].saturating_sub(self.usage())
             {
                 self.record_overflow(pages * PAGE);
             }
@@ -233,17 +234,17 @@ impl Model {
                 rest
             };
             // The first large run sits at the end of the used pages, with all the
-            // free pages after it: `zend_mm_realloc_heap` extends into exactly
+            // free pages after it: `mm_realloc_heap` extends into exactly
             // those. Later runs first reuse freed gaps below it.
             if self.tail == AllocationIdentity::None {
                 self.values[TAIL_FREE_I] = rest;
                 self.tail = ptr;
             }
         } else {
-            // bin-sized blocks share pages: Zend grabs a new page run whenever the
+            // bin-sized blocks share pages: PHP grabs a new page run whenever the
             // bins run out, and that is where the limit is checked
             let ch = charged(n, raw);
-            if !use_zend_alloc() && ch > self.values[LIMIT_I].saturating_sub(self.usage()) {
+            if !use_request_heap() && ch > self.values[LIMIT_I].saturating_sub(self.usage()) {
                 self.record_overflow(ch);
             }
             let before = self.values[SMALL_BYTES_I];
@@ -258,11 +259,11 @@ impl Model {
     }
 
     pub(super) fn demand_model(&mut self, request: usize, infallible: bool) -> bool {
-        // Zend checks the page-aligned mapping for a huge request and the whole
-        // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
+        // PHP checks the page-aligned mapping for a huge request and the whole
+        // chunk for a large one (mm_alloc_huge / mm_chunk_alloc)
         if request > MAX_LARGE {
             let Some(tried) = align_checked(request, real_page()) else {
-                // zend_mm_alloc_huge: size_t overflow is a delayed fatal with
+                // mm_alloc_huge: size_t overflow is a delayed fatal with
                 // the unrounded request, not a mapping attempt
                 if infallible {
                     self.values[HARD_TRIED_I] = request;
@@ -317,7 +318,7 @@ impl Model {
         false
     }
 
-    /// `zend_mm_check_limit(heap, add_size)`: the soft trip reports `add_size`
+    /// `mm_check_limit(heap, add_size)`: the soft trip reports `add_size`
     /// itself (huge grow deltas, page-aligned mapping growth).
     pub(super) fn demand_add_model(&mut self, add_size: usize) -> bool {
         if add_size == 0 {
@@ -331,7 +332,7 @@ impl Model {
     }
 
     /// Charge page-aligned huge bytes without a physical mapping (convert-time
-    /// real_size that tracks Zend's private_data / mraw geometry).
+    /// real_size that tracks PHP's private_data / mraw geometry).
     #[cfg(not(target_os = "wasi"))]
     pub(super) fn note_huge_bytes_model(&mut self, bytes: usize) -> bool {
         let mapped = align(bytes.max(1), real_page());
@@ -351,7 +352,7 @@ impl Model {
     }
 
     pub(super) fn note_free_kind(&mut self, n: usize, raw: bool, ptr: AllocationIdentity) {
-        let req = zend_size_kind(n, raw);
+        let req = allocation_size(n, raw);
         if req > MAX_LARGE {
             self.sub(HUGE_BYTES_I, align(req, real_page()));
         } else if req > MAX_SMALL {
@@ -381,8 +382,8 @@ impl Model {
         raw: bool,
         new_ptr: AllocationIdentity,
     ) -> bool {
-        let old_req = zend_size_kind(old_n, raw);
-        let new_req = zend_size_kind(new_n, raw);
+        let old_req = allocation_size(old_n, raw);
+        let new_req = allocation_size(new_n, raw);
 
         if old_req > MAX_LARGE {
             // huge -> huge: the delta is what the limit is checked against
@@ -402,7 +403,7 @@ impl Model {
             return true;
         }
         if new_req > MAX_LARGE {
-            // large -> huge: zend_mm_realloc_slow allocates the new huge block
+            // large -> huge: mm_realloc_slow allocates the new huge block
             // before freeing the old run, so the whole mapping is checked
             let old_pages = pages_for(old_req);
             let new_mapped = align(new_req, real_page());
@@ -506,16 +507,20 @@ pub(super) fn align_checked(x: usize, a: usize) -> Option<usize> {
     x.checked_add(a - 1).map(|n| n & !(a - 1))
 }
 
-pub(super) fn zend_size_kind(n: usize, raw: bool) -> usize {
-    if raw { align(n, 8) } else { zend_size(n) }
+pub(super) fn allocation_size(n: usize, raw: bool) -> usize {
+    if raw {
+        align(n, 8)
+    } else {
+        string_allocation_size(n)
+    }
 }
 
-pub(super) fn zend_size(n: usize) -> usize {
-    align(n + ZEND_OVERHEAD, 8)
+pub(super) fn string_allocation_size(n: usize) -> usize {
+    align(n + STRING_OVERHEAD, 8)
 }
 
 pub(super) fn charged(n: usize, raw: bool) -> usize {
-    let req = zend_size_kind(n, raw);
+    let req = allocation_size(n, raw);
     if req > MAX_SMALL {
         req
     } else {
@@ -616,7 +621,7 @@ mod tests {
             for raw in [false, true] {
                 for calibrated in [false, true] {
                     for bytes in sizes {
-                        let pages = pages_for(zend_size_kind(bytes, raw)).min(CHUNK_PAGES);
+                        let pages = pages_for(allocation_size(bytes, raw)).min(CHUNK_PAGES);
                         for free in [
                             0,
                             1,

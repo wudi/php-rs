@@ -1,4 +1,4 @@
-//! Single-threaded request-scoped slab/arena allocator modelled on ZendMM.
+//! Single-threaded request-scoped slab/arena allocator modelled on the PHP heap.
 //!
 //! Small allocations (`<= 3072` bytes) are served from 29 size-classed
 //! intrusive free lists carved out of 2 MiB chunks in O(1) time (~1.5 ns,
@@ -139,7 +139,7 @@ impl RequestHeap {
             handle_alloc_error(layout);
         };
         let _pause = crate::mem::pause();
-        // The first 2 MiB chunk corresponds to ZendMM's baseline 2 MiB chunk;
+        // The first 2 MiB chunk corresponds to the initial PHP heap allocation;
         // subsequent chunks charge the request heap model.
         let charge = if self.chunks.is_empty() {
             0

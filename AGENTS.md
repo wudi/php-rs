@@ -13,6 +13,9 @@ for build and usage commands.
   information, and project documentation. Use PHP and Zend names for
   compatibility references, existing PHP API identifiers, and upstream
   attribution.
+- Comments abbreviate upstream engine filenames and symbols by omitting
+  their common prefix. Search by suffix in the pinned php-src engine sources
+  when following references such as `compile.c:6118` or `compile_expr`.
 - Use neutral descriptions in first-party code comments, user-facing text,
   and documentation. Keep exact names where dependencies, supported
   platforms, compatibility identifiers, or license attribution require them.
@@ -51,7 +54,7 @@ GitHub requires **Build and test Wasmtime and browser packages** before updating
 ## Compatibility workflow
 
 - Compare merged stdout/stderr and exit status against PHP 8.5.14-dev
-  (`php-src` commit `50207d1f5ad`), invoked with `-n`. Check Zend's source for
+  (`php-src` commit `50207d1f5ad`), invoked with `-n`. Check PHP's source for
   visible details such as warnings, evaluation order and reflection output.
 - Build the pinned PHP CLI in an isolated worktree with
   `python3 scripts/build_reference_php.py /path/to/php-src`.
@@ -93,7 +96,7 @@ behavior. Compare suite counts from the same runner, reference and configuration
   values can differ. Confirm the first differing field and repeat flaky cases
   alone before treating them as regressions. `iso8859_encodings.phpt` needs
   more than five seconds.
-- Zend and php-rs use different heap layouts. Exact allocation byte counts and
+- PHP and php-rs use different heap layouts. Exact allocation byte counts and
   allocation-sensitive OOM thresholds or locations are outside the differential
   target. Keep the underlying behavior tests enabled.
 - FPM uses worker threads and can differ on cases requiring fork isolation.
@@ -110,17 +113,17 @@ safe Rust where it matches the reference.
 The pipeline runs from lexer through parser and AST to compiler, bytecode and
 VM. The crates under `crates/` own these layers.
 
-- `php-lexer` models `zend_language_scanner.l`. Like `token_get_all`, it covers
+- `php-lexer` models the PHP scanner. Like `token_get_all`, it covers
   every source byte with a token span, including whitespace and comments.
   The parser decodes string values.
-- `php-parser` uses the Zend yacc grammar with its actions stripped in
-  `src/zend.y`. `build.rs` generates compact LR tables, terminal and rule IDs,
+- `php-parser` uses the PHP yacc grammar with its actions stripped in
+  `src/grammar.y`. `build.rs` generates compact LR tables, terminal and rule IDs,
   and the diagnostic replay table. `src/grammar.rs` drives the tables with
   lexer tokens. `src/cst.rs` stores reductions and terminal boundaries in a
-  flat buffer for the AST and editor passes. Edit `zend.y` for grammar changes,
+  flat buffer for the AST and editor passes. Edit `grammar.y` for grammar changes,
   `src/tree.rs` for AST construction and `src/lit.rs` for literal decoding.
 - `php-ast` defines `Expr` and `Stmt` nodes with source locations.
-- `php-engine` compiles ASTs to Zend-like op arrays in `src/compile/` and
+- `php-engine` compiles ASTs to op arrays in `src/compile/` and
   `src/opcode.rs`. `src/vm/` handles values, call frames, errors, include
   and eval, generators, fibers and GC. `src/builtins/` implements extensions.
   Internal signatures are declared in the Rust function registration tables
@@ -270,7 +273,7 @@ arguments, dynamic and namespace-fallback calls, and user-replaced functions.
 Record builtin identity through `CompileEnv` for cache invalidation.
 `TypeCheck` borrows defined CVs and literals, consumes temporary containers,
 rejects closed resources for the resource-only mask and preserves the line of
-undefined-operand warnings. Engine Tmp slots represent both Zend TMP and VAR,
+undefined-operand warnings. Engine Tmp slots represent both PHP TMP and VAR,
 including by-reference call returns.
 
 Simple user calls can transfer the owned argument vector into frame slots.
@@ -292,12 +295,12 @@ Preserve this ownership when changing stack limits and error-reporting state
 across switches.
 
 Validate optimizer and profile changes with the optimized release binary,
-upstream `Zend/tests/fibers` and the full Zend regression suite.
+upstream `Zend/tests/fibers` and the full engine regression suite.
 `php_src_lang/fiber_resume_state.php` also runs in the differential and warm
 HTTP suites.
 
 The GC root buffer is persistent bookkeeping. Exclude its allocations from
-the request heap counter to match Zend's persistent allocation and avoid
+the request heap counter to match PHP's persistent allocation and avoid
 reporting the first capacity growth as an unserialize leak.
 
 ## INI, browscap and FFI
@@ -325,7 +328,7 @@ and CType values keep their layout table alive. Use tag references for fields
 to avoid ownership cycles. Preserve the distinction between fixed and incomplete
 array bounds and prototype VLA bounds. A trailing flexible array member
 contributes alignment and shares the record allocation. Integer bit fields use
-Zend's packed and unpacked layouts, with field views updating the appropriate
+PHP's packed and unpacked layouts, with field views updating the appropriate
 bit range.
 
 `ffi_memory.rs` shares bounds-checked native-endian storage across members,

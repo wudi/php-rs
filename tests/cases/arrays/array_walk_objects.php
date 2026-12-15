@@ -21,7 +21,7 @@ try { array_walk("abc", 'trim'); } catch (TypeError $e) { echo $e->getMessage(),
 try { array_walk_recursive(1, 'trim'); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
 
 // a temporary in the by-ref position is a Notice, not an Error
-// (ZEND_SEND_VAR_NO_REF, zend_vm_def.h:4988)
+// (SEND_VAR_NO_REF, vm_def.h:4988)
 array_walk(new C, 'trim');
 echo "done\n";
 

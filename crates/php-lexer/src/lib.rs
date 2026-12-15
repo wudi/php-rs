@@ -1,4 +1,4 @@
-//! PHP 8.5 lexer, modelled on `Zend/zend_language_scanner.l`.
+//! PHP 8.5 lexer, modelled on the php-src scanner.
 //!
 //! The lexer behaves like PHP's `token_get_all`: every byte of the input ends
 //! up in exactly one token (whitespace and comments included) and tokens are
@@ -52,7 +52,7 @@ pub struct Lexer<'a> {
     line: u32,
     state: State,
     stack: Vec<State>,
-    /// `(opening char, line)` for `report_bad_nesting` (zend_language_scanner.l:1253)
+    /// `(opening char, line)` for `report_bad_nesting` (language_scanner.l:1253)
     nest: Vec<(u8, u32)>,
     at_eof_checked: bool,
     heredocs: Vec<HeredocLabel>,
@@ -99,7 +99,7 @@ pub fn tokenize_with(src: &[u8], short_tags: bool) -> Vec<Token> {
 }
 
 /// Octal-overflow warnings from the same scan the parser uses
-/// (`zend_scan_escape_string`). Heredoc scan-ahead is not a second pass here,
+/// (`scan_escape_string`). Heredoc scan-ahead is not a second pass here,
 /// so each escape is reported once.
 pub fn string_compile_warnings(src: &[u8], short_tags: bool) -> Vec<(u32, String)> {
     // An overflowing sequence needs three octal digits and a value above
@@ -118,7 +118,7 @@ pub fn string_compile_warnings(src: &[u8], short_tags: bool) -> Vec<(u32, String
 }
 
 /// [`tokenize_with`] plus the scanner errors. The parser reports the first
-/// error raised no later than the token it failed on (`T_ERROR` in Zend).
+/// error raised no later than the token it failed on (`T_ERROR` in PHP).
 pub fn tokenize_and_errors(src: &[u8], short_tags: bool) -> (Vec<Token>, Vec<LexError>) {
     let (tokens, errors, _) = scan(src, short_tags);
     (tokens, errors)
@@ -175,7 +175,7 @@ fn scan_tokens(mut lexer: Lexer<'_>) -> (Vec<Token>, Vec<LexError>, Vec<LexError
     let src = lexer.src;
     let mut tokens = Vec::new();
     let mut need_tokens: Option<u8> = None;
-    // `zend_stop_lexing` runs only when `__HALT_COMPILER()` reduces as a
+    // `stop_lexing` runs only when `__HALT_COMPILER()` reduces as a
     // top_statement (file scope or a braced namespace). Inside a block the
     // rest of the file is still PHP, so the inner-statement error can fire.
     // `true` = the open brace is a namespace body.
@@ -290,7 +290,7 @@ impl<'a> Lexer<'a> {
         });
     }
 
-    /// `report_bad_nesting` (zend_language_scanner.l:1253): `closing` is 0 at
+    /// `report_bad_nesting` (language_scanner.l:1253): `closing` is 0 at
     /// end of file.
     fn bad_nesting(&mut self, opening: u8, opening_line: u32, closing: u8) {
         let mut m = format!("Unclosed '{opening_char}'", opening_char = opening as char);
@@ -358,7 +358,7 @@ impl<'a> Lexer<'a> {
 
     pub fn next_token(&mut self) -> Option<Token> {
         if self.pos >= self.src.len() {
-            // Zend's end token runs check_nesting_at_end (zend_language_scanner.l:1351)
+            // PHP's end token runs check_nesting_at_end (language_scanner.l:1351)
             if !self.at_eof_checked {
                 self.at_eof_checked = true;
                 self.check_nesting_at_end();
@@ -513,7 +513,7 @@ impl<'a> Lexer<'a> {
                 Some((T::Whitespace, p))
             }
             b'#' if c1 == b'[' => {
-                // zend_language_scanner.l:1422: `#[` enters a nesting level
+                // language_scanner.l:1422: `#[` enters a nesting level
                 self.enter_nesting(b'[');
                 ok(T::Attribute, 2)
             }
@@ -838,7 +838,7 @@ impl<'a> Lexer<'a> {
             _ => return None,
         };
         if word == b"real" && !self.allow_removed_casts {
-            // zend_language_scanner.l: PARSER_MODE raises a ParseError and
+            // language_scanner.l: PARSER_MODE raises a ParseError and
             // returns T_ERROR; the error list is only read by the parser and
             // by token_get_all(TOKEN_PARSE), which is the same condition
             self.errors.push(LexError {
@@ -884,8 +884,8 @@ impl<'a> Lexer<'a> {
     }
 
     /// `\u{...}` validation, done once per string chunk because the escape
-    /// decoder in the parser has no error channel. Zend raised the error after
-    /// the whole chunk was scanned (`zend_scan_escape_string`).
+    /// decoder in the parser has no error channel. PHP raised the error after
+    /// the whole chunk was scanned (`scan_escape_string`).
     fn check_unicode_escapes(&mut self, start: usize, end: usize) {
         let text = &self.src[start..end.min(self.src.len())];
         let mut i = 0;
@@ -930,7 +930,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Three octal digits above `\377` (`zend_scan_escape_string`). `self.line`
+    /// Three octal digits above `\377` (`scan_escape_string`). `self.line`
     /// is still the chunk's first line; newlines inside the chunk count here.
     fn check_octal_overflow(&mut self, start: usize, end: usize) {
         let text = &self.src[start..end.min(self.src.len())];
@@ -1133,7 +1133,7 @@ impl<'a> Lexer<'a> {
         }
         if spaces && tabs {
             // scanning has already reached the body's first line, which is the
-            // line Zend's lineno holds when it reports this
+            // line PHP's lineno holds when it reports this
             self.error("Invalid indentation - tabs and spaces cannot be mixed");
         }
         Some((q - p, tabs))
@@ -1151,10 +1151,10 @@ impl<'a> Lexer<'a> {
         uses_spaces: bool,
         nowdoc: bool,
     ) {
-        // zend_language_scanner.l:2801: a heredoc whose first body byte starts
+        // language_scanner.l:2801: a heredoc whose first body byte starts
         // an interpolation rejects an indented closing label from the
-        // scan-ahead, which runs after `zend_save_lexical_state` cleared
-        // CG(compiled_filename): Zend reports it with no active file, line 0.
+        // scan-ahead, which runs after `save_lexical_state` cleared
+        // CG(compiled_filename): PHP reports it with no active file, line 0.
         let scan_ahead = !nowdoc
             && match self.at(body) {
                 b'$' => is_label_start(self.at(body + 1)) || self.at(body + 1) == b'{',

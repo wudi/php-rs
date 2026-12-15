@@ -14,8 +14,7 @@
 //!   along with `extension_dir` and the install-path constants, come from the
 //!   reference build (`build_identity`, generated per platform). php-rs has no
 //!   install of its own, and the comparison is against that build.
-//! * The Zend Engine box omits the `with Zend OPcache` line (no such module),
-//!   and the HTML head omits the logo data URIs.
+//! * General information identifies php-rs. The HTML head omits logo data URIs.
 //! * `libzip` is one version here (headers 1.12 == library 1.12), so the
 //!   reference's two libzip rows collapse into `Libzip version`.
 //! * `GMP version` reports 6.3.0, the GMP release `ext/gmp`'s behaviour is
@@ -51,7 +50,7 @@ const INFO_LICENSE: i64 = 64;
 /// passes: every group except the page wrapper.
 const CREDITS_ALL: i64 = 0xFFFF_FFFF;
 
-/// `NO_VALUE_PLAINTEXT` / `NO_VALUE_HTML` (Zend/zend_ini.c:32).
+/// `NO_VALUE_PLAINTEXT` / `NO_VALUE_HTML` (ini.c:32).
 const NO_VALUE_TEXT: &str = "no value";
 const NO_VALUE_HTML: &str = "<i>no value</i>";
 
@@ -62,13 +61,13 @@ const NO_VALUE_HTML: &str = "<i>no value</i>";
 pub enum IniKind {
     /// the raw string, "no value" when empty
     Raw,
-    /// `zend_ini_boolean_displayer_cb`
+    /// `ini_boolean_displayer_cb`
     Bool,
     /// `display_errors_mode` (main/main.c:556)
     DisplayErrors,
     /// `php_ini_color_displayer_cb`: colour span when `html_errors` is on
     Color,
-    /// `zend_gc_enabled_displayer_cb`
+    /// `gc_enabled_displayer_cb`
     EnableGc,
     /// `display_link_numbers`: `-1` prints "Unlimited"
     Unlimited,
@@ -322,7 +321,7 @@ struct Section {
 }
 
 /// Modules php-rs implements, in the reference registry's order (case-
-/// insensitive by name, as `zend_hash_sort` orders them).
+/// insensitive by name, as `hash_sort` orders them).
 fn sections(vm: &mut Vm) -> Vec<Section> {
     let mut v: Vec<Section> = Vec::new();
     macro_rules! section {
@@ -830,7 +829,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     // CLI with opcache.enable_cli=0: the reference still prints the module,
     // reporting that opcode caching did not start.
     section!(
-        "Zend OPcache",
+        "Opcache",
         [
             ["Opcode Caching", "Disabled"],
             ["Optimization", "Disabled"],
@@ -1934,7 +1933,7 @@ fn display_ini_entries(p: &mut Printer, module: &str, sort: bool) {
             .collect()
     };
     if sort {
-        // `zend_binary_strcasecmp` (zend_ini_sort_entries).
+        // `binary_strcasecmp` (ini_sort_entries).
         rows.sort_by_key(|a| a.0.to_ascii_lowercase());
     }
     if rows.is_empty() {
@@ -2019,7 +2018,7 @@ fn render_ini(kind: IniKind, value: &str) -> Option<String> {
             v if ini_atoi(v) != 0 => "STDOUT".to_string(),
             _ => "Off".to_string(),
         }),
-        // `php_ini_color_displayer_cb` keys off `zend_uv.html_errors`, which
+        // `php_ini_color_displayer_cb` keys off `uv.html_errors`, which
         // main.c sets to 1 at startup and nothing changes afterwards, so the
         // span is printed even under `php -n` (html_errors=0)
         IniKind::Color => Some(format!("<span style=\"color: {value}\">{value}</span>")),
@@ -2063,7 +2062,7 @@ fn render_ini(kind: IniKind, value: &str) -> Option<String> {
     }
 }
 
-/// `zend_ini_parse_bool` (Zend/zend_ini.c:563).
+/// `ini_parse_bool` (ini.c:563).
 pub(crate) fn ini_parse_bool(v: &str) -> bool {
     if matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on") {
         return true;
@@ -2129,7 +2128,7 @@ fn print_variables(p: &mut Printer) {
 
 /// `php_print_gpcse_array` (info.c:176).
 fn print_gpcse_array(p: &mut Printer, name: &str) {
-    // `zend_is_auto_global` creates a jit auto-global only when the script has
+    // `is_auto_global` creates a jit auto-global only when the script has
     // not already produced one, so an assigned `$_ENV = []` survives
     if p.vm.var_get(0, name.as_bytes()).is_none() {
         p.vm.activate_auto_global(name.as_bytes());
@@ -2716,7 +2715,7 @@ pub static FUNCS: &[crate::builtins::signatures::Function] = &[
 mod tests {
     use super::*;
 
-    /// `zend_ini_parse_bool`: true/yes/on, else C `atoi(v) != 0`.
+    /// `ini_parse_bool`: true/yes/on, else C `atoi(v) != 0`.
     #[test]
     fn ini_bool() {
         for on in ["1", "On", "on", "YES", "true", " 12", "-1"] {

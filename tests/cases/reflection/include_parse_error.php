@@ -1,6 +1,6 @@
 <?php
 // A parse failure in include/require is a catchable ParseError
-// (`zenderror` -> zend_throw_exception(zend_ce_parse_error), Zend/zend.c:1247).
+// (the parser throws a ParseError).
 $dir = sys_get_temp_dir() . '/php-rs-incparse-' . getmypid();
 @mkdir($dir);
 file_put_contents("$dir/bad.php", "<?php\nclass A { if }\n");

@@ -1,5 +1,5 @@
-//! `parse_ini_string`/`parse_ini_file`: Zend's INI scanner
-//! (`zend_ini_scanner.l`) and value grammar (`zend_ini_parser.y`), with the
+//! `parse_ini_string`/`parse_ini_file`: PHP's INI scanner
+//! (`ini_scanner.l`) and value grammar (`ini_parser.y`), with the
 //! two ext/standard callbacks that collect the result (`basic_functions.c`).
 
 use super::{arg, has_arg};
@@ -9,7 +9,7 @@ use crate::array::{Key, ZArray};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-/// `INI_SCANNER_*` (`zend_ini.h`).
+/// `INI_SCANNER_*` (`ini.h`).
 const NORMAL: i64 = 0;
 const RAW: i64 = 1;
 const TYPED: i64 = 2;
@@ -50,7 +50,7 @@ enum Tok {
     Char(u8),
 }
 
-/// A parser value: the string, plus Zend's `Z_EXTRA` = INI_ZVAL_IS_NUMBER
+/// A parser value: the string, plus PHP's `Z_EXTRA` = INI_ZVAL_IS_NUMBER
 /// flag (set on a TC_NUMBER token and cleared by any operation that builds a
 /// new value, exactly like `Z_EXTRA_P(result) = 0` in the parser actions).
 /// BOOL_TRUE/BOOL_FALSE/NULL_NULL keep their type for INI_SCANNER_TYPED.
@@ -859,7 +859,7 @@ impl<'a> Scanner<'a> {
         let e = e.min(self.buf.len());
         self.pos = e;
         let raw = self.text(self.start, e);
-        // zend_ini_escape_string: only \" \\ \$ lose the backslash
+        // ini_escape_string: only \" \\ \$ lose the backslash
         let mut out = Vec::with_capacity(raw.len());
         let mut i = 0;
         while i < raw.len() {
@@ -942,13 +942,13 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// `zend_ini_get_constant`: a known constant is replaced by its string value;
+/// `ini_get_constant`: a known constant is replaced by its string value;
 /// a name with `:` is never one.
 fn get_constant(vm: &mut Vm, w: &[u8]) -> V {
     if !w.contains(&b':')
         && let Some(c) = vm.lookup_constant(w, true)
     {
-        // zend_ini_get_constant uses zval_get_string_func, not the silent
+        // ini_get_constant uses zval_get_string_func, not the silent
         // conversion: a long keeps its decimal spelling, never the raw name
         let bytes = vm.to_zstr(&c).map(|s| s.to_vec()).unwrap_or_default();
         return V::str(bytes);
@@ -956,13 +956,13 @@ fn get_constant(vm: &mut Vm, w: &[u8]) -> V {
     V::str(w.to_vec())
 }
 
-/// `zend_ini_get_var`: configuration directive (`PG(configuration_hash)` /
-/// `zend_get_configuration_directive`), then the environment, then the
+/// `ini_get_var`: configuration directive (`PG(configuration_hash)` /
+/// `get_configuration_directive`), then the environment, then the
 /// fallback. Unknown `-d` names live only in `vm.cfg`, not the live
 /// `vm.ini` table that `ini_get` reads.
 fn get_var(vm: &mut Vm, name: &[u8], fallback: Option<V>) -> V {
     if let Some(v) = vm.cfg.get(name).cloned() {
-        // zend_ini_get_var copies Z_STRVAL of the configuration zval
+        // ini_get_var copies Z_STRVAL of the configuration zval
         let bytes = match v {
             Zval::Str(s) => s.to_vec(),
             other => vm.to_zstr(&other).map(|s| s.to_vec()).unwrap_or_default(),
@@ -1000,7 +1000,7 @@ pub(crate) fn atoi(s: &[u8]) -> i32 {
     if neg { v.wrapping_neg() } else { v }
 }
 
-/// The operator kinds `zend_ini_do_op` handles.
+/// The operator kinds `ini_do_op` handles.
 fn do_op(op: u8, a: &V, b: Option<&V>, mode: i64) -> V {
     let x = atoi(&a.s);
     let y = b.map(|v| atoi(&v.s)).unwrap_or(0);
@@ -1034,7 +1034,7 @@ enum PE {
     Tok(Tok),
 }
 
-/// The INI grammar (`zend_ini_parser.y`) over the token stream, writing the
+/// The INI grammar (`ini_parser.y`) over the token stream, writing the
 /// result the way `php_simple_ini_parser_cb`/`php_ini_parser_cb_with_sections`
 /// do.
 struct Parser<'a, 'b, 'stack> {
@@ -1230,7 +1230,7 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
             Tok::DollarCurly => self.cfg_var_ref()?,
             Tok::Char(b'"') => self.encapsed()?,
             // a section name takes `constant_literal`, which keeps TC_CONSTANT
-            // verbatim (zend_ini_parser.y:421)
+            // verbatim (ini_parser.y:421)
             Tok::Constant(c) if !section => get_constant(self.vm, &c),
             Tok::Constant(c) => V::str(c),
             Tok::Number(n) => V::number(n),
@@ -1359,7 +1359,7 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
             .unwrap()
     }
 
-    /// `php_ini_parser_cb_with_sections` (ZEND_INI_PARSER_SECTION). Without
+    /// `php_ini_parser_cb_with_sections` (INI_PARSER_SECTION). Without
     /// `process_sections` the header is a no-op and its entries stay at the
     /// top level (`php_simple_ini_parser_cb`). The SAPI loader
     /// (`php_ini_parser_cb`) instead diverts a PATH/HOST section with a
@@ -1400,7 +1400,7 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
         }
     }
 
-    /// `ZEND_INI_PARSER_ENTRY`
+    /// `INI_PARSER_ENTRY`
     fn entry(&mut self, name: Vec<u8>, v: V) {
         if self.skip_entries {
             return;
@@ -1414,7 +1414,7 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
         self.with_active(|a| a.set(Key::from_bytes(&name), val));
     }
 
-    /// `ZEND_INI_PARSER_POP_ENTRY`
+    /// `INI_PARSER_POP_ENTRY`
     fn pop_entry(&mut self, name: Vec<u8>, off: V, v: V) {
         if self.skip_entries {
             return;
@@ -1466,7 +1466,7 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
     }
 }
 
-/// The names `zend_ini_parser.y` gives its tokens, as `yytname` spells them.
+/// The names `ini_parser.y` gives its tokens, as `yytname` spells them.
 fn tok_name(t: &Tok) -> String {
     match t {
         Tok::Section => "TC_SECTION".into(),
@@ -1490,7 +1490,7 @@ fn tok_name(t: &Tok) -> String {
     }
 }
 
-/// `zend_parse_ini_string`/`zend_parse_ini_file`: `None` when the input does
+/// `parse_ini_string`/`parse_ini_file`: `None` when the input does
 /// not parse (the warning has already been reported).
 pub fn parse(
     vm: &mut Vm,
@@ -1590,15 +1590,15 @@ fn parse_ini_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     // the ini scanner reports errors against the name as passed
     let shown = String::from_utf8_lossy(&super::fs::abs_path(vm, &path)).into_owned();
-    // php_fopen_wrapper_for_zend opens with USE_PATH (main.c:1651)
+    // The engine file wrapper opens with USE_PATH (main.c:1651)
     let path = {
         use crate::platform::OsStrExt;
         vm.resolve_include_path(vm.caller_frame_idx(), &path)
             .map(|p| p.as_os_str().as_bytes().to_vec())
             .unwrap_or(path)
     };
-    // zend_stream_fixup opens it like an include: a data:// URL needs
-    // allow_url_include (zend_stream.c:137)
+    // stream_fixup opens it like an include: a data:// URL needs
+    // allow_url_include (stream.c:137)
     let Some(bytes) = super::streams::open_for_scanning(vm, &path, "parse_ini_file") else {
         return Zval::Bool(false);
     };

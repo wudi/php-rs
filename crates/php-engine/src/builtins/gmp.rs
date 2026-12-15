@@ -1396,7 +1396,7 @@ fn convert_zstr_quiet(s: &[u8], base: i64) -> Option<BigInt> {
     mpz_set_str(body, base)
 }
 
-/// `ZEND_ARG_USES_STRICT_TYPES()` as a builtin body sees it: the strictness of
+/// `ARG_USES_STRICT_TYPES()` as a builtin body sees it: the strictness of
 /// the frame that called in (`frame_strict` on an internal frame).
 fn caller_strict(vm: &Vm) -> bool {
     let n = vm.frames.len();
@@ -1410,7 +1410,7 @@ fn caller_strict(vm: &Vm) -> bool {
     }
 }
 
-/// `gmp_zend_parse_arg_into_mpz_ex(..., is_operator)`; `argno` is 1-based.
+/// `gmp_parse_arg_into_mpz_ex(..., is_operator)`; `argno` is 1-based.
 fn parse_into_mpz(vm: &mut Vm, v: &Zval, argno: u32, is_operator: bool) -> Option<BigInt> {
     match v.deref() {
         Zval::Obj(o) if is_gmp(&o) => Some(gmp_num(&o)),
@@ -1427,7 +1427,7 @@ fn parse_into_mpz(vm: &mut Vm, v: &Zval, argno: u32, is_operator: bool) -> Optio
                 return None;
             }
             if matches!(other, Zval::Null | Zval::Undef) {
-                // zend_parse_arg_long_weak -> zend_null_arg_deprecated
+                // parse_arg_long_weak -> null_arg_deprecated
                 let fname = vm.current_function_name();
                 let pname = vm.current_param_name(argno as usize);
                 vm.deprecated(format!(
@@ -1474,7 +1474,7 @@ fn mpz_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<BigInt> {
     }
 }
 
-/// `Z_PARAM_LONG`: weak coercion of scalars (`zend_parse_arg_long_slow`).
+/// `Z_PARAM_LONG`: weak coercion of scalars (`parse_arg_long_slow`).
 fn long_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<i64> {
     let v = arg(args, i);
     match v {
@@ -2364,7 +2364,7 @@ fn debug_info(vm: &mut Vm, o: &ZObj) -> ZArray {
     props
 }
 
-/// `gmp_compare`: ZEND_UNCOMPARABLE (1) + TypeError on a bad operand.
+/// `gmp_compare`: UNCOMPARABLE (1) + TypeError on a bad operand.
 fn compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     let Some(x) = parse_into_mpz(vm, a, 1, true) else {
         if vm.exception.is_none() {
@@ -2541,7 +2541,7 @@ fn shift_op(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Opt
     Some(new_gmp(vm, r))
 }
 
-/// `gmp_do_operation_ex(ZEND_BW_NOT, ...)`.
+/// `gmp_do_operation_ex(BW_NOT, ...)`.
 fn bw_not(vm: &mut Vm, o: &ZObj) -> Zval {
     new_gmp(vm, -gmp_num(o) - 1u32)
 }
@@ -2555,7 +2555,7 @@ fn gmp_serialize_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     a.push(Zval::Str(strval_str(&gmp_num(&this), 16)));
     let props = crate::builtins::serialize::object_props(&this);
     if !props.is_empty() {
-        // zend_proptable_to_symtable(ht, always_duplicate=1): one numeric
+        // proptable_to_symtable(ht, always_duplicate=1): one numeric
         // string key turns every numeric key into its integer form
         let convert = props
             .iter()

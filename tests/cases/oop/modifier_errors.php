@@ -1,5 +1,5 @@
 <?php
-// zend_add_member_modifier / zend_add_class_modifier throw CompileError from
+// add_member_modifier / add_class_modifier throw CompileError from
 // the grammar action, so the message is produced at parse time, is catchable
 // in eval/include, and reports the line of the token *after* the modifier
 // list (the member keyword or the name), not the modifier itself.

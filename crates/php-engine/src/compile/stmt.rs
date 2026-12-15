@@ -1,4 +1,4 @@
-//! Statements (`zend_compile_stmt` and friends).
+//! Statements (`compile_stmt` and friends).
 
 use php_ast::{Expr, ExprKind, Name, NameKind, Stmt, StmtKind, UseKind};
 
@@ -9,7 +9,7 @@ use super::{
 use crate::opcode::{Opcode, Operand, TryCatch, path_base};
 use crate::zval::{ZStr, Zval};
 
-/// `zend_is_unticked_stmt`: statements that get no TICKS after them.
+/// `is_unticked_stmt`: statements that get no TICKS after them.
 fn is_unticked_stmt(k: &StmtKind) -> bool {
     matches!(
         k,
@@ -37,7 +37,7 @@ impl<'e> Compiler<'e> {
     pub(crate) fn compile_top_stmts(&mut self, stmts: &[Stmt]) -> CResult<()> {
         let mut first = true;
         // `declare(encoding)` is stricter than the other first-statement
-        // checks: `zend_is_first_statement` for it disallows a NULL statement
+        // checks: `is_first_statement` for it disallows a NULL statement
         let mut encoding_first = true;
         for s in stmts.iter() {
             let was_first = first;
@@ -46,12 +46,12 @@ impl<'e> Compiler<'e> {
             encoding_first &= matches!(s.kind, StmtKind::Declare(..));
             if let StmtKind::Namespace { name, body } = &s.kind {
                 // A namespace before `declare(strict_types)` makes the declare
-                // not the first statement (`zend_is_first_statement`).
+                // not the first statement (`is_first_statement`).
                 self.seen_non_declare = true;
                 self.compile_namespace(name.as_ref(), body.as_deref(), s.line, was_first)?;
             } else {
                 self.compile_top_stmt(s)?;
-                // `zend_verify_namespace`, after every top statement except a
+                // `verify_namespace`, after every top statement except a
                 // namespace, __halt_compiler, or a NULL statement (`;`, `?>`)
                 if !matches!(s.kind, StmtKind::HaltCompiler(_) | StmtKind::Nop)
                     && self.has_bracketed
@@ -124,12 +124,12 @@ impl<'e> Compiler<'e> {
                 self.compile_namespace(name.as_ref(), body.as_deref(), s.line, false)
             }
             StmtKind::Block(b) if false => self.compile_top_stmts(b),
-            // `zend_compile_stmt` also handles top-level statements
+            // `compile_stmt` also handles top-level statements
             _ => self.compile_stmt(s),
         }
     }
 
-    /// `zend_emit_tick`, including its "no two TICKS in a row" guard.
+    /// `emit_tick`, including its "no two TICKS in a row" guard.
     fn emit_tick(&mut self) {
         if self
             .cur()
@@ -157,7 +157,7 @@ impl<'e> Compiler<'e> {
         first: bool,
     ) -> CResult<()> {
         let with_bracket = body.is_some();
-        // `zend_compile_namespace`: mixed syntax and nesting are decided from
+        // `compile_namespace`: mixed syntax and nesting are decided from
         // the file context, before anything else
         if !self.has_bracketed {
             if self.in_namespace && with_bracket {
@@ -214,7 +214,7 @@ impl<'e> Compiler<'e> {
             })();
             self.stmt_depth -= 1;
             r?;
-            // `zend_end_namespace`
+            // `end_namespace`
             self.ns = None;
             self.use_class.clear();
             self.use_fn.clear();
@@ -237,7 +237,7 @@ impl<'e> Compiler<'e> {
         let first = std::mem::replace(&mut self.encoding_first, false);
         self.line = s.line;
         // a declare or a nop may precede declare(strict_types); anything else
-        // may not (zend_is_first_statement, allow_nop = true)
+        // may not (is_first_statement, allow_nop = true)
         if !matches!(s.kind, StmtKind::Declare(..) | StmtKind::Nop) {
             self.seen_non_declare = true;
         }
@@ -245,7 +245,7 @@ impl<'e> Compiler<'e> {
         let r = self.compile_stmt_inner(s, first);
         self.inner_stmts -= 1;
         r?;
-        // `zend_compile_stmt` tail: one TICKS per ticked statement
+        // `compile_stmt` tail: one TICKS per ticked statement
         if self.ticks > 0 && !is_unticked_stmt(&s.kind) {
             self.emit_tick();
         }
@@ -313,9 +313,9 @@ impl<'e> Compiler<'e> {
                 self.compile_declare(items, body.as_deref(), s.line, first)
             }
             StmtKind::Goto(label) => {
-                // zend_compile_goto: emit the unwind ops, then the JMP. Both
+                // compile_goto: emit the unwind ops, then the JMP. Both
                 // the jump target and which unwind ops it needs are decided in
-                // pass two (zend_resolve_goto_label).
+                // pass two (resolve_goto_label).
                 let unwind_start = self.next_op();
                 let n = self.cur().loop_vars.len() + 1;
                 self.handle_loops_and_finally(n, None);
@@ -365,7 +365,7 @@ impl<'e> Compiler<'e> {
             }
             StmtKind::Class(c) => self.compile_class_decl(c, false).map(|_| ()),
             StmtKind::Const(items) => {
-                // `zend_compile_const_decl`: one attribute list per declaration
+                // `compile_const_decl`: one attribute list per declaration
                 if items.len() > 1 && !items[0].attrs.is_empty() {
                     return err(
                         "Cannot apply attributes to multiple constants at once",
@@ -381,7 +381,7 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     let lc = name.to_ascii_lowercase();
-                    // `zend_get_special_const`: `true`/`false`/`null` are
+                    // `get_special_const`: `true`/`false`/`null` are
                     // reserved in every namespace
                     if lc == "true" || lc == "false" || lc == "null" {
                         return err(format!("Cannot redeclare constant '{name}'"), s.line);
@@ -454,7 +454,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_compile_use`'s `ns_name`: the alias qualified by the current
+    /// `compile_use`'s `ns_name`: the alias qualified by the current
     /// namespace, lowercased.
     fn seen_check_name(&self, alias: &[u8]) -> Vec<u8> {
         match &self.ns {
@@ -470,7 +470,7 @@ impl<'e> Compiler<'e> {
 
     fn compile_use(&mut self, items: &[php_ast::UseItem], line: u32) -> CResult<()> {
         for it in items {
-            // `zend_compile_use` stores the name exactly as the lexeme carries
+            // `compile_use` stores the name exactly as the lexeme carries
             // it (no leading `\` for T_NAME_FULLY_QUALIFIED) and never prefixes
             // the current namespace; resolution happens at each use site.
             let full = ZStr::from_slice(&it.name.text);
@@ -484,7 +484,7 @@ impl<'e> Compiler<'e> {
             match it.kind {
                 UseKind::Class => {
                     let lc = alias.to_ascii_lowercase();
-                    // `zend_do_use`: the alias itself must not be a reserved
+                    // `do_use`: the alias itself must not be a reserved
                     // type name, whether or not one was written explicitly.
                     if crate::compile::RESERVED_CLASS_NAMES
                         .iter()
@@ -604,7 +604,7 @@ impl<'e> Compiler<'e> {
         line: u32,
         first: bool,
     ) -> CResult<()> {
-        // `zend_compile_declare`: FC(declarables) is saved, restored after a body
+        // `compile_declare`: FC(declarables) is saved, restored after a body
         let orig_ticks = self.ticks;
         for it in items {
             let name = it.name.to_ascii_lowercase();
@@ -639,7 +639,7 @@ impl<'e> Compiler<'e> {
                     }
                 }
                 b"encoding" => {
-                    // the value check and the "Zend multibyte ... off" warning
+                    // the value check and the disabled multibyte support warning
                     // both happen while parsing (script_encoding)
                     if !first {
                         return err(
@@ -674,7 +674,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// Discard an expression result (`zend_do_free`).
+    /// Discard an expression result (`do_free`).
     pub(crate) fn free_result(&mut self, r: Operand) {
         if let Operand::Tmp(_) = r {
             // a call whose result is unused: drop the result operand
@@ -756,7 +756,7 @@ impl<'e> Compiler<'e> {
 
     pub(crate) fn begin_loop(&mut self, var: LoopVar) {
         let f = self.cur();
-        // zend_begin_loop: only a loop with a freeable var records a start op
+        // begin_loop: only a loop with a freeable var records a start op
         let start = if matches!(var, LoopVar::Plain | LoopVar::Switch(None)) {
             -1
         } else {
@@ -883,15 +883,15 @@ impl<'e> Compiler<'e> {
         if matches!(&value.kind, ExprKind::Var(n) if n == b"this") {
             return err("Cannot re-assign $this", value.line);
         }
-        // `zend_emit_assign_znode` / `zend_emit_assign_ref_znode` write to the
-        // value, and `zend_ensure_writable_variable` rejects `$GLOBALS`
+        // `emit_assign_znode` / `emit_assign_ref_znode` write to the
+        // value, and `ensure_writable_variable` rejects `$GLOBALS`
         if Self::is_globals_var(value) {
             return err(
                 "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax",
                 value.line,
             );
         }
-        // `zend_compile_foreach`: `[&$a]` as the value makes the iteration
+        // `compile_foreach`: `[&$a]` as the value makes the iteration
         // by-reference even without `foreach ($x as &$v)`
         let by_ref = by_ref
             || matches!(&value.kind, ExprKind::Array(_, items) if Self::list_has_refs(items));
@@ -949,9 +949,9 @@ impl<'e> Compiler<'e> {
                 let vt = self.new_tmp();
                 self.emit(fetch_code, reset, vt, key_tmp);
                 if let ExprKind::Array(syntax, items) = &value.kind {
-                    // `zend_compile_list_assign(NULL, ...)` frees the fetched
+                    // `compile_list_assign(NULL, ...)` frees the fetched
                     // value; by-ref elements are fetched as references on
-                    // their own (`zend_propagate_list_refs`)
+                    // their own (`propagate_list_refs`)
                     self.compile_list_assign(items, vt, value.line, *syntax)?;
                     self.emit(Opcode::Free, vt, Operand::Unused, Operand::Unused);
                 } else if by_ref {
@@ -1031,7 +1031,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// Emit unwind ops for leaving `depth` loops (`zend_handle_loops_and_finally_ex`).
+    /// Emit unwind ops for leaving `depth` loops (`handle_loops_and_finally_ex`).
     /// Returns false when there aren't that many loops.
     pub(crate) fn handle_loops_and_finally(
         &mut self,
@@ -1140,7 +1140,7 @@ impl<'e> Compiler<'e> {
         let target_idx = (nloops - depth) as usize;
         let mut is_break = is_break;
         if !is_break && self.cur().loops[target_idx].is_switch {
-            // `parent == -1` is the outermost loop (zend_compile.c:5866)
+            // `parent == -1` is the outermost loop (compile.c:5866)
             let outermost = target_idx == 0;
             if depth == 1 {
                 if outermost {
@@ -1254,7 +1254,7 @@ impl<'e> Compiler<'e> {
         let f = self.cur();
         let is_gen = f.is_generator;
         let by_ref = f.returns_ref && !is_gen;
-        // zend_emit_return_type_check: CG(active_class_entry) != NULL
+        // emit_return_type_check: CG(active_class_entry) != NULL
         let what = if f.kind == FnKind::Method {
             "method"
         } else {
@@ -1296,7 +1296,7 @@ impl<'e> Compiler<'e> {
         let mut val = match e {
             None => self.lit(Zval::Null),
             Some(e) => {
-                // `zend_assert_not_short_circuited` in `zend_compile_return`
+                // `assert_not_short_circuited` in `compile_return`
                 if by_ref && Self::contains_nullsafe(e) {
                     return err("Cannot take reference of a nullsafe chain", line);
                 }
@@ -1335,7 +1335,7 @@ impl<'e> Compiler<'e> {
         let n = self.cur().loop_vars.len() + 1;
         self.handle_loops_and_finally(n, Some(val));
         // A by-reference return can be changed by a finally block after the
-        // first VERIFY_RETURN_TYPE. Zend verifies it again at the return site.
+        // first VERIFY_RETURN_TYPE. PHP verifies it again at the return site.
         if by_ref
             && has_finally
             && self
@@ -1472,8 +1472,8 @@ impl<'e> Compiler<'e> {
         if catches.is_empty() && finally.is_none() {
             return err("Cannot use try without catch or finally", line);
         }
-        // `label: try { }` must not put the label inside the try: Zend emits a
-        // NOP so the label and the try's first op differ (zend_compile_try)
+        // `label: try { }` must not put the label inside the try: PHP emits a
+        // NOP so the label and the try's first op differ (compile_try)
         if self
             .cur()
             .last_label
@@ -1538,11 +1538,11 @@ impl<'e> Compiler<'e> {
                     None => Operand::Unused,
                 };
                 let op = self.emit(Opcode::Catch, cn, Operand::Unused, res);
-                // `CG(zend_lineno) = catch_ast->lineno`: the catch clause's own
+                // `CG(lineno) = catch_ast->lineno`: the catch clause's own
                 // line, reported when the assignment to the CV fails
                 self.cur().ops[op].line = c.line;
                 if is_last_catch && is_last_class {
-                    self.cur().ops[op].ext = 1; // ZEND_LAST_CATCH
+                    self.cur().ops[op].ext = 1; // LAST_CATCH
                 }
                 last_catch_op = op;
                 if !is_last_class {
@@ -1578,7 +1578,7 @@ impl<'e> Compiler<'e> {
             let fin_start = self.next_op();
             self.cur().try_catch[try_idx as usize].finally_op = fin_start as u32;
             // FAST_CALLs emitted by return/break/continue inside the try
-            // (zend_resolve_finally_calls)
+            // (resolve_finally_calls)
             for i in start as usize..fin_start {
                 let op = &mut self.cur().ops[i];
                 if op.code == Opcode::FastCall && op.ext == try_idx && op.jmp == 0 {
@@ -1598,7 +1598,7 @@ impl<'e> Compiler<'e> {
                 Operand::Unused,
                 Operand::Unused,
             );
-            // op2.num of ZEND_FAST_RET: this try; the dispatch helper walks
+            // op2.num of FAST_RET: this try; the dispatch helper walks
             // outward from it by op ranges
             self.cur().ops[r].ext = try_idx + 1;
             self.patch_to_here(jmp);

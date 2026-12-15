@@ -1,6 +1,6 @@
 <?php
 // `(void) f()` suppresses #[\NoDiscard]: the inner call's result counts as used
-// and a FREE with ZEND_FREE_VOID_CAST drops it (zend_compile.c:5771).
+// and a FREE with FREE_VOID_CAST drops it (compile.c:5771).
 #[\NoDiscard]
 function flagged(): int {
     return 0;

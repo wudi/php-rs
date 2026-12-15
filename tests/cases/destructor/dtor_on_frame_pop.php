@@ -1,5 +1,5 @@
 <?php
-// ZEND_RETURN drops an unused return value and then leaves the frame, freeing
+// RETURN drops an unused return value and then leaves the frame, freeing
 // the callee's locals; a destructor queued either way runs before the caller
 // continues.
 class Logger

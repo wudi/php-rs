@@ -144,7 +144,7 @@ pub struct ExtensionDefinition {
     process_init: Option<crate::extension::ProcessInit>,
     request_shutdown: Option<fn(&mut Vm)>,
     post_shutdown: Option<fn(&mut Vm)>,
-    /// A Zend extension can also register a regular PHP module, as OPcache does.
+    /// An engine extension can also register a regular PHP module, as Opcache does.
     pub is_zend_extension: bool,
     version: fn() -> &'static str,
 }
@@ -454,7 +454,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("mysqli").with_rust_functions(&[super::mysqli::FUNCS]),
     #[cfg(feature = "ext-odbc")]
     ExtensionDefinition::builtin("odbc").with_rust_functions(&[super::odbc::FUNCS]),
-    ExtensionDefinition::builtin("Zend OPcache")
+    ExtensionDefinition::builtin("Opcache")
         .with_zend_extension()
         .with_rust_functions(&[super::opcache::FUNCS]),
     #[cfg(not(target_os = "wasi"))]
@@ -573,9 +573,20 @@ pub const EXTENSIONS: [&str; DEFINITIONS.len()] = {
 
 /// PHP module lookup is ASCII case-insensitive and length-aware, including NULs.
 pub fn find(name: &[u8]) -> Option<&'static ExtensionDefinition> {
-    DEFINITIONS
+    module_index(DEFINITIONS, name).map(|index| &DEFINITIONS[index])
+}
+
+fn module_index(modules: &[ExtensionDefinition], name: &[u8]) -> Option<usize> {
+    let index = modules
         .iter()
-        .find(|module| module.name.as_bytes().eq_ignore_ascii_case(name))
+        .position(|module| same_name(module.name.as_bytes(), name));
+    // Older PHP applications may still query the upstream product name.
+    if index.is_none() && name.eq_ignore_ascii_case(b"zend opcache") {
+        return modules
+            .iter()
+            .position(|module| module.builtin && module.name == "Opcache");
+    }
+    index
 }
 
 fn install_core(vm: &mut Vm) {
@@ -1063,10 +1074,7 @@ impl ExtensionRegistry {
         let mut selected = vec![false; DEFINITIONS.len()];
         selected[0] = true; // Core is the VM's mandatory runtime surface.
         for name in names {
-            let Some(index) = DEFINITIONS
-                .iter()
-                .position(|module| same_name(module.name.as_bytes(), name.as_bytes()))
-            else {
+            let Some(index) = module_index(DEFINITIONS, name.as_bytes()) else {
                 return Err(RegistryError::UnknownModule((*name).into()));
             };
             selected[index] = true;
@@ -1106,9 +1114,7 @@ impl ExtensionRegistry {
     }
 
     pub fn find(&self, name: &[u8]) -> Option<&ExtensionDefinition> {
-        self.definitions
-            .iter()
-            .find(|module| same_name(module.name.as_bytes(), name))
+        module_index(&self.definitions, name).map(|index| &self.definitions[index])
     }
 
     pub fn has_all_builtins(&self) -> bool {
@@ -1629,7 +1635,7 @@ impl ExtensionRegistry {
         }
         // Mark before callbacks: user session handlers can reenter the VM.
         vm.extension_lifecycle.stopped = true;
-        // zend_collect_module_handlers reverses the dependency-sorted module
+        // collect_module_handlers reverses the dependency-sorted module
         // registry. Registration numbers are reflection metadata, not order.
         // Bundled state is installed at VM construction and can be used by
         // another module's startup callback. Always clean it, including on a

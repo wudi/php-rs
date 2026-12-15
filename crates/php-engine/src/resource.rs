@@ -1,4 +1,4 @@
-//! PHP resources (`zend_resource`): streams and processes.
+//! PHP resources: streams and processes.
 
 #![deny(unsafe_code)]
 
@@ -795,7 +795,7 @@ impl Stream {
         // time with $closing = true.
         if !self.read_filters.is_empty() {
             // streams.c:575: femalloc(chunk_size) before the first filter
-            // round, a plain raw allocation (no zend_string header). Only the
+            // round, a plain raw allocation (no string header). Only the
             // huge-mapping path checks the limit up front.
             if self.chunk_size > 2 * 1024 * 1024 - 4096 && crate::mem::demand_raw(self.chunk_size) {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
@@ -2339,7 +2339,7 @@ impl Resource {
 }
 
 thread_local! {
-    /// Streams freed without an explicit `fclose()`: Zend's resource
+    /// Streams freed without an explicit `fclose()`: PHP's resource
     /// destructor still runs the write chain's closing flush and the
     /// wrapper's `stream_close`, which need `&mut Vm`. The kind is moved here
     /// and closed at the next safepoint.
@@ -2389,9 +2389,9 @@ pub fn reset_stream_dtors() {
     STREAM_DTORS.with(|q| q.borrow_mut().clear());
 }
 
-/// Take the next resource id without keeping it: Zend's `zend_list_insert`
+/// Take the next resource id without keeping it: PHP's `list_insert`
 /// bumps `nNextFreeElement` even for a stream that is closed before PHP ever
-/// sees it, so every internal open burns one id (zend_list.c:36).
+/// sees it, so every internal open burns one id (list.c:36).
 pub fn burn_resource_id(vm: &mut Vm) {
     vm.next_resource_id += 1;
 }
@@ -2401,7 +2401,7 @@ pub fn make_resource(vm: &mut Vm, kind: ResourceKind) -> Zval {
     let id = vm.next_resource_id;
     vm.next_resource_id += 1;
     // A Weak keeps the Rc allocation's control block alive after the PHP
-    // resource itself dies. Zend removes destroyed resources from its list,
+    // resource itself dies. PHP removes destroyed resources from its list,
     // so discard those dead entries before adding another one.
     vm.resources.retain(|w| w.strong_count() != 0);
     let r = Rc::new(Resource::new(id, kind));

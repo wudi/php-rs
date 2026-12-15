@@ -676,7 +676,7 @@ impl Server {
         translated: Option<&[u8]>,
         path_info: Option<&[u8]>,
     ) -> Vm<'static> {
-        // php_request_startup's request boundary: Zend's heap counters are
+        // php_request_startup's request boundary: PHP's heap counters are
         // per request (AG(mm_heap) is swapped in at activate), so a request
         // that died on memory_limit must not poison the next one. Reset
         // before the ini is applied, since lowering `memory_limit` compares
@@ -1274,7 +1274,7 @@ pub(crate) fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm<'st
     } else {
         ini
     };
-    // Zend applies ini values in registration order, not in `-d` order
+    // PHP applies ini values in registration order, not in `-d` order
     let rank = |k: &str| match k.trim() {
         "max_memory_limit" => 0,
         "error_reporting" => 1,

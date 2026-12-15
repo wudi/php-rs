@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 macro_rules! define_tokens {
     ($($variant:ident => $name:literal),* $(,)?) => {
-        /// Token kinds, named after the `T_*` constants of the Zend scanner.
+        /// Token kinds, named after the `T_*` constants of the PHP scanner.
         /// Single-character tokens are `Char(byte)`.
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
         pub enum TokenKind {

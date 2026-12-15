@@ -978,7 +978,7 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
         )
     } else if st & CMD_WALK != 0 {
         // php-src initializes non_repeaters to 0. The declared default of -1 is not
-        // applied by Zend ZPP; materializing it makes net-snmp reject the PDU.
+        // applied by PHP ZPP; materializing it makes net-snmp reject the PDU.
         let passed = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
         if passed > 1 && truthy(&arg(args, 1)) {
             st |= USE_SUFFIX_AS_KEYS;
@@ -1529,7 +1529,7 @@ pub(crate) fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Op
         ));
         return Some(None);
     }
-    // `php_snmp_write_property` runs `zend_verify_property_type` first.
+    // `php_snmp_write_property` runs `verify_property_type` first.
     let coerced = if let Some(info) = o.ce().props.get(name)
         && let Some(ty) = &info.ty
     {

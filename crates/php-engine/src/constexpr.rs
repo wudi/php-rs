@@ -1,5 +1,5 @@
-//! Constant expressions (`zend_ast` kept for lazy evaluation by
-//! `zend_ast_evaluate`): class constant values, property and parameter
+//! Constant expressions (`ast` kept for lazy evaluation by
+//! `ast_evaluate`): class constant values, property and parameter
 //! defaults, static initializers, attribute arguments. Names are resolved
 //! at compile time; evaluation happens in `vm::consteval`.
 
@@ -19,7 +19,7 @@ pub enum CClass {
     Static,
 }
 
-/// `zend_ast` name attribute (`ZEND_NAME_*`) kept for `zend_ast_export`.
+/// `ast` name attribute (`NAME_*`) kept for `ast_export`.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum NameAttr {
     NotFq,
@@ -48,7 +48,7 @@ pub enum CExpr {
     ClassConst {
         class: CClass,
         /// the class name as written: a const-expr exception reports this text
-        /// (`self::NOPE`), not the resolved class (zend_constants.c:344)
+        /// (`self::NOPE`), not the resolved class (constants.c:344)
         src: ZStr,
         /// the AST's line, which is what a const-expr exception reports
         line: u32,
@@ -85,11 +85,11 @@ pub enum CExpr {
     /// `strlen(...)` / `A::m(...)` first-class callable
     FuncRef {
         name: ZStr,
-        /// `zend_ast` name attribute: an `FQ` name prints with a leading `\`
+        /// `ast` name attribute: an `FQ` name prints with a leading `\`
         attr: NameAttr,
         /// the AST's line, which is what a const-expr exception reports
         line: u32,
-        /// `zend_ast_fcc.fptr`: Zend resolves the function once per AST node
+        /// `ast_fcc.fptr`: PHP resolves the function once per AST node
         /// and keeps it, so a name that falls back to global today stays
         /// global after the namespace gains its own function
         cache: Rc<std::cell::RefCell<Option<crate::func::FuncRef>>>,

@@ -2,7 +2,7 @@
 // A syntax error repeats bison's ", expecting ..." clause: the terminals its
 // state table accepts, in grammar-declaration order, capped at four. The list is
 // produced by replaying the token stream over the same LALR(1) automaton, which
-// is why default reductions still land the error where Zend reports it.
+// is why default reductions still land the error where PHP reports it.
 function parse_error_of(string $code): string {
     try {
         eval($code);

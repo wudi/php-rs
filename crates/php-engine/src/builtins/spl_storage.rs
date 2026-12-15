@@ -1,6 +1,6 @@
 //! SPL SplObjectStorage (`ext/spl/spl_observer.c`, except MultipleIterator).
 //!
-//! Zend stores elements in a `HashTable` keyed by object handle (or by a
+//! PHP stores elements in a `HashTable` keyed by object handle (or by a
 //! subclass `getHash()` string), so iteration follows insertion order and a
 //! detached element simply disappears. `intern->index` is the iterator's
 //! logical position and is only reset by `rewind`/`seek` and the bulk
@@ -18,7 +18,7 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 pub(crate) struct StorageData {
-    /// bucket order = insertion order, like Zend's `intern->storage`
+    /// bucket order = insertion order, like PHP's `intern->storage`
     pub(crate) items: Vec<(ZObj, Zval, ZStr)>,
     /// `intern->index`
     pub(crate) index: usize,
@@ -323,7 +323,7 @@ fn remove_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// (their index is beyond the ones already seen). `keep` returning false marks
 /// the element for removal; removals are deferred so the indices stay stable.
 ///
-/// shortcut: Zend's table also compacts holes when an insert resizes it, which
+/// shortcut: PHP's table also compacts holes when an insert resizes it, which
 /// shifts the indices under the loop; this walk keeps them fixed, so a
 /// re-entrant run that grows the table diverges (SplObjectStorage
 /// concurrent_deletion). Upgrade if a test needs that count.
@@ -743,7 +743,7 @@ pub(crate) fn compare_storages(vm: &mut Vm, a: &ZObj, b: &ZObj) -> i32 {
 // ---- native dimension handlers --------------------------------------------------------------
 //
 // `spl_object_storage_*_dimension`: the subclass override flags decide whether
-// Zend takes the fast path or falls back to `zend_std_*` (the offset* methods).
+// PHP takes the fast path or falls back to `std_*` (the offset* methods).
 
 fn overrides(ce: &ClassEntry, name: &[u8]) -> bool {
     ce.methods.get(name).is_some_and(|f| {

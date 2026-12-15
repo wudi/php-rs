@@ -172,7 +172,7 @@ void php_rs_ffi_set_output(size_t (*fn)(const char *, size_t)) {
     php_rs_output = fn;
 }
 
-static size_t php_rs_zend_printf_impl(const char *format, ...) {
+static size_t php_rs_printf_impl(const char *format, ...) {
     char buffer[8192];
     va_list args;
     va_start(args, format);
@@ -191,13 +191,13 @@ static size_t php_rs_zend_printf_impl(const char *format, ...) {
     return (size_t)length;
 }
 
-size_t (*zend_printf)(const char *, ...) = php_rs_zend_printf_impl;
+size_t (*zend_printf)(const char *, ...) = php_rs_printf_impl;
 
 const char *get_zend_version(void) {
     return "php-rs " PHPRS_VERSION "\n";
 }
 
-/* zend_inline_hash_func, including the high bit that keeps the hash non-zero. */
+/* The high bit keeps the string hash nonzero. */
 static uint64_t php_rs_hash_term(int64_t term) {
     return (uint64_t)term;
 }

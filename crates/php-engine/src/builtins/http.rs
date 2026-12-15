@@ -258,7 +258,7 @@ pub(crate) struct SoapExchange<'a> {
     pub write_failed: bool,
     pub redirect_error: Option<&'static str>,
     pub request_headers: Vec<u8>,
-    /// `get_http_headers` builds a smart_str; charge growth like zend_string.
+    /// `get_http_headers` builds a smart_str; charge growth like string.
     pub response_headers: ByteBuffer,
     /// Payload capacity already charged for `response_headers` (huge frealloc).
     pub response_headers_charged: usize,
@@ -389,7 +389,7 @@ fn read_soap_response(
     Some(ZStr::from_buffer(body))
 }
 
-/// `get_http_body` Content-Length branch: `zend_string_falloc(len, fallible)`.
+/// `get_http_body` Content-Length branch: `string_falloc(len, fallible)`.
 #[cfg(not(target_os = "wasi"))]
 fn read_soap_length(
     vm: &mut Vm,
@@ -403,7 +403,7 @@ fn read_soap_length(
         return None;
     }
     let len = length as usize;
-    // Preflight the zend_string request before reading; a 2 GiB Content-Length
+    // Preflight the string request before reading; a 2 GiB Content-Length
     // must trip memory_limit even when the peer sends an empty body.
     if crate::mem::demand_string_bytes(len) {
         return None;
@@ -436,7 +436,7 @@ fn read_soap_chunks(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option
             }
             return None;
         }
-        // php_http.c: zend_string_safe_falloc / falloc of the chunk size first.
+        // php_http.c: string_safe_falloc / falloc of the chunk size first.
         if crate::mem::demand_string_bytes(length as usize) {
             return None;
         }
@@ -453,7 +453,7 @@ fn read_soap_chunks(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option
     }
 }
 
-/// `ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(0))` overhead on a growing string.
+/// `MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(0))` overhead on a growing string.
 #[cfg(not(target_os = "wasi"))]
 const SOAP_ZSTR_OVERHEAD: usize = 25;
 
@@ -463,7 +463,7 @@ fn soap_align_page(n: usize) -> usize {
     n.saturating_add(page - 1) & !(page - 1)
 }
 
-/// Page-aligned frealloc delta for a SOAP smart_str / zend_string buffer.
+/// Page-aligned frealloc delta for a SOAP smart_str / string buffer.
 #[cfg(not(target_os = "wasi"))]
 fn soap_string_grow_delta(charged: usize, new_cap: usize) -> usize {
     if new_cap <= charged {
@@ -481,7 +481,7 @@ fn soap_string_grow_delta(charged: usize, new_cap: usize) -> usize {
     soap_align_page(new_req).saturating_sub(old_mapped)
 }
 
-/// Preflight only (`zend_mm_check_limit`); does not charge.
+/// Preflight only (`mm_check_limit`); does not charge.
 #[cfg(not(target_os = "wasi"))]
 fn soap_string_grow_ok(charged: usize, new_cap: usize) -> bool {
     if crate::mem::overflow_pending() {
@@ -491,9 +491,9 @@ fn soap_string_grow_ok(charged: usize, new_cap: usize) -> bool {
     delta == 0 || !crate::mem::demand_add(delta)
 }
 
-/// `zend_string_safe_frealloc` / smart_str growth for SOAP HTTP buffers.
+/// `string_safe_frealloc` / smart_str growth for SOAP HTTP buffers.
 ///
-/// Physical `Vec` realloc can lose Zend's in-place large-run identity and open
+/// Physical `Vec` realloc can lose PHP's in-place large-run identity and open
 /// a fresh 2 MiB chunk (wrong `tried to allocate`). Charge page-aligned huge
 /// deltas explicitly and keep the Rust buffer paused.
 #[cfg(not(target_os = "wasi"))]
@@ -521,7 +521,7 @@ fn soap_string_release(charged: usize) {
     crate::mem::release_huge_bytes(mapped);
 }
 
-/// Grow a paused SOAP string buffer; charges like fallible zend_string frealloc.
+/// Grow a paused SOAP string buffer; charges like fallible string frealloc.
 #[cfg(not(target_os = "wasi"))]
 fn soap_buf_reserve(bytes: &mut Vec<u8>, charged: &mut usize, need: usize) -> bool {
     if need >= isize::MAX as usize {
@@ -548,7 +548,7 @@ fn read_soap_until_close(vm: &mut Vm, stream: &mut crate::resource::Stream) -> O
             soap_string_release(charged);
             return None;
         }
-        // Zend writes into the falloc'd string; exclude the temporary OS read.
+        // PHP writes into the falloc'd string; exclude the temporary OS read.
         stream.chunk_size = 4096;
         let chunk = {
             let _pause = crate::mem::pause();
@@ -624,7 +624,7 @@ pub(crate) fn open_http(
     }
 }
 
-/// `zend_set_local_var_str(name, ..., value, 0)`: write the variable only if
+/// `set_local_var_str(name, ..., value, 0)`: write the variable only if
 /// the nearest user frame already has a slot for it.
 #[cfg(not(target_os = "wasi"))]
 fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
@@ -1307,7 +1307,7 @@ fn wrap(
             line.first() == Some(&b'\n')
         };
         if !last_line && let Some(exchange) = soap.as_deref_mut() {
-            // php_http.c get_http_headers: smart_str_appends + ZEND_HAS_OOM.
+            // php_http.c get_http_headers: smart_str_appends + HAS_OOM.
             let need = exchange.response_headers.len() + line.len();
             if !soap_string_charge_to(&mut exchange.response_headers_charged, need) {
                 return None;
@@ -2206,7 +2206,7 @@ impl QueryEnc<'_> {
     }
 }
 
-/// `zend_check_property_access` for a mangled property key. A dynamic name
+/// `check_property_access` for a mangled property key. A dynamic name
 /// (no leading NUL) is always visible.
 fn visible(o: &ZObj, key: &[u8], scope: Option<&Rc<crate::class::ClassEntry>>) -> bool {
     use crate::func::acc;
@@ -2222,7 +2222,7 @@ fn visible(o: &ZObj, key: &[u8], scope: Option<&Rc<crate::class::ClassEntry>>) -
     };
     if class != b"*" {
         // private: the mangled class must be the declaring one, and the
-        // executing scope must be that class (zend_get_property_info -> wrong)
+        // executing scope must be that class (get_property_info -> wrong)
         return info.flags & acc::PRIVATE != 0
             && crate::class::class_by_id(info.ce).name.as_bytes() == class
             && scope.is_some_and(|s| s.id == info.ce);
@@ -2487,7 +2487,7 @@ fn cache_request_parse_body_options(vm: &mut Vm, options: &ZArray) -> bool {
             return false;
         }
         // `cache_request_parse_body_option`: a string goes through
-        // zend_ini_parse_quantity, an int is taken as is, anything else is a
+        // ini_parse_quantity, an int is taken as is, anything else is a
         // ValueError naming the value's type.
         let v = v.deref();
         match &v {

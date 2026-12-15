@@ -163,7 +163,7 @@ pub fn resolve(vm: &mut Vm, args: &CallArgs, i: usize, no_default: bool) -> Zval
         if matches!(r.kind.try_borrow().as_deref(), Ok(ResourceKind::Context(_))) {
             return v;
         }
-        // zend_fetch_resource_ex: a resource of the wrong type is a TypeError
+        // fetch_resource_ex: a resource of the wrong type is a TypeError
         let fname = vm.current_function_name();
         vm.throw_error(
             "TypeError",
@@ -306,7 +306,7 @@ fn parse_options(vm: &mut Vm, ctx: &Zval, options: &Zval) -> bool {
     true
 }
 
-/// `zend_is_callable_ex`'s `error` text (zend_API.c), which the C puts into
+/// `is_callable_ex`'s `error` text (API.c), which the C puts into
 /// the TypeError instead of the value's type name.
 fn callable_error(vm: &mut Vm, v: &Zval) -> String {
     match v {
@@ -510,7 +510,7 @@ fn stream_context_get_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn stream_context_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    // the C check is ZEND_NUM_ARGS() == 2; the filled default would
+    // the C check is NUM_ARGS() == 2; the filled default would
     // otherwise make the 2-arg call look like 3
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs == 2 {

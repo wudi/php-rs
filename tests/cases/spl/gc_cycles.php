@@ -1,6 +1,6 @@
 <?php
 // GC: cycles through the native SPL containers must be collected, so repeated
-// rounds do not grow the heap. Absolute sizes differ from Zend, so the output
+// rounds do not grow the heap. Absolute sizes differ from PHP, so the output
 // reports the collected counts and whether the heap stays flat.
 function storage() { $a = new SplObjectStorage(); $b = new SplObjectStorage(); $a->offsetSet($b); $b->offsetSet($a); return $a; }
 function dllist() { $a = new SplDoublyLinkedList(); $b = new SplDoublyLinkedList(); $a->push($b); $b->push($a); return $a; }

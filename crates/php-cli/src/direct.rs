@@ -218,7 +218,7 @@ pub fn scan(seq: &[(char, Option<String>)]) -> Scan {
     s
 }
 
-/// `-r <code>`: `zend_eval_string_ex(exec_direct, NULL, "Command line code", 1)`
+/// `-r <code>`: `eval_string_ex(exec_direct, NULL, "Command line code", 1)`
 /// (php_cli.c:990). `args` are the script arguments that followed.
 pub fn run_direct(s: &Scan, args: &[String]) -> ExitCode {
     // `-H` zeroes every argv entry before execution, the saved code included
@@ -289,7 +289,7 @@ pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
 /// `-l <file>`: `php_lint_script` (php_cli.c:952), including its two lines on
 /// a failure. `path` is `None` when the script comes from stdin.
 ///
-/// Lint runs the whole compile stage, not just the parser: Zend's compile-time
+/// Lint runs the whole compile stage, not just the parser: PHP's compile-time
 /// checks (a jump out of a finally block, for one) reject the file here too.
 /// `ini` is the command line's `-d` set, so `display_errors=0` and
 /// `fatal_error_backtraces=0` change the output the way they do under `php -l`.
@@ -399,7 +399,7 @@ pub fn run_stdin(s: &Scan, args: &[String]) -> ExitCode {
     ExitCode::from(vm.exit_status as u8)
 }
 
-/// `zend_eval_string_ex(..., 1)` reports an uncaught exception as a fatal
+/// `eval_string_ex(..., 1)` reports an uncaught exception as a fatal
 /// error; `exit`/`die` only unwinds the current snippet, so the loop and the
 /// `-E` code still run.
 fn finish_iteration(vm: &mut php_engine::Vm) {

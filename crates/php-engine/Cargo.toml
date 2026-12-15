@@ -1,6 +1,6 @@
 [package]
 name = "php-engine"
-description = "Zend-style compiler and virtual machine: zvals, opcodes, executor, builtins"
+description = "PHP 8.5 compiler and virtual machine for php-rs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

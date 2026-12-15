@@ -410,7 +410,7 @@ fn arg_fail(vm: &mut Vm, argno: usize, msg: &str) -> Zval {
     Zval::Null
 }
 
-/// `zend_argument_error(... "must be NAME bytes long")`.
+/// `argument_error(... "must be NAME bytes long")`.
 fn need_len(vm: &mut Vm, argno: usize, got: usize, want: usize, name: &str) -> bool {
     if got == want {
         return true;

@@ -1,5 +1,5 @@
 <?php
-// array callables whose member names its own class, and ZEND_SEND_USER's
+// array callables whose member names its own class, and SEND_USER's
 // by-ref warning
 class Base
 {

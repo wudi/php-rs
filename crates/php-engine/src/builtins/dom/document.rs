@@ -577,7 +577,7 @@ pub fn valid_name(name: &[u8]) -> bool {
 }
 
 /// `dom_check_qname` (php_dom.c): split the qualified name and reject the two
-/// namespace errors Zend checks. The other rules (the `xml`/`xmlns` prefixes,
+/// namespace errors PHP checks. The other rules (the `xml`/`xmlns` prefixes,
 /// a reserved URI) live in `dom_get_ns`'s caller.
 pub fn check_qname(qname: &[u8], uri: Option<&[u8]>) -> Result<(Option<Vec<u8>>, Vec<u8>), DomErr> {
     let uri_len = uri.map(|u| u.len()).unwrap_or(0);

@@ -1,11 +1,11 @@
-//! Zend-style "syntax error, unexpected ..." messages (`zend_yytnamerr`).
+//! Format PHP syntax errors using Bison token descriptions.
 
 use crate::{
     ERR_ACTION_LEN, ERR_ACTION_OFF, ERR_ACTIONS, ERR_DEFAULT_RULE, ERR_EOF, ERR_GOTO_LEN,
     ERR_GOTO_OFF, ERR_GOTOS, ERR_PROD_LEN, ERR_PROD_RULE, ERR_RANK,
 };
 
-/// Bison token descriptions from zend_language_parser.y (`%token` names).
+/// Bison token descriptions from language_parser.y (`%token` names).
 fn describe(name: &str) -> Option<&'static str> {
     Some(match name {
         "T_LNUMBER" => "integer",
@@ -171,7 +171,7 @@ fn literal(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Describe the unexpected token like `zend_yytnamerr` (state 0/2).
+/// Format the unexpected token for parser states 0 and 2.
 pub fn unexpected(name: &str, text: &[u8], at_eof: bool) -> String {
     if at_eof {
         return "end of file".into();
@@ -217,11 +217,11 @@ pub fn unexpected(name: &str, text: &[u8], at_eof: bool) -> String {
     format!("{toktype} \"{}\"", String::from_utf8_lossy(content))
 }
 
-/// Render an *expected* terminal the way `zend_yytnamerr` does: a fixed-form
+/// Format an expected terminal for the error message. A fixed-form
 /// token keeps its spelling inside double quotes, everything else is printed as
 /// declared in the grammar (`identifier`, `end of file`, ...).
 pub fn expected(name: &str) -> String {
-    // the second `&` token carries the dummy name "amp" in the grammar; Zend
+    // the second `&` token carries the dummy name "amp" in the grammar; PHP
     // rewrites it to the operator it stands for
     if name == "T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG" {
         return "token \"&\"".into();

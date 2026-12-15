@@ -1,5 +1,5 @@
 <?php
-// zend_is_auto_global only calls the create hook for an inactive auto-global.
+// is_auto_global only calls the create hook for an inactive auto-global.
 // Assigning $_REQUEST/$_ENV in the main script activates them, so a later
 // include/eval that first names the superglobal must not rebuild the value
 // from $_GET/$_POST/$_COOKIE (WordPress's wp_magic_quotes does exactly this).

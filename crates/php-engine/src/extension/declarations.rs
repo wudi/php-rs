@@ -204,7 +204,7 @@ pub enum IniStage {
 
 /// Called before storing a new value, without a borrowed INI table. Runtime
 /// rejection leaves the old value intact, including a rejected runtime restore.
-/// Shutdown restores the master even on rejection, as zend_restore_ini_entry_cb does.
+/// Shutdown restores the master even on rejection, as restore_ini_entry_cb does.
 pub type IniModify = fn(&mut Vm, &'static str, Option<&[u8]>, IniStage) -> bool;
 
 #[derive(Clone, Copy)]

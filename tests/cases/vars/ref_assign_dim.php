@@ -1,5 +1,5 @@
 <?php
-// ZEND_ASSIGN_DIM separates the array before it dereferences OP_DATA, so a
+// ASSIGN_DIM separates the array before it dereferences OP_DATA, so a
 // reference to the same array is appended as the array itself.
 $a = [];
 $tmp = &$a;

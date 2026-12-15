@@ -6,7 +6,7 @@
 //!
 //! ## Ownership
 //!
-//! Zend keeps one `php_libxml_node_ptr` per `xmlNode` (reached through
+//! PHP keeps one `php_libxml_node_ptr` per `xmlNode` (reached through
 //! `node->_private`) so two PHP wrappers for the same node are the *same*
 //! object, and refcounts the `xmlDoc` separately (`php_libxml_ref_obj`). This
 //! port keeps the same invariants with Rust types:
@@ -432,7 +432,7 @@ impl NodeKind {
 // ---- the node -> object cache ---------------------------------------------------------------
 
 thread_local! {
-    /// `xmlNodePtr -> live wrapper`. Zend reaches the same map through
+    /// `xmlNodePtr -> live wrapper`. PHP reaches the same map through
     /// `node->_private`; `_private` here holds the wrapper's `Rc` address, so
     /// the map only has to translate that back to the object. A node that is
     /// freed is purged by `forget_freed_node`, which libxml2 calls before the
@@ -564,7 +564,7 @@ pub fn xmlbytes(p: *const ffi::xmlChar) -> Option<Vec<u8>> {
 /// A NUL-terminated libxml2 name/content argument.
 ///
 /// `as_ptr()` yields `*const u8` (libxml2's `xmlChar`), so call sites do not
-/// need a cast. An embedded NUL truncates, as Zend's `ZSTR_VAL` does for these
+/// need a cast. An embedded NUL truncates, as PHP's `ZSTR_VAL` does for these
 /// arguments.
 pub struct CStr8(CString);
 

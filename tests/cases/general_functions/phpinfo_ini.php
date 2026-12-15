@@ -1,7 +1,7 @@
 <?php
 // The per-module INI table of phpinfo(INFO_MODULES): the "Directive => Local
 // Value => Master Value" header, the displayer each directive registered
-// (`zend_ini_boolean_displayer_cb`, `display_errors_mode`,
+// (`ini_boolean_displayer_cb`, `display_errors_mode`,
 // `php_ini_color_displayer_cb`, `display_link_numbers`), and that a module
 // prints no table when it registered no directive.
 ob_start();
@@ -26,7 +26,7 @@ var_dump(str_contains($m, "pcre.jit => On => On\n"));
 var_dump(str_contains($m, "session.sid_length => 32 => 32\n"));
 // no value
 var_dump(str_contains($m, "auto_append_file => no value => no value\n"));
-// colour displayer wraps the value in a span (zend_uv.html_errors is set at
+// colour displayer wraps the value in a span (uv.html_errors is set at
 // startup and never changed)
 var_dump(str_contains($m, "highlight.string => <span style=\"color: #DD0000\">#DD0000</span>"));
 // a value with an HTML-escaped ampersand still prints raw in text mode

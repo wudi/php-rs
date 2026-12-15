@@ -168,9 +168,9 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ));
         return Zval::Null;
     }
-    // zend_array_merge_wrapper can return the nonempty operand unchanged when
+    // array_merge_wrapper can return the nonempty operand unchanged when
     // two arguments need no numeric-key renumbering. Preserve its references,
-    // internal cursor and next-free index, just as Zend's ZVAL_COPY does.
+    // internal cursor and next-free index, just as PHP's ZVAL_COPY does.
     if args.len() == 2 {
         let left = args.at(0).deref();
         let right = args.at(1).deref();
@@ -604,17 +604,17 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the removed elements' destructors see refcount 2+: a destructor that
     // writes to the caller's variable copies the array and leaves php_splice's
     // table orphaned, and one that reassigns the variable drops the last other
-    // reference. Either way GC_DELREF(in_hash) reaches 0 and Zend reports it
+    // reference. Either way GC_DELREF(in_hash) reaches 0 and PHP reports it
     // (array.c:3550, GH-16649). A destructor that leaves the variable alone
     // keeps the table reachable and the splice stands.
     let hold;
     // install the spliced contents; a table somebody else still shares is
-    // separated first, as zend_hash_splice's caller does
+    // separated first, as hash_splice's caller does
     {
         let mut slot = r.borrow_mut();
         // php_splice rewrites the same HashTable and updates each foreach
         // cursor in place. A table somebody else still shares is separated,
-        // and that new id makes the cursor re-seed (zend_hash_iterator_pos_ex).
+        // and that new id makes the cursor re-seed (hash_iterator_pos_ex).
         match &mut *slot {
             Zval::Arr(a) if ArrayHandle::strong_count(a) == 1 => {
                 let t = ArrayHandle::get_mut(a).unwrap();
@@ -950,7 +950,7 @@ fn slot_at(_vm: &mut Vm, r: &ZRef, p: usize, _walk: &mut WalkProperties) -> Opti
 #[cfg(all(unix, feature = "ext-ev"))]
 fn refresh_ev_walk_properties(r: &ZRef, vm: &mut Vm) {
     if let Zval::Obj(object) = r.get() {
-        // Zend reloads the object's properties after a callback throws.
+        // PHP reloads the object's properties after a callback throws.
         super::ev::computed_properties(vm, &object);
     }
 }
@@ -992,7 +992,7 @@ fn walk(
             table = ArrayHandle::as_ptr(a) as usize;
         }
         if recursive && matches!(&*er.borrow(), Zval::Arr(_)) {
-            // Zend protects the reference chain (array.c:1567), not the
+            // PHP protects the reference chain (array.c:1567), not the
             // table pointer: by-ref self-references can have a separated
             // table after copy-on-write. Only ancestors count; siblings
             // may share the same table and must not look like recursion.
@@ -1027,7 +1027,7 @@ fn walk(
                 if p != table {
                     table = p;
                     // a fresh table hands the iterator its internal pointer
-                    // (zend_hash_iterator_pos_ex, zend_hash.c:626)
+                    // (hash_iterator_pos_ex, hash.c:626)
                     pos = a.ip();
                 }
             }
@@ -1316,7 +1316,7 @@ fn array_unique(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = l(args, 1, 2);
     let mut out = ZArray::new();
     // SORT_STRING dedups on the string conversion, hashed like
-    // zend_hash_add_empty_element (array.c:5035)
+    // hash_add_empty_element (array.c:5035)
     if flags & !8 == 2 {
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for (k, v) in a.iter() {
@@ -1361,13 +1361,13 @@ fn array_fill(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(2, "is too large");
         return Zval::Null;
     }
-    // `start_key > ZEND_LONG_MAX - num + 1`, without overflowing the check
+    // `start_key > LONG_MAX - num + 1`, without overflowing the check
     if start > i64::MAX - n + 1 {
         vm.plain_error("Cannot add element to the array as the next element is already occupied");
         return Zval::Null;
     }
-    // `zend_hash_init(zend_hash_check_size)`: a table over HT_MAX_SIZE aborts
-    // before a single bucket is allocated (zend_hash.c:123)
+    // `hash_init(hash_check_size)`: a table over HT_MAX_SIZE aborts
+    // before a single bucket is allocated (hash.c:123)
     let packed = start >= 0 && start < n;
     let size = if packed { start + n } else { n };
     if size as u64 > HT_MAX_SIZE {
@@ -1378,7 +1378,7 @@ fn array_fill(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // `array_finit_size_packed`/`_mixed` request the whole bucket array before
-    // storing anything (zend_hash.c:152/179), so a limit smaller than that one
+    // storing anything (hash.c:152/179), so a limit smaller than that one
     // request aborts on entry instead of after millions of inserts.
     if crate::mem::demand_raw(table_request(size as u64, packed)) {
         return Zval::Null;
@@ -1692,14 +1692,14 @@ pub(crate) fn key_compare(vm: &mut Vm, a: &Key, b: &Key, flags: i64) -> i32 {
 
 type Cmp<'a> = dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32 + 'a;
 
-/// Sort the entries the way Zend does: `zend_sort` (Zend/zend_sort.c) with the
+/// Sort the entries the way PHP does: `sort` (sort.c) with the
 /// `RETURN_STABLE_SORT` tiebreak on the original bucket index. The comparator
 /// over mixed types is not transitive, so the exact algorithm is observable.
 fn sort_entries(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp) {
     sort_entries_ex(vm, entries, cmp, true)
 }
 
-/// `sort_entries` with Zend's `RETURN_STABLE_SORT` tiebreak switchable: the
+/// `sort_entries` with PHP's `RETURN_STABLE_SORT` tiebreak switchable: the
 /// `*_unstable` comparators used by array_diff/array_intersect have none.
 fn sort_entries_ex(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp, stable: bool) {
     let n = entries.len();
@@ -1707,7 +1707,7 @@ fn sort_entries_ex(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp, stabl
         return;
     }
     let mut idx = OwnedVec::from_exact_iter(0..n);
-    zend_sort(vm, entries, &mut idx, 0, n, cmp, stable);
+    sort_indices(vm, entries, &mut idx, 0, n, cmp, stable);
     let old = std::mem::take(entries);
     let mut slots = old.map_in_place(Some);
     for i in idx {
@@ -1940,7 +1940,7 @@ fn zinsert_sort(
     }
 }
 
-fn zend_sort(
+fn sort_indices(
     vm: &mut Vm,
     e: &[(Key, Zval)],
     a: &mut [usize],
@@ -2007,8 +2007,8 @@ fn zend_sort(
         }
     }
     a.swap(pivot, i - 1);
-    zend_sort(vm, e, a, start, (i - start) - 1, cmp, st);
-    zend_sort(vm, e, a, i, end - i, cmp, st);
+    sort_indices(vm, e, a, start, (i - start) - 1, cmp, st);
+    sort_indices(vm, e, a, i, end - i, cmp, st);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2066,12 +2066,12 @@ fn do_sort(
             return None;
         }
         if !user {
-            // Key sorts use zend_hash_sort_ex, whose trivial case returns
+            // Key sorts use hash_sort_ex, whose trivial case returns
             // before unpacking or resetting the internal pointer.
             if matches!(by, SortBy::Key) && a.len() <= 1 {
                 return None;
             }
-            // Value sorts use zend_array_sort_ex: retire an initialized packed
+            // Value sorts use array_sort_ex: retire an initialized packed
             // buffer before comparisons, even for a trivial keep-key sort.
             if a.is_packed() && a.has_bucket_allocation() {
                 a.make_hash();
@@ -2135,10 +2135,10 @@ fn do_sort(
         };
         if reverse { -c } else { c }
     };
-    // Zend sorts a built-in sort in place and resets its hash first, so a
+    // PHP sorts a built-in sort in place and resets its hash first, so a
     // comparison that reaches this array through a recursive reference misses
     // every key lookup (bug63882_2). php_usort() instead sorts a duplicate
-    // (`zend_array_dup`), so a callback still sees the original's keys
+    // (`array_dup`), so a callback still sees the original's keys
     // (bug71334). The Rc is dropped before installing the result, which would
     // otherwise copy-on-write instead of updating in place.
     let sorted = match &*r.borrow() {
@@ -2155,7 +2155,7 @@ fn do_sort(
     drop(sorted);
     with_ref_array(&r, |a| {
         // A comparison callback may resize or overwrite the array being
-        // sorted. Zend leaves that mutation in place instead of installing
+        // sorted. PHP leaves that mutation in place instead of installing
         // the now-stale sorted bucket snapshot (GH-16648). The user sorts
         // differ: php_usort() sorts a duplicate and installs it regardless.
         if !user && !sort_source_unchanged(a, &source) {
@@ -2178,7 +2178,7 @@ fn do_sort(
         // User sorts install a duplicate; renumbering allocates packed data.
         out.inherit_rebuilt_identity(a, !user && keep_keys);
         *a = out;
-        a.set_ip(0); // zend_hash_sort_internal: nInternalPointer = 0
+        a.set_ip(0); // hash_sort_internal: nInternalPointer = 0
     });
     if vm.exception.is_some() {
         return Zval::Null;
@@ -2405,8 +2405,8 @@ fn set_lists(
     Some(lists)
 }
 
-/// The value a new table receives: `zend_array_dup_value` unwraps a reference
-/// only the source table holds (zend_hash.c:2529).
+/// The value a new table receives: `array_dup_value` unwraps a reference
+/// only the source table holds (hash.c:2529).
 pub(crate) fn dup_value(v: &Zval) -> Zval {
     match v {
         Zval::Ref(r) if r.refcount() == 1 => r.get(),
@@ -2414,7 +2414,7 @@ pub(crate) fn dup_value(v: &Zval) -> Zval {
     }
 }
 
-/// `RETVAL_ARR(zend_array_dup(...))` for a diff/intersect result.
+/// `RETVAL_ARR(array_dup(...))` for a diff/intersect result.
 fn dup_for_result(a: &ZArray) -> ZArray {
     let mut out = ZArray::with_capacity(a.len());
     for (k, v) in a.iter() {
@@ -2446,8 +2446,8 @@ fn php_array_diff(
     let Some(arrays) = set_arrays(vm, args, nargs) else {
         return Zval::Null;
     };
-    // `RETVAL_ARR(zend_array_dup(...))`: a reference only the source table
-    // holds is unwrapped by the duplicate (zend_hash.c:2529). Take it before
+    // `RETVAL_ARR(array_dup(...))`: a reference only the source table
+    // holds is unwrapped by the duplicate (hash.c:2529). Take it before
     // the bucket lists below clone values, which would raise the refcount.
     let out_dup = dup_for_result(&arrays[0]);
     let Some(lists) = set_lists(
@@ -2596,8 +2596,8 @@ fn php_array_intersect(
     let Some(arrays) = set_arrays(vm, args, nargs) else {
         return Zval::Null;
     };
-    // `RETVAL_ARR(zend_array_dup(...))`: a reference only the source table
-    // holds is unwrapped by the duplicate (zend_hash.c:2529). Take it before
+    // `RETVAL_ARR(array_dup(...))`: a reference only the source table
+    // holds is unwrapped by the duplicate (hash.c:2529). Take it before
     // the bucket lists below clone values, which would raise the refcount.
     let out_dup = dup_for_result(&arrays[0]);
     let Some(lists) = set_lists(
@@ -2955,13 +2955,13 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 // php_range_process_input's return codes, which are ordered so that
 // `>= IS_STRING` means "string-ish" (array.c:2933)
-/// `HT_MAX_SIZE` on a 64-bit build (zend_types.h:470).
+/// `HT_MAX_SIZE` on a 64-bit build (types.h:470).
 const HT_MAX_SIZE: u64 = 0x4000_0000;
 
-/// `HT_MIN_SIZE` (zend_types.h:453).
+/// `HT_MIN_SIZE` (types.h:453).
 const HT_MIN_SIZE: u64 = 8;
 
-/// The byte request `zend_hash_real_finit_packed/_mixed` makes for a table of
+/// The byte request `hash_real_finit_packed/_mixed` makes for a table of
 /// `n` elements: the size is rounded up to a power of two, then packed tables
 /// take `nTableSize` zvals plus a 8-byte `HT_MIN_MASK` hash slot array, mixed
 /// ones take `nTableSize` 32-byte `Bucket`s plus `nTableSize` hash slots.
@@ -3227,7 +3227,7 @@ fn range(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
         let size = (calc + 0.5).floor() as i64;
-        // `array_init_size` + `zend_hash_real_finit_packed` pre-size the table
+        // `array_init_size` + `hash_real_finit_packed` pre-size the table
         if crate::mem::demand(table_request(size as u64, true)) {
             return Zval::Null;
         }
@@ -3249,7 +3249,7 @@ fn range(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let mut out = ZArray::new();
         let slower = a > b;
         // the macro is always invoked with the high bound first, so the span
-        // is (zend_ulong)high - low (array.c:2904)
+        // is (uint64_t)high - low (array.c:2904)
         let span = if slower {
             (a as u64).wrapping_sub(b as u64)
         } else {
@@ -3284,7 +3284,7 @@ fn range(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             ));
             return Zval::Null;
         }
-        // `array_init_size` + `zend_hash_real_finit_packed` pre-size the table
+        // `array_init_size` + `hash_real_finit_packed` pre-size the table
         if crate::mem::demand(table_request(calc + 1, true)) {
             return Zval::Null;
         }
@@ -3313,7 +3313,7 @@ fn compact_add(
             }
             // "this" is not in the symbol table; it comes from the frame
             // chain only while a user function or method frame is in scope
-            // (zend_get_this_object, zend_execute_API.c:1329)
+            // (get_this_object, execute_API.c:1329)
             None if name.as_bytes() == b"this" => {
                 if let Some(o) = vm.this_object() {
                     out.set(Key::Str(name.clone()), Zval::Obj(o));
@@ -3405,7 +3405,7 @@ fn extract(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None => arr(args, 0),
     };
     let flags = l(args, 1, 0);
-    // the C code checks its own ZEND_NUM_ARGS() < 3 (array.c:2626); num_args
+    // the C code checks its own NUM_ARGS() < 3 (array.c:2626); num_args
     // is snapshotted before defaults fill in, so it is that count
     let own = vm.frames.len();
     let n = vm
@@ -4137,14 +4137,14 @@ mod sort_snapshot_tests {
     }
 
     // The real pre-migration Vec pipelines are the independent allocation
-    // baseline; Zend's comparison algorithm itself is unchanged.
+    // baseline; PHP's comparison algorithm itself is unchanged.
     fn legacy_sort(vm: &mut Vm, entries: &mut Vec<Entry>, cmp: &mut Cmp, stable: bool) {
         let n = entries.len();
         if n < 2 {
             return;
         }
         let mut idx: Vec<usize> = (0..n).collect();
-        zend_sort(vm, entries, &mut idx, 0, n, cmp, stable);
+        sort_indices(vm, entries, &mut idx, 0, n, cmp, stable);
         let old = std::mem::take(entries);
         let mut slots: Vec<Option<Entry>> = old.into_iter().map(Some).collect();
         for i in idx {

@@ -39,6 +39,14 @@ pub(super) struct Platform {
     providers: HashMap<String, Vec<Constraint>>,
 }
 
+// Accept the upstream Composer package name without listing a second extension.
+pub(super) fn platform_value<'a, T>(values: &'a BTreeMap<String, T>, name: &str) -> Option<&'a T> {
+    match values.get(name) {
+        None if name == "ext-zend-opcache" => values.get("ext-opcache"),
+        value => value,
+    }
+}
+
 pub(super) fn actual_versions() -> BTreeMap<String, String> {
     let mut actual: BTreeMap<String, String> = BTreeMap::from([
         ("php".into(), PHP_VERSION.into()),
@@ -436,7 +444,7 @@ impl Platform {
     }
 
     fn effective(&self, name: &str) -> Option<Option<&str>> {
-        if let Some(version) = self.effective.get(name) {
+        if let Some(version) = platform_value(&self.effective, name) {
             Some(version.as_deref())
         } else if name.starts_with("lib-") {
             LIBRARY_VERSIONS
@@ -502,7 +510,7 @@ impl Platform {
         if compatible(&Constraint::exact(version::normalize(pretty)?)) {
             return None;
         }
-        let detail = match self.actual.get(name).map(String::as_str) {
+        let detail = match platform_value(&self.actual, name).map(String::as_str) {
             Some(actual) if actual != pretty => {
                 format!("{pretty}; overridden via config.platform, actual: {actual}")
             }

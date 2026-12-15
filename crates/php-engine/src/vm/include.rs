@@ -1,4 +1,4 @@
-//! Compiling source and include/require/eval (`zend_include_or_eval`).
+//! Compiling source and include/require/eval (`include_or_eval`).
 
 use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
@@ -8,7 +8,7 @@ use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 /// One `declare(encoding=...)` directive: its line, whether the value is a
-/// literal, and the value as Zend's `zval_get_string` renders it (a float
+/// literal, and the value as PHP's `zval_get_string` renders it (a float
 /// uses `precision`; a constant stays its own name).
 struct EncodingDecl {
     line: u32,
@@ -106,7 +106,7 @@ fn deny_include_basedir(
     true
 }
 
-/// `zend_multibyte_detect_unicode`: a BOM decides the script encoding (and is
+/// `multibyte_detect_unicode`: a BOM decides the script encoding (and is
 /// skipped); failing that, a NUL before `__HALT_COMPILER();` makes the byte
 /// layout pick UTF-16 or UTF-32.
 fn detect_unicode_source(src: &[u8]) -> Option<(usize, &'static mb_tables::Info)> {
@@ -132,7 +132,7 @@ fn detect_unicode_source(src: &[u8]) -> Option<(usize, &'static mb_tables::Info)
     Some((0, detect_utf_encoding(src)))
 }
 
-/// The `__HALT_COMPILER();` loop of `zend_multibyte_detect_unicode`: a NUL
+/// The `__HALT_COMPILER();` loop of `multibyte_detect_unicode`: a NUL
 /// after it belongs to the data section, not to the script's byte layout.
 fn halt_compiler_before(src: &[u8], pos1: usize) -> bool {
     const NAME: &[u8] = b"_HALT_COMPILER";
@@ -165,7 +165,7 @@ fn halt_compiler_before(src: &[u8], pos1: usize) -> bool {
     false
 }
 
-/// `zend_multibyte_detect_utf_encoding`: no BOM, so guess UTF-16 or UTF-32
+/// `multibyte_detect_utf_encoding`: no BOM, so guess UTF-16 or UTF-32
 /// and its byte order from where the NUL bytes fall in each code unit.
 fn detect_utf_encoding(src: &[u8]) -> &'static mb_tables::Info {
     let mut offset = 0usize;
@@ -218,7 +218,7 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
 }
 
 /// Collect every `declare(encoding=...)` in the file, in source order.
-/// `zend_handle_encoding_declaration` runs per declaration in the grammar
+/// `handle_encoding_declaration` runs per declaration in the grammar
 /// action, so each one reports its own warning before the compile stage runs.
 fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingDecl> {
     // The second parse is only worth it when both `declare` and `encoding`
@@ -409,7 +409,7 @@ fn collect_encoding_items(
             continue;
         }
         let value = &it.value;
-        // `ZEND_AST_ZVAL` only: an array/object/class-constant is rejected
+        // `AST_ZVAL` only: an array/object/class-constant is rejected
         let (literal, text): (bool, Vec<u8>) = match &value.kind {
             php_ast::ExprKind::Int(v) => (true, v.to_string().into_bytes()),
             php_ast::ExprKind::Float(f) => (
@@ -417,7 +417,7 @@ fn collect_encoding_items(
                 super::fmt::format_double_prec(*f, precision).into_bytes(),
             ),
             php_ast::ExprKind::Str(v) => (true, v.clone()),
-            // `null` / `true` / `false` are literals in Zend's AST
+            // `null` / `true` / `false` are literals in PHP's AST
             php_ast::ExprKind::Const(n) if n.text.eq_ignore_ascii_case(b"null") => {
                 (true, Vec::new())
             }
@@ -438,7 +438,7 @@ fn collect_encoding_items(
 }
 
 /// Apply the scanner's output filter to every string the scanner copies out
-/// of the source: literal text, names and inline HTML. `zend_copy_value`
+/// of the source: literal text, names and inline HTML. `copy_value`
 /// converts a token's text, so escapes are decoded after the conversion.
 fn filter_program(
     prog: &php_ast::Program,
@@ -811,7 +811,7 @@ pub enum CompileFail {
     Thrown,
 }
 
-/// `scheme://`: Zend's `isalnum|+|-|.` run, at least two characters, then "://".
+/// `scheme://`: PHP's `isalnum|+|-|.` run, at least two characters, then "://".
 fn has_proto(s: &[u8]) -> bool {
     let mut p = 0;
     while p < s.len() && (s[p].is_ascii_alphanumeric() || matches!(s[p], b'+' | b'-' | b'.')) {
@@ -864,11 +864,11 @@ impl Vm<'_> {
         match self.compile_source_ex(src, filename, is_eval) {
             Ok(oa) => Some(oa),
             Err(CompileFail::Parse(msg, line)) => {
-                // `zenderror` throws a ParseError, so a parse failure in
-                // include/require is catchable (Zend/zend.c:1247)
+                // The parser throws a ParseError, so a parse failure in
+                // include/require is catchable
                 let o = self.new_exception(b"ParseError", msg.as_bytes(), 0);
                 // line 0: the scanner raised it with CG(compiled_filename)
-                // cleared (`zend_save_lexical_state`), so Zend takes the
+                // cleared (`save_lexical_state`), so PHP takes the
                 // exception's location from the executing frame instead.
                 let (file, line) = if line == 0 {
                     if self.frames.iter().any(|f| f.is_user()) || self.main_finished {
@@ -888,10 +888,10 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_multibyte_set_filter`: the source to lex (converted when the
+    /// `multibyte_set_filter`: the source to lex (converted when the
     /// script encoding is flex-incompatible) and the output filter to apply
     /// to every token text (script -> internal). `declare(encoding=...)`
-    /// overrides `zend.script_encoding` and triggers a re-scan.
+    /// overrides the configured script encoding and triggers a re-scan.
     fn script_encoding(
         &mut self,
         src: &[u8],
@@ -904,7 +904,7 @@ impl Vm<'_> {
             })
         };
         let on = ini_on(self, b"zend.multibyte");
-        // zend.detect_unicode defaults to on (1) and is usually absent from
+        // Unicode detection defaults to on (1) and is usually absent from
         // the applied ini map
         let detect = self
             .ini
@@ -912,8 +912,8 @@ impl Vm<'_> {
             .is_none_or(|v| {
                 !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
             });
-        // `zend_multibyte_find_script_encoding`: BOM/wchar detection is prior
-        // to the zend.script_encoding option, and its BOM is not source text
+        // `multibyte_find_script_encoding`: BOM/wchar detection is prior
+        // to the script encoding setting, and its BOM is not source text
         let mut src = src;
         let mut detected = None;
         if on
@@ -932,7 +932,7 @@ impl Vm<'_> {
             _ => std::borrow::Cow::Borrowed(src),
         };
         let decls = encoding_decls(&scan_src, self.precision, short_tags);
-        // `zend_handle_encoding_declaration` runs per directive while parsing,
+        // `handle_encoding_declaration` runs per directive while parsing,
         // in source order: each gets its warning, and the first non-literal one
         // throws a CompileError (whatever CG(multibyte) says)
         let mut script = None;
@@ -1095,7 +1095,7 @@ impl Vm<'_> {
         // script too (Bug #77561). `-r` scans from AFTER_OPEN_TAG instead.
         // `strip_shebang` rewrites `#!…` as `<?php ?>`, which is longer than
         // the shebang text. `__COMPILER_HALT_OFFSET__` is a position in the
-        // original file (`zend_get_scanned_file_offset`), so subtract that.
+        // original file (`get_scanned_file_offset`), so subtract that.
         let raw_len = src.len();
         let src = if is_eval {
             std::borrow::Cow::Borrowed(src)
@@ -1105,8 +1105,8 @@ impl Vm<'_> {
         let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
             !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
         });
-        // zend.multibyte: the scanner's output filter converts string
-        // literals, identifiers and inline HTML from zend.script_encoding to
+        // With multibyte support, the scanner's output filter converts string
+        // literals, identifiers and inline HTML from the script encoding to
         // the internal encoding; the code itself is scanned in place
         let mb = self.script_encoding(&src, filename, short_tags)?;
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
@@ -1155,7 +1155,7 @@ impl Vm<'_> {
                     Ok(p) => p,
                     Err(e) => {
                         return Err(CompileFail::Parse(
-                            crate::builtins::parse_error::zend_message(&e, lex_src),
+                            crate::builtins::parse_error::message(&e, lex_src),
                             e.line,
                         ));
                     }
@@ -1189,7 +1189,7 @@ impl Vm<'_> {
                 Ok(p) => p,
                 Err(e) => {
                     return Err(CompileFail::Parse(
-                        crate::builtins::parse_error::zend_message(&e, lex_src),
+                        crate::builtins::parse_error::message(&e, lex_src),
                         e.line,
                     ));
                 }
@@ -1213,7 +1213,7 @@ impl Vm<'_> {
             if let Some(cf) = cached {
                 Ok((cf, Vec::new()))
             } else {
-                // Zend frees each statement's AST as it compiles, so the tree never
+                // PHP frees each statement's AST as it compiles, so the tree never
                 // reaches `memory_limit`; this engine keeps the whole tree until the
                 // op array is built, so those bytes are not charged (see `mem::pause`).
                 let parse = crate::mem::pause();
@@ -1222,7 +1222,7 @@ impl Vm<'_> {
                     Ok(p) => p,
                     Err(e) => {
                         return Err(CompileFail::Parse(
-                            crate::builtins::parse_error::zend_message(&e, lex_src),
+                            crate::builtins::parse_error::message(&e, lex_src),
                             e.line,
                         ));
                     }
@@ -1246,7 +1246,7 @@ impl Vm<'_> {
                 Ok(p) => p,
                 Err(e) => {
                     return Err(CompileFail::Parse(
-                        crate::builtins::parse_error::zend_message(&e, lex_src),
+                        crate::builtins::parse_error::message(&e, lex_src),
                         e.line,
                     ));
                 }
@@ -1273,7 +1273,7 @@ impl Vm<'_> {
                     return Err(CompileFail::Parse(e.msg, e.line));
                 }
                 let fname = ZStr::from_slice(filename);
-                // Zend raises compile warnings before the fatal error without
+                // PHP raises compile warnings before the fatal error without
                 // invoking the user error handler when compilation fails.
                 let bailed = self.with_bypass_error_handler(|vm| {
                     for (level, msg, line) in e.warnings {
@@ -1288,7 +1288,7 @@ impl Vm<'_> {
                     return Err(CompileFail::Fatal);
                 }
                 if e.throw {
-                    // `zend_throw_exception(zend_ce_compile_error)`: with a
+                    // `throw_exception(ce_compile_error)`: with a
                     // frame it is catchable (eval/include), without one
                     // `php_execute_script_ex` reports it as a fatal error
                     let o = self.new_exception(b"CompileError", e.msg.as_bytes(), 0);
@@ -1488,7 +1488,7 @@ impl Vm<'_> {
         if kind == 5 && self.sandbox.is_some() && !crate::sandbox::check_eval(self) {
             return;
         }
-        // `ZEND_VM_ENTER` for an eval checks the OOM interrupt before the
+        // `VM_ENTER` for an eval checks the OOM interrupt before the
         // eval'd code runs, with its call frame on the stack for the trace
         if kind == 5 && self.delayed_oom.is_some() {
             let mut f = Frame::new(self.dummy_func(), None);
@@ -1677,8 +1677,8 @@ impl Vm<'_> {
                 crate::builtins::streams::open_for_read_include(self, path_bytes, fname_str)
             } else {
                 ByteBuffer::read_file(&path).ok().map(|bytes| {
-                    // zend_stream_open registers a stream the include then
-                    // drops: its id stays spent (zend_list.c:36)
+                    // stream_open registers a stream the include then
+                    // drops: its id stays spent (list.c:36)
                     crate::resource::burn_resource_id(self);
                     let stub = crate::builtins::phar::stream::embedded_stub(
                         self,
@@ -1694,8 +1694,8 @@ impl Vm<'_> {
                 Some(s) => s,
                 None => {
                     if self.exception.is_none() {
-                        // zend_message_dispatcher ZMSG_FAILED_INCLUDE_FOPEN
-                        // after zend_stream_open fails (zend_execute.c:5346)
+                        // message_dispatcher ZMSG_FAILED_INCLUDE_FOPEN
+                        // after stream_open fails (execute.c:5346)
                         let (f, l) = self.current_location();
                         let origin = format!("{fname_str}()");
                         let mut m = b"Failed opening '".to_vec();
@@ -1891,7 +1891,7 @@ impl Vm<'_> {
             let prog = match parsed {
                 Ok(p) => p,
                 Err(e) => {
-                    let msg = crate::builtins::parse_error::zend_message(&e, lex_src);
+                    let msg = crate::builtins::parse_error::message(&e, lex_src);
                     drop(parse);
                     self.throw_parse_error(path_bytes, msg, e.line);
                     self.index_file_state[idx] = 3;
@@ -2199,8 +2199,8 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_attach_symbol_table`: the CVs of an include/eval frame alias the
-    /// caller's variables. Zend copies each value into the frame's CV slot and
+    /// `attach_symbol_table`: the CVs of an include/eval frame alias the
+    /// caller's variables. PHP copies each value into the frame's CV slot and
     /// points the symbol table entry at that slot (INDIRECT); a shared
     /// reference cell is the equivalent, but the cell must keep UNDEF so that
     /// reading an undefined variable still warns.
@@ -2228,8 +2228,8 @@ impl Vm<'_> {
         slots
     }
 
-    /// `zend_detach_symbol_table`: a variable still UNDEF when the nested frame
-    /// ends leaves no symbol table entry behind (`zend_hash_del`).
+    /// `detach_symbol_table`: a variable still UNDEF when the nested frame
+    /// ends leaves no symbol table entry behind (`hash_del`).
     fn detach_undef(&mut self, caller: usize, oa: &OpArray) {
         for (i, name) in oa.vars.iter().enumerate() {
             if name.as_bytes() == b"this" {
@@ -2263,7 +2263,7 @@ impl Vm<'_> {
 
     /// `-a`'s request startup: everything `php -a` does before the first
     /// prompt, plus the persistent scope the snippets run in
-    /// (`readline_shell_run` passes a NULL scope to `zend_eval_stringl`, i.e.
+    /// (`readline_shell_run` passes a NULL scope to `eval_stringl`, i.e.
     /// the global symbol table).
     pub fn repl_start(&mut self) -> bool {
         self.main_finished = false;
@@ -2304,14 +2304,14 @@ impl Vm<'_> {
         true
     }
 
-    /// One shell snippet: `zend_eval_stringl(code, ..., "php shell code")`.
+    /// One shell snippet: `eval_stringl(code, ..., "php shell code")`.
     /// A compile failure leaves a ParseError in `self.exception`, exactly as
     /// the C function returns FAILURE with `EG(exception)` set.
     pub fn repl_eval(&mut self, code: &[u8]) {
         self.repl_eval_named(code, b"php shell code");
     }
 
-    /// `zend_eval_stringl(code, ..., filename)`: `cli.prompt`'s backtick code
+    /// `eval_stringl(code, ..., filename)`: `cli.prompt`'s backtick code
     /// evaluates as "php prompt code", the shell's snippets as "php shell
     /// code".
     pub fn repl_eval_named(&mut self, code: &[u8], filename: &[u8]) {
@@ -2345,7 +2345,7 @@ impl Vm<'_> {
         self.frames.push(f);
         self.execute(base);
         // the snippet frame is gone; its variables must not stay references
-        // in the shell scope (Zend's symbol table holds plain values)
+        // in the shell scope (PHP's symbol table holds plain values)
         if let Some(sym) = self.frames[0].sym_mut() {
             for position in 0..sym.used() {
                 let old = sym.update_entry_at(position, |_, v| {

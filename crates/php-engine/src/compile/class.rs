@@ -65,7 +65,7 @@ fn class_constant_string(expr: &CExpr) -> Option<ZStr> {
     }
 }
 
-/// `ZEND_TYPE_FULL_MASK(t) & want_mask`: does a declared type include every
+/// `TYPE_FULL_MASK(t) & want_mask`: does a declared type include every
 /// value the magic method requires? (`iterable` is Traversable|array, and a
 /// class name never sets a mask bit, so it fails a scalar requirement.)
 fn type_accepts(t: &TypeDecl, want: &TypeDecl) -> bool {
@@ -79,7 +79,7 @@ fn type_accepts(t: &TypeDecl, want: &TypeDecl) -> bool {
     mask & want.mask == want.mask
 }
 
-/// Raise the `CompileError` Zend throws from `zend_modifier_list_to_flags`
+/// Raise the `CompileError` PHP throws from `modifier_list_to_flags`
 /// while the member is parsed. It comes before every other check in the
 /// member's own compile function.
 fn check_modifiers(m: &Modifiers) -> CResult<()> {
@@ -136,7 +136,7 @@ fn modifiers_to_flags(m: &Modifiers) -> u32 {
     f
 }
 
-/// `promotion_flags` (zend_compile_params): also `final`.
+/// `promotion_flags` (compile_params): also `final`.
 fn has_ppp(m: &Modifiers) -> bool {
     m.public
         || m.protected
@@ -148,7 +148,7 @@ fn has_ppp(m: &Modifiers) -> bool {
         || m.is_final
 }
 
-/// `zend_declare_typed_property` flag fixups: a public readonly property
+/// `declare_typed_property` flag fixups: a public readonly property
 /// without explicit set visibility is implicitly `protected(set)`; redundant
 /// set visibility is dropped; `private(set)` implies `final`.
 fn finalize_prop_flags(mut flags: u32) -> u32 {
@@ -170,7 +170,7 @@ fn finalize_prop_flags(mut flags: u32) -> u32 {
     flags
 }
 
-/// `zend_declare_typed_property`: an explicit set visibility needs a type and
+/// `declare_typed_property`: an explicit set visibility needs a type and
 /// may not widen the get visibility. Runs on the flags before
 /// `finalize_prop_flags` drops redundant set bits.
 fn check_set_visibility(flags: u32, typed: bool, cn: &str, pname: &str, line: u32) -> CResult<()> {
@@ -210,10 +210,10 @@ fn check_set_visibility(flags: u32, typed: bool, cn: &str, pname: &str, line: u3
     Ok(())
 }
 
-/// `zend_property_is_virtual`: interface properties are always virtual; a
+/// `property_is_virtual`: interface properties are always virtual; a
 /// hooked property is virtual when no hook touches `$this->name` (a
 /// `parent::$name::get()`/`set()` call reaches the parent's backing store,
-/// but Zend only counts the `$this->name` form, so we match that).
+/// but PHP only counts the `$this->name` form, so we match that).
 fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>) -> bool {
     if kind == ClassKind::Interface {
         return true;
@@ -247,8 +247,8 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
 }
 
 /// A hook body calls `parent::$prop::get()/set()` on the same property: that
-/// reaches the parent's backing store, which is `zend_should_call_hook`'s
-/// signal that the property has one (`zend_declare_...` keeps it backed).
+/// reaches the parent's backing store, which is `should_call_hook`'s
+/// signal that the property has one (`declare_...` keeps it backed).
 impl<'e> Compiler<'e> {
     // ---- types ---------------------------------------------------------------------------
 
@@ -299,7 +299,7 @@ impl<'e> Compiler<'e> {
             }
             Type::Union(parts) => {
                 let mut td = TypeDecl::default();
-                // Zend's `has_only_iterable_class`: the Traversable|array alias
+                // PHP's `has_only_iterable_class`: the Traversable|array alias
                 // does not count against `object|...`
                 let mut only_iterable = true;
                 for p in parts {
@@ -379,7 +379,7 @@ impl<'e> Compiler<'e> {
                         return err("Type mixed can only be used as a standalone type", line);
                     }
                     // `iterable` inside a union is the Traversable|array alias:
-                    // Zend drops the BC bit and stores the Traversable name
+                    // PHP drops the BC bit and stores the Traversable name
                     let mut st = st;
                     if st.mask & mask::ITERABLE != 0 {
                         st.mask &= !mask::ITERABLE;
@@ -472,7 +472,7 @@ impl<'e> Compiler<'e> {
                         );
                     }
                     if let TypeClass::Name(n) = &st.classes[0] {
-                        // `zend_compile_type`: self/parent are allowed once
+                        // `compile_type`: self/parent are allowed once
                         // the class is known at compile time, which is why
                         // compile_single_type may already have replaced the
                         // name with the real class; only an unresolved one is
@@ -512,10 +512,10 @@ impl<'e> Compiler<'e> {
             return self.compile_type_inner(t, line);
         };
         let lc = n.text.to_ascii_lowercase();
-        // `zend_compile_single_typename`: builtin names (including `static`,
+        // `compile_single_typename`: builtin names (including `static`,
         // GH-23768) are looked up first, whatever the name's kind, and only
         // reject the non-unqualified form. `resource` is in BUILTIN_TYPES for
-        // other checks but is not a real typename — Zend emits the
+        // other checks but is not a real typename — PHP emits the
         // confusable-type warning instead.
         if lc.as_slice() == b"static" {
             if n.kind != NameKind::Unqualified {
@@ -543,7 +543,7 @@ impl<'e> Compiler<'e> {
         }
         if n.kind == NameKind::Relative && (lc.as_slice() == b"self" || lc.as_slice() == b"parent")
         {
-            // `zend_ensure_valid_class_fetch_type` answers first: the compiler
+            // `ensure_valid_class_fetch_type` answers first: the compiler
             // stops at an earlier line than a later, unrelated error would.
             if self.class_ctx.is_empty() && !self.in_closure() {
                 return err(
@@ -556,7 +556,7 @@ impl<'e> Compiler<'e> {
             }
         }
         if n.kind == NameKind::Unqualified && !n.text.contains(&b'\\') {
-            // `zend_is_confusable_type`: a near-miss builtin spelling names a
+            // `is_confusable_type`: a near-miss builtin spelling names a
             // class instead, with a warning (the comparison is case-sensitive)
             const CONFUSABLE: &[(&[u8], Option<&str>)] = &[
                 (b"boolean", Some("bool")),
@@ -567,7 +567,7 @@ impl<'e> Compiler<'e> {
             if let Some((_, correct)) = CONFUSABLE
                 .iter()
                 .find(|(name, _)| *name == n.text.as_slice())
-                // `zend_is_not_imported`: a `use` under the same name makes the
+                // `is_not_imported`: a `use` under the same name makes the
                 // spelling an ordinary class reference, so no warning
                 .filter(|(name, _)| {
                     !self
@@ -576,7 +576,7 @@ impl<'e> Compiler<'e> {
                 })
             {
                 let shown = String::from_utf8_lossy(&n.text).into_owned();
-                // `zend_is_not_imported` / the namespaced spelling advice
+                // `is_not_imported` / the namespaced spelling advice
                 let ns = self.ns.clone().unwrap_or_default();
                 let (written, extra) = if ns.is_empty() {
                     (shown.clone(), "")
@@ -646,7 +646,7 @@ impl<'e> Compiler<'e> {
                 });
             }
         }
-        // `zend_resolve_class_name`: a fully qualified special name is always
+        // `resolve_class_name`: a fully qualified special name is always
         // invalid, before any namespace is prepended.
         if n.kind == NameKind::FullyQualified
             && (lc.as_slice() == b"self"
@@ -662,7 +662,7 @@ impl<'e> Compiler<'e> {
             );
         }
         let name = self.resolve_class_name(n, line)?;
-        // `zend_assert_valid_class_name`: tests the unqualified tail.
+        // `assert_valid_class_name`: tests the unqualified tail.
         let lcn = name.to_ascii_lowercase();
         let tail = lcn.rsplit(|&c| c == b'\\').next().unwrap_or(&lcn);
         if [
@@ -694,7 +694,7 @@ impl<'e> Compiler<'e> {
 
     // ---- attributes ------------------------------------------------------------------------
 
-    /// `zend_compile_attributes` for `target` (`ZEND_ATTRIBUTE_TARGET_*`).
+    /// `compile_attributes` for `target` (`ATTRIBUTE_TARGET_*`).
     pub(crate) fn compile_attrs(
         &mut self,
         attrs: &[Attribute],
@@ -706,7 +706,7 @@ impl<'e> Compiler<'e> {
         Ok(v)
     }
 
-    /// The validation loop of `zend_compile_attributes`: target, repetition,
+    /// The validation loop of `compile_attributes`: target, repetition,
     /// then the internal attribute's validator. `promoted` drops internal
     /// attributes that only apply to the other half of a promoted parameter;
     /// `class` is the class (name, cflags) a class-level list belongs to.
@@ -762,7 +762,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// The `validator` of each internal attribute (zend_attributes.c).
+    /// The `validator` of each internal attribute (attributes.c).
     fn attr_validator(
         &self,
         name: &ZStr,
@@ -819,7 +819,7 @@ impl<'e> Compiler<'e> {
         let strict = self.strict_types;
         let mut out = Vec::new();
         for a in attrs {
-            // `zend_compile_attributes`: ZEND_AST_CALLABLE_CONVERT as args
+            // `compile_attributes`: AST_CALLABLE_CONVERT as args
             if a.fcc {
                 return err("Cannot create Closure as attribute argument", self.line);
             }
@@ -871,7 +871,7 @@ impl<'e> Compiler<'e> {
 
     // ---- functions -------------------------------------------------------------------------
 
-    /// Compile params into RECV ops and arginfo (`zend_compile_params`).
+    /// Compile params into RECV ops and arginfo (`compile_params`).
     fn compile_params(
         &mut self,
         params: &[Param],
@@ -1216,7 +1216,7 @@ impl<'e> Compiler<'e> {
         body: &[Stmt],
         line: u32,
         // line of the declaration's closing `}`; the implicit return is
-        // reported there (CG(zend_lineno) after the body). 0 = unknown.
+        // reported there (CG(lineno) after the body). 0 = unknown.
         end_line: u32,
         is_ctor: bool,
         promoted_out: &mut Vec<PropDecl>,
@@ -1226,7 +1226,7 @@ impl<'e> Compiler<'e> {
     ) -> CResult<Func> {
         let mut ctx = FnCtx::new(kind, name.clone(), line);
         ctx.returns_ref = by_ref;
-        // `zend_oparray_context_begin` starts a fresh hook context: a nested
+        // `oparray_context_begin` starts a fresh hook context: a nested
         // closure inside a hook is no longer "in" the hook, so `__PROPERTY__`
         // and `parent::$prop::get()` have no property there. Only the hook
         // body itself (pending_hook) keeps the enclosing setting.
@@ -1247,7 +1247,7 @@ impl<'e> Compiler<'e> {
         };
         self.fns.push(ctx);
         let r = (|| -> CResult<Func> {
-            self.cur().loop_vars.push(LoopVar::Plain); // separator (ZEND_RETURN)
+            self.cur().loop_vars.push(LoopVar::Plain); // separator (RETURN)
             self.cur().loop_vars.pop();
             let class_name = self.current_class_name();
             let (params_info, required, variadic) = self.compile_params(
@@ -1258,7 +1258,7 @@ impl<'e> Compiler<'e> {
                 class_name.as_ref(),
             )?;
             let mut ret = self.compile_return_type(return_type, by_ref, &display_name, line)?;
-            // zend_compile_params' fallback_return_type: an untyped __toString
+            // compile_params' fallback_return_type: an untyped __toString
             // method is compiled as `: string`, so its returns are verified
             if ret.is_none()
                 && kind == FnKind::Method
@@ -1357,12 +1357,12 @@ impl<'e> Compiler<'e> {
                     let r = self.compile_stmts(body);
                     self.stmt_depth -= 1;
                     r?;
-                    // implicit return; Zend emits it after the body, so it
-                    // carries the closing brace's line (zend_compile.c:2705)
+                    // implicit return; PHP emits it after the body, so it
+                    // carries the closing brace's line (compile.c:2705)
                     let end_line = if end_line != 0 { end_line } else { self.line };
                     let f = self.cur();
                     // mixed is included: "none returned" is not null
-                    // (zend_compile.c:2705)
+                    // (compile.c:2705)
                     let needs_verify = f.has_return_type
                         && !f.is_generator
                         && f.return_type.as_ref().is_some_and(|t| !t.is_void());
@@ -1708,7 +1708,7 @@ impl<'e> Compiler<'e> {
             );
         }
         if flags & acc::ABSTRACT != 0 && class.kind != ClassKind::Trait && !class.is_abstract {
-            // zend_begin_method_decl
+            // begin_method_decl
             return err(
                 if class.name.is_none() {
                     format!(
@@ -1775,7 +1775,7 @@ impl<'e> Compiler<'e> {
                 );
             }
             if class.kind == ClassKind::Class && !class.is_abstract {
-                // reported at link time like Zend ("Class %s declares abstract method %s() and must therefore be declared abstract")
+                // reported at link time like PHP ("Class %s declares abstract method %s() and must therefore be declared abstract")
             }
         } else if !is_interface && m.body.is_none() {
             return err(
@@ -1791,7 +1791,7 @@ impl<'e> Compiler<'e> {
         let attrs = self.compile_attrs(&m.attrs, target::METHOD, line);
         self.attr_owner = saved_owner;
         let attrs = attrs?;
-        // `zend_check_magic_method_implementation` runs once the body is
+        // `check_magic_method_implementation` runs once the body is
         // compiled; nodiscard is only needed for its `cannot be #[\NoDiscard]`
         self.check_magic_nodiscard(&lc, m, &disp, &attrs, line)?;
         let cur_abstract = flags & acc::ABSTRACT != 0;
@@ -1825,8 +1825,8 @@ impl<'e> Compiler<'e> {
             f.flags |= acc::CTOR;
         }
         f.attrs = attrs;
-        // `zend_compile_func_decl_ex` ends the method body with
-        // `zend_check_magic_method_implementation`, reported at the
+        // `compile_func_decl_ex` ends the method body with
+        // `check_magic_method_implementation`, reported at the
         // declaration's first line
         let line = m.line;
         self.check_magic_method(&lc, &f, &disp, line)?;
@@ -1834,7 +1834,7 @@ impl<'e> Compiler<'e> {
         Ok(FuncRef::new(f))
     }
 
-    /// `zend_compile_func_decl` after the body: a void/never return type leaves
+    /// `compile_func_decl` after the body: a void/never return type leaves
     /// nothing for `#[\NoDiscard]` to require.
     fn check_nodiscard_return(&self, f: &Func, is_method: bool) -> CResult<()> {
         let Some(t) = &f.ret_type else { return Ok(()) };
@@ -1858,7 +1858,7 @@ impl<'e> Compiler<'e> {
         )
     }
 
-    /// The nodiscard half of `zend_check_magic_method_implementation`.
+    /// The nodiscard half of `check_magic_method_implementation`.
     fn check_magic_nodiscard(
         &mut self,
         lc: &[u8],
@@ -1873,11 +1873,11 @@ impl<'e> Compiler<'e> {
         {
             return Ok(());
         }
-        // the magic methods whose Zend check list expects MAY_BE_VOID (or no
+        // the magic methods whose PHP check list expects MAY_BE_VOID (or no
         // return type at all); `m` keeps the signature for that check only
         let _ = m;
         match lc {
-            // `zend_check_magic_method_return_type` raises these as E_COMPILE_ERROR
+            // `check_magic_method_return_type` raises these as E_COMPILE_ERROR
             // directly, so they carry a backtrace
             b"__clone" | b"__set" | b"__unset" | b"__unserialize" | b"__set_state"
             | b"__construct" | b"__destruct" => {
@@ -1887,8 +1887,8 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_check_magic_method_implementation` (zend_API.c:2821): the checks
-    /// run in Zend's own order. A fatal check aborts the member, so only the
+    /// `check_magic_method_implementation` (API.c:2821): the checks
+    /// run in PHP's own order. A fatal check aborts the member, so only the
     /// first failure is reported; the public-visibility `E_WARNING` that sits
     /// between the argument and the type checks is collected instead.
     fn check_magic_method(&mut self, lc: &[u8], f: &Func, disp: &str, line: u32) -> CResult<()> {
@@ -1936,7 +1936,7 @@ impl<'e> Compiler<'e> {
                 }
             };
         }
-        // `zend_check_magic_method_return_type`: no declared type at all is
+        // `check_magic_method_return_type`: no declared type at all is
         // legal, `never` always is, and `static` counts as a class type
         macro_rules! ret_type_err {
             ($want:expr) => {
@@ -1971,7 +1971,7 @@ impl<'e> Compiler<'e> {
         let bool_ty = TypeDecl::simple(mask::BOOL);
         let debug = TypeDecl::simple(mask::ARRAY | mask::NULL);
         let object = TypeDecl::simple(mask::OBJECT);
-        // the fatal checks that precede `zend_check_magic_method_public`
+        // the fatal checks that precede `check_magic_method_public`
         let before = match lc {
             b"__construct" => non_static_err!(),
             b"__destruct" | b"__clone" => args_err!(0).or_else(|| non_static_err!()),
@@ -1989,7 +1989,7 @@ impl<'e> Compiler<'e> {
         if let Some(msg) = before {
             return err(msg, line);
         }
-        // `zend_check_magic_method_public` is an E_WARNING, not an error
+        // `check_magic_method_public` is an E_WARNING, not an error
         if f.visibility() != acc::PUBLIC
             && matches!(
                 lc,
@@ -2057,7 +2057,7 @@ impl<'e> Compiler<'e> {
     ) -> CResult<[Option<FuncRef>; 2]> {
         let mut out: [Option<FuncRef>; 2] = [None, None];
         let saved_prop = self.cur_hook_prop.replace(prop.clone());
-        // `zend_compile_property_hooks`' own checks run before the hook loop
+        // `compile_property_hooks`' own checks run before the hook loop
         if prop_flags & acc::READONLY != 0 {
             self.cur_hook_prop = saved_prop;
             return err("Hooked properties cannot be readonly", line);
@@ -2305,7 +2305,7 @@ impl<'e> Compiler<'e> {
                 }
             } else if let Some(t) = ty {
                 // the get hook's return type is the property type, so its
-                // return value is checked against it (`zend_compile_property_hooks`)
+                // return value is checked against it (`compile_property_hooks`)
                 f.ret_type = Some(t.clone());
                 f.flags |= acc::HAS_RETURN_TYPE;
             }
@@ -2341,7 +2341,7 @@ impl<'e> Compiler<'e> {
         let name: ZStr = match &c.name {
             Some(n) => {
                 let lc = n.to_ascii_lowercase();
-                // `zend_assert_valid_class_name`: "_" is only deprecated
+                // `assert_valid_class_name`: "_" is only deprecated
                 if n.as_slice() == b"_" {
                     let what = match c.kind {
                         ClassKind::Interface => "an interface name",
@@ -2355,7 +2355,7 @@ impl<'e> Compiler<'e> {
                         line,
                     );
                 }
-                // `zend_assert_valid_class_name`: full kind phrase + double quotes
+                // `assert_valid_class_name`: full kind phrase + double quotes
                 let what = match c.kind {
                     ClassKind::Interface => "an interface name",
                     ClassKind::Trait => "a trait name",
@@ -2396,7 +2396,7 @@ impl<'e> Compiler<'e> {
                 ZStr::new(v)
             }
         };
-        // zend_compile_class_decl: CG(active_class_entry) != NULL
+        // compile_class_decl: CG(active_class_entry) != NULL
         if !is_anon && !self.class_ctx.is_empty() {
             return err("Class declarations may not be nested", line);
         }
@@ -2432,7 +2432,7 @@ impl<'e> Compiler<'e> {
             return throw_err(msg, c.mod_err_line);
         }
         if is_anon {
-            // Zend marks anonymous classes with ZEND_ACC_ANON_CLASS only
+            // PHP marks anonymous classes with ACC_ANON_CLASS only
             flags |= cflags::ANON;
         }
         let parent = match (c.kind, c.extends.first()) {
@@ -2559,7 +2559,7 @@ impl<'e> Compiler<'e> {
             line_end: decl_end,
         });
 
-        // zend_compile_class_decl: reset the lineno for the final opcodes and
+        // compile_class_decl: reset the lineno for the final opcodes and
         // errors after compiling the members
         self.line = line;
         if is_anon {
@@ -2578,7 +2578,7 @@ impl<'e> Compiler<'e> {
         }
 
         let lc = name.to_ascii_lowercase().to_vec();
-        // `zend_compile_class_decl`: a toplevel class with no interfaces or
+        // `compile_class_decl`: a toplevel class with no interfaces or
         // traits is linked at compile time when it has no parent, or its
         // parent is already linked. Preceding opcodes do not matter — a
         // parentless class is in the class table before the file runs.
@@ -2764,7 +2764,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    /// `zend_can_early_bind`: the inheritance check of an overridden member
+    /// `can_early_bind`: the inheritance check of an overridden member
     /// that has to look up a class not yet in the class table yields
     /// INHERITANCE_UNRESOLVED, and the class is declared at runtime instead.
     fn members_can_early_bind(&self, parent: &ClassDecl, child: &ClassDecl) -> bool {
@@ -2870,7 +2870,7 @@ impl<'e> Compiler<'e> {
                     props: ps,
                 } => {
                     if c.kind == ClassKind::Enum {
-                        // `zend_compile_prop_decl` reports the property's line
+                        // `compile_prop_decl` reports the property's line
                         return err(
                             format!("Enum {cn} cannot include properties"),
                             ps.first().map_or(self.line, |p| p.line),
@@ -2883,7 +2883,7 @@ impl<'e> Compiler<'e> {
                     }
                     // the declaration is reported on the property's own line
                     self.line = ps.first().map_or(self.line, |p| p.line);
-                    // `zend_compile_prop_decl` checks these before the property loop
+                    // `compile_prop_decl` checks these before the property loop
                     if flags & acc::FINAL != 0 && flags & acc::PRIVATE != 0 {
                         return err("Property cannot be both final and private", self.line);
                     }
@@ -2903,7 +2903,7 @@ impl<'e> Compiler<'e> {
                                 self.line,
                             );
                         }
-                        // `zend_compile_prop_decl`'s per-property loop
+                        // `compile_prop_decl`'s per-property loop
                         if let Some(p) = ps.iter().find(|p| p.hooks.is_none()) {
                             return err("Interfaces may only include hooked properties", p.line);
                         }
@@ -2923,7 +2923,7 @@ impl<'e> Compiler<'e> {
                     let saved_hook_prop = self.cur_hook_prop.clone();
                     for p in ps {
                         // `__PROPERTY__` in the default and in property attributes
-                        // (zend_compile_prop_decl sets active_property_info_name
+                        // (compile_prop_decl sets active_property_info_name
                         // before either is compiled)
                         self.cur_hook_prop = Some(ZStr::from_slice(&p.name));
                         let prop_attrs = self.compile_attrs(attrs, target::PROPERTY, p.line)?;
@@ -2991,7 +2991,7 @@ impl<'e> Compiler<'e> {
                                             .iter()
                                             .all(|c| !matches!(c, TypeClass::Inter(_)))
                                     {
-                                        // `ZEND_TYPE_FULL_MASK(type) |= MAY_BE_NULL`
+                                        // `TYPE_FULL_MASK(type) |= MAY_BE_NULL`
                                         let mut nullable = t.clone();
                                         nullable.mask |= crate::types::mask::NULL;
                                         return err(
@@ -3038,7 +3038,7 @@ impl<'e> Compiler<'e> {
                                 c.kind == ClassKind::Interface,
                             )?;
                             pflags |= acc::HAS_HOOKS;
-                            // `zend_verify_hooked_property`: an abstract
+                            // `verify_hooked_property`: an abstract
                             // property needs at least one abstract hook
                             if pflags & acc::ABSTRACT != 0
                                 && !hooks.iter().flatten().any(|h| h.is_abstract())
@@ -3048,14 +3048,14 @@ impl<'e> Compiler<'e> {
                                     format!(
                                         "Abstract property {cn}::${pname} must specify at least one abstract hook"
                                     ),
-                                    // `CG(zend_lineno)` is the last hook's line
+                                    // `CG(lineno)` is the last hook's line
                                     p.hooks
                                         .as_ref()
                                         .and_then(|h| h.last())
                                         .map_or(self.line, |h| h.line),
                                 );
                             }
-                            // `zend_verify_hooked_property` runs at compile
+                            // `verify_hooked_property` runs at compile
                             // time only for a class without a parent (a child
                             // may still lose VIRTUAL to its parent's slot);
                             // an abstract property is only checked at link time
@@ -3069,14 +3069,14 @@ impl<'e> Compiler<'e> {
                                     format!(
                                         "Cannot specify default value for virtual hooked property {cn}::${pname}"
                                     ),
-                                    // `CG(zend_lineno)` is the last hook's line
+                                    // `CG(lineno)` is the last hook's line
                                     p.hooks
                                         .as_ref()
                                         .and_then(|h| h.last())
                                         .map_or(self.line, |h| h.line),
                                 );
                             }
-                            // `zend_verify_hooked_property`: a virtual property
+                            // `verify_hooked_property`: a virtual property
                             // without both hooks must not set set-visibility
                             if pflags & acc::VIRTUAL != 0
                                 && pflags & acc::PPP_SET_MASK != 0
@@ -3195,7 +3195,7 @@ impl<'e> Compiler<'e> {
                         if let Some(text) = class_constant_string(&e) {
                             e = CExpr::Lit(Zval::Str(text));
                         }
-                        // `zend_is_valid_default_value`: an int initializer of
+                        // `is_valid_default_value`: an int initializer of
                         // a float constant is converted in place
                         if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &e)
                             && t.mask & mask::DOUBLE != 0
@@ -3294,7 +3294,7 @@ impl<'e> Compiler<'e> {
                                 instead_of,
                                 ..
                             } => {
-                                // `zend_resolve_const_class_name_reference`:
+                                // `resolve_const_class_name_reference`:
                                 // self/parent/static are not trait names
                                 for n in std::iter::once(trait_name).chain(instead_of.iter()) {
                                     if let NameKind::Unqualified = n.kind
@@ -3408,7 +3408,7 @@ impl<'e> Compiler<'e> {
                                 );
                             }
                             // type/duplicate checks run when the backed table
-                            // is built (`zend_enum_build_backed_enum_table`)
+                            // is built (`enum_build_backed_enum_table`)
                             Some(self.compile_const_expr_ex(v, false)?)
                         }
                         None => {
@@ -3451,7 +3451,7 @@ impl<'e> Compiler<'e> {
                     b"__set_state",
                 ];
                 if forbidden.contains(&lc.as_bytes()) {
-                    // `zend_enum_new` reports this at the class's own line
+                    // `enum_new` reports this at the class's own line
                     return err(
                         format!(
                             "Enum {cn} cannot include magic method {}",
@@ -3479,8 +3479,8 @@ fn kind_word(k: ClassKind) -> &'static str {
     }
 }
 
-/// `ZEND_ATTRIBUTE_TARGET_*` flags of the internal attributes
-/// (`zend_internal_attribute_get`; none of them is repeatable).
+/// `ATTRIBUTE_TARGET_*` flags of the internal attributes
+/// (`internal_attribute_get`; none of them is repeatable).
 fn internal_attr_flags(name: &ZStr) -> Option<u32> {
     use target::*;
     Some(match name.to_ascii_lowercase().as_bytes() {
@@ -3509,7 +3509,7 @@ fn attrs_flags(attrs: &[AttrDecl]) -> u32 {
     f
 }
 
-/// `zend_get_type_by_const` for literal default values.
+/// `get_type_by_const` for literal default values.
 fn lit_type_name(v: &Zval) -> &'static str {
     match v {
         Zval::Null => "null",
@@ -3522,7 +3522,7 @@ fn lit_type_name(v: &Zval) -> &'static str {
     }
 }
 
-/// `zend_is_valid_default_value`.
+/// `is_valid_default_value`.
 fn default_valid_for(t: &TypeDecl, v: &Zval) -> bool {
     if t.is_mixed() {
         return true;

@@ -379,7 +379,7 @@ pub fn dim_read(vm: &mut Vm, o: &ZObj, d: &Zval, _is: bool) -> Option<Zval> {
     match d.deref() {
         Zval::Long(_) | Zval::Str(_) => Some(array_fetch(vm, o, d, true, 0).unwrap_or(Zval::Undef)),
         v => {
-            // zend_zval_type_name: an object reports its class, bool "bool"
+            // zval_type_name: an object reports its class, bool "bool"
             let ty = match v {
                 Zval::Obj(ob) => ob.class_name().c_str(),
                 other => other.type_name().to_string(),
@@ -612,7 +612,7 @@ fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 // ---- foreach ---------------------------------------------------------------------------
 //
-// `resourcebundle_get_iterator` hands out one of Zend's `InternalIterator`
+// `resourcebundle_get_iterator` hands out one of PHP's `InternalIterator`
 // objects; the cursor lives in that object, not in the bundle.
 
 pub struct RbIterData {
@@ -625,7 +625,7 @@ pub struct RbIterData {
     is_table: bool,
     current: Option<Zval>,
     key: Option<Vec<u8>>,
-    /// `zend_iterator_init` takes a store handle for the C-level wrapper
+    /// `iterator_init` takes a store handle for the C-level wrapper
     _wrapper: crate::object::IterHandle,
 }
 

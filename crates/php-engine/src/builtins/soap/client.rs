@@ -134,8 +134,8 @@ fn encoding_error(vm: &mut Vm, object: &ZObj, message: &str) -> Zval {
 }
 
 fn upgrade_soap_client_oom(vm: &mut Vm) -> bool {
-    // gh22585: after a SoapClient call, Zend tips the next `new` as
-    // page-align(CHUNK+ZEND_OVERHEAD) (2113536 on 16K pages), not bare CHUNK.
+    // gh22585: after a SoapClient call, PHP tips the next `new` as
+    // page-align(CHUNK+OVERHEAD) (2113536 on 16K pages), not bare CHUNK.
     if !vm.ext.soap_client_called {
         return false;
     }
@@ -153,7 +153,7 @@ fn upgrade_soap_client_oom(vm: &mut Vm) -> bool {
         return true;
     }
     // Proactive probe when NEW has not tipped yet but headroom is below the
-    // huge request Zend would make for a CHUNK-sized zend_string.
+    // huge request PHP would make for a CHUNK-sized string.
     crate::mem::demand(CHUNK + 25)
 }
 

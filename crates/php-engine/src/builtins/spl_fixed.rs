@@ -80,7 +80,7 @@ fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
             }
             if size as usize > d.elems.len() {
                 // `safe_femalloc(size, sizeof(zval), 0)` or `safe_ferealloc`:
-                // the byte count overflows size_t (zend_alloc.c:2971)
+                // the byte count overflows size_t (alloc.c:2971)
                 if size.unsigned_abs() > u64::MAX / std::mem::size_of::<Zval>() as u64 {
                     overflow = Some(size);
                     return None;
@@ -96,7 +96,7 @@ fn resize(vm: &mut Vm, o: &ZObj, mut size: i64) {
         .flatten();
         let Some(mut tail) = tail else {
             if let Some(n) = overflow.take() {
-                // zend_mm_delayed_error_or_panic: a fatal at this call site
+                // mm_delayed_error_or_panic: a fatal at this call site
                 vm.error(
                     crate::vm::E::ERROR,
                     format!("Possible integer overflow in memory allocation ({n} * 16 + 0)"),
@@ -264,7 +264,7 @@ pub(crate) fn iter_at(o: &ZObj, pos: i64) -> Option<(Zval, Zval)> {
 /// `spl_fixedarray_object_get_properties_for`: the elements are not real
 /// properties, so `get_object_vars` skips them and everything else sees them.
 /// `for_debug` keeps the raw string keys (var_dump); the array cast goes
-/// through `zend_proptable_to_symtable`, which folds numeric-string keys.
+/// through `proptable_to_symtable`, which folds numeric-string keys.
 pub(crate) fn object_properties(o: &ZObj, for_debug: bool, object_vars: bool) -> ZArray {
     let mut a = if object_vars {
         ZArray::new()
@@ -282,7 +282,7 @@ pub(crate) fn object_properties(o: &ZObj, for_debug: bool, object_vars: bool) ->
     a
 }
 
-/// The object's declared and dynamic properties (`zend_std_get_properties`).
+/// The object's declared and dynamic properties (`std_get_properties`).
 fn own_props(o: &ZObj) -> ZArray {
     let ce = o.ce().clone();
     let mut a = ZArray::new();
@@ -453,7 +453,7 @@ fn offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    // `zend_create_internal_iterator_zval`: an ArrayIterator over toArray()
+    // `create_internal_iterator_zval`: an ArrayIterator over toArray()
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };
@@ -474,7 +474,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     };
     let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
     let mut a = ZArray::from_owned_list(elems.into_values());
-    // members are string keys only (`ZEND_HASH_FOREACH_STR_KEY_VAL_IND`)
+    // members are string keys only (`HASH_FOREACH_STR_KEY_VAL_IND`)
     for (k, v) in own_props(&o).iter() {
         if let Key::Str(s) = &*k {
             a.set(Key::Str(s.clone()), v.clone());
@@ -517,7 +517,7 @@ fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true) {
         return Zval::Null;
     }
-    // spl_fixedarray_init followed by ZEND_HASH_FOREACH_VAL: migrate the
+    // spl_fixedarray_init followed by HASH_FOREACH_VAL: migrate the
     // legacy property representation without duplicating the hash table.
     let props = o.props.borrow();
     let dynamic = o.dyn_props.borrow();

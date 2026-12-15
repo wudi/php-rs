@@ -1,4 +1,4 @@
-//! Zend OPcache extension (`ext/opcache`).
+//! Opcache extension (`ext/opcache`).
 //!
 //! Provides the `opcache_*` API functions, INI validation/logging, blacklist
 //! matching, shared-memory script metadata tracking, and disk file-cache
@@ -17,35 +17,35 @@ use crate::vm::Vm;
 use crate::vm::ops::truthy as bool_val;
 use crate::zval::{ZStr, Zval};
 
-/// Functions exported by the `Zend OPcache` module.
+/// Functions exported by the `Opcache` module.
 pub static FUNCS: &[crate::builtins::signatures::Function] = &[
-    php_function!("Zend OPcache", "opcache_reset" => opcache_reset() -> bool),
-    php_function!("Zend OPcache", "opcache_get_status" => opcache_get_status(
+    php_function!("Opcache", "opcache_reset" => opcache_reset() -> bool),
+    php_function!("Opcache", "opcache_get_status" => opcache_get_status(
         php_param!(include_scripts: bool = php_default!(true))
     ) -> (array|false)),
-    php_function!("Zend OPcache", "opcache_compile_file" => opcache_compile_file(
+    php_function!("Opcache", "opcache_compile_file" => opcache_compile_file(
         php_param!(filename: string)
     ) -> bool),
-    php_function!("Zend OPcache", "opcache_invalidate" => opcache_invalidate(
+    php_function!("Opcache", "opcache_invalidate" => opcache_invalidate(
         php_param!(filename: string),
         php_param!(force: bool = php_default!(false))
     ) -> bool),
-    php_function!("Zend OPcache", "opcache_jit_blacklist" => opcache_jit_blacklist(
+    php_function!("Opcache", "opcache_jit_blacklist" => opcache_jit_blacklist(
         php_param!(closure: [crate::types::TypeDecl::with_class(ZStr::from("Closure"))])
     ) -> void),
-    php_function!("Zend OPcache", "opcache_get_configuration" => opcache_get_configuration() -> (array|false)),
-    php_function!("Zend OPcache", "opcache_is_script_cached" => opcache_is_script_cached(
+    php_function!("Opcache", "opcache_get_configuration" => opcache_get_configuration() -> (array|false)),
+    php_function!("Opcache", "opcache_is_script_cached" => opcache_is_script_cached(
         php_param!(filename: string)
     ) -> bool),
-    php_function!("Zend OPcache", "opcache_is_script_cached_in_file_cache" => opcache_is_script_cached_in_file_cache(
+    php_function!("Opcache", "opcache_is_script_cached_in_file_cache" => opcache_is_script_cached_in_file_cache(
         php_param!(filename: string)
     ) -> bool),
 ];
 
-/// Magic prefix for `php-rs` OPcache file-cache `.bin` files.
+/// Magic prefix for `php-rs` Opcache file-cache `.bin` files.
 const FILE_CACHE_MAGIC: &[u8; 8] = b"PHPRSOP1";
 
-/// Per-VM OPcache runtime configuration resolved at startup.
+/// Per-VM Opcache runtime configuration resolved at startup.
 #[derive(Clone, Debug)]
 pub struct OpcacheVmState {
     pub started: bool,
@@ -338,7 +338,7 @@ fn parse_size_bytes(s: &str) -> i64 {
     num.trim().parse::<i64>().unwrap_or(0).saturating_mul(mult)
 }
 
-/// Emit an OPcache log message respecting `opcache.log_verbosity_level` and
+/// Emit an Opcache log message respecting `opcache.log_verbosity_level` and
 /// `opcache.error_log`.
 /// Levels: 1 = Fatal Error, 2 = Warning, 3 = Message, 4 = Debug.
 pub(crate) fn accel_log(vm: &Vm, level: i64, msg: &str) {
@@ -699,7 +699,7 @@ pub(crate) fn ini_handler(vm: &mut Vm, name: &[u8], val: &[u8], startup: bool) -
                 && !t.eq_ignore_ascii_case("none");
             let currently_on = ini_bool(vm, b"opcache.enable");
             if on && !currently_on {
-                vm.warn("Zend OPcache can't be temporarily enabled (it may be only disabled until the end of request)");
+                vm.warn("Opcache can't be temporarily enabled (it may be only disabled until the end of request)");
                 return false;
             }
             if !on {
@@ -722,7 +722,7 @@ pub(crate) fn ini_handler(vm: &mut Vm, name: &[u8], val: &[u8], startup: bool) -
         .is_none_or(|spec| matches!(spec.access, IniAccess::All))
 }
 
-/// Initialize OPcache for a request/VM. Runs once per VM before preload and
+/// Initialize Opcache for a request/VM. Runs once per VM before preload and
 /// before compiling the main script.
 pub(crate) fn startup(vm: &mut Vm) {
     if vm.ext.opcache.started {
@@ -731,7 +731,7 @@ pub(crate) fn startup(vm: &mut Vm) {
     vm.ext.opcache.started = true;
     vm.ext.opcache.log_verbosity_level = ini_i64(vm, b"opcache.log_verbosity_level", 1);
 
-    // Validate INI numeric ranges (always validated at startup, matching Zend).
+    // Validate INI numeric ranges (always validated at startup, matching PHP).
     let mut mem_mb = ini_i64(vm, b"opcache.memory_consumption", 128);
     if mem_mb < 8 {
         accel_log(
@@ -1092,7 +1092,7 @@ fn delete_file_cache(vm: &Vm, canonical_path: &[u8]) {
 
 // ---- Script cache recording & lookup ---------------------------------------------------------
 
-/// Record that `canonical_path` was compiled & cached by OPcache.
+/// Record that `canonical_path` was compiled & cached by Opcache.
 /// If `requested_path` differs (e.g. a symlink), it is recorded as an alias
 /// pointing to `canonical_path` (so `opcache_get_status()['scripts']` only
 /// lists direct entries, matching GH-24319).
@@ -1427,7 +1427,7 @@ fn opcache_is_script_cached_in_file_cache(vm: &mut Vm, args: &mut CallArgs) -> Z
 
 fn opcache_compile_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !vm.ext.opcache.enabled {
-        vm.notice("Zend OPcache has not been properly started, can't compile file");
+        vm.notice("Opcache has not been properly started, can't compile file");
         return Zval::Bool(false);
     }
     let Some(raw) = vm.to_zstr(&arg(args, 0)) else {
@@ -1446,7 +1446,7 @@ fn opcache_compile_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let prog = match php_parser::parse_with(&src, short_tags) {
         Ok(p) => p,
         Err(e) => {
-            let msg = crate::builtins::parse_error::zend_message(&e, &src);
+            let msg = crate::builtins::parse_error::message(&e, &src);
             vm.error_at(
                 crate::vm::E::PARSE,
                 &msg,
@@ -1546,7 +1546,7 @@ fn opcache_get_configuration(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     );
     version.set(
         Key::Str(ZStr::from("opcache_product_name")),
-        Zval::Str(ZStr::from("Zend OPcache")),
+        Zval::Str(ZStr::from("Opcache")),
     );
 
     let mut blacklist = ZArray::new();

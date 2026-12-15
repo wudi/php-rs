@@ -1,4 +1,4 @@
-//! Lazy objects (`Zend/zend_lazy_objects.c`, GH-8910).
+//! Lazy objects (`lazy_objects.c`, GH-8910).
 //!
 //! A lazy object is a normal object whose declared properties are all
 //! `Undef` with the `LAZY` slot flag until someone observes them. There are
@@ -20,7 +20,7 @@ use crate::object::{SLOT_LAZY, ZObj, oflags};
 use crate::vm::Vm;
 use crate::zval::Zval;
 
-/// `ZEND_LAZY_OBJECT_*` user options (the strategy bits are internal).
+/// `LAZY_OBJECT_*` user options (the strategy bits are internal).
 pub mod options {
     pub const SKIP_INITIALIZATION_ON_SERIALIZE: i64 = 1 << 3;
     pub const SKIP_DESTRUCTOR: i64 = 1 << 4;
@@ -30,7 +30,7 @@ pub mod options {
 pub struct LazyInfo {
     /// the initializer callable, as passed (ReflectionClass::getLazyInitializer)
     pub initializer: Zval,
-    /// `ZEND_LAZY_OBJECT_*` flags, including the strategy bits
+    /// `LAZY_OBJECT_*` flags, including the strategy bits
     pub flags: u8,
     /// an uninitialized object's lazily-initialized property count
     pub lazy_props: u32,
@@ -69,29 +69,29 @@ pub fn info(o: &ZObj) -> Option<Rc<RefCell<LazyInfo>>> {
     })
 }
 
-/// `zend_lazy_object_del_info`
+/// `lazy_object_del_info`
 pub fn del_info(o: &ZObj) {
     del_handle(o.handle());
 }
 
-/// `zend_lazy_object_initialized`: the UNINITIALIZED flag is gone. An
+/// `lazy_object_initialized`: the UNINITIALIZED flag is gone. An
 /// initialized proxy keeps LAZY_PROXY, so it still forwards every slot access
 /// to its real instance.
 pub fn initialized(o: &ZObj) -> bool {
     o.flags() & oflags::LAZY_UNINIT == 0
 }
 
-/// `zend_object_is_lazy_uninitialized` (var_dump prefix, isUninitializedLazyObject).
+/// `object_is_lazy_uninitialized` (var_dump prefix, isUninitializedLazyObject).
 pub fn is_lazy_uninit(o: &ZObj) -> bool {
     o.flags() & oflags::LAZY_UNINIT != 0
 }
 
-/// `zend_object_is_lazy`.
+/// `object_is_lazy`.
 pub fn is_lazy(o: &ZObj) -> bool {
     o.flags() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0
 }
 
-/// `zend_lazy_object_must_init`: any lazy object, including an initialized
+/// `lazy_object_must_init`: any lazy object, including an initialized
 /// proxy, whose property accesses forward through `init_lazy`.
 pub fn must_init(o: &ZObj) -> bool {
     is_lazy(o)
@@ -147,7 +147,7 @@ fn class_can_be_lazy(ce: &ClassEntry) -> Result<(), String> {
     Ok(())
 }
 
-/// `zend_object_make_lazy`. `obj` is the object to reset, or `None` to create
+/// `object_make_lazy`. `obj` is the object to reset, or `None` to create
 /// one. Returns `None` with an exception set on error.
 pub fn make_lazy(
     vm: &mut Vm,
@@ -221,7 +221,7 @@ pub fn make_lazy(
                     drop(inst);
                 }
                 del_info(o);
-                // `zend_lazy_object_del_info` releases the instance, whose
+                // `lazy_object_del_info` releases the instance, whose
                 // destructor runs now (before the object is made lazy again)
                 vm.run_dtors();
             } else {
@@ -247,8 +247,8 @@ pub fn make_lazy(
             o.clear_flag(oflags::DESTRUCTOR_CALLED);
             // unset dynamic properties, then the *reflection class's* declared
             // ones. A sub-class instance keeps its own extra properties
-            // (zend_object_make_lazy iterates reflection_ce's default props).
-            // Zend keeps the properties table itself (`zend_hash_reverse_apply`
+            // (object_make_lazy iterates reflection_ce's default props).
+            // PHP keeps the properties table itself (`hash_reverse_apply`
             // only removes entries), so a materialized table still counts.
             let mut dyn_props = o.dyn_props.borrow_mut();
             if let Some(d) = dyn_props.as_mut() {
@@ -263,9 +263,9 @@ pub fn make_lazy(
                     if info.is_static() {
                         continue;
                     }
-                    // `zend_object_make_lazy` keeps an initialized readonly
+                    // `object_make_lazy` keeps an initialized readonly
                     // property as-is (a final class makes every one frozen):
-                    // it cannot be written again, and Zend skips it
+                    // it cannot be written again, and PHP skips it
                     let frozen = !props[i].is_undef()
                         && info.is_readonly()
                         && (ce.flags & cflags::FINAL != 0
@@ -274,8 +274,8 @@ pub fn make_lazy(
                         sflags[i] = 0;
                         continue;
                     }
-                    // a reference keeps its type sources: Zend resets the
-                    // slot with zend_object_dtor_property, which drops them
+                    // a reference keeps its type sources: PHP resets the
+                    // slot with object_dtor_property, which drops them
                     if let Zval::Ref(r) = &props[i] {
                         r.0.sources.borrow_mut().clear();
                     }
@@ -291,7 +291,7 @@ pub fn make_lazy(
     };
 
     // An object with no lazy properties becomes non-lazy immediately; the
-    // store entry is not created (zend_object_make_lazy returns early).
+    // store entry is not created (object_make_lazy returns early).
     if lazy_props == 0 {
         target.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
         return Some(target);
@@ -315,13 +315,13 @@ pub fn make_lazy(
 pub const STRATEGY_PROXY: u8 = 1 << 0;
 pub const STRATEGY_GHOST: u8 = 1 << 1;
 
-/// `zend_lazy_object_realize`: all lazy properties were handled by hand.
+/// `lazy_object_realize`: all lazy properties were handled by hand.
 pub fn realize(o: &ZObj) {
     o.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
     del_info(o);
 }
 
-/// `zend_lazy_object_decr_lazy_props`: true when this was the last one.
+/// `lazy_object_decr_lazy_props`: true when this was the last one.
 pub fn decr_lazy_props(o: &ZObj) -> bool {
     let Some(i) = info(o) else { return false };
     let mut i = i.borrow_mut();
@@ -329,12 +329,12 @@ pub fn decr_lazy_props(o: &ZObj) -> bool {
     i.lazy_props == 0
 }
 
-/// `zend_lazy_object_initialize_on_serialize`: false with the skip flag.
+/// `lazy_object_initialize_on_serialize`: false with the skip flag.
 pub fn skip_on_serialize(o: &ZObj) -> bool {
     info(o).is_some_and(|i| i.borrow().skip_on_serialize())
 }
 
-/// `zend_lazy_object_mark_as_initialized`: defaults, no initializer call.
+/// `lazy_object_mark_as_initialized`: defaults, no initializer call.
 pub fn mark_as_initialized(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     if !is_lazy(o) || initialized(o) {
         return Some(get_instance(o));
@@ -361,7 +361,7 @@ pub fn mark_as_initialized(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     Some(o.clone())
 }
 
-/// `zend_lazy_object_init`. Returns the object to keep using: the real
+/// `lazy_object_init`. Returns the object to keep using: the real
 /// instance for a proxy, the object itself for a ghost.
 pub fn init_lazy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     if !is_lazy(o) {
@@ -381,7 +381,7 @@ pub fn init_lazy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     init_ghost(vm, o)
 }
 
-/// `GC_DELREF(obj) == 0` at the exit of `zend_lazy_object_init*`: only the
+/// `GC_DELREF(obj) == 0` at the exit of `lazy_object_init*`: only the
 /// reference held across the initializer is left, so the initializer dropped
 /// every real one.
 fn released_during_init(vm: &mut Vm, o: &ZObj) -> bool {
@@ -464,7 +464,7 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         let mut sflags = o.slot_flags.borrow_mut();
         let ce = o.ce().clone();
         for i in 0..ce.slots.len().min(props.len()) {
-            // `zend_object_dtor_property`: an outside reference to the proxy's
+            // `object_dtor_property`: an outside reference to the proxy's
             // slot loses this property's type source with it
             if let Zval::Ref(r) = &props[i] {
                 r.0.sources
@@ -538,7 +538,7 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         *o.slot_flags.borrow_mut() = sflags_snapshot.clone();
         *o.dyn_props.borrow_mut() = dyn_snapshot.clone();
         o.set_flag(oflags::LAZY_UNINIT);
-        // `zend_lazy_object_revert_init`: a restored reference gets the
+        // `lazy_object_revert_init`: a restored reference gets the
         // property's type source back, even if the initializer unset it
         let props = o.props.borrow();
         for (i, p) in props.iter().enumerate() {
@@ -587,9 +587,9 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
 }
 
 /// The first dynamic write during a ghost's initializer duplicates the
-/// properties table `zend_lazy_object_init` addref'd; `zend_array_dup`
+/// properties table `lazy_object_init` addref'd; `array_dup`
 /// dereferences the indirect entries, so the copy's declared values stop
-/// following their slots (`zend_std_get_properties_ex`).
+/// following their slots (`std_get_properties_ex`).
 pub fn freeze_props(o: &ZObj) {
     let f = o.flags();
     // a ghost is "info present, neither lazy flag set": both flags are
@@ -626,7 +626,7 @@ pub fn freeze_props(o: &ZObj) {
     o.set_flag(oflags::PROPS_FROZEN);
 }
 
-/// `zend_lazy_object_get_properties`: initialization + the standard table.
+/// `lazy_object_get_properties`: initialization + the standard table.
 pub fn lazy_properties(vm: &mut Vm, o: &ZObj, for_debug: bool) -> crate::array::ZArray {
     let Some(tmp) = init_lazy(vm, o) else {
         return crate::array::ZArray::new();
@@ -660,7 +660,7 @@ pub fn proxy_debug_info(o: &ZObj) -> Option<crate::array::ZArray> {
 }
 
 /// The values a lazy object keeps alive for the cycle collector
-/// (`zend_lazy_object_get_gc`).
+/// (`lazy_object_get_gc`).
 pub fn gc_extra(handle: u32) -> Option<Zval> {
     let i = INFOS.with(|s| {
         s.borrow()
@@ -675,7 +675,7 @@ pub fn gc_extra(handle: u32) -> Option<Zval> {
     Some(i.initializer.clone())
 }
 
-/// `zend_lazy_object_clone`.
+/// `lazy_object_clone`.
 pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
     if is_lazy_uninit(old) && init_lazy(vm, old).is_none() {
         // the clone handler must return an object; it is discarded because of
@@ -731,7 +731,7 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
 }
 
 /// Drop the lazy store entry when an object is freed
-/// (`zend_object_std_dtor`), before its handle can be reused.
+/// (`object_std_dtor`), before its handle can be reused.
 pub fn del_handle(handle: u32) {
     // Take the entry out inside the borrow and drop it after: dropping it may
     // free the real instance, whose own ZObject::drop re-enters here. An

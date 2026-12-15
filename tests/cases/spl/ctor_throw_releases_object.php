@@ -1,7 +1,7 @@
 <?php
 // A NEW whose constructor throws releases the half-built object at the throw:
 // its destructor is skipped and its handle goes back on the free list
-// (ZEND_LIVE_NEW cleanup in zend_cleanup_live_vars).
+// (LIVE_NEW cleanup in cleanup_live_vars).
 class Dtor { public function __destruct() { echo "dtor ran\n"; } }
 class Boom { public function __construct() { throw new Exception("boom"); } }
 

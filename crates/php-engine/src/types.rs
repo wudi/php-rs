@@ -1,4 +1,4 @@
-//! Declared types (`zend_type`): a builtin type mask plus class names /
+//! Declared types: a builtin type mask plus class names /
 //! intersection groups.
 
 #![forbid(unsafe_code)]
@@ -47,7 +47,7 @@ impl TypeDecl {
             classes: Vec::new(),
         }
     }
-    /// A single class-name type (`zend_type` holding one `ZEND_TYPE_NAME`).
+    /// A single class-name type (`type` holding one `TYPE_NAME`).
     pub fn with_class(name: ZStr) -> TypeDecl {
         TypeDecl {
             mask: 0,
@@ -96,7 +96,7 @@ impl TypeDecl {
         }
     }
 
-    /// `zend_type_to_string_resolved`. `self_name`/`parent_name` resolve
+    /// `type_to_string_resolved`. `self_name`/`parent_name` resolve
     /// `self`/`parent`; `static_name` replaces `static` (runtime messages).
     pub fn to_string_resolved(
         &self,

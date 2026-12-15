@@ -2342,7 +2342,7 @@ pub static MODULES: &[ExtensionMetadata] = &[
         ],
     },
     ExtensionMetadata {
-        name: "Zend OPcache",
+        name: "Opcache",
         module_number: 34,
         dependencies: &[],
         ini_names: &[

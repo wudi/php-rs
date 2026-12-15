@@ -430,7 +430,7 @@ fn version() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `-m`: `[PHP Modules]` then `[Zend Modules]`, sorted like `print_modules`.
+/// `-m`: PHP modules followed by engine extensions, sorted like `print_modules`.
 fn modules(ini: &[(String, String)]) -> ExitCode {
     let mut text = String::from("[PHP Modules]\n");
     append_module_names(&mut text, false);
@@ -633,7 +633,7 @@ fn quoted(value: Option<&str>) -> String {
     }
 }
 
-/// `-s` / `-w`: `zend_highlight` / `zend_strip` over one file, or stdin.
+/// `-s` / `-w`: `highlight` / `strip` over one file, or stdin.
 fn filter_source(
     highlight: bool,
     scan: &direct::Scan,
@@ -671,12 +671,12 @@ fn filter_source(
     ExitCode::SUCCESS
 }
 
-fn append_module_names(text: &mut String, zend: bool) {
+fn append_module_names(text: &mut String, engine_only: bool) {
     let registry = php_cli::native::registry();
     let mut names: Vec<_> = registry
         .definitions()
         .iter()
-        .filter(|module| !zend || module.is_zend_extension)
+        .filter(|module| !engine_only || module.is_zend_extension)
         .map(|module| module.name)
         .collect();
     // print_modules() sorts case-insensitively

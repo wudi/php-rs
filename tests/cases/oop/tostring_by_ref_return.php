@@ -1,5 +1,5 @@
 <?php
-// zend_std_cast_object_tostring unwraps a reference returned from __toString
+// std_cast_object_tostring unwraps a reference returned from __toString
 // before checking it is a string.
 class C {
     private $field = "my string";

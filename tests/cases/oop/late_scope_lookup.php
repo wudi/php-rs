@@ -1,6 +1,6 @@
 <?php
 // self/parent/static in a file/eval body or a closure is a run-time lookup
-// (zend_is_scope_known is false there), so the error is catchable.
+// (is_scope_known is false there), so the error is catchable.
 try {
     static::x;
 } catch (Error $e) {

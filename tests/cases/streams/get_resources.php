@@ -1,5 +1,5 @@
 <?php
-// get_resources() (zend_builtin_functions.c:1578): every live resource keyed
+// get_resources() (builtin_functions.c:1578): every live resource keyed
 // by id, optionally filtered by type name; a closed resource is gone.
 $a = fopen('php://memory', 'w+');
 $ctx = stream_context_create([]);

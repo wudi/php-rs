@@ -501,7 +501,7 @@ fn to_wire(
             if object.ce().is_enum()
                 && let Some(target) = context.schema.and_then(wsdl::WireSchema::enum_scalar) =>
         {
-            // php_encoding.c get_serialization_*_from_zval: zend_value_error
+            // php_encoding.c get_serialization_*_from_zval: value_error
             // then returns "" / 0 so later fields can overwrite the exception
             // (gh15711 mismatched backing after non-backed props).
             let backing = match target {
@@ -586,8 +586,8 @@ fn to_wire(
                     Box::new(SoapValue::Struct(values)),
                 )));
             }
-            // php_encoding.c to_xml_object: ZEND_HASH_FOREACH_STR_KEY_VAL_IND over
-            // object properties, then zend_unmangle_property_name — private and
+            // php_encoding.c to_xml_object: HASH_FOREACH_STR_KEY_VAL_IND over
+            // object properties, then unmangle_property_name — private and
             // protected members are encoded under their declared local names.
             let mut fields = Vec::new();
             for (name, property) in &object.ce().props {

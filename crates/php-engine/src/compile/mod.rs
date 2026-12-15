@@ -1,6 +1,6 @@
-//! AST → op arrays, following `zend_compile.c`.
+//! AST → op arrays, following `compile.c`.
 //!
-//! Like Zend, variable writes are compiled "delayed": index/property-name
+//! Like PHP, variable writes are compiled "delayed": index/property-name
 //! expressions are evaluated first, then the right-hand side, then the
 //! container fetch ops (`PathBegin`/`PathDim`/`PathObj`) and the final
 //! write op.
@@ -36,9 +36,9 @@ pub struct CompileError {
     pub line: u32,
     /// "Parse error" vs "Fatal error"
     pub parse: bool,
-    /// Zend reports some compile errors as a thrown `CompileError` instead of
+    /// PHP reports some compile errors as a thrown `CompileError` instead of
     /// `E_COMPILE_ERROR`, so `try { eval(...) } catch (CompileError)` catches
-    /// them (zend_compile.c's zend_throw_exception calls).
+    /// them (compile.c's throw_exception calls).
     pub throw: bool,
     /// Warnings raised before this error, in compile order
     /// (`self.warnings` drained at the point the error was raised).
@@ -77,15 +77,15 @@ pub trait CompileEnv {
     fn is_stub(&self) -> bool {
         false
     }
-    /// `CG(multibyte)`: is zend.multibyte on?
+    /// `CG(multibyte)`: is multibyte scanning enabled?
     fn multibyte(&self) -> bool {
         false
     }
-    /// `zend_is_auto_global` at compile time: `$_SERVER`/`$_ENV`/`$_REQUEST`
+    /// `is_auto_global` at compile time: `$_SERVER`/`$_ENV`/`$_REQUEST`
     /// exist from request start, `auto_globals_jit` creates the rest on the
-    /// first compiled reference (zend_compile.c:1974).
+    /// first compiled reference (compile.c:1974).
     fn auto_global(&self, _name: &[u8]) {}
-    /// `zend_try_ct_eval_const`: the value of a constant already defined when
+    /// `try_ct_eval_const`: the value of a constant already defined when
     /// the code is compiled, when it may be substituted into the op array
     /// (a scalar or a constant array, not deprecated).
     fn ct_eval_const(&self, _name: &[u8]) -> Option<Zval> {
@@ -237,7 +237,7 @@ pub(crate) enum FnKind {
     Arrow,
 }
 
-/// Unwind-stack entries (`zend_loop_var`).
+/// Unwind-stack entries (`loop_var`).
 #[derive(Clone, Debug)]
 pub(crate) enum LoopVar {
     /// a loop without a freeable var (while/for/do)
@@ -258,11 +258,11 @@ pub(crate) struct LoopJumps {
     pub cont: Vec<usize>,
     /// loop depth this entry corresponds to in `loop_vars`
     pub is_switch: bool,
-    /// `zend_brk_cont_element.parent`: index of the enclosing entry (-1 is none)
+    /// `brk_cont_element.parent`: index of the enclosing entry (-1 is none)
     pub parent: i64,
 }
 
-/// A label's position (`zend_label`): the op number and the loop/switch
+/// A label's position (`label`): the op number and the loop/switch
 /// nesting (`brk_cont`) it was declared in.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LabelInfo {
@@ -271,7 +271,7 @@ pub(crate) struct LabelInfo {
 }
 
 /// A jump whose target is only checked once the enclosing block closes
-/// (`zend_resolve_goto_label` / `zend_check_finally_breakout` in pass two).
+/// (`resolve_goto_label` / `check_finally_breakout` in pass two).
 #[derive(Debug)]
 pub(crate) enum JumpCheck {
     Goto {
@@ -279,21 +279,21 @@ pub(crate) enum JumpCheck {
         label: ZStr,
         /// `opline->extended_value`: the loop/switch nesting at the goto
         brk_cont: i64,
-        /// first op of the unwind block `zend_handle_loops_and_finally` emitted
+        /// first op of the unwind block `handle_loops_and_finally` emitted
         unwind_start: usize,
     },
     /// A `break`/`continue`, already patched to its target op
     BrkCont { op: usize },
 }
 
-/// `zend_brk_cont_element`: one loop/switch nesting level. It outlives the
+/// `brk_cont_element`: one loop/switch nesting level. It outlives the
 /// loop because a label or goto may be nested in it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BrkCont {
     /// enclosing level's index (-1 at the outermost)
     pub parent: i64,
     /// op index of the loop's free op, or -1 when the loop has no freeable var
-    /// (only its sign is read, as in Zend)
+    /// (only its sign is read, as in PHP)
     pub start: i64,
 }
 
@@ -422,7 +422,7 @@ pub struct Compiler<'e> {
     pub(crate) hoisted_classes: Vec<ClassDeclRef>,
     /// lowercase names of classes early-bound in this compilation
     pub(crate) bound_classes: Vec<Vec<u8>>,
-    /// early-bound declarations by lowercase name, for `zend_can_early_bind`
+    /// early-bound declarations by lowercase name, for `can_early_bind`
     pub(crate) known_classes: HashMap<Vec<u8>, ClassDeclRef>,
     /// lowercase name and line of each top-level function early-bound here
     pub(crate) declared_fns: Vec<(Vec<u8>, u32)>,
@@ -448,7 +448,7 @@ pub struct Compiler<'e> {
     /// property name while compiling a property hook (__PROPERTY__)
     pub(crate) cur_hook_prop: Option<ZStr>,
     /// the next `compile_function_body` is a property hook: its context gets
-    /// `active_prop`/`active_hook` (`zend_compile_property_hooks`)
+    /// `active_prop`/`active_hook` (`compile_property_hooks`)
     pub(crate) pending_hook: Option<(ZStr, u32)>,
     /// class being compiled: parent name, readonly flag, declared props
     pub(crate) cur_parent_name: Option<ZStr>,
@@ -456,19 +456,19 @@ pub struct Compiler<'e> {
     pub(crate) cur_class_props: Vec<ZStr>,
     pub(crate) cur_method_abstract: bool,
     /// class whose attribute list is being compiled: arguments resolve
-    /// `self::`/`parent::` against it (zend_compile_attributes runs with
+    /// `self::`/`parent::` against it (compile_attributes runs with
     /// CG(active_class_entry) set)
     pub(crate) attr_scope: Option<ClassCtx>,
     /// the attribute list of a closure/arrow function is being compiled, so
-    /// `self::class` stays a runtime fetch (zend_compile_attributes runs with
+    /// `self::class` stays a runtime fetch (compile_attributes runs with
     /// the closure's op_array active)
     pub(crate) attr_in_closure: bool,
-    /// the declaration whose attribute list is being compiled. Zend compiles
+    /// the declaration whose attribute list is being compiled. PHP compiles
     /// attributes with that op_array active, so a closure written as an
     /// attribute argument is named after it (`{closure:foo():3}`).
     pub(crate) attr_owner: Option<(FnKind, ZStr)>,
     /// the next statement is a direct child of the file's statement list and
-    /// every earlier one is a declare (`zend_is_first_statement`)
+    /// every earlier one is a declare (`is_first_statement`)
     pub(crate) encoding_first: bool,
     /// `FC(declarables).ticks`: emit a Ticks op after each statement
     pub(crate) ticks: i64,
@@ -511,7 +511,7 @@ pub(crate) fn err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
     })
 }
 
-/// A compile error Zend throws as `CompileError` (`zend_throw_exception`).
+/// A compile error PHP throws as `CompileError` (`throw_exception`).
 pub(crate) fn throw_err<T>(msg: impl Into<String>, line: u32) -> CResult<T> {
     Err(CompileError {
         msg: msg.into(),
@@ -527,13 +527,13 @@ pub(crate) const RESERVED_CLASS_NAMES: &[&str] = &[
     "never", "iterable", "object", "mixed", "array", "callable",
 ];
 
-/// `ZEND_SYMBOL_CLASS` / `ZEND_SYMBOL_FUNCTION` / `ZEND_SYMBOL_CONST`
+/// `SYMBOL_CLASS` / `SYMBOL_FUNCTION` / `SYMBOL_CONST`
 pub(crate) const SEEN_CLASS: u8 = 1;
 pub(crate) const SEEN_FUNCTION: u8 = 2;
 pub(crate) const SEEN_CONST: u8 = 4;
 
-/// `zend_resolve_non_class_name` drops the `\` of a fully-qualified import the
-/// first time the alias is used (`zend_string_init(ZSTR_VAL(name) + 1, ...)`).
+/// `resolve_non_class_name` drops the `\` of a fully-qualified import the
+/// first time the alias is used (`string_init(ZSTR_VAL(name) + 1, ...)`).
 fn strip_leading_sep(s: &ZStr) -> ZStr {
     match s.as_bytes().strip_prefix(b"\\") {
         Some(rest) => ZStr::from_slice(rest),
@@ -600,7 +600,7 @@ impl<'e> Compiler<'e> {
             let e = self.with_warnings(e);
             return Err(e);
         }
-        // Zend emits the implicit file return at the scanner's final line.
+        // PHP emits the implicit file return at the scanner's final line.
         if let Some(source) = source {
             let scanned = self
                 .halt_offset
@@ -640,7 +640,7 @@ impl<'e> Compiler<'e> {
         ))
     }
 
-    /// Zend emits a compile warning the moment it is raised, so a later
+    /// PHP emits a compile warning the moment it is raised, so a later
     /// compile error still has it printed first; the compiler only collects
     /// them, so hand the pending ones to the error that aborts the compile.
     fn with_warnings(&mut self, mut e: CompileError) -> CompileError {
@@ -749,7 +749,7 @@ impl<'e> Compiler<'e> {
         self.lit(Zval::Str(ZStr::from_slice(s)))
     }
 
-    /// `zend_compile_simple_var` with BP_VAR_R.
+    /// `compile_simple_var` with BP_VAR_R.
     pub(crate) fn var_read(&mut self, name: &[u8], line: u32) -> u32 {
         if name == b"http_response_header" && !self.cur().has_assigned_to_http_response_header {
             self.compile_warning(
@@ -771,7 +771,7 @@ impl<'e> Compiler<'e> {
     }
 
     pub(crate) fn lookup_cv(&mut self, name: &[u8]) -> u32 {
-        // zend_compile_simple_var: a jit auto-global is created at the first
+        // compile_simple_var: a jit auto-global is created at the first
         // reference, however the variable is used
         if crate::compile::walk::is_auto_global(name) {
             self.env.auto_global(name);
@@ -813,8 +813,8 @@ impl<'e> Compiler<'e> {
         );
     }
 
-    /// Pass two's jump resolution: `zend_resolve_goto_label` for each goto,
-    /// then `zend_check_finally_breakout` for every goto and break/continue.
+    /// Pass two's jump resolution: `resolve_goto_label` for each goto,
+    /// then `check_finally_breakout` for every goto and break/continue.
     fn resolve_jumps(f: &mut FnCtx) -> CResult<()> {
         for j in std::mem::take(&mut f.jumps) {
             let (op, target) = match j {
@@ -840,7 +840,7 @@ impl<'e> Compiler<'e> {
         Ok(())
     }
 
-    /// `zend_resolve_goto_label`: reject a jump into a loop/switch, drop the
+    /// `resolve_goto_label`: reject a jump into a loop/switch, drop the
     /// unwind ops the jump does not need, and point the JMP at the label.
     fn resolve_goto_label(
         f: &mut FnCtx,
@@ -875,15 +875,15 @@ impl<'e> Compiler<'e> {
             }
         }
         f.ops[op].jmp = dest.op as u32;
-        // Zend NOPs *downward* from the JMP, so it drops the outermost unwind
-        // ops (emitted last) and keeps the ones nearest the jump.
+        // PHP replaces instructions with NOPs working backward from the JMP.
+        // This drops the outermost unwind ops, which were emitted last.
         for i in 0..remove_oplines {
             f.ops[op - 1 - i].code = Opcode::Nop;
         }
         Ok(())
     }
 
-    /// `zend_check_finally_breakout`: a jump may not enter or leave a finally
+    /// `check_finally_breakout`: a jump may not enter or leave a finally
     /// block. `op` is the jumping instruction, `dst` its target.
     fn check_finally_breakout(f: &FnCtx, op: usize, dst: usize) -> CResult<()> {
         let line = f.ops[op].line;
@@ -987,7 +987,7 @@ impl<'e> Compiler<'e> {
         lc == b"self" || lc == b"parent" || lc == b"static"
     }
 
-    /// `zend_resolve_class_name`.
+    /// `resolve_class_name`.
     pub(crate) fn resolve_class_name(&self, name: &Name, line: u32) -> CResult<ZStr> {
         let text = &name.text;
         match name.kind {
@@ -1020,13 +1020,13 @@ impl<'e> Compiler<'e> {
     }
 
     /// Resolve a class name used in `new X`, `X::`, `instanceof X`, etc.
-    /// Reserved type names are rejected like Zend's `zend_assert_valid_class_name`.
+    /// Reserved type names are rejected like PHP's `assert_valid_class_name`.
     pub(crate) fn resolve_class_ref(&self, name: &Name, line: u32) -> CResult<ZStr> {
         let r = self.resolve_class_name(name, line)?;
         Ok(r)
     }
 
-    /// `zend_register_seen_symbol` / `zend_have_seen_symbol`; class and
+    /// `register_seen_symbol` / `have_seen_symbol`; class and
     /// function names are keyed lowercased, constants case-sensitively.
     pub(crate) fn register_seen_symbol(&mut self, name: &[u8], kind: u8) {
         *self.seen_symbols.entry(name.to_vec()).or_insert(0) |= kind;
@@ -1036,7 +1036,7 @@ impl<'e> Compiler<'e> {
         self.seen_symbols.get(name).is_some_and(|v| v & kind != 0)
     }
 
-    /// `zend_check_already_in_use`: an import may not shadow a declaration
+    /// `check_already_in_use`: an import may not shadow a declaration
     /// unless it points at that same declaration.
     pub(crate) fn check_already_in_use(
         &self,
@@ -1064,7 +1064,7 @@ impl<'e> Compiler<'e> {
         )
     }
 
-    /// `zend_assert_valid_class_name`: `what` is the full kind phrase
+    /// `assert_valid_class_name`: `what` is the full kind phrase
     /// ("a class name", "an interface name", "a class alias", ...).
     pub(crate) fn check_class_name_valid(&self, name: &[u8], line: u32, what: &str) -> CResult<()> {
         let lc = name.to_ascii_lowercase();

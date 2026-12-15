@@ -554,7 +554,7 @@ fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
         return Some((contents, wrapper_data));
     }
     if for_include && let StreamData::User(user) = &mut s.data {
-        // zend_stream_fixup() disables read buffering and probes the stream
+        // stream_fixup() disables read buffering and probes the stream
         // size before reading an include. Userspace wrappers observe both
         // protocol calls, including through __call().
         let _ = user.set_option(vm, 2, 0, Some(8192));
@@ -579,7 +579,7 @@ fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
             }
         }
         if user_stream {
-            // zend_destroy_file_handle closes this when the include finishes;
+            // destroy_file_handle closes this when the include finishes;
             // a read that bails leaves it for the executor's resource list
             vm.include_streams.push(resource.clone());
         }
@@ -587,13 +587,13 @@ fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
             let mut s = stream_of_resource(vm, &resource)?;
             collect_stream(vm, &mut s, purpose)
         };
-        // the bailout path keeps the stream open: zend_close_rsrc_list runs
+        // the bailout path keeps the stream open: close_rsrc_list runs
         // its stream_close at shutdown instead
         if !vm.bailout && vm.exception.is_none() {
             vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
             close_stream(vm, &resource, false);
         } else if vm.exception.is_some() {
-            // zend_destroy_file_handle closes the handle while the exception
+            // destroy_file_handle closes the handle while the exception
             // unwinds, and the VM dispatches no user call then, so the
             // wrapper's stream_close is skipped
             vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
@@ -654,7 +654,7 @@ fn collect_stream<B: ByteOutput + Default>(
     }
 }
 
-/// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` as the highlight and
+/// `stream_fixup` -> `php_stream_open_wrapper_ex` as the highlight and
 /// strip builtins use it: same wrappers and warnings, but the message names
 /// the caller. A URL wrapper needs allow_url_include (STREAM_OPEN_FOR_INCLUDE).
 pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
@@ -671,7 +671,7 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
             return None;
         }
         return match data_url_decode(&path[5..]) {
-            // no id is spent: zend_stream_fixup reads data:// without
+            // no id is spent: stream_fixup reads data:// without
             // registering a stream
             Ok(buf) => Some(buf),
             Err(msg) => {
@@ -710,7 +710,7 @@ pub(crate) fn read_stream_bytes(
 /// `php_stream_open_wrapper_ex(path, "rb", REPORT_ERRORS, NULL, context)`.
 /// The Stream is handed back directly: these callers read it to the end and
 /// drop it, so no resource reaches PHP -- but the id it registered is still
-/// spent, as in Zend (zend_list.c:36).
+/// spent, as in PHP (list.c:36).
 pub(crate) fn open_read(
     vm: &mut Vm,
     path: &[u8],
@@ -723,7 +723,7 @@ pub(crate) fn open_read(
     Some(s)
 }
 
-/// `open_read`, but a user filter needs `$this->stream`: Zend's stream carries
+/// `open_read`, but a user filter needs `$this->stream`: PHP's stream carries
 /// `stream->res` from allocation, so even an internal read hands the filter a
 /// live resource. The caller owns it and closes it like `php_stream_close`.
 #[allow(
@@ -1540,7 +1540,7 @@ fn open_wrapper_with_options(
         }
         Err(e) => {
             let text = if given.len() >= crate::platform::PATH_MAX as usize - 1 {
-                // virtual_file_ex rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1018);
+                // virtual_file_ex rejects MAXPATHLEN-1 with EINVAL (virtual_cwd.c:1018);
                 // shorter over-long paths reach open(2) and report its errno
                 os_error_text(libc::EINVAL)
             } else {
@@ -2017,7 +2017,7 @@ fn open_php(
     #[cfg(not(target_os = "wasi"))]
     if lower.starts_with(b"fd/") {
         let rest = &orig[3..];
-        // ZEND_STRTOL(start, &end, 10) with *end == '\0': the number has to
+        // STRTOL(start, &end, 10) with *end == '\0': the number has to
         // span the whole rest
         let Some(n) = std::str::from_utf8(rest)
             .ok()
@@ -2162,7 +2162,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// `ZEND_STRTOL`-style decimal parse (leading whitespace, optional sign);
+/// `STRTOL`-style decimal parse (leading whitespace, optional sign);
 /// junk after digits is ignored like strtol.
 fn strtol(s: &[u8]) -> Option<i64> {
     let s = s
@@ -2581,7 +2581,7 @@ pub(crate) fn flush_stream_on_close(
         _ => return,
     };
     // the resource-list destructor frees an already detached resource, so its
-    // callbacks see `$this->stream === null` (zend_list.c:66)
+    // callbacks see `$this->stream === null` (list.c:66)
     if need_flush && from_list {
         set_stream_gone(r);
     }
@@ -2615,7 +2615,7 @@ pub(crate) fn flush_stream_on_close(
 }
 
 /// The free half of `fclose`. `from_list` is the resource-list destructor,
-/// where `zend_resource_dtor` already set `res->type = -1` (zend_list.c:66),
+/// where `resource_dtor` already set `res->type = -1` (list.c:66),
 /// so a filter callback of the closing flush sees `$this->stream === null`.
 pub(crate) fn close_stream(
     vm: &mut Vm,
@@ -2842,7 +2842,7 @@ fn ftruncate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
     }
-    // memory.c:256: a growing php://temp is one fallible zend_string_frealloc
+    // memory.c:256: a growing php://temp is one fallible string_frealloc
     // of the whole new string, checked before Rust's Vec tries to allocate it.
     if matches!(s.data, StreamData::Memory { spill: None, .. })
         && crate::mem::demand((size as usize).saturating_add(32))
@@ -2971,7 +2971,7 @@ fn stream_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         *out = fds;
     }
     if sets == 0 {
-        // zend_value_error does not check EG(exception), so a TypeError from a
+        // value_error does not check EG(exception), so a TypeError from a
         // bad entry survives as this ValueError's previous
         vm.value_error("No stream arrays were passed");
         return Zval::Bool(false);
@@ -2989,7 +2989,7 @@ fn stream_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ));
         return Zval::Bool(false);
     }
-    // zend_argument_value_error returns early while a TypeError from a bad
+    // argument_value_error returns early while a TypeError from a bad
     // entry is pending; the select still runs and rewrites the arrays, only
     // its return value is dropped
     let pending = vm.exception.is_some();
@@ -3401,7 +3401,7 @@ fn stream_is_local(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Zval::Resource(r) = &v {
         let Some(stream) = r.borrow_stream() else {
             // php_stream_from_zval's TypeError (streams.c:102): the function
-            // name comes from the running builtin, like zend_throw_error
+            // name comes from the running builtin, like throw_error
             let fname = vm.current_function_name();
             vm.throw_error(
                 "TypeError",
@@ -3482,7 +3482,7 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     // `_php_stream_copy_to_mem`: a stat-able stream gets one falloc of
-    // (size - position + CHUNK_SIZE), then grows by CHUNK_SIZE. Zend charges
+    // (size - position + CHUNK_SIZE), then grows by CHUNK_SIZE. PHP charges
     // the whole request to the allocator before reading a byte.
     let buflen = if max < 0 {
         let size = super::fs::stream_stat(&s)
@@ -3501,7 +3501,7 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if crate::mem::demand_raw(buflen.max(1)) {
         return Zval::Bool(false);
     }
-    // the fallible falloc is a raw allocation, not a zend_string
+    // the fallible falloc is a raw allocation, not a string
     let mut out = crate::byte_buffer::ByteBuffer::with_raw_capacity(buflen);
     loop {
         if max >= 0 && out.len() >= max as usize {

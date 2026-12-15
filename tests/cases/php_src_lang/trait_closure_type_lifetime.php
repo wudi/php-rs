@@ -1,5 +1,5 @@
 <?php
-// Zend/tests/bug75079.phpt. Recreate the typed mapping closure for each
+// php-src engine test: bug75079.phpt. Recreate the typed mapping closure for each
 // invocation, including after a different consumer has run the same body.
 trait SelfMapper {
     function mapSelf(self ...$values) {

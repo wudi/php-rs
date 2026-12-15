@@ -1,5 +1,5 @@
 <?php
-// fiber.stack_size (OnUpdateFiberStackSize, zend.c:240): the default is empty,
+// fiber.stack_size (OnUpdateFiberStackSize): the default is empty,
 // a negative value is refused with a warning and keeps the old value, and a
 // too-small value makes Fiber::start() throw with the minimum size.
 var_dump(ini_get("fiber.stack_size"));

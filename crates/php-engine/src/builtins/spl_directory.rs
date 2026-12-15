@@ -2,7 +2,7 @@
 //! SplFileInfo, DirectoryIterator, FilesystemIterator, RecursiveDirectoryIterator,
 //! GlobIterator, SplFileObject and SplTempFileObject.
 //!
-//! Zend keeps one `spl_filesystem_object` for all seven classes and switches on
+//! PHP keeps one `spl_filesystem_object` for all seven classes and switches on
 //! `intern->type` (info / dir / file). The same shape is used here: `FsData`
 //! holds the path, the lazily-computed current entry name, and the per-type
 //! state, so `getFilename()`, `getPath()` and the directory iterator all read
@@ -922,7 +922,7 @@ fn get_real_path(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(Some(name)) = name else {
         return Zval::Bool(false);
     };
-    // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
+    // VCWD_REALPATH resolves "" as the cwd (virtual_cwd.c:virtual_realpath)
     let full = match name.is_empty() {
         true => vm.cwd.as_bytes().to_vec(),
         false => fs::abs_path(vm, name.as_bytes()),
@@ -943,7 +943,7 @@ fn to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     get_pathname(vm, _args)
 }
 
-/// `zend_parse_arg_class` for the "|C" of setFileClass/setInfoClass.
+/// `parse_arg_class` for the "|C" of setFileClass/setInfoClass.
 fn parse_class_arg(vm: &mut Vm, args: &CallArgs, base: &str, default: &str) -> Option<Rc<str>> {
     if !has_arg(args, 0) {
         return Some(Rc::from(default));
@@ -1057,7 +1057,7 @@ fn get_path_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let mut dir = name.to_vec();
-    fs::zend_dirname(&mut dir);
+    fs::dirname_in_place(&mut dir);
     if dir.is_empty() {
         return Zval::Null;
     }
@@ -1830,7 +1830,7 @@ fn open_stream(
         vm.value_error("Path must not be empty");
         return None;
     }
-    // the caption is zend_error_docref1(NULL), i.e. the running method
+    // the caption is error_docref1(NULL), i.e. the running method
     let fname = vm.current_function_name();
     let (r, w) = match super::streams::stream_mode_of(path, mode) {
         Some(m) => m,
@@ -1924,7 +1924,7 @@ fn temp_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    // ZEND_NUM_ARGS, not has_arg: the args vec is default-filled to nparams
+    // NUM_ARGS(), not has_arg: the args vec is default-filled to nparams
     // (spl_directory.c:2077, 2085, 2087)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let max_memory = if nargs > 0 {
@@ -2171,7 +2171,7 @@ fn file_fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    // ZEND_NUM_ARGS: the args vec is default-filled to nparams
+    // NUM_ARGS(): the args vec is default-filled to nparams
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (mut delim, mut encl, _esc) =
         with_fs(&o, |d| (d.delimiter, d.enclosure, d.escape)).unwrap();
@@ -2196,7 +2196,7 @@ fn file_fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let mut tmp = FsData::new(FsType::File);
         tmp.escape = d.0;
         tmp.is_escape_default = d.1;
-        // ZEND_NUM_ARGS: the vec is default-filled, so has_arg is always true
+        // NUM_ARGS(): the vec is default-filled, so has_arg is always true
         let given = nargs > 2;
         match csv_escape(vm, given.then(|| arg(args, 2)), 3, &tmp) {
             Some(e) => e,
@@ -2220,7 +2220,7 @@ fn file_fputcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
-    // ZEND_NUM_ARGS: the args vec is default-filled to nparams
+    // NUM_ARGS(): the args vec is default-filled to nparams
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     // CHECK_SPL_FILE_OBJECT_IS_INITIALIZED runs before the escape parameter is
     // even looked at (spl_directory.c:2367)
@@ -2297,7 +2297,7 @@ fn file_set_csv_control(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         encl = b[0];
     }
-    // ZEND_NUM_ARGS: the args vec is default-filled, so an omitted escape
+    // NUM_ARGS(): the args vec is default-filled, so an omitted escape
     // still reaches handle_escape and its deprecation (spl_directory.c:2423)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let explicit = nargs > 2;

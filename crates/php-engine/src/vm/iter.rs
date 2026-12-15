@@ -1,4 +1,4 @@
-//! foreach (`ZEND_FE_RESET_*` / `ZEND_FE_FETCH_*`).
+//! foreach (`FE_RESET_*` / `FE_FETCH_*`).
 
 #![forbid(unsafe_code)]
 
@@ -64,7 +64,7 @@ pub enum FeIter {
         last_key: Option<Key>,
         /// `ZArray::iter_id` seen last. A function that replaced the whole
         /// table (array_splice) hands out a new id, and the cursor re-seeds
-        /// from the table's internal pointer, as `zend_hash_iterator_pos_ex`
+        /// from the table's internal pointer, as `hash_iterator_pos_ex`
         /// does when the array variable was reassigned.
         reset_seen: u64,
         /// `ZArray::shrink_gen` already applied to `pos`.
@@ -72,7 +72,7 @@ pub enum FeIter {
         /// `ZArray::splice_gen` already applied to `pos`.
         splice_seen: u32,
         /// Identity of the table the cursor is bound to (`Rc::as_ptr`).
-        /// `zend_hash_iterator_pos_ex` re-binds when the reference's array
+        /// `hash_iterator_pos_ex` re-binds when the reference's array
         /// changes identity, seeding from that table's internal pointer.
         bound: usize,
     },
@@ -84,7 +84,7 @@ pub enum FeIter {
         keys: Vec<PropKey>,
         pos: usize,
         by_ref: bool,
-        /// Zend's `FE_FETCH_RW` warns on the next fetch when the result no
+        /// PHP's `FE_FETCH_RW` warns on the next fetch when the result no
         /// longer holds an array or object; by-value `FE_FETCH_R` does not.
         checked: bool,
         /// For ordinary property tables, FE_RESET_RW's result holds the CV's
@@ -93,7 +93,7 @@ pub enum FeIter {
         /// the object the entries were built from (the proxy, not the real
         /// instance); weak so it does not outlive the loop's own reference
         src: crate::object::WeakZObj,
-        /// Property hooks use a Zend iterator wrapper that owns its object.
+        /// Property hooks use a PHP iterator wrapper that owns its object.
         handle: Option<IterHandle>,
         #[cfg(all(unix, feature = "ext-ev"))]
         ev_walk: Option<EvForeachCursor>,
@@ -105,8 +105,8 @@ pub enum FeIter {
         pos: i64,
         flags: i64,
         first: bool,
-        /// the C-level wrapper's handle (`zend_iterator_init`); dropped last
-        /// so the wrapped object's handle is freed first, as in Zend
+        /// the C-level wrapper's handle (`iterator_init`); dropped last
+        /// so the wrapped object's handle is freed first, as in PHP
         h: IterHandle,
     },
     /// SPL array iterator: the object's own `ht_iter` position
@@ -171,7 +171,7 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
-    /// WeakMap's own iterator (`zend_weakmap_get_iterator`): a cursor over the
+    /// WeakMap's own iterator (`weakmap_get_iterator`): a cursor over the
     /// live table, keys are objects
     WeakMap {
         obj: ZObj,
@@ -231,7 +231,7 @@ impl Vm<'_> {
                 }
                 if by_ref {
                     // FE_RESET_RW makes the CV itself a reference
-                    // (zend_vm_def.h:6985 `ZVAL_NEW_REF(array_ref, array_ref)`),
+                    // (vm_def.h:6985 `ZVAL_NEW_REF(array_ref, array_ref)`),
                     // so a later assignment to the variable is seen by the loop
                     let r = match r {
                         Some(r) => r,
@@ -245,7 +245,7 @@ impl Vm<'_> {
                     };
                     let generation = a.generation();
                     // FE_RESET_RW's result is the reference itself, not a
-                    // cursor value (zend_vm_def.h:6988 `ZVAL_COPY_VALUE`).
+                    // cursor value (vm_def.h:6988 `ZVAL_COPY_VALUE`).
                     self.set(fi, op.result, Zval::Ref(r.clone()));
                     self.set_iter(
                         fi,
@@ -314,7 +314,7 @@ impl Vm<'_> {
                     return;
                 }
                 if Self::is_generator(&o) {
-                    // zend_generator_get_iterator: by-ref iteration needs the
+                    // generator_get_iterator: by-ref iteration needs the
                     // generator function itself to yield by reference
                     if by_ref && !Self::gen_func(&o).is_some_and(|f| f.returns_ref()) {
                         self.throw_error(
@@ -361,7 +361,7 @@ impl Vm<'_> {
                     return;
                 }
                 if crate::builtins::classobj::is_weakmap(&o) {
-                    // zend_weakmap_get_iterator: its own cursor, by-reference
+                    // weakmap_get_iterator: its own cursor, by-reference
                     // iteration makes the stored values references
                     if crate::builtins::classobj::iter_len(&o) == 0 {
                         self.frames[fi].ip = op.jmp;
@@ -477,8 +477,8 @@ impl Vm<'_> {
                     // every object iterator rejects by-reference foreach
                     // before any user code runs, except SPL's array ones and
                     // generators, which have their own rule
-                    // (zend_user_it_get_iterator, spl_dllist_get_iterator,
-                    // zend_generator_get_iterator)
+                    // (user_it_get_iterator, spl_dllist_get_iterator,
+                    // generator_get_iterator)
                     if by_ref
                         && !crate::builtins::classes::native_iter_spl_array(&it)
                         && !Self::is_generator(&it)
@@ -488,7 +488,7 @@ impl Vm<'_> {
                         self.plain_error("An iterator cannot be used with foreach by reference");
                         return;
                     }
-                    // zend_generator_get_iterator: a generator must declare
+                    // generator_get_iterator: a generator must declare
                     // by-reference yields to be iterated by reference
                     if Self::is_generator(&it) {
                         if by_ref && !Self::gen_yields_by_ref(&it) {
@@ -505,7 +505,7 @@ impl Vm<'_> {
                             );
                             return;
                         }
-                        // zend_generator_get_iterator allocates before rewind
+                        // generator_get_iterator allocates before rewind
                         // can resume the generator and create its first value.
                         let h = IterHandle::take();
                         if Self::gen_state(&it) != GenState::Created
@@ -578,7 +578,7 @@ impl Vm<'_> {
                         );
                         return;
                     }
-                    // `zend_iterator_init` runs inside get_iterator(), i.e.
+                    // `iterator_init` runs inside get_iterator(), i.e.
                     // before rewind(): the wrapper's store slot is taken first,
                     // then whatever rewind() allocates. SimpleXML's rewind()
                     // builds the first view, and var_dump prints handles, so
@@ -601,7 +601,7 @@ impl Vm<'_> {
                     return;
                 }
                 // plain object: visible properties
-                // (zend_vm_def.h FE_RESET_R: a lazy object initializes first)
+                // (vm_def.h FE_RESET_R: a lazy object initializes first)
                 let src = o.clone();
                 let o = if crate::builtins::lazy::must_init(&o) {
                     match crate::builtins::lazy::init_lazy(self, &o) {
@@ -614,7 +614,7 @@ impl Vm<'_> {
                 let hooked = crate::builtins::classes::hooked_props(&o);
                 let handle = hooked.then(IterHandle::take);
                 // FE_RESET_RW tracks the source variable for ordinary property
-                // tables. zend_hooked_object_get_iterator binds to the object.
+                // tables. hooked_object_get_iterator binds to the object.
                 let tracked = if by_ref && !hooked {
                     match (r, op.op1) {
                         (Some(r), _) => Some(r),
@@ -629,7 +629,7 @@ impl Vm<'_> {
                     None
                 };
                 let scope = self.scope_of(fi);
-                // `zend_hooked_object_get_iterator`: a class with hooked
+                // `hooked_object_get_iterator`: a class with hooked
                 // properties iterates `zho_build_properties_ex(true, ...)`,
                 // whose keys are the *declared table's* mangled names
                 let keys = if hooked {
@@ -773,7 +773,7 @@ impl Vm<'_> {
         super::objects::check_protected(&decl, scope)
     }
 
-    /// `ZEND_REF_ADD_TYPE_SOURCE` for a typed declared property: FE_FETCH_RW
+    /// `REF_ADD_TYPE_SOURCE` for a typed declared property: FE_FETCH_RW
     /// binds the slot to a reference, so later writes go through the
     /// property's type check.
     fn add_type_source(r: &ZRef, info: &crate::class::PropInfoRef) {
@@ -837,7 +837,7 @@ impl Vm<'_> {
         );
         // FE_FETCH_RW re-reads the array/object held by FE_RESET_RW's result.
         // A body that replaced it with a scalar must warn once and end the loop;
-        // FE_FETCH_R never performs this check (zend_vm_def.h:7429).
+        // FE_FETCH_R never performs this check (vm_def.h:7429).
         if op.code == Opcode::FeFetchRw {
             let (target, checked) = match &mut it {
                 FeIter::ArrRef { r, by_ref, .. } if *by_ref => (Some(r.get()), None),
@@ -971,13 +971,13 @@ impl Vm<'_> {
                 };
                 let rebound = ArrayHandle::as_ptr(a) as usize != *bound;
                 let a = ArrayHandle::make_mut(a);
-                // `zend_array_dup_ht_iterators` carries the cursor over to a
+                // `array_dup_ht_iterators` carries the cursor over to a
                 // copy of the table it is iterating; only a different table
                 // re-seeds. A copy made by the `make_mut` here is the same
                 // iteration, so `bound` just follows it.
                 let copied = rebound && a.copy_src() == Some(*bound);
                 *bound = a as *const _ as usize;
-                // `zend_hash_iterator_pos_ex` re-binds to a different table,
+                // `hash_iterator_pos_ex` re-binds to a different table,
                 // seeding from its internal pointer (GH-19613: assigning the
                 // iterated array into itself separates it every fetch)
                 if rebound && !copied {
@@ -1031,8 +1031,8 @@ impl Vm<'_> {
                         *foreach_offset = a.foreach_offset();
                     } else if let Some(k) = last_key.clone() {
                         // positions moved: relocate after the last visited key,
-                        // as `zend_hash_iterators_update` does for the buckets
-                        // a sort rewrote (array.c:3250, zend_hash.c:1612)
+                        // as `hash_iterators_update` does for the buckets
+                        // a sort rewrote (array.c:3250, hash.c:1612)
                         if let Some(p) = a.find_pos(&k) {
                             *pos = p + 1;
                         }
@@ -1090,7 +1090,7 @@ impl Vm<'_> {
                 }
                 let scope = self.scope_of(fi);
                 let hooked = handle.is_some();
-                // Zend retrieves the native table again on every fetch,
+                // PHP retrieves the native table again on every fetch,
                 // including the final fetch at the end of the loop.
                 #[cfg(all(unix, feature = "ext-ev"))]
                 let native = if hooked {
@@ -1157,7 +1157,7 @@ impl Vm<'_> {
                         (property, Some(key))
                     } else {
                         if *pos >= keys.len() {
-                            // Zend iterates the live property table: properties
+                            // PHP iterates the live property table: properties
                             // added by the body are visited after the ones present
                             // at FE_RESET
                             let lives = if hooked {
@@ -1352,7 +1352,7 @@ impl Vm<'_> {
                     match lookup {
                         super::objects::PropLookup::Slot(i, info) => {
                             // an unmangled key is a dynamic-table entry or a
-                            // public slot: `zend_check_property_access(...,
+                            // public slot: `check_property_access(...,
                             // is_dynamic=1)` only accepts a public property,
                             // so a private ancestor property is skipped
                             if info.flags & crate::func::acc::PUBLIC == 0 {
@@ -1514,7 +1514,7 @@ impl Vm<'_> {
             }
             FeIter::Iter { obj, first, h: _ } => {
                 // a RecursiveIteratorIterator subclass with a C-level iterator
-                // runs these without a call frame (zend_user_it_* vs
+                // runs these without a call frame (user_it_* vs
                 // spl_recursive_it_*); DatePeriod's iterator is frame-free too
                 let call = |vm: &mut Vm, name: &[u8]| call_iterator_method(vm, obj, name);
                 if !*first {

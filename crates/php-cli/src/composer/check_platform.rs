@@ -125,7 +125,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
                 candidates.push(candidate);
             }
         }
-        if let Some(pretty) = runtime.get(&name)
+        if let Some(pretty) = platform_install::platform_value(&runtime, &name)
             && let Some(normalized) = version::normalize(pretty)
         {
             candidates.push((pretty.clone(), Constraint::exact(normalized), None));

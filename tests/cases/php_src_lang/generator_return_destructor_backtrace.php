@@ -1,5 +1,5 @@
 <?php
-// php-src Zend/tests/generators/gh15851.phpt
+// php-src engine test: generators/gh15851.phpt
 
 class Foo {
     public function __destruct() {

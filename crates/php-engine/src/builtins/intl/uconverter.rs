@@ -627,7 +627,7 @@ fn default_callback(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::from_slice(&[bytes]))
 }
 
-/// `ZEND_TRY_ASSIGN_REF_LONG`: write only when the parameter is a reference.
+/// `TRY_ASSIGN_REF_LONG`: write only when the parameter is a reference.
 fn set_ref_long(v: Option<&Zval>, n: i64) {
     if let Some(Zval::Ref(r)) = v {
         r.set(Zval::Long(n));

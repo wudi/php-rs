@@ -285,7 +285,7 @@ impl Archive {
         }
         if let Some(file) = file.or_else(|| open_image(&self.fname)) {
             self.backing_file = Some(file);
-            // Zend registers the archive's backing stream separately from
+            // PHP registers the archive's backing stream separately from
             // the entry stream.
             crate::resource::burn_resource_id(vm);
         }
@@ -306,7 +306,7 @@ impl Archive {
             .find(|e| !e.is_deleted && e.filename == name)
     }
 
-    /// Drop deleted entries that Zend's `phar_entry_can_remove` would free.
+    /// Drop deleted entries that PHP's `phar_entry_can_remove` would free.
     pub fn purge_removable_deleted(&mut self) {
         let open = &self.open_entries;
         self.manifest.retain(|e| {
@@ -1429,7 +1429,7 @@ fn read_signature(all: &[u8], fname: &[u8]) -> Result<(u32, Vec<u8>), String> {
     Ok((sig_flags, digest))
 }
 
-/// `phar_set_inode`: low 16 bits of Zend's string hash over `archive + name`
+/// `phar_set_inode`: low 16 bits of PHP's string hash over `archive + name`
 /// (up to MAXPATHLEN = 1024 bytes).
 pub fn inode_of(fname: &[u8], name: &[u8]) -> u16 {
     let total = fname.len().saturating_add(name.len()).min(1024); // MAXPATHLEN
@@ -1438,11 +1438,13 @@ pub fn inode_of(fname: &[u8], name: &[u8]) -> u16 {
     tmp.extend_from_slice(&fname[..take_fname]);
     let remain = total - tmp.len();
     tmp.extend_from_slice(&name[..remain.min(name.len())]);
-    zend_hash_func(&tmp) as u16
+    string_hash(&tmp) as u16
 }
 
-/// `zend_hash_func`: DJBX33A over the bytes (Zend/zend_hash.h:ZEND_HASH_FUNC).
-pub fn zend_hash_func(s: &[u8]) -> u64 {
+pub use string_hash as zend_hash_func;
+
+/// DJBX33A over the bytes used to derive the archive inode.
+pub fn string_hash(s: &[u8]) -> u64 {
     let mut h: u64 = 5381;
     for &c in s {
         h = h.wrapping_mul(33).wrapping_add(c as u64);
@@ -2015,7 +2017,7 @@ pub fn detect_ext(
                     .position(|&c| c == b'.')
                     .map(|j| p + 1 + j);
                 if pos.is_some() {
-                    // Zend clears ext_str before the next attempt
+                    // PHP clears ext_str before the next attempt
                     continue;
                 }
                 // last attempt failed: keep ext_str so split_fname's caller
@@ -2123,7 +2125,7 @@ fn open_image(fname: &[u8]) -> Option<File> {
 fn read_open_image(mut file: &File) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.seek(SeekFrom::Start(0)).ok()?;
-    // A directory fd opens but cannot be read (EISDIR). Zend still hands the
+    // A directory fd opens but cannot be read (EISDIR). PHP still hands the
     // short buffer to the parser, which reports `truncated entry` (gh20732).
     match file.read_to_end(&mut bytes) {
         Ok(_) => Some(bytes),
@@ -2132,7 +2134,7 @@ fn read_open_image(mut file: &File) -> Option<Vec<u8>> {
 }
 
 /// The bytes entry offsets refer to. A whole-archive compressed file is
-/// decompressed once on open in Zend, so its offsets index this image.
+/// decompressed once on open in PHP, so its offsets index this image.
 pub fn archive_image(fname: &[u8], compression: u32) -> Result<Vec<u8>, String> {
     match try_archive_image(fname, compression)? {
         Some(raw) => Ok(raw),
@@ -2236,7 +2238,7 @@ fn alias_taken(alias: &[u8], existing: &[u8], fname: &[u8]) -> String {
 pub(crate) fn free_alias(vm: &mut Vm, archive: &Rc<RefCell<Archive>>) -> bool {
     // Callers pass a lookup clone, so an unreferenced archive is held only by
     // the fname map and that temporary (strong_count == 2). A Phar object or
-    // open stream pushes the count to 3+, matching Zend's `phar->refcount`
+    // open stream pushes the count to 3+, matching PHP's `phar->refcount`
     // check (util.c:1004).
     if Rc::strong_count(archive) > 2 {
         return false;
@@ -2585,7 +2587,7 @@ pub fn open_or_create(
 pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
     // Brand-new archives with no live entries must not hit the disk
     // (test_unset.phpt): setAlias/setMetadata alone stay in-memory until
-    // something actually adds a file, matching Zend's deferred create.
+    // something actually adds a file, matching PHP's deferred create.
     {
         let arch = a.borrow();
         if arch.is_brandnew && arch.live_entries().next().is_none() {
@@ -2601,7 +2603,7 @@ pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
         )
     };
     // Prefer the deferred in-memory image as the rebuild source when one
-    // exists (Zend's `phar->fp` after a buffered flush). Otherwise reopen the
+    // exists (PHP's `phar->fp` after a buffered flush). Otherwise reopen the
     // path like `phar_flush`'s `oldfile`; a missing file yields an empty
     // buffer so entry copy reports seek/copy errors (bug13786 / gh24531).
     let existing = match deferred {
@@ -2644,7 +2646,7 @@ pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
     // keeps reporting true for the rest of the request
     write_file(&fname, &out)
         .map_err(|e| format!("unable to open new phar \"{}\" for writing", e))?;
-    // Match Zend's post-flush `fp_type = PHAR_FP`: drop retained entry buffers
+    // Match PHP's post-flush `fp_type = PHAR_FP`: drop retained entry buffers
     // so a later flush must read through the archive image (bug13786).
     for entry in a.borrow_mut().manifest.iter_mut() {
         entry.content = None;

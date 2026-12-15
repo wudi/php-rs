@@ -1,4 +1,4 @@
-//! The dispatch loop and simple opcode handlers (`zend_vm_def.h`).
+//! The dispatch loop and simple opcode handlers (`vm_def.h`).
 
 #![forbid(unsafe_code)]
 
@@ -977,7 +977,7 @@ impl Vm<'_> {
     pub(crate) fn undefined_cv(&mut self, fi: usize, i: u32) {
         let name = self.frames[fi].oa.as_ref().unwrap().vars[i as usize].clone();
         // an auto-global that was unset is reported as a global variable
-        // (zend_execute.c:zend_undefined_offset_names / `$GLOBALS` fetch)
+        // (execute.c:undefined_offset_names / `$GLOBALS` fetch)
         if crate::compile::walk::is_auto_global(name.as_bytes()) {
             self.warn(format!(
                 "Undefined global variable ${}",
@@ -1113,7 +1113,7 @@ impl Vm<'_> {
         }
     }
 
-    /// Assign by value to a variable slot (zend_assign_to_variable).
+    /// Assign by value to a variable slot (assign_to_variable).
     #[inline(always)]
     pub(crate) fn assign_to_slot(
         &mut self,
@@ -1268,7 +1268,7 @@ impl Vm<'_> {
             }
             if self.exception.is_some() {
                 // control moved to a catch/finally op, which runs with the
-                // exception still pending (like ZEND_HANDLE_EXCEPTION)
+                // exception still pending (like HANDLE_EXCEPTION)
                 if !self.handle_exception(base) {
                     break;
                 }
@@ -3204,7 +3204,7 @@ impl Vm<'_> {
         // These flags are set when this frame is installed. A stack change
         // exits this dispatch loop before continuing another frame.
         let is_main = self.frames[fi].flags & fflags::MAIN != 0;
-        // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
+        // `VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
         // down a local keeps the per-op cost to one predictable branch
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
         loop {
@@ -3214,7 +3214,7 @@ impl Vm<'_> {
             self.coverage_opcode(oa, op);
             let has_loc_override = self.const_expr_loc.is_some() || (is_main && self.main_finished);
             self.frames[fi].ip = ip as u32 + 1;
-            // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
+            // `VM_FCALL_INTERRUPT_CHECK` / `VM_ENTER_EX`: a PHP
             // call is the next safepoint for an OOM queued by an earlier op
             let mut cursor = DispatchCursor {
                 ops,
@@ -3316,7 +3316,7 @@ impl Vm<'_> {
         if self.exiting || self.bailout {
             return OpcodeContinuation::Leave;
         }
-        // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
+        // `VM_ENTER_EX`: the interrupt check runs after every opcode
         // handler; pcntl's dispatcher delivers what its C handler queued
         // (only asynchronous handling sets EG(vm_interrupt))
         if crate::builtins::pcntl::interrupt_pending() {
@@ -3331,7 +3331,7 @@ impl Vm<'_> {
         }
         if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
             self.memory_overflow();
-            // Zend's hybrid VM has no interrupt check between ordinary
+            // PHP's hybrid VM has no interrupt check between ordinary
             // opcodes: a VM allocation's OOM stays pending until a PHP
             // call, a taken jump or the end of the main script.
             // SAVE_OPLINE handlers report their own line. Ordinary ops
@@ -3372,7 +3372,7 @@ impl Vm<'_> {
         }
     }
 
-    /// ZEND_HANDLE_EXCEPTION for the top frame and its callers down to
+    /// HANDLE_EXCEPTION for the top frame and its callers down to
     /// `base`. Returns true if execution continues (caught), false if the
     /// exception propagates to native code.
     pub(crate) fn handle_exception(&mut self, base: usize) -> bool {
@@ -3386,7 +3386,7 @@ impl Vm<'_> {
             }
             let mut throw_op = self.frames[fi].ip.saturating_sub(1);
             let oa = self.frames[fi].oa.clone().unwrap();
-            // ZEND_HANDLE_EXCEPTION: a loop var freed on return carries the
+            // HANDLE_EXCEPTION: a loop var freed on return carries the
             // distance to the loop's own FE_FREE, because an exception from
             // destroying it is logically thrown at the end of the loop
             if let Some(op) = oa.ops.get(throw_op as usize)
@@ -3405,13 +3405,13 @@ impl Vm<'_> {
                 }
             }
             // abandon calls being set up in this frame
-            // Zend follows EX(call)->prev_execute_data: release the innermost
+            // PHP follows EX(call)->prev_execute_data: release the innermost
             // unfinished call first, including its already evaluated args.
             while let Some(call) = self.frames[fi].calls.pop() {
                 drop(call);
             }
             self.free_live_new(fi, &oa, throw_op);
-            // `zend_cleanup_live_vars` release of a NEW result whose TMPVAR
+            // `cleanup_live_vars` release of a NEW result whose TMPVAR
             // range still covers the throwing op (the object lives past its
             // DO_FCALL, as in `new A() + new B()`). Its `OBJ_RELEASE` runs the
             // destructor before the catch block (bug #29368).
@@ -3437,7 +3437,7 @@ impl Vm<'_> {
             f.release_borrowed_this();
             let nested = f.flags & fflags::NESTED != 0;
             if let Some(o) = f.ctor_this() {
-                // zend_object_store_ctor_failed: skip the destructor
+                // object_store_ctor_failed: skip the destructor
                 // the NEW result temp is released with the unwound frame, so
                 // the handle is free again (object store reuse order)
                 // the NEW result temp lives in the ctor's caller frame
@@ -3455,8 +3455,8 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_cleanup_live_vars` for the `ZEND_LIVE_TMPVAR` ranges a `NEW`
-    /// result also owns: Zend records a second range from the `DO_FCALL` to
+    /// `cleanup_live_vars` for the `LIVE_TMPVAR` ranges a `NEW`
+    /// result also owns: PHP records a second range from the `DO_FCALL` to
     /// the temp's last read, so the constructed object is released when the
     /// throwing op sits inside it (only reached on the way to a catch block).
     fn free_new_tmpvars(&mut self, fi: usize, oa: &OpArray, op_num: u32) {
@@ -3481,15 +3481,15 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_cleanup_live_vars` for the ZEND_LIVE_NEW ranges that cover the
+    /// `cleanup_live_vars` for the LIVE_NEW ranges that cover the
     /// throwing op: the object never finished construction, so its destructor
     /// is skipped but the handle is released right away.
     ///
-    /// The ranges are static (`op_array.live_range` in Zend): a NEW op's
+    /// The ranges are static (`op_array.live_range` in PHP): a NEW op's
     /// range runs from the op after it through its DO_FCALL (`New.jmp`), so
     /// the list is read off the op array rather than recorded per execution.
     fn free_live_new(&mut self, fi: usize, oa: &OpArray, op_num: u32) {
-        // `zend_cleanup_live_vars` releases every live NEW object before the
+        // `cleanup_live_vars` releases every live NEW object before the
         // handler runs, so a destructor the release queues must run *before*
         // the catch block: `Foo::__destruct` prints ahead of "Caught".
         let mut freed: Vec<crate::object::ZObj> = Vec::new();
@@ -3514,7 +3514,7 @@ impl Vm<'_> {
         drop(freed);
     }
 
-    /// `zend_dispatch_try_catch_finally_helper`. Returns true if control
+    /// `dispatch_try_catch_finally_helper`. Returns true if control
     /// moved to a catch/finally block.
     pub(crate) fn dispatch_try_catch_finally(
         &mut self,
@@ -3531,7 +3531,7 @@ impl Vm<'_> {
             if op_num < tc.catch_op && self.exception.is_some() {
                 self.cleanup_live_loops(fi, oa, tc.try_op, op_num);
                 // cleanup_live_vars frees the abandoned live vars before the
-                // jump, so a destructor it triggers throws before ZEND_CATCH
+                // jump, so a destructor it triggers throws before CATCH
                 self.run_dtors_keep_exception();
                 self.frames[fi].ip = tc.catch_op;
                 return true;
@@ -3610,7 +3610,7 @@ impl Vm<'_> {
         self.run_dtors_keep_exception();
     }
 
-    /// `cleanup_live_vars(op_num, catch_op_num)` for ZEND_LIVE_LOOP: jumping
+    /// `cleanup_live_vars(op_num, catch_op_num)` for LIVE_LOOP: jumping
     /// out of a try block abandons the loops started inside it, so their
     /// iterators are released (running destructors) before the catch body
     /// starts.
@@ -3877,7 +3877,7 @@ impl Vm<'_> {
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {
-                // Zend's integer-specialized handlers need no conversion or
+                // PHP's integer-specialized handlers need no conversion or
                 // refcount work, including when an operand is a literal.
                 if let (Some(x), Some(y)) =
                     (self.int_operand(fi, op.op1), self.int_operand(fi, op.op2))
@@ -3979,7 +3979,7 @@ impl Vm<'_> {
                 }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
-                // ZEND_FAST_CONCAT transfers an exclusive temporary's buffer
+                // FAST_CONCAT transfers an exclusive temporary's buffer
                 // into the result instead of keeping two full copies alive.
                 if op.code == Concat
                     && matches!(op.op1, Operand::Tmp(_))
@@ -4068,7 +4068,7 @@ impl Vm<'_> {
                 self.set(fi, op.result, a);
             }
             CopyTmp => {
-                // ZEND_COPY_TMP is ZVAL_COPY: a reference stays a reference
+                // COPY_TMP is ZVAL_COPY: a reference stays a reference
                 // so a later dim/prop write still goes through it
                 let a = match op.op1 {
                     Operand::Const(i) => self.lit(fi, i),
@@ -4159,7 +4159,7 @@ impl Vm<'_> {
             AssignStaticProp | AssignStaticPropOp => self.op_assign_static_prop(fi, op, ip),
             OpData => {}
             PreInc | PreDec | PostInc | PostDec => {
-                // Zend's SPEC_CV in-place increment: a plain int CV needs no
+                // PHP's SPEC_CV in-place increment: a plain int CV needs no
                 // reference following, warning, or overflow path.
                 let fast = match op.op1 {
                     // a post-inc whose result *is* the CV would need the old
@@ -4330,7 +4330,7 @@ impl Vm<'_> {
                 }
             }
             MatchError => {
-                // zend_match_unhandled_error: scalars and enum cases are
+                // match_unhandled_error: scalars and enum cases are
                 // printed, unless args are ignored or a string is cut to
                 // nothing. Everything else is "of type ...".
                 let v = self.peek(fi, op.op1).deref();
@@ -4382,7 +4382,7 @@ impl Vm<'_> {
                     return;
                 }
                 let silent = op.code == FetchDimIs;
-                // In BP_VAR_IS, a CV container read has no side effects; Zend
+                // In BP_VAR_IS, a CV container read has no side effects; PHP
                 // borrows the CV slot across OP2 evaluation so an error handler
                 // on an undefined OP2 that replaces the container takes effect.
                 let (container, key) = if silent && matches!(op.op1, Operand::Cv(_)) {
@@ -4416,7 +4416,7 @@ impl Vm<'_> {
                     }
                 }
                 let is = op.code == FetchObjIs;
-                // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
+                // PHP's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
                 // A Rust handle pins it across hooks that can replace the CV.
                 if !is && let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
                     let scope = self.frames[fi].scope.clone();
@@ -4450,7 +4450,7 @@ impl Vm<'_> {
                 if let Some(name) = self.to_zstr(&n) {
                     let r = self.fetch_obj_read(fi, &obj, &name, is);
                     if self.exception.is_none() {
-                        // ZEND_FETCH_OBJ_R always dereferences its result: only
+                        // FETCH_OBJ_R always dereferences its result: only
                         // the `MakeRef` path needs the `&get` reference itself
                         self.set(fi, op.result, r.unref());
                     }
@@ -4508,7 +4508,7 @@ impl Vm<'_> {
                 if let Operand::Cv(i) = op.op1 {
                     // an include's CVs are references into the caller's symbol
                     // table, so unsetting one unsets the caller's variable
-                    // (zend_detach_symbol_table)
+                    // (detach_symbol_table)
                     let shared = self.frames[fi].flags & fflags::SHARED_SYMBOLS != 0 && fi > 0;
                     if shared {
                         let name = self.frames[fi]
@@ -4541,7 +4541,7 @@ impl Vm<'_> {
             UnsetDim => self.op_unset_dim(fi, op),
             UnsetObj => self.op_unset_obj(fi, op),
             UnsetStaticProp => {
-                // `zend_std_unset_static_property` (zend_object_handlers.c:2187)
+                // `std_unset_static_property` (object_handlers.c:2187)
                 // never consults the property table: every static unset fails
                 // with the same message, visibility and declaration included
                 let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
@@ -4711,14 +4711,14 @@ impl Vm<'_> {
 
             Throw => {
                 let v = self.rd(fi, op.op1);
-                // ZEND_THROW re-checks after the operand read (an undefined CV
+                // THROW re-checks after the operand read (an undefined CV
                 // whose error handler threw is reported instead)
                 if self.exception.is_some() {
                     return;
                 }
                 match v {
                     Zval::Obj(o) if o.ce().is_subclass_of_name(b"throwable") => self.throw(o),
-                    // `zend_throw_exception_object` (zend_exceptions.c:1029):
+                    // `throw_exception_object` (exceptions.c:1029):
                     // an object that is not a Throwable gets its own message
                     Zval::Obj(_) => self.throw_error(
                         "Error",
@@ -4781,7 +4781,7 @@ impl Vm<'_> {
                 if self.exception.is_some() {
                     return;
                 }
-                // zend_fetch_class with a self/parent/static operand (or a
+                // fetch_class with a self/parent/static operand (or a
                 // literal class name) is resolved even when the left side is
                 // not an object; a dynamic class operand is only read for one
                 let r = match &v {
@@ -4802,11 +4802,11 @@ impl Vm<'_> {
             }
             Clone => {
                 let v = self.rd(fi, op.op1);
-                // ZEND_CLONE checks EG(exception) after reading OP1
+                // CLONE checks EG(exception) after reading OP1
                 if self.exception.is_some() {
                     return;
                 }
-                // keep the operand zval alive during the clone: ZEND_CLONE's
+                // keep the operand zval alive during the clone: CLONE's
                 // handler holds a zval reference, and a lazy object's
                 // "released during initialization" check counts it
                 match &v {
@@ -4875,7 +4875,7 @@ impl Vm<'_> {
                 }
             }
             TypeCheck => {
-                // Borrow a defined CV/literal: Zend does not incref/decref it
+                // Borrow a defined CV/literal: PHP does not incref/decref it
                 // merely to inspect its tag (notably, do not add GC roots).
                 let result = match op.op1 {
                     Operand::Cv(i)
@@ -5026,7 +5026,7 @@ impl Vm<'_> {
         }
     }
 
-    /// ZEND_STRLEN performs weak conversion in the current frame. Preserve a
+    /// STRLEN performs weak conversion in the current frame. Preserve a
     /// temporary operand until conversion and its diagnostics have finished.
     #[cold]
     fn strlen_slow(&mut self, fi: usize, op: &Op) {
@@ -5126,7 +5126,7 @@ impl Vm<'_> {
         };
         match &key {
             Zval::Undef | Zval::Null | Zval::Resource(_) => {
-                // Zend reads through the existing table across these
+                // PHP reads through the existing table across these
                 // diagnostics. A lone owner can mutate it in place. Release
                 // our read handle in that case so it does not force COW.
                 let snapshot = (crate::vm::gc::is_immutable(&array)
@@ -5159,7 +5159,7 @@ impl Vm<'_> {
             }
             Zval::Double(number) => {
                 let index = self.dval_to_lval_safe(*number);
-                // The local handle is Zend's temporary pin. An error
+                // The local handle is PHP's temporary pin. An error
                 // handler can remove the original array while it is pinned.
                 self.exception.is_none()
                     && (crate::vm::gc::is_immutable(&array)
@@ -5207,7 +5207,7 @@ impl Vm<'_> {
         self.exception = None;
         if let Operand::Cv(i) = op.result {
             let slot = super::location::Slot::frame(self, fi, i as usize);
-            // ZEND_CATCH assigns strictly: no coercion is allowed here
+            // CATCH assigns strictly: no coercion is allowed here
             let typed = {
                 slot.read(self, |value| match value {
                     Zval::Ref(r) if r.has_sources() => Some(r.clone()),
@@ -5222,7 +5222,7 @@ impl Vm<'_> {
         }
     }
 
-    /// `zend_get_attribute_object`'s dummy frame: a user frame that is not a
+    /// `get_attribute_object`'s dummy frame: a user frame that is not a
     /// function call, used only so traces report the attribute's file/line.
     /// The attribute-call frame also carries the attribute's strict_types flag.
     pub(crate) fn push_trampoline_frame_strict(
@@ -5390,7 +5390,7 @@ impl Vm<'_> {
         let by_ref = op.ext & 1 != 0;
         let key = self.rd(fi, op.op2);
         if by_ref {
-            // `ZEND_FETCH_LIST_W` / `ZEND_FETCH_DIM_W` in list context: the
+            // `FETCH_LIST_W` / `FETCH_DIM_W` in list context: the
             // element slot becomes a reference inside the container; the
             // following MAKE_REF hands that reference on.
             let Some(k) = self.dim_to_key(&key, DimCtx::Write) else {
@@ -5401,7 +5401,7 @@ impl Vm<'_> {
                 o => self.peek(fi, o),
             };
             if let Zval::Obj(o) = container.deref() {
-                // `zend_fetch_dimension_address` object branch: read_dimension
+                // `fetch_dimension_address` object branch: read_dimension
                 // in write mode; a non-reference result already carried the
                 // indirect-modification notice
                 let v = self.array_access_get_w(&o, Some(&key), super::paths::FetchMode::Ref);
@@ -5417,9 +5417,9 @@ impl Vm<'_> {
                 return;
             }
             // `FETCH_LIST_W` on a VAR that is not a reference only warns, then
-            // falls back to a plain by-value read (`zend_vm_def.h:2452`)
+            // falls back to a plain by-value read (`vm_def.h:2452`)
             if let Zval::Ref(r) = &container {
-                // `zend_fetch_dimension_address`: a reference to null/false is
+                // `fetch_dimension_address`: a reference to null/false is
                 // auto-vivified into an array; anything else errors
                 let inner_kind = r.borrow().deref();
                 let mut inner = r.borrow_mut();
@@ -5434,7 +5434,7 @@ impl Vm<'_> {
                     self.set(fi, op.result, Zval::Ref(er));
                 } else {
                     drop(inner);
-                    // `zend_wrong_string_offset_error` for FETCH_LIST_W; an
+                    // `wrong_string_offset_error` for FETCH_LIST_W; an
                     // object container reports the object error
                     if matches!(inner_kind, Zval::Str(_)) {
                         self.plain_error("Cannot create references to/from string offsets");
@@ -5460,7 +5460,7 @@ impl Vm<'_> {
             Zval::Obj(_) => self.fetch_dim_read(&container, &key, false),
             v => {
                 // a string container is not read either (`!is_list &&` guards
-                // the string branch of zend_fetch_dimension_address_read)
+                // the string branch of fetch_dimension_address_read)
                 // `is_list && Z_TYPE_P(container) > IS_NULL` warns per element
                 let d = v.deref();
                 if !matches!(d, Zval::Null | Zval::Undef) {
@@ -5795,7 +5795,7 @@ impl Vm<'_> {
             }
             (o, _) => {
                 let v = self.rd(fi, o);
-                // ZEND_NEW / ZEND_INIT_STATIC_METHOD_CALL / ZEND_FETCH_CLASS
+                // NEW / INIT_STATIC_METHOD_CALL / FETCH_CLASS
                 // all re-check EG(exception) after reading the operand: an
                 // undefined CV whose error handler threw wins over "Class name
                 // must be a valid object or a string"
@@ -5826,8 +5826,8 @@ impl Vm<'_> {
                 }
             }
             o => {
-                // `ZEND_MAKE_REF` on a VAR copies it as-is unless it is an
-                // indirect (zend_vm_def.h:9288); a by-ref list fetch already
+                // `MAKE_REF` on a VAR copies it as-is unless it is an
+                // indirect (vm_def.h:9288); a by-ref list fetch already
                 // left the element's reference in the slot
                 let v = self.rd_raw(fi, o);
                 self.set(fi, op.result, v);
@@ -5856,15 +5856,15 @@ pub enum DimCtx {
     ArrayLiteral,
     Isset,
     Unset,
-    /// the offset ZEND_UNSET_DIM deletes: null becomes "" without the warning
+    /// the offset UNSET_DIM deletes: null becomes "" without the warning
     UnsetFinal,
 }
 
 impl Vm<'_> {
-    /// `zend_find_array_dim_slow` / `slow_index_convert`'s refcount guard
-    /// (zend_execute.c:3243): converting these offset types raises a warning,
+    /// `find_array_dim_slow` / `slow_index_convert`'s refcount guard
+    /// (execute.c:3243): converting these offset types raises a warning,
     /// and that warning's error handler can replace or unset the array.
-    /// Zend takes an extra reference across the conversion and gives up when
+    /// PHP takes an extra reference across the conversion and gives up when
     /// the container's own reference went away meanwhile. An immutable
     /// (literal) table cannot be freed, so there the lookup just proceeds and
     /// misses (`falsetoarray_003`).
@@ -5904,7 +5904,7 @@ impl Vm<'_> {
             Zval::Undef | Zval::Null => {
                 // `slow_index_convert` warns for every type but BP_VAR_W/RW,
                 // including BP_VAR_IS and the BP_VAR_UNSET fetches that build
-                // an unset path; only ZEND_UNSET_DIM's own offset skips it
+                // an unset path; only UNSET_DIM's own offset skips it
                 if ctx != DimCtx::UnsetFinal {
                     self.deprecated(
                         "Using null as an array offset is deprecated, use an empty string instead",
@@ -5915,7 +5915,7 @@ impl Vm<'_> {
             Zval::Bool(b) => Key::Int(*b as i64),
             Zval::Double(f) => {
                 // both slow_index_convert and slow_index_convert_w, and
-                // ZEND_UNSET_DIM, use zend_dval_to_lval_safe
+                // UNSET_DIM, use dval_to_lval_safe
                 Key::Int(self.dval_to_lval_safe(*f))
             }
             Zval::Ref(r) => {
@@ -5923,7 +5923,7 @@ impl Vm<'_> {
                 return self.dim_to_key(&v, ctx);
             }
             Zval::Resource(r) => {
-                // zend_fetch_dimension_address_inner: a resource offset warns
+                // fetch_dimension_address_inner: a resource offset warns
                 // and casts to its id instead of erroring.
                 self.warn(format!(
                     "Resource ID#{} used as offset, casting to integer ({})",
@@ -5938,7 +5938,7 @@ impl Vm<'_> {
                         other.value_name()
                     ));
                 } else if ctx == DimCtx::UnsetFinal {
-                    // ZEND_UNSET_DIM's own offset (`zend_illegal_array_offset_unset`);
+                    // UNSET_DIM's own offset (`illegal_array_offset_unset`);
                     // an intermediate path segment goes through
                     // slow_index_convert and reports the access wording
                     self.type_error(format!(
@@ -5988,7 +5988,7 @@ impl Vm<'_> {
                     Some(k) => Some(k),
                     // a thrown exception leaves the result unset
                     None if self.exception.is_some() => return Zval::Undef,
-                    // the modifier destroyed the table: Zend's slow path
+                    // the modifier destroyed the table: PHP's slow path
                     // returns the uninitialized slot, i.e. a silent miss
                     None => None,
                 };
@@ -6038,7 +6038,7 @@ impl Vm<'_> {
         }
     }
 
-    /// String offset read (`zend_fetch_dimension_str`).
+    /// String offset read (`fetch_dimension_str`).
     fn fetch_string_offset(&mut self, s: &ZStr, d: &Zval, is: bool) -> Zval {
         let had_owner = s.rc_count() > 1;
         let off = match self.string_offset(d, is, false) {
@@ -6058,7 +6058,7 @@ impl Vm<'_> {
         }
     }
 
-    /// Convert a string offset (`zend_check_dimension_interned/str offset`).
+    /// Convert a string offset (`check_dimension_interned/str offset`).
     /// None on error (exception thrown, or IS mode non-numeric).
     pub(crate) fn string_offset(&mut self, d: &Zval, is: bool, write: bool) -> Option<i64> {
         match d {
@@ -6107,7 +6107,7 @@ impl Vm<'_> {
                 self.string_offset(&v, is, write)
             }
             other => {
-                // `zend_fetch_dimension_address_read` reports an illegal
+                // `fetch_dimension_address_read` reports an illegal
                 // offset type even in BP_VAR_IS (`??` and nested fetches)
                 self.type_error(format!(
                     "Cannot access offset of type {} on string",
@@ -6138,7 +6138,7 @@ impl Vm<'_> {
                         None => empty,
                     };
                 }
-                // `zend_fetch_dimension_address_inner` under BP_VAR_IS still
+                // `fetch_dimension_address_inner` under BP_VAR_IS still
                 // runs `slow_index_convert`, so its diagnostics fire
                 let k = match d {
                     Zval::Arr(_) | Zval::Obj(_) => {
@@ -6187,7 +6187,7 @@ impl Vm<'_> {
             }
             Zval::Obj(o) => {
                 let o = o.clone();
-                // `zend_std_has_dimension` errors for a non-ArrayAccess class
+                // `std_has_dimension` errors for a non-ArrayAccess class
                 // instead of treating the element as missing
                 let r = self.array_access_isset(&o, d, empty);
                 if self.exception.is_some() {
@@ -6229,8 +6229,8 @@ fn match_value_text(vm: &Vm, s: &mut Vec<u8>, v: &Zval, max_len: usize) -> bool 
 
 impl super::ops::NumInfo {}
 
-/// ZEND_TYPE_CHECK rejects closed resources for the resource-only predicate.
-/// Our Tmp represents both Zend TMP and VAR; reference-producing operations
+/// TYPE_CHECK rejects closed resources for the resource-only predicate.
+/// Our Tmp represents both PHP TMP and VAR; reference-producing operations
 /// (e.g. a by-reference return) retain their VAR semantics in that slot.
 fn type_check(value: &Zval, mask: u32) -> bool {
     match value {
@@ -6307,7 +6307,7 @@ fn string_length(value: &Zval) -> Option<i64> {
     }
 }
 
-/// ZEND_COUNT has no internal-function argument frame. Transfer the receiver
+/// COUNT has no internal-function argument frame. Transfer the receiver
 /// handle to Countable::count(); the opcode retains any TMP/VAR separately.
 /// The normal count() builtin keeps its own argument/frame lifetime policy.
 fn count_value(vm: &mut Vm, value: Zval, name: &str) -> Option<i64> {

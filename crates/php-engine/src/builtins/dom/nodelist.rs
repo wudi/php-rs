@@ -7,7 +7,7 @@
 //! which gives the same answers for `length`/`item()`/`count()`.
 //! shortcut: the iterator snapshots the node pointers when it is created, so
 //! appending to the tree *during* `foreach` is not observed; upgrade if a test
-//! depends on that (Zend re-walks when `cache_tag` changes).
+//! depends on that (PHP re-walks when `cache_tag` changes).
 
 use super::node::{create_object_in, create_related};
 use super::*;
@@ -710,7 +710,7 @@ pub(crate) fn token_offset(vm: &mut Vm, o: &ZObj, offset: &Zval, quiet: bool) ->
     None
 }
 
-/// `zend_illegal_container_offset`.
+/// `illegal_container_offset`.
 pub(crate) fn illegal_offset(vm: &mut Vm, o: &ZObj, offset: &Zval, quiet: bool) {
     let offset = offset.deref();
     let ty = match offset {
@@ -767,7 +767,7 @@ pub fn is_legacy_named_map(o: &ZObj) -> bool {
     o.ce().lcname.as_bytes() == b"domnamednodemap"
 }
 
-/// A `Dom\*` list: illegal offsets use Zend's generic container error.
+/// A `Dom\*` list: illegal offsets use PHP's generic container error.
 pub fn is_modern_list(o: &ZObj) -> bool {
     is_modern_named_map(o) || is_html_collection(o) || o.ce().lcname.as_bytes() == b"dom\\nodelist"
 }
@@ -998,7 +998,7 @@ pub struct ListIterData {
     /// `iterator->curobj`: the object handed out last. Holding it keeps the
     /// node alive once its declaration is detached from the DTD.
     pub current: Option<Zval>,
-    /// `zend_iterator_init` takes a store handle for the C wrapper
+    /// `iterator_init` takes a store handle for the C wrapper
     pub _wrapper: Option<crate::object::IterHandle>,
 }
 

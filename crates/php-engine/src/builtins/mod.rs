@@ -311,7 +311,7 @@ pub struct ExtState {
     pub json_last_error: i64,
     /// arrays/objects being encoded (GC_PROTECT_RECURSION)
     pub json_protect: Vec<usize>,
-    /// JsonSerializable objects inside jsonSerialize() (ZEND_GUARD JSON)
+    /// JsonSerializable objects inside jsonSerialize() (GUARD JSON)
     pub json_guard: Vec<usize>,
     pub preg_last_error: i64,
     /// Original GET, POST and Cookie inputs, independent of user superglobals.
@@ -352,10 +352,10 @@ pub struct ExtState {
     pub combined_lcg_seeded: bool,
     /// running fibers, outermost first (`EG(active_fiber)` chain)
     pub fiber_chain: Vec<ZObj>,
-    /// `EG(fiber_stack_size)`: None until a value is set; Zend's default only
+    /// `EG(fiber_stack_size)`: None until a value is set; PHP's default only
     /// applies then, an explicit 0 is a (too small) size
     pub fiber_stack_size: Option<usize>,
-    /// `zend_fiber_switch_blocking`: >0 while a tick or signal handler runs,
+    /// `fiber_switch_blocking`: >0 while a tick or signal handler runs,
     /// where switching fibers is refused
     pub fiber_switch_blocking: u32,
     /// the error_reporting INI value (unaffected by `@`)
@@ -469,10 +469,10 @@ pub struct ExtState {
     pub assert_callback: Option<Zval>,
     /// ASSERTG(active/bail/warning/exception) booleans
     pub assert_flags: [bool; 4],
-    /// assert_options() runs the INI handler at ZEND_INI_STAGE_ASSERT_OPTIONS,
+    /// assert_options() runs the INI handler at INI_STAGE_ASSERT_OPTIONS,
     /// which suppresses its deprecation
     pub assert_no_deprecate: u32,
-    /// ext/ldap's `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
+    /// ext/ldap's `BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
     #[cfg(feature = "ext-ldap")]
     pub ldap: Option<Box<ldap::LdapState>>,
     #[cfg(feature = "ext-snmp")]
@@ -762,7 +762,7 @@ fn zpp_arg_override_slow(
         }
         1 if eq(b"intlcal_create_instance") => mask::OBJECT | mask::STRING | mask::NULL,
         2 if eq(b"intlcal_set_time_zone") => mask::OBJECT | mask::STRING | mask::NULL,
-        // Z_PARAM_OBJ_OR_CLASS_NAME (zend_API.h:2615) rejects int/float/bool
+        // Z_PARAM_OBJ_OR_CLASS_NAME (API.h:2615) rejects int/float/bool
         // with its own message ("an object or a valid class name"); the registered
         // object|string would coerce an int and report "string given"
         1 if eq(b"get_class_methods") || eq(b"get_parent_class") => mask::MIXED,
@@ -877,8 +877,8 @@ fn zpp_arg_override_slow(
         2 if eq(b"fetch_object") => mask::ARRAY | mask::OBJECT,
         3 if eq(b"mysqli_fetch_object") => mask::ARRAY | mask::OBJECT,
         // `Closure::fromCallable` declares a `callable` parameter, but its body runs
-        // `zend_create_closure_from_callable` itself and reports "Failed to
-        // create closure from callable: ..." (zend_closures.c:410)
+        // `create_closure_from_callable` itself and reports "Failed to
+        // create closure from callable: ..." (closures.c:410)
         1 if eq(b"fromcallable")
             && func
                 .scope
@@ -958,7 +958,7 @@ pub(crate) fn redis_zpp_arity(
     .then_some(arity)
 }
 
-/// Zend's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
+/// PHP's `Z_PARAM_PATH` / `Z_PARAM_PATH_STR` parameters reject a string that
 /// contains a NUL byte (ext/date's five).
 #[inline(always)]
 pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
@@ -1016,9 +1016,9 @@ fn zpp_path_arg_slow(func: &crate::func::Func, argno: usize) -> bool {
 }
 
 /// Native ZPP arity overrides for declarations with `UNKNOWN` defaults.
-/// Zend's arginfo carries no default value for those parameters.
+/// PHP's arginfo carries no default value for those parameters.
 /// `mt_rand()`/`rand()` take no argument at all or otherwise exactly two
-/// (random.c:523 parses `ZEND_PARSE_PARAMETERS_START(2, 2)` after the argc==0
+/// (random.c:523 parses `PARSE_PARAMETERS_START(2, 2)` after the argc==0
 /// shortcut).
 #[inline(always)]
 pub fn zpp_arity(func: &crate::func::Func, nargs: usize) -> Option<(usize, usize)> {
@@ -1052,8 +1052,8 @@ fn zpp_arity_slow(func: &crate::func::Func, nargs: usize) -> Option<(usize, usiz
     None
 }
 
-/// Deprecations php-src raises *before* its own ZPP (`zend_error` calls placed
-/// above `ZEND_PARSE_PARAMETERS`), so the notice precedes any arity error.
+/// Deprecations php-src raises *before* its own ZPP (`error` calls placed
+/// above `PARSE_PARAMETERS`), so the notice precedes any arity error.
 #[inline]
 pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num_args: usize) {
     if num_args <= 2 {
@@ -1079,7 +1079,7 @@ pub fn pre_zpp_deprecation(vm: &mut crate::vm::Vm, func: &crate::func::Func, num
 }
 
 /// An `UNKNOWN` parameter default has no arginfo `default_value`.
-/// `zend_verify_missing_args` cannot fill a named-arg gap for it.
+/// `verify_missing_args` cannot fill a named-arg gap for it.
 pub fn zpp_unknown_default(param: &crate::func::ParamInfo) -> bool {
     param.default_text.as_deref() == Some("UNKNOWN")
 }
@@ -1115,7 +1115,7 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
         }))
         || func.name.as_bytes().eq_ignore_ascii_case(b"invoke")
         || func.name.as_bytes().eq_ignore_ascii_case(b"invokeArgs")
-        // `zend_get_closure_invoke_method`: the synthesized `__invoke` only
+        // `get_closure_invoke_method`: the synthesized `__invoke` only
         // forwards, and the closure's own RECV checks the args
         || (func.name.as_bytes().eq_ignore_ascii_case(b"__invoke")
             && func.scope.is_some_and(|s| {

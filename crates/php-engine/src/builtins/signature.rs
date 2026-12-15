@@ -1,5 +1,5 @@
-//! Method signature compatibility (`zend_do_perform_implementation_check`)
-//! and declaration text (`zend_get_function_declaration`).
+//! Method signature compatibility (`do_perform_implementation_check`)
+//! and declaration text (`get_function_declaration`).
 
 use crate::func::{Func, ParamInfo};
 use crate::types::{TypeClass, TypeDecl, mask};
@@ -447,7 +447,7 @@ fn expand_iterable(t: &TypeDecl) -> TypeDecl {
     out
 }
 
-/// `zend_perform_covariant_type_check`: builtin bits may be removed but not
+/// `perform_covariant_type_check`: builtin bits may be removed but not
 /// added, and class unions/intersections use their respective quantifiers.
 fn covariant(
     vm: &mut Vm,
@@ -526,7 +526,7 @@ pub fn covariant_check(
     }
 }
 
-/// Result of `zend_do_perform_implementation_check`.
+/// Result of `do_perform_implementation_check`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Compat {
     Ok,
@@ -672,7 +672,7 @@ fn type_text(t: &TypeDecl, scope: Option<u32>) -> String {
     t.to_string_resolved(sn.as_deref(), pn.as_deref(), None, false)
 }
 
-/// `zend_get_function_declaration`: `self`/`parent` resolved against the
+/// `get_function_declaration`: `self`/`parent` resolved against the
 /// declaring class, as the inheritance checks report them.
 pub fn declaration_resolved(f: &Func) -> String {
     declaration_for_scope(f, f.scope)
@@ -690,7 +690,7 @@ pub fn declaration_for_scope(f: &Func, scope: Option<u32>) -> String {
     declaration_with(f, &text)
 }
 
-/// `zend_get_function_declaration`.
+/// `get_function_declaration`.
 pub fn declaration(_vm: &mut Vm, f: &Func) -> String {
     declaration_with(f, &|t| type_text(t, f.scope))
 }
@@ -723,7 +723,7 @@ fn declaration_with(f: &Func, text: &dyn Fn(&TypeDecl) -> String) -> String {
         }
         s.push('$');
         s.push_str(&p.name.to_string_lossy());
-        // Zend prints a default only from the first optional parameter on; a
+        // PHP prints a default only from the first optional parameter on; a
         // required parameter after an optional one keeps the earlier default
         // hidden (`function m($a = NULL, $n)`).
         if i >= required && !p.variadic {
@@ -739,7 +739,7 @@ fn declaration_with(f: &Func, text: &dyn Fn(&TypeDecl) -> String) -> String {
     s
 }
 
-/// `zend_get_function_declaration`'s default rendering: for a user function it
+/// `get_function_declaration`'s default rendering: for a user function it
 /// reads the RECV_INIT constant (so `self::class` prints its folded string and
 /// an unvaluable expression prints `<expression>`), not the source text.
 fn param_default_text(p: &ParamInfo) -> String {

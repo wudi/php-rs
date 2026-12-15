@@ -232,7 +232,7 @@ pub fn gl_unsafe(e: Enc) -> bool {
     )
 }
 
-/// `php_mb_zend_encoding_converter`: convert between two encodings without a
+/// `php_mb_encoding_converter`: convert between two encodings without a
 /// VM (the scanner has none); bad input becomes `?`.
 pub fn convert_script(from: Enc, to: Enc, input: &[u8]) -> Vec<u8> {
     if from.name == to.name {
@@ -6789,7 +6789,7 @@ impl Encoder {
 ///
 /// The output buffer starts at `initsize` bytes and grows by half until the
 /// encoded result fits (`newsize = oldsize + MAX(oldsize >> 1, needed)`).
-/// A huge growth checks `new_size - old_size` (`zend_mm_realloc_huge`); that
+/// A huge growth checks `new_size - old_size` (`mm_realloc_huge`); that
 /// delta is the fatal's "tried to allocate". The walk is a dry run, so a
 /// conversion that fits does not move `memory_get_peak_usage`.
 fn mb_convert_buf_oom(initsize: usize, out_len: usize) -> bool {
@@ -6857,7 +6857,7 @@ fn mb_convert_buf_oom(initsize: usize, out_len: usize) -> bool {
 
 /// One `mb_convert_buf_ensure` on a buffer whose logical capacity is `capacity`.
 /// `needed` is the byte count of the write that does not fit. A jump from a
-/// large run to a huge block reports the new mapping (`zend_mm_realloc_slow`).
+/// large run to a huge block reports the new mapping (`mm_realloc_slow`).
 fn mb_convert_buf_ensure_oom(capacity: usize, needed: usize) -> bool {
     const MAX_LARGE: usize = 2 * 1024 * 1024 - 4096;
     if needed == 0 {
@@ -11087,7 +11087,7 @@ fn mb_str_pad(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         _ => (0, n),
     };
     let m = mode(vm);
-    // `zend_string_safe_falloc` of the finished byte length. Check it before
+    // `string_safe_falloc` of the finished byte length. Check it before
     // building the padding so a 100MB pad trips `memory_limit` on that one
     // request (`oom_mb_str_pad`).
     let left_rem = get_substr(e, &pad, 0, left % pad_len, m);
@@ -11168,7 +11168,7 @@ fn trim(vm: &mut Vm, a: &mut CallArgs, mut sides: u8) -> Zval {
     if left == 0 && right == 0 {
         return Zval::Str(ZStr::new(st));
     }
-    // a fully trimmed string has left + right > len; Zend's huge size_t
+    // a fully trimmed string has left + right > len; PHP's huge size_t
     // length yields an empty substring
     let end = u.len().saturating_sub(right).max(left);
     Zval::Str(out_zstr(e, encode(e, &u[left..end], mode(vm))))

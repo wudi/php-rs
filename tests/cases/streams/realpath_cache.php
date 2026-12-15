@@ -1,6 +1,6 @@
 <?php
 // realpath_cache_get()/realpath_cache_size() and clearstatcache()'s
-// $clear_realpath_cache argument (zend_virtual_cwd.c:389, filestat.c:697).
+// $clear_realpath_cache argument (virtual_cwd.c:389, filestat.c:697).
 // The entries' keys are the requested paths; their "realpath"/"expires"
 // values vary, so only the shape is shown.
 function shape(array $c): array {

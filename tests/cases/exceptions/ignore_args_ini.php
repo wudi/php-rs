@@ -1,5 +1,5 @@
 <?php
-// zend_default_exception_new honors zend.exception_ignore_args.
+// default_exception_new honors the setting for omitting trace arguments.
 $f = function ($secret, $other) {
     throw new Exception();
 };

@@ -14,13 +14,13 @@ use super::errors::E;
 impl Vm<'_> {
     // ---- constants / defaults / statics ---------------------------------------------------------
 
-    /// Evaluate all class constants (`zend_update_class_constants` subset).
+    /// Evaluate all class constants (`update_class_constants` subset).
     pub(crate) fn ensure_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
         if ce.defaults_ready.get() {
             return true;
         }
         // constant ASTs are evaluated before the property default tables, so a
-        // failing constant stops the instantiation (zend_API.c:1844)
+        // failing constant stops the instantiation (API.c:1844)
         if !self.update_class_constants(ce) {
             return false;
         }
@@ -50,8 +50,8 @@ impl Vm<'_> {
                     continue;
                 }
             }
-            // Zend consumes a compiled literal into the default table, so the
-            // property info keeps no second reference (`zend_compile_prop_decl`).
+            // PHP consumes a compiled literal into the default table, so the
+            // property info keeps no second reference (`compile_prop_decl`).
             // A constant AST stays in place while it evaluates and is only
             // replaced on success (`update_property`), so a re-entrant
             // instantiation from an autoloader evaluates it again (gh10709_2).
@@ -64,7 +64,7 @@ impl Vm<'_> {
             let v = match &default {
                 None => {
                     // a backed untyped property defaults to null, even when
-                    // hooked (`zend_verify_hooked_property`)
+                    // hooked (`verify_hooked_property`)
                     if info.ty.is_none() && !info.is_virtual() {
                         Zval::Null
                     } else {
@@ -177,12 +177,12 @@ impl Vm<'_> {
         true
     }
 
-    /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
+    /// `deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
         if c.attrs.is_empty() {
             return;
         }
-        // `zend_deprecated_class_constant` passes c->ce as its scope; the
+        // `deprecated_class_constant` passes c->ce as its scope; the
         // message may read this very constant, so skip a re-entrant report
         let id: ZStr = [c.ce.to_string().as_bytes(), b"::", &c.name]
             .concat()
@@ -213,7 +213,7 @@ impl Vm<'_> {
         if !message.is_empty() {
             msg.push_str(&format!(", {message}"));
         }
-        // a user class constant reports E_USER_DEPRECATED (zend_execute.c)
+        // a user class constant reports E_USER_DEPRECATED (execute.c)
         let level = if ce.flags & cflags::INTERNAL != 0 {
             E::DEPRECATED
         } else {
@@ -222,7 +222,7 @@ impl Vm<'_> {
         self.error(level, msg);
     }
 
-    /// Class constant fetch with visibility (`zend_get_class_constant_ex`).
+    /// Class constant fetch with visibility (`get_class_constant_ex`).
     pub(crate) fn class_constant(
         &mut self,
         fi: usize,
@@ -247,8 +247,8 @@ impl Vm<'_> {
     /// The same, with the text an "Undefined constant" error names: a
     /// const-expression fetch reports the class as written, not resolved.
     ///
-    /// `mark` is set for `zend_get_class_constant_ex` (const expr, `constant()`,
-    /// `defined()`). The VM opcode and `zend_update_class_constants` pass false:
+    /// `mark` is set for `get_class_constant_ex` (const expr, `constant()`,
+    /// `defined()`). The VM opcode and `update_class_constants` pass false:
     /// they update a constant without marking it, so a cycle is reported on the
     /// constant the expression fetched, spelled as written.
     pub(crate) fn class_constant_named(
@@ -282,7 +282,7 @@ impl Vm<'_> {
             }
         }
         if ce.flags & cflags::TRAIT != 0 && !silent {
-            // `zend_get_constant_ex`: a trait constant has no direct access
+            // `get_constant_ex`: a trait constant has no direct access
             self.throw_error(
                 "Error",
                 format!(
@@ -294,8 +294,8 @@ impl Vm<'_> {
             return None;
         }
         // while a constant expression is being evaluated a class-constant
-        // read is still reported: `zend_get_constant_ex` calls
-        // zend_deprecated_class_constant before resolving the AST, so the
+        // read is still reported: `get_constant_ex` calls
+        // deprecated_class_constant before resolving the AST, so the
         // message's own reads warn too (GH-18461's silence only applies to
         // evaluating the constant itself)
         if !silent {
@@ -320,7 +320,7 @@ impl Vm<'_> {
         v
     }
 
-    /// `zend_update_class_constants`: evaluate every constant AST of `ce`
+    /// `update_class_constants`: evaluate every constant AST of `ce`
     /// (`ce.consts` already contains inherited non-overridden constants).
     pub(crate) fn update_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
         let consts: Vec<Rc<ClassConst>> = ce.consts.values().cloned().collect();
@@ -354,7 +354,7 @@ impl Vm<'_> {
             return Some(Zval::Null);
         };
         let owner = class_by_id(c.ce);
-        // `zend_update_class_constant` evaluates the AST without deprecation
+        // `update_class_constant` evaluates the AST without deprecation
         // diagnostics; only later fetches report them (GH-18461). The visited
         // mark lives on the fetch (`class_constant_named`), not here: the VM
         // opcode updates a constant without marking it.
@@ -364,7 +364,7 @@ impl Vm<'_> {
         let v = r?;
         if let Some(t) = &c.ty {
             // Typed class constants never coerce (no `__toString` for a
-            // `string` constant): `zend_verify_class_constant_type` is strict.
+            // `string` constant): `verify_class_constant_type` is strict.
             let ctx = super::typecheck::TypeCtx {
                 scope: Some(owner.clone()),
                 called: Some(ce.clone()),

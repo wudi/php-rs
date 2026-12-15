@@ -1,7 +1,7 @@
 <?php
 // A trait's abstract method is a requirement. When an inherited method already
 // satisfies it, that inherited method stays and the abstract never reaches the
-// class (zend_inheritance.c:2384).
+// class (inheritance.c:2384).
 class A {
     protected function test() {
         throw new Exception('unreachable');

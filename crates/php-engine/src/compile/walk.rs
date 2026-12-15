@@ -327,7 +327,7 @@ pub fn arrow_fn_uses(body: &Expr, out: &mut Vec<Vec<u8>>) {
 }
 
 /// Does the class body use hooks referencing a property? (unused helper kept
-/// for symmetry with Zend's AST queries)
+/// for symmetry with PHP's AST queries)
 pub fn _hook_body_stmts(m: &Member) -> Option<&[Stmt]> {
     if let Member::Properties { props, .. } = m {
         for p in props {

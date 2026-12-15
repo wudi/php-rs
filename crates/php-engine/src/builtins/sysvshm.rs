@@ -118,7 +118,7 @@ fn long_arg(args: &CallArgs, i: usize) -> i64 {
 }
 
 fn key_hex_xlong(key: i64) -> String {
-    // ZEND_XLONG_FMT — lowercase hex of the full zend_long bit pattern.
+    // XLONG_FMT — lowercase hex of the full int64_t bit pattern.
     format!("{:x}", key as u64)
 }
 
@@ -141,7 +141,7 @@ fn with_ptr<R>(o: &ZObj, f: impl FnOnce(*mut ChunkHead) -> R) -> Option<R> {
 }
 
 fn chunk_total_size(data_len: usize) -> usize {
-    // ((len + sizeof(chunk) - 1) / sizeof(zend_long)) * sizeof(zend_long) + sizeof(zend_long)
+    // ((len + sizeof(chunk) - 1) / sizeof(int64_t)) * sizeof(int64_t) + sizeof(int64_t)
     let zl = std::mem::size_of::<i64>();
     ((data_len + CHUNK_SIZE - 1) / zl) * zl + zl
 }
@@ -404,7 +404,7 @@ fn shm_remove(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if unsafe { shmctl(id as c_int, IPC_RMID, std::ptr::null_mut()) } < 0 {
         let err = errno();
-        // C: "Failed for key 0x%x, id " ZEND_LONG_FMT — key_t with %x, and
+        // C: "Failed for key 0x%x, id " LONG_FMT — key_t with %x, and
         // historically Z_LVAL_P on the resource/object; use the shmget id.
         warn(
             vm,

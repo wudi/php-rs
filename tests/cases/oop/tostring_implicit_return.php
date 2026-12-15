@@ -1,5 +1,5 @@
 <?php
-// An untyped __toString is compiled as `: string` (zend_compile_params'
+// An untyped __toString is compiled as `: string` (compile_params'
 // fallback_return_type): falling off the end is "none returned", a wrong
 // value is a TypeError, and Reflection reports the implicit `string`.
 class A { function __toString() {} }

@@ -915,7 +915,7 @@ fn seconds_value(vm: &mut Vm, ts: f64) -> Zval {
     Zval::Long(secs.trunc() as i64)
 }
 
-/// `zval_try_get_long`: `None` where Zend sets `failed`.
+/// `zval_try_get_long`: `None` where PHP sets `failed`.
 fn try_long(vm: &mut Vm, v: &Zval) -> Option<i64> {
     match v {
         Zval::Str(s) if crate::vm::ops::is_numeric_str(s.as_bytes(), true).is_none() => None,

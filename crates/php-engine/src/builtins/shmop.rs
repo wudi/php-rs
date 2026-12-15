@@ -112,7 +112,7 @@ fn shmop_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let size = long_arg(args, 3);
     let flags_bytes = flags.as_bytes();
 
-    // zend_parse_parameters "lsll"; empty / multi-char modes reject before object init
+    // parse_parameters "lsll"; empty / multi-char modes reject before object init
     if flags_bytes.len() != 1 {
         vm.arg_value_error(2, "must be a valid access mode");
         return Zval::Bool(false);

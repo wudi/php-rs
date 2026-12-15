@@ -1,6 +1,6 @@
 <?php
 // Reading a property off a non-object inside a constant expression warns and
-// yields null; only a non-enum object is fatal (zend_ast.c:1202).
+// yields null; only a non-enum object is fatal (ast.c:1202).
 const A = __FILE__->foo;
 var_dump(A);
 

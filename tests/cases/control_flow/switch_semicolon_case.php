@@ -1,5 +1,5 @@
 <?php
-// `case X;` / `default;` (ZEND_ALT_CASE_SYNTAX) raise an E_DEPRECATED at
+// `case X;` / `default;` (ALT_CASE_SYNTAX) raise an E_DEPRECATED at
 // compile time, reported on the line of the case keyword.
 switch (1) {
     case 1;

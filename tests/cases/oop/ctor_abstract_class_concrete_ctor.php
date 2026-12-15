@@ -1,6 +1,6 @@
 <?php
-// Zend's do_inheritance_check_on_method tests the *prototype method's*
-// ZEND_ACC_ABSTRACT flag, not whether its declaring class is abstract.
+// PHP's do_inheritance_check_on_method tests the *prototype method's*
+// ACC_ABSTRACT flag, not whether its declaring class is abstract.
 // A concrete constructor in an abstract class has no prototype, so a
 // grandchild may declare a completely different constructor signature.
 interface F {}

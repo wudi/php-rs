@@ -1,5 +1,5 @@
 <?php
-// `increment_string` (zend_operators.c:2613) warns for every non-numeric
+// `increment_string` (operators.c:2613) warns for every non-numeric
 // string, even one that increments cleanly like "abc".
 foreach (["abc", "ab-c", "Az", "z", "a9", "", " ", "3.4a", "123abc", " 123abc"] as $s) {
     $x = $s;

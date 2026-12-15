@@ -1,5 +1,5 @@
 <?php
-// zend_class_redeclaration_error's message, and the trace error_get_last()
+// class_redeclaration_error's message, and the trace error_get_last()
 // reports for a fatal error (EG(last_fatal_error_backtrace))
 register_shutdown_function(function () {
     $e = error_get_last();

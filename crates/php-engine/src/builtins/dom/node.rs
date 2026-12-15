@@ -541,7 +541,7 @@ pub fn prop_handler(kind: NodeKind, name: &[u8]) -> Option<Handler> {
     if let Some((h, _)) = specific.iter().find(|(_, n)| *n == name) {
         return Some(*h);
     }
-    // then the base node table (merged with zend_hash_merge, so it wins only
+    // then the base node table (merged with hash_merge, so it wins only
     // for names the specific table does not declare)
     let base: &[(Handler, &[u8])] = if kind.is_modern() {
         &[
@@ -647,7 +647,7 @@ fn read_property_inner(vm: &mut Vm, o: &ZObj, name: &[u8], deprecate: bool) -> O
     let kind = kind_of(o);
     let h = prop_handler(kind, name)?;
     // `dom_read_property`: a handler on an object with no node returns
-    // SUCCESS with an uninitialized zval, which Zend reports as a read of an
+    // SUCCESS with an uninitialized zval, which PHP reports as a read of an
     // uninitialised typed property. The reference instead throws
     // INVALID_STATE_ERR for every DOMNode subclass, which is what the tests
     // assert.
@@ -1346,7 +1346,7 @@ pub fn descendants(base: *mut ffi::xmlNode) -> Vec<*mut ffi::xmlNode> {
 
 /// The property names a wrapper answers, in the registration order the C
 /// `dom_prop_handler` tables produce: the class-specific table first, then the
-/// base node table (`zend_hash_merge` appends it), for `var_dump`.
+/// base node table (`hash_merge` appends it), for `var_dump`.
 pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
     use LegacyKind as L;
     use ModernKind as M;

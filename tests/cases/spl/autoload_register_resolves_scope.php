@@ -1,6 +1,6 @@
 <?php
 // A registered autoloader is resolved when it is registered, at the scope of
-// the registering user code (zend_is_callable_ex uses the first parent user
+// the registering user code (is_callable_ex uses the first parent user
 // frame), so a protected method registered from inside its own class is called
 // directly instead of through __call later (bug73896).
 class Registrator

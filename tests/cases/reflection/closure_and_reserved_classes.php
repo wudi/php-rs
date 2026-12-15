@@ -1,7 +1,7 @@
 <?php
 // ReflectionClass does not keep the instance, so `getMethod('__invoke')` on a
 // Closure reflects a fresh, empty closure; reserved internal classes report
-// Zend's message.
+// PHP's message.
 $c1 = function ($v) { return $v; };
 $c2 = function ($v) { return $v; };
 $m = (new ReflectionClass($c1))->getMethod('__invoke');

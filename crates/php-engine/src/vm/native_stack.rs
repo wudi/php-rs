@@ -14,7 +14,7 @@ pub(super) fn bounds() -> Option<(usize, usize)> {
 #[allow(unsafe_code)] // Linux thread identity and pthread stack queries.
 pub(super) fn bounds() -> Option<(usize, usize)> {
     if unsafe { libc::c_long::from(libc::getpid()) == libc::syscall(libc::SYS_gettid) } {
-        // The main thread's stack can grow. Like Zend, use the current
+        // The main thread's stack can grow. Like PHP, use the current
         // mapping to get the top and RLIMIT_STACK to get the maximum size.
         return main_thread_bounds();
     }

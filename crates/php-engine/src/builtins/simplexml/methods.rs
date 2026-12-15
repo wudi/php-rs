@@ -78,7 +78,7 @@ fn this_sxe(vm: &mut Vm) -> Option<ZObj> {
     Some(o)
 }
 
-/// `zend_parse_parameters(none)`: argument preparation already checked the count.
+/// `parse_parameters(none)`: argument preparation already checked the count.
 fn no_args(_vm: &mut Vm, _a: &mut CallArgs) {}
 
 fn opt_ns(a: &CallArgs) -> (Option<Vec<u8>>, bool) {
@@ -707,7 +707,7 @@ fn add_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         // libxml2 copies the URI and prefix into the declaration.
         unsafe {
             if uri.is_empty() {
-                // Zend emits an undeclaration while leaving this child unbound.
+                // PHP emits an undeclaration while leaving this child unbound.
                 dom::ffi::php_dom_shim_node_set_ns(newnode, std::ptr::null_mut());
                 ffi::xmlNewNs(newnode, chref.as_ptr(), prefix_ptr);
             } else {
