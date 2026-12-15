@@ -1556,8 +1556,9 @@ fn try_fast_path(
         } else {
             String::new()
         };
+        let runtime_json = php_engine::metrics::snapshot().to_json();
         let body = format!(
-            "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}{}}}",
+            "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}{},\"runtime\":{}}}",
             shared.workers,
             shared.requests_served.load(Ordering::Relaxed),
             active_conns,
@@ -1567,7 +1568,8 @@ fn try_fast_path(
             shared.started_at.elapsed().as_millis(),
             shared_json,
             task_json,
-            pdo_json
+            pdo_json,
+            runtime_json
         );
         return Some(format_raw_response(
             req.protocol,
@@ -1855,6 +1857,9 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
             st.clears
         );
     }
+
+    // Engine & OS runtime metrics (VM, memory, GC, code caches, fibers, process)
+    out.push_str(&php_engine::metrics::snapshot().to_prometheus());
 
     out
 }

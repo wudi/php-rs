@@ -36,6 +36,36 @@ fn header_block(expose_php: bool, content_type: &str) -> Vec<u8> {
     h
 }
 
+/// Zero-VM handler for `pm.metrics_path`, invoked before constructing a PHP `Vm`.
+pub fn handle_metrics(cfg: &super::conf::PoolConfig, req: &FpmRequest) -> Option<Special> {
+    let mp = cfg.pm_metrics_path.as_ref()?;
+    let uri = req
+        .param(b"SCRIPT_NAME")
+        .or_else(|| req.param(b"REQUEST_URI"))
+        .unwrap_or_default();
+    let path = uri.split(|&c| c == b'?').next().unwrap_or_default();
+    if path != mp.as_bytes() {
+        return None;
+    }
+    let expose = !cfg
+        .php_admin_values
+        .iter()
+        .chain(cfg.php_values.iter())
+        .any(|kv| kv.key.eq_ignore_ascii_case("expose_php"))
+        || cfg
+            .php_admin_values
+            .iter()
+            .chain(cfg.php_values.iter())
+            .rev()
+            .find(|kv| kv.key.eq_ignore_ascii_case("expose_php"))
+            .is_none_or(|kv| !matches!(kv.value.as_str(), "0" | "Off" | "off" | "false" | ""));
+    let head = req
+        .param(b"REQUEST_METHOD")
+        .is_some_and(|m| m.eq_ignore_ascii_case(b"HEAD"));
+    let query = req.param(b"QUERY_STRING").unwrap_or_default();
+    Some(metrics_response(query, head, expose))
+}
+
 /// `fpm_status_handle_request`: the status path, then the ping path. The
 /// request is handled only when `REQUEST_METHOD` is present, which
 /// `fpm_main.c` checks before calling this. Both pages are matched against
@@ -91,6 +121,12 @@ pub fn handle(
         };
         let headers = header_block(expose, ctype);
         return Some(Special { headers, body });
+    }
+    if let Some(mp) = &cfg.pm_metrics_path
+        && path == mp.as_bytes()
+    {
+        let query = req.param(b"QUERY_STRING").unwrap_or_default();
+        return Some(metrics_response(query, head, expose));
     }
     if let Some(pp) = &cfg.ping_path
         && path == pp.as_bytes()
@@ -621,4 +657,138 @@ fn openmetrics(pool: &Pool, cfg: &super::conf::PoolConfig) -> Vec<u8> {
     // the reference's openmetrics body ends at `# EOF` with no trailing newline
     o.push_str("# EOF");
     o.into_bytes()
+}
+
+fn metrics_response(query: &[u8], head: bool, expose: bool) -> Special {
+    let (ctype, body) = if has_key(query, b"json") {
+        (
+            "application/json",
+            if head {
+                Vec::new()
+            } else {
+                php_engine::metrics::snapshot().to_json().into_bytes()
+            },
+        )
+    } else if has_key(query, b"openmetrics") {
+        (
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+            if head {
+                Vec::new()
+            } else {
+                let mut o = php_engine::metrics::snapshot().to_openmetrics();
+                o.push_str("# EOF");
+                o.into_bytes()
+            },
+        )
+    } else {
+        (
+            "text/plain; version=0.0.4; charset=utf-8",
+            if head {
+                Vec::new()
+            } else {
+                php_engine::metrics::snapshot().to_prometheus().into_bytes()
+            },
+        )
+    };
+    Special {
+        headers: header_block(expose, ctype),
+        body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fpm::conf;
+    use crate::fpm::server::FpmRequest;
+
+    fn make_req(path: &[u8], query: &[u8], method: &[u8]) -> FpmRequest {
+        FpmRequest {
+            params: vec![
+                (b"SCRIPT_NAME".to_vec(), path.to_vec()),
+                (b"QUERY_STRING".to_vec(), query.to_vec()),
+                (b"REQUEST_METHOD".to_vec(), method.to_vec()),
+            ],
+            body: Vec::new(),
+            keep: false,
+            id: 1,
+        }
+    }
+
+    #[test]
+    fn pm_metrics_path_config_validation_routing_and_formats() {
+        let dir = std::env::temp_dir().join(format!("phprs_fpm_metrics_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_conf = dir.join("valid.conf");
+        std::fs::write(
+            &valid_conf,
+            "[global]\n[www]\nlisten = 127.0.0.1:9000\npm = static\npm.max_children = 1\npm.status_path = /status\npm.metrics_path = /metrics\n",
+        )
+        .unwrap();
+        let loaded = conf::load(valid_conf.to_str(), None, None, None);
+        assert!(
+            loaded.errors.is_empty(),
+            "unexpected {} config errors",
+            loaded.errors.len()
+        );
+        let cfg = &loaded.cfg.pools[0];
+        assert_eq!(cfg.pm_status_path.as_deref(), Some("/status"));
+        assert_eq!(cfg.pm_metrics_path.as_deref(), Some("/metrics"));
+
+        // Routing check via is_special
+        assert!(crate::fpm::server::is_special(
+            cfg,
+            &make_req(b"/metrics", b"", b"GET")
+        ));
+        assert!(crate::fpm::server::is_special(
+            cfg,
+            &make_req(b"/status", b"openmetrics", b"GET")
+        ));
+        assert!(!crate::fpm::server::is_special(
+            cfg,
+            &make_req(b"/index.php", b"", b"GET")
+        ));
+
+        // Invalid pm.metrics_path (missing leading '/') must fail validation
+        let invalid_conf = dir.join("invalid.conf");
+        std::fs::write(
+            &invalid_conf,
+            "[global]\n[www]\nlisten = 127.0.0.1:9000\npm = static\npm.max_children = 1\npm.metrics_path = metrics\n",
+        )
+        .unwrap();
+        let bad = conf::load(invalid_conf.to_str(), None, None, None);
+        assert!(!bad.errors.is_empty());
+
+        // Prometheus default
+        let sp = metrics_response(b"", false, false);
+        assert!(
+            String::from_utf8_lossy(&sp.headers)
+                .contains("Content-type: text/plain; version=0.0.4; charset=utf-8")
+        );
+        assert!(String::from_utf8_lossy(&sp.body).contains("phprs_runtime_vm_created_total "));
+
+        // OpenMetrics
+        let sp_om = metrics_response(b"openmetrics", false, false);
+        assert!(
+            String::from_utf8_lossy(&sp_om.headers)
+                .contains("application/openmetrics-text; version=1.0.0; charset=utf-8")
+        );
+        let body_om = String::from_utf8_lossy(&sp_om.body);
+        assert!(body_om.contains("phprs_runtime_vm_created_total "));
+        assert!(body_om.ends_with("# EOF"));
+
+        // JSON
+        let sp_json = metrics_response(b"json", false, false);
+        assert!(
+            String::from_utf8_lossy(&sp_json.headers).contains("Content-type: application/json")
+        );
+        let body_json = String::from_utf8_lossy(&sp_json.body);
+        assert!(body_json.contains("\"vm\":") && body_json.contains("\"gc\":"));
+
+        // HEAD returns empty body
+        let sp_head = metrics_response(b"json", true, false);
+        assert!(sp_head.body.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

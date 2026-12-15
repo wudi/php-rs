@@ -1304,7 +1304,7 @@ impl Vm<'_> {
     /// Collect at a safepoint when the root buffer reached the threshold.
     pub fn gc_safepoint(&mut self) {
         if take_pending() && !active() && enabled() {
-            let count = self.gc_collect_cycles();
+            let count = self.gc_collect_cycles_inner(true);
             // `gc_possible_root_when_full` -> `gc_adjust_threshold`: only an
             // automatic collection resizes the buffer and threshold
             adjust_threshold(count);
@@ -1314,18 +1314,24 @@ impl Vm<'_> {
 
     /// `zend_gc_collect_cycles`.
     pub fn gc_collect_cycles(&mut self) -> i64 {
+        self.gc_collect_cycles_inner(false)
+    }
+
+    fn gc_collect_cycles_inner(&mut self, automatic: bool) -> i64 {
         if active() {
             return 0;
         }
         set_flag(GC_FLAG_ACTIVE, true);
         let start = hrtime();
         let mut total = 0;
+        let mut roots_scanned = 0u64;
         // objects whose destructors ran stay (as zombies) in the buffer
         let mut carry: Vec<ZObj> = Vec::new();
         let mut rerun = false;
         loop {
-            let (count, next) = self.gc_run(std::mem::take(&mut carry));
+            let (count, scanned, next) = self.gc_run(std::mem::take(&mut carry));
             total += count;
+            roots_scanned = roots_scanned.saturating_add(scanned as u64);
             if let Some(next) = next {
                 if !rerun {
                     rerun = true;
@@ -1339,12 +1345,13 @@ impl Vm<'_> {
         set_flag(GC_FLAG_ACTIVE, false);
         let elapsed = hrtime().saturating_sub(start);
         STATS.with(|s| s.borrow_mut().collector_ns += elapsed);
+        crate::metrics::record_gc_run(automatic, total as u64, roots_scanned, elapsed);
         total as i64
     }
 
-    /// One collection pass. Returns the count and, if destructors ran, the
+    /// One collection pass. Returns the count, roots scanned, and, if destructors ran, the
     /// objects to keep as roots for the rerun.
-    fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, Option<Vec<ZObj>>) {
+    fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, usize, Option<Vec<ZObj>>) {
         let graph = Graph::default();
         // possible roots, in buffer order
         let mut roots: Vec<KernelRc<ZObject>> = Vec::new();
@@ -1379,7 +1386,7 @@ impl Vm<'_> {
         {
             let _metadata = crate::mem::pause();
             if root_count == 0 && live == 0 {
-                return (0, None);
+                return (0, 0, None);
             }
             graph.reserve(live);
             slots.reserve(buffered.len() + 1);
@@ -1434,7 +1441,7 @@ impl Vm<'_> {
         // occupy a contiguous prefix even when slots contain holes.
         debug_assert_eq!(root_count, graph.len());
         if root_count == 0 {
-            return (0, None);
+            return (0, root_count, None);
         }
         set_flag(GC_FLAG_COLLECTING, true);
         STATS.with(|s| s.borrow_mut().runs += 1);
@@ -1606,7 +1613,7 @@ impl Vm<'_> {
                         }
                         if self.bailout {
                             set_flag(GC_FLAG_ACTIVE, false);
-                            return (0, None);
+                            return (0, root_count, None);
                         }
                     }
                 }
@@ -1621,7 +1628,7 @@ impl Vm<'_> {
             STATS.with(|s| s.borrow_mut().dtor_ns += dtor_ns);
             if self.bailout {
                 set_flag(GC_FLAG_ACTIVE, false);
-                return (0, None);
+                return (0, root_count, None);
             }
             // PHP's GC_DELREF does not free: a count of 0 stays buffered for
             // the rerun. Rc cannot represent that, so a last handle is kept.
@@ -1717,7 +1724,7 @@ impl Vm<'_> {
             s.free_ns += free_ns;
             s.collected += count as i64;
         });
-        (count, zombies)
+        (count, root_count, zombies)
     }
 }
 

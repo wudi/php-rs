@@ -330,6 +330,7 @@ impl Vm<'_> {
         if self.bailout {
             return;
         }
+        crate::metrics::record_error(level);
         if self.ext.opcache.preload_linking && level == E::COMPILE_ERROR {
             if self.ext.opcache.preload_link_error.is_none() {
                 self.ext.opcache.preload_link_error =
@@ -635,6 +636,7 @@ impl Vm<'_> {
         if self.unwind_exit_pending() {
             return;
         }
+        crate::metrics::record_exception_thrown();
         if let Some(prev) = self.exception.take()
             && !ZObj::ptr_eq(&prev, &ex)
         {
@@ -1366,6 +1368,7 @@ impl Vm<'_> {
         };
         // `zend_error_va(E_ERROR | E_DONT_BAIL, "Uncaught %S\n  thrown")`
         // records this text for `error_get_last()`, without the "in file" tail
+        crate::metrics::record_exception_uncaught();
         let mut recorded = b"Uncaught ".to_vec();
         recorded.extend_from_slice(&str_val);
         recorded.extend_from_slice(b"\n  thrown");

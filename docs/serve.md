@@ -132,6 +132,7 @@ When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus
 - Reload telemetry: `phprs_reloads_total`, `phprs_reload_errors_total`, `phprs_reload_generation`
 - Lock-free latency histogram: `phprs_request_duration_seconds_{bucket,sum,count}` (`0.5ms` .. `1s` + `+Inf`)
 - Preload and shared store metrics include `phprs_preload_hydrations_total`, `phprs_preload_hydrate_duration_seconds_total` and `phprs_shared_store_{entries,bytes,max_bytes,hits_total,misses_total,sets_total,evictions_total}`.
+- Engine & OS runtime metrics (`phprs_runtime_*`): VM lifecycle, errors/exceptions/timeouts, heap peaks & OOMs, GC cycles & pause histogram, AST/bytecode caches, fibers, and OS CPU/RSS/FDs/threads. See [`docs/metrics.md`](metrics.md).
 
 ---
 
@@ -145,3 +146,4 @@ When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus
 - Cross-worker shared memory store (`phprs_shared_*`): [`docs/shared-store.md`](shared-store.md)
 - Structured-concurrency async HTTP client pool (`phprs_http_*`): [`docs/http-pool.md`](http-pool.md)
 - In-process asynchronous background PHP task queue (`phprs_task_*`): [`docs/task-queue.md`](task-queue.md)
+- Engine runtime metrics (`phprs_runtime_*`, `phprs_runtime_metrics()`): [`docs/metrics.md`](metrics.md)

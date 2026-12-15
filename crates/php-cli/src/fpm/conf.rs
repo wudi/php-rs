@@ -108,6 +108,7 @@ pub struct PoolConfig {
     pub pm_status_path: Option<String>,
     /// `pm.status_listen`: a second, status-only pool in the reference
     pub pm_status_listen: Option<String>,
+    pub pm_metrics_path: Option<String>,
     pub ping_path: Option<String>,
     pub ping_response: Option<String>,
     pub access_log: Option<String>,
@@ -158,6 +159,7 @@ impl PoolConfig {
             pm_max_requests: 0,
             pm_status_path: None,
             pm_status_listen: None,
+            pm_metrics_path: None,
             ping_path: None,
             ping_response: None,
             access_log: None,
@@ -517,6 +519,7 @@ impl Parser {
             "pm.max_requests" => self.cfg.pools[i].pm_max_requests = self.set_integer(name, v)?,
             "pm.status_path" => s!(pm_status_path),
             "pm.status_listen" => self.cfg.pools[i].pm_status_listen = self.set_string(name, v)?,
+            "pm.metrics_path" => s!(pm_metrics_path),
             "ping.path" => s!(ping_path),
             "ping.response" => s!(ping_response),
             "access.log" => s!(access_log),
@@ -1297,6 +1300,33 @@ fn post_process(
             }
             pool.pm_status_path = Some(st);
         }
+        if let Some(mp) = pool.pm_metrics_path.clone().filter(|s| !s.is_empty()) {
+            if !mp.starts_with('/') {
+                errors.push(err(format!(
+                    "[pool {}] the metrics path '{}' must start with a '/'",
+                    name, mp
+                )));
+                return errors;
+            }
+            if mp.len() < 2 {
+                errors.push(err(format!(
+                    "[pool {}] the metrics path '{}' is not long enough",
+                    name, mp
+                )));
+                return errors;
+            }
+            if !mp
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/-_~.".contains(&c))
+            {
+                errors.push(err(format!(
+                    "[pool {}] the metrics path '{}' must contain only the following characters '[alphanum]/_-.~'",
+                    name, mp
+                )));
+                return errors;
+            }
+            pool.pm_metrics_path = Some(mp);
+        }
         if let Some(ping) = pool.ping_path.clone().filter(|s| !s.is_empty()) {
             if !ping.starts_with('/') {
                 errors.push(err(format!(
@@ -1486,6 +1516,7 @@ fn post_process(
         s.pm = Some(Pm::Ondemand);
         s.pm_max_children = 2;
         s.pm_status_path = Some(c.pm_status_path.clone().unwrap_or_else(|| "/".to_string()));
+        s.pm_metrics_path = c.pm_metrics_path.clone();
         s.ping_path = c.ping_path.clone();
         s.ping_response = c.ping_response.clone();
         s.user = c.user.clone();
@@ -1587,6 +1618,9 @@ pub fn dump(cfg: &Config, log_level: i32, ini: &mut dyn FnMut(&str, &str) -> Str
         let _ = writeln!(o, "\tpm.max_requests = {}", c.pm_max_requests);
         let _ = writeln!(o, "\tpm.status_path = {}", und(&c.pm_status_path));
         let _ = writeln!(o, "\tpm.status_listen = {}", und(&c.pm_status_listen));
+        if let Some(mp) = &c.pm_metrics_path {
+            let _ = writeln!(o, "\tpm.metrics_path = {}", mp);
+        }
         let _ = writeln!(o, "\tping.path = {}", und(&c.ping_path));
         let _ = writeln!(o, "\tping.response = {}", und(&c.ping_response));
         let _ = writeln!(o, "\taccess.log = {}", und(&c.access_log));

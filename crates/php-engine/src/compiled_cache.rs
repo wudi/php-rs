@@ -581,6 +581,34 @@ static CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
 static WORKER_GEN: AtomicU64 = AtomicU64::new(0);
 static CACHE: LazyLock<RwLock<Cache>> = LazyLock::new(|| RwLock::new(Cache::default()));
 
+static STAT_HITS: AtomicU64 = AtomicU64::new(0);
+static STAT_MISSES: AtomicU64 = AtomicU64::new(0);
+static STAT_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static STAT_BYPASSES: AtomicU64 = AtomicU64::new(0);
+static STAT_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+static STAT_CLEARS: AtomicU64 = AtomicU64::new(0);
+static STAT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn stats() -> crate::metrics::CacheMetrics {
+    let _arena = crate::mem::pause();
+    let (op_entries, op_bytes, op_hits) = crate::builtins::opcache::metrics_stats();
+    let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
+    crate::metrics::CacheMetrics {
+        entries: (cache.entries.len() as u64).saturating_add(op_entries),
+        bytes: (cache.bytes as u64).saturating_add(op_bytes),
+        max_bytes: MAX_BYTES as u64,
+        max_entries: MAX_ENTRIES as u64,
+        hits_total: STAT_HITS.load(Ordering::Relaxed).saturating_add(op_hits),
+        misses_total: STAT_MISSES.load(Ordering::Relaxed),
+        evictions_total: STAT_EVICTIONS.load(Ordering::Relaxed),
+        bypasses_total: STAT_BYPASSES.load(Ordering::Relaxed),
+        clears_total: STAT_CLEARS.load(Ordering::Relaxed),
+        invalidations_total: STAT_INVALIDATIONS.load(Ordering::Relaxed),
+        errors_total: 0,
+        duration_seconds_total: STAT_COMPILE_NS.load(Ordering::Relaxed) as f64 / 1_000_000_000.0,
+    }
+}
+
 pub(crate) fn worker_epoch() -> u64 {
     WORKER_GEN.load(Ordering::Acquire)
 }
@@ -592,6 +620,7 @@ pub(crate) fn clear() {
     let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
     cache.entries.clear();
     cache.bytes = 0;
+    STAT_CLEARS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Drop a single script's memoized compiled template without flushing unrelated
@@ -602,6 +631,7 @@ pub(crate) fn invalidate_path(filename: &[u8]) {
         let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = cache.entries.remove(filename) {
             cache.bytes = cache.bytes.saturating_sub(old.bytes);
+            STAT_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
         }
     }
     WORKER_CACHE.with(|cell| {
@@ -627,6 +657,7 @@ fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {
 fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
     let bytes = bytes.saturating_add(filename.len() + std::mem::size_of::<Cached>());
     if bytes > MAX_BYTES {
+        STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let _arena = crate::mem::pause();
@@ -642,6 +673,7 @@ fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
             .map(|(k, _)| k.clone())
             .unwrap();
         cache.bytes -= cache.entries.remove(&key).unwrap().bytes;
+        STAT_EVICTIONS.fetch_add(1, Ordering::Relaxed);
     }
     let used = CACHE_CLOCK
         .fetch_add(1, Ordering::Relaxed)
@@ -865,6 +897,7 @@ pub(crate) fn lookup_worker_fast(
     for name in &globals {
         env.auto_global(name);
     }
+    STAT_HITS.fetch_add(1, Ordering::Relaxed);
     Some((file, exec_mode))
 }
 
@@ -1243,6 +1276,7 @@ pub(crate) fn lookup_cached(
     for name in &entry.globals {
         env.auto_global(name);
     }
+    STAT_HITS.fetch_add(1, Ordering::Relaxed);
     Some(entry.template.instantiate(&bindings))
 }
 
@@ -1307,6 +1341,8 @@ pub(crate) fn compile_for_index(
     crate::compile::CompileWarnings,
     Option<Arc<CompiledEntry>>,
 )> {
+    STAT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let recorder = Recorder {
         strings: RefCell::new(Vec::new()),
         env,
@@ -1317,6 +1353,8 @@ pub(crate) fn compile_for_index(
     let rtd = crate::compile::rtd_key();
     let (file, warnings) =
         crate::compile::compile(&recorder, prog, filename, src, false, short_tags)?;
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    STAT_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
     let cached =
         if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
             let exec_mode = classify_exec_mode(&file.main);
@@ -1340,6 +1378,8 @@ pub(crate) fn compile(
     if let Some(file) = lookup_cached(env, filename, src, short_tags) {
         return Ok((file, Vec::new()));
     }
+    STAT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let recorder = Recorder {
         strings: RefCell::new(Vec::new()),
         env,
@@ -1349,17 +1389,22 @@ pub(crate) fn compile(
     };
     let rtd = crate::compile::rtd_key();
     let result = crate::compile::compile(&recorder, prog, filename, src, false, short_tags);
-    if let Ok((file, warnings)) = &result
-        && warnings.is_empty()
-        && recorder.supported.get()
-        && rtd == crate::compile::rtd_key()
-        && let Some(entry) = freeze_entry(&recorder, file, src, short_tags)
-    {
-        let bytes = {
-            let _arena = crate::mem::pause();
-            retained_bytes(&entry)
-        };
-        store(filename, Arc::new(entry), bytes);
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    STAT_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    if let Ok((file, warnings)) = &result {
+        if warnings.is_empty()
+            && recorder.supported.get()
+            && rtd == crate::compile::rtd_key()
+            && let Some(entry) = freeze_entry(&recorder, file, src, short_tags)
+        {
+            let bytes = {
+                let _arena = crate::mem::pause();
+                retained_bytes(&entry)
+            };
+            store(filename, Arc::new(entry), bytes);
+        } else {
+            STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
+        }
     }
     result
 }

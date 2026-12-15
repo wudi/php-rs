@@ -378,6 +378,7 @@ impl crate::vm::Vm<'_> {
         // exception before the Fatal so error_at does not first emit
         // "Warning: Uncaught …" (gh22585 SoapClient bailout).
         self.exception = None;
+        crate::metrics::record_oom();
         let msg = format!(
             "Allowed memory size of {} bytes exhausted (tried to allocate {tried} bytes)",
             limit()
@@ -423,6 +424,7 @@ impl crate::vm::Vm<'_> {
         // unwind exit; php_error_cb then discards unlocked output buffers
         self.exception = None;
         self.ob_discard_unlocked();
+        crate::metrics::record_oom();
         let msg = format!(
             "Allowed memory size of {} bytes exhausted (tried to allocate {} bytes)",
             oom.limit, oom.tried

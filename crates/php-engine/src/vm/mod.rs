@@ -906,6 +906,7 @@ impl crate::compile::CompileEnv for Env<'_> {
             || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
             || self.vm.has_host_builtin(lcname)
             || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
+            || crate::metrics::php_api::is_metrics_fn(lcname)
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
         // Dedicated opcodes implement bundled PHP semantics, not arbitrary
@@ -929,6 +930,7 @@ impl crate::compile::CompileEnv for Env<'_> {
                     || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
                     || self.vm.has_host_builtin(lcname)
                     || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
+                    || crate::metrics::php_api::is_metrics_fn(lcname)
             }
         }
     }
@@ -1039,6 +1041,7 @@ impl Drop for Vm<'_> {
         }
         let _invalidate = Invalidate(state.request_identity);
         let _persistent = crate::mem::pause();
+        crate::metrics::record_vm_finish(crate::mem::peak_usage());
         self.abandoning = true;
         self.bailout = true;
         self.exiting = true;
@@ -1105,6 +1108,7 @@ impl Vm<'_> {
         // applies `-d` values after building the Vm, so `zend.enable_gc=0`
         // still overrides the reset's default.
         crate::vm::gc::reset();
+        crate::metrics::record_vm_start();
         static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let request_identity = NEXT_REQUEST
             .try_update(
@@ -1418,6 +1422,11 @@ impl Vm<'_> {
         if self.pdo_pool_enabled
             && let Some(f) = crate::pdo_pool::make_pdo_pool_func(key)
         {
+            let _persistent = crate::mem::pause();
+            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
+            return Some(f);
+        }
+        if let Some(f) = crate::metrics::php_api::make_metrics_func(key) {
             let _persistent = crate::mem::pause();
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
             return Some(f);
