@@ -1141,6 +1141,47 @@ impl Vm<'_> {
             } {
             opcache_entry = Some(fc_entry);
             Ok((cf, Vec::new()))
+        } else if opcache_active && self.cache_source && !is_eval {
+            let env = super::Env { vm: self };
+            let allocations = crate::mem::infallible();
+            let cached = crate::compiled_cache::lookup_cached(&env, filename, lex_src, short_tags);
+            drop(allocations);
+            if let Some(cf) = cached {
+                Ok((cf, Vec::new()))
+            } else {
+                let parse = crate::mem::pause();
+                let parsed = crate::source_cache::parse(lex_src, short_tags);
+                let prog = match parsed {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err(CompileFail::Parse(
+                            crate::builtins::parse_error::zend_message(&e, lex_src),
+                            e.line,
+                        ));
+                    }
+                };
+                drop(parse);
+                let need_opcache_entry = self
+                    .ini
+                    .get(b"opcache.file_cache".as_slice())
+                    .is_some_and(|v| !v.is_empty())
+                    || !self.ini_on(b"opcache.validate_timestamps");
+                let env = super::Env { vm: self };
+                let allocations = crate::mem::infallible();
+                let res = crate::compiled_cache::compile_for_opcache(
+                    &env,
+                    &prog,
+                    filename,
+                    lex_src,
+                    short_tags,
+                    need_opcache_entry,
+                );
+                drop(allocations);
+                res.map(|(cf, w, entry)| {
+                    opcache_entry = entry;
+                    (cf, w)
+                })
+            }
         } else if opcache_active {
             let parse = crate::mem::pause();
             let parsed = php_parser::parse_with(lex_src, short_tags);

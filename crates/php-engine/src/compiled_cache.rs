@@ -624,14 +624,19 @@ pub(crate) fn flush_local_hits() {
 pub(crate) fn stats() -> crate::metrics::CacheMetrics {
     flush_local_hits();
     let _arena = crate::mem::pause();
-    let (op_entries, op_bytes, op_hits) = crate::builtins::opcache::metrics_stats();
     let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let (entries, bytes) = if !cache.entries.is_empty() {
+        (cache.entries.len() as u64, cache.bytes as u64)
+    } else {
+        let (op_entries, op_bytes, _) = crate::builtins::opcache::metrics_stats();
+        (op_entries, op_bytes)
+    };
     crate::metrics::CacheMetrics {
-        entries: (cache.entries.len() as u64).saturating_add(op_entries),
-        bytes: (cache.bytes as u64).saturating_add(op_bytes),
+        entries,
+        bytes,
         max_bytes: MAX_BYTES as u64,
         max_entries: MAX_ENTRIES as u64,
-        hits_total: STAT_HITS.load(Ordering::Relaxed).saturating_add(op_hits),
+        hits_total: STAT_HITS.load(Ordering::Relaxed),
         misses_total: STAT_MISSES.load(Ordering::Relaxed),
         evictions_total: STAT_EVICTIONS.load(Ordering::Relaxed),
         bypasses_total: STAT_BYPASSES.load(Ordering::Relaxed),
@@ -1275,6 +1280,17 @@ pub(crate) fn reset_worker_request() {
                     }
                 }
             }
+            // If cold includes produced parent/child chains whose decls became
+            // unreferenced only after children were dropped above, bound
+            // retained linked_classes so uncached compiles cannot leak.
+            if cache.linked_classes.len() > MAX_ENTRIES * 2 {
+                cache
+                    .linked_classes
+                    .retain(|_, entry| !entry.decl.is_sole_owner());
+                if cache.linked_classes.len() > MAX_ENTRIES * 4 {
+                    cache.linked_classes.clear();
+                }
+            }
         }
         if cache.dirty_keys.is_empty() {
             return;
@@ -1400,6 +1416,55 @@ pub(crate) fn compile_for_index(
             None
         };
     Ok((file, warnings, cached))
+}
+
+pub(crate) fn compile_for_opcache(
+    env: &dyn CompileEnv,
+    prog: &php_ast::Program,
+    filename: &[u8],
+    src: &[u8],
+    short_tags: bool,
+    need_opcache_entry: bool,
+) -> CResult<(
+    CompiledFile,
+    crate::compile::CompileWarnings,
+    Option<Arc<CompiledEntry>>,
+)> {
+    STAT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let recorder = Recorder {
+        strings: RefCell::new(Vec::new()),
+        env,
+        reads: RefCell::new(Vec::new()),
+        globals: RefCell::new(Vec::new()),
+        supported: Cell::new(true),
+    };
+    let rtd = crate::compile::rtd_key();
+    let (file, warnings) =
+        crate::compile::compile(&recorder, prog, filename, src, false, short_tags)?;
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    STAT_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    let mut opcache_entry = None;
+    if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
+        if let Some(entry) = freeze_entry(&recorder, &file, src, short_tags) {
+            let bytes = {
+                let _arena = crate::mem::pause();
+                retained_bytes(&entry)
+            };
+            store(filename, Arc::new(entry), bytes);
+        } else {
+            STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
+        }
+        if need_opcache_entry {
+            let exec_mode = classify_exec_mode(&file.main);
+            if let Some(entry) = freeze_entry(&recorder, &file, &[], short_tags) {
+                opcache_entry = Some(Arc::new(CompiledEntry { entry, exec_mode }));
+            }
+        }
+    } else {
+        STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok((file, warnings, opcache_entry))
 }
 
 pub(crate) fn compile(
