@@ -3,7 +3,7 @@
 A PHP 8.5 interpreter written in Rust.
 
 php-rs is a work in progress. It targets behavior compatible with PHP
-8.5.14-dev at php-src commit `50207d1f5ad`.
+8.5.15-dev at php-src commit `3a62728f53b`.
 
 ## Get started
 
