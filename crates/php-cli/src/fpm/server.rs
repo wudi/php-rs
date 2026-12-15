@@ -1002,6 +1002,17 @@ fn handle(
     stop: &Arc<AtomicBool>,
 ) {
     let conn = conn_slot.as_mut().unwrap();
+    // Zero-VM fast path for `pm.metrics_path`: answer directly before allocating
+    // a PHP `Vm` so scraping `/metrics` does not perturb VM or memory metrics.
+    if let Some(special) = super::specials::handle_metrics(&pool.cfg(), &req) {
+        let mut resp = Response::new(conn, req.id);
+        resp.header_block = special.headers;
+        resp.send_headers();
+        resp.write(&special.body);
+        resp.end();
+        end_request(conn, &req, 0);
+        return;
+    }
     // Heap counters are thread-local (mem.rs), so this resets only this
     // worker's request. Must run before build_vm applies the ini, since
     // lowering memory_limit compares it against the live figure.
@@ -1872,6 +1883,10 @@ pub fn is_special(cfg: &PoolConfig, req: &FpmRequest) -> bool {
     cfg.pm_status_path
         .as_ref()
         .is_some_and(|s| path == s.as_bytes())
+        || cfg
+            .pm_metrics_path
+            .as_ref()
+            .is_some_and(|s| path == s.as_bytes())
         || cfg.ping_path.as_ref().is_some_and(|s| path == s.as_bytes())
 }
 

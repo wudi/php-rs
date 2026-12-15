@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use php_ast::Program;
 use php_parser::ParseError;
@@ -25,6 +26,13 @@ struct SourceCache {
     clock: u64,
     max_bytes: usize,
     max_entries: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    bypasses: u64,
+    parse_errors: u64,
+    clears: u64,
+    parse_ns: u64,
 }
 
 fn retained_bytes(program: &Program) -> usize {
@@ -42,6 +50,13 @@ impl SourceCache {
             clock: 0,
             max_bytes,
             max_entries,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            bypasses: 0,
+            parse_errors: 0,
+            clears: 0,
+            parse_ns: 0,
         }
     }
 
@@ -50,9 +65,21 @@ impl SourceCache {
         let mode = usize::from(short_tags);
         if let Some(entry) = self.modes[mode].get_mut(src) {
             entry.used = self.clock;
+            self.hits = self.hits.saturating_add(1);
             return Ok(entry.program.clone());
         }
-        let program = Arc::new(php_parser::parse_with(src, short_tags)?);
+        self.misses = self.misses.saturating_add(1);
+        let started = Instant::now();
+        let parsed = php_parser::parse_with(src, short_tags);
+        let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.parse_ns = self.parse_ns.saturating_add(elapsed_ns);
+        let program = match parsed {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                self.parse_errors = self.parse_errors.saturating_add(1);
+                return Err(e);
+            }
+        };
         let bytes = retained_bytes(&program)
             .saturating_add(src.len())
             .saturating_add(std::mem::size_of::<Entry>() + std::mem::size_of::<Vec<u8>>());
@@ -60,6 +87,7 @@ impl SourceCache {
         // scripts execute normally without evicting the working set; the
         // entry cap separately bounds hash-table bookkeeping.
         if bytes > self.max_bytes || self.max_entries == 0 {
+            self.bypasses = self.bypasses.saturating_add(1);
             return Ok(program);
         }
         while self.bytes > self.max_bytes - bytes
@@ -74,6 +102,7 @@ impl SourceCache {
                 .map(|(m, s, _)| (m, s.clone()))
                 .unwrap();
             self.bytes -= self.modes[mode].remove(&source).unwrap().bytes;
+            self.evictions = self.evictions.saturating_add(1);
         }
         self.bytes += bytes;
         self.modes[mode].insert(
@@ -103,6 +132,15 @@ pub(crate) fn parse(src: &[u8], short_tags: bool) -> Result<Arc<Program>, ParseE
         .parse(src, short_tags)
 }
 
+pub(crate) fn evict(src: &[u8], short_tags: bool) {
+    let _arena = crate::mem::pause();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = usize::from(short_tags);
+    if let Some(removed) = cache.modes[mode].remove(src) {
+        cache.bytes = cache.bytes.saturating_sub(removed.bytes);
+    }
+}
+
 /// Drop all cached syntax trees (used on hot reload so newly deployed scripts
 /// start from a clean slate).
 pub(crate) fn clear() {
@@ -111,6 +149,27 @@ pub(crate) fn clear() {
     cache.modes[0].clear();
     cache.modes[1].clear();
     cache.bytes = 0;
+    cache.clears = cache.clears.saturating_add(1);
+}
+
+pub(crate) fn stats() -> crate::metrics::CacheMetrics {
+    let _arena = crate::mem::pause();
+    let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = cache.modes.iter().map(HashMap::len).sum::<usize>() as u64;
+    crate::metrics::CacheMetrics {
+        entries,
+        bytes: cache.bytes as u64,
+        max_bytes: cache.max_bytes as u64,
+        max_entries: cache.max_entries as u64,
+        hits_total: cache.hits,
+        misses_total: cache.misses,
+        evictions_total: cache.evictions,
+        bypasses_total: cache.bypasses,
+        clears_total: cache.clears,
+        invalidations_total: 0,
+        errors_total: cache.parse_errors,
+        duration_seconds_total: cache.parse_ns as f64 / 1_000_000_000.0,
+    }
 }
 
 #[cfg(test)]

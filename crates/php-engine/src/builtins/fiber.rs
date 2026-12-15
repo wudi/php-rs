@@ -226,12 +226,16 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     };
     // park the resumer's frames, bring in the fiber's
     let caller = vm.frames.split_off(1);
+    let was_suspended = with_fiber(o, |f| f.status == Status::Suspended).unwrap_or(false);
     let saved = with_fiber(o, |f| {
         f.caller_frames.replace_payload(caller);
         f.status = Status::Running;
         f.saved_frames.take_payload()
     })
     .unwrap_or_default();
+    if was_suspended {
+        crate::metrics::record_fiber_resume();
+    }
     vm.frames.extend_owned(saved);
     if let Some(f) = vm.frames.get_mut(1)
         && f.flags & fflags::FIBER_ENTRY != 0
@@ -293,11 +297,13 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
                 f.status = Status::Suspended;
                 f.co = Some(co);
             });
+            crate::metrics::record_fiber_suspend();
             t
         }
         finished => {
             drop(mine);
             with_fiber(o, |f| f.status = Status::Dead);
+            crate::metrics::record_fiber_finish();
             drop(co);
             match finished {
                 Ok((_, transfer)) => transfer,
@@ -470,6 +476,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
     // holder its suspended frames can reach (zend_fiber_object_gc). From here
     // on it can reference itself (`$f = Fiber::getCurrent()`).
     crate::vm::gc::possible_root(o.rc());
+    crate::metrics::record_fiber_start();
     switch_into(
         vm,
         o,

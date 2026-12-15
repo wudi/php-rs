@@ -512,6 +512,7 @@ impl crate::vm::Vm<'_> {
 
     fn timeout_error(&mut self, file: crate::zval::ZStr, line: u32) {
         self.timer.answered();
+        crate::metrics::record_timeout();
         let secs = self.timer.soft_seconds();
         let msg = format!(
             "Maximum execution time of {secs} second{} exceeded",

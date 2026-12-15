@@ -581,6 +581,72 @@ static CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
 static WORKER_GEN: AtomicU64 = AtomicU64::new(0);
 static CACHE: LazyLock<RwLock<Cache>> = LazyLock::new(|| RwLock::new(Cache::default()));
 
+static STAT_HITS: AtomicU64 = AtomicU64::new(0);
+static STAT_MISSES: AtomicU64 = AtomicU64::new(0);
+static STAT_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static STAT_BYPASSES: AtomicU64 = AtomicU64::new(0);
+static STAT_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+static STAT_CLEARS: AtomicU64 = AtomicU64::new(0);
+static STAT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Thread-local hit accumulator to avoid cross-core cache-line bouncing on
+/// `include`/`require` fast paths; flushed once per request teardown or on
+/// `stats()` / thread exit.
+struct LocalHits(Cell<u64>);
+
+impl Drop for LocalHits {
+    fn drop(&mut self) {
+        let n = self.0.replace(0);
+        if n > 0 {
+            STAT_HITS.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_HITS: LocalHits = const { LocalHits(Cell::new(0)) };
+}
+
+#[inline(always)]
+fn record_hit() {
+    let _ = LOCAL_HITS.try_with(|h| h.0.set(h.0.get().wrapping_add(1)));
+}
+
+pub(crate) fn flush_local_hits() {
+    let _ = LOCAL_HITS.try_with(|h| {
+        let n = h.0.replace(0);
+        if n > 0 {
+            STAT_HITS.fetch_add(n, Ordering::Relaxed);
+        }
+    });
+}
+
+pub(crate) fn stats() -> crate::metrics::CacheMetrics {
+    flush_local_hits();
+    let _arena = crate::mem::pause();
+    let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
+    let (entries, bytes) = if !cache.entries.is_empty() {
+        (cache.entries.len() as u64, cache.bytes as u64)
+    } else {
+        let (op_entries, op_bytes, _) = crate::builtins::opcache::metrics_stats();
+        (op_entries, op_bytes)
+    };
+    crate::metrics::CacheMetrics {
+        entries,
+        bytes,
+        max_bytes: MAX_BYTES as u64,
+        max_entries: MAX_ENTRIES as u64,
+        hits_total: STAT_HITS.load(Ordering::Relaxed),
+        misses_total: STAT_MISSES.load(Ordering::Relaxed),
+        evictions_total: STAT_EVICTIONS.load(Ordering::Relaxed),
+        bypasses_total: STAT_BYPASSES.load(Ordering::Relaxed),
+        clears_total: STAT_CLEARS.load(Ordering::Relaxed),
+        invalidations_total: STAT_INVALIDATIONS.load(Ordering::Relaxed),
+        errors_total: 0,
+        duration_seconds_total: STAT_COMPILE_NS.load(Ordering::Relaxed) as f64 / 1_000_000_000.0,
+    }
+}
+
 pub(crate) fn worker_epoch() -> u64 {
     WORKER_GEN.load(Ordering::Acquire)
 }
@@ -592,6 +658,7 @@ pub(crate) fn clear() {
     let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
     cache.entries.clear();
     cache.bytes = 0;
+    STAT_CLEARS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Drop a single script's memoized compiled template without flushing unrelated
@@ -602,6 +669,7 @@ pub(crate) fn invalidate_path(filename: &[u8]) {
         let mut cache = CACHE.write().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = cache.entries.remove(filename) {
             cache.bytes = cache.bytes.saturating_sub(old.bytes);
+            STAT_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
         }
     }
     WORKER_CACHE.with(|cell| {
@@ -627,6 +695,7 @@ fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {
 fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
     let bytes = bytes.saturating_add(filename.len() + std::mem::size_of::<Cached>());
     if bytes > MAX_BYTES {
+        STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let _arena = crate::mem::pause();
@@ -642,10 +711,12 @@ fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
             .map(|(k, _)| k.clone())
             .unwrap();
         cache.bytes -= cache.entries.remove(&key).unwrap().bytes;
+        STAT_EVICTIONS.fetch_add(1, Ordering::Relaxed);
     }
     let used = CACHE_CLOCK
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
+    crate::source_cache::evict(&entry.source, entry.short_tags);
     cache.bytes += bytes;
     cache.entries.insert(
         filename.to_vec(),
@@ -865,6 +936,7 @@ pub(crate) fn lookup_worker_fast(
     for name in &globals {
         env.auto_global(name);
     }
+    record_hit();
     Some((file, exec_mode))
 }
 
@@ -1149,6 +1221,7 @@ pub(crate) fn store_builtin_class(lc: &[u8], ce: &std::rc::Rc<crate::class::Clas
 /// variables on any worker-cached files/classes touched during the finished
 /// request. Called at request teardown before `object::reset_store()`.
 pub(crate) fn reset_worker_request() {
+    flush_local_hits();
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if !cache.dirty_builtins.is_empty() {
@@ -1208,6 +1281,17 @@ pub(crate) fn reset_worker_request() {
                     }
                 }
             }
+            // If cold includes produced parent/child chains whose decls became
+            // unreferenced only after children were dropped above, bound
+            // retained linked_classes so uncached compiles cannot leak.
+            if cache.linked_classes.len() > MAX_ENTRIES * 2 {
+                cache
+                    .linked_classes
+                    .retain(|_, entry| !entry.decl.is_sole_owner());
+                if cache.linked_classes.len() > MAX_ENTRIES * 4 {
+                    cache.linked_classes.clear();
+                }
+            }
         }
         if cache.dirty_keys.is_empty() {
             return;
@@ -1243,6 +1327,7 @@ pub(crate) fn lookup_cached(
     for name in &entry.globals {
         env.auto_global(name);
     }
+    record_hit();
     Some(entry.template.instantiate(&bindings))
 }
 
@@ -1307,6 +1392,8 @@ pub(crate) fn compile_for_index(
     crate::compile::CompileWarnings,
     Option<Arc<CompiledEntry>>,
 )> {
+    STAT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let recorder = Recorder {
         strings: RefCell::new(Vec::new()),
         env,
@@ -1317,6 +1404,8 @@ pub(crate) fn compile_for_index(
     let rtd = crate::compile::rtd_key();
     let (file, warnings) =
         crate::compile::compile(&recorder, prog, filename, src, false, short_tags)?;
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    STAT_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
     let cached =
         if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
             let exec_mode = classify_exec_mode(&file.main);
@@ -1330,6 +1419,55 @@ pub(crate) fn compile_for_index(
     Ok((file, warnings, cached))
 }
 
+pub(crate) fn compile_for_opcache(
+    env: &dyn CompileEnv,
+    prog: &php_ast::Program,
+    filename: &[u8],
+    src: &[u8],
+    short_tags: bool,
+    need_opcache_entry: bool,
+) -> CResult<(
+    CompiledFile,
+    crate::compile::CompileWarnings,
+    Option<Arc<CompiledEntry>>,
+)> {
+    STAT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let recorder = Recorder {
+        strings: RefCell::new(Vec::new()),
+        env,
+        reads: RefCell::new(Vec::new()),
+        globals: RefCell::new(Vec::new()),
+        supported: Cell::new(true),
+    };
+    let rtd = crate::compile::rtd_key();
+    let (file, warnings) =
+        crate::compile::compile(&recorder, prog, filename, src, false, short_tags)?;
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    STAT_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    let mut opcache_entry = None;
+    if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
+        if let Some(entry) = freeze_entry(&recorder, &file, src, short_tags) {
+            let bytes = {
+                let _arena = crate::mem::pause();
+                retained_bytes(&entry)
+            };
+            store(filename, Arc::new(entry), bytes);
+        } else {
+            STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
+        }
+        if need_opcache_entry {
+            let exec_mode = classify_exec_mode(&file.main);
+            if let Some(entry) = freeze_entry(&recorder, &file, &[], short_tags) {
+                opcache_entry = Some(Arc::new(CompiledEntry { entry, exec_mode }));
+            }
+        }
+    } else {
+        STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok((file, warnings, opcache_entry))
+}
+
 pub(crate) fn compile(
     env: &dyn CompileEnv,
     prog: &php_ast::Program,
@@ -1340,6 +1478,8 @@ pub(crate) fn compile(
     if let Some(file) = lookup_cached(env, filename, src, short_tags) {
         return Ok((file, Vec::new()));
     }
+    STAT_MISSES.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
     let recorder = Recorder {
         strings: RefCell::new(Vec::new()),
         env,
@@ -1349,17 +1489,22 @@ pub(crate) fn compile(
     };
     let rtd = crate::compile::rtd_key();
     let result = crate::compile::compile(&recorder, prog, filename, src, false, short_tags);
-    if let Ok((file, warnings)) = &result
-        && warnings.is_empty()
-        && recorder.supported.get()
-        && rtd == crate::compile::rtd_key()
-        && let Some(entry) = freeze_entry(&recorder, file, src, short_tags)
-    {
-        let bytes = {
-            let _arena = crate::mem::pause();
-            retained_bytes(&entry)
-        };
-        store(filename, Arc::new(entry), bytes);
+    let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    STAT_COMPILE_NS.fetch_add(elapsed_ns, Ordering::Relaxed);
+    if let Ok((file, warnings)) = &result {
+        if warnings.is_empty()
+            && recorder.supported.get()
+            && rtd == crate::compile::rtd_key()
+            && let Some(entry) = freeze_entry(&recorder, file, src, short_tags)
+        {
+            let bytes = {
+                let _arena = crate::mem::pause();
+                retained_bytes(&entry)
+            };
+            store(filename, Arc::new(entry), bytes);
+        } else {
+            STAT_BYPASSES.fetch_add(1, Ordering::Relaxed);
+        }
     }
     result
 }

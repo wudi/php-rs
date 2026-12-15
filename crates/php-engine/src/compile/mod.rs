@@ -921,7 +921,7 @@ impl<'e> Compiler<'e> {
             .collect();
         let mut oa = OpArray {
             auto_globals,
-            fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            fn_cache: std::cell::RefCell::new(Vec::new()),
             fn_cache_dirty: std::cell::Cell::new(false),
             dynamic_call_fallback: Default::default(),
             instanceof_cache: std::cell::RefCell::new(Vec::new()),
@@ -938,7 +938,7 @@ impl<'e> Compiler<'e> {
             property_cache: Default::default(),
             new_live,
             tmp_def: Default::default(),
-            ops: f.ops,
+            ops: crate::opcode::OpSlice::Owned(f.ops),
             literals: f.literals,
             vars: f.vars,
             num_slots,

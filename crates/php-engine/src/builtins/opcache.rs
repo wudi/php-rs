@@ -1096,6 +1096,20 @@ fn delete_file_cache(vm: &Vm, canonical_path: &[u8]) {
 /// If `requested_path` differs (e.g. a symlink), it is recorded as an alias
 /// pointing to `canonical_path` (so `opcache_get_status()['scripts']` only
 /// lists direct entries, matching GH-24319).
+pub(crate) fn metrics_stats() -> (u64, u64, u64) {
+    let _arena = crate::mem::pause();
+    let store = local_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = 0u64;
+    let mut bytes = 0u64;
+    for meta in store.scripts.values() {
+        if !meta.invalidated {
+            entries += 1;
+            bytes = bytes.saturating_add(meta.memory_consumption);
+        }
+    }
+    (entries, bytes, store.hits)
+}
+
 pub(crate) fn record_cached_script(
     vm: &mut Vm,
     requested_path: &[u8],

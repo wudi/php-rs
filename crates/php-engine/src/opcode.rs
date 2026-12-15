@@ -1081,9 +1081,88 @@ impl PropertyCache {
 }
 
 /// Compiled code for a function, method, closure or file.
+/// Instruction storage for an [`OpArray`]: request-owned for freshly compiled
+/// code, or `Arc`-shared across workers when instantiated from a frozen template.
+#[derive(Debug)]
+pub enum OpSlice {
+    Owned(OwnedVec<Op>),
+    Shared(std::sync::Arc<[Op]>),
+}
+
+impl Default for OpSlice {
+    fn default() -> Self {
+        Self::Owned(OwnedVec::new())
+    }
+}
+
+impl OpSlice {
+    pub fn push(&mut self, op: Op) {
+        match self {
+            Self::Owned(v) => v.push(op),
+            Self::Shared(arc) => {
+                let mut owned = OwnedVec::from_exact_iter(arc.iter().cloned());
+                owned.push(op);
+                *self = Self::Owned(owned);
+            }
+        }
+    }
+
+    pub fn make_mut(&mut self) -> &mut [Op] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(arc) => {
+                let owned = OwnedVec::from_exact_iter(arc.iter().cloned());
+                *self = Self::Owned(owned);
+                match self {
+                    Self::Owned(v) => v,
+                    Self::Shared(_) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for OpSlice {
+    type Target = [Op];
+
+    #[inline(always)]
+    fn deref(&self) -> &[Op] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared(arc) => arc,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a OpSlice {
+    type Item = &'a Op;
+    type IntoIter = std::slice::Iter<'a, Op>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        (**self).iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut OpSlice {
+    type Item = &'a mut Op;
+    type IntoIter = std::slice::IterMut<'a, Op>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.make_mut().iter_mut()
+    }
+}
+
+impl From<OwnedVec<Op>> for OpSlice {
+    fn from(v: OwnedVec<Op>) -> Self {
+        Self::Owned(v)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct OpArray {
-    pub ops: OwnedVec<Op>,
+    pub ops: OpSlice,
     pub literals: OwnedVec<Zval>,
     pub vars: Vec<ZStr>,
     pub num_slots: u32,
@@ -1106,8 +1185,8 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
-    /// `ZEND_INIT_FCALL` runtime cache, per op index
-    pub fn_cache: Vec<std::cell::RefCell<Option<FuncRef>>>,
+    /// `ZEND_INIT_FCALL` runtime cache, lazily allocated per op index on first write.
+    pub fn_cache: std::cell::RefCell<Vec<Option<FuncRef>>>,
     /// Second global target per dynamic site. Allocate only when a site
     /// resolves a different user function in the same request.
     pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<FuncRef>>>,
@@ -1602,18 +1681,15 @@ pub struct OpArrayRef(Rc<SharedOpArray>);
 impl OpArrayRef {
     pub fn new(mut payload: OpArray) -> Self {
         // Serialized templates use the same preparation path as newly compiled code.
-        payload.method_cache = ClassMemberCache::for_methods(&mut payload.ops, &payload.literals);
-        payload.static_method_cache =
-            ClassMemberCache::for_static_methods(&mut payload.ops, &payload.literals);
-        payload.class_constant_cache = ClassMemberCache::for_class_constants(
-            &mut payload.ops,
-            &payload.literals,
-            &payload.cexprs,
-        );
-        payload.property_cache = PropertyCache::for_ops(&mut payload.ops, &payload.literals);
-        mark_adjacent_branches(&mut payload.ops);
-        mark_adjacent_property_consumers(&mut payload.ops);
-        mark_adjacent_calls(&mut payload.ops);
+        let ops = payload.ops.make_mut();
+        payload.method_cache = ClassMemberCache::for_methods(ops, &payload.literals);
+        payload.static_method_cache = ClassMemberCache::for_static_methods(ops, &payload.literals);
+        payload.class_constant_cache =
+            ClassMemberCache::for_class_constants(ops, &payload.literals, &payload.cexprs);
+        payload.property_cache = PropertyCache::for_ops(ops, &payload.literals);
+        mark_adjacent_branches(ops);
+        mark_adjacent_property_consumers(ops);
+        mark_adjacent_calls(ops);
         Self::allocate(payload)
     }
 
@@ -1730,7 +1806,22 @@ impl OpArray {
     /// `RUN_TIME_CACHE`).
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<FuncRef> {
-        self.fn_cache[i].borrow().clone()
+        let cache = self.fn_cache.borrow();
+        cache.get(i).and_then(Clone::clone)
+    }
+
+    /// Store a resolved function in `fn_cache[ip]`, lazily sizing the cache.
+    /// Returns any previously cached function at `ip`.
+    #[inline]
+    pub fn set_cached_function(&self, ip: usize, func: FuncRef) -> Option<FuncRef> {
+        let mut cache = self.fn_cache.borrow_mut();
+        if cache.is_empty() {
+            let _persistent = crate::mem::pause();
+            cache.resize(self.ops.len(), None);
+        }
+        let prev = cache[ip].replace(func);
+        self.fn_cache_dirty.set(true);
+        prev
     }
 
     /// A successful global user-function lookup is stable for the request.
@@ -1738,8 +1829,8 @@ impl OpArray {
     /// and is cleared with the other per-op function resolutions.
     #[inline]
     pub(crate) fn cached_dynamic_function(&self, ip: usize, name: &ZStr) -> Option<FuncRef> {
-        let cache = self.fn_cache[ip].borrow();
-        let func = cache.as_ref()?;
+        let cache = self.fn_cache.borrow();
+        let func = cache.get(ip)?.as_ref()?;
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         if func.name.as_bytes() == name || func.name.eq_ignore_ascii_case(name) {
             return Some(func.clone());
@@ -1758,10 +1849,8 @@ impl OpArray {
         self.property_cache.clear_if_dirty();
         if self.fn_cache_dirty.replace(false) {
             self.dynamic_call_fallback.take();
-            for slot in &self.fn_cache {
-                let old = slot.borrow_mut().take();
-                drop(old);
-            }
+            let old = std::mem::take(&mut *self.fn_cache.borrow_mut());
+            drop(old);
         }
         {
             let mut ic = self.instanceof_cache.borrow_mut();

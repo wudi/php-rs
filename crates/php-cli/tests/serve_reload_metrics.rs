@@ -283,6 +283,10 @@ echo json_encode([
         let h = String::from_utf8(body).unwrap();
         if h.contains("\"reload_generation\":1") {
             assert!(h.contains("\"reloads\":1"), "health={h}");
+            assert!(
+                h.contains("\"runtime\":{"),
+                "missing runtime section in health={h}"
+            );
             break;
         }
         assert!(
@@ -358,6 +362,13 @@ echo json_encode([
         "phprs_preload_hydrations_total ",
         "phprs_shared_store_entries 2",
         "phprs_shared_store_hits_total ",
+        "phprs_runtime_vm_created_total ",
+        "phprs_runtime_vm_completed_total ",
+        "phprs_runtime_gc_pause_seconds_bucket{le=\"+Inf\"}",
+        "phprs_runtime_source_cache_hits_total ",
+        "phprs_runtime_compiled_cache_hits_total ",
+        "phprs_runtime_process_resident_memory_bytes ",
+        "phprs_runtime_process_cpu_user_seconds_total ",
     ] {
         assert!(
             prom.contains(expected),
@@ -420,4 +431,51 @@ fn sigterm_gracefully_drains_in_flight_request() {
     let status = child.wait().expect("wait drained exit");
     assert!(status.success(), "drained exit failed: {status}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_runtime_metrics_formats_to_stderr_without_polluting_stdout() {
+    let out_json = Command::new(php_rs_bin())
+        .args([
+            "--runtime-metrics=json",
+            "-r",
+            "gc_collect_cycles(); echo 'HELLO_STDOUT';",
+        ])
+        .output()
+        .expect("run php-rs --runtime-metrics=json");
+    assert!(out_json.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_json.stdout), "HELLO_STDOUT");
+    let stderr_json = String::from_utf8_lossy(&out_json.stderr);
+    assert!(
+        stderr_json.contains("\"vm\":")
+            && stderr_json.contains("\"gc\":")
+            && stderr_json.contains("\"process\":"),
+        "unexpected json stderr: {stderr_json}"
+    );
+
+    let out_prom = Command::new(php_rs_bin())
+        .args(["--runtime-metrics=prometheus", "-r", "echo 'PROM_OK';"])
+        .output()
+        .expect("run php-rs --runtime-metrics=prometheus");
+    assert!(out_prom.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_prom.stdout), "PROM_OK");
+    let stderr_prom = String::from_utf8_lossy(&out_prom.stderr);
+    assert!(
+        stderr_prom.contains("phprs_runtime_vm_completed_total ")
+            && stderr_prom.contains("phprs_runtime_gc_pause_seconds_count "),
+        "unexpected prom stderr: {stderr_prom}"
+    );
+
+    let out_text = Command::new(php_rs_bin())
+        .env("PHPRS_RUNTIME_METRICS", "1")
+        .args(["-r", "echo 'ENV_OK';"])
+        .output()
+        .expect("run php-rs with PHPRS_RUNTIME_METRICS=1");
+    assert!(out_text.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_text.stdout), "ENV_OK");
+    let stderr_text = String::from_utf8_lossy(&out_text.stderr);
+    assert!(
+        stderr_text.contains("[php-rs runtime metrics]"),
+        "unexpected text stderr: {stderr_text}"
+    );
 }

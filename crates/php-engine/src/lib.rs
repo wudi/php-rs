@@ -23,6 +23,7 @@ mod identity_set;
 mod include_stat;
 pub(crate) mod kernel;
 pub mod mem;
+pub mod metrics;
 #[cfg(not(target_os = "wasi"))]
 pub mod net;
 pub mod object;

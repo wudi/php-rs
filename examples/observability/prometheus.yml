@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: phprs_runtime
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:18089"]
+        labels:
+          service: wordpress
+          runtime: php-rs-fpm
+
+  - job_name: phprs_fpm_status
+    metrics_path: /status
+    params:
+      openmetrics: [""]
+    static_configs:
+      - targets: ["host.docker.internal:18089"]
+        labels:
+          service: wordpress
+          runtime: php-rs-fpm

@@ -197,6 +197,15 @@ pub struct Cli {
     #[arg(long = "preload-stats", action = ArgAction::SetTrue)]
     pub preload_stats: bool,
 
+    /// Print engine runtime metrics summary to stderr on exit (text, json, or prometheus)
+    #[arg(
+        long = "runtime-metrics",
+        value_name = "format",
+        num_args = 0..=1,
+        default_missing_value = "text"
+    )]
+    pub runtime_metrics: Option<String>,
+
     /// Package-level capability sandbox policy JSON
     #[arg(long = "policy", value_name = "file")]
     pub policy: Option<String>,

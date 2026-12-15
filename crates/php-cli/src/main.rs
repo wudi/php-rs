@@ -44,6 +44,59 @@ fn escape(text: &[u8]) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum RuntimeMetricsFormat {
+    Text,
+    Json,
+    Prometheus,
+}
+
+struct RuntimeMetricsGuard(Option<RuntimeMetricsFormat>);
+
+impl RuntimeMetricsGuard {
+    fn from_cli(cli_opt: Option<&str>) -> Result<Self, String> {
+        let env_val = std::env::var("PHPRS_RUNTIME_METRICS").ok();
+        let raw = cli_opt.or(env_val.as_deref());
+        let Some(raw) = raw else {
+            return Ok(Self(None));
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return Ok(Self(None));
+        }
+        let fmt = if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("text")
+        {
+            RuntimeMetricsFormat::Text
+        } else if trimmed.eq_ignore_ascii_case("json") {
+            RuntimeMetricsFormat::Json
+        } else if trimmed.eq_ignore_ascii_case("prometheus") || trimmed.eq_ignore_ascii_case("prom")
+        {
+            RuntimeMetricsFormat::Prometheus
+        } else {
+            return Err(format!(
+                "Invalid --runtime-metrics format '{trimmed}' (expected text, json, or prometheus)"
+            ));
+        };
+        Ok(Self(Some(fmt)))
+    }
+}
+
+impl Drop for RuntimeMetricsGuard {
+    fn drop(&mut self) {
+        let Some(fmt) = self.0 else {
+            return;
+        };
+        let snap = php_engine::metrics::snapshot();
+        match fmt {
+            RuntimeMetricsFormat::Text => eprint!("{}", snap.to_text_summary()),
+            RuntimeMetricsFormat::Json => eprintln!("{}", snap.to_json()),
+            RuntimeMetricsFormat::Prometheus => eprint!("{}", snap.to_prometheus()),
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Save the argv area for cli_set_process_title() before parsing PHP CLI
     // options or passing arguments to a script.
@@ -54,6 +107,14 @@ fn main() -> ExitCode {
         return code;
     }
     let (cli, matches) = cli::parse();
+    let _runtime_metrics_guard = match RuntimeMetricsGuard::from_cli(cli.runtime_metrics.as_deref())
+    {
+        Ok(g) => g,
+        Err(error) => {
+            eprintln!("PHP Fatal error: {error}");
+            return ExitCode::from(1);
+        }
+    };
     let seq = cli::sequence(&matches);
     php_cli::configure_ini(&seq);
     if let Err(error) = php_cli::configure_symbol_index(cli.index.as_deref()) {
