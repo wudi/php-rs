@@ -862,19 +862,22 @@ pub(crate) fn startup(vm: &mut Vm) {
 }
 
 fn apply_pending_restart() {
-    let mut did_restart = false;
     #[cfg(unix)]
-    {
+    let did_restart = {
+        let mut restarted = false;
         let _ = shm::with_lock(|t| {
             if t.restart_pending != 0 {
                 t.restart_pending = 0;
                 t.manual_restarts += 1;
                 t.last_restart_time = now_unix();
                 t.clear_scripts();
-                did_restart = true;
+                restarted = true;
             }
         });
-    }
+        restarted
+    };
+    #[cfg(not(unix))]
+    let did_restart = false;
     let mut store = local_store().lock().unwrap();
     if store.restart_pending || did_restart {
         store.restart_pending = false;
@@ -1575,15 +1578,23 @@ fn opcache_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 );
             }
         }
-        let mut manual_restarts = store.manual_restarts;
-        let mut restart_pending = store.restart_pending;
-        let mut start_time = store.start_time;
-        let mut last_restart_time = store.last_restart_time;
-        let mut hits = store.hits;
-        let mut misses = store.misses;
-        let mut bl_misses = store.blacklist_misses;
         #[cfg(unix)]
-        {
+        let (
+            manual_restarts,
+            restart_pending,
+            start_time,
+            last_restart_time,
+            hits,
+            misses,
+            bl_misses,
+        ) = {
+            let mut manual_restarts = store.manual_restarts;
+            let mut restart_pending = store.restart_pending;
+            let mut start_time = store.start_time;
+            let mut last_restart_time = store.last_restart_time;
+            let mut hits = store.hits;
+            let mut misses = store.misses;
+            let mut bl_misses = store.blacklist_misses;
             let _ = shm::with_lock(|t| {
                 for (p, h, mem, lu, mt) in t.snapshot_scripts() {
                     map.entry(p).or_insert((h, mem, lu, mt));
@@ -1596,7 +1607,34 @@ fn opcache_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 misses = misses.max(t.misses);
                 bl_misses = bl_misses.max(t.blacklist_misses);
             });
-        }
+            (
+                manual_restarts,
+                restart_pending,
+                start_time,
+                last_restart_time,
+                hits,
+                misses,
+                bl_misses,
+            )
+        };
+        #[cfg(not(unix))]
+        let (
+            manual_restarts,
+            restart_pending,
+            start_time,
+            last_restart_time,
+            hits,
+            misses,
+            bl_misses,
+        ) = (
+            store.manual_restarts,
+            store.restart_pending,
+            store.start_time,
+            store.last_restart_time,
+            store.hits,
+            store.misses,
+            store.blacklist_misses,
+        );
         (
             map,
             manual_restarts,
