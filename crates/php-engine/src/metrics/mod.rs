@@ -1025,11 +1025,13 @@ pub(crate) fn record_timeout() {
     GLOBAL.timeouts.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn record_fiber_start() {
     GLOBAL.fibers_active.fetch_add(1, Ordering::Relaxed);
     GLOBAL.fibers_started.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn record_fiber_finish() {
     let _ = GLOBAL
         .fibers_active
@@ -1039,10 +1041,12 @@ pub(crate) fn record_fiber_finish() {
     GLOBAL.fibers_completed.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn record_fiber_suspend() {
     GLOBAL.fibers_suspended.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn record_fiber_resume() {
     GLOBAL.fibers_resumed.fetch_add(1, Ordering::Relaxed);
 }
