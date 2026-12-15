@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: php-rs
+    orgId: 1
+    folder: php-rs
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

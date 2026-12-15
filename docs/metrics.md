@@ -4,6 +4,12 @@
 `php-engine`, modelled on Go's `runtime/metrics` (self-describing metric
 catalog + point-in-time snapshots) and JVM runtime MXBeans.
 
+![php-rs Runtime & FPM Observability Grafana Dashboard](assets/grafana-runtime-metrics.png)
+
+> A ready-to-run Prometheus + Grafana setup and the dashboard JSON used to
+> capture the screenshot above are available in
+> [`examples/observability/`](../examples/observability/).
+
 ## Design Goals
 
 - **Zero hot-path allocation**: Counters and histograms use lock-free atomics;
