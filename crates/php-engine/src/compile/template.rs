@@ -144,9 +144,32 @@ struct Function {
     hook: Option<(Str, bool)>,
 }
 
+mod arc_slice {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S, T>(val: &Arc<[T]>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        T: Serialize,
+    {
+        val.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Arc<[T]>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        let vec = Vec::<T>::deserialize(deserializer)?;
+        Ok(Arc::from(vec))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Code {
-    ops: Vec<Op>,
+    #[serde(with = "arc_slice")]
+    ops: std::sync::Arc<[Op]>,
     // Only live templates can rely on the current opcode marking rules.
     #[serde(skip)]
     metadata: Option<OpArrayMetadata>,
@@ -609,13 +632,16 @@ impl Freeze {
             && (o.method_cache.is_dirty()
                 || o.property_cache.is_dirty()
                 || !o.dynamic_call_fallback.borrow().is_empty()
-                || o.fn_cache.iter().any(|c| c.borrow().is_some()))
+                || o.fn_cache.borrow().iter().any(Option::is_some))
         {
             return None;
         }
         let ptr = begin_node!(self, code, o);
         let value = Code {
-            ops: o.ops.to_vec(),
+            ops: match &o.ops {
+                crate::opcode::OpSlice::Owned(v) => std::sync::Arc::from(&**v),
+                crate::opcode::OpSlice::Shared(arc) => std::sync::Arc::clone(arc),
+            },
             metadata: Some(o.metadata()),
             literals: o
                 .literals
@@ -1001,7 +1027,7 @@ impl Thaw<'_> {
         }
         let o = &self.template.code[id];
         let payload = OpArray {
-            ops: OwnedVec::from_exact_iter(o.ops.iter().cloned()),
+            ops: crate::opcode::OpSlice::Shared(std::sync::Arc::clone(&o.ops)),
             literals: OwnedVec::from_exact_iter(o.literals.iter().map(|v| self.value(v))),
             vars: self.strings(&o.vars),
             num_slots: o.num_slots,
@@ -1026,7 +1052,7 @@ impl Thaw<'_> {
             is_generator: o.is_generator,
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
-            fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            fn_cache: std::cell::RefCell::new(Vec::new()),
             fn_cache_dirty: std::cell::Cell::new(false),
             dynamic_call_fallback: Default::default(),
             instanceof_cache: std::cell::RefCell::new(Vec::new()),
@@ -1234,8 +1260,8 @@ mod tests {
         assert!(Template::freeze(&a, &[]).is_none());
         a.main.clear_runtime_caches();
         assert!(a.main.property_cache.get(1, 0, None).is_none());
-        *a.main.fn_cache[0].borrow_mut() = Some(a.functions[0].clone());
-        assert!(b.main.fn_cache[0].borrow().is_none());
+        a.main.set_cached_function(0, a.functions[0].clone());
+        assert!(b.main.cached_function(0).is_none());
         let arr = |f: &CompiledFile| {
             f.main
                 .literals

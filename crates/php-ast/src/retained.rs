@@ -48,6 +48,18 @@ pub trait Measure {
     }
 }
 
+impl<T: Measure> Measure for std::sync::Arc<[T]> {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        // ArcInner header (2 atomic counts) + slice payload + allocator overhead
+        let payload = size_of::<T>()
+            .saturating_mul(self.len())
+            .saturating_add(2 * size_of::<usize>());
+        let overhead = align_of::<T>().max(16);
+        heap.bytes = heap.bytes.saturating_add(payload.saturating_add(overhead));
+        T::measure_elements(self, heap);
+    }
+}
+
 impl Footprint<'_> {
     fn buffer<T>(&mut self, capacity: usize) {
         let payload = size_of::<T>().saturating_mul(capacity);

@@ -716,6 +716,7 @@ fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
     let used = CACHE_CLOCK
         .fetch_add(1, Ordering::Relaxed)
         .saturating_add(1);
+    crate::source_cache::evict(&entry.source, entry.short_tags);
     cache.bytes += bytes;
     cache.entries.insert(
         filename.to_vec(),

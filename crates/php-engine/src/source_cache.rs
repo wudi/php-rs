@@ -132,6 +132,15 @@ pub(crate) fn parse(src: &[u8], short_tags: bool) -> Result<Arc<Program>, ParseE
         .parse(src, short_tags)
 }
 
+pub(crate) fn evict(src: &[u8], short_tags: bool) {
+    let _arena = crate::mem::pause();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mode = usize::from(short_tags);
+    if let Some(removed) = cache.modes[mode].remove(src) {
+        cache.bytes = cache.bytes.saturating_sub(removed.bytes);
+    }
+}
+
 /// Drop all cached syntax trees (used on hot reload so newly deployed scripts
 /// start from a clean slate).
 pub(crate) fn clear() {

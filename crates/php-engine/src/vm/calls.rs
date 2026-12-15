@@ -351,8 +351,7 @@ impl Vm<'_> {
         match f {
             Some(f) => {
                 if let Some(oa) = self.frames[fi].oa.as_ref() {
-                    *oa.fn_cache[opi].borrow_mut() = Some(f.clone());
-                    oa.fn_cache_dirty.set(true);
+                    oa.set_cached_function(opi, f.clone());
                 }
                 self.push_call(fi, Call::new(f))
             }
@@ -431,15 +430,13 @@ impl Vm<'_> {
                 && call.magic_name.is_none()
                 && call.called_scope.is_none()
                 && let Some(oa) = &self.frames[fi].oa
+                && let Some(previous) = oa.set_cached_function(ip, call.func.clone())
             {
-                if let Some(previous) = oa.fn_cache[ip].replace(Some(call.func.clone())) {
-                    let mut fallback = oa.dynamic_call_fallback.borrow_mut();
-                    if fallback.is_empty() {
-                        fallback.resize(oa.ops.len(), None);
-                    }
-                    fallback[ip] = Some(previous);
+                let mut fallback = oa.dynamic_call_fallback.borrow_mut();
+                if fallback.is_empty() {
+                    fallback.resize(oa.ops.len(), None);
                 }
-                oa.fn_cache_dirty.set(true);
+                fallback[ip] = Some(previous);
             }
             // ZEND_INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
