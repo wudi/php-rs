@@ -898,7 +898,11 @@ static void php_dom_shim_emit(php_dom_shim_error_state *st, int is_warning, cons
 static void php_dom_shim_vreport(php_dom_shim_error_state *st, int is_warning, int line, const char *msg, va_list ap)
 {
 	char *buf = NULL;
-	int len = vsnprintf(NULL, 0, msg, ap);
+	va_list ap2;
+	int len;
+	va_copy(ap2, ap);
+	len = vsnprintf(NULL, 0, msg, ap2);
+	va_end(ap2);
 	if (len < 0) {
 		return;
 	}
@@ -906,12 +910,7 @@ static void php_dom_shim_vreport(php_dom_shim_error_state *st, int is_warning, i
 	if (buf == NULL) {
 		return;
 	}
-	{
-		va_list ap2;
-		va_copy(ap2, ap);
-		vsnprintf(buf, (size_t) len + 1, msg, ap2);
-		va_end(ap2);
-	}
+	vsnprintf(buf, (size_t) len + 1, msg, ap);
 	st->line = line;
 	php_dom_shim_emit(st, is_warning, buf, (size_t) len);
 	free(buf);
