@@ -41,16 +41,16 @@ def main():
             "echo file_get_contents('result.txt'), PHP_EOL;"
         )
 
-        def invoke(command, php_args, stdin=b""):
+        def invoke(command, php_args, stdin=b"", timeout=30):
             return subprocess.run(
                 [*command, *php_args], input=stdin, capture_output=True,
-                cwd=app, timeout=30, check=False,
+                cwd=app, timeout=timeout, check=False,
             )
 
         wasm = [wasmtime, "run", "--dir=.", str(module)]
 
-        def expect(php_args, expected, stdin=b"", compare=True):
-            result = invoke(wasm, php_args, stdin)
+        def expect(php_args, expected, stdin=b"", compare=True, timeout=30):
+            result = invoke(wasm, php_args, stdin, timeout=timeout)
             actual = (result.returncode, result.stdout, result.stderr)
             assert actual == expected, (php_args, actual, expected)
             if reference and compare:
@@ -59,7 +59,8 @@ def main():
                     php_args, actual, baseline,
                 )
 
-        expect(["main.php", "hello"], (0, b"hello:WASI\n", b""), b"WASI\n")
+        # Allow extra time on the first invocation for cold Wasmtime compilation.
+        expect(["main.php", "hello"], (0, b"hello:WASI\n", b""), b"WASI\n", timeout=90)
         assert (app / "result.txt").read_bytes() == b"hello:WASI"
         expect([], (0, b"Standard input code\n", b""),
                b"<?php echo $argv[0], PHP_EOL;")
