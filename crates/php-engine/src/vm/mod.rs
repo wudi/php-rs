@@ -1041,6 +1041,7 @@ impl Drop for Vm<'_> {
         }
         let _invalidate = Invalidate(state.request_identity);
         let _persistent = crate::mem::pause();
+        crate::compiled_cache::flush_local_hits();
         crate::metrics::record_vm_finish(crate::mem::peak_usage());
         self.abandoning = true;
         self.bailout = true;

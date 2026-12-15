@@ -589,7 +589,40 @@ static STAT_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 static STAT_CLEARS: AtomicU64 = AtomicU64::new(0);
 static STAT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Thread-local hit accumulator to avoid cross-core cache-line bouncing on
+/// `include`/`require` fast paths; flushed once per request teardown or on
+/// `stats()` / thread exit.
+struct LocalHits(Cell<u64>);
+
+impl Drop for LocalHits {
+    fn drop(&mut self) {
+        let n = self.0.replace(0);
+        if n > 0 {
+            STAT_HITS.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_HITS: LocalHits = const { LocalHits(Cell::new(0)) };
+}
+
+#[inline(always)]
+fn record_hit() {
+    let _ = LOCAL_HITS.try_with(|h| h.0.set(h.0.get().wrapping_add(1)));
+}
+
+pub(crate) fn flush_local_hits() {
+    let _ = LOCAL_HITS.try_with(|h| {
+        let n = h.0.replace(0);
+        if n > 0 {
+            STAT_HITS.fetch_add(n, Ordering::Relaxed);
+        }
+    });
+}
+
 pub(crate) fn stats() -> crate::metrics::CacheMetrics {
+    flush_local_hits();
     let _arena = crate::mem::pause();
     let (op_entries, op_bytes, op_hits) = crate::builtins::opcache::metrics_stats();
     let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
@@ -897,7 +930,7 @@ pub(crate) fn lookup_worker_fast(
     for name in &globals {
         env.auto_global(name);
     }
-    STAT_HITS.fetch_add(1, Ordering::Relaxed);
+    record_hit();
     Some((file, exec_mode))
 }
 
@@ -1182,6 +1215,7 @@ pub(crate) fn store_builtin_class(lc: &[u8], ce: &std::rc::Rc<crate::class::Clas
 /// variables on any worker-cached files/classes touched during the finished
 /// request. Called at request teardown before `object::reset_store()`.
 pub(crate) fn reset_worker_request() {
+    flush_local_hits();
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if !cache.dirty_builtins.is_empty() {
@@ -1276,7 +1310,7 @@ pub(crate) fn lookup_cached(
     for name in &entry.globals {
         env.auto_global(name);
     }
-    STAT_HITS.fetch_add(1, Ordering::Relaxed);
+    record_hit();
     Some(entry.template.instantiate(&bindings))
 }
 
