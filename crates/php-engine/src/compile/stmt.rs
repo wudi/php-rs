@@ -757,7 +757,7 @@ impl<'e> Compiler<'e> {
     pub(crate) fn begin_loop(&mut self, var: LoopVar) {
         let f = self.cur();
         // zend_begin_loop: only a loop with a freeable var records a start op
-        let start = if matches!(var, LoopVar::Plain) {
+        let start = if matches!(var, LoopVar::Plain | LoopVar::Switch(None)) {
             -1
         } else {
             f.ops.len() as i64
