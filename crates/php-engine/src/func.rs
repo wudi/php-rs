@@ -182,7 +182,7 @@ macro_rules! fast_builtins {
         pub(crate) enum FastBuiltin { $($variant),+ }
 
         impl FastBuiltin {
-            fn from_name(name: &[u8]) -> Option<Self> {
+            pub(crate) fn from_name(name: &[u8]) -> Option<Self> {
                 match name {
                     $($name => Some(Self::$variant),)+
                     _ => None,
@@ -256,6 +256,24 @@ fast_builtins! {
     IsObject => b"is_object",
     IsFloat => b"is_float",
     IsDouble => b"is_double",
+}
+
+impl FastBuiltin {
+    /// Shared by direct compile-time predicates and resolved namespace fallbacks.
+    pub(crate) fn typecheck_mask(self) -> Option<u32> {
+        use crate::types::mask;
+        Some(match self {
+            Self::IsNull => mask::NULL,
+            Self::IsBool => mask::BOOL,
+            Self::IsInt | Self::IsInteger | Self::IsLong => mask::LONG,
+            Self::IsFloat | Self::IsDouble => mask::DOUBLE,
+            Self::IsString => mask::STRING,
+            Self::IsArray => mask::ARRAY,
+            Self::IsObject => mask::OBJECT,
+            Self::IsScalar => mask::BOOL | mask::LONG | mask::DOUBLE | mask::STRING,
+            _ => return None,
+        })
+    }
 }
 
 struct PositionalParams {

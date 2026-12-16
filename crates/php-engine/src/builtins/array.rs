@@ -770,6 +770,31 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(call) = prepare_cb(vm, &cb) else {
         return Zval::Null;
     };
+    #[cfg(not(target_os = "wasi"))]
+    if vm.fiber_yielder().is_none()
+        && a.try_for_each_entry(|_, v| (!v.is_ref()).then_some(()).ok_or(()))
+            .is_ok()
+    {
+        let mut pos = 0;
+        while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
+            pos = next;
+            let result = match mode {
+                2 => vm.invoke_call_fixed(&call, [key_zv.clone()]),
+                1 => vm.invoke_call_fixed(&call, [value.clone(), key_zv.clone()]),
+                _ => vm.invoke_call_fixed(&call, [value.clone()]),
+            };
+            let Some(r) = result else { return Zval::Null };
+            if truthy(&r) {
+                let k = match key_zv {
+                    Zval::Long(i) => Key::Int(i),
+                    Zval::Str(s) => Key::Str(s),
+                    _ => unreachable!(),
+                };
+                out.set(k, value);
+            }
+        }
+        return Zval::arr(out);
+    }
     for (entry, key, value) in a.filter_inputs(mode != 2) {
         let result = match mode {
             2 => vm.invoke_call_fixed(&call, [key_zval(&key)]),
@@ -1708,10 +1733,11 @@ fn sort_entries_ex(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp, stabl
     }
     let mut idx = OwnedVec::from_exact_iter(0..n);
     sort_indices(vm, entries, &mut idx, 0, n, cmp, stable);
-    let old = std::mem::take(entries);
-    let mut slots = old.map_in_place(Some);
+    // Sorting only swaps indices. Move each entry once, retaining the
+    // original vector's capacity until the permutation is complete.
+    let mut slots = std::mem::take(entries);
     for i in idx {
-        entries.push(slots[i].take().unwrap());
+        entries.push(std::mem::replace(&mut slots[i], (Key::Int(0), Zval::Undef)));
     }
 }
 

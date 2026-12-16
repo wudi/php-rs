@@ -2,8 +2,8 @@
 //!
 //! Small buffers (`<= 3072` bytes, `align <= 8`) are allocated directly from
 //! [`crate::kernel::heap`] size-classed slabs in O(1) time (~1.5 ns, zero OS
-//! `malloc`/`free`, zero TLS heap-model simulation). Larger buffers fall back
-//! to the global allocator with direct `crate::mem` accounting.
+//! `malloc`/`free`). Logical capacity belongs to the allocating request
+//! whether the storage uses a slab, a large block or an over-aligned layout.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::marker::PhantomData;
@@ -11,6 +11,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::slice;
 
+use crate::heap_allocation::SlabAllocation;
 use crate::zval::Zval;
 
 use super::heap::{LARGE_BIN, alloc_bytes, alloc_bytes_deferred, free_bytes};
@@ -31,6 +32,7 @@ pub(crate) struct KernelVec<T> {
     /// `STACK_BIN` for contiguous `VmStack` frame slots, or `UNALLOCATED_BIN`.
     bin: u8,
     flags: u8,
+    allocation: SlabAllocation,
     _marker: PhantomData<T>,
 }
 
@@ -51,6 +53,7 @@ impl<T> KernelVec<T> {
             cap: 0,
             bin: UNALLOCATED_BIN,
             flags: 0,
+            allocation: SlabAllocation::empty(),
             _marker: PhantomData,
         }
     }
@@ -179,19 +182,23 @@ impl<T> KernelVec<T> {
         if let Some(&available) = super::heap::BIN_SIZES.get(self.bin as usize)
             && bytes <= available
         {
+            let address = self.ptr.as_ptr() as usize;
+            self.allocation
+                .changed(address, self.cap * size_of::<T>(), address, bytes);
             self.cap = target_cap;
             return;
         }
-        let (new_ptr, new_bin, new_overaligned, charge) = if align_of::<T>() <= 8 {
-            let (raw, bin, _, charge) = unsafe { alloc_bytes_deferred(bytes) };
-            (raw.cast::<T>(), bin, false, charge)
+        let (new_ptr, new_bin, new_overaligned) = if align_of::<T>() <= 8 {
+            let (raw, bin, _, _) = unsafe { alloc_bytes_deferred(bytes) };
+            (raw.cast::<T>(), bin, false)
         } else {
             let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
+            let _metadata = crate::mem::pause();
             let raw = unsafe { alloc(layout) };
             let Some(ptr) = NonNull::new(raw) else {
                 handle_alloc_error(layout);
             };
-            (ptr.cast::<T>(), LARGE_BIN, true, bytes)
+            (ptr.cast::<T>(), LARGE_BIN, true)
         };
 
         let old_ptr = self.ptr;
@@ -232,9 +239,18 @@ impl<T> KernelVec<T> {
                 }
             }
         }
-        if charge != 0 && !crate::mem::accounting_paused() {
-            crate::mem::note_alloc(charge);
-        }
+        let old_bytes = if old_cap == 0 || old_bin == STACK_BIN {
+            self.allocation = SlabAllocation::new(self.flags & FLAG_PACKED != 0);
+            0
+        } else {
+            old_cap * size_of::<T>()
+        };
+        self.allocation.changed(
+            old_ptr.as_ptr() as usize,
+            old_bytes,
+            new_ptr.as_ptr() as usize,
+            bytes,
+        );
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> T {
@@ -375,6 +391,7 @@ impl<T> KernelVec<T> {
             cap,
             bin,
             flags,
+            allocation: std::mem::take(&mut self.allocation),
             _marker: PhantomData,
         }
     }
@@ -416,6 +433,7 @@ impl KernelVec<crate::zval::Zval> {
             cap: count,
             bin: STACK_BIN,
             flags: FLAG_UNDEF_TAIL,
+            allocation: SlabAllocation::empty(),
             _marker: PhantomData,
         })
     }
@@ -497,22 +515,10 @@ unsafe fn free_backing<T>(ptr: NonNull<T>, bin: u8, cap: usize, overaligned: boo
     }
     let bytes = cap * size_of::<T>();
     if overaligned {
-        let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
-        unsafe {
-            dealloc(ptr.as_ptr().cast::<u8>(), layout);
-        }
-        if !crate::mem::accounting_paused() {
-            crate::mem::note_free(bytes);
-        }
+        let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid vector layout");
+        unsafe { dealloc(ptr.as_ptr().cast::<u8>(), layout) };
     } else {
-        let actual_bytes = if bin == LARGE_BIN {
-            bytes.next_multiple_of(8)
-        } else {
-            super::heap::BIN_SIZES[bin as usize]
-        };
-        unsafe {
-            free_bytes(ptr.cast::<u8>(), bin, actual_bytes);
-        }
+        unsafe { super::heap::free_storage(ptr.cast(), bin, bytes.next_multiple_of(8)) };
     }
 }
 
@@ -579,16 +585,29 @@ fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
     };
     let mut remaining = Remaining(live[start..].iter_mut());
     for slot in remaining.0.by_ref() {
+        // Avoid dirtying untouched Undef slots and skip drop dispatch for scalars.
+        match slot {
+            Zval::Undef => continue,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                if on_stack {
+                    // SAFETY: scalars have no destructor; writing Undef directly
+                    // avoids generating drop_glue<Zval>.
+                    unsafe { ptr::write(slot, Zval::Undef) };
+                }
+                continue;
+            }
+            _ => {}
+        }
         // Match all owners so the compiler can release each handle without
         // sending a partially moved Zval through another drop dispatch.
         match std::mem::take(slot) {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
             Zval::Str(text) => drop(text),
             Zval::Arr(array) => drop(array),
             Zval::Obj(object) => drop(object),
             Zval::Ref(reference) => drop(reference),
             Zval::Resource(resource) => drop(resource),
             Zval::Indirect(property) => drop(property),
+            _ => unreachable!(),
         }
     }
 }
@@ -659,44 +678,34 @@ impl<T> KernelVec<T> {
     #[inline(never)]
     fn drop_heap(&mut self) {
         debug_assert_ne!(self.bin, STACK_BIN);
-        if self.len != 0 {
-            let old_len = self.len;
-            self.len = 0;
-            // Free the backing buffer even if an element destructor unwinds.
-            struct FreeGuard<T> {
-                ptr: NonNull<T>,
-                bin: u8,
-                cap: usize,
-                overaligned: bool,
-            }
-            impl<T> Drop for FreeGuard<T> {
-                fn drop(&mut self) {
-                    unsafe {
-                        free_backing(self.ptr, self.bin, self.cap, self.overaligned);
-                    }
-                }
-            }
-            let _guard = FreeGuard {
-                ptr: self.ptr,
-                bin: self.bin,
-                cap: self.cap,
-                overaligned: self.flags & FLAG_OVERALIGNED != 0,
-            };
-            self.cap = 0;
-            self.bin = UNALLOCATED_BIN;
-            unsafe {
-                let elems = slice::from_raw_parts_mut(self.ptr.as_ptr(), old_len);
-                ptr::drop_in_place(elems);
-            }
-        } else if self.cap != 0 {
-            let cap = self.cap;
-            let bin = self.bin;
-            self.cap = 0;
-            self.bin = UNALLOCATED_BIN;
-            unsafe {
-                free_backing(self.ptr, bin, cap, self.flags & FLAG_OVERALIGNED != 0);
-            }
-        }
+        let _guard = HeapBacking {
+            ptr: self.ptr,
+            bin: self.bin,
+            cap: self.cap,
+            allocation: std::mem::take(&mut self.allocation),
+            overaligned: self.flags & FLAG_OVERALIGNED != 0,
+        };
+        let len = std::mem::take(&mut self.len);
+        // SAFETY: the guard owns the allocation until slice drop completes,
+        // including when an element destructor unwinds.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), len)) };
+    }
+}
+
+struct HeapBacking<T> {
+    ptr: NonNull<T>,
+    bin: u8,
+    cap: usize,
+    allocation: SlabAllocation,
+    overaligned: bool,
+}
+
+impl<T> Drop for HeapBacking<T> {
+    fn drop(&mut self) {
+        let address = self.ptr.as_ptr() as usize;
+        unsafe { free_backing(self.ptr, self.bin, self.cap, self.overaligned) };
+        self.allocation
+            .changed(address, self.cap * size_of::<T>(), 0, 0);
     }
 }
 
@@ -722,6 +731,7 @@ pub(crate) struct KernelIntoIter<T> {
     cap: usize,
     bin: u8,
     flags: u8,
+    allocation: SlabAllocation,
     _marker: PhantomData<T>,
 }
 
@@ -774,23 +784,11 @@ impl<T> Drop for KernelIntoIter<T> {
             }
             return;
         }
-        struct FreeGuard<T> {
-            ptr: NonNull<T>,
-            bin: u8,
-            cap: usize,
-            overaligned: bool,
-        }
-        impl<T> Drop for FreeGuard<T> {
-            fn drop(&mut self) {
-                unsafe {
-                    free_backing(self.ptr, self.bin, self.cap, self.overaligned);
-                }
-            }
-        }
-        let _guard = FreeGuard {
+        let _guard = HeapBacking {
             ptr,
             bin,
             cap,
+            allocation: std::mem::take(&mut self.allocation),
             overaligned,
         };
         if rem != 0 {

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use crate::class::ClassId;
@@ -296,7 +296,7 @@ pub enum Opcode {
 }
 
 // Keep the dispatch byte at the start of each instruction.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(C)]
 pub struct Op {
     pub code: Opcode,
@@ -665,7 +665,8 @@ struct ClassMemberCacheSite {
 
 #[derive(Debug, Default)]
 pub(crate) struct ClassMemberCache {
-    slots: Box<[ClassMemberCacheSite]>,
+    slots: OnceCell<Box<[ClassMemberCacheSite]>>,
+    count: u32,
     dirty: Cell<bool>,
 }
 
@@ -737,16 +738,21 @@ impl ClassMemberCache {
     }
 
     fn with_slots(count: u32) -> Self {
-        if count == 0 {
-            return Self::default();
-        }
-        let _metadata = crate::mem::pause();
         Self {
-            slots: (0..count)
-                .map(|_| ClassMemberCacheSite::default())
-                .collect(),
-            dirty: Cell::new(false),
+            count,
+            ..Self::default()
         }
+    }
+
+    /// A method can have many call and constant sites without ever being run.
+    /// Keep the site count for prepared opcodes and allocate only on insertion.
+    fn sites(&self) -> &[ClassMemberCacheSite] {
+        self.slots.get_or_init(|| {
+            let _metadata = crate::mem::pause();
+            (0..self.count)
+                .map(|_| ClassMemberCacheSite::default())
+                .collect()
+        })
     }
 
     #[inline]
@@ -761,7 +767,7 @@ impl ClassMemberCache {
         class: ClassId,
         scope: Option<ClassId>,
     ) -> Option<usize> {
-        let site = &self.slots[slot as usize - 1];
+        let site = &self.slots.get()?[slot as usize - 1];
         if let Some(entry) = site.e0.get() {
             if entry.class == class && (entry.scope.is_none() || entry.scope == scope) {
                 return Some(entry.index);
@@ -788,7 +794,7 @@ impl ClassMemberCache {
 
     #[inline]
     pub(crate) fn get_named(&self, slot: u32) -> Option<(ClassId, usize)> {
-        let entry = self.slots[slot as usize - 1].e0.get()?;
+        let entry = self.slots.get()?[slot as usize - 1].e0.get()?;
         Some((entry.class, entry.index))
     }
 
@@ -803,7 +809,7 @@ impl ClassMemberCache {
         scope: Option<ClassId>,
         index: usize,
     ) {
-        let site = &self.slots[slot as usize - 1];
+        let site = &self.sites()[slot as usize - 1];
         let entry = ClassMemberCacheEntry {
             class,
             scope,
@@ -837,8 +843,10 @@ impl ClassMemberCache {
     }
 
     fn clear_if_dirty(&self) {
-        if self.dirty.replace(false) {
-            for site in &self.slots {
+        if self.dirty.replace(false)
+            && let Some(slots) = self.slots.get()
+        {
+            for site in slots {
                 site.e0.set(None);
                 site.e1.set(None);
                 site.e2.set(None);
@@ -1695,9 +1703,9 @@ impl OpArrayRef {
 
     pub(crate) fn metadata(&self) -> OpArrayMetadata {
         OpArrayMetadata {
-            method_sites: self.method_cache.slots.len() as u32,
-            static_method_sites: self.static_method_cache.slots.len() as u32,
-            class_constant_sites: self.class_constant_cache.slots.len() as u32,
+            method_sites: self.method_cache.count,
+            static_method_sites: self.static_method_cache.count,
+            class_constant_sites: self.class_constant_cache.count,
             property_sites: self.property_cache.slots.len() as u32,
         }
     }
@@ -1977,6 +1985,44 @@ mod parameter_default_tests {
         assert_eq!(code.class_constant_cache.get(2, 7), None);
         code.clear_runtime_caches();
         assert_eq!(code.class_constant_cache.get(1, 7), None);
+    }
+}
+
+#[cfg(test)]
+mod class_member_cache_tests {
+    use super::*;
+
+    #[test]
+    fn misses_leave_prepared_cache_sites_unallocated() {
+        let members = ClassMemberCache::with_slots(3);
+        assert_eq!(members.get_named(3), None);
+        assert_eq!(members.get_scoped(1, 7, Some(8)), None);
+        assert!(members.slots.get().is_none());
+
+        members.insert_scoped(3, 7, Some(8), 2);
+        assert_eq!(members.get_scoped(3, 7, Some(8)), Some(2));
+        assert_eq!(members.get_scoped(3, 7, Some(9)), None);
+        assert_eq!(members.slots.get().unwrap().len(), 3);
+        members.clear_if_dirty();
+        assert_eq!(members.get_named(3), None);
+        members.insert(1, 9, 0);
+        assert_eq!(members.get(1, 9), Some(0));
+    }
+
+    #[test]
+    fn clear_runtime_caches_resets_each_class_member_cache_independently() {
+        let code = OpArray {
+            class_constant_cache: ClassMemberCache::with_slots(1),
+            static_method_cache: ClassMemberCache::with_slots(1),
+            ..OpArray::default()
+        };
+        for cache in [&code.class_constant_cache, &code.static_method_cache] {
+            cache.insert(1, 7, 4);
+            assert_eq!(cache.get(1, 7), Some(4));
+            code.clear_runtime_caches();
+            assert_eq!(cache.get(1, 7), None);
+            assert!(!cache.is_dirty());
+        }
     }
 }
 

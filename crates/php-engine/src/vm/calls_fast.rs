@@ -1008,6 +1008,12 @@ impl Vm<'_> {
     /// builtin return paths so an allocation overflow is never committed.
     #[inline]
     pub(super) fn guard_builtin_oom(&self, val: Zval) -> Option<Zval> {
+        if matches!(
+            val,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) {
+            return Some(val);
+        }
         if crate::mem::overflow_pending() {
             drop(val);
             None

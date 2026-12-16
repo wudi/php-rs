@@ -15,8 +15,22 @@ pub(crate) const MAX_SMALL_SIZE: usize = 3072;
 pub(crate) const LARGE_BIN: u8 = 0xFF;
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
-const CHUNK_ALIGN: usize = 4096;
+/// Align every 2 MiB chunk to 2 MiB so `free_bytes` locates the owning
+/// `RequestHeap` via a single bitmask (`ptr & !(CHUNK_SIZE - 1)`) with zero TLS.
+const CHUNK_ALIGN: usize = CHUNK_SIZE;
+const CHUNK_HEADER_BYTES: usize = 16;
 const SLAB_REFILL_BYTES: usize = 16 * 1024;
+
+#[repr(C)]
+struct ChunkHeader {
+    heap: *mut RequestHeap,
+}
+
+const _: () = {
+    assert!(CHUNK_SIZE.is_power_of_two());
+    assert!(size_of::<ChunkHeader>() <= CHUNK_HEADER_BYTES);
+    assert!(CHUNK_HEADER_BYTES.is_multiple_of(8));
+};
 
 /// Small bin sizes (all multiples of 8, minimum 16 bytes for 8-byte alignment
 /// and intrusive free-list pointer storage).
@@ -133,12 +147,19 @@ impl RequestHeap {
             chunk.cursor += need;
             return (ptr, 0);
         }
+        // The slab is backing storage. Only its logical owners contribute
+        // to the PHP model, including when the physical observer is active.
+        let _pause = crate::mem::pause();
         let layout = Layout::from_size_align(CHUNK_SIZE, CHUNK_ALIGN).expect("valid chunk layout");
         let raw = unsafe { alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
             handle_alloc_error(layout);
         };
-        let _pause = crate::mem::pause();
+        unsafe {
+            (raw as *mut ChunkHeader).write(ChunkHeader {
+                heap: self as *mut RequestHeap,
+            });
+        }
         // The first 2 MiB chunk corresponds to the initial PHP heap allocation;
         // subsequent chunks charge the request heap model.
         let charge = if self.chunks.is_empty() {
@@ -146,8 +167,12 @@ impl RequestHeap {
         } else {
             CHUNK_SIZE
         };
-        self.chunks.push(Chunk { ptr, cursor: need });
-        (ptr.as_ptr(), charge)
+        let start = CHUNK_HEADER_BYTES;
+        self.chunks.push(Chunk {
+            ptr,
+            cursor: start + need,
+        });
+        (unsafe { ptr.as_ptr().add(start) }, charge)
     }
 
     #[inline(always)]
@@ -163,10 +188,16 @@ impl RequestHeap {
 
 impl Drop for RequestHeap {
     fn drop(&mut self) {
+        HEAP_PTR.set(ptr::null_mut());
         // A TLS cache can be initialized before the heap and then acquire
         // slab-backed values. Its destructor still needs their headers and
         // payloads after the heap's destructor runs.
         if self.small_live_bytes != 0 {
+            for chunk in &self.chunks {
+                unsafe {
+                    (*(chunk.ptr.as_ptr() as *mut ChunkHeader)).heap = ptr::null_mut();
+                }
+            }
             RETIRED_CHUNKS.set(Some(RetiredChunks {
                 chunks: ManuallyDrop::new(std::mem::take(&mut self.chunks)),
                 live_bytes: self.small_live_bytes,
@@ -181,9 +212,20 @@ struct RetiredChunks {
 }
 
 thread_local! {
+    static HEAP_PTR: Cell<*mut RequestHeap> = const { Cell::new(ptr::null_mut()) };
     static HEAP: UnsafeCell<RequestHeap> = const { UnsafeCell::new(RequestHeap::new()) };
     // This key has no TLS destructor. The last late free releases the chunks.
     static RETIRED_CHUNKS: Cell<Option<RetiredChunks>> = const { Cell::new(None) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_heap_ptr() -> *mut RequestHeap {
+    HEAP.with(|cell| {
+        let ptr = cell.get();
+        HEAP_PTR.set(ptr);
+        ptr
+    })
 }
 
 /// Allocate `size` bytes (8-byte aligned). Returns `(ptr, bin, actual_cap, charge)`
@@ -194,7 +236,11 @@ thread_local! {
 pub(crate) unsafe fn alloc_bytes_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
     if let Some(bin) = size_to_bin(size) {
         let b = bin as usize;
-        let (raw, new_chunk) = HEAP.with(|cell| unsafe { (&mut *cell.get()).alloc_bin(b) });
+        let mut heap = HEAP_PTR.get();
+        if heap.is_null() {
+            heap = init_heap_ptr();
+        }
+        let (raw, new_chunk) = unsafe { (*heap).alloc_bin(b) };
         // SAFETY: `alloc_bin` always returns a non-null pointer from a live chunk.
         let ptr = unsafe { NonNull::new_unchecked(raw) };
         return (ptr, bin, BIN_SIZES[b], new_chunk);
@@ -217,6 +263,7 @@ pub(crate) unsafe fn alloc_bytes(size: usize) -> (NonNull<u8>, u8, usize) {
 unsafe fn alloc_large_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
     let aligned_size = size.next_multiple_of(8);
     let layout = Layout::from_size_align(aligned_size, 8).expect("valid large layout");
+    let _physical = crate::mem::pause();
     let raw = unsafe { alloc(layout) };
     let Some(ptr) = NonNull::new(raw) else {
         handle_alloc_error(layout);
@@ -227,12 +274,22 @@ unsafe fn alloc_large_deferred(size: usize) -> (NonNull<u8>, u8, usize, usize) {
 /// Free a block previously returned by `alloc_bytes`.
 #[inline(always)]
 pub(crate) unsafe fn free_bytes(ptr: NonNull<u8>, bin: u8, cap: usize) {
+    unsafe { free_storage(ptr, bin, cap) };
+    if bin == LARGE_BIN && !crate::mem::accounting_paused() {
+        crate::mem::note_free(cap);
+    }
+}
+
+/// Release the backing storage when a separate owner accounts for the bytes.
+#[inline(always)]
+pub(crate) unsafe fn free_storage(ptr: NonNull<u8>, bin: u8, cap: usize) {
     if bin != LARGE_BIN {
         let b = bin as usize;
-        if HEAP
-            .try_with(|cell| unsafe { (&mut *cell.get()).free_bin(ptr.as_ptr(), b) })
-            .is_err()
-        {
+        let chunk_base = ptr.as_ptr().map_addr(|a| a & !(CHUNK_SIZE - 1));
+        let heap = unsafe { (*(chunk_base as *const ChunkHeader)).heap };
+        if !heap.is_null() {
+            unsafe { (*heap).free_bin(ptr.as_ptr(), b) };
+        } else {
             free_retired_bin(b);
         }
         return;
@@ -258,9 +315,6 @@ unsafe fn free_large(ptr: NonNull<u8>, cap: usize) {
     let layout = Layout::from_size_align(cap, 8).expect("valid large layout");
     unsafe {
         dealloc(ptr.as_ptr(), layout);
-    }
-    if !crate::mem::accounting_paused() {
-        crate::mem::note_free(cap);
     }
 }
 

@@ -71,6 +71,8 @@ impl<T> KernelBox<T> {
 
 #[inline]
 unsafe fn free_box_backing<T>(ptr: NonNull<T>) {
+    #[cfg(test)]
+    crate::mem::SlabObservation::release(ptr.as_ptr() as usize);
     if align_of::<T>() <= 8 {
         let bin = size_to_bin(size_of::<T>()).unwrap_or(LARGE_BIN);
         let actual = if bin == LARGE_BIN {

@@ -94,7 +94,7 @@ fn numeric_digits(digits: &[u8], neg: bool) -> Option<i64> {
 }
 
 #[inline]
-fn fold_mul(a: u64, b: u64) -> u64 {
+const fn fold_mul(a: u64, b: u64) -> u64 {
     let r = (a as u128).wrapping_mul(b as u128);
     (r as u64) ^ ((r >> 64) as u64)
 }
@@ -105,15 +105,30 @@ fn hash_int(i: i64) -> u64 {
 }
 
 #[inline]
-pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
+pub(crate) const fn hash_bytes(b: &[u8]) -> u64 {
     let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
-    let (chunks, rest) = b.as_chunks::<8>();
-    for &chunk in chunks {
-        h = fold_mul(h ^ u64::from_le_bytes(chunk), 0x9e37_79b9_7f4a_7c15);
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let chunk = u64::from_le_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        h = fold_mul(h ^ chunk, 0x9e37_79b9_7f4a_7c15);
+        i += 8;
     }
-    if !rest.is_empty() {
+    if i < b.len() {
         let mut buf = [0u8; 8];
-        buf[..rest.len()].copy_from_slice(rest);
+        let mut j = 0;
+        while i + j < b.len() {
+            buf[j] = b[i + j];
+            j += 1;
+        }
         h = fold_mul(h ^ u64::from_le_bytes(buf), 0xa076_1d64_78bd_642f);
     }
     fold_mul(h, 0xe703_7ed1_a0b4_28db)
@@ -317,6 +332,8 @@ struct ArrayBody {
     next_free_present: bool,
     /// PHP's add-new property walks can append buckets with the same name.
     has_duplicate_keys: bool,
+    /// Compile-time immutable literal array (`IS_ARRAY_IMMUTABLE`).
+    immutable: Cell<bool>,
     /// `nInternalPointer` (position into `data`).
     ip: u32,
     /// Bumped whenever positions move (compaction / rebuild).
@@ -396,6 +413,7 @@ impl ArrayBody {
             next_free: self.next_free,
             next_free_present: self.next_free_present,
             has_duplicate_keys: self.has_duplicate_keys && !empty,
+            immutable: Cell::new(false),
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
             foreach_offset: self.foreach_offset,
@@ -636,6 +654,7 @@ impl ArrayBody {
             next_free: 0,
             next_free_present: false,
             has_duplicate_keys: false,
+            immutable: Cell::new(false),
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -693,6 +712,7 @@ impl ArrayBody {
             next_free: used as i64,
             next_free_present: n > 0,
             has_duplicate_keys: false,
+            immutable: Cell::new(false),
             ip: 0,
             generation: 0,
             foreach_offset: 0,

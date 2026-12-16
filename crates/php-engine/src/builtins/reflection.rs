@@ -2801,15 +2801,9 @@ fn rprop_has_default(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     if p.is_static() {
-        let ce = crate::class::class_by_id(p.ce);
-        if !vm.init_statics(&ce) {
-            return Zval::Null;
-        }
-        return Zval::Bool(
-            ce.statics
-                .get(p.slot as usize)
-                .is_some_and(|c| !c.borrow().is_undef()),
-        );
+        // property_get_default inspects the declaration without evaluating it.
+        // A later assignment to a typed static does not supply a default.
+        return Zval::Bool(p.has_default);
     }
     let ce = crate::class::class_by_id(p.ce);
     vm.init_class_defaults(&ce);
@@ -5382,7 +5376,9 @@ fn rc_get_default_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
-    vm.init_class_defaults(&ce);
+    if !vm.ensure_class_constants(&ce) || !vm.init_statics(&ce) {
+        return Zval::Null;
+    }
     let mut out = ZArray::new();
     // `add_class_vars(ce, 1)` then `(ce, 0)`: statics first
     for (name, p) in ce
@@ -5394,19 +5390,30 @@ fn rc_get_default_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         if p.flags & acc::PRIVATE != 0 && p.ce != ce.id {
             continue;
         }
+        if !p.has_default || p.is_virtual() {
+            continue;
+        }
         let v = if p.is_static() {
-            if !vm.init_statics(&ce) {
-                continue;
+            // add_class_vars resolves a copy of the declared expression in
+            // the reflected class, independent of the writable static cell.
+            let default = p.default.borrow().clone();
+            match default {
+                Some(crate::constexpr::CExpr::Lit(v)) => Some(v),
+                Some(e) => {
+                    let Some(v) = vm.eval_const_expr(&e, Some(&ce), None) else {
+                        return Zval::Null;
+                    };
+                    Some(v)
+                }
+                None => Some(Zval::Null),
             }
-            ce.statics.get(p.slot as usize).map(|c| c.borrow().clone())
         } else {
             ce.defaults.borrow().get(p.slot as usize).cloned()
         };
-        match v {
-            Some(v) if !v.is_undef() && p.has_default => {
-                out.set(Key::Str(name.clone()), v.deref());
-            }
-            _ => {}
+        if let Some(v) = v
+            && !v.is_undef()
+        {
+            out.set(Key::Str(name.clone()), v.deref());
         }
     }
     Zval::arr(out)

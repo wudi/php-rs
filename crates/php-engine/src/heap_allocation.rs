@@ -11,17 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 // Transitional compatibility amount: the former 64-byte Reference plus its
 // 16-byte Rc header. This is the existing model's request, not sizeof(reference).
-const REFERENCE_REQUEST: usize = 80;
+pub(crate) const REFERENCE_REQUEST: usize = 80;
 // Preserve the original Rc<Vec<u8>> request; buffer provenance is Rust metadata.
-#[cfg(test)]
 pub(crate) const STRING_HEADER_REQUEST: usize = 40;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-// The inline string ticket stores a seven-byte epoch and a typed flag byte.
-// Restricting flags to 0..15 preserves a discriminant niche for the 16-byte
-// Zval enum even while a consumed string handle temporarily holds None.
-const MAX_EPOCH: u64 = u64::MAX >> 8;
+// Slab owners store a 46-bit request epoch and two allocation-kind bits
+// in the six bytes available beside a vector's bin and flags.
+const MAX_EPOCH: u64 = (1 << 46) - 1;
 #[cfg(test)]
 const METADATA_MASK: u8 = 3;
 #[cfg(test)]
@@ -209,9 +207,9 @@ impl BufferAllocation {
         let kind = self.state & 7;
         let raw = kind == 3 || kind == 4;
         let (old_size, new_size) = if kind == 4 {
-            // Rust retains the key slot for safe borrows even though PHP's
-            // packed allocation stores just each zval and two hash slots.
-            let request = |bytes| if bytes == 0 { 0 } else { bytes / 2 + 8 };
+            // A packed ArraySlot already has the zval stride. PHP adds two
+            // hash slots to the allocation, even for packed arrays.
+            let request = |bytes| if bytes == 0 { 0 } else { bytes + 8 };
             (request(old_size), request(new_size))
         } else {
             (old_size, new_size)
@@ -226,6 +224,41 @@ impl BufferAllocation {
             crate::mem::note_free_kind(old_size, raw, old);
         } else {
             crate::mem::note_reallocation(old, old_size, new, new_size, raw);
+        }
+    }
+}
+
+/// A compact owner for payloads carved out of kernel storage. The
+/// backing allocator does not know the request lifetime of each slot.
+#[derive(Default)]
+pub(crate) struct SlabAllocation([u8; 6]);
+
+impl SlabAllocation {
+    pub(crate) const fn empty() -> Self {
+        Self([0; 6])
+    }
+
+    pub(crate) fn new(packed: bool) -> Self {
+        if crate::mem::accounting_paused() {
+            return Self::empty();
+        }
+        let raw = crate::mem::take_slab_raw();
+        let kind = if packed { 2 } else { u64::from(raw) };
+        let state = epoch() << 2 | kind;
+        let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+
+    pub(crate) fn changed(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
+        let [a, b, c, d, e, f] = self.0;
+        let state = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        if state != 0 {
+            // A slab slot has the same ownership semantics as a reused buffer.
+            let allocation = BufferAllocation {
+                state: ((state >> 2) << 8) | 8 | (2 + (state & 3)),
+                _thread: PhantomData,
+            };
+            allocation.changed(old, old_size, new, new_size);
         }
     }
 }
@@ -324,6 +357,14 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
         }
         Self(allocation)
     }
+    /// Slab storage bypasses the global allocator's one-shot raw marker.
+    pub(crate) fn new_slab() -> Self {
+        let header = Self::new();
+        if header.0.active() {
+            crate::mem::take_slab_raw();
+        }
+        header
+    }
     pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
         crate::mem::owned_header_scope(self.0.state > 1, REQUEST)
     }
@@ -339,16 +380,28 @@ impl<const REQUEST: usize> Drop for FixedHeader<REQUEST> {
 
 /// A move-only four-byte reference ticket fits its existing tail space.
 pub(crate) struct ReferenceAllocation {
-    index: u32,
+    // The high bit records a potentially shared property source, including
+    // for an uncharged reference. Keep the reference payload at 64 bytes.
+    index: Cell<u32>,
     _thread: PhantomData<Rc<()>>,
 }
 
 impl ReferenceAllocation {
+    const SHARED: u32 = 1 << 31;
+
+    pub(crate) fn mark_shared_source(&self) {
+        self.index.set(self.index.get() | Self::SHARED);
+    }
+
+    pub(crate) fn may_share_source(&self) -> bool {
+        self.index.get() & Self::SHARED != 0
+    }
+
     pub(crate) fn new() -> Self {
         let index = if crate::mem::accounting_paused() {
             0
         } else {
-            let raw = crate::mem::next_is_raw();
+            let raw = crate::mem::take_slab_raw();
             let record = Allocation {
                 epoch: NonZeroU64::new(epoch()).unwrap(),
                 raw,
@@ -365,6 +418,7 @@ impl ReferenceAllocation {
                     None => {
                         let index = u32::try_from(ledger.records.len() + 1)
                             .expect("allocation ledger exhausted");
+                        assert!(index < Self::SHARED, "allocation ledger exhausted");
                         ledger.records.push(Some(record));
                         index
                     }
@@ -372,30 +426,27 @@ impl ReferenceAllocation {
             })
         };
         Self {
-            index,
+            index: Cell::new(index),
             _thread: PhantomData,
         }
-    }
-
-    pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
-        crate::mem::owned_allocation_scope(self.index != 0)
     }
 }
 
 impl Drop for ReferenceAllocation {
     fn drop(&mut self) {
-        if self.index == 0 {
+        let index = self.index.get() & !Self::SHARED;
+        if index == 0 {
             return;
         }
         // TLS destruction already drops any remaining ledger records.
         let record = LEDGER
             .try_with(|ledger| {
                 let mut ledger = ledger.borrow_mut();
-                let record = ledger.records[self.index as usize - 1]
+                let record = ledger.records[index as usize - 1]
                     .take()
                     .expect("live reference allocation");
                 let _metadata = crate::mem::pause();
-                ledger.free.push(self.index);
+                ledger.free.push(index);
                 Some(record)
             })
             .ok()

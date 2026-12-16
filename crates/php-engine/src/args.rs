@@ -157,8 +157,7 @@ impl Arguments {
         *self = Self::from(values);
     }
 
-    /// Clear values in-place if exclusively owned so the `Rc<Storage>` and `Vec<ValueSlot>`
-    /// can be recycled with zero heap deallocation.
+    /// Keep exclusive slot metadata for reuse after releasing the call's arguments.
     pub(crate) fn clear_for_pool(&mut self) -> bool {
         if let Some(storage) = &self.storage
             && KernelRc::strong_count(storage) == 1
@@ -166,7 +165,9 @@ impl Arguments {
             && storage.values.borrow().capacity() > 0
         {
             storage.values.borrow_mut().clear();
-            storage.backing.borrow_mut().clear();
+            // A refill replaces the backing unconditionally. Only the slot
+            // metadata is reusable, so release the completed call's charge.
+            *storage.backing.borrow_mut() = ArgumentValues::default();
             self.start = 0;
             self.end = usize::MAX;
             return true;
@@ -734,6 +735,19 @@ mod tests {
         drop(rest.replace(0, Zval::Long(4)));
         assert!(matches!(&*args.at(1), Zval::Long(4)));
         assert_eq!(rest.len(), 2);
+    }
+
+    #[test]
+    fn pooling_slots_releases_the_completed_call_buffer() {
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        let mut values = ArgumentValues::with_capacity(17);
+        values.push(Zval::Long(1));
+        let mut args = Arguments::from(values);
+        assert!(crate::mem::usage_now() > before);
+        assert!(args.clear_for_pool());
+        assert!(args.is_empty());
+        assert_eq!(crate::mem::usage_now(), before);
     }
 
     #[test]

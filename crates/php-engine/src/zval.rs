@@ -92,38 +92,27 @@ impl ZStr {
         let string = Self::from_slice(bytes);
         (!crate::mem::overflow_pending()).then_some(string)
     }
+    #[inline(always)]
     pub fn empty() -> ZStr {
-        thread_local!(static EMPTY: ZStr = ZStr::with_flags(Vec::new(), true, false));
-        EMPTY.with(|e| e.clone())
+        ZStr(StringHandle::static_empty(false))
     }
     /// PHP uses a permanent empty string and one interned string per byte.
+    #[inline(always)]
     pub(crate) fn interned_empty() -> ZStr {
-        thread_local! {
-            static EMPTY: ZStr = {
-                let _metadata = crate::mem::pause();
-                ZStr::with_flags(Vec::new(), true, true)
-            };
-        }
-        EMPTY.with(Clone::clone)
+        ZStr(StringHandle::static_empty(true))
     }
 
+    #[inline(always)]
     pub(crate) fn one_byte(byte: u8) -> ZStr {
-        thread_local! {
-            static BYTES: [ZStr; 256] = {
-                let _metadata = crate::mem::pause();
-                std::array::from_fn(|index| ZStr::with_flags(vec![index as u8], index < 128, true))
-            };
-        }
-        BYTES.with(|bytes| bytes[usize::from(byte)].clone())
+        ZStr(StringHandle::static_byte(byte))
     }
 
     /// Empty and one-byte strings are interned (`string_finit_fast`).
     pub fn finit_fast(v: Vec<u8>) -> ZStr {
-        if v.len() <= 1 {
-            let valid = v.first().is_none_or(|c| *c < 0x80);
-            Self::with_flags(v, valid, true)
-        } else {
-            Self::new(v)
+        match v.as_slice() {
+            [] => Self::interned_empty(),
+            [b] => Self::one_byte(*b),
+            _ => Self::new(v),
         }
     }
     #[inline]
@@ -331,9 +320,7 @@ pub struct Reference {
     pub val: RefCell<Zval>,
     /// Typed properties this reference is bound to (`REF_TYPE_SOURCES`).
     pub sources: RefCell<Vec<crate::class::PropInfoRef>>,
-    /// A declaration may belong to multiple object slots after a clone
-    /// or a second binding. Ordinary external aliases do not set this bit.
-    pub(crate) may_share_source: std::cell::Cell<bool>,
+    pub(crate) allocation: crate::heap_allocation::ReferenceAllocation,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: std::cell::Cell<u32>,
 }
@@ -386,12 +373,18 @@ impl ZRef {
     }
 
     pub fn new(v: Zval) -> ZRef {
-        Self::from_rc(KernelRc::new(Reference {
+        #[cfg(test)]
+        let observation =
+            crate::mem::SlabObservation::new(crate::heap_allocation::REFERENCE_REQUEST, true);
+        let owner = KernelRc::new(Reference {
             val: RefCell::new(v),
             sources: RefCell::new(Vec::new()),
-            may_share_source: std::cell::Cell::new(false),
+            allocation: crate::heap_allocation::ReferenceAllocation::new(),
             gc_idx: std::cell::Cell::new(0),
-        }))
+        });
+        #[cfg(test)]
+        observation.attach(KernelRc::as_ptr(&owner) as usize);
+        Self::from_rc(owner)
     }
     #[inline]
     pub fn get(&self) -> Zval {
@@ -428,7 +421,7 @@ impl ZRef {
             .iter()
             .any(|s| crate::class::PropInfoRef::ptr_eq(s, info))
         {
-            self.0.may_share_source.set(true);
+            self.0.allocation.mark_shared_source();
         } else {
             sources.push(info.clone());
         }
@@ -616,8 +609,14 @@ impl Zval {
             Zval::Obj(_) => Ty::Object,
             Zval::Resource(_) => Ty::Resource,
             Zval::Indirect(_) => Ty::Indirect,
-            Zval::Ref(r) => r.borrow().ty(),
+            Zval::Ref(r) => Self::ty_ref(r),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ty_ref(r: &ZRef) -> Ty {
+        r.borrow().ty()
     }
 
     /// `get_type_by_const`/`zval_type_name`: "int", "string", ...

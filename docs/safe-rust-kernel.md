@@ -7,6 +7,12 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
 
 ## Ownership contracts
 
+- **Bytecode dispatch.** All targets execute the same Rust `Op` slice in
+  `Vm::run_ops`. Keep fast paths in the VM, where they can match `Zval`
+  variants and borrow slots directly. Check guards before consuming operands.
+  On a miss, resume at the first unconsumed instruction and end frame borrows
+  before calling a handler that can reenter PHP. Keep resolved targets in the
+  request-local caches on `OpArray`.
 - **Values and references.** `Zval`, `ZObj` and `ZRef` retain their compact
   64-bit-target layouts. A temporary `ReadPin` preserves a read without adding
   a PHP owner or notifying the collector when a non-final pin is released.
@@ -98,7 +104,11 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   use the full logical index range without allocating a slab. Full array
   snapshots reserve for the live entry count before projecting the values.
 - **Strings.** A borrowed slice is copied directly into the final string
-  allocation. Its source can be released immediately. Only operations with
+  allocation. Its source can be released immediately. A transferred byte
+  buffer keeps its allocation, capacity and request ownership. A unique
+  handle can return that buffer directly. A shared handle copies only the
+  live bytes. Writes reuse an exclusive buffer or detach shared bytes into
+  inline string storage. Only operations with
   short-string interning semantics use `from_slice_fast`. An ASCII case
   conversion that changes no bytes can retain the original handle. Mutating
   a payload requires unique ownership and clears the hash and view flags.

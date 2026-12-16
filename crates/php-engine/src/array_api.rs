@@ -192,6 +192,17 @@ impl ZArray {
             body: ArrayStorage::new(body),
         }
     }
+
+    #[inline]
+    pub(crate) fn set_immutable(&self) {
+        self.body.borrow().immutable.set(true);
+    }
+
+    #[inline]
+    pub(crate) fn is_immutable(&self) -> bool {
+        self.body.borrow().immutable.get()
+    }
+
     scalar_queries! {
         len -> usize, is_empty -> bool, next_index -> i64,
         generation -> u32, foreach_epoch -> u32, foreach_offset -> i64,

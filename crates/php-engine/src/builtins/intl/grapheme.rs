@@ -439,7 +439,9 @@ fn strpos_utf16(
             }
         }
     } else {
-        char_pos = usearch_next_from(src, bi, offset_pos, &mut status);
+        // ICU can return a contraction that starts before the requested
+        // offset. A single forward search accepts that match.
+        char_pos = unsafe { icu::usearch_next(src, &mut status) };
     }
     if icu::u_failure(status) {
         super::set_error_code(vm, status);
@@ -534,11 +536,9 @@ fn do_strpos(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool, last: bool) -> Zv
         return Zval::Null;
     };
     let offset = l as i32;
-    let explicit_locale =
-        has_arg(a, 3) && !arg(a, 3).is_null() && !vm.zval_to_bytes_silent(&arg(a, 3)).is_empty();
     let locale = locale_arg(vm, a);
-    let hay_ascii = !explicit_locale && ascii_check(&haystack).is_some();
-    let needle_ascii = !explicit_locale && ascii_check(&needle).is_some();
+    let hay_ascii = ascii_check(&haystack).is_some();
+    let needle_ascii = ascii_check(&needle).is_some();
     let noffset = if offset >= 0 {
         offset as usize
     } else {
@@ -792,14 +792,8 @@ fn do_strstr(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool) -> Zval {
     let haystack = vm.zval_to_bytes_silent(&arg(a, 0));
     let needle = vm.zval_to_bytes_silent(&arg(a, 1));
     let part = crate::vm::ops::truthy(&arg(a, 2));
-    let explicit_locale =
-        has_arg(a, 3) && !arg(a, 3).is_null() && !vm.zval_to_bytes_silent(&arg(a, 3)).is_empty();
     let locale = locale_arg(vm, a);
-    if !explicit_locale
-        && !ignore_case
-        && ascii_check(&haystack).is_some()
-        && ascii_check(&needle).is_some()
-    {
+    if !ignore_case && ascii_check(&haystack).is_some() && ascii_check(&needle).is_some() {
         return match find(&haystack, &needle, 0) {
             Some(off) => {
                 if part {

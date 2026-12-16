@@ -4,14 +4,14 @@
 //! A hit validates every runtime query made by compilation, replays deferred
 //! auto-global activation, then instantiates fresh request-owned declarations.
 //! Unsupported environments/values and anonymous-class RTD allocation use the
-//! original compiler. Source reads and encoding diagnostics happen before here.
+//! original compiler. Encoding diagnostics run before template instantiation.
 
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use php_ast::retained::{Footprint, Measure, retained_bytes};
 use serde::{Deserialize, Serialize};
@@ -469,10 +469,14 @@ fn bind_strings(entry: &Entry, env: &dyn CompileEnv) -> Option<Vec<ZStr>> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Entry {
+pub(crate) struct Entry {
     bindings: Vec<StringBinding>,
     source: Vec<u8>,
     short_tags: bool,
+    // Only the lexical test is independent of request settings. Never persist
+    // it in file caches or memoize the resulting diagnostics.
+    #[serde(skip)]
+    encoding_candidate: OnceLock<bool>,
     template: Template,
     reads: Vec<Read>,
     globals: Vec<Vec<u8>>,
@@ -551,6 +555,7 @@ impl Measure for Entry {
             bindings,
             source,
             short_tags: _,
+            encoding_candidate: _,
             template,
             reads,
             globals,
@@ -678,7 +683,7 @@ pub(crate) fn invalidate_path(filename: &[u8]) {
     });
 }
 
-fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {
+pub(crate) fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {
     let _arena = crate::mem::pause();
     let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
     let entry = cache.entries.get(filename)?;
@@ -766,6 +771,7 @@ const WORKER_REVALIDATE_FREQ: std::time::Duration = std::time::Duration::from_se
 
 struct WorkerEntry {
     stat: StatKey,
+    path_epoch: u64,
     checked_at: std::time::Instant,
     short_tags: bool,
     relax_missing_class: bool,
@@ -896,13 +902,19 @@ pub(crate) fn lookup_worker_fast(
         if entry.short_tags != short_tags {
             return None;
         }
-        if now.duration_since(entry.checked_at) >= WORKER_REVALIDATE_FREQ {
+        // A path invalidation can mean a different file occupies the same name
+        // even within the worker's normal revalidation interval.
+        let path_epoch = crate::builtins::fs::fast_path_epoch();
+        if entry.path_epoch != path_epoch
+            || now.duration_since(entry.checked_at) >= WORKER_REVALIDATE_FREQ
+        {
             let stat = std::fs::metadata(path)
                 .ok()
                 .and_then(|md| StatKey::from_metadata(&md))?;
             if entry.stat != stat {
                 return None;
             }
+            entry.path_epoch = path_epoch;
             entry.checked_at = now;
         }
         if entry.dirty && !entry.funcs_with_statics.is_empty() {
@@ -945,6 +957,7 @@ pub(crate) fn store_worker_from_cache(
     env: &dyn CompileEnv,
     filename: &[u8],
     stat: StatKey,
+    path_epoch: u64,
     short_tags: bool,
     src: &[u8],
 ) {
@@ -986,6 +999,7 @@ pub(crate) fn store_worker_from_cache(
             filename.to_vec(),
             WorkerEntry {
                 stat,
+                path_epoch,
                 checked_at: now,
                 short_tags,
                 relax_missing_class,
@@ -1318,17 +1332,28 @@ pub(crate) fn lookup_cached(
     src: &[u8],
     short_tags: bool,
 ) -> Option<CompiledFile> {
-    let entry = lookup(filename, src, short_tags)?;
-    // No lock is held while querying the request or allocating its code.
-    if !entry.reads.iter().all(|read| read.matches(env)) {
-        return None;
+    lookup(filename, src, short_tags)?.instantiate_cached(env)
+}
+
+impl Entry {
+    pub(crate) fn has_encoding_declare(&self) -> bool {
+        *self
+            .encoding_candidate
+            .get_or_init(|| crate::vm::include::has_encoding_declare(&self.source, self.short_tags))
     }
-    let bindings = bind_strings(&entry, env)?;
-    for name in &entry.globals {
-        env.auto_global(name);
+
+    pub(crate) fn instantiate_cached(&self, env: &dyn CompileEnv) -> Option<CompiledFile> {
+        // No lock is held while querying the request or allocating its code.
+        if !self.reads.iter().all(|read| read.matches(env)) {
+            return None;
+        }
+        let bindings = bind_strings(self, env)?;
+        for name in &self.globals {
+            env.auto_global(name);
+        }
+        record_hit();
+        Some(self.template.instantiate(&bindings))
     }
-    record_hit();
-    Some(entry.template.instantiate(&bindings))
 }
 
 fn freeze_entry(
@@ -1375,6 +1400,7 @@ fn freeze_entry(
         bindings,
         source: src.to_vec(),
         short_tags,
+        encoding_candidate: OnceLock::new(),
         template,
         reads,
         globals,
@@ -1696,6 +1722,22 @@ mod tests {
                 .iter()
                 .any(|op| op.code == Opcode::DeclareClass)
         );
+    }
+
+    #[test]
+    fn encoding_scan_is_bound_to_source_and_short_tag_mode() {
+        let env = Env::default();
+        let name = b"cache-encoding-mode.php";
+        let src = b"<? declare(encoding='UTF-8');";
+        for short in [false, true, false] {
+            run(&env, name, src, short).unwrap();
+            let entry = lookup(name, src, short).unwrap();
+            assert!(entry.encoding_candidate.get().is_none());
+            assert_eq!(entry.has_encoding_declare(), short);
+            let hit = lookup(name, src, short).unwrap();
+            assert_eq!(hit.encoding_candidate.get(), Some(&short));
+            assert!(lookup(name, b"<? declare(encoding='ASCII');", short).is_none());
+        }
     }
 
     #[test]

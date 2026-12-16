@@ -767,7 +767,7 @@ pub struct VmState {
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
     /// `BG(realpath_cache)`: resolved entries keyed by the requested path.
-    pub(crate) realpath_cache: indexmap::IndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
+    pub(crate) realpath_cache: crate::builtins::fs::RealpathCache,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -1250,7 +1250,7 @@ impl Vm<'_> {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
-            realpath_cache: indexmap::IndexMap::new(),
+            realpath_cache: Default::default(),
             rand: Default::default(),
             ext: Default::default(),
             extensions,
@@ -2455,6 +2455,7 @@ impl Vm<'_> {
                 return None;
             }
         };
+        crate::builtins::fs::cache_main_script(self, path.as_os_str().as_bytes(), filename);
         self.execute_source(&src, filename, want_retval, false)
     }
 
@@ -2472,14 +2473,6 @@ impl Vm<'_> {
         #[cfg(feature = "ext-libxml")]
         let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         self.main_file = ZStr::from_slice(filename);
-        // the main script is opened through VCWD_REALPATH, so its absolute
-        // name and every directory above it enter BG(realpath_cache)
-        if !direct {
-            for prefix in crate::builtins::fs::realpath_prefixes(filename) {
-                crate::builtins::fs::realpath_cache_add(self, prefix, prefix, true);
-            }
-            crate::builtins::fs::realpath_cache_add(self, filename, filename, false);
-        }
         if !self.start_request() {
             return None;
         }

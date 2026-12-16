@@ -339,39 +339,122 @@ fn pathinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         .unwrap_or_else(Zval::empty_str)
 }
 
-pub(crate) struct RealpathCacheEntry {
+struct RealpathCacheEntry {
     resolved: Vec<u8>,
     is_dir: bool,
     expires: i64,
 }
 
-/// `realpath_cache_add` (virtual_cwd.c:389): a resolved absolute path,
-/// with `expires = t + ttl`. The realpath walk adds every existing path
-/// component, which is what `realpath_cache_get()` lists.
-pub(crate) fn realpath_cache_add(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool) {
-    let expires = realpath_cache_expiry(vm, crate::builtins::datetime::now_secs());
-    realpath_cache_store(vm, path, resolved, is_dir, expires);
+#[derive(Default)]
+pub(crate) struct RealpathCache {
+    entries: indexmap::IndexMap<Vec<u8>, RealpathCacheEntry>,
+    bytes: usize,
 }
 
-fn realpath_cache_expiry(vm: &Vm, now: i64) -> i64 {
-    let ttl = match vm.ini.get(b"realpath_cache_ttl".as_slice()) {
-        Some(v) => crate::vm::ops::to_long(&Zval::Str(v.clone())),
-        None => 120,
-    };
-    now + ttl
-}
+impl RealpathCache {
+    // virtual_cwd.c:391 counts the bucket and NUL-terminated path. Identical
+    // names share their storage in the reported size.
+    fn cost(path: &[u8], resolved: &[u8]) -> usize {
+        48 + path.len()
+            + 1
+            + if path == resolved {
+                0
+            } else {
+                resolved.len() + 1
+            }
+    }
 
-fn realpath_cache_store(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool, expires: i64) {
-    if let Some(entry) = vm.realpath_cache.get_mut(path) {
-        if entry.resolved != resolved {
-            entry.resolved.clear();
-            entry.resolved.extend_from_slice(resolved);
+    fn remove(&mut self, path: &[u8]) {
+        if let Some(entry) = self.entries.shift_remove(path) {
+            self.bytes -= Self::cost(path, &entry.resolved);
         }
-        entry.is_dir = is_dir;
-        entry.expires = expires;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+fn realpath_cache_limit(vm: &Vm) -> usize {
+    if vm
+        .open_basedir_expanded
+        .as_ref()
+        .is_some_and(|s| !s.is_empty())
+        || vm
+            .ini
+            .get(b"open_basedir".as_slice())
+            .is_some_and(|s| !s.is_empty())
+    {
+        return 0;
+    }
+    vm.ini
+        .get(b"realpath_cache_size".as_slice())
+        .map(|v| super::errfuncs::parse_quantity(v).0.max(0) as usize)
+        .unwrap_or(4 * 1024 * 1024)
+}
+
+fn realpath_cache_ttl(vm: &Vm) -> i64 {
+    vm.ini
+        .get(b"realpath_cache_ttl".as_slice())
+        .map_or(120, |v| crate::vm::ops::to_long(&Zval::Str(v.clone())))
+}
+
+fn cached_path<'a>(vm: &'a Vm, path: &[u8], now: i64) -> Option<&'a RealpathCacheEntry> {
+    vm.realpath_cache
+        .entries
+        .get(path)
+        .filter(|e| e.expires >= now || realpath_cache_ttl(vm) == 0)
+}
+
+/// The main script is opened under its supplied name. A directory link or
+/// a ".." component can give that name different realpath cache keys.
+pub(crate) fn cache_main_script(vm: &mut Vm, supplied: &[u8], canonical: &[u8]) {
+    let full = absolute_path(&vm.cwd, supplied);
+    if full == canonical || vm.sandbox.is_some() {
+        cache_opened_script(vm, canonical);
+    } else if realpath_cache_limit(vm) != 0 {
+        let _ = request_realpath(vm, &full);
+    }
+}
+
+/// The host already opened a canonical script name. Reuse that result
+/// when seeding its path and ancestors instead of repeating the stat walk.
+pub(crate) fn cache_opened_script(vm: &mut Vm, path: &[u8]) {
+    let limit = realpath_cache_limit(vm);
+    if limit == 0 {
         return;
     }
-    vm.realpath_cache.insert(
+    let now = crate::builtins::datetime::now_secs();
+    if cached_path(vm, path, now).is_some() {
+        return;
+    }
+    for slash in memchr::memchr_iter(b'/', path).filter(|&i| i != 0) {
+        let prefix = &path[..slash];
+        realpath_cache_store(vm, prefix, prefix, true, now, limit);
+    }
+    realpath_cache_store(vm, path, path, false, now, limit);
+}
+
+fn realpath_cache_store(
+    vm: &mut Vm,
+    path: &[u8],
+    resolved: &[u8],
+    is_dir: bool,
+    now: i64,
+    limit: usize,
+) {
+    // Do not extend an existing parent's lifetime on each child lookup.
+    if limit == 0 || cached_path(vm, path, now).is_some() {
+        return;
+    }
+    vm.realpath_cache.remove(path);
+    let bytes = RealpathCache::cost(path, resolved);
+    if vm.realpath_cache.bytes.saturating_add(bytes) > limit {
+        return;
+    }
+    let expires = now.saturating_add(realpath_cache_ttl(vm));
+    vm.realpath_cache.entries.insert(
         path.to_vec(),
         RealpathCacheEntry {
             resolved: resolved.to_vec(),
@@ -379,21 +462,16 @@ fn realpath_cache_store(vm: &mut Vm, path: &[u8], resolved: &[u8], is_dir: bool,
             expires,
         },
     );
-}
-
-/// Every existing prefix of the resolved path, deepest first: the walk in
-/// `tsrm_realpath_r` caches each component as it recurses (`save && start`).
-pub(crate) fn realpath_prefixes(resolved: &[u8]) -> impl Iterator<Item = &[u8]> {
-    memchr::memchr_iter(b'/', resolved)
-        .rev()
-        .take_while(|&i| i != 0)
-        .map(|i| &resolved[..i])
+    vm.realpath_cache.bytes += bytes;
 }
 
 /// `realpath_cache_get()` (filestat.c:1109).
 fn realpath_cache_get(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut out = ZArray::new();
-    for (path, entry) in &vm.realpath_cache {
+    // Buckets are visited in ascending order, newest collision first.
+    let mut entries: Vec<_> = vm.realpath_cache.entries.iter().rev().collect();
+    entries.sort_by_cached_key(|(path, _)| realpath_cache_key(path) % 1024);
+    for (path, entry) in entries {
         let mut e = ZArray::new();
         // the bucket key is FNV-1a over the requested path
         let key = realpath_cache_key(path);
@@ -426,20 +504,117 @@ fn realpath_cache_key(path: &[u8]) -> u64 {
 }
 
 fn realpath_cache_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    // sizeof(realpath_cache_bucket) + path_len + 1, plus realpath_len + 1
-    // when the resolved name differs (virtual_cwd.c:391)
-    let n: usize = vm
-        .realpath_cache
-        .iter()
-        .map(|(p, entry)| {
-            let mut size = 48 + p.len() + 1;
-            if entry.resolved != *p {
-                size += entry.resolved.len() + 1;
+    Zval::Long(vm.realpath_cache.bytes as i64)
+}
+
+/// Resolve local paths through the same request cache used by realpath().
+pub(crate) fn request_realpath(vm: &mut Vm, full: &[u8]) -> Option<Vec<u8>> {
+    let limit = realpath_cache_limit(vm);
+    if limit == 0 || !full.starts_with(b"/") || vm.sandbox.is_some() {
+        return tsrm_realpath(full);
+    }
+    let now = crate::builtins::datetime::now_secs();
+    resolve_request_path(vm, full, now, limit, 0, false).map(|(path, _)| path)
+}
+
+// virtual_cwd.c:502-996 looks up the requested spelling before walking its
+// parent. Only a symlink starts another walk. Ordinary components use an
+// explicit stack so deep paths don't consume the interpreter's native stack.
+fn resolve_request_path(
+    vm: &mut Vm,
+    mut path: &[u8],
+    now: i64,
+    limit: usize,
+    depth: u32,
+    mut need_dir: bool,
+) -> Option<(Vec<u8>, bool)> {
+    let original_len = path.len();
+    enum Step<'a> {
+        Parent,
+        Append {
+            key: &'a [u8],
+            name: &'a [u8],
+            is_dir: bool,
+        },
+    }
+    let mut steps = smallvec::SmallVec::<[Step<'_>; 4]>::new();
+    let (mut resolved, mut is_dir) = loop {
+        if path.len() <= 1 {
+            break (b"/".to_vec(), true);
+        }
+        let slash = memchr::memrchr(b'/', path)?;
+        let name = &path[slash + 1..];
+        let parent = &path[..slash];
+        if matches!(name, b"" | b"." | b"..") {
+            if name == b".." {
+                // Pop only after resolving the preceding directory and any links.
+                steps.push(Step::Parent);
             }
-            size
-        })
-        .sum();
-    Zval::Long(n as i64)
+            path = parent;
+            need_dir = true;
+            continue;
+        }
+        if let Some(entry) = cached_path(vm, path, now) {
+            if need_dir && !entry.is_dir {
+                return None;
+            }
+            let mut result = Vec::with_capacity(entry.resolved.len() + (original_len - path.len()));
+            result.extend_from_slice(&entry.resolved);
+            break (result, entry.is_dir);
+        }
+        vm.realpath_cache.remove(path);
+        let meta = std::fs::symlink_metadata(os_path(path)).ok()?;
+        if meta.is_symlink() {
+            if depth >= 32 {
+                return None;
+            }
+            let target = std::fs::read_link(os_path(path)).ok()?;
+            let target = target.as_os_str().as_bytes();
+            let joined;
+            let next = if target.starts_with(b"/") {
+                target
+            } else {
+                joined = [&path[..=slash], target].concat();
+                &joined
+            };
+            let (result, directory) =
+                resolve_request_path(vm, next, now, limit, depth + 1, need_dir)?;
+            realpath_cache_store(vm, path, &result, directory, now, limit);
+            break (result, directory);
+        }
+        if need_dir && !meta.is_dir() {
+            return None;
+        }
+        steps.push(Step::Append {
+            key: path,
+            name,
+            is_dir: meta.is_dir(),
+        });
+        path = parent;
+        need_dir = true;
+    };
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Parent => {
+                let slash = memchr::memrchr(b'/', &resolved)?;
+                resolved.truncate(slash.max(1));
+                is_dir = true;
+            }
+            Step::Append {
+                key,
+                name,
+                is_dir: directory,
+            } => {
+                if resolved.len() > 1 {
+                    resolved.push(b'/');
+                }
+                resolved.extend_from_slice(name);
+                is_dir = directory;
+                realpath_cache_store(vm, key, &resolved, directory, now, limit);
+            }
+        }
+    }
+    Some((resolved, is_dir))
 }
 
 fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -449,52 +624,21 @@ fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         true => Cow::Owned(vm.cwd.as_bytes().to_vec()),
         false => absolute_path(&vm.cwd, &path),
     };
-    // virtual_cwd.c:592: the walk consults BG(realpath_cache) first, so a
-    // path resolved earlier keeps its answer until the bucket expires or
-    // clearstatcache(true, ...) drops it
-    let now = crate::builtins::datetime::now_secs();
-    if vm.fpm_fast_cache
-        && !vm.realpath_cache.contains_key(full.as_ref())
+    let resolved = if vm.fpm_fast_cache
+        && !vm.realpath_cache.entries.contains_key(full.as_ref())
         && let Some(hit) = fast_realpath_lookup_any(full.as_ref())
     {
-        return match hit {
-            Some(resolved) => Zval::from(resolved),
-            None => Zval::Bool(false),
-        };
-    }
-    let cached = vm
-        .realpath_cache
-        .get(full.as_ref())
-        .filter(|entry| entry.expires >= now)
-        .map(|entry| entry.resolved.clone());
-    let resolved = if let Some(resolved) = cached {
-        resolved
+        hit
     } else {
-        vm.realpath_cache.shift_remove(full.as_ref());
-        if let Some(is_dir) = realpath_cached_parent(vm, &full, now) {
-            realpath_cache_store(vm, &full, &full, is_dir, realpath_cache_expiry(vm, now));
-            full.as_ref().to_vec()
+        request_realpath(vm, &full)
+    };
+    let Some(resolved) = resolved else {
+        // With the cwd deleted, "." keeps its literal meaning (bug #77484).
+        return if matches!(path.as_ref(), b"." | b"./") {
+            Zval::Str(ZStr::from("."))
         } else {
-            // virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
-            // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
-            // non-existent final component fails even when the target exists.
-            match tsrm_realpath_with_kind(&full) {
-                Some((p, is_dir)) => {
-                    // PHP passes the same timestamp through the recursive walk.
-                    let expires = realpath_cache_expiry(vm, now);
-                    for prefix in realpath_prefixes(&p) {
-                        realpath_cache_store(vm, prefix, prefix, true, expires);
-                    }
-                    realpath_cache_store(vm, &full, &p, is_dir, expires);
-                    p
-                }
-                // with the cwd deleted, "." keeps its literal meaning (bug #77484)
-                None if matches!(path.as_ref(), b"." | b"./") => {
-                    return Zval::Str(ZStr::from("."));
-                }
-                None => return Zval::Bool(false),
-            }
-        }
+            Zval::Bool(false)
+        };
     };
     // file.c:2134: VCWD_REALPATH runs first, then the resolved path is checked.
     if check_open_basedir(vm, &resolved) {
@@ -503,24 +647,6 @@ fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::new(resolved))
 }
 
-// PHP calls `lstat` on the final component before resolving its parent.
-// A cached canonical parent makes that recursion unnecessary. Symlinks still
-// go through the resolver, which reads and resolves their targets.
-fn realpath_cached_parent(vm: &Vm, full: &[u8], now: i64) -> Option<bool> {
-    let slash = memchr::memrchr(b'/', full)?;
-    let (parent, leaf) = (&full[..slash], &full[slash + 1..]);
-    if matches!(leaf, b"" | b"." | b"..") {
-        return None;
-    }
-    let entry = vm.realpath_cache.get(parent)?;
-    if !entry.is_dir || entry.expires < now || entry.resolved != parent {
-        return None;
-    }
-    let metadata = std::fs::symlink_metadata(os_path(full)).ok()?;
-    (!metadata.file_type().is_symlink()).then(|| metadata.is_dir())
-}
-
-/// `tsrm_realpath_r` (virtual_cwd.c:489) for absolute paths, `CWD_REALPATH`.
 struct FastRealpathEntry {
     resolved: Option<Vec<u8>>,
     expires: std::time::Instant,
@@ -540,6 +666,10 @@ thread_local! {
         std::cell::RefCell::new((0, crate::array::FastHashMap::default()));
 }
 
+pub(crate) fn fast_path_epoch() -> u64 {
+    FAST_REALPATH_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) fn clear_fast_realpath_cache() {
     FAST_REALPATH_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     FAST_REALPATH_CACHE.with(|c| c.borrow_mut().1.clear());
@@ -547,7 +677,7 @@ pub(crate) fn clear_fast_realpath_cache() {
 }
 
 fn fast_stat_lookup(full: &[u8]) -> Option<Option<StatBuf>> {
-    let epoch = FAST_REALPATH_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = fast_path_epoch();
     let now = std::time::Instant::now();
     FAST_STAT_CACHE.with(|c| {
         let mut guard = c.borrow_mut();
@@ -583,7 +713,7 @@ fn fast_stat_store(full: Vec<u8>, stat: Option<StatBuf>) {
 }
 
 fn fast_realpath_lookup_any(path: &[u8]) -> Option<Option<Vec<u8>>> {
-    let epoch = FAST_REALPATH_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = fast_path_epoch();
     let now = std::time::Instant::now();
     FAST_REALPATH_CACHE.with(|c| {
         let mut guard = c.borrow_mut();
@@ -2161,7 +2291,7 @@ fn clearstatcache(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if has_arg(args, 1) && !path.is_null() && !matches!(&path, Zval::Str(st) if st.is_empty()) {
             let path = path_bytes(vm, &path);
             // realpath_cache_del: only that one bucket
-            vm.realpath_cache.shift_remove(path.as_slice());
+            vm.realpath_cache.remove(&path);
         } else {
             vm.realpath_cache.clear();
         }
@@ -2308,7 +2438,7 @@ fn rmdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // plain_wrapper.c:1560 clears both caches after rmdir
             vm.ext.stat_cache.clear();
-            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
+            clear_fast_realpath_cache();
             vm.realpath_cache.clear();
             Zval::Bool(true)
         }
@@ -2370,7 +2500,7 @@ fn unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // plain_wrapper.c:1320 clears the stat and realpath caches
             vm.ext.stat_cache.clear();
-            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
+            clear_fast_realpath_cache();
             vm.realpath_cache.clear();
             Zval::Bool(true)
         }
@@ -2463,7 +2593,7 @@ fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Ok(()) => {
             // plain_wrapper.c:1428 clears the stat and realpath caches
             vm.ext.stat_cache.clear();
-            FAST_STAT_CACHE.with(|c| c.borrow_mut().1.clear());
+            clear_fast_realpath_cache();
             vm.realpath_cache.clear();
             Zval::Bool(true)
         }

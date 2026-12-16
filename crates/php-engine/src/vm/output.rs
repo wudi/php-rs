@@ -465,33 +465,44 @@ impl Vm<'_> {
         let observe = self.ext.xdebug.is_some();
         #[cfg(not(feature = "ext-xdebug"))]
         let observe = false;
-        if !self.send_default_content_type || !(self.sapi_header_keep || observe) {
+        if !self.send_default_content_type {
             return;
         }
+        self.send_default_content_type = false;
         let charset = self
             .ini
             .get(b"default_charset".as_slice())
-            .map(|v| v.to_vec())
-            .unwrap_or_else(|| b"UTF-8".to_vec());
+            .map_or(&b"UTF-8"[..], |v| v.as_bytes());
         let mimetype = self
             .ini
             .get(b"default_mimetype".as_slice())
-            .map(|v| v.to_vec())
-            .unwrap_or_else(|| b"text/html".to_vec());
-        let mut ct = b"Content-type: ".to_vec();
-        ct.extend_from_slice(&mimetype);
-        if !charset.is_empty() && mimetype.starts_with(b"text/") {
-            ct.extend_from_slice(b"; charset=");
-            ct.extend_from_slice(&charset);
+            .map_or(&b"text/html"[..], |v| v.as_bytes());
+        if mimetype.is_empty() {
+            return;
         }
-        #[cfg(feature = "ext-xdebug")]
-        if let Some(state) = self.ext.xdebug.as_mut() {
-            state.headers.push(ct.clone());
+        // SAPI.c retains the type until request shutdown, even when the
+        // CLI discards the outgoing header list.
+        let mut value = mimetype.to_vec();
+        if !charset.is_empty()
+            && mimetype
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"text/"))
+        {
+            value.extend_from_slice(b"; charset=");
+            value.extend_from_slice(charset);
         }
-        if self.sapi_header_keep {
-            self.headers.push(ct);
+        if self.sapi_header_keep || observe {
+            let mut ct = b"Content-type: ".to_vec();
+            ct.extend_from_slice(&value);
+            #[cfg(feature = "ext-xdebug")]
+            if let Some(state) = self.ext.xdebug.as_mut() {
+                state.headers.push(ct.clone());
+            }
+            if self.sapi_header_keep {
+                self.headers.push(ct);
+            }
         }
-        self.send_default_content_type = false;
+        self.mimetype = Some(ZStr::new(value));
     }
 
     /// `header_remove($name)` for the cli-server: drop every line of that name.

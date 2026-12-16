@@ -11,20 +11,96 @@
 //! reclaimed as soon as the top-of-stack drops past them.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ptr::{self, NonNull};
 
 use crate::zval::Zval;
 
-/// 16,384 `Zval` slots = 256 KiB contiguous L2-cache-resident stack.
-const STACK_SLOTS: usize = 16_384;
+/// 256 KiB aligned segment: header at offset 0, followed by 16,380 `Zval` slots.
+/// Aligning the segment to `SEGMENT_SIZE` allows `free_frame_slots(ptr, count)`
+/// to locate the header via a single bitmask (`ptr & !(SEGMENT_SIZE - 1)`) with
+/// zero TLS lookups (`_tlv_get_addr`).
+const SEGMENT_SIZE: usize = 256 * 1024;
+const HEADER_BYTES: usize = 64;
+const STACK_SLOTS: usize = (SEGMENT_SIZE - HEADER_BYTES) / size_of::<Zval>();
 /// Maximum single-frame size served from `VmStack` (larger frames use `RequestHeap`).
 const MAX_FRAME_SLOTS: usize = 512;
 
-struct VmStack {
-    base: *mut Zval,
+#[repr(C, align(64))]
+struct VmStackHeader {
     sp: usize,
     cap: usize,
+    has_holes: bool,
+    stack: *mut VmStack,
+}
+
+const _: () = {
+    assert!(size_of::<VmStackHeader>() <= HEADER_BYTES);
+    assert!(SEGMENT_SIZE.is_power_of_two());
+    assert!(HEADER_BYTES.is_multiple_of(align_of::<Zval>()));
+};
+
+impl VmStackHeader {
+    unsafe fn release(this: *mut Self) {
+        let layout = Layout::from_size_align(SEGMENT_SIZE, SEGMENT_SIZE).expect("valid VmStack");
+        unsafe { dealloc(this.cast(), layout) };
+    }
+
+    #[inline(always)]
+    unsafe fn slots_base(this: *mut Self) -> *mut Zval {
+        unsafe { (this as *mut u8).add(HEADER_BYTES) as *mut Zval }
+    }
+
+    #[inline(always)]
+    unsafe fn alloc_frame(this: *mut Self, count: usize) -> Option<NonNull<Zval>> {
+        let header = unsafe { &mut *this };
+        let next = header.sp + count;
+        if next > header.cap {
+            return None;
+        }
+        let ptr = unsafe { Self::slots_base(this).add(header.sp) };
+        header.sp = next;
+        // SAFETY: `this` is non-null and `header.sp <= header.cap`.
+        Some(unsafe { NonNull::new_unchecked(ptr) })
+    }
+
+    #[inline(always)]
+    unsafe fn free_frame(this: *mut Self, ptr: NonNull<Zval>, count: usize) {
+        let header = unsafe { &mut *this };
+        let off = unsafe { ptr.as_ptr().offset_from(Self::slots_base(this)) as usize };
+        debug_assert!(header.stack.is_null() || off + count <= header.sp);
+        if off + count == header.sp && !header.has_holes {
+            header.sp = off;
+        } else {
+            unsafe { Self::free_frame_slow(this, off, count) };
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn free_frame_slow(this: *mut Self, off: usize, count: usize) {
+        let header = unsafe { &mut *this };
+        if header.stack.is_null() {
+            // TLS teardown retired this segment. Its sp now counts live
+            // slots, regardless of the order the remaining frames drop in.
+            header.sp -= count;
+            if header.sp == 0 {
+                unsafe { Self::release(this) };
+            }
+            return;
+        }
+        let stack = unsafe { &mut *header.stack };
+        if off + count == header.sp {
+            header.sp = off;
+            stack.reclaim_holes(header);
+        } else {
+            stack.push_hole(header, off, count);
+        }
+    }
+}
+
+struct VmStack {
+    header: *mut VmStackHeader,
     /// Out-of-order freed `(offset, count)` ranges waiting for top-of-stack to
     /// drop down to them. Empty on the normal LIFO path.
     holes: Vec<(usize, usize)>,
@@ -33,78 +109,55 @@ struct VmStack {
 impl VmStack {
     const fn new() -> Self {
         Self {
-            base: ptr::null_mut(),
-            sp: 0,
-            cap: 0,
+            header: ptr::null_mut(),
             holes: Vec::new(),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn init(&mut self) {
-        let layout = Layout::array::<Zval>(STACK_SLOTS).expect("valid VmStack layout");
-        let raw = unsafe { alloc(layout) as *mut Zval };
+    fn init(&mut self) -> *mut VmStackHeader {
+        let layout = Layout::from_size_align(SEGMENT_SIZE, SEGMENT_SIZE).expect("valid VmStack");
+        // Frame reservations share this thread-local segment.
+        let _metadata = crate::mem::pause();
+        let raw = unsafe { alloc(layout) };
         if raw.is_null() {
             handle_alloc_error(layout);
         }
-        // Pre-initialize all slots to `Zval::Undef` once per thread.
-        for i in 0..STACK_SLOTS {
-            unsafe {
-                raw.add(i).write(Zval::Undef);
+        let header = raw as *mut VmStackHeader;
+        unsafe {
+            header.write(VmStackHeader {
+                sp: 0,
+                cap: STACK_SLOTS,
+                has_holes: false,
+                stack: self as *mut VmStack,
+            });
+            let slots = VmStackHeader::slots_base(header);
+            // Pre-initialize all slots to `Zval::Undef` once per thread.
+            for i in 0..STACK_SLOTS {
+                slots.add(i).write(Zval::Undef);
             }
         }
-        self.base = raw;
-        self.sp = 0;
-        self.cap = STACK_SLOTS;
-    }
-
-    #[inline(always)]
-    fn alloc_frame(&mut self, count: usize) -> Option<NonNull<Zval>> {
-        if count == 0 || count > MAX_FRAME_SLOTS {
-            return None;
-        }
-        if self.base.is_null() {
-            self.init();
-        }
-        let next = self.sp + count;
-        if next > self.cap {
-            return None;
-        }
-        let ptr = unsafe { self.base.add(self.sp) };
-        self.sp = next;
-        // SAFETY: `self.base` is non-null and `self.sp <= self.cap`.
-        Some(unsafe { NonNull::new_unchecked(ptr) })
-    }
-
-    #[inline(always)]
-    fn free_frame(&mut self, ptr: NonNull<Zval>, count: usize) {
-        let off = unsafe { ptr.as_ptr().offset_from(self.base) as usize };
-        debug_assert!(off + count <= self.sp);
-        if off + count == self.sp {
-            self.sp = off;
-            if !self.holes.is_empty() {
-                self.reclaim_holes();
-            }
-        } else {
-            self.push_hole(off, count);
-        }
+        self.header = header;
+        VM_STACK_HDR.set(header);
+        header
     }
 
     #[cold]
     #[inline(never)]
-    fn push_hole(&mut self, off: usize, count: usize) {
+    fn push_hole(&mut self, header: &mut VmStackHeader, off: usize, count: usize) {
         let _pause = crate::mem::pause();
         self.holes.push((off, count));
+        header.has_holes = true;
     }
 
     #[cold]
     #[inline(never)]
-    fn reclaim_holes(&mut self) {
+    fn reclaim_holes(&mut self, header: &mut VmStackHeader) {
         loop {
             let mut found = None;
             for (idx, &(off, count)) in self.holes.iter().enumerate() {
-                if off + count == self.sp {
+                if off + count == header.sp {
                     found = Some((idx, off));
                     break;
                 }
@@ -112,30 +165,44 @@ impl VmStack {
             match found {
                 Some((idx, off)) => {
                     self.holes.swap_remove(idx);
-                    self.sp = off;
+                    header.sp = off;
                 }
                 None => break,
             }
         }
+        header.has_holes = !self.holes.is_empty();
     }
 }
 
 impl Drop for VmStack {
     fn drop(&mut self) {
-        if !self.base.is_null() {
-            let layout = Layout::array::<Zval>(self.cap).expect("valid VmStack layout");
-            unsafe {
-                dealloc(self.base as *mut u8, layout);
+        VM_STACK_HDR.set(ptr::null_mut());
+        if !self.header.is_null() {
+            // Other TLS destructors can still own frames. Detach the
+            // segment from TLS until all remaining slots are returned.
+            let header = unsafe { &mut *self.header };
+            header.sp -= self.holes.iter().map(|&(_, count)| count).sum::<usize>();
+            header.stack = ptr::null_mut();
+            header.has_holes = true;
+            if header.sp == 0 {
+                unsafe { VmStackHeader::release(self.header) };
             }
-            self.base = ptr::null_mut();
-            self.sp = 0;
-            self.cap = 0;
+            self.header = ptr::null_mut();
         }
     }
 }
 
 thread_local! {
+    static VM_STACK_HDR: Cell<*mut VmStackHeader> = const { Cell::new(ptr::null_mut()) };
     static VM_STACK: UnsafeCell<VmStack> = const { UnsafeCell::new(VmStack::new()) };
+}
+
+#[cold]
+#[inline(never)]
+fn init_vm_stack() -> *mut VmStackHeader {
+    VM_STACK
+        .try_with(|cell| unsafe { (&mut *cell.get()).init() })
+        .unwrap_or(ptr::null_mut())
 }
 
 /// Bump-allocate `count` pre-`Undef`-initialized `Zval` slots on the thread-local
@@ -143,21 +210,48 @@ thread_local! {
 /// stack segment is full.
 #[inline(always)]
 pub(crate) fn alloc_frame_slots(count: usize) -> Option<NonNull<Zval>> {
-    VM_STACK.with(|cell| unsafe { (&mut *cell.get()).alloc_frame(count) })
+    if count == 0 || count > MAX_FRAME_SLOTS {
+        return None;
+    }
+    let mut hdr = VM_STACK_HDR.get();
+    if hdr.is_null() {
+        hdr = init_vm_stack();
+        if hdr.is_null() {
+            return None;
+        }
+    }
+    unsafe { VmStackHeader::alloc_frame(hdr, count) }
 }
 
 /// Return `count` `Zval` slots (which MUST already be reset to `Zval::Undef`)
-/// back to the thread-local `VmStack`.
+/// back to `VmStack` via aligned-segment masking (zero TLS lookups).
 #[inline(always)]
 pub(crate) unsafe fn free_frame_slots(ptr: NonNull<Zval>, count: usize) {
-    let _ = VM_STACK.try_with(|cell| unsafe {
-        (&mut *cell.get()).free_frame(ptr, count);
-    });
+    let hdr = ptr.as_ptr().map_addr(|a| a & !(SEGMENT_SIZE - 1)) as *mut VmStackHeader;
+    unsafe { VmStackHeader::free_frame(hdr, ptr, count) };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outstanding_slots_survive_stack_teardown() {
+        let mut stack = VmStack::new();
+        let hdr = stack.init();
+        unsafe {
+            let a = VmStackHeader::alloc_frame(hdr, 3).unwrap();
+            let b = VmStackHeader::alloc_frame(hdr, 8).unwrap();
+            let c = VmStackHeader::alloc_frame(hdr, 5).unwrap();
+            free_frame_slots(b, 8);
+            drop(stack);
+            assert_eq!((*hdr).sp, 8);
+            free_frame_slots(a, 3);
+            assert_eq!((*hdr).sp, 5);
+            assert!(matches!(c.as_ref(), Zval::Undef));
+            free_frame_slots(c, 5);
+        }
+    }
 
     #[test]
     fn lifo_and_out_of_order_frame_reclaim() {

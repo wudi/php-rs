@@ -43,14 +43,29 @@ echo json_encode([$x->next(), $y->next(), $x->twice, $y->items,
     $c(), $c(), closureCounter()(), $callable(), $callable(), Choice::One->value,
     (new ReflectionFunction('decorated'))->getAttributes()[0]->newInstance()->a]), "\\n";
 
+class PathMap {
+    public static array $paths = ['source' => [__DIR__ . '/..' . '/lib', __FILE__ . '.php']];
+    public array $dynamic = [__DIR__ . '/lib', REQUEST_VALUE . '/entry'];
+}
+$copy = PathMap::$paths;
+PathMap::$paths['source'][0] = REQUEST_VALUE;
+$defaults = (new ReflectionProperty(PathMap::class, 'paths'))->getDefaultValue();
+echo json_encode([$copy, PathMap::$paths, $defaults, (new PathMap)->dynamic]), "\\n";
 echo __FILE__, "\\n";
 '''
 
 
 CORPUS = (
     'output/owned_buffer_lifecycle.php',
+    'streams/include_realpath_cache.php',
+    'reflection/static_property_defaults.php', 'oop/linked_member_order.php',
+    'oop/property_literal_paths.php', 'oop/trait_autoload_order.php', 'basics/include_replaced_file.php',
     'oop/traits.php', 'oop/inheritance.php', 'oop/trait_abstract_satisfied.php',
     'oop/instance_method_cache.php', 'oop/method_argument_dispatch.php',
+    'oop/method_cache_eviction.php', 'oop/method_receiver_gc.php',
+    'oop/lazy_ghost_retry_storage.php', 'oop/typed_getter_values.php',
+    'functions/temporary_branch_order.php',
+    'functions/resolved_builtin_paths.php', 'functions/variable_array_keys.php',
     'functions/property_builtin_arguments.php', 'oop/property_integer_operands.php',
     'functions/class_constant_defaults.php', 'control_flow/foreach_recycled_snapshot.php',
     'oop/direct_property_paths.php', 'oop/typed_property_comparisons.php',
@@ -194,6 +209,16 @@ def run(binary, root, port):
     (root / 'other.php').write_bytes(LIBRARY)
     stamp = library.stat()
     replies = []
+
+    def get(path):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+        try:
+            conn.request('GET', path)
+            response = conn.getresponse()
+            replies.append((response.status, response.read()))
+        finally:
+            conn.close()
+
     cases = Path(__file__).resolve().parents[1] / 'cases'
     for i, case in enumerate(CORPUS):
         (root / f'case{i}.php').write_bytes((cases / case).read_bytes())
@@ -225,32 +250,24 @@ def run(binary, root, port):
             ]:
                 library.write_bytes(source)
                 os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
-                try:
-                    conn.request('GET', f'/?v={v}&file={file}')
-                    response = conn.getresponse()
-                    replies.append((response.status, response.read()))
-                finally:
-                    conn.close()
+                get(f'/?v={v}&file={file}')
+            # Change only comment delimiters. Both directives must warn on
+            # every active request, in source order, even on template hits.
+            encoding = root / 'encoding.php'
+            commented = b'<?php\n/*DeClArE(EnCoDiNg="UTF-8");\ndeclare(encoding="UTF-8");*/\necho 17;'
+            active = commented.replace(b'/*', b'  ').replace(b'*/', b'  ')
+            for source in (commented, active, commented):
+                encoding.write_bytes(source)
+                os.utime(encoding, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                for _ in range(3):
+                    get('/encoding.php')
             for path in ['/string.php'] * 3 + ['/aliases.php?same=' + str(v) for v in (1, 1, 0, 0, 1, 1)]:
-                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
-                try:
-                    conn.request('GET', path)
-                    response = conn.getresponse()
-                    replies.append((response.status, response.read()))
-                finally:
-                    conn.close()
+                get(path)
             # Three requests exercise both cold compilation and repeated hits;
             # each request has a fresh VM, but the process cache survives.
             for i, case in enumerate(CORPUS):
                 for _ in range(3):
-                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
-                    try:
-                        conn.request('GET', f'/case{i}.php')
-                        response = conn.getresponse()
-                        replies.append((response.status, response.read()))
-                    finally:
-                        conn.close()
+                    get(f'/case{i}.php')
         finally:
             proc.terminate()
             try:

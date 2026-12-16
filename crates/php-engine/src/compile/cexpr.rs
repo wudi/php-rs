@@ -2,7 +2,7 @@
 
 use php_ast::{ArraySyntax, CastKind, Expr, ExprKind, MagicConst, MemberName, NameKind, UnaryOp};
 
-use super::{CResult, Compiler, FnKind, err};
+use super::{CResult, Compiler, ConstDecl, FnKind, err};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::zval::{ZStr, Zval};
 
@@ -16,10 +16,23 @@ impl<'e> Compiler<'e> {
     /// `allow_new`: `new` is permitted (params, globals, attributes,
     /// static vars) vs class constants / property defaults.
     pub(crate) fn compile_const_expr_ex(&mut self, e: &Expr, allow_new: bool) -> CResult<CExpr> {
-        if let Some(v) = Self::literal_value(e) {
+        self.compile_decl_expr(e, allow_new, &[])
+    }
+
+    pub(super) fn compile_decl_expr(
+        &mut self,
+        e: &Expr,
+        allow_new: bool,
+        constants: &[ConstDecl],
+    ) -> CResult<CExpr> {
+        // Like try_ct_eval_array, only replace an entire declaration array
+        // when every element and key is safe to evaluate at compile time.
+        let filename = (!allow_new && matches!(e.kind, ExprKind::Array(..)))
+            .then_some(self.filename.as_bytes());
+        if let Some(v) = Self::literal_value_in(e, filename) {
             return Ok(CExpr::Lit(v));
         }
-        self.cexpr(e, allow_new)
+        self.cexpr(e, allow_new, constants)
     }
 
     /// Static var initializer: Some if it's a constant expression.
@@ -162,7 +175,7 @@ impl<'e> Compiler<'e> {
         }
     }
 
-    fn cexpr(&mut self, e: &Expr, allow_new: bool) -> CResult<CExpr> {
+    fn cexpr(&mut self, e: &Expr, allow_new: bool, constants: &[ConstDecl]) -> CResult<CExpr> {
         let line = e.line;
         if let Some(v) = Self::literal_value(e) {
             return Ok(CExpr::Lit(v));
@@ -287,6 +300,18 @@ impl<'e> Compiler<'e> {
                     }
                     None => self.cclass(c, line, "constant")?,
                 };
+                // try_ct_eval_class_const can substitute an earlier declaration.
+                // Forward references retain their scope-dependent expression.
+                if matches!(class, CClass::SelfRef)
+                    && let MemberName::Ident(id) = n
+                    && let Some(previous) = constants
+                        .iter()
+                        .find(|k| k.name.as_bytes() == id.as_slice())
+                    && previous.flags & crate::func::acc::DEPRECATED == 0
+                    && let CExpr::Lit(value) = &previous.expr
+                {
+                    return Ok(CExpr::Lit(value.clone()));
+                }
                 // the name a const-expr error prints: `self`/`parent` verbatim,
                 // otherwise the resolved class name (compile.c:11344)
                 let src = match (&class, &c.kind) {
@@ -296,7 +321,7 @@ impl<'e> Compiler<'e> {
                 };
                 let name = match n {
                     MemberName::Ident(i) => CExpr::Lit(Zval::Str(ZStr::from_slice(i))),
-                    MemberName::Expr(x) => self.cexpr(x, allow_new)?,
+                    MemberName::Expr(x) => self.cexpr(x, allow_new, constants)?,
                 };
                 CExpr::ClassConst {
                     class,
@@ -307,18 +332,20 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::Binary(op, l, r) => CExpr::Binary(
                 *op,
-                b(self.cexpr(l, allow_new)?),
-                b(self.cexpr(r, allow_new)?),
+                b(self.cexpr(l, allow_new, constants)?),
+                b(self.cexpr(r, allow_new, constants)?),
                 line,
             ),
-            ExprKind::And(l, r) => {
-                CExpr::And(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))
-            }
-            ExprKind::Or(l, r) => {
-                CExpr::Or(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))
-            }
+            ExprKind::And(l, r) => CExpr::And(
+                b(self.cexpr(l, allow_new, constants)?),
+                b(self.cexpr(r, allow_new, constants)?),
+            ),
+            ExprKind::Or(l, r) => CExpr::Or(
+                b(self.cexpr(l, allow_new, constants)?),
+                b(self.cexpr(r, allow_new, constants)?),
+            ),
             ExprKind::Unary(op, a) => {
-                let x = b(self.cexpr(a, allow_new)?);
+                let x = b(self.cexpr(a, allow_new, constants)?);
                 match op {
                     UnaryOp::BoolNot => CExpr::Not(x),
                     UnaryOp::BitNot => CExpr::BitNot(x),
@@ -327,16 +354,17 @@ impl<'e> Compiler<'e> {
                 }
             }
             ExprKind::Conditional(c, t, f) => CExpr::Ternary(
-                b(self.cexpr(c, allow_new)?),
+                b(self.cexpr(c, allow_new, constants)?),
                 match t {
-                    Some(t) => Some(b(self.cexpr(t, allow_new)?)),
+                    Some(t) => Some(b(self.cexpr(t, allow_new, constants)?)),
                     None => None,
                 },
-                b(self.cexpr(f, allow_new)?),
+                b(self.cexpr(f, allow_new, constants)?),
             ),
-            ExprKind::Coalesce(l, r) => {
-                CExpr::Coalesce(b(self.cexpr(l, allow_new)?), b(self.cexpr(r, allow_new)?))
-            }
+            ExprKind::Coalesce(l, r) => CExpr::Coalesce(
+                b(self.cexpr(l, allow_new, constants)?),
+                b(self.cexpr(r, allow_new, constants)?),
+            ),
             ExprKind::Array(syntax, items) => {
                 if *syntax == ArraySyntax::List {
                     return err(INVALID, line);
@@ -360,10 +388,10 @@ impl<'e> Compiler<'e> {
                     }
                     out.push(CArrayItem {
                         key: match &it.key {
-                            Some(k) => Some(self.cexpr(k, allow_new)?),
+                            Some(k) => Some(self.cexpr(k, allow_new, constants)?),
                             None => None,
                         },
-                        val: self.cexpr(&it.value, allow_new)?,
+                        val: self.cexpr(&it.value, allow_new, constants)?,
                         unpack: it.unpack,
                     });
                 }
@@ -371,8 +399,8 @@ impl<'e> Compiler<'e> {
             }
             ExprKind::Dim(_, None) => return err("Cannot use [] for reading", line),
             ExprKind::Dim(a, Some(i)) => CExpr::Dim(
-                b(self.cexpr(a, allow_new)?),
-                b(self.cexpr(i, allow_new)?),
+                b(self.cexpr(a, allow_new, constants)?),
+                b(self.cexpr(i, allow_new, constants)?),
                 line,
             ),
             ExprKind::New(c, args) => {
@@ -428,7 +456,7 @@ impl<'e> Compiler<'e> {
                     }
                     a.push((
                         arg.name.as_ref().map(|n| ZStr::from_slice(n)),
-                        self.cexpr(&arg.value, allow_new)?,
+                        self.cexpr(&arg.value, allow_new, constants)?,
                     ));
                 }
                 CExpr::New { class, args: a }
@@ -437,10 +465,10 @@ impl<'e> Compiler<'e> {
                 return err("Cannot use anonymous class in constant expression", line);
             }
             ExprKind::Prop(o, n) | ExprKind::NullsafeProp(o, n) => CExpr::Prop {
-                obj: b(self.cexpr(o, allow_new)?),
+                obj: b(self.cexpr(o, allow_new, constants)?),
                 name: b(match n {
                     MemberName::Ident(i) => CExpr::Lit(Zval::Str(ZStr::from_slice(i))),
-                    MemberName::Expr(x) => self.cexpr(x, allow_new)?,
+                    MemberName::Expr(x) => self.cexpr(x, allow_new, constants)?,
                 }),
                 nullsafe: matches!(e.kind, ExprKind::NullsafeProp(..)),
                 line,
@@ -454,9 +482,9 @@ impl<'e> Compiler<'e> {
                 if *k == CastKind::Object && !allow_new {
                     return err("Object casts are not supported in this context", line);
                 }
-                CExpr::Cast(*k, b(self.cexpr(a, allow_new)?))
+                CExpr::Cast(*k, b(self.cexpr(a, allow_new, constants)?))
             }
-            ExprKind::Parenthesized(a) => return self.cexpr(a, allow_new),
+            ExprKind::Parenthesized(a) => return self.cexpr(a, allow_new, constants),
             ExprKind::Closure(c) => {
                 if !c.is_static {
                     return err("Closures in constant expressions must be static", line);

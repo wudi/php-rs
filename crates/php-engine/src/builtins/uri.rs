@@ -1044,6 +1044,19 @@ fn fill_errors(vm: &mut Vm) -> (Zval, Option<&'static str>) {
         let Some(&(name, failure)) = ERROR_TYPES.get(id as usize) else {
             continue;
         };
+        // The reference parses IPv4 parts in a terminated host buffer.
+        // Newer Lexbor logs positions in the original URL, including its tail.
+        let context = if matches!(
+            name,
+            "Ipv4TooManyParts" | "Ipv4NonNumericPart" | "Ipv4OutOfRangePart"
+        ) {
+            context
+                .split(|b| matches!(b, b':' | b'/' | b'?' | b'#' | b'\\'))
+                .next()
+                .unwrap_or_default()
+        } else {
+            context
+        };
         let v = new_validation_error(vm, context, name, failure);
         if failure {
             reason = Some(name);

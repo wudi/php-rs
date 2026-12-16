@@ -2108,7 +2108,7 @@ impl Vm<'_> {
                         return Loc::Err;
                     }
                     if let Zval::Ref(r) = &v {
-                        r.0.may_share_source.set(true);
+                        r.0.allocation.mark_shared_source();
                         let i = info.slot as usize;
                         let old =
                             std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));

@@ -1,9 +1,8 @@
 //! Owned bytes with explicit request accounting for allocations made here.
 //!
-//! Existing Vec inputs retain transitional allocator provenance. They are never
-//! retrospectively charged or inspected through allocator headers. New copies
-//! and empty-buffer growth use safe owner events, including capacity and pointer
-//! identities needed by the heap model. No mutable Vec can escape this type.
+//! Owned buffers account for capacity and pointer identity without inspecting
+//! allocator headers. The test allocator already tracks incoming Vec storage.
+//! No mutable Vec can escape this type.
 
 #![forbid(unsafe_code)]
 
@@ -96,11 +95,14 @@ impl ByteBuffer {
 
     /// Read a source file while its buffer reports each allocation and growth.
     pub(crate) fn read_file(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let size = file
-            .metadata()
-            .ok()
-            .map(|meta| usize::try_from(meta.len()).unwrap_or(usize::MAX));
+        let file = File::open(path)?;
+        let size = file.metadata().ok().map(|meta| meta.len());
+        Self::read_open_file(file, size)
+    }
+
+    /// Use the size from the caller's descriptor check as a capacity hint.
+    pub(crate) fn read_open_file(mut file: File, size: Option<u64>) -> io::Result<Self> {
+        let size = size.map(|len| usize::try_from(len).unwrap_or(usize::MAX));
         Self::read_source(&mut file, size)
     }
 
@@ -329,10 +331,16 @@ impl Default for ByteBuffer {
 }
 impl From<Vec<u8>> for ByteBuffer {
     fn from(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes,
-            allocation: BufferAllocation::legacy(),
-        }
+        // Counting owns an existing Vec for its entire lifetime in unit
+        // tests. Without it, adopt the payload on transfer to the engine.
+        let allocation = if cfg!(test) || bytes.capacity() == 0 {
+            BufferAllocation::legacy()
+        } else {
+            let allocation = BufferAllocation::new_reused();
+            allocation.changed(0, 0, bytes.as_ptr() as usize, bytes.capacity());
+            allocation
+        };
+        Self { bytes, allocation }
     }
 }
 impl Deref for ByteBuffer {

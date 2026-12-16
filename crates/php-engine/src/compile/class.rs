@@ -41,7 +41,7 @@ const BUILTIN_TYPES: &[(&str, u32)] = &[
 
 /// Class declarations intern literal strings, including concatenations
 /// resolved entirely at compile time. A deferred operand keeps the AST.
-fn class_constant_string(expr: &CExpr) -> Option<ZStr> {
+fn class_literal_string(expr: &CExpr) -> Option<ZStr> {
     fn append(expr: &CExpr, bytes: &mut Vec<u8>) -> Option<()> {
         match expr {
             CExpr::Lit(Zval::Str(s)) => bytes.extend_from_slice(s),
@@ -2974,7 +2974,16 @@ impl<'e> Compiler<'e> {
                         }
                         let default = match &p.default {
                             Some(d) => {
-                                let mut ce = self.compile_const_expr_ex(d, false)?;
+                                let previous =
+                                    if c.kind != ClassKind::Trait && flags & acc::STATIC != 0 {
+                                        consts.as_slice()
+                                    } else {
+                                        &[]
+                                    };
+                                let mut ce = self.compile_decl_expr(d, false, previous)?;
+                                if let Some(text) = class_literal_string(&ce) {
+                                    ce = CExpr::Lit(Zval::Str(text));
+                                }
                                 if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &ce)
                                     && t.mask & mask::DOUBLE != 0
                                     && t.mask & mask::LONG == 0
@@ -3192,7 +3201,7 @@ impl<'e> Compiler<'e> {
                             );
                         }
                         let mut e = self.compile_const_expr_ex(&k.value, false)?;
-                        if let Some(text) = class_constant_string(&e) {
+                        if let Some(text) = class_literal_string(&e) {
                             e = CExpr::Lit(Zval::Str(text));
                         }
                         // `is_valid_default_value`: an int initializer of

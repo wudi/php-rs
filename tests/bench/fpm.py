@@ -2,6 +2,7 @@
 """Compare fresh and warm local FPM requests with matching response bodies."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -66,14 +67,15 @@ def request(address, script):
     return body, elapsed
 
 
-def benchmark(args, executable, mode, expected):
+@contextmanager
+def server(executable, mode, workers):
     with tempfile.TemporaryDirectory(prefix="phprs-", dir="/tmp") as tmp:
         folder = Path(tmp)
         address = folder / "fpm.sock"
         config = folder / "fpm.conf"
         config.write_text(f"[global]\ndaemonize = no\nerror_log = {folder}/error.log\n"
                           f"[www]\nlisten = {address}\n"
-                          f"pm = static\npm.max_children = {args.workers}\npm.max_requests = 0\n")
+                          f"pm = static\npm.max_children = {workers}\npm.max_requests = 0\n")
         cmd = [executable, "-n", "-F", "-y", config]
         if mode != "php-rs":
             jit = "tracing" if mode == "tracing" else "off"
@@ -87,33 +89,7 @@ def benchmark(args, executable, mode, expected):
                     raise RuntimeError(f"{mode} failed to listen")
                 time.sleep(.005)
 
-            def checked(_):
-                body, ms = request(address, args.script)
-                if body != expected:
-                    raise RuntimeError(f"{mode} response differs from the reference CLI")
-                return ms
-
-            cold = checked(0)
-            startup = (time.monotonic() - start) * 1000
-            if mode != "php-rs":
-                probe = folder / "probe.php"
-                probe.write_text("<?php echo json_encode(opcache_get_status(false));")
-                status = json.loads(request(address, probe)[0])
-                if not status or not status["opcache_enabled"] or status["jit"]["on"] != (mode == "tracing"):
-                    raise RuntimeError(f"{mode} did not activate")
-            with ThreadPoolExecutor(args.clients) as pool:
-                list(pool.map(checked, range(args.workers * 10)))
-                start = time.monotonic()
-                samples = sorted(pool.map(checked, range(args.requests)))
-                seconds = time.monotonic() - start
-            rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss="], text=True)
-            rss = sum(int(rss) for pid, parent, rss in (line.split() for line in rows.splitlines())
-                      if proc.pid in (int(pid), int(parent)))
-            return dict(mode=mode, workers=args.workers, clients=args.clients, requests=args.requests,
-                        startup_through_first_ms=startup, first_ms=cold, rps=args.requests / seconds,
-                        median_ms=statistics.median(samples), p95_ms=samples[math.ceil(.95 * len(samples)) - 1],
-                        p99_ms=samples[math.ceil(.99 * len(samples)) - 1], summed_rss_kib=rss,
-                        sha256=hashlib.sha256(expected).hexdigest())
+            yield address, folder, proc, start
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -122,6 +98,37 @@ def benchmark(args, executable, mode, expected):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+
+
+def benchmark(args, executable, mode, expected):
+    with server(executable, mode, args.workers) as (address, folder, proc, start):
+        def checked(_):
+            body, ms = request(address, args.script)
+            if body != expected:
+                raise RuntimeError(f"{mode} response differs from the reference CLI")
+            return ms
+
+        cold = checked(0)
+        startup = (time.monotonic() - start) * 1000
+        if mode != "php-rs":
+            probe = folder / "probe.php"
+            probe.write_text("<?php echo json_encode(opcache_get_status(false));")
+            status = json.loads(request(address, probe)[0])
+            if not status or not status["opcache_enabled"] or status["jit"]["on"] != (mode == "tracing"):
+                raise RuntimeError(f"{mode} did not activate")
+        with ThreadPoolExecutor(args.clients) as pool:
+            list(pool.map(checked, range(args.workers * 10)))
+            start = time.monotonic()
+            samples = sorted(pool.map(checked, range(args.requests)))
+            seconds = time.monotonic() - start
+        rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss="], text=True)
+        rss = sum(int(rss) for pid, parent, rss in (line.split() for line in rows.splitlines())
+                  if proc.pid in (int(pid), int(parent)))
+        return dict(mode=mode, workers=args.workers, clients=args.clients, requests=args.requests,
+                    startup_through_first_ms=startup, first_ms=cold, rps=args.requests / seconds,
+                    median_ms=statistics.median(samples), p95_ms=samples[math.ceil(.95 * len(samples)) - 1],
+                    p99_ms=samples[math.ceil(.99 * len(samples)) - 1], summed_rss_kib=rss,
+                    sha256=hashlib.sha256(expected).hexdigest())
 
 
 def main():

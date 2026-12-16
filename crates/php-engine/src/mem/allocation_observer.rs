@@ -85,7 +85,7 @@ pub(crate) fn raw_next() {
 }
 
 #[inline]
-fn take_raw() -> bool {
+pub(super) fn take_raw() -> bool {
     RAW_NEXT.with(|f| f.replace(false))
 }
 
@@ -102,9 +102,71 @@ const PACKED_BUCKET_REQUEST: usize = 1;
 fn observed_request(tag: usize, physical: usize) -> usize {
     match tag >> 3 {
         0 => physical,
-        // Project the physical Bucket stride to one zval per slot.
-        PACKED_BUCKET_REQUEST => (physical / 32) * 16 + 8,
+        // Packed storage contains zvals plus two PHP hash slots.
+        PACKED_BUCKET_REQUEST => physical + 8,
         request => request,
+    }
+}
+
+// Slab headers bypass Counting. Keep their test-only observations by
+// address until the physical slot is freed, including after the last
+// strong owner or a request reset. A failed construction drops its
+// observation without installing an address.
+thread_local! {
+    static SLAB_HEADERS: std::cell::RefCell<std::collections::BTreeMap<usize, SlabObservation>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+pub(crate) struct SlabObservation {
+    size: usize,
+    raw: bool,
+    owned: bool,
+}
+
+impl SlabObservation {
+    pub(crate) fn new(size: usize, owned: bool) -> Self {
+        let size = if paused() || (owned && !cfg!(feature = "heap-accounting-shadow")) {
+            0
+        } else {
+            size
+        };
+        let raw = size != 0 && next_is_raw();
+        if size != 0 {
+            if !owned {
+                take_raw();
+                note_alloc_kind(size, raw, 0);
+            }
+            #[cfg(feature = "heap-accounting-shadow")]
+            heap_shadow::run(|model| model.note_alloc_kind(size, raw, 0.into()));
+        }
+        Self { size, raw, owned }
+    }
+
+    pub(crate) fn attach(self, address: usize) {
+        if self.size != 0 {
+            let _metadata = pause();
+            SLAB_HEADERS.with(|headers| {
+                let old = headers.borrow_mut().insert(address, self);
+                assert!(old.is_none(), "duplicate live slab header");
+            });
+        }
+    }
+
+    pub(crate) fn release(address: usize) {
+        let _metadata = pause();
+        let _ = SLAB_HEADERS.try_with(|headers| headers.borrow_mut().remove(&address));
+    }
+}
+
+impl Drop for SlabObservation {
+    fn drop(&mut self) {
+        if self.size != 0 {
+            if !self.owned {
+                note_free_kind(self.size, self.raw, 0);
+            }
+            #[cfg(feature = "heap-accounting-shadow")]
+            heap_shadow::run(|model| model.note_free_kind(self.size, self.raw, 0.into()));
+        }
     }
 }
 

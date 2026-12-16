@@ -256,9 +256,19 @@ impl TzRef {
     }
 }
 
-/// `date_create_tz_offset_str`: full offset text (`+05:00` / `+100:39` / `+05:00:01`).
+/// `date_create_tz_offset_str` in the pinned php-src. `snprintf` writes into
+/// `sizeof("+05:00")` or `sizeof("+05:00:01")` and the zend_string length is
+/// the untruncated return value, so a 100-hour offset is `"+100:3\0"`.
+/// Format `e` uses a 97-byte buffer and keeps the full text (`offset_name`).
 fn date_create_tz_offset_str(offset: i64) -> Vec<u8> {
-    offset_name(offset)
+    let full = offset_name(offset);
+    let size = if offset % 60 == 0 { 7 } else { 10 };
+    if full.len() < size {
+        return full;
+    }
+    let mut out = full[..size - 1].to_vec();
+    out.push(0);
+    out
 }
 
 /// Full offset text (`+05:00` / `+05:00:01`), as `date_format`'s `e` prints it.

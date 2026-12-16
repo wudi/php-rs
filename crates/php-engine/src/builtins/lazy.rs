@@ -534,7 +534,10 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
         }
     }
     let revert = |o: &ZObj| {
-        *o.props.borrow_mut() = snapshot.copy_values();
+        // Release displaced values after ending the property borrow.
+        let mut restored = snapshot.copy_values();
+        o.props.borrow_mut().swap_with_slice(&mut restored);
+        drop(restored);
         *o.slot_flags.borrow_mut() = sflags_snapshot.clone();
         *o.dyn_props.borrow_mut() = dyn_snapshot.clone();
         o.set_flag(oflags::LAZY_UNINIT);

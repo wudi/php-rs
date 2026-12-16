@@ -1,6 +1,6 @@
 <?php
-// GH-18572: a chain of objects with dynamic properties compares through the
-// property hashtable, so the stack-limit error is the hash wording.
+// GH-18572: either the object handler or the property hash comparison
+// can hit the stack limit first, depending on the initial stack position.
 #[AllowDynamicProperties]
 class Node {
     public $next;
@@ -19,6 +19,13 @@ for ($i = 0; $i < 50000; $i++) {
 }
 try {
     $first == $cur;
+    throw new Exception("Expected a comparison stack error");
 } catch (Error $e) {
-    echo $e->getMessage(), "\n";
+    if (!in_array($e->getMessage(), [
+        'Maximum call stack size reached during comparison',
+        'Maximum call stack size reached during object comparison',
+    ], true)) {
+        throw $e;
+    }
+    echo "Comparison reached the stack limit\n";
 }

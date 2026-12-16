@@ -459,7 +459,7 @@ pub(crate) fn release_property_source(r: &ZRef, info: &PropInfoRef) {
     if info.ty.is_none() {
         return;
     }
-    if r.0.may_share_source.get() && !info.is_static() && r.refcount() > 1 {
+    if r.0.allocation.may_share_source() && !info.is_static() && r.refcount() > 1 {
         if !r
             .0
             .sources
@@ -664,7 +664,7 @@ impl ZObj {
     #[inline]
     fn mark_shared_source(value: &Zval) {
         if let Zval::Ref(r) = value {
-            r.0.may_share_source.set(true);
+            r.0.allocation.mark_shared_source();
         }
     }
 

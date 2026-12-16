@@ -630,6 +630,8 @@ impl Freeze {
     fn code(&mut self, o: &OpArrayRef) -> Option<Id> {
         if !self.discard_runtime_caches
             && (o.method_cache.is_dirty()
+                || o.static_method_cache.is_dirty()
+                || o.class_constant_cache.is_dirty()
                 || o.property_cache.is_dirty()
                 || !o.dynamic_call_fallback.borrow().is_empty()
                 || o.fn_cache.borrow().iter().any(Option::is_some))
@@ -1205,14 +1207,16 @@ mod tests {
 
         for file in [template.instantiate(&[]), decoded.instantiate(&[])] {
             assert_eq!(file.main.metadata(), original.main.metadata());
-            assert_eq!(
-                format!("{:?}", file.main.ops),
-                format!("{:?}", original.main.ops)
-            );
+            assert_eq!(&*file.main.ops, &*original.main.ops);
             assert!(file.main.method_cache.get(1, 0).is_none());
             assert!(file.main.static_method_cache.get(1, 0).is_none());
             assert!(file.main.class_constant_cache.get(1, 0).is_none());
             assert!(file.main.property_cache.get(1, 0, None).is_none());
+            file.main.static_method_cache.insert(1, 7, 0);
+            assert!(Template::freeze(&file, &[]).is_none());
+            file.main.clear_runtime_caches();
+            file.main.class_constant_cache.insert(1, 7, 0);
+            assert!(Template::freeze(&file, &[]).is_none());
         }
     }
 
@@ -1277,10 +1281,10 @@ mod tests {
         };
         assert!(!ArrayHandle::ptr_eq(&arr(&a), &arr(&b)));
         assert!(crate::vm::gc::is_immutable(&arr(&a)));
-        assert_eq!(
-            format!("{:?}", original.main.ops),
-            format!("{:?}", b.main.ops)
-        );
+        assert_eq!(&*original.main.ops, &*b.main.ops);
+        // Immutable instructions can be shared even though runtime caches
+        // and mutable declarations must be isolated per request.
+        assert!(std::ptr::eq(&*a.main.ops, &*b.main.ops));
         assert!(Template::freeze(&a, &[]).is_none()); // resolved runtime cache is rejected
     }
 }

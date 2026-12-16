@@ -1900,11 +1900,13 @@ pub(super) fn ini_restore(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         },
     };
     #[cfg(feature = "ext-intl")]
-    if n == b"intl.default_locale"
-        && startup.is_empty()
-        && let Some(intl) = vm.ext.intl.as_mut()
-    {
-        intl.default_locale = None;
+    if n == b"intl.default_locale" && startup.is_empty() {
+        // Restoring the empty default clears the override. The ini_set
+        // handler rejects explicit empty strings and would restore prev.
+        if let Some(intl) = vm.ext.intl.as_mut() {
+            intl.default_locale = None;
+        }
+        return Zval::Null;
     }
     let mut args = CallArgs::from([Zval::from(n.clone()), Zval::Str(startup.clone())]);
     if matches!(ini_set_impl(vm, &mut args, false), Zval::Bool(false)) || vm.exception.is_some() {

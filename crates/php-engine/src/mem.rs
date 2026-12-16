@@ -14,7 +14,7 @@
 mod allocation_observer;
 mod heap_model;
 #[cfg(test)]
-pub(crate) use allocation_observer::{measure_untracked, raw_next};
+pub(crate) use allocation_observer::{SlabObservation, measure_untracked, raw_next};
 #[cfg(test)]
 use allocation_observer::{observe_header, observe_owner};
 use heap_model::*;
@@ -43,6 +43,10 @@ fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
         let result = operation(&mut model);
         let after = model.values[OVERFLOW_I];
         if (before == 0) != (after == 0) {
+            // A thread's first safepoint initializes an Rc. Do not hold the
+            // heap borrow across that allocation or charge VM bookkeeping.
+            drop(model);
+            let _metadata = pause();
             crate::safepoint::assign(crate::safepoint::OVERFLOW, after != 0);
         }
         result
@@ -276,6 +280,14 @@ pub(crate) fn accounting_paused() -> bool {
 pub(crate) fn next_is_raw() -> bool {
     #[cfg(test)]
     return allocation_observer::next_is_raw();
+    #[cfg(not(test))]
+    false
+}
+
+/// Slab allocations do not run the global allocator's one-shot hook.
+pub(crate) fn take_slab_raw() -> bool {
+    #[cfg(test)]
+    return allocation_observer::take_raw();
     #[cfg(not(test))]
     false
 }

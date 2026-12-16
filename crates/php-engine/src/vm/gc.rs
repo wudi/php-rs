@@ -66,8 +66,6 @@ thread_local! {
     static STATS: RefCell<GcStats> = RefCell::new(GcStats::default());
     /// `GC_G(activated_at)`: `gc_reset()`'s timestamp
     static ACTIVATED_AT: Cell<u64> = const { Cell::new(0) };
-    /// arrays that are compile-time literals (PHP's immutable arrays)
-    static IMMUTABLE: RefCell<FastHashSet<usize>> = RefCell::new(Default::default());
 }
 
 #[inline(always)]
@@ -312,7 +310,7 @@ pub fn remove_root(idx: &Cell<u32>) {
 }
 
 pub fn register_immutable(a: &ArrayHandle) {
-    IMMUTABLE.with(|s| s.borrow_mut().insert(ArrayHandle::as_ptr(a) as usize));
+    a.set_immutable();
     a.for_each_entry(|_, value| {
         if let Zval::Arr(child) = value {
             register_immutable(child);
@@ -322,8 +320,9 @@ pub fn register_immutable(a: &ArrayHandle) {
 
 /// `GC_FLAGS(ht) & IS_ARRAY_IMMUTABLE`: the table is a literal, so nothing can
 /// destroy it mid-lookup.
+#[inline(always)]
 pub fn is_immutable(a: &ArrayHandle) -> bool {
-    IMMUTABLE.with(|s| s.borrow().contains(&(ArrayHandle::as_ptr(a) as usize)))
+    a.is_immutable()
 }
 
 pub fn take_pending() -> bool {
@@ -357,7 +356,6 @@ pub fn reset() {
             roots.holes.clear();
         });
     });
-    IMMUTABLE.with(|s| s.borrow_mut().clear());
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
     BUF_SIZE.with(|b| b.set(BUF_DEFAULT));
     set_flag(GC_FLAG_ENABLED, true);
@@ -506,6 +504,7 @@ struct Graph {
 
 impl Graph {
     fn reserve(&self, additional: usize) {
+        let _metadata = crate::mem::pause();
         let mut registry = self.registry.borrow_mut();
         registry.indices.reserve(additional);
         registry.entries.reserve(additional);
@@ -517,9 +516,11 @@ impl Graph {
 
     #[inline]
     fn remember(&self, id: Identity, handle: impl FnOnce() -> WeakNode) -> Key {
+        // Both the index and the weak handles are collector bookkeeping.
+        let _metadata = crate::mem::pause();
         let Registry { indices, entries } = &mut *self.registry.borrow_mut();
         let key = *indices.entry(id).or_insert_with(|| {
-            push_metadata(entries, (id, None));
+            entries.push((id, None));
             entries.len() - 1
         });
         let slot = &mut entries[key].1;
@@ -594,8 +595,7 @@ impl Graph {
 }
 
 fn arr_key(graph: &Graph, a: &ArrayHandle, out: &mut Vec<Key>) {
-    let p = ArrayHandle::as_ptr(a);
-    if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
+    if !a.is_immutable() {
         out.push(graph.array(a));
     }
 }
