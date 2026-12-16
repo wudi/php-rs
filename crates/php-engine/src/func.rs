@@ -390,7 +390,6 @@ impl FuncRef {
         Rc::ptr_eq(&left.0, &right.0)
     }
 
-    #[cfg(test)]
     pub(crate) fn downgrade(&self) -> WeakFuncRef {
         WeakFuncRef(Rc::downgrade(&self.0))
     }
@@ -416,10 +415,10 @@ impl std::fmt::Debug for FuncRef {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct WeakFuncRef(std::rc::Weak<SharedFunc>);
+/// Non-owning resolution of a function held by the request's function table.
+#[derive(Clone, Debug)]
+pub struct WeakFuncRef(std::rc::Weak<SharedFunc>);
 
-#[cfg(test)]
 impl WeakFuncRef {
     pub(crate) fn upgrade(&self) -> Option<FuncRef> {
         self.0.upgrade().map(FuncRef)

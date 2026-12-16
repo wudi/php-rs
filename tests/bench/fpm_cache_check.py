@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a single warm FPM worker across replacements and invalidations."""
+"""Check cache invalidation and request heap accounting in a warm FPM worker."""
 import argparse
 import os
 from pathlib import Path
@@ -9,7 +9,8 @@ from fpm import ROOT, request, server
 
 
 def check(candidate, reference):
-    with server(candidate, "php-rs", 1) as (address, folder, _, _):
+    with server(candidate, "php-rs", 1) as (address, folder, process, _):
+        responses = 0
         main = folder / "main.php"
         library = folder / "library.php"
         new = folder / "next.php"
@@ -23,11 +24,13 @@ try {
 """)
 
         def compare(script):
+            nonlocal responses
             expected = subprocess.check_output([reference, "-n", script])
             for _ in range(3):
                 body, _ = request(address, script)
                 if body != expected:
                     raise AssertionError(f"{script.name}: expected {expected!r}, got {body!r}")
+                responses += 1
 
         # Preserve size and mtime between A and B. The worker must honor
         # explicit invalidation even within its usual revalidation window.
@@ -41,11 +44,21 @@ try {
             new.replace(library)
             compare(main)
 
-        for case in ("basics/include_replaced_file.php", "oop/trait_autoload_order.php"):
+        for case in ("basics/include_replaced_file.php", "oop/trait_autoload_order.php",
+                     "memory/request_accounting.php", "reflection/declared_materialized.php",
+                     "oop/request_class_lifetime.php"):
             script = folder / Path(case).name
             script.write_bytes((ROOT / "tests/cases" / case).read_bytes())
             compare(script)
-    print("18 FPM responses byte-identical")
+
+        # Retain a nested literal in the worker cache until TLS teardown.
+        (folder / "nested.php").write_text("<?php return [[1], [2]];")
+        script = folder / "shutdown.php"
+        script.write_text("<?php echo (require __DIR__ . '/nested.php')[1][0];")
+        compare(script)
+    if process.returncode != 0:
+        raise AssertionError(f"FPM exited with status {process.returncode}")
+    print(f"{responses} FPM responses byte-identical, clean shutdown")
 
 
 if __name__ == "__main__":

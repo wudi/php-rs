@@ -91,6 +91,7 @@ CORPUS = (
     'oop/closure_binding.php', 'closures/bind.php', 'functions/closures.php',
     'functions/default_params.php', 'functions/generators.php',
     'functions/argument_storage.php', 'functions/type_predicate_opcodes.php',
+    'reflection/declared_materialized.php', 'oop/request_class_lifetime.php',
     'functions/strlen_opcode.php', 'functions/borrowed_string_queries.php',
     'functions/adjacent_call_sends.php', 'functions/constant_return_calls.php',
     'functions/nested_match_sends.php', 'functions/recycled_call_slots.php',

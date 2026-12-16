@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::class::ClassId;
 use crate::constexpr::CExpr;
-use crate::func::FuncRef;
+use crate::func::{FuncRef, WeakFuncRef};
 use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
@@ -1193,13 +1193,14 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
-    /// `INIT_FCALL` runtime cache, lazily allocated per op index on first write.
-    pub fn_cache: std::cell::RefCell<Vec<Option<FuncRef>>>,
+    /// Resolved targets belong to the request tables. Owning them here would
+    /// keep recursive functions and classes referenced by their own methods alive.
+    pub fn_cache: std::cell::RefCell<Vec<Option<WeakFuncRef>>>,
     /// Second global target per dynamic site. Allocate only when a site
     /// resolves a different user function in the same request.
-    pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<FuncRef>>>,
-    /// Lazily allocated per-op cache for `Opcode::Instanceof` literal class targets.
-    pub instanceof_cache: std::cell::RefCell<Vec<Option<Rc<crate::class::ClassEntry>>>>,
+    pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<WeakFuncRef>>>,
+    /// Literal class targets for `new` and `instanceof`.
+    pub instanceof_cache: std::cell::RefCell<Vec<Option<std::rc::Weak<crate::class::ClassEntry>>>>,
     /// Monomorphic `ClassId` cache for typed parameters `0..4` and return type (`0` = empty).
     pub param_ce_cache: [std::cell::Cell<u32>; 4],
     pub ret_ce_cache: std::cell::Cell<u32>,
@@ -1814,8 +1815,7 @@ impl OpArray {
     /// `RUN_TIME_CACHE`).
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<FuncRef> {
-        let cache = self.fn_cache.borrow();
-        cache.get(i).and_then(Clone::clone)
+        self.fn_cache.borrow().get(i)?.as_ref()?.upgrade()
     }
 
     /// Store a resolved function in `fn_cache[ip]`, lazily sizing the cache.
@@ -1827,9 +1827,22 @@ impl OpArray {
             let _persistent = crate::mem::pause();
             cache.resize(self.ops.len(), None);
         }
-        let prev = cache[ip].replace(func);
+        let prev = cache[ip].replace(func.downgrade());
         self.fn_cache_dirty.set(true);
-        prev
+        prev.and_then(|f| f.upgrade())
+    }
+
+    #[inline]
+    pub(crate) fn cached_class(&self, ip: usize) -> Option<Rc<crate::class::ClassEntry>> {
+        self.instanceof_cache.borrow().get(ip)?.as_ref()?.upgrade()
+    }
+
+    pub(crate) fn set_cached_class(&self, ip: usize, class: &Rc<crate::class::ClassEntry>) {
+        let mut cache = self.instanceof_cache.borrow_mut();
+        if cache.len() <= ip {
+            cache.resize(self.ops.len(), None);
+        }
+        cache[ip] = Some(Rc::downgrade(class));
     }
 
     /// A successful global user-function lookup is stable for the request.
@@ -1837,15 +1850,18 @@ impl OpArray {
     /// and is cleared with the other per-op function resolutions.
     #[inline]
     pub(crate) fn cached_dynamic_function(&self, ip: usize, name: &ZStr) -> Option<FuncRef> {
-        let cache = self.fn_cache.borrow();
-        let func = cache.get(ip)?.as_ref()?;
+        let func = self.cached_function(ip)?;
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         if func.name.as_bytes() == name || func.name.eq_ignore_ascii_case(name) {
-            return Some(func.clone());
+            return Some(func);
         }
-        let fallback = self.dynamic_call_fallback.borrow();
-        let other = fallback.get(ip)?.as_ref()?;
-        other.name.eq_ignore_ascii_case(name).then(|| other.clone())
+        let other = self
+            .dynamic_call_fallback
+            .borrow()
+            .get(ip)?
+            .as_ref()?
+            .upgrade()?;
+        other.name.eq_ignore_ascii_case(name).then_some(other)
     }
 
     /// Clear request-local resolutions from shared preload code.

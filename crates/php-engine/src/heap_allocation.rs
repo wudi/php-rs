@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+use crate::mem::request_epoch as epoch;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
@@ -77,7 +78,6 @@ impl StringFlags {
 }
 
 thread_local! {
-    static EPOCH: Cell<u64> = const { Cell::new(0) };
     static NEXT_OPAQUE_ID: Cell<u64> = const { Cell::new(1) };
     static LEDGER: RefCell<Ledger> = const {
         RefCell::new(Ledger { records: Vec::new(), free: Vec::new() })
@@ -94,29 +94,14 @@ struct Allocation {
     raw: bool,
 }
 
-fn next_epoch() -> u64 {
+#[cold]
+#[inline(never)]
+pub(crate) fn next_epoch() -> u64 {
     NEXT_EPOCH
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             n.checked_add(1).filter(|next| *next <= MAX_EPOCH)
         })
         .expect("heap epoch exhausted")
-}
-
-fn epoch() -> u64 {
-    EPOCH.with(|epoch| {
-        let current = epoch.get();
-        if current != 0 {
-            current
-        } else {
-            let current = next_epoch();
-            epoch.set(current);
-            current
-        }
-    })
-}
-
-pub(crate) fn reset_request() {
-    EPOCH.with(|epoch| epoch.set(next_epoch()));
 }
 
 /// Buffer provenance travels with the Vec, including across string transfers.
@@ -195,16 +180,15 @@ impl BufferAllocation {
         if self.state <= 1 || old_size == new_size {
             return;
         }
-        self.changed_slow(old, old_size, new, new_size);
+        Self::record_change(self.state, old, old_size, new, new_size);
     }
 
-    #[cold]
     #[inline(never)]
-    fn changed_slow(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
-        if self.state >> 8 != epoch() {
+    fn record_change(state: u64, old: usize, old_size: usize, new: usize, new_size: usize) {
+        if state >> 8 != epoch() {
             return;
         }
-        let kind = self.state & 7;
+        let kind = state & 7;
         let raw = kind == 3 || kind == 4;
         let (old_size, new_size) = if kind == 4 {
             // A packed ArraySlot already has the zval stride. PHP adds two
@@ -215,7 +199,7 @@ impl BufferAllocation {
             (old_size, new_size)
         };
         #[cfg(all(test, feature = "heap-accounting-shadow"))]
-        if self.state & 8 != 0 {
+        if state & 8 != 0 {
             crate::mem::observe_reused_buffer(old, old_size, new, new_size, raw);
         }
         if old_size == 0 {
@@ -352,7 +336,9 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
     }
     pub(crate) fn new() -> Self {
         let allocation = BufferAllocation::new();
-        if allocation.active() {
+        // A tracked owner just captured the current epoch. Only later uses
+        // such as drop need to check whether the request has changed.
+        if !allocation.is_untracked() {
             crate::mem::charge_header(REQUEST, allocation.state & 255 == 3);
         }
         Self(allocation)
@@ -360,7 +346,7 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
     /// Slab storage bypasses the global allocator's one-shot raw marker.
     pub(crate) fn new_slab() -> Self {
         let header = Self::new();
-        if header.0.active() {
+        if !header.0.is_untracked() {
             crate::mem::take_slab_raw();
         }
         header

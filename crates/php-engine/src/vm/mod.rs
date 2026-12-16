@@ -3934,6 +3934,60 @@ mod request_state_tests {
     use super::*;
 
     #[test]
+    fn class_owned_objects_are_released_after_shutdown() {
+        let request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let code = r#"
+            class Base { public static $instances = []; }
+            class Child extends Base {}
+            Child::$instances[] = new Child;
+            enum Choice { case A; const ALIAS = self::A; }
+            $choice = Choice::ALIAS;
+        "#;
+        assert_eq!(vm.run_direct(code), 0);
+        let classes = ["base", "child", "choice"]
+            .map(|name| (name, Rc::downgrade(&vm.classes[name.as_bytes()])));
+        drop(vm);
+        drop(request);
+        for (name, class) in classes {
+            assert!(class.upgrade().is_none(), "retained {name}");
+        }
+    }
+
+    #[test]
+    fn resolved_targets_do_not_keep_request_code_alive() {
+        let request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let code = r#"
+            function recur($n) { if ($n) recur(0); }
+            function first() { second(); }
+            function second($n = 0) { if ($n) first(); }
+            function dynamic($f = null) { if ($f) $f(); }
+            function with_default($f = with_default(...)) {}
+            class Factory {
+                static function make() { return new Factory; }
+                static function check($x) { return $x instanceof Factory; }
+            }
+            recur(1);
+            second(1);
+            dynamic('dynamic');
+            dynamic('first');
+            with_default();
+            Factory::check(Factory::make());
+        "#;
+        assert_eq!(vm.run_direct(code), 0);
+        let functions = ["recur", "first", "second", "dynamic", "with_default"]
+            .map(|name| (name, vm.functions[name.as_bytes()].downgrade()));
+        let class = Rc::downgrade(&vm.classes[b"factory".as_slice()]);
+        drop(vm);
+        drop(request);
+        for (name, function) in functions {
+            assert!(function.upgrade().is_none(), "retained {name}");
+        }
+        assert!(class.upgrade().is_none());
+    }
+
+    #[test]
     fn request_can_leave_a_wrapper_without_running_its_teardown() {
         let _request = crate::RequestGuard::begin();
         let mut first = Vm::new();

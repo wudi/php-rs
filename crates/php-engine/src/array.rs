@@ -510,8 +510,9 @@ impl Drop for ArrayBody {
         if !has_nested {
             return;
         }
-        let mut stack: OwnedVec<DropIter> = OwnedVec::with_capacity(1);
-        stack.push(DropIter::from_data(std::mem::take(&mut self.data)));
+        // A worker's TLS cache can release literals after the PHP heap has
+        // retired. Keep the traversal stack independent of that heap.
+        let mut stack = vec![DropIter::from_data(std::mem::take(&mut self.data))];
         while let Some(top) = stack.last_mut() {
             match top.next_val() {
                 Some(val) => match val.try_into_inner() {

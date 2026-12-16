@@ -266,7 +266,11 @@ impl Vm<'_> {
             }
         };
         self.classes.insert(lc.clone(), ce.clone());
-        self.class_order.push(lc.clone());
+        // Internal declarations already have a position in the module
+        // registry. Lazy linking must not append a second visible name.
+        if !internal {
+            self.class_order.push(lc.clone());
+        }
         // `ACC_NEARLY_LINKED` path only: a class without unresolved
         // variance must not drain `CG(delayed_autoloads)` — those names belong
         // to a class still mid-`load_delayed_classes` above us on the stack.
@@ -276,7 +280,9 @@ impl Vm<'_> {
             // would (so an autoloader's trailing `var_dump(new Self)` never
             // runs against a half-linked entry).
             self.classes.remove(&lc);
-            self.class_order.pop();
+            if !internal {
+                self.class_order.pop();
+            }
             self.delayed_obligations.remove(&ce.id);
             self.unresolved_variance.remove(&ce.id);
             self.recording_errors = None;

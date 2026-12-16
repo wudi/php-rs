@@ -370,30 +370,34 @@ mod tests {
 
     #[test]
     fn tls_values_can_outlive_the_heap_destructor() {
-        use crate::zval::ZStr;
+        use crate::array::ZArray;
+        use crate::zval::{ZStr, Zval};
         use std::cell::RefCell;
 
-        struct Cache(Vec<ZStr>);
+        struct Cache(Vec<ZStr>, Option<Zval>);
 
         impl Drop for Cache {
             fn drop(&mut self) {
                 assert_eq!(self.0[0].as_bytes(), b"first");
                 assert_eq!(self.0[1].as_bytes(), b"second");
                 self.0.clear();
+                self.1 = None;
                 assert!(RETIRED_CHUNKS.take().is_none());
             }
         }
 
         thread_local! {
-            static CACHE: RefCell<Cache> = const { RefCell::new(Cache(Vec::new())) };
+            static CACHE: RefCell<Cache> = const { RefCell::new(Cache(Vec::new(), None)) };
         }
 
         std::thread::spawn(|| {
             CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
                 cache
-                    .borrow_mut()
                     .0
                     .extend([ZStr::from_slice(b"first"), ZStr::from_slice(b"second")]);
+                let child = Zval::arr(ZArray::from_list(vec![Zval::Long(1)]));
+                cache.1 = Some(Zval::arr(ZArray::from_list(vec![child])));
             });
         })
         .join()

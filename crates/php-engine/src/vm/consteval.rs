@@ -524,7 +524,7 @@ impl Vm<'_> {
                 // `ast_evaluate`: the resolved `fptr` is memoized on the
                 // AST node; an unqualified name inside a namespace falls back
                 // to the global function only while it is the one found
-                let mut f = cache.borrow().clone();
+                let mut f = cache.borrow().as_ref().and_then(|f| f.upgrade());
                 if f.is_none() {
                     let mut found = self.find_function(name);
                     if found.is_none()
@@ -540,7 +540,7 @@ impl Vm<'_> {
                         ));
                         return None;
                     };
-                    *cache.borrow_mut() = Some(found.clone());
+                    *cache.borrow_mut() = Some(found.downgrade());
                     f = Some(found);
                 }
                 let call = super::Call::new(f?);

@@ -2678,12 +2678,9 @@ impl Vm<'_> {
                                 let obj_check: Option<Option<bool>> = match op.op1 {
                                     Operand::Cv(i) => match &slots[i as usize] {
                                         Zval::Undef | Zval::Ref(_) => None,
-                                        Zval::Obj(o) => {
-                                            let ic = oa.instanceof_cache.borrow();
-                                            ic.get(ip)
-                                                .and_then(|c| c.as_ref())
-                                                .map(|ce| Some(o.ce().instance_of(ce)))
-                                        }
+                                        Zval::Obj(o) => oa
+                                            .cached_class(ip)
+                                            .map(|ce| Some(o.ce().instance_of(&ce))),
                                         _ => Some(Some(false)),
                                     },
                                     Operand::Tmp(i) => match &slots[i as usize] {
@@ -2694,10 +2691,8 @@ impl Vm<'_> {
                                                     & crate::object::oflags::NATIVE_DTOR
                                                     == 0 =>
                                         {
-                                            let ic = oa.instanceof_cache.borrow();
-                                            ic.get(ip)
-                                                .and_then(|c| c.as_ref())
-                                                .map(|ce| Some(o.ce().instance_of(ce)))
+                                            oa.cached_class(ip)
+                                                .map(|ce| Some(o.ce().instance_of(&ce)))
                                         }
                                         Zval::Null
                                         | Zval::Bool(_)
@@ -2751,11 +2746,7 @@ impl Vm<'_> {
                             && let Zval::Obj(o) = &self.frames[fi].slots[si as usize] =>
                     {
                         let o_ce = o.ce().clone();
-                        let ce = {
-                            let ic = oa.instanceof_cache.borrow();
-                            ic.get(ip).and_then(|c| c.clone())
-                        };
-                        let ce = match ce {
+                        let ce = match oa.cached_class(ip) {
                             Some(c) => Some(c),
                             None => {
                                 let found = match &literals[ci as usize] {
@@ -2763,11 +2754,7 @@ impl Vm<'_> {
                                     _ => None,
                                 };
                                 if let Some(ref c) = found {
-                                    let mut ic = oa.instanceof_cache.borrow_mut();
-                                    if ic.len() <= ip {
-                                        ic.resize(ops.len(), None);
-                                    }
-                                    ic[ip] = Some(c.clone());
+                                    oa.set_cached_class(ip, c);
                                 }
                                 found
                             }

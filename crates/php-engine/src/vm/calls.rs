@@ -436,7 +436,7 @@ impl Vm<'_> {
                 if fallback.is_empty() {
                     fallback.resize(oa.ops.len(), None);
                 }
-                fallback[ip] = Some(previous);
+                fallback[ip] = Some(previous.downgrade());
             }
             // INIT_DYNAMIC_CALL: every kind, not only a plain name
             call.dynamic = true;
@@ -1462,13 +1462,7 @@ impl Vm<'_> {
         let ip = cursor.ip;
         let kind = op.ext & 0xff;
         let ce = if let Operand::Const(_) = op.op1 {
-            let cached = {
-                let oa = self.frames[fi].oa.as_ref().unwrap();
-                oa.instanceof_cache
-                    .borrow()
-                    .get(ip)
-                    .and_then(|c| c.as_ref().cloned())
-            };
+            let cached = self.frames[fi].oa.as_ref().unwrap().cached_class(ip);
             if let Some(c) = cached {
                 c
             } else {
@@ -1476,11 +1470,7 @@ impl Vm<'_> {
                     return;
                 };
                 if let Some(oa) = self.frames[fi].oa.as_ref() {
-                    let mut ic = oa.instanceof_cache.borrow_mut();
-                    if ic.len() <= ip {
-                        ic.resize(oa.ops.len(), None);
-                    }
-                    ic[ip] = Some(c.clone());
+                    oa.set_cached_class(ip, &c);
                 }
                 c
             }

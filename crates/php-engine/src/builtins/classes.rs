@@ -657,9 +657,6 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         let previous = vm.pending_builtin.replace(definition.handlers);
         let class = vm.declare_class(&declaration, true);
         vm.pending_builtin = previous;
-        // Registry order exposes internal declarations before materialization.
-        // User aliases still enter class_order through class_alias normally.
-        vm.class_order.retain(|name| name.as_bytes() != lc);
         if vm.fpm_fast_cache
             && let Some(ref entry) = class
         {

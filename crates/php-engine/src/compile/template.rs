@@ -806,7 +806,7 @@ impl Freeze {
 struct Thaw<'a> {
     bindings: &'a [ZStr],
     static_storage: Vec<Statics>,
-    callable_caches: Vec<Rc<std::cell::RefCell<Option<FuncRef>>>>,
+    callable_caches: Vec<Rc<std::cell::RefCell<Option<crate::func::WeakFuncRef>>>>,
     template: &'a Template,
     strings: StringTable,
     arrays: Vec<Option<ArrayHandle>>,

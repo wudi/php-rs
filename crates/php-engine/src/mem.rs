@@ -26,8 +26,38 @@ pub use heap_shadow::{AccountingState, accounting_comparison};
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
+// Allocation owners consult these fields together. Keep them in one TLS
+// object with no destructor, including during teardown of other thread locals.
+// Pausing and checking provenance never borrow the model.
+struct HeapAccounting {
+    model: RefCell<Model>,
+    epoch: Cell<u64>,
+    /// Nested pause depth and the optional FAST_FPM_BIT.
+    paused: Cell<u32>,
+}
+
+const _: () = assert!(!std::mem::needs_drop::<HeapAccounting>());
+
 thread_local! {
-    static OWNER_MODEL: RefCell<Model> = const { RefCell::new(Model::new()) };
+    static HEAP: HeapAccounting = const { HeapAccounting {
+        model: RefCell::new(Model::new()),
+        epoch: Cell::new(0),
+        paused: Cell::new(0),
+    } };
+}
+
+#[inline]
+pub(crate) fn request_epoch() -> u64 {
+    HEAP.with(|heap| {
+        let current = heap.epoch.get();
+        if current != 0 {
+            current
+        } else {
+            let current = crate::heap_allocation::next_epoch();
+            heap.epoch.set(current);
+            current
+        }
+    })
 }
 
 // Model arithmetic neither allocates nor calls PHP, and never reenters the
@@ -37,8 +67,8 @@ thread_local! {
 // The overflow slot is mirrored into the VM's safepoint word whenever an
 // operation changes it, so the dispatch loop polls one plain load.
 fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
-    OWNER_MODEL.with(|bank| {
-        let mut model = bank.borrow_mut();
+    HEAP.with(|heap| {
+        let mut model = heap.model.borrow_mut();
         let before = model.values[OVERFLOW_I];
         let result = operation(&mut model);
         let after = model.values[OVERFLOW_I];
@@ -53,7 +83,7 @@ fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
     })
 }
 fn read_model<R>(operation: impl FnOnce(&Model) -> R) -> R {
-    OWNER_MODEL.with(|bank| operation(&bank.borrow()))
+    HEAP.with(|heap| operation(&heap.model.borrow()))
 }
 
 // The OS page-size query is a genuine external ABI operation; the model itself
@@ -250,7 +280,7 @@ pub fn set_limit(value: usize) -> bool {
 /// Start a fresh per-worker request heap and retire the previous owner epoch.
 pub fn reset_request() {
     set_fast_fpm_accounting(false);
-    crate::heap_allocation::reset_request();
+    HEAP.with(|heap| heap.epoch.set(crate::heap_allocation::next_epoch()));
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(Model::reset_request_model);
     with_model(Model::reset_request_model);
@@ -458,18 +488,17 @@ impl crate::vm::Vm<'_> {
 }
 
 thread_local! {
-    /// Depth of the `pause` guards on this thread.
-    static PAUSED: Cell<u32> = const { Cell::new(0) };
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
 }
 
 const FAST_FPM_BIT: u32 = 1 << 31;
 
-/// Enable or disable lightweight FPM accounting (skips per-object PHP heap
-/// bin simulation when `memory_limit` is large, automatically disabled if a
-/// script lowers `memory_limit` below 64 MiB).
+/// Opt into skipping per-object heap charges. This can underreport usage
+/// and peaks, so the FPM server keeps full accounting enabled. Resetting
+/// the request or lowering the limit below 64 MiB clears this override.
 pub fn set_fast_fpm_accounting(enabled: bool) {
-    PAUSED.with(|depth| {
+    HEAP.with(|heap| {
+        let depth = &heap.paused;
         let cur = depth.get();
         if enabled {
             depth.set(cur | FAST_FPM_BIT);
@@ -500,7 +529,7 @@ impl Drop for Infallible {
 /// goes, so a file's parse tree never reaches `memory_limit`; this engine
 /// keeps the whole tree alive at once, so its bytes are left out of the model.
 pub fn pause() -> Pause {
-    PAUSED.with(|p| p.set(p.get() + 1));
+    HEAP.with(|heap| heap.paused.set(heap.paused.get() + 1));
     Pause
 }
 
@@ -508,18 +537,32 @@ pub struct Pause;
 
 impl Drop for Pause {
     fn drop(&mut self) {
-        PAUSED.with(|p| p.set(p.get() - 1));
+        HEAP.with(|heap| heap.paused.set(heap.paused.get() - 1));
     }
 }
 
 #[inline(always)]
 fn paused() -> bool {
-    PAUSED.with(|p| p.get() != 0)
+    HEAP.with(|heap| heap.paused.get() != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_reset_retires_owners_and_preserves_nested_pauses() {
+        let previous = request_epoch();
+        let outer = pause();
+        set_fast_fpm_accounting(true);
+        let inner = pause();
+        reset_request();
+        assert_ne!(request_epoch(), previous);
+        drop(inner);
+        assert!(accounting_paused());
+        drop(outer);
+        assert!(!accounting_paused());
+    }
 
     #[test]
     fn request_sizes_include_string_overhead() {

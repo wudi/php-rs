@@ -577,5 +577,25 @@ pub fn reserve_classes_capacity(additional: usize) {
 /// Drop every registered class. A worker thread reusing this thread for the
 /// next request must not let stale ids resolve (the previous Vm is gone).
 pub fn reset_classes() {
-    CLASSES.with(|c| c.borrow_mut().clear());
+    // Even after the object store has dismantled properties and native
+    // payloads, each object still owns its class. Break the reverse edges
+    // from static properties and enum singletons before releasing the arena.
+    // Drop values outside the TLS borrow and retain the arena's capacity.
+    let mut classes = CLASSES.take();
+    for ce in classes.drain(..) {
+        for cell in &ce.statics {
+            cell.replace(Zval::Undef);
+        }
+        ce.statics_ready.set(false);
+        if ce.is_enum() {
+            ce.enum_cases.borrow_mut().clear();
+            ce.backed_ok.set(false);
+            for constant in ce.consts.values() {
+                if constant.expr.is_some() {
+                    constant.value.replace(Zval::Undef);
+                }
+            }
+        }
+    }
+    CLASSES.set(classes);
 }
