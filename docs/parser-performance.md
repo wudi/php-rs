@@ -87,3 +87,33 @@ builder specializes reductions with zero through three children to give
 the optimizer fixed copy lengths. AST construction collects doc comment
 positions, attribute groups and short echo tags in one pass and skips
 building comment scopes when the file has no doc comments.
+
+## Unit reductions against c7937b43
+
+The same four inputs and seven alternating pairs on the M4 Pro with Rust
+1.100.1 gave the following median microseconds per pass. Full parsing took
+less time in all 28 pairs. Lexer medians varied by less than 1%.
+
+| Input | Syntax check | Pre-scanned to AST | Full parse | Full time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Laravel | 776 → 674 | 1,105 → 1,029 | 1,505 → 1,426 | 5.3% |
+| WordPress | 2,146 → 1,822 | 3,064 → 2,801 | 4,309 → 4,032 | 6.4% |
+| Repeated expression | 1,603 → 1,279 | 2,684 → 2,399 | 3,283 → 2,995 | 8.8% |
+| 145 repository scripts | 1,186 → 1,015 | 1,885 → 1,749 | 2,492 → 2,372 | 4.8% |
+
+Across Laravel, WordPress and the repository scripts, 181,160 of 264,704
+reductions had one child. These reductions leave the goto stack unchanged.
+The tree builder saves the child in the node buffer and replaces the top
+of its stack with the parent, inheriting both token boundaries.
+
+The generator can combine two such reductions when every defined goto for
+the inner rule leads to one state and that state's action on the same
+lookahead is another one-child reduction. For example, the parser can
+reduce a number to a scalar and then to an expression with one goto.
+Both nodes remain visible to tree consumers. The three workloads above
+needed 325,192 LR actions instead of 370,806, counting accepts.
+
+The packed action and goto tables still use 215,492 bytes. Two maps from
+action tags to inner rules add 178 bytes. Ordinary reductions use tags
+below 32 for their child counts. The generator checks this limit and
+leaves pairs separate if it runs out of tags.

@@ -136,7 +136,27 @@ impl<'a> BuildTree<'a> for Builder {
         // the boundary search for the common short productions.
         match count {
             0 => self.reduce_nodes(ridx, 0),
-            1 => self.reduce_nodes(ridx, 1),
+            1 => {
+                // The parent's edges are identical, including empty subtrees.
+                // Replace the top in place and save its old value as the child.
+                let child = self.stack.last_mut().unwrap();
+                let start = self.nodes.len();
+                let (first, last) = match *child {
+                    Node::Term { token } => (token + 1, token + 1),
+                    Node::Nonterm { positions, .. } => {
+                        let pos = positions.get(&self.wide);
+                        (pos.first, pos.last)
+                    }
+                };
+                let positions =
+                    PackedPositions::pack(Positions { start, first, last }, &mut self.wide);
+                self.nodes.push(*child);
+                *child = Node::Nonterm {
+                    ridx,
+                    count,
+                    positions,
+                };
+            }
             2 => self.reduce_nodes(ridx, 2),
             3 => self.reduce_nodes(ridx, 3),
             _ => self.reduce_nodes(ridx, count),
@@ -210,12 +230,39 @@ mod tests {
 
         for src in [
             &b"<?php /* empty */"[..],
+            b"<?php $a = []; $b = [42, /* gap */];",
             b"<?php function f() {} /* gap */ if ($x) { f(); } // trailing",
             b"<?php #[A] class C { function m($x) { return $x{0}; } }",
         ] {
             let (tokens, errors) = php_lexer::tokenize_and_errors(src, true);
             let tree = crate::parse_tree_with_offsets(src, &tokens, errors, true).unwrap();
             verify(&tree, tree.root());
+        }
+    }
+
+    #[test]
+    fn unit_reductions_keep_both_rules_and_their_token() {
+        use crate::rules::{R_EXPR, R_SCALAR};
+
+        for src in [&b"<?php echo /* gap */ 42;"[..], b"<?php $x{42};"] {
+            let (tokens, errors) = php_lexer::tokenize_and_errors(src, true);
+            let tree = crate::parse_tree_with_offsets(src, &tokens, errors, true).unwrap();
+            let expr = tree
+                .nodes
+                .iter()
+                .find(|n| {
+                    matches!(n, Node::Nonterm { ridx, .. } if u32::from(*ridx) == R_EXPR)
+                        && tree.first(n).is_some_and(|t| t.text(src) == b"42")
+                })
+                .unwrap();
+            let [scalar @ Node::Nonterm { ridx, .. }] = tree.children(expr) else {
+                panic!("expected a single scalar in the expression");
+            };
+            assert_eq!(u32::from(*ridx), R_SCALAR);
+            let [Node::Term { token }] = tree.children(scalar) else {
+                panic!("expected a single token in the scalar");
+            };
+            assert_eq!(tree.token(*token).text(src), b"42");
         }
     }
 

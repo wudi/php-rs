@@ -18,6 +18,9 @@ const ACT_ACCEPT: u32 = 0x4000_0000;
 const ACT_REDUCE: u32 = 0x8000_0000;
 
 const BLOCK_WIDTH: usize = 16;
+// High-byte payloads below this encode ordinary production lengths.
+// Higher ones select the inner rule of two consecutive unit reductions.
+const UNIT_PAIR: u8 = 32;
 const RUNTIME_REDUCE: u16 = 1 << 15;
 const RUNTIME_ACCEPT: u16 = u16::MAX;
 
@@ -357,10 +360,8 @@ fn emit_runtime_table(
         .map(|prod| {
             let len = u16::try_from(usize::from(grm.prod_len(prod))).unwrap();
             let rule = u8::try_from(usize::from(grm.prod_to_rule(prod))).unwrap();
-            assert!(len < 128);
-            let action = RUNTIME_REDUCE | (len << 8) | u16::from(rule);
-            assert_ne!(action, RUNTIME_ACCEPT);
-            action
+            assert!(len < u16::from(UNIT_PAIR));
+            RUNTIME_REDUCE | (len << 8) | u16::from(rule)
         })
         .collect();
     writeln!(
@@ -373,6 +374,26 @@ fn emit_runtime_table(
         u32::from(grm.eof_token_idx()),
     )
     .unwrap();
+    // If every goto for a rule leads to the same state, we can inspect
+    // that state's action at build time. Two unit reductions preserve the
+    // same stack base and lookahead, so only the outer goto is needed.
+    let mut inner_rules = Vec::new();
+    let mut unique_gotos = vec![None; usize::from(grm.rules_len())];
+    for rule in grm.iter_rules() {
+        let mut gotos = sg.iter_stidxs().filter_map(|s| st.goto(s, rule));
+        let Some(first) = gotos.next() else { continue };
+        if gotos.any(|s| s != first) {
+            continue;
+        }
+        // Reserve the top tag for ACCEPT. Remaining rules can always use
+        // ordinary reductions if the grammar exhausts the available tags.
+        let tag = usize::from(UNIT_PAIR) + inner_rules.len();
+        if tag >= 127 {
+            break;
+        }
+        inner_rules.push(u8::try_from(usize::from(rule)).unwrap());
+        unique_gotos[usize::from(rule)] = Some((first, (tag as u16) << 8));
+    }
     emit_packed_rows(
         output,
         &format!("{name}_actions"),
@@ -382,10 +403,24 @@ fn emit_runtime_table(
         |state, token| match st.action(state, cfgrammar::TIdx(token as u32)) {
             Action::Error => 0,
             Action::Accept => RUNTIME_ACCEPT,
-            Action::Reduce(prod) => reductions[usize::from(prod)],
+            Action::Reduce(prod) => {
+                let action = reductions[usize::from(prod)];
+                let rule = action as u8;
+                if usize::from(grm.prod_len(prod)) == 1
+                    && let Some((state, tag)) = unique_gotos[usize::from(rule)]
+                    && let Action::Reduce(next) = st.action(state, cfgrammar::TIdx(token as u32))
+                    && usize::from(grm.prod_len(next)) == 1
+                {
+                    let outer = u16::try_from(usize::from(grm.prod_to_rule(next))).unwrap();
+                    RUNTIME_REDUCE | tag | outer
+                } else {
+                    action
+                }
+            }
             Action::Shift(next) => u16::try_from(usize::from(next)).unwrap() + 1,
         },
     );
+    writeln!(output, "inner_rules: &{inner_rules:?},").unwrap();
     emit_gotos(output, name, grm, sg, st, out_dir);
     output.push_str("};\n");
 }
@@ -483,7 +518,7 @@ fn main() {
     let (legacy_graph, legacy_table) = tables(&legacy, "PHP 7 brace offsets");
     emit_err_table(&modern, &modern_graph, &modern_table, &out_dir);
     let mut s = format!(
-        "const BLOCK_WIDTH: usize = {BLOCK_WIDTH};\nconst ACCEPT: u16 = {RUNTIME_ACCEPT};\nconst REDUCE: u16 = {RUNTIME_REDUCE};\n",
+        "const UNIT_PAIR: u8 = {UNIT_PAIR};\nconst BLOCK_WIDTH: usize = {BLOCK_WIDTH};\nconst ACCEPT: u16 = {RUNTIME_ACCEPT};\nconst REDUCE: u16 = {RUNTIME_REDUCE};\n",
     );
     emit_runtime_table(
         &mut s,

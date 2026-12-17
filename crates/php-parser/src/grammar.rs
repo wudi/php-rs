@@ -8,6 +8,7 @@ pub(super) struct Grammar {
     start: usize,
     eof: u32,
     actions: PackedRows,
+    inner_rules: &'static [u8],
     offsets: &'static [u8],
     gotos: &'static [u8],
 }
@@ -82,12 +83,18 @@ impl Grammar {
                 }
                 ACCEPT => return Ok(tree.finish(tokens)),
                 action if action & REDUCE != 0 => {
-                    let count = ((action & !REDUCE) >> 8) as u8;
+                    let mut count = ((action & !REDUCE) >> 8) as u8;
                     let rule = action as u8;
-                    if count == 0 {
-                        offsets.push(word(self.offsets, state));
-                    } else {
-                        offsets.truncate(offsets.len() + 1 - usize::from(count));
+                    // Unit reductions leave the offset stack unchanged. A
+                    // fused pair still contributes both nodes to the tree.
+                    match count {
+                        1 => {}
+                        UNIT_PAIR.. => {
+                            tree.reduce(self.inner_rules[usize::from(count - UNIT_PAIR)], 1);
+                            count = 1;
+                        }
+                        0 => offsets.push(word(self.offsets, state)),
+                        _ => offsets.truncate(offsets.len() + 1 - usize::from(count)),
                     }
                     let base = usize::from(*offsets.last().unwrap());
                     let next = word(self.gotos, base + usize::from(rule));
