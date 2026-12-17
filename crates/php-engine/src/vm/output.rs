@@ -222,24 +222,18 @@ impl Vm<'_> {
                 .get_or_insert_with(Vec::new)
                 .extend_from_slice(b);
         }
-        if !self.output_activated {
-            // main/output.c:230: before a request activates output, a write
-            // goes straight to stdout and sends no headers
-            if self.stdout_is_closed() {
-                self.abort_stdout();
-                return;
-            }
-            if self.out.write_all(b).is_err() || self.out.flush().is_err() {
-                self.abort_stdout();
-            }
-            return;
+        // Startup writes precede header activation (main/output.c:230).
+        if self.output_activated {
+            self.send_headers();
         }
-        self.send_headers();
-        if self.stdout_is_closed() {
-            self.abort_stdout();
-            return;
-        }
-        if self.out.write_all(b).is_err() || self.out.flush().is_err() {
+        // CLI server and FastCGI responses go to the client. Closing the
+        // process's stdout cannot close the request's response buffer.
+        let response =
+            self.server_request.is_some() && matches!(self.out.get_ref(), Out::Capture(_));
+        if (!response && self.stdout_is_closed())
+            || self.out.write_all(b).is_err()
+            || self.out.flush().is_err()
+        {
             self.abort_stdout();
         }
     }

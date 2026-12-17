@@ -1121,7 +1121,7 @@ fn get_resource_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 fn is_numeric(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| match v {
         Zval::Long(_) | Zval::Double(_) => true,
-        Zval::Str(s) => crate::vm::ops::is_numeric_str(s, false).is_some(),
+        Zval::Str(s) => crate::vm::ops::is_numeric_string(s),
         _ => false,
     })
 }

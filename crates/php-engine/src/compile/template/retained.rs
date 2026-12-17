@@ -21,7 +21,7 @@ macro_rules! measure_fields {
     ($node:ident { $($owned:ident),+ ; $($inline:ident),+ }) => {
         impl Measure for $node {
             fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
-                let Self { $($owned,)+ $($inline: _,)+ } = self;
+                let Self { $($owned,)+ .. } = self;
                 $($owned.measure(heap);)+
             }
         }
@@ -41,9 +41,10 @@ measure_fields!(Function {
 });
 measure_fields!(Code {
     ops, literals, vars, try_catch, statics, cexprs, const_attrs, funcs, classes,
-    auto_globals, tmp_def, new_live;
+    auto_globals, tmp_def, new_live, case_dispatch;
     num_slots, filename, line_start, line_end, strict_types, is_generator, halt_offset, metadata
 });
+
 measure_fields!(Constant { expr, ty, attrs; name, flags, doc, line });
 measure_fields!(Property { ty, default, attrs; name, flags, hooks, doc, line });
 measure_fields!(Case { value, attrs; name, doc, line });

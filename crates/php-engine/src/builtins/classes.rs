@@ -676,8 +676,12 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         vm.classes.insert(ZStr::from_slice(lc), ce.clone());
         return Some(ce);
     }
-    let decl = builtin_class_declaration(lc)?;
-    let mut d = (*decl).clone();
+    // Each generated declaration is materialized for this load. Bind the
+    // native handlers before linking without copying the declaration graph.
+    let mut declaration = builtin_class_declaration(lc)?;
+    let d = declaration
+        .get_mut()
+        .expect("fresh builtin class declaration");
     d.flags |= cflags::INTERNAL;
     if lc == b"pdo" {
         d.consts.retain(|constant| {
@@ -689,64 +693,57 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             super::sqlsrv::pdo_driver::append_pdo_constants(&mut d.consts);
         }
     }
-    resolve_cvalues(&mut d);
+    resolve_cvalues(d);
     let builtin = find_builtin(lc);
-    // bind native method bodies
-    let methods: Vec<FuncRef> = d
-        .methods
-        .iter()
-        .map(|m| {
-            let mut f = (**m).clone();
-            // php-src arginfo marks these tentative (they only deprecate when an
-            // override drops them, and Reflection hides them from hasReturnType)
-            const TENTATIVE: &[u8] = b"@tentative-return-type";
-            if f.doc
-                .as_ref()
-                .is_some_and(|d| d.windows(TENTATIVE.len()).any(|w| w == TENTATIVE))
+    for method in &mut d.methods {
+        let f = FuncRef::make_mut(method);
+        // php-src arginfo marks these tentative (they only deprecate when an
+        // override drops them, and Reflection hides them from hasReturnType)
+        const TENTATIVE: &[u8] = b"@tentative-return-type";
+        if f.doc
+            .as_ref()
+            .is_some_and(|d| d.windows(TENTATIVE.len()).any(|w| w == TENTATIVE))
+        {
+            f.flags |= crate::func::acc::TENTATIVE_RETURN_TYPE;
+        }
+        if !matches!(f.body, crate::func::FuncBody::None) {
+            let lcm = f.name.to_ascii_lowercase();
+            // An `@implementation-alias` method keeps its declared name and
+            // uses the target's handler.
+            let alias = f.doc.as_ref().and_then(alias_target);
+            let (alias, target_ce) = match &alias {
+                Some((ce, m)) => (m.clone(), Some(ce.as_bytes())),
+                None => (lcm.clone(), None),
+            };
+            let h: BuiltinFn = resolve_handler(vm, alias.as_bytes(), builtin, target_ce)
+                .unwrap_or(not_implemented);
+            f.body = crate::func::FuncBody::Builtin(h);
+        }
+        // a variadic by-reference parameter is always ZPP's `*`/`+`
+        // packing, which does not warn about a literal
+        for (_index, p) in f.params.iter_mut().enumerate() {
+            #[cfg(not(target_os = "wasi"))]
+            if lc == b"ffi"
+                && super::ffi::prefers_reference(f.name.to_ascii_lowercase().as_bytes(), _index)
             {
-                f.flags |= crate::func::acc::TENTATIVE_RETURN_TYPE;
+                p.by_ref = true;
+                p.prefer_ref = true;
             }
-            if !matches!(f.body, crate::func::FuncBody::None) {
-                let lcm = f.name.to_ascii_lowercase();
-                // An `@implementation-alias` method keeps its declared name and
-                // uses the target's handler.
-                let alias = f.doc.as_ref().and_then(alias_target);
-                let (alias, target_ce) = match &alias {
-                    Some((ce, m)) => (m.clone(), Some(ce.as_bytes())),
-                    None => (lcm.clone(), None),
-                };
-                let h: BuiltinFn = resolve_handler(vm, alias.as_bytes(), builtin, target_ce)
-                    .unwrap_or(not_implemented);
-                f.body = crate::func::FuncBody::Builtin(h);
+            if p.variadic && p.by_ref {
+                p.prefer_ref = true;
             }
-            // a variadic by-reference parameter is always ZPP's `*`/`+`
-            // packing, which does not warn about a literal
-            for (_index, p) in f.params.iter_mut().enumerate() {
-                #[cfg(not(target_os = "wasi"))]
-                if lc == b"ffi"
-                    && super::ffi::prefers_reference(f.name.to_ascii_lowercase().as_bytes(), _index)
-                {
-                    p.by_ref = true;
-                    p.prefer_ref = true;
-                }
-                if p.variadic && p.by_ref {
-                    p.prefer_ref = true;
-                }
-            }
-            for p in &mut f.params {
-                if let Some(t) = &mut p.ty {
-                    super::declarations::expand_internal_type(t);
-                }
-            }
-            if let Some(t) = &mut f.ret_type {
+        }
+        for p in &mut f.params {
+            if let Some(t) = &mut p.ty {
                 super::declarations::expand_internal_type(t);
             }
-            f.line_start = 0;
-            f.line_end = 0;
-            FuncRef::new(f)
-        })
-        .collect();
-    d.methods = methods;
+        }
+        if let Some(t) = &mut f.ret_type {
+            super::declarations::expand_internal_type(t);
+        }
+        f.line_start = 0;
+        f.line_end = 0;
+    }
     // methods that belong to each object rather than the class (PDO drivers)
     super::pdo::split_instance_methods(lc, &mut d.methods);
     // gen_stub stores only `@genstubs-expose-comment-block` docblocks
@@ -772,9 +769,8 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     for c in &mut d.cases {
         c.doc = c.doc.take().filter(exposed_doc);
     }
-    let d = crate::compile::ClassDeclRef::new(d);
     vm.pending_builtin = builtin;
-    let ce = vm.declare_class(&d, true);
+    let ce = vm.declare_class(d, true);
     vm.pending_builtin = None;
     if vm.fpm_fast_cache
         && let Some(ref entry) = ce
@@ -2378,16 +2374,16 @@ pub fn native_iterate(
     }
     if super::spl_storage::is_storage(it) {
         // rewind() first: the C iterator uses the object's own index
-        super::spl_storage::with_storage(it, |d| d.index = 0);
+        super::spl_storage::with_storage(it, |d| d.rewind());
         loop {
-            let Some(obj) = super::spl_storage::with_storage(it, |d| {
-                d.items.get(d.index).map(|(k, _, _)| k.clone())
-            })
-            .flatten() else {
+            let Some(obj) =
+                super::spl_storage::with_storage(it, |d| d.current().map(|(k, _, _)| k.clone()))
+                    .flatten()
+            else {
                 break;
             };
-            let k = super::spl_storage::with_storage(it, |d| d.index as i64).unwrap_or(0);
-            super::spl_storage::with_storage(it, |d| d.index += 1);
+            let k = super::spl_storage::with_storage(it, |d| d.position() as i64).unwrap_or(0);
+            super::spl_storage::with_storage(it, |d| d.advance());
             if !f(vm, Zval::Long(k), Zval::Obj(obj)) {
                 break;
             }

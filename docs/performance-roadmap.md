@@ -1,5 +1,155 @@
 # Interpreter performance roadmap
 
+See the [VM investigation at e93fdc42](vm-performance-investigation.md)
+for the 5× time budgets, WordPress and Laravel profiles, and reproducible
+cursor and property-write discrepancies.
+The [compiler investigation](compiler-performance-investigation.md) covers
+branch selection, temporary slots and cached function resolution.
+The [generator and framework investigation](generator-performance-investigation.md)
+measures delegation depth, Twig rendering and repeated WordPress scanner work.
+The [native stack and call investigation](native-layout-and-call-lowering.md)
+shows how process layout can change array-read timings and why a constant
+return can make a closure slower.
+See the [Implementation checklist](performance-implementation-checklist.md)
+for the delivery gates.
+
+## Current 5× check
+
+The [experimental VM2b release](performance-root-overwrite-results.md#application-times)
+`e23b44e3159d` took 93.619% of original cold time and 92.714% / 92.491%
+of original warm time on the nine unchanged programs. The maximum remains
+20% and all nine programs missed their budgets. The incremental comparison
+with `2de1001c4064` took 0.046% and 0.073% longer in the warm runs.
+[Scan counts](performance-root-overwrite-results.md#scan-counts) improved
+only when repeatedly alternating a scalar overwrite with an early exit.
+The [implementation checklist](performance-implementation-checklist.md)
+keeps VM2b partial and records the outstanding gates.
+
+The previous [temporary key and delegated caller experiments](performance-delegation-results.md)
+regressed on the nine-program comparison and were removed.
+
+## Earlier architecture measurements
+
+The [architecture implementation pass](performance-isolated-results.md#architecture-implementation-pass)
+covers compiler dispatch, temporary lifetimes, delegated resumes,
+resolved calls and native lowering. Its [integrated checks](performance-isolated-results.md#integrated-verification)
+use release `e0a576a97590`. The [later application comparisons](performance-framework-results.md)
+include the rejected integer-read variants.
+
+The [VM3 controlled releases](performance-isolated-results.md#vm3-controlled-releases)
+isolate the surplus argument, scalar property append and immediate local
+assignment paths. Their combined warm time fell **1.71% and 1.35%**
+against the same source with all three paths disabled. The independent
+comparison with the original `fbcd8aea` still uses **94.302% and 94.672%**
+of its warm time. The required maximum remains **20%**. The scalar-only
+experimental build differs from the broader working tree. These results
+give no acceptance credit to the omitted or untested paths.
+
+## Earlier cursor and frame comparison
+
+The [two warm repeats and cold run](performance-isolated-results.md#global-comparison-with-the-original-release)
+compare `d2824098` with the original `fbcd8aea` release. The nine-program
+geometric mean still uses **95.61% and 96.19%** of baseline time in the
+warm series. The target remains **20% or less**. The isolated sparse
+Laravel traversal met its own budget. Its gain applies to that input only.
+
+The [isolated call-frame comparison](performance-isolated-results.md#vm3a-single-surplus-scalar)
+measured two eligible Laravel Collections sites. The warm Laravel loop
+fell by 8.00% and 8.01% with the surplus scalar path enabled. The other
+eight programs recorded no hits. The two FPM series gave opposite
+directions for Laravel p99. This branch is already in the global build.
+
+## Combined release snapshot
+
+The `d6e552` snapshot is combined evidence, not sign-off for any individual
+optimization or implementation item. Delivery follows the checklist's original
+order. Each item needs its independent A/B result, compatibility result, real
+framework result, and all applicable thresholds before it is delivered. This
+ordering applies to this implementation sequence and does not impose a global
+cross-document order.
+
+The release acceptance run compared the combined `d6e552` snapshot with the
+`e93fdc42` investigation source and `fbcd8a` baseline binary
+(`fbcd8aeae7b7f1d98c97505f73e1c65558b50f527eea54238949be6d76e05498`); the
+combined binary SHA-256 was
+`d6e552395078b915dcf0ebf082f103947e7230542ab0f6fd058fb9718f25ddaf`. It used
+PHP 8.5.14-dev, `-n`, disabled OPcache and PCRE JIT, fresh CLI processes, one
+discarded warmup, nine alternating measured trials, matching checksums, and
+separate cold and warm framework runs. Reproduce it with
+`python3 -I tests/bench/frameworks.py --interpreter-only -r 9 --trials <trial-json>`,
+using the same nine corpora, binaries, and INI arguments. The real-trial
+geometric mean was 3.584x PHP time and -2.41% versus `fbcd8a` cold, and 3.815x
+PHP time and -2.76% warm. The comparison remains well above the 5x target, so
+these aggregate numbers do not authorize a single-item sign-off.
+
+The raw nine-workload medians (milliseconds) are below. `Target` is 20% of the
+`e93fdc42`/`fbcd8a` baseline for that row; it is a target, not a measured
+result. The `d6e552` columns are a combined A/B snapshot, not an attribution to
+any single optimization.
+
+| Workload | `fbcd8a` cold | `d6e552` cold | Target cold | `fbcd8a` warm | `d6e552` warm | Target warm |
+|---|---:|---:|---:|---:|---:|---:|
+| CommonMark | 147.483 | 148.641 | 29.497 | 131.580 | 133.141 | 26.316 |
+| Doctrine DBAL SQLite | 31.036 | 30.979 | 6.207 | 27.628 | 27.785 | 5.526 |
+| Laravel Collections | 40.280 | 35.415 | 8.056 | 34.750 | 30.011 | 6.950 |
+| PHP Parser | 91.190 | 91.033 | 18.238 | 80.423 | 80.142 | 16.085 |
+| Symfony ExpressionLanguage and String | 48.226 | 48.280 | 9.645 | 32.944 | 32.346 | 6.589 |
+| Symfony Routing and HTTP | 36.510 | 36.501 | 7.302 | 27.917 | 28.022 | 5.583 |
+| Symfony YAML | 297.243 | 290.718 | 59.449 | 290.117 | 279.960 | 58.023 |
+| Twig | 82.874 | 81.384 | 16.575 | 80.680 | 79.457 | 16.136 |
+| WordPress HTML and hooks | 77.503 | 73.290 | 15.501 | 74.647 | 70.729 | 14.929 |
+
+Compatibility acceptance recorded 436 release tests with zero failures, 785
+byte-identical warm HTTP responses, three 1,000-request FPM runs, and a passing
+WASI build. SPL, GC, fibers, and generators still had recorded PHPT output
+differences, so the snapshot is not an all-tests-passed claim.
+
+### Retained post-isolation acceptance snapshot
+
+The post-isolation candidate is the merged `57f5068f568138288abbabbbae2281f518718bb1a90a5bee64b3ddeba84af628`
+release binary (the recorded candidate SHA-256; the merge commit was verified
+against the acceptance fingerprint). This is an acceptance record, not a
+single-item sign-off: the checklist requires independent A/B, compatibility,
+framework, and threshold evidence for every optimization, and no individual
+optimization is complete merely because this combined run passed.
+
+The recorded checks passed `cargo fmt --all --check`, all three required
+zero-warning Clippy configurations (default, all-features, and
+no-default-features), and `cargo build --release --locked`. The optimized
+`php-engine` test run totals 436 passed, 0 failed, 0 ignored (the sum of its
+individual `test result` lines). The initial post-isolation run recorded 1,508
+repository cases passed, 0 failed, 49 skipped. A subsequent final rerun of the
+same `57f5068f` binary, after three additional cases and enhanced typed-property
+coverage, recorded 1,511 passed, 0 failed, 49 skipped. Warm HTTP produced 785
+byte-identical cross-request responses. FPM completed three 1,000-request modes
+(opcache, tracing, and php-rs); the php-rs mode reported 11,652.38 requests/s,
+median 0.3063 ms and p99 0.5734 ms, with the shared response checksum matching.
+The WASI release build passed with WASI SDK 27.0 and `RUSTFLAGS=-Dwarnings`; the recorded
+command exited with `rc=0`.
+
+The nine-workload framework run against the retained `fbcd8a` baseline measured
+the candidate at 3.557x PHP time cold and 3.784x warm. Relative to `fbcd8a`,
+the geometric mean changed by -3.08% cold and -3.32% warm. Per-workload
+candidate/PHP ratios were, cold then warm: CommonMark 4.39x/4.58x; Doctrine
+DBAL SQLite 1.97x/1.89x; Laravel Collections 3.66x/3.80x; PHP Parser
+3.49x/3.74x; Symfony ExpressionLanguage and String 3.59x/5.16x; Symfony
+Routing and HTTP 4.04x/4.39x; Symfony YAML 3.93x/3.96x; Twig 3.99x/3.97x;
+WordPress HTML and hooks 3.65x/3.61x. These are the runner's nine-workload
+medians and ratios, not evidence of the 5x target.
+
+The PHPT subsets were not all clean. Fibers failed
+`out-of-memory-in-fiber.phpt`, `out-of-memory-in-nested-fiber.phpt` (allocation
+diagnostic differed: 2,113,536 versus 2,097,152), and `signal-async.phpt`
+(process ID differed). GC failed `gc_037.phpt` and `gc_045.phpt` (timing/value
+differences); `bug78010.phpt` was skipped as resource-heavy. Generators failed
+`gh9801.phpt` (allocation diagnostic differed: 2,113,536 versus 2,097,152).
+SPL failed `DirectoryIterator_getInode_basic.phpt` (inode differs),
+`SplObjectStorage/gh14639.phpt` (allocation diagnostic differed), and
+`bug65328.phpt` (random identity differs); two platform/feature skips were
+recorded. Return-types passed (86 passed, 0 failed, 3 extension-availability
+skips). The PHPT differences remain open in this snapshot. The WASI build
+passed.
+
 ## Run benchmarks
 
 Build the optimized binary and the [pinned PHP reference](php-8.5.14-upgrade.md).
@@ -8,6 +158,9 @@ The framework runner checks each workload's result against the reference:
 ```sh
 python3 -I tests/bench/frameworks.py -r 5
 python3 -I tests/bench/frameworks.py --interpreter-only -r 9 --trials trials.json
+python3 -I tests/bench/frameworks.py --interpreter-only --warm -r 9 \
+  --baseline /path/to/saved/php-rs --trials paired.json
+python3 -I tests/bench/framework_pairs.py paired.json
 python3 -I tests/bench/run.py --interpreter-only -r 9
 PHPRS_CORPORA=/path/to/corpora python3 -I tests/bench/frameworks.py
 ```
@@ -25,6 +178,294 @@ order and reports medians after one discarded warmup. Its timing scripts
 isolate individual operations. Use the framework checksums and differential
 tests to verify program behavior.
 
+## Current implementation and reproducible probes
+
+This section describes the current tree. `CaseDispatch` builds immutable
+tables for runs of at least six
+`Case`/`JmpNz` pairs or eight `CaseStrict`/`JmpNz` pairs. Duplicate integer and
+byte-string labels use the first label's target. Strict tables may be mixed.
+Loose tables require one key type and exclude numeric strings. Chains below
+those thresholds do not allocate dispatch tables. Dense integer targets
+use at most 4,096 entries and two entries per integer label. Sparse keys
+remain hashed. A folded literal match borrows the subject CV and preserves
+the miss edge after an undefined-variable handler.
+
+Temporary reuse respects try, catch and finally boundaries. Inside a
+function with a handler, owners can share a slot only for adjacent CV
+assignments in the same acyclic block. Generator slots stay stable for
+forced close. Resolved namespace queries use the current call site's
+cached target and fall back to the original sends on a failed guard.
+
+`SplObjectStorage` now keeps a hash index alongside physical buckets. Empty
+slots remain holes until growth compacts them. Packed storage is used initially
+only for dense integer handles, then converts to mixed storage when that shape
+is lost. Growth compacts the physical buckets without taking a snapshot or
+moving an entry twice. `getHash()` callbacks are protected against reentry, and
+`removeAll` retries only after a successful removal. Logical seeks are kept
+separate from the physical cursor.
+
+Delegated generators keep their suspended frames. A weak leaf shortcut
+can survive an unrelated resume. Resuming a participating generator,
+changing a link, promotion, close and unwind invalidate the shortcut.
+Guarded numeric yields share the VM arithmetic helper. A callback,
+diagnostic or other observable instruction requires the ordinary chain.
+The [current measurements](performance-isolated-results.md#architecture-implementation-pass)
+cover isolated controls while application comparisons remain deferred.
+
+The focused probes can be reproduced with a saved binary (the commands below
+are measurement points, not current performance claims):
+
+```sh
+python3 -I tests/bench/spl_storage_walk.py --baseline /path/to/saved/php-rs --sizes 128,1024,4096,16384 -r 7
+python3 -I tests/bench/generator_delegation.py -r 9 --baseline /path/to/saved/php-rs
+target/release/php-rs -n tests/bench/generator_placement.php 8 512 before none
+target/release/php-rs -n tests/bench/generator_placement.php 8 512 after none
+target/release/php-rs -n tests/bench/generator_swapped_calls.php 8 8192 read
+target/release/php-rs -n tests/bench/generator_swapped_calls.php 8 8192 swap
+```
+
+The storage probe reports ns per element and verifies hash lookup, holes,
+packed-to-mixed conversion, growth compaction, callback reentry and removal
+retry. The delegation probe reports ns per yield and verifies ordinary Yield,
+guarded numeric yields, delegation depth and parked-state restoration.
+Their denominators differ, so the values are not directly comparable. These
+probes establish behavior and measurement points only and do not claim a
+performance result. More release numbers will be added later.
+
+### Guarded-path release measurement
+
+The `e0bd42` measurements below are the clearly marked previous guarded-path
+release round. They remain historical measurements and are not current-tree
+claims. The current implementation above supersedes the earlier
+SplObjectStorage description, while the recorded measurements are retained for
+comparison.
+
+An independent macOS ARM64 release run compared the final guarded-path
+candidate SHA256 `e0bd42ea9579182eeea880649bec9cb6f1319456b394b5d02bd165efa8600c01`
+against investigation baseline SHA256
+`fbcd8aeae7b7f1d98c97505f73e1c65558b50f527eea54238949be6d76e05498`.
+The run used `-n --interpreter-only`, one discarded warmup, nine alternating
+trials and matching checksums. Values are median milliseconds per workload.
+
+| Workload | Baseline cold | Candidate cold | Baseline warm | Candidate warm |
+|---|---:|---:|---:|---:|
+| CommonMark | 143.97 | 146.38 | 130.26 | 131.51 |
+| Doctrine DBAL SQLite | 30.56 | 30.78 | 27.36 | 27.88 |
+| Laravel Collections | 39.80 | 35.15 | 34.42 | 29.80 |
+| PHP Parser | 88.52 | 88.34 | 77.08 | 77.36 |
+| Symfony ExpressionLanguage and String | 48.20 | 47.81 | 32.70 | 32.14 |
+| Symfony Routing and HTTP | 36.04 | 36.58 | 27.68 | 27.93 |
+| Symfony YAML | 293.24 | 287.26 | 288.95 | 280.64 |
+| Twig | 82.78 | 81.62 | 80.78 | 80.11 |
+| WordPress HTML and hooks | 75.39 | 72.31 | 76.22 | 72.31 |
+
+Geometric mean changed by -1.89% cold and -2.31% warm, at 3.604x and 3.853x
+PHP time. Process wall time changed by -1.15% and -1.89%, and peak RSS by
+-0.09% and -0.33%. The final candidate differs from the immediately prior
+`399872` binary only by deleting two unused locals. The earlier `399872`
+release reduced cold and warm script time by 2.21% and 2.14% in a separate
+nine-trial run. These results remain far from the planned target of reducing
+each workload to 20% of
+the same workload on the `fbcd8a` php-rs baseline.
+
+The final guard probes used `e0bd42` against `90ce34` with
+`--loops 20000 --depths 0,3,32,128 --generator-groups 2 -r 5`. Relative to
+`90ce34`, ordinary functions changed by +1.77%, exact closures by -0.35%, an
+extra CV by -34.68% and -39.28% for the ordinary and closure cases, declared
+properties by -5.19%, direct typed literals by +1.65%, integer-to-float
+coercion by +0.85%, raw constants by +1.18%, typed array literals by +0.37%,
+typed closures by +1.09% and typed user functions by +2.33%. Generator depth
+slopes changed from 509.8 to 417.5 ns/depth for `generator_yield_batch` and
+from 439.9 to 393.0 ns/depth for `generator_yield_from`. These results do not
+meet the halving or Twig 3% gates.
+
+The final `e0bd42` release run measured ordinary `generator_delegation` yields
+at 31.58 to 34.80, 33.42 to 36.13, 33.41 to 36.42 and 33.41 to 36.54 ns at
+depths 0, 3, 32 and 128. Relative to `fbcd8a`, these are +10.2%, +8.1%, +9.0%
+and +9.4%. Three independent nine-trial paired runs tested reuse of the parked
+helper's first opcode lookup. The geometric mean was -0.69% on ordinary yields
+and -0.10% on merged array, yield and fragments. This was not adopted.
+
+At sizes 64, 128 and 256, sparse SPL iteration took 21%, 36% and 55% less time
+than on `fbcd8a`. Dense iteration took 3–4% longer. Framework/SPL and ordinary
+generator references are `fbcd8a`; guard probes reference `90ce34`.
+
+Acceptance recorded 436 release tests, 1,504 repository cases with zero failures and 49
+skips, 779 warm HTTP responses, three 1,000-request FPM runs, and a passing
+WASI build. After removing two unused locals, all three clippy configurations
+passed. The 24 PHPT output differences matched the earlier acceptance profile.
+`SplObjectStorage/concurrent_deletion.phpt` was stable at 1357 versus 1024.
+The remaining differences were time, identity, random-value or allocation-size
+differences.
+
+### Earlier case-dispatch candidate release result
+
+An independent ARM64 macOS release run compared the earlier case-dispatch candidate
+`90ce34a10ffe6b5a2e57365816911c3aca0e776e6b45aabd802490e5626483d0` with
+investigation baseline `e93fdc42`
+(`fbcd8aeae7b7f1d98c97505f73e1c65558b50f527eea54238949be6d76e05498`). Both
+used pinned PHP 8.5.14-dev, `-n`, nine measured trials and matching checksums.
+The table gives per-workload median script time in milliseconds.
+
+| Workload | `e93fdc42` baseline cold | `90ce34a10f` candidate cold | `e93fdc42` baseline warm | `90ce34a10f` candidate warm |
+|---|---:|---:|---:|---:|
+| CommonMark | 139.815 | 141.784 | 126.244 | 127.687 |
+| Doctrine DBAL SQLite | 30.040 | 30.361 | 26.830 | 26.888 |
+| Laravel Collections | 38.954 | 37.601 | 33.952 | 32.428 |
+| PHP Parser | 85.517 | 85.661 | 74.193 | 74.677 |
+| Symfony ExpressionLanguage and String | 46.929 | 46.827 | 32.032 | 31.767 |
+| Symfony Routing and HTTP | 35.189 | 35.169 | 27.013 | 27.150 |
+| Symfony YAML | 289.238 | 283.970 | 282.463 | 277.125 |
+| Twig | 81.054 | 79.974 | 78.187 | 77.744 |
+| WordPress HTML and hooks | 74.273 | 72.300 | 73.663 | 70.865 |
+
+Across the nine workloads, geometric mean script time changed by -0.78% cold
+and -1.02% warm. Peak RSS changed by +0.14% cold and +0.10% warm. Process wall
+time changed by -0.74% cold and -0.91% warm. The `90ce34a10f` candidate used
+3.642x PHP time cold and 3.876x warm. These figures describe the listed
+corpora and runner configuration for that earlier case-dispatch candidate;
+they are not the current tree's aggregate result. CommonMark and other external workloads
+remain subject to the documented corpus and fallback limits. They do not
+support a 5x claim.
+
+The literal dispatch probe used 128 labels, 20,000 loops and nine trials. Each
+function loop includes fetching the input and calling the function. Values are
+median nanoseconds per dispatch, with the map control omitted from this table.
+
+| Input pattern | Match baseline | Match candidate | Switch baseline | Switch candidate |
+|---|---:|---:|---:|---:|
+| First | 125.70 | 113.30 | 115.45 | 104.40 |
+| Last | 1045.10 | 159.80 | 1707.75 | 144.80 |
+| Missing | 1018.65 | 144.50 | 1686.50 | 135.85 |
+| Uniform | 582.05 | 156.80 | 944.35 | 144.00 |
+
+With 512 labels, `--opcodes` reported `match` 4 slots and `switch` 2 slots
+for the candidate build. The 512-label dispatch-probe sample size is unrelated
+to the 512-slot eligible single-frame `VmStack` limit described below. The
+strict mixed probe uses integer and string labels. The probe keeps the ordinary
+path and the slow path, and consumes only the boolean result.
+
+The acceptance run for this implementation passed formatting, all three
+workspace clippy configurations, the optimized build's 436 tests, 1,500
+repository cases with 49 skipped, FPM, WASI and 767 byte-identical
+cross-request HTTP responses. The upstream comparisons passed 35 `match` and
+12 `switch` tests. An additional array PHPT run recorded 828 passes, 14
+output differences and 9 skips. Thirteen array cases were random
+`array_rand`/`shuffle` comparisons and one was a `PHP_BINARY` path comparison;
+return-types, array unpacking, `break`/`goto`/`finally`, and `switch`/`match`
+comparisons otherwise passed or skipped because `zend_test` was unavailable.
+SPL, GC, fibers and generators had 10 non-zero differences in total. SPL had
+four differences, including the known
+`SplObjectStorage/concurrent_deletion.phpt` behavior mismatch, plus the
+`gh14639.phpt` allocation-size wording difference, the `bug65328.phpt` UID
+difference and another allocation-size wording difference. GC had two
+timing-value differences.
+Fibers had two allocation-size wording differences and one process-ID
+difference. Generators had one allocation-size wording difference. These
+results are not an all-tests-passed claim.
+
+The nine framework workloads remained below a target of at most 5x PHP time
+in that earlier run (3.642x PHP time cold and 3.876x warm). The `90ce34a10f`
+candidate has not
+removed application loops and does not implement an arbitrary lazy parent;
+WordPress is not merely an investigation item, but the guarded optimization
+is limited to the eligible cases described below.
+The namespace and call fast paths described in the implementation sections
+apply only to their documented eligible cases; historical investigation
+measurements and hypotheses do not expand that scope or constitute a shipped
+5x result.
+
+The current tree's four additional implementation boundaries are deliberately
+narrow: a real extra scalar argument can be saved in a tail after the guarded
+scalar prefix, keeping it out of aliased positional storage. An explicitly
+typed literal can return directly only when the declared return type accepts
+the literal without coercion and the call has no observable fallback work;
+property-pair comparison uses a guarded pair plus branch; and a checked long
+integer addition can feed a generator yield. These paths preserve their
+fallbacks and do not remove the surrounding application loops or create an
+arbitrary lazy parent.
+
+A single debug-profile sample recorded raw workload hits as follows: WordPress
+`property_compare_hits=2158`; Laravel `fused_extra_arg_calls=288`; Twig
+`property_compare_hits=104` and `parked_integer_adds=0`. The Twig zero is a
+counter observation, not evidence that Twig benefits from the parked-integer
+path. These are one-run debug counters, not release timing results or an
+aggregate benchmark.
+
+For a supported scalar subject, `scalar_case` first checks the first label
+directly. Later labels use the index when the subject has the indexed type. A
+missing label of a supported type goes directly to the original chain's final
+`default` or `MatchError`. A subject with another type keeps the original
+ordered chain. Unsupported subjects and ineligible chains retain the ordered
+fallback.
+
+Match lowering must preserve the distinction between a live CV (read when
+each arm compares it) and an evaluated temporary (already evaluated and
+owned). Arm side effects, diagnostics, default/no-match behavior and release
+order remain compatibility constraints. Compilation-cache hits instantiate
+request-local declaration/runtime state. Dispatch metadata and table bytes
+remain cache-accounted. Slot reuse is liveness-based and retains exceptional,
+cleanup and generator-suspension edges. A CV is read once only when the
+condition is purely an integer or string condition with at least two eligible
+operands. Other conditions keep live reads. The observed 512 slots are the
+eligible single-frame `VmStack` limit.
+
+Declared-property append checks receiver class, scope, offset/flags, ownership
+and aliasing before consuming operands, and falls back for growth, references,
+hooks, magic access, diagnostics or uncertain state. `vm-profile` reports
+`guarded_declared_append_attempts`, `guarded_declared_append_hits` and
+`guarded_declared_append_misses`. In the one-million-attempt append probe,
+999,982 attempts hit the guarded path and 18 misses.
+Generator counters cover resumes, yields, parked paths and parent links. The
+`generators` and `generator_batch` measurements are separate cases. The latter
+uses the configured number of yield groups rather than the depth-only case.
+The current placement probe accepts `before` or `after` as its third argument
+and `none`, `mul-first`, or `mul-second` as its fourth; the old `after swap`
+invocation was invalid and must not be used. The historical depth-2 count of
+12 and checksum 132 (and its 12 `missing_chain` misses) came from an earlier
+probe shape, not from a current-tree result. Likewise, the 512-label dispatch
+sample and its reported slot counts below are historical candidate-release
+data, not defaults or results for the current probe.
+
+Reproduce the probes from the repository root:
+
+```sh
+python3 -I tests/bench/literal_dispatch.py --interpreter-only --baseline /path/to/saved/php-rs target/release/php-rs --sizes 6,32,128 --loops 20000 --reps 9 --opcodes
+python3 -I tests/bench/literal_dispatch.py --interpreter-only --baseline /path/to/saved/php-rs target/release/php-rs --sizes 512 --loops 20000 --reps 9 --opcodes
+target/release/php-rs -n tests/bench/declared_property_append.php
+target/release/php-rs -n tests/bench/generator_placement.php 8 512 before none
+target/release/php-rs -n tests/bench/generator_placement.php 8 512 after none
+target/release/php-rs -n tests/bench/generator_swapped_calls.php 8 8192 read
+target/release/php-rs -n tests/bench/generator_swapped_calls.php 8 8192 swap
+cargo build --locked -p php-cli --bin php-rs --features php-engine/vm-profile
+PHPRS_VM_PROFILE=1 target/debug/php-rs -n tests/bench/declared_property_append.php
+PHPRS_VM_PROFILE=1 target/debug/php-rs -n tests/bench/generator_placement.php 8 512 before none
+python3 -I tests/bench/interpreter_guards.py --baseline /path/to/saved/php-rs --candidate target/release/php-rs --ref-php target/php-reference-8.5.14-dev/sapi/cli/php -r 5 --loops 10000 --depths 0,2,4,8 --generator-groups 8
+python3 -I tests/bench/native_launch_sweep.py --reps 2 --sizes 0,256,512
+python3 -I tests/bench/spl_cursor_early_exit.py --baseline /path/to/saved/php-rs --reps 5 --sizes 64,128,256
+```
+
+`native_launch_sweep.py` runs fresh-process integer and PHP-Parser samples.
+Use `--axis argv` to vary argument padding, `--baseline PATH` for an older
+php-rs executable, and `PHPRS_CORPORA` for the parser corpus.
+Both the CLI and worker sweep support `--integer-only` for isolated
+implementation checks. The ordinary launch omits padding entirely. The
+zero point deliberately includes an empty padding value. See the
+[placement recheck](performance-isolated-results.md#native-placement-recheck)
+before comparing older reports.
+`spl_cursor_early_exit.py` alternates the current interpreter and pinned
+reference across cursor/early-exit modes. Use `--baseline PATH` to add a saved
+php-rs build. Both scripts require the release binary and reference path
+described above (override them with `PHP_RS` and `REF_PHP`).
+
+The literal probe validates checksums against the pinned reference and reports
+medians for `match`, `switch` and a map control. `--opcodes` also reports
+slots. The append probe reports 999,982 guarded hits and 18 misses out of one
+million attempts. Those append counters and the historical literal/placement
+numbers are retained only in their release-run context above; run the current
+placement and swapped-call commands to collect new results before attributing
+behavior or speed to the current tree.
+
 Optional third-party workloads use corpora under `target/lsp-corpora` or
 `PHPRS_CORPORA`. The default mode skips missing corpora. Use `tests/bench/run.py` for
 opcode microbenchmarks. The `property`, `trivial`, `alternating` and
@@ -38,7 +479,7 @@ execution mode, and checksum for each run.
 
 Save the previous release executable before rebuilding. The framework
 runner checks the PHP result during warmup and on every measured pass,
-alternates process order, and reports the geometric mean of the per-case
+rotates process order, and reports the geometric mean of the per-case
 time ratios. A negative change means less elapsed time. Keep the same
 corpora, loop counts and execution mode for both binaries.
 

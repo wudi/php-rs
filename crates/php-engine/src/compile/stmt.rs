@@ -988,6 +988,9 @@ impl<'e> Compiler<'e> {
             _ => None,
         }));
         self.cur().loops.last_mut().unwrap().is_switch = true;
+        // Each Case result is consumed immediately by its JmpNz. Reuse one
+        // logical scalar temporary, distinct from the switch subject.
+        let case_result = self.new_tmp();
         let mut case_jumps = Vec::new();
         for c in cases {
             if c.semicolon {
@@ -1001,9 +1004,8 @@ impl<'e> Compiler<'e> {
             if let Some(cond) = &c.cond {
                 self.line = cond.line;
                 let v = self.compile_expr(cond)?;
-                let r = self.new_tmp();
-                self.emit(Opcode::Case, subj, v, r);
-                case_jumps.push(Some(self.emit_jmp(Opcode::JmpNz, r)));
+                self.emit(Opcode::Case, subj, v, case_result);
+                case_jumps.push(Some(self.emit_jmp(Opcode::JmpNz, case_result)));
             } else {
                 case_jumps.push(None);
             }
@@ -1307,11 +1309,26 @@ impl<'e> Compiler<'e> {
                 }
             }
         };
+        // A constant-foldable expression has no runtime value changes between
+        // compilation and return.  Read its type from the literal already
+        // emitted into this op array; evaluating literal_value here would
+        // clone (and, for arrays, allocate) the whole constant again.
+        let literal_return_type_ok = match (e, val) {
+            (Some(_), Operand::Const(i)) => self
+                .cur()
+                .literals
+                .get(i as usize)
+                .map(Zval::ty)
+                .zip(self.cur().return_type.as_ref())
+                .is_some_and(|(ty, rt)| rt.accepts_scalar(ty)),
+            _ => false,
+        };
         if self.cur().has_return_type
             && !is_gen
             && let Some(rt) = &self.cur().return_type
             && !rt.is_void()
             && !rt.is_mixed()
+            && !literal_return_type_ok
         {
             // VERIFY_RETURN_TYPE produces the (possibly coerced) value
             let t = self.new_tmp();

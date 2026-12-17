@@ -938,6 +938,7 @@ impl<'e> Compiler<'e> {
             property_cache: Default::default(),
             new_live,
             tmp_def: Default::default(),
+            case_dispatch: crate::opcode::empty_case_dispatch(),
             ops: crate::opcode::OpSlice::Owned(f.ops),
             literals: f.literals,
             vars: f.vars,

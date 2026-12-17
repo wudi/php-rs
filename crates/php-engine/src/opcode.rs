@@ -5,12 +5,14 @@
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
+use crate::case_dispatch::CaseDispatch;
 use crate::class::ClassId;
 use crate::constexpr::CExpr;
 use crate::func::{FuncRef, WeakFuncRef};
 use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
+use std::sync::OnceLock;
 
 /// Return emitted when control reaches the end of a function body.
 pub(crate) const IMPLICIT_RETURN: u32 = 1;
@@ -121,12 +123,14 @@ pub enum Opcode {
     JmpNull,
     /// `switch` comparison: result = (op1 == op2), op1 kept
     Case,
-    /// `match` strict comparison
+    /// `match` strict comparison. A nonzero jmp is the miss edge for a
+    /// CV subject at the start of a folded integer/string chain.
     CaseStrict,
     MatchError,
 
     // arrays
-    /// op1 = first value (or Unused), op2 = key; ext bit0 = by-ref
+    /// op1 = first value (or Unused), op2 = key; ext bit0 = by-ref,
+    /// remaining bits = initial table size hint (zero for the minimum).
     InitArray,
     AddArrayElement,
     AddArrayUnpack,
@@ -1218,6 +1222,8 @@ pub struct OpArray {
     /// half-constructed object. `start` is the op after the `NEW`, `call` the
     /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
     pub new_live: Vec<NewLive>,
+    /// Precomputed dispatch targets for match/case opcodes.
+    pub(crate) case_dispatch: std::sync::Arc<CaseDispatch>,
 }
 
 // Rc allocates its counters before the payload. Charge its original request
@@ -1235,6 +1241,21 @@ const OP_ARRAY_REQUEST: usize = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LeafPlan {
     None,
+    /// A required positional parameter reaches RETURN without a write.
+    ReturnArgument,
+    /// On an array, the type test returns true without executing the OR tail.
+    ArrayPredicate,
+    /// Return the existence of the second parameter as a key of the first.
+    ArrayKeyPredicate,
+    /// `if (is_array($a) && array_key_exists($k, $a)) return $a[$k];`
+    ArrayKeyLookup {
+        missing: Option<u32>,
+    },
+    /// `if (!$this->items) return CONST;` for a cached empty array.
+    EmptyPropertyReturn {
+        cache_slot: u32,
+        literal: u32,
+    },
     /// `return $this->prop;` (with optional `VerifyReturnType`).
     GetThisProp {
         cache_slot: u32,
@@ -1270,11 +1291,147 @@ pub(crate) enum LeafPlan {
     },
 }
 
+impl LeafPlan {
+    /// Only these plans can return from borrowed positional values alone.
+    pub(crate) fn accepts_value_args(self, count: usize) -> bool {
+        matches!(
+            (self, count),
+            (Self::ReturnArgument | Self::ArrayPredicate, 1) | (Self::ArrayKeyPredicate, 2)
+        )
+    }
+}
+
 fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
     if payload.is_generator || !payload.auto_globals.is_empty() {
         return LeafPlan::None;
     }
     let ops = &payload.ops;
+    // Follow only the successful edge. A type verifier must feed the
+    // immediate return, and its declared type is checked again at the call.
+    let returns = |at: usize, mut value: Operand| {
+        let Some(tail) = ops.get(at..) else {
+            return false;
+        };
+        let tail = if let [verify, rest @ ..] = tail
+            && verify.code == Opcode::VerifyReturnType
+            && verify.op1 == value
+            && matches!(verify.result, Operand::Tmp(_))
+        {
+            value = verify.result;
+            rest
+        } else {
+            tail
+        };
+        matches!(tail, [ret, ..] if ret.code == Opcode::Return && ret.op1 == value)
+    };
+    if let Some(recv) = ops.first()
+        && recv.code == Opcode::Recv
+        && recv.result == Operand::Cv(0)
+        && returns(1, recv.result)
+    {
+        return LeafPlan::ReturnArgument;
+    }
+    if let [a, test, next, ..] = &ops[..]
+        && a.code == Opcode::Recv
+        && a.result == Operand::Cv(0)
+        && test.code == Opcode::TypeCheck
+        && test.ext == crate::types::mask::ARRAY
+        && test.op1 == a.result
+        && matches!(test.result, Operand::Tmp(_))
+        && (returns(2, test.result)
+            || (next.code == Opcode::JmpNzEx
+                && next.op1 == test.result
+                && matches!(next.result, Operand::Tmp(_))
+                && next.jmp > 2
+                && returns(next.jmp as usize, next.result)))
+    {
+        return LeafPlan::ArrayPredicate;
+    }
+    if let [a, k, test, ..] = &ops[..]
+        && a.code == Opcode::Recv
+        && a.result == Operand::Cv(0)
+        && k.code == Opcode::Recv
+        && k.result == Operand::Cv(1)
+        && test.code == Opcode::ArrayKeyExists
+        && test.op1 == k.result
+        && test.op2 == a.result
+        && matches!(test.result, Operand::Tmp(_))
+        && returns(3, test.result)
+    {
+        return LeafPlan::ArrayKeyPredicate;
+    }
+    // Only a successful prefix can skip the frame. Validate the actual
+    // data flow and both branch destinations, not just the opcode names.
+    if let [a, k, test, short, exists, boolean, branch, fetch, ret, ..] = &ops[..]
+        && a.code == Opcode::Recv
+        && a.result == Operand::Cv(0)
+        && k.code == Opcode::Recv
+        && k.result == Operand::Cv(1)
+        && test.code == Opcode::TypeCheck
+        && test.ext == crate::types::mask::ARRAY
+        && test.op1 == a.result
+        && matches!(test.result, Operand::Tmp(_))
+        && short.code == Opcode::JmpZEx
+        && short.op1 == test.result
+        && short.jmp == 6
+        && exists.code == Opcode::ArrayKeyExists
+        && exists.op1 == k.result
+        && exists.op2 == a.result
+        && matches!(exists.result, Operand::Tmp(_))
+        && boolean.code == Opcode::Bool
+        && boolean.op1 == exists.result
+        && matches!(boolean.result, Operand::Tmp(_))
+        && boolean.result == short.result
+        && branch.code == Opcode::JmpZ
+        && branch.op1 == boolean.result
+        && branch.jmp == 9
+        && fetch.code == Opcode::FetchDimR
+        && fetch.op1 == a.result
+        && fetch.op2 == k.result
+        && matches!(fetch.result, Operand::Tmp(_))
+        && ret.code == Opcode::Return
+        && ret.op1 == fetch.result
+    {
+        // Only an immediate scalar return on the false edge is safe.
+        // A later literal after a call, diagnostic or write is not a default.
+        let missing = ops.get(branch.jmp as usize).and_then(|op| {
+            if op.code == Opcode::Return
+                && let Operand::Const(i) = op.op1
+                && matches!(
+                    payload.literals[i as usize],
+                    Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+                )
+            {
+                Some(i)
+            } else {
+                None
+            }
+        });
+        return LeafPlan::ArrayKeyLookup { missing };
+    }
+    if let [read, negate, branch, ret, ..] = &ops[..]
+        && read.code == Opcode::FetchObjR
+        && read.op1 == Operand::Unused
+        && read.ext != 0
+        && matches!(read.result, Operand::Tmp(_))
+        && negate.code == Opcode::BoolNot
+        && negate.op1 == read.result
+        && matches!(negate.result, Operand::Tmp(_))
+        && branch.code == Opcode::JmpZ
+        && branch.op1 == negate.result
+        && branch.jmp == 4
+        && ret.code == Opcode::Return
+        && let Operand::Const(literal) = ret.op1
+        && matches!(
+            payload.literals[literal as usize],
+            Zval::Null | Zval::Bool(_) | Zval::Long(_)
+        )
+    {
+        return LeafPlan::EmptyPropertyReturn {
+            cache_slot: read.ext,
+            literal,
+        };
+    }
     // Pattern 1: `return $this->prop;`
     if let Some(Op {
         code: Opcode::FetchObjR,
@@ -1687,6 +1844,11 @@ struct SharedOpArray {
 #[repr(transparent)]
 pub struct OpArrayRef(Rc<SharedOpArray>);
 
+pub(crate) fn empty_case_dispatch() -> std::sync::Arc<CaseDispatch> {
+    static EMPTY: OnceLock<std::sync::Arc<CaseDispatch>> = OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(std::sync::Arc::default))
+}
+
 impl OpArrayRef {
     pub fn new(mut payload: OpArray) -> Self {
         // Serialized templates use the same preparation path as newly compiled code.
@@ -1696,6 +1858,12 @@ impl OpArrayRef {
         payload.class_constant_cache =
             ClassMemberCache::for_class_constants(ops, &payload.literals, &payload.cexprs);
         payload.property_cache = PropertyCache::for_ops(ops, &payload.literals);
+        let dispatch = CaseDispatch::build(ops, &payload.literals);
+        payload.case_dispatch = if dispatch.is_empty() {
+            empty_case_dispatch()
+        } else {
+            std::sync::Arc::new(dispatch)
+        };
         mark_adjacent_branches(ops);
         mark_adjacent_property_consumers(ops);
         mark_adjacent_calls(ops);
@@ -1721,14 +1889,34 @@ impl OpArrayRef {
     }
 
     fn allocate(payload: OpArray) -> Self {
-        // A zero-slot body that returns immediately creates no local values.
-        // Keep only a literal index, including when thawing a compiled file.
+        // A typed function can have a single temporary for the implicit
+        // missing-return check. A leading literal RETURN bypasses that tail.
+        // Keep the check and all signature metadata for ordinary entries.
+        let missing_return_tail = payload.vars.is_empty()
+            && payload.num_slots == 1
+            && matches!(
+                &payload.ops[..],
+                [
+                    _,
+                    Op {
+                        code: Opcode::VerifyReturnType,
+                        op1: Operand::Unused,
+                        result: Operand::Tmp(0),
+                        ..
+                    },
+                    Op {
+                        code: Opcode::Return,
+                        ext: 1,
+                        ..
+                    }
+                ]
+            );
         let constant_return = match payload.ops.first() {
             Some(Op {
                 code: Opcode::Return,
                 op1: Operand::Const(index),
                 ..
-            }) if payload.num_slots == 0
+            }) if (payload.num_slots == 0 || missing_return_tail)
                 && !payload.is_generator
                 && matches!(
                     payload.literals.get(*index as usize),

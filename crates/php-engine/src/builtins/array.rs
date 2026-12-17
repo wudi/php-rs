@@ -4,6 +4,7 @@
 
 use crate::args::{ArgumentValues, Arguments as CallArgs};
 use crate::array::ArrayHandle;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -1120,6 +1121,10 @@ fn array_key_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     ));
                     Key::Int(r.id)
                 }
+                Zval::Arr(_) | Zval::Obj(_) => {
+                    vm.arg_type_error(1, "must be a valid array offset type");
+                    return Zval::Null;
+                }
                 _other => match vm.dim_key_guarded(&a, &k, crate::vm::execute::DimCtx::Read) {
                     Some(k) => k,
                     // the key conversion destroyed the array: nothing is in it
@@ -1336,36 +1341,99 @@ fn array_product(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     sum_product(vm, args, true)
 }
 
+/// Use byte equality, including embedded NULs. Avoid hashing short lists
+/// and highly repetitive inputs. Own the bytes so a later __toString
+/// callback sees no extra PHP references.
+enum StringSet {
+    Small(Vec<Vec<u8>>),
+    Indexed(HashSet<Vec<u8>>),
+}
+
+impl StringSet {
+    fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        match self {
+            Self::Small(keys) => keys.iter().any(|s| s == key),
+            Self::Indexed(index) => index.contains(key),
+        }
+    }
+
+    fn insert(&mut self, key: &[u8], total_probes: usize) -> bool {
+        if self.contains(key) {
+            return false;
+        }
+        match self {
+            Self::Small(keys) => {
+                keys.push(key.to_vec());
+                // Amortize the transition over the remaining probes.
+                if keys.len() == 8 && total_probes > 32 {
+                    *self = Self::Indexed(std::mem::take(keys).into_iter().collect());
+                }
+            }
+            Self::Indexed(index) => {
+                index.insert(key.to_vec());
+            }
+        }
+        true
+    }
+}
+
 fn array_unique(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = arr(args, 0);
     let flags = l(args, 1, 2);
-    let mut out = ZArray::new();
-    // SORT_STRING dedups on the string conversion, hashed like
-    // hash_add_empty_element (array.c:5035)
-    if flags & !8 == 2 {
-        let mut seen: Vec<Vec<u8>> = Vec::new();
+    if a.len() <= 1 {
+        return Zval::Arr(a);
+    }
+    let n = a.len();
+    if flags == 2 {
+        let mut out = ZArray::new();
+        let mut seen = StringSet::new();
         for (k, v) in a.iter() {
-            let s = match v.deref() {
-                Zval::Str(s) => s.to_vec(),
-                other => match vm.to_zstr(&other) {
-                    Some(s) => s.to_vec(),
-                    None => return Zval::Null,
-                },
+            let Some(s) = vm.to_zstr(&v.deref()) else {
+                return Zval::Null;
             };
-            if !seen.contains(&s) {
-                seen.push(s);
-                out.set(k.clone(), v.clone());
+            if seen.insert(s.as_bytes(), n) {
+                out.set(k.clone(), dup_value(&v));
             }
         }
         return Zval::arr(out);
     }
-    let mut seen: Vec<Zval> = Vec::new();
-    for (k, v) in a.iter() {
-        let v = v.deref();
-        let dup = seen.iter().any(|s| sort_compare(vm, s, &v, flags) == 0);
-        if !dup {
-            seen.push(v.clone());
-            out.set(k.clone(), a.get(&k).unwrap().clone());
+    // Other modes remove duplicates from a copy, preserving the next
+    // integer key even when a trailing duplicate is deleted.
+    let mut out = (*a).clone();
+    // Regular comparison is exact for plain integers. Check the entire
+    // input before using that rule. Mixed types and references must still
+    // go through the comparator, which can run PHP.
+    if flags == 0 && a.values().all(|v| matches!(*v, Zval::Long(_))) {
+        let mut seen = HashSet::new();
+        a.for_each_entry(|k, v| {
+            if let Zval::Long(n) = v
+                && !seen.insert(*n)
+            {
+                out.remove(k);
+            }
+        });
+        return Zval::arr(out);
+    }
+    // Mixed comparisons need not be transitive. Match array.c's unstable
+    // sort and compare each element with the last retained original index.
+    let entries = a.map_entries_owned(|k, v| (k.clone(), v.clone()));
+    let mut order = OwnedVec::from_exact_iter(0..n);
+    let mut cmp = |vm: &mut Vm, a: &Entry, b: &Entry| sort_compare(vm, &a.1, &b.1, flags);
+    sort_indices(vm, &entries, &mut order, 0, n, &mut cmp, false);
+    let mut kept = order[0];
+    for &i in &order[1..] {
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+        if cmp(vm, &entries[kept], &entries[i]) == 0 {
+            out.remove(&entries[kept.max(i)].0);
+            kept = kept.min(i);
+        } else {
+            kept = i;
         }
     }
     Zval::arr(out)
@@ -1970,15 +2038,39 @@ fn sort_indices(
     vm: &mut Vm,
     e: &[(Key, Zval)],
     a: &mut [usize],
+    mut start: usize,
+    mut n: usize,
+    cmp: &mut Cmp,
+    st: bool,
+) {
+    // sort.c recurses into the shorter side first (right on ties).
+    // This bounds stack usage and fixes the observable order of callbacks.
+    while n > 16 {
+        let i = partition_indices(vm, e, a, start, n, cmp, st);
+        let left = i - start - 1;
+        let right = start + n - i;
+        if left < right {
+            sort_indices(vm, e, a, start, left, cmp, st);
+            start = i;
+            n = right;
+        } else {
+            sort_indices(vm, e, a, i, right, cmp, st);
+            n = left;
+        }
+    }
+    zinsert_sort(vm, e, a, start, n, cmp, st);
+}
+
+/// Partition the range and return the first index after the pivot.
+fn partition_indices(
+    vm: &mut Vm,
+    e: &[(Key, Zval)],
+    a: &mut [usize],
     start: usize,
     n: usize,
     cmp: &mut Cmp,
     st: bool,
-) {
-    if n <= 16 {
-        zinsert_sort(vm, e, a, start, n, cmp, st);
-        return;
-    }
+) -> usize {
     let end = start + n;
     let offset = n >> 1;
     let pivot = start + offset;
@@ -2033,8 +2125,7 @@ fn sort_indices(
         }
     }
     a.swap(pivot, i - 1);
-    sort_indices(vm, e, a, start, (i - start) - 1, cmp, st);
-    sort_indices(vm, e, a, i, end - i, cmp, st);
+    i
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2889,17 +2980,14 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Arr(ArrayHandle::new((*first).clone()));
     }
     // the exclusion set is the string conversions of every later argument
-    let mut exclude: Vec<Vec<u8>> = Vec::new();
-    let mut total = 0usize;
+    let mut exclude = StringSet::new();
+    let total: usize = n[1..].iter().map(|a| a.len()).sum();
     for other in &n[1..] {
-        total += other.len();
         for v in other.values() {
             let Some(s) = vm.to_zstr(&v) else {
                 return Zval::Null;
             };
-            if !exclude.iter().any(|e| e == s.as_bytes()) {
-                exclude.push(s.to_vec());
-            }
+            exclude.insert(s.as_bytes(), total + num);
         }
     }
     if total == 0 {
@@ -2910,7 +2998,7 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         let Some(s) = vm.to_zstr(&v) else {
             return Zval::Null;
         };
-        if !exclude.iter().any(|e| e == s.as_bytes()) {
+        if !exclude.contains(s.as_bytes()) {
             if let Zval::Ref(r) = &*v
                 && r.refcount() == 1
             {

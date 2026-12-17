@@ -54,3 +54,26 @@ function exerciseReturns() {
     }
 }
 exerciseReturns();
+
+function rawResult($v) { return $v; }
+function checkedResult($v): int { return rawResult($v); }
+function relayResult($v): int { return checkedResult($v); }
+function nestedResult($v) { return relayResult($v); }
+function valueFromReference(&$v) { return returnLink($v); }
+function relayItem($name): ResultItem { return fromTemporary($name); }
+function nestedItem($name): ResultItem { return relayItem($name); }
+foreach ([12, '23', [], 45] as $input) {
+    try {
+        var_dump(nestedResult($input));
+    } catch (TypeError $e) {
+        echo $e->getMessage(), "\n";
+    }
+}
+$source = 42;
+$copy = valueFromReference($source);
+++$source;
+var_dump($copy, $source);
+nestedItem('discard');
+$item = nestedItem('keep');
+echo $item->name, "\n";
+unset($item);

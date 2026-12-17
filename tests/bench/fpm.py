@@ -133,7 +133,10 @@ def benchmark(args, executable, mode, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference-fpm", required=True, type=Path)
+    compare = parser.add_mutually_exclusive_group(required=True)
+    compare.add_argument("--reference-fpm", type=Path)
+    compare.add_argument("--baseline", type=Path, help="compare two php-rs FPM releases with -n")
+    parser.add_argument("--pairs", type=int, default=1, help="alternating A/B pairs with --baseline")
     parser.add_argument("--reference-cli", type=Path, default=ROOT / "target/php-reference-8.5.14-dev/sapi/cli/php")
     parser.add_argument("--candidate", type=Path, default=ROOT / "target/release/php-fpm")
     parser.add_argument("--script", type=Path, default=Path(__file__).with_name("fpm_request.php"))
@@ -141,10 +144,28 @@ def main():
     parser.add_argument("--clients", type=int, default=4)
     parser.add_argument("--requests", type=int, default=1000)
     args = parser.parse_args()
-    if min(args.workers, args.clients, args.requests) < 1:
-        parser.error("worker, client and request counts must be positive")
+    if min(args.workers, args.clients, args.requests, args.pairs) < 1:
+        parser.error("worker, client, request and pair counts must be positive")
+    if args.reference_fpm and args.pairs != 1:
+        parser.error("--pairs requires --baseline")
     args.script = args.script.resolve()
-    expected = subprocess.check_output([args.reference_cli, "-n", args.script])
+    reference = subprocess.run([args.reference_cli, "-n", args.script], capture_output=True, check=True)
+    if reference.stderr:
+        raise RuntimeError(reference.stderr[:512])
+    expected = reference.stdout
+    if args.baseline:
+        builds = {"baseline": args.baseline.resolve(), "php-rs": args.candidate.resolve()}
+        hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in builds.items()}
+        for pair in range(args.pairs):
+            order = list(builds) if pair % 2 == 0 else list(reversed(builds))
+            for position, name in enumerate(order):
+                result = benchmark(args, builds[name], "php-rs", expected)
+                result.update(mode=name, pair=pair, position=position, binary_sha256=hashes[name])
+                print(json.dumps(result), flush=True)
+        for name, path in builds.items():
+            if hashlib.sha256(path.read_bytes()).hexdigest() != hashes[name]:
+                raise RuntimeError(f"{name} changed during the benchmark")
+        return
     for mode in ("opcache", "tracing", "php-rs"):
         exe = args.candidate if mode == "php-rs" else args.reference_fpm
         print(json.dumps(benchmark(args, exe, mode, expected)), flush=True)

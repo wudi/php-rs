@@ -45,10 +45,55 @@ try {
             compare(main)
 
         for case in ("basics/include_replaced_file.php", "oop/trait_autoload_order.php",
+                     "spl/array_iterator_cursor_initialization.php", "spl/array_iterator_cursor_unwind.php",
+                     "oop/typed_property_append_matrix.php", "gc/foreach_reference_cache_unwind.php",
+                     "gc/foreach_scalar_overwrite.php",
+                     "oop/declared_append_transitions.php", "functions/return_assignment.php",
+                     'php_src_lang/match_subject_lifetime.php', 'php_src_lang/dense_case_dispatch.php',
+                     'functions/protected_temporaries.php', 'functions/namespace_query_guards.php',
+                     'functions/resolved_prefix_guards.php', 'generators/lazy_caller_chain.php',
+                     'functions/array_predicate_edges.php', 'arrays/nested_append_guards.php',
+                     'arrays/borrowed_key_predicates.php',
+                     'arrays/temporary_key_operands.php', 'generators/delegated_call_boundaries.php',
+                     'arrays/nested_reference_append.php', 'oop/declared_row_transfer.php',
+                     'functions/forward_argument_guards.php', 'functions/forward_weak_transitions.php',
+                     'functions/forward_conversion_edges.php', 'functions/return_conversion_exception.php',
+                     'functions/local_return_ownership.php', 'functions/closure_literal_guards.php',
+                     'generators/parked_scalar_prefix.php', 'functions/call_lowering_matrix.php',
+                     'functions/literal_return_types.php', 'functions/constant_return_calls.php',
+                     "functions/return_local_transitions.php",
                      "memory/request_accounting.php", "reflection/declared_materialized.php",
-                     "oop/request_class_lifetime.php"):
+                     "oop/request_class_lifetime.php", "arrays/sparse_literal_cache.php",
+                     "strings/replacement_order.php", "strings/translation_order.php"):
             script = folder / Path(case).name
             script.write_bytes((ROOT / "tests/cases" / case).read_bytes())
+            compare(script)
+
+        # Sparse literals reuse compiler output but must still instantiate
+        # declarations in the request and observe immediate file replacement.
+        script = folder / "sparse.php"
+        script.write_text("""<?php
+$start = memory_get_usage();
+require __DIR__ . '/sparse-lib.php';
+var_dump(memory_get_usage() > $start, sparse_value_63());
+""")
+        for key in (1, 8):
+            for value in ("A", "B"):
+                new.write_text("<?php\n" + "".join(
+                    f"function sparse_value_{i}() {{return [{key} => '{value}'];}}\n"
+                    for i in range(64)
+                ))
+                os.utime(new, ns=(1700000000000000000, 1700000000000000000))
+                new.replace(folder / "sparse-lib.php")
+                compare(script)
+
+        # Wide integer maps already reused worker declarations. Revalidate
+        # them even if the replacement switches to a different array layout.
+        script.write_text("<?php require __DIR__ . '/map.php'; var_dump(wide_map());")
+        for key in (8234, 8235, 8):
+            new.write_text(f"<?php function wide_map() {{ return [{key:4} => 1]; }}")
+            os.utime(new, ns=(1700000000000000000, 1700000000000000000))
+            new.replace(folder / "map.php")
             compare(script)
 
         # Retain a nested literal in the worker cache until TLS teardown.

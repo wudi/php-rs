@@ -858,7 +858,7 @@ impl<'e> Compiler<'e> {
     }
 
     fn const_array(&mut self, items: &[Option<ArrayItem>]) -> CResult<Option<ZArray>> {
-        let mut a = ZArray::new();
+        let mut a = ZArray::for_literal(items.len());
         for it in items {
             let Some(it) = it.as_ref() else {
                 return Ok(None);
@@ -966,7 +966,7 @@ impl<'e> Compiler<'e> {
                 _ => None,
             },
             ExprKind::Array(ArraySyntax::Short | ArraySyntax::Long, items) => {
-                let mut a = ZArray::new();
+                let mut a = ZArray::for_literal(items.len());
                 for it in items {
                     let it = it.as_ref()?;
                     if it.by_ref || it.unpack {
@@ -1055,7 +1055,13 @@ impl<'e> Compiler<'e> {
                 Opcode::AddArrayElement
             };
             first = false;
-            self.emit_ext(code, val, key, r, it.by_ref as u32);
+            // Smaller literals already start with the minimum table size.
+            let size = if code == Opcode::InitArray && items.len() > 8 {
+                (items.len() as u32) << 1
+            } else {
+                0
+            };
+            self.emit_ext(code, val, key, r, size | it.by_ref as u32);
         }
         Ok(r)
     }
@@ -3818,17 +3824,14 @@ impl<'e> Compiler<'e> {
         &mut self,
         subject: &Expr,
         arms: &[php_ast::MatchArm],
-        line: u32,
+        _line: u32,
     ) -> CResult<Operand> {
-        let s = self.compile_expr(subject)?;
-        let s = match s {
-            Operand::Tmp(_) => s,
-            o => {
-                let t = self.new_tmp();
-                self.emit(Opcode::QmAssign, o, Operand::Unused, t);
-                t
-            }
-        };
+        let subject_line = subject.line;
+        let subject_operand = self.compile_expr(subject)?;
+        // Borrow CVs and constants. Only an evaluated temporary owns a
+        // value across the arm bodies. In particular an arm may overwrite
+        // the last reference to a CV and run its destructor immediately.
+        let owned_subject = matches!(subject_operand, Operand::Tmp(_));
         let defaults = arms.iter().filter(|a| a.conds.is_none()).count();
         if defaults > 1 {
             let second = arms.iter().filter(|a| a.conds.is_none()).nth(1).unwrap();
@@ -3838,23 +3841,53 @@ impl<'e> Compiler<'e> {
             );
         }
         let r = self.new_tmp();
+        // Every CaseStrict result is consumed immediately by its JmpNz. Keep
+        // one logical temporary for those short-lived booleans; it is never
+        // read after the jump and is distinct from both the subject and the
+        // match result.
+        let case_result = self.new_tmp();
+        let first_case = self.next_op();
+        let mut literal_chain = matches!(subject_operand, Operand::Cv(_));
         let mut arm_jumps: Vec<Vec<usize>> = Vec::new();
         for a in arms {
             let mut js = Vec::new();
             if let Some(conds) = &a.conds {
                 for c in conds {
                     self.line = c.line;
-                    let v = self.compile_expr(c)?;
-                    let t = self.new_tmp();
-                    self.emit(Opcode::CaseStrict, s, v, t);
-                    js.push(self.emit_jmp(Opcode::JmpNz, t));
+                    let before = self.next_op();
+                    let v = if matches!(c.kind, ExprKind::Binary(BinOp::Concat, ..))
+                        && let Some(value) =
+                            Self::literal_value_in(c, Some(self.filename.as_bytes()))
+                    {
+                        self.lit(value)
+                    } else {
+                        self.compile_expr(c)?
+                    };
+                    // Decide after folding, without evaluating a label twice.
+                    // Even a constant result may have emitted side effects.
+                    literal_chain &= self.next_op() == before
+                        && matches!(v, Operand::Const(i) if matches!(
+                            self.cur().literals[i as usize], Zval::Long(_) | Zval::Str(_)));
+                    self.line = subject_line;
+                    self.emit(Opcode::CaseStrict, subject_operand, v, case_result);
+                    js.push(self.emit_jmp(Opcode::JmpNz, case_result));
                 }
             }
             arm_jumps.push(js);
         }
+        // A literal match reads an undefined CV once, even when the
+        // warning handler assigns it. Dynamic labels require live reads.
+        if literal_chain && self.next_op() - first_case >= 4 {
+            self.patch_to_here(first_case);
+        }
         let default_jmp = if defaults == 0 {
-            self.line = line;
-            self.emit(Opcode::MatchError, s, Operand::Unused, Operand::Unused);
+            self.line = subject_line;
+            self.emit(
+                Opcode::MatchError,
+                subject_operand,
+                Operand::Unused,
+                Operand::Unused,
+            );
             None
         } else {
             Some(self.emit_jmp(Opcode::Jmp, Operand::Unused))
@@ -3876,7 +3909,14 @@ impl<'e> Compiler<'e> {
         for j in end_jumps {
             self.patch_to_here(j);
         }
-        self.emit(Opcode::Free, s, Operand::Unused, Operand::Unused);
+        if owned_subject {
+            self.emit(
+                Opcode::Free,
+                subject_operand,
+                Operand::Unused,
+                Operand::Unused,
+            );
+        }
         Ok(r)
     }
 }

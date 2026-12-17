@@ -54,6 +54,24 @@ echo json_encode([$copy, PathMap::$paths, $defaults, (new PathMap)->dynamic]), "
 echo __FILE__, "\\n";
 '''
 
+RESOLVED_NAMESPACE = b'''<?php
+namespace CacheProbe;
+if ($_GET['shadow'] === '1') {
+    function is_numeric($value) { return 'shadow'; }
+}
+echo is_numeric('12'), "\\n";
+'''
+
+CV_REMAP = b'''<?php
+$value = (int) ($_GET['v'] ?? 0);
+$include = tempnam(sys_get_temp_dir(), 'source-cache-');
+file_put_contents($include, '<?php $value += 3; return $value;');
+$included = include $include;
+unlink($include);
+$evaluated = eval('$value += 5; return $value;');
+echo $value, ':', $included, ':', $evaluated, "\\n";
+'''
+
 
 CORPUS = (
     'output/owned_buffer_lifecycle.php',
@@ -84,13 +102,38 @@ CORPUS = (
     'oop/cached_property_references.php',
     'oop/borrowed_string_property_consumers.php',
     'oop/borrowed_array_property_consumers.php',
-    'oop/cached_integer_property_reads.php',
+    'oop/cached_integer_property_reads.php', 'oop/property_comparison_guards.php',
     'oop/declared_property_write_cache.php', 'oop/static_property_cache.php',
+    'oop/property_rhs_exception.php', 'operators/numeric_string_scanning.php',
+    'oop/typed_property_append_matrix.php', 'oop/typed_property_uninitialized_append.php',
+    'oop/declared_append_transitions.php', 'functions/return_local_transitions.php',
+    'spl/array_iterator_cursor_initialization.php', 'spl/array_iterator_cursor_unwind.php',
+    'gc/foreach_reference_cache_unwind.php', 'gc/foreach_reference_observers.php',
+    'gc/foreach_scalar_overwrite.php',
+    'spl/array_iterator_holes.php', 'spl/storage_reentrant_walk.php',
+    'spl/storage_walk_observers.php', 'functions/numeric_predicate.php',
+    'arrays/array_set_index.php',
+    'gc/foreach_reference_roots.php',
     'oop/static_cell_location_reentry.php', 'oop/temporary_location_cleanup.php',
     'oop/declared_location_reentry.php', 'oop/dynamic_location_reentry.php',
     'oop/closure_binding.php', 'closures/bind.php', 'functions/closures.php',
+    'php_src_lang/match_subject_lifetime.php', 'php_src_lang/dense_case_dispatch.php',
+    'functions/protected_temporaries.php', 'functions/namespace_query_guards.php',
+    'functions/resolved_prefix_guards.php', 'generators/lazy_caller_chain.php',
+    'functions/array_predicate_edges.php', 'arrays/nested_append_guards.php',
+    'arrays/borrowed_key_predicates.php',
+    'arrays/temporary_key_operands.php', 'generators/delegated_call_boundaries.php',
+    'arrays/nested_reference_append.php', 'oop/declared_row_transfer.php',
+    'functions/forward_argument_guards.php', 'functions/forward_weak_transitions.php',
+    'functions/forward_conversion_edges.php', 'functions/return_conversion_exception.php',
+    'functions/local_return_ownership.php', 'functions/closure_literal_guards.php',
+    'generators/parked_scalar_prefix.php', 'functions/call_lowering_matrix.php',
+    'php_src_lang/indexed_case_limits.php', 'php_src_lang/match_subject_matrix.php',
+    'php_src_lang/match_live_subject.php', 'functions/resolved_namespace_builtin.php',
+    'oop/declared_property_append_guards.php', 'generators/delegated_observers.php',
     'functions/default_params.php', 'functions/generators.php',
     'functions/argument_storage.php', 'functions/type_predicate_opcodes.php',
+    'functions/fused_extra_arguments.php', 'functions/literal_return_types.php',
     'reflection/declared_materialized.php', 'oop/request_class_lifetime.php',
     'functions/strlen_opcode.php', 'functions/borrowed_string_queries.php',
     'functions/adjacent_call_sends.php', 'functions/constant_return_calls.php',
@@ -105,6 +148,7 @@ CORPUS = (
     'functions/unpack_argument_aliases.php', 'functions/pending_entry.php',
     'functions/stack_argument_reservations.php', 'functions/prepared_builtin_results.php',
     'generators/parked_resume.php', 'generators/iterator_fetch_reentry.php',
+    'generators/parked_integer_add.php',
     'generators/indirect_delegation_cycle.php', 'generators/parked_foreach.php',
     'generators/shared_parked_chain.php', 'generators/mixed_yield_resume.php',
     'arrays/array_key_exists_opcode.php',
@@ -143,6 +187,8 @@ CORPUS = (
     'oop/constructor_entry.php', 'oop/constructor_receiver.php',
     'destructor/constructor_return.php',
     'arrays/literal_construction.php', 'functions/cached_nested_call.php',
+    'arrays/sparse_literal_cache.php',
+    'strings/replacement_order.php', 'strings/translation_order.php',
     'arrays/append_and_unpack.php', 'arrays/mixed_integer_updates.php',
     'functions/pending_call_growth.php',
     'arrays/dimension_result_assignment.php', 'operators/strict_identity_values.php',
@@ -196,6 +242,7 @@ CORPUS = (
     'exceptions/owned_trace_prefix.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',
     'reflection/interface_order.php', 'closures/fcc_constexpr.php',
+    'php_src_lang/compiler_dispatch_probes.php',
 )
 
 
@@ -208,6 +255,8 @@ def run(binary, root, port):
     library = root / 'library.php'
     library.write_bytes(LIBRARY)
     (root / 'other.php').write_bytes(LIBRARY)
+    (root / 'resolved-namespace.php').write_bytes(RESOLVED_NAMESPACE)
+    (root / 'cv-remap.php').write_bytes(CV_REMAP)
     stamp = library.stat()
     replies = []
 
@@ -264,6 +313,10 @@ def run(binary, root, port):
                     get('/encoding.php')
             for path in ['/string.php'] * 3 + ['/aliases.php?same=' + str(v) for v in (1, 1, 0, 0, 1, 1)]:
                 get(path)
+            for shadow in (1, 1, 0, 0, 1, 0):
+                get(f'/resolved-namespace.php?shadow={shadow}')
+            for value in (1, 2, 1, 3, 3, 2):
+                get(f'/cv-remap.php?v={value}')
             # Three requests exercise both cold compilation and repeated hits;
             # each request has a fresh VM, but the process cache survives.
             for i, case in enumerate(CORPUS):
@@ -283,7 +336,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', type=Path,
                         default=Path(__file__).resolve().parents[2] / 'target/release/php-rs')
-    parser.add_argument('--reference', type=Path, default=Path('/opt/homebrew/bin/php'))
+    parser.add_argument('--reference', type=Path,
+                        default=Path(os.environ.get('REF_PHP',
+                            Path(__file__).resolve().parents[2] / 'target/php-reference-8.5.14-dev/sapi/cli/php')))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='php-rs-source-cache-') as directory:
         with socket.socket() as sock:

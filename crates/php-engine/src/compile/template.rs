@@ -191,6 +191,8 @@ struct Code {
     auto_globals: Vec<u32>,
     tmp_def: Vec<(u32, usize)>,
     new_live: Vec<(u32, u32, u32, u32)>,
+    #[serde(skip, default = "crate::opcode::empty_case_dispatch")]
+    case_dispatch: std::sync::Arc<crate::case_dispatch::CaseDispatch>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -301,6 +303,13 @@ macro_rules! finish_node {
     }};
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerReuse {
+    Normal,
+    Revalidate,
+    RequestOnly,
+}
+
 impl Template {
     #[cfg(feature = "ext-parallel")]
     pub(crate) fn freeze_task(function: &FuncRef) -> Option<(Self, usize)> {
@@ -319,6 +328,32 @@ impl Template {
 
     pub(crate) fn has_hoisted(&self) -> bool {
         !self.hoisted_functions.is_empty() || !self.hoisted_classes.is_empty()
+    }
+
+    /// Sparse literals previously rejected by the shared cache still need
+    /// request-owned declarations. A first key beyond the old eight-bucket
+    /// gap limit always used a mixed table and already allowed worker reuse.
+    pub(crate) fn worker_reuse(&self) -> WorkerReuse {
+        let mut reuse = WorkerReuse::Normal;
+        for a in &self.arrays {
+            if a.packed {
+                if a.next > a.entries.len() as i64 {
+                    return WorkerReuse::RequestOnly;
+                }
+            } else if matches!(a.entries.first(), Some((ArrayKey::Int(i), _)) if *i > 8) {
+                // Keep large integer lookup tables, but check for file changes
+                // on every hit, including transitions to a sparse packed table.
+                reuse = WorkerReuse::Revalidate;
+            } else if a
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(position, (key, _))| matches!(key, ArrayKey::Int(i) if *i > position as i64))
+            {
+                return WorkerReuse::RequestOnly;
+            }
+        }
+        reuse
     }
 
     pub(crate) fn freeze(file: &CompiledFile, bindings: &[ZStr]) -> Option<Self> {
@@ -408,17 +443,7 @@ impl Freeze {
         })
     }
     fn array(&mut self, a: &ArrayHandle) -> Option<Id> {
-        // Only fresh constant arrays are supported. In particular, do not
-        // silently discard holes or a runtime foreach/cursor history.
-        if !self.discard_runtime_caches
-            && (a.used() != a.len()
-                || a.ip() != 0
-                || a.generation() != 0
-                || a.foreach_epoch() != 0
-                || a.shrink_gen() != 0
-                || a.splice_gen() != 0
-                || a.copy_src().is_some())
-        {
+        if !self.discard_runtime_caches && !a.can_replay_literal() {
             return None;
         }
         let ptr = begin_node!(self, arrays, a);
@@ -696,6 +721,7 @@ impl Freeze {
                 .iter()
                 .map(|n| (n.start, n.call, n.end, n.slot))
                 .collect(),
+            case_dispatch: std::sync::Arc::clone(&o.case_dispatch),
         };
         finish_node!(self, code, ptr, value)
     }
@@ -1080,6 +1106,7 @@ impl Thaw<'_> {
                     slot,
                 })
                 .collect(),
+            case_dispatch: std::sync::Arc::clone(&o.case_dispatch),
         };
         let out = match o.metadata {
             Some(metadata) => OpArrayRef::from_prepared(payload, metadata),
@@ -1217,6 +1244,65 @@ mod tests {
             file.main.clear_runtime_caches();
             file.main.class_constant_cache.insert(1, 7, 0);
             assert!(Template::freeze(&file, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn literal_targets_survive_freeze_and_rebuild_at_their_final_offsets() {
+        let src = b"<?php if ($skip) echo 0; echo match ($x) {
+            -3 => 1, -2 => 2, -2 => 3, 0 => 4, 1 => 5,
+            2 => 6, 3 => 7, '-2' => 8, default => 9
+        };
+        echo match ($y) {
+            'a' => 0, 'key' => 1, 'b' => 2, 'key' => 3, 'c' => 4,
+            'd' => 5, 'e' => 6, 'f' => 7, default => 8
+        };";
+        let ast = php_parser::parse(src).unwrap();
+        let (original, _) =
+            crate::compile::compile(&Env, &ast, b"dispatch.php", src, false, true).unwrap();
+        let template = Template::freeze(&original, &[]).unwrap();
+        let config = bincode::config::standard();
+        let encoded = bincode::serde::encode_to_vec(&template, config).unwrap();
+        let (decoded, _): (Template, _) =
+            bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        let warm = template.instantiate(&[]);
+        let fresh = decoded.instantiate(&[]);
+        let ops = &original.main.ops;
+        let ip = ops
+            .iter()
+            .position(|op| op.code == crate::opcode::Opcode::CaseStrict)
+            .unwrap();
+        assert!(ip > 0);
+        let second = ops
+            .iter()
+            .enumerate()
+            .skip(ip + 16)
+            .find(|(_, op)| op.code == crate::opcode::Opcode::CaseStrict)
+            .map(|(ip, _)| ip)
+            .unwrap();
+        let index = &original.main.case_dispatch;
+        assert!(std::sync::Arc::ptr_eq(index, &warm.main.case_dispatch));
+        assert!(!std::sync::Arc::ptr_eq(index, &fresh.main.case_dispatch));
+        for file in [&original, &warm, &fresh] {
+            let table = &file.main.case_dispatch;
+            assert!(table.heap_size() > 0);
+            let key = Zval::Str("key".into());
+            assert_eq!(
+                table.lookup(second, &key),
+                Some(ops[second + 3].jmp as usize)
+            );
+            assert_eq!(table.lookup(second + 2, &key), None);
+            assert_eq!(table.lookup(ip, &key), Some(ip + 16));
+            assert_eq!(table.lookup(second, &Zval::Long(-2)), Some(second + 16));
+            assert_eq!(
+                table.lookup(ip, &Zval::Long(-2)),
+                Some(ops[ip + 3].jmp as usize)
+            );
+            assert_eq!(
+                table.lookup(ip, &Zval::Str("-2".into())),
+                Some(ops[ip + 15].jmp as usize)
+            );
+            assert_eq!(table.lookup(ip, &Zval::Long(-1)), Some(ip + 16));
         }
     }
 

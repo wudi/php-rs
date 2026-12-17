@@ -16,57 +16,198 @@ use crate::class::{ClassEntry, class_by_id};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
+use std::collections::HashMap;
 
 pub(crate) struct StorageData {
-    /// bucket order = insertion order, like PHP's `intern->storage`
-    pub(crate) items: Vec<(ZObj, Zval, ZStr)>,
+    // Keep physical slots separate from the logical key count: removals leave
+    // holes so re-entrant walks can keep their bucket positions stable.
+    items: Vec<Option<(ZObj, Zval, Key)>>,
+    key_pos: HashMap<Key, usize>,
+    capacity: usize,
+    packed: bool,
     /// `intern->index`
-    pub(crate) index: usize,
+    index: usize,
+    pos: usize,
 }
 
 impl StorageData {
     /// `spl_object_storage_get_gc`: every stored object and its info.
     pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
-        for (o, v, _) in &self.items {
+        for (o, v, _) in self.items.iter().filter_map(Option::as_ref) {
             f(&Zval::Obj(o.clone()));
             f(v);
         }
     }
 
+    fn len(&self) -> usize {
+        self.key_pos.len()
+    }
+
     /// The bucket matching `key`: object handle, or the `getHash()` string.
     fn find(&self, key: &Key) -> Option<usize> {
-        match key {
-            Key::Int(h) => self
-                .items
-                .iter()
-                .position(|(o, _, _)| o.handle() == *h as u32),
-            Key::Str(s) => self
-                .items
-                .iter()
-                .position(|(_, _, k)| !k.is_empty() && k.as_bytes() == s.as_bytes()),
-        }
+        self.key_pos.get(key).copied()
     }
 
     /// `spl_object_storage_attach`: an existing element keeps its position
     /// and only has its info replaced.
     fn attach(&mut self, key: &Key, obj: &ZObj, info: Zval) {
-        match self.find(key) {
-            Some(i) => self.items[i].1 = info,
-            None => {
-                let s = match key {
-                    Key::Str(s) => s.clone(),
-                    Key::Int(_) => ZStr::default(),
-                };
-                self.items.push((obj.clone(), info, s));
+        if let Some(i) = self.find(key) {
+            if let Some((_, old_info, _)) = self.items[i].as_mut() {
+                *old_info = info;
+            }
+            return;
+        }
+
+        if self.packed {
+            if let Key::Int(n) = key
+                && *n >= 0
+            {
+                let n = *n as usize;
+                if n < self.items.len() {
+                    if self.items[n].is_none() {
+                        self.convert_to_mixed();
+                    }
+                } else {
+                    // A packed table can address an unused slot within its
+                    // physical capacity.  Grow once when the requested slot
+                    // is beyond that capacity but still passes Zend's density
+                    // check, then use the same insertion path.
+                    if n >= self.capacity
+                        && (n >> 1) < self.capacity
+                        && (self.capacity >> 1) < self.len()
+                    {
+                        self.capacity *= 2;
+                    }
+                    if n < self.capacity {
+                        self.items.resize_with(n + 1, || None);
+                        self.items[n] = Some((obj.clone(), info, key.clone()));
+                        self.key_pos.insert(key.clone(), n);
+                        return;
+                    }
+                    if self.items.len() >= self.capacity {
+                        self.capacity *= 2;
+                    }
+                    self.convert_to_mixed();
+                }
+            } else {
+                self.convert_to_mixed();
             }
         }
+        if !self.packed && self.items.len() >= self.capacity {
+            if self.items.len() <= self.len() + (self.len() >> 5) {
+                self.capacity *= 2;
+            }
+            self.compact();
+        }
+        let i = self.items.len();
+        self.items.push(Some((obj.clone(), info, key.clone())));
+        self.key_pos.insert(key.clone(), i);
+    }
+
+    fn compact(&mut self) {
+        if self.items.len() == self.len() {
+            return;
+        }
+        self.items.retain(Option::is_some);
+        self.key_pos.clear();
+        for (i, item) in self.items.iter().enumerate() {
+            self.key_pos.insert(item.as_ref().unwrap().2.clone(), i);
+        }
+    }
+
+    fn convert_to_mixed(&mut self) {
+        self.compact();
+        self.packed = false;
+    }
+
+    fn remove(&mut self, i: usize) {
+        if i >= self.items.len() {
+            return;
+        }
+        if let Some((_, _, key)) = self.items[i].take() {
+            self.key_pos.remove(&key);
+        }
+        while self.items.last().is_some_and(Option::is_none) {
+            self.items.pop();
+        }
+    }
+
+    fn next_live(&self, from: usize) -> usize {
+        (from..self.items.len())
+            .find(|&i| self.items[i].is_some())
+            .unwrap_or(self.items.len())
+    }
+
+    fn previous_live(&self, from: usize) -> Option<usize> {
+        self.items.get(..from)?.iter().rposition(Option::is_some)
+    }
+
+    pub(crate) fn rewind(&mut self) {
+        self.pos = self.next_live(0);
+        self.index = 0;
+    }
+    pub(crate) fn advance(&mut self) {
+        if self.pos < self.items.len() {
+            // Match zend_hash_move_forward_ex: first normalize a cursor that
+            // may still point at a hole, then move past that element.
+            self.pos = self.next_live(self.pos);
+            if self.pos < self.items.len() {
+                self.pos = self.next_live(self.pos + 1);
+            }
+        }
+        self.index += 1;
+    }
+    pub(crate) fn current(&self) -> Option<&(ZObj, Zval, Key)> {
+        self.items
+            .get(self.next_live(self.pos))
+            .and_then(Option::as_ref)
+    }
+    pub(crate) fn position(&self) -> usize {
+        self.index
+    }
+
+    fn seek(&mut self, target: usize) {
+        if target == 0 {
+            self.rewind();
+        } else if target > self.index {
+            while self.index < target {
+                self.advance();
+            }
+        } else {
+            // Resetting and walking forward is cheaper when the target is
+            // nearer the beginning, as SplObjectStorage does in PHP.
+            if self.index - target > target {
+                self.rewind();
+                while self.index < target {
+                    self.advance();
+                }
+            } else {
+                while self.index > target {
+                    self.pos = self.previous_live(self.pos).unwrap_or(0);
+                    self.index -= 1;
+                }
+            }
+        }
+    }
+    fn clear(&mut self) {
+        self.items.clear();
+        self.key_pos.clear();
+        self.pos = 0;
+        self.index = 0;
+    }
+    fn entries(&self) -> impl Iterator<Item = &(ZObj, Zval, Key)> {
+        self.items.iter().filter_map(Option::as_ref)
     }
 }
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(StorageData {
         items: Vec::new(),
+        key_pos: HashMap::new(),
+        capacity: 8,
+        packed: true,
         index: 0,
+        pos: 0,
     }))
 }
 
@@ -79,9 +220,19 @@ pub(crate) fn with_storage<R>(o: &ZObj, f: impl FnOnce(&mut StorageData) -> R) -
 }
 
 pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
-    let d = with_storage(o, |d| StorageData {
-        items: d.items.clone(),
-        index: 0,
+    let d = with_storage(o, |d| {
+        let mut n = StorageData {
+            items: Vec::new(),
+            key_pos: HashMap::new(),
+            capacity: d.capacity,
+            packed: d.packed,
+            index: 0,
+            pos: 0,
+        };
+        for (obj, info, key) in d.entries() {
+            n.attach(key, obj, info.clone());
+        }
+        n
     })?;
     Some(Extra::Native(Box::new(d)))
 }
@@ -222,9 +373,9 @@ fn detach(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Some(key) = hash_of(vm, &o, &obj) {
         with_storage(&o, |d| {
             if let Some(i) = d.find(&key) {
-                d.items.remove(i);
+                d.remove(i);
             }
-            d.index = 0;
+            d.rewind();
         });
     }
     Zval::Null
@@ -243,28 +394,12 @@ fn contains(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
     };
     // COUNT_RECURSIVE counts the storage like an array of arrays
-    if matches!(arg(args, 0), Zval::Long(1)) {
-        let n = with_storage(&o, |d| {
-            let mut n = d.items.len();
-            if d.items
-                .iter()
-                .any(|(_, v, _)| matches!(v.deref(), Zval::Arr(_) | Zval::Obj(_)))
-            {
-                // php_count_recursive descends only into arrays; each element
-                // is an array of two values, so the elements themselves count
-                n += 0;
-            }
-            n
-        })
-        .unwrap_or(0);
-        return Zval::Long(n as i64);
-    }
-    Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
+    Zval::Long(with_storage(&o, |d| d.len() as i64).unwrap_or(0))
 }
 
 fn add_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -278,7 +413,11 @@ fn add_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut i = 0;
     loop {
         let Some((obj, info)) = with_storage(&other, |d| {
-            d.items.get(i).map(|(k, v, _)| (k.clone(), v.deref()))
+            i = d.next_live(i);
+            d.items
+                .get(i)
+                .and_then(|x| x.as_ref())
+                .map(|(k, v, _)| (k.clone(), v.clone()))
         })
         .flatten() else {
             break;
@@ -288,8 +427,8 @@ fn add_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             attach_keyed(&o, &key, &obj, info);
         }
     }
-    with_storage(&o, |d| d.index = 0);
-    Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
+    with_storage(&o, |d| d.rewind());
+    Zval::Long(with_storage(&o, |d| d.len() as i64).unwrap_or(0))
 }
 
 fn remove_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -299,60 +438,90 @@ fn remove_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(other) = want_storage(vm, 1, &arg(args, 0)) else {
         return Zval::Null;
     };
-    // the C loop walks the other storage's own cursor, so detaching from
-    // `self` (same object) visits every element exactly once
-    let objs: Vec<ZObj> = with_storage(&other, |d| {
-        d.items.iter().map(|(k, _, _)| k.clone()).collect()
-    })
-    .unwrap_or_default();
-    for obj in objs {
-        if let Some(key) = hash_of(vm, &o, &obj) {
-            with_storage(&o, |d| {
-                if let Some(i) = d.find(&key) {
-                    d.items.remove(i);
-                }
-            });
+    // The C loop advances the source cursor only when detach fails.  A
+    // successful detach is retried at the same physical bucket: this matters
+    // for self-removal, where the bucket becomes a hole and re-entrant
+    // getHash() calls may append or otherwise mutate the storage.
+    let same_storage = ZObj::ptr_eq(&o, &other);
+    let mut i = 0;
+    loop {
+        let Some((slot, obj)) = with_storage(&other, |d| {
+            let slot = d.next_live(i);
+            d.items
+                .get(slot)
+                .and_then(|x| x.as_ref())
+                .map(|(k, _, _)| (slot, k.clone()))
+        })
+        .flatten() else {
+            break;
+        };
+        let Some(mut key) = hash_of(vm, &o, &obj) else {
+            // A throwing getHash() is a failed detach.  Always advance, or a
+            // callback that leaves the bucket live would make this loop spin.
+            i = slot + 1;
+            continue;
+        };
+        // `spl_object_storage_detach()` asks an overridden getHash() again
+        // while locating the element.  Keep that observable call (including
+        // its re-entrant effects), but avoid a duplicate call for the normal
+        // handle-keyed implementation.
+        if overrides_get_hash(o.ce()) && !same_storage {
+            // The first hash is the lookup performed by detach; a missing
+            // target does not trigger its second hash computation.
+            if find_keyed(&o, &key).is_none() {
+                i = slot + 1;
+                continue;
+            }
+            let Some(detach_key) = hash_of(vm, &o, &obj) else {
+                i = slot + 1;
+                continue;
+            };
+            key = detach_key;
+        }
+        let removed = with_storage(&o, |d| {
+            if let Some(found) = d.find(&key) {
+                d.remove(found);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+        if !same_storage || !removed {
+            i = slot + 1;
         }
     }
-    with_storage(&o, |d| d.index = 0);
-    Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
+    with_storage(&o, |d| d.rewind());
+    Zval::Long(with_storage(&o, |d| d.len() as i64).unwrap_or(0))
 }
 
-/// `SPL_SAFE_HASH_FOREACH_PTR`: walk the storage by index while a `getHash()`
-/// callback may append to it, so entries added during the loop are visited too
-/// (their index is beyond the ones already seen). `keep` returning false marks
-/// the element for removal; removals are deferred so the indices stay stable.
-///
-/// shortcut: PHP's table also compacts holes when an insert resizes it, which
-/// shifts the indices under the loop; this walk keeps them fixed, so a
-/// re-entrant run that grows the table diverges (SplObjectStorage
-/// concurrent_deletion). Upgrade if a test needs that count.
-fn walk_with_appends(
-    vm: &mut Vm,
-    o: &ZObj,
-    mut keep: impl FnMut(&mut Vm, &ZObj) -> bool,
-) -> Vec<Key> {
-    let mut order: Vec<ZObj> =
-        with_storage(o, |d| d.items.iter().map(|(k, _, _)| k.clone()).collect())
-            .unwrap_or_default();
-    let mut drop_keys = Vec::new();
+/// `SPL_SAFE_HASH_FOREACH_PTR`: walk physical buckets while callbacks may
+/// append or detach.  Detaches become holes (and are visible to `find` at
+/// once), while the physical positions remain stable until the walk ends.
+fn walk_with_appends(vm: &mut Vm, o: &ZObj, mut keep: impl FnMut(&mut Vm, &ZObj) -> bool) {
     let mut i = 0;
-    while i < order.len() {
-        let obj = order[i].clone();
+    loop {
+        let Some(obj) = with_storage(o, |d| {
+            i = d.next_live(i);
+            d.items
+                .get(i)
+                .and_then(|x| x.as_ref())
+                .map(|(k, _, _)| k.clone())
+        })
+        .flatten() else {
+            break;
+        };
         i += 1;
         if !keep(vm, &obj)
             && let Some(key) = hash_of(vm, o, &obj)
         {
-            drop_keys.push(key);
+            with_storage(o, |d| {
+                if let Some(j) = d.find(&key) {
+                    d.remove(j);
+                }
+            });
         }
-        // the callbacks may have appended entries at the tail
-        with_storage(o, |d| {
-            for (k, _, _) in d.items.iter().skip(order.len()) {
-                order.push(k.clone());
-            }
-        });
     }
-    drop_keys
 }
 
 fn remove_all_except(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -364,24 +533,17 @@ fn remove_all_except(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     // spl_object_storage_contains(other, ...): a throwing getHash() counts as
     // contained (spl_observer.c:420)
-    let drop_keys = walk_with_appends(vm, &o, |vm, obj| match hash_of(vm, &other, obj) {
+    walk_with_appends(vm, &o, |vm, obj| match hash_of(vm, &other, obj) {
         Some(key) => find_keyed(&other, &key).is_some(),
         None => true,
     });
-    with_storage(&o, |d| {
-        for key in &drop_keys {
-            if let Some(i) = d.find(key) {
-                d.items.remove(i);
-            }
-        }
-        d.index = 0;
-    });
-    Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
+    with_storage(&o, |d| d.rewind());
+    Zval::Long(with_storage(&o, |d| d.len() as i64).unwrap_or(0))
 }
 
 fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(o) = this_storage(vm) {
-        with_storage(&o, |d| d.index = 0);
+        with_storage(&o, |d| d.rewind());
     }
     Zval::Null
 }
@@ -390,7 +552,7 @@ fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Bool(false);
     };
-    Zval::Bool(with_storage(&o, |d| d.index < d.items.len()).unwrap_or(false))
+    Zval::Bool(with_storage(&o, |d| d.current().is_some()).unwrap_or(false))
 }
 
 fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -404,10 +566,7 @@ fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
-    let v = with_storage(&o, |d| {
-        d.items.get(d.index).map(|(k, _, _)| Zval::Obj(k.clone()))
-    })
-    .flatten();
+    let v = with_storage(&o, |d| d.current().map(|(k, _, _)| Zval::Obj(k.clone()))).flatten();
     match v {
         Some(v) => v,
         None => {
@@ -419,7 +578,7 @@ fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(o) = this_storage(vm) {
-        with_storage(&o, |d| d.index += 1);
+        with_storage(&o, |d| d.advance());
     }
     Zval::Null
 }
@@ -428,7 +587,7 @@ fn get_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
-    with_storage(&o, |d| d.items.get(d.index).map(|(_, v, _)| v.deref()))
+    with_storage(&o, |d| d.current().map(|(_, v, _)| v.deref()))
         .flatten()
         .unwrap_or(Zval::Null)
 }
@@ -439,7 +598,8 @@ fn set_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let v = arg(args, 0);
     with_storage(&o, |d| {
-        if let Some(e) = d.items.get_mut(d.index) {
+        let i = d.next_live(d.pos);
+        if let Some(Some(e)) = d.items.get_mut(i) {
             e.1 = v;
         }
     });
@@ -454,7 +614,7 @@ fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Long(i) => i,
         _ => 0,
     };
-    let n = with_storage(&o, |d| d.items.len()).unwrap_or(0) as i64;
+    let n = with_storage(&o, |d| d.len()).unwrap_or(0) as i64;
     if pos < 0 || pos >= n {
         vm.throw_error(
             "OutOfBoundsException",
@@ -462,7 +622,11 @@ fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    with_storage(&o, |d| d.index = pos as usize);
+    with_storage(&o, |d| {
+        // `index` is the logical iteration index, while `pos` indexes the
+        // backing vector (which may contain tombstones after removals).
+        d.seek(pos as usize);
+    });
     Zval::Null
 }
 
@@ -483,7 +647,7 @@ fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let found = hash_of(vm, &o, &obj)
         .and_then(|key| find_keyed(&o, &key))
-        .and_then(|i| with_storage(&o, |d| d.items[i].1.deref()));
+        .and_then(|i| with_storage(&o, |d| d.items[i].as_ref().map(|x| x.1.deref())).flatten());
     match found {
         Some(v) => v,
         None => {
@@ -500,7 +664,7 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = vm.object_std_props(&o, true);
     let storage = with_storage(&o, |d| {
         let mut e = ZArray::new();
-        for (obj, info, _) in &d.items {
+        for (obj, info, _) in d.entries() {
             let mut entry = ZArray::new();
             entry.set(Key::from_bytes(b"obj"), Zval::Obj(obj.clone()));
             entry.set(Key::from_bytes(b"inf"), info.deref());
@@ -526,7 +690,7 @@ fn mangled(name: &[u8]) -> Key {
 fn pairs_array(o: &ZObj) -> ArrayHandle {
     let mut a = ZArray::new();
     with_storage(o, |d| {
-        for (obj, info, _) in &d.items {
+        for (obj, info, _) in d.entries() {
             a.push(Zval::Obj(obj.clone()));
             a.push(info.deref());
         }
@@ -539,11 +703,19 @@ fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let s = super::serialize::serialize_seq(vm, |vm, buf| {
-        let n = with_storage(&o, |d| d.items.len()).unwrap_or(0);
+        let n = with_storage(&o, |d| d.len()).unwrap_or(0);
         super::serialize::ser_value(vm, buf, &Zval::Long(n as i64));
-        for i in 0..n {
+        // Walk the physical vector once.  `entries().nth(i)` restarts the
+        // filter iterator for every element and is quadratic.
+        let mut next_live = 0;
+        for _ in 0..n {
             let Some((obj, info)) = with_storage(&o, |d| {
-                d.items.get(i).map(|(k, v, _)| (k.clone(), v.deref()))
+                let i = d.next_live(next_live);
+                let item = d.items.get(i).and_then(Option::as_ref);
+                if item.is_some() {
+                    next_live = i + 1;
+                }
+                item.map(|(k, v, _)| (k.clone(), v.deref()))
             })
             .flatten() else {
                 break;
@@ -577,7 +749,7 @@ fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     with_storage(&o, |d| {
-        d.items.clear();
+        d.clear();
         d.index = 0;
     });
     let mut u = super::serialize::SeqUnser::new(vm, &data);
@@ -715,24 +887,27 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// `spl_object_storage_compare_objects`: equal keys and `==` infos.
 pub(crate) fn compare_storages(vm: &mut Vm, a: &ZObj, b: &ZObj) -> i32 {
     let (Some(ia), Some(ib)) = (
-        with_storage(a, |d| d.items.clone()),
-        with_storage(b, |d| d.items.clone()),
+        with_storage(a, |d| d.entries().cloned().collect::<Vec<_>>()),
+        with_storage(b, |d| d.entries().cloned().collect::<Vec<_>>()),
     ) else {
         return 1;
     };
     if ia.len() != ib.len() {
         return 1;
     }
-    for (obj, info, _) in &ia {
-        let Some(i) = with_storage(b, |d| {
+    for (_obj, info, key) in &ia {
+        let Some(other) = with_storage(b, |d| {
+            // Zend compares the hash-table keys: custom getHash() keys are
+            // significant, while the default key is the object handle.
+            let i = d.find(key)?;
             d.items
-                .iter()
-                .position(|(o, _, _)| o.handle() == obj.handle())
+                .get(i)
+                .and_then(Option::as_ref)
+                .map(|(_, v, _)| v.deref())
         })
         .flatten() else {
             return 1;
         };
-        let other = with_storage(b, |d| d.items[i].1.deref()).unwrap_or(Zval::Null);
         if vm.compare(&info.deref(), &other) != 0 {
             return 1;
         }
@@ -771,7 +946,9 @@ pub(crate) fn read_dim(vm: &mut Vm, o: &ZObj, key: &ZObj, is: bool) -> Zval {
     let Some(k) = hash_of(vm, o, key) else {
         return Zval::Null;
     };
-    match find_keyed(o, &k).and_then(|i| with_storage(o, |d| d.items[i].1.deref())) {
+    match find_keyed(o, &k)
+        .and_then(|i| with_storage(o, |d| d.items[i].as_ref().map(|x| x.1.deref())).flatten())
+    {
         Some(v) => v,
         None => {
             if !is {
@@ -792,7 +969,9 @@ pub(crate) fn has_dim(vm: &mut Vm, o: &ZObj, key: &ZObj, empty: bool) -> bool {
     let Some(k) = hash_of(vm, o, key) else {
         return false;
     };
-    match find_keyed(o, &k).and_then(|i| with_storage(o, |d| d.items[i].1.deref())) {
+    match find_keyed(o, &k)
+        .and_then(|i| with_storage(o, |d| d.items[i].as_ref().map(|x| x.1.deref())).flatten())
+    {
         // spl_object_storage_has_dimension: check_empty tests the info, but
         // offsetExists() semantics (true even for null) apply otherwise
         Some(v) => {
@@ -810,7 +989,7 @@ pub(crate) fn unset_dim(vm: &mut Vm, o: &ZObj, key: &ZObj) {
     if let Some(k) = hash_of(vm, o, key) {
         with_storage(o, |d| {
             if let Some(i) = d.find(&k) {
-                d.items.remove(i);
+                d.remove(i);
             }
         });
     }

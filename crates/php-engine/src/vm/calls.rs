@@ -1031,7 +1031,10 @@ impl Vm<'_> {
                     &call.func.body,
                     FuncBody::User(oa)
                         if oa.auto_globals.is_empty()
-                            && oa.constant_return().is_none()
+                            // Leave an eligible omission to the normal return
+                            // shortcut. Otherwise keep the ordinary fused frame.
+                            && (oa.constant_return().is_none()
+                                || !self.can_return_constant(fi, op.result, call))
                 )
         };
         if !ok {
@@ -1448,7 +1451,6 @@ impl Vm<'_> {
         };
         let sends = &cursor.ops[cursor.ip + 1..cursor.ip + len as usize];
         if !oa.auto_globals.is_empty()
-            || oa.constant_return().is_some()
             || !plain_arguments(&self.frames[fi], ctor, sends)
             || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
         {
@@ -1642,37 +1644,52 @@ impl Vm<'_> {
             return Some(3);
         }
 
-        let index = super::execute::local_or_literal_int(locals, literals, use_op.op2)?;
+        let index = super::execute::local_or_literal_int(locals, literals, use_op.op2);
+        if index.is_none() && !use_op.op2.is_unused() {
+            return None;
+        }
+        // CVs and literals stay borrowed. A temporary belongs to this write,
+        // but must remain in its slot until the destination accepts it.
+        let borrowed = match data {
+            Operand::Cv(i) => Some(&locals[i as usize]),
+            Operand::Const(i) => Some(&literals[i as usize]),
+            Operand::Tmp(_) => None,
+            _ => return None,
+        };
+        if matches!(
+            borrowed.unwrap_or_else(|| &temps[0]),
+            Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+        ) {
+            return None;
+        }
         let slot = super::objects::path_property_slot(object, scope, oa, property, true)?;
         let mut props = object.props.borrow_mut();
         let Zval::Arr(array) = &mut props[slot] else {
             return None;
         };
         let array = ArrayHandle::get_mut(array)?;
-        if let Some(value) = super::execute::local_or_literal_int(locals, literals, data)
+        let take_value = || match borrowed {
+            Some(value) => value.clone(),
+            None => std::mem::take(&mut temps[0]),
+        };
+        let Some(index) = index else {
+            let appended = array.push_reserved(take_value);
+            // Leave misses to the ordinary handler to avoid counting them twice.
+            #[cfg(feature = "vm-profile")]
+            if appended {
+                crate::vm_profile::count(|c| &c.guarded_declared_append_attempts);
+                crate::vm_profile::count(|c| &c.guarded_declared_append_hits);
+            }
+            return appended.then_some(4);
+        };
+        if let Some(Zval::Long(value)) = borrowed
             && let Ok(offset) = usize::try_from(index)
-            && array.overwrite_packed_scalar(offset, Zval::Long(value))
+            && array.overwrite_packed_scalar(offset, Zval::Long(*value))
         {
             return Some(4);
         }
         let displaced = array.replace_existing_int(index, |old| {
-            if !super::execute::can_release_slot(old) {
-                return None;
-            }
-            let value = match data {
-                Operand::Cv(i) => &locals[i as usize],
-                Operand::Const(i) => &literals[i as usize],
-                Operand::Tmp(_) => &temps[0],
-                _ => return None,
-            };
-            if matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
-                return None;
-            }
-            Some(if matches!(data, Operand::Tmp(_)) {
-                std::mem::take(&mut temps[0])
-            } else {
-                value.clone()
-            })
+            super::execute::can_release_slot(old).then(take_value)
         })?;
         drop(props);
         drop(displaced);
@@ -3947,6 +3964,7 @@ impl Vm<'_> {
         self.invoke_call_args(call, args)
     }
 
+    #[inline(always)]
     fn execute_nested_frame(&mut self, mut frame: Frame) -> Option<Zval> {
         frame.flags |= fflags::NESTED;
         let base = self.frames.len();
@@ -3985,7 +4003,7 @@ impl Vm<'_> {
             && !oa.is_generator
             && oa.auto_globals.is_empty()
             && func.accepts_positional_values(N)
-            && (N <= func.num_params() || Call::extra_scalar(&args, func.num_params()))
+            && N <= func.num_params() + 1
             && self.can_enter_direct_call()
             && !self.exiting
             && !self.bailout
@@ -4014,7 +4032,13 @@ impl Vm<'_> {
             frame.ip = entry;
             frame.num_args = N as u32;
             if extra {
-                frame.flags |= fflags::EXTRA_SCALAR;
+                if Call::extra_scalar(&frame.slots, count) {
+                    frame.flags |= fflags::EXTRA_SCALAR;
+                } else {
+                    // Keep owning extras in Arguments so they retire in the
+                    // same order as in do_call, after the receiver.
+                    frame.args.push(frame.slots.pop().unwrap());
+                }
             }
             frame.this = call.this.clone();
             frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());

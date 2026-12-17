@@ -38,3 +38,33 @@ set_error_handler(static function ($level, $message) {
 $reference =& byRefResult();
 var_dump($reference);
 restore_error_handler();
+
+class BoundConstant {
+    public function __construct(private int $id) {}
+    public function value() { return 'value'; }
+    public function callback() { return fn() => 7; }
+    public function __destruct() {
+        echo "drop $this->id\n";
+        if ($this->id === 2) throw new Exception('stop');
+    }
+}
+
+function callLiteral($call) {
+    for ($i = 0; $i < 3; ++$i) {
+        var_dump($call());
+        $call();
+    }
+}
+
+callLiteral(static fn() => false);
+callLiteral('constantResult');
+callLiteral((new BoundConstant(0))->callback());
+for ($i = 1; $i <= 3; ++$i) {
+    try {
+        var_dump((new BoundConstant($i))->value());
+        (new BoundConstant($i + 3))->value();
+        var_dump(((new BoundConstant($i + 6))->callback())());
+    } catch (Exception $e) {
+        echo "caught ", $e->getMessage(), "\n";
+    }
+}

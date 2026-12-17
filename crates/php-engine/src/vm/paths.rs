@@ -1767,7 +1767,7 @@ impl Vm<'_> {
                 p.array_update(self, |array| {
                     ArrayHandle::make_mut(array);
                 });
-                let arr_guard = p.array_read(self, ArrayHandle::clone);
+                let mut arr_guard = p.array_read(self, ArrayHandle::clone);
                 let resolved_key = if matches!(op.op2, Operand::Unused) {
                     None
                 } else {
@@ -1809,6 +1809,46 @@ impl Vm<'_> {
                 let v = read_op_data(self);
                 if self.exception.is_some() {
                     return;
+                }
+                // Guarded prototype for the common declared-property append:
+                // ordinary receiver/property resolution has already rejected
+                // hooks, lazy objects, references and visibility failures.
+                // Keep every uncertain shape on the normal path.
+                let fast_candidate = matches!(op.op2, Operand::Unused)
+                    && plain_write
+                    // Native slots can carry container-specific write semantics;
+                    // keep this prototype restricted to ordinary user properties.
+                    && matches!(&p, Slot::Declared { .. })
+                    // A readonly property's [] write is an indirect modification
+                    // error, even when its current value is a unique packed array.
+                    && !w.keep.iter().any(|keep| {
+                        matches!(keep, Keep::Prop(info) if info.is_readonly())
+                    })
+                    && matches!(&v, Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_));
+                if fast_candidate {
+                    drop(arr_guard.take());
+                }
+                #[cfg(feature = "vm-profile")]
+                if fast_candidate {
+                    crate::vm_profile::count(|c| &c.guarded_declared_append_attempts);
+                }
+                if fast_candidate {
+                    let hit = p.update(self, |target| {
+                        let Zval::Arr(owner) = target else {
+                            return false;
+                        };
+                        ArrayHandle::get_mut(owner)
+                            .is_some_and(|array| array.push_reserved(|| v.clone()))
+                    }) == Some(true);
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count_select(
+                        hit,
+                        |c| &c.guarded_declared_append_hits,
+                        |c| &c.guarded_declared_append_misses,
+                    );
+                    if hit {
+                        return;
+                    }
                 }
                 if arr_guard
                     .as_ref()
@@ -2269,6 +2309,9 @@ impl Vm<'_> {
             self.rd(fi, data)
         };
         if self.exception.is_some() {
+            if !compound && !by_ref && matches!(data, Operand::Cv(_)) && v.is_null() {
+                self.finish_undefined_property_write(fi, op);
+            }
             return;
         }
         let v = if compound && op.jmp != 0 {
@@ -2654,7 +2697,27 @@ impl Vm<'_> {
     // ---- unset ----------------------------------------------------------------------------------
 
     pub(crate) fn op_unset_dim(&mut self, fi: usize, op: &Op) {
+        fn remove(array: &mut ArrayHandle, key: &Key) -> Option<Zval> {
+            // A miss must not separate the table. Copying a nonempty
+            // table preserves positions, including holes.
+            let pos = array.find_pos(key)?;
+            Some(ArrayHandle::make_mut(array).remove_at(pos))
+        }
+
         let key = self.rd(fi, op.op2);
+        // A plain local needs no persistent frame location when converting
+        // the key cannot enter PHP. Read the key before borrowing the slot.
+        if let Operand::Cv(i) = op.op1
+            && let Zval::Arr(array) = &mut self.frames[fi].slots[i as usize]
+            && matches!(
+                key,
+                Zval::Long(_) | Zval::Str(_) | Zval::Bool(_) | Zval::Null
+            )
+            && let Some(key) = super::ops::zval_to_key_silent(&key)
+        {
+            drop(remove(array, &key));
+            return;
+        }
         let w = match op.op1 {
             Operand::Cv(i) => {
                 if self.frames[fi].slots[i as usize].is_undef() {
@@ -2691,15 +2754,7 @@ impl Vm<'_> {
                 let Some(key) = self.dim_to_key(&key, DimCtx::UnsetFinal) else {
                     return;
                 };
-                let removed = {
-                    p.array_update(self, |array| {
-                        // A miss must not separate the table. Copying a
-                        // nonempty table preserves positions, including holes.
-                        let pos = array.find_pos(&key)?;
-                        Some(ArrayHandle::make_mut(array).remove_at(pos))
-                    })
-                }
-                .flatten();
+                let removed = p.array_update(self, |array| remove(array, &key)).flatten();
                 if removed.is_some() {
                     drop(w.keep);
                     drop(removed);

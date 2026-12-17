@@ -332,8 +332,8 @@ struct ArrayBody {
     next_free_present: bool,
     /// PHP's add-new property walks can append buckets with the same name.
     has_duplicate_keys: bool,
-    /// Compile-time immutable literal array (`IS_ARRAY_IMMUTABLE`).
-    immutable: Cell<bool>,
+    /// Table properties that can be recorded through a shared borrow.
+    flags: Cell<u8>,
     /// `nInternalPointer` (position into `data`).
     ip: u32,
     /// Bumped whenever positions move (compaction / rebuild).
@@ -371,6 +371,24 @@ struct ArrayBody {
 }
 
 impl ArrayBody {
+    /// Compile-time immutable literal array (`IS_ARRAY_IMMUTABLE`).
+    const IMMUTABLE: u8 = 1;
+    /// A full scan found no direct reference slots. Only valid for inline
+    /// storage until a write could introduce a reference or a bucket escapes.
+    const NO_DIRECT_REFS: u8 = 2;
+
+    fn has_flag(&self, flag: u8) -> bool {
+        self.flags.get() & flag != 0
+    }
+
+    fn set_flag(&self, flag: u8) {
+        self.flags.set(self.flags.get() | flag);
+    }
+
+    fn clear_flag(&self, flag: u8) {
+        self.flags.set(self.flags.get() & !flag);
+    }
+
     /// `array_dup`: a reference held only by the table being copied is
     /// unwrapped, unless it points at this table (`$a[] = &$a`). That
     /// self-reference is shared so a later write through it is visible in
@@ -413,7 +431,7 @@ impl ArrayBody {
             next_free: self.next_free,
             next_free_present: self.next_free_present,
             has_duplicate_keys: self.has_duplicate_keys && !empty,
-            immutable: Cell::new(false),
+            flags: Cell::new(0),
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
             foreach_offset: self.foreach_offset,
@@ -655,7 +673,7 @@ impl ArrayBody {
             next_free: 0,
             next_free_present: false,
             has_duplicate_keys: false,
-            immutable: Cell::new(false),
+            flags: Cell::new(0),
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -713,7 +731,7 @@ impl ArrayBody {
             next_free: used as i64,
             next_free_present: n > 0,
             has_duplicate_keys: false,
-            immutable: Cell::new(false),
+            flags: Cell::new(0),
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -1267,6 +1285,13 @@ impl ArrayBody {
         Some(pos)
     }
 
+    // hash.c: index_add_or_update. A packed table grows at most once
+    // for an insertion and only while more than half its buckets are live.
+    #[inline]
+    fn fits_packed(key: u64, capacity: usize, live: usize) -> bool {
+        key < capacity as u64 || (key >> 1 < capacity as u64 && live > capacity / 2)
+    }
+
     /// The caller has checked that the key is absent under this same borrow.
     fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
@@ -1275,8 +1300,9 @@ impl ArrayBody {
             if let ArrayData::Packed(slots) = &self.data
                 && i >= 0
             {
-                let len = slots.len() as i64;
-                if i == len || (i > len && i - len <= 8 && i <= 2 * len + 8) {
+                if i >= slots.len() as i64
+                    && Self::fits_packed(i as u64, self.bucket_capacity(), self.len())
+                {
                     self.grow_bucket_capacity((i as usize).saturating_add(1));
                     let ArrayData::Packed(slots) = &mut self.data else {
                         unreachable!();
@@ -1287,6 +1313,11 @@ impl ArrayBody {
                     slots.push(ArraySlot::new(value));
                     self.n_live += 1;
                     return slots.len() - 1;
+                }
+                // Conversion compacts holes, but a full packed allocation
+                // still doubles its logical capacity before conversion.
+                if i >= slots.len() as i64 && slots.len() == self.bucket_capacity() {
+                    self.set_bucket_capacity(slots.len() + 1);
                 }
             }
         }
@@ -2182,6 +2213,74 @@ mod escaping_bucket_tests {
             matches!(&*dest.get_int(7).unwrap(), Zval::Ref(r) if crate::zval::ZRef::ptr_eq(r, &shared))
         );
         assert!(matches!(&*dest.get_int(8).unwrap(), Zval::Long(13)));
+    }
+
+    #[test]
+    fn scalar_overwrites_preserve_only_proven_negative_root_scans() {
+        let cached = |a: &ZArray| a.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS);
+        let prime = |a: &ZArray| a.for_each_direct_ref(|_| panic!("unexpected reference"));
+        let mut table = ZArray::from_list(vec![Zval::Long(1), Zval::Null]);
+        assert!(table.overwrite_int_scalar(0, Zval::Long(2)));
+        assert!(!cached(&table));
+        {
+            let old = table.get_int(0).unwrap();
+            prime(&table);
+            assert!(table.overwrite_packed_scalar(0, Zval::Bool(true)));
+            assert!(matches!(&*old, Zval::Long(2)));
+            assert!(cached(&table));
+        }
+        let key = ZStr::from_slice(b"key");
+        table.set(Key::Str(key.clone()), Zval::Long(3));
+        assert!(!cached(&table));
+        prime(&table);
+        assert!(table.overwrite_int_scalar(1, Zval::Double(2.5)));
+        assert!(table.overwrite_string_scalar(&key, Zval::Null));
+        assert!(!table.overwrite_int_scalar(99, Zval::Long(4)));
+        let reference = crate::zval::ZRef::new(Zval::Long(5));
+        assert!(!table.overwrite_string_scalar(&key, Zval::Ref(reference.clone())));
+        assert!(cached(&table));
+        let mut copy = table.clone();
+        assert!(!cached(&copy));
+        prime(&copy);
+        copy.set(Key::Int(1), Zval::Ref(reference.clone()));
+        assert!(!copy.overwrite_int_scalar(1, Zval::Long(6)));
+        assert!(!cached(&copy));
+        assert!(cached(&table));
+        let token = table.escaping_bucket_token(1);
+        assert!(table.overwrite_int_scalar(0, Zval::Null));
+        prime(&table);
+        assert!(!cached(&table));
+        drop(token.replace(Zval::Ref(reference)).unwrap());
+        for array in [&table, &copy] {
+            let mut count = 0;
+            array.for_each_direct_ref(|_| count += 1);
+            assert_eq!(count, 1);
+            assert!(!cached(array));
+        }
+    }
+
+    #[test]
+    fn direct_reference_scan_invalidates_on_writes_and_escaping_slots() {
+        let mut table = ZArray::from_list(vec![Zval::Long(1), Zval::Long(2)]);
+        let count = |a: &ZArray| {
+            let mut n = 0;
+            a.for_each_direct_ref(|_| n += 1);
+            n
+        };
+        assert_eq!(count(&table), 0);
+        assert!(table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+        let reference = crate::zval::ZRef::new(Zval::Long(3));
+        table.set(Key::Int(1), Zval::Ref(reference.clone()));
+        assert_eq!(count(&table), 1);
+        assert_eq!(count(&table), 1);
+        assert_eq!(count(&table.clone()), 1);
+        table.remove(&Key::Int(1));
+        assert_eq!(count(&table), 0);
+        let token = table.escaping_bucket_token(0);
+        assert_eq!(count(&table), 0);
+        assert!(!table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+        drop(token.replace(Zval::Ref(reference)).unwrap());
+        assert_eq!(count(&table), 1);
     }
 
     #[test]

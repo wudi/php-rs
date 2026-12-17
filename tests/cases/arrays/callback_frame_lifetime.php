@@ -82,3 +82,28 @@ $parked = new Fiber(function () {
 var_dump($parked->start(), scalarTail(5, 39));
 $parked->resume();
 var_dump($parked->getReturn());
+
+$parked = new Fiber(static function () {
+    return array_map(static function ($value) {
+        Fiber::suspend(func_get_arg(1));
+        var_dump(func_get_args(), debug_backtrace(0, 1)[0]['args']);
+        return $value;
+    }, [1, 2], ['key', ['nested']]);
+});
+var_dump($parked->start());
+gc_collect_cycles();
+var_dump($parked->resume());
+$parked->resume();
+var_dump($parked->getReturn());
+
+class ExtraArgument {
+    public function __destruct() { echo "drop extra\n"; }
+}
+try {
+    array_map(static function ($value) {
+        var_dump($value, func_get_arg(1) instanceof ExtraArgument);
+        throw new Exception('stop');
+    }, [1], [new ExtraArgument]);
+} catch (Exception $e) {
+    echo "caught ", $e->getMessage(), "\n";
+}

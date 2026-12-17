@@ -205,6 +205,21 @@ fn init_vm_stack() -> *mut VmStackHeader {
         .unwrap_or(ptr::null_mut())
 }
 
+/// Whether a call with no intervening VM activity can use the existing
+/// segment. This check neither owns slots nor authorizes access to them.
+/// An uninitialized or detached segment requires ordinary frame entry.
+#[inline]
+pub(crate) fn frame_slots_available(count: usize) -> bool {
+    if count == 0 || count > MAX_FRAME_SLOTS {
+        return false;
+    }
+    let hdr = VM_STACK_HDR.get();
+    // SAFETY: Only this thread operates on the segment. TLS publishes the
+    // header after initialization and clears it before detaching the stack.
+    // No call or stack mutation occurs while reading its bounds.
+    unsafe { !hdr.is_null() && (*hdr).sp + count <= (*hdr).cap }
+}
+
 /// Bump-allocate `count` pre-`Undef`-initialized `Zval` slots on the thread-local
 /// `VmStack`. Returns `None` if `count == 0`, `count > MAX_FRAME_SLOTS`, or the
 /// stack segment is full.
@@ -251,6 +266,31 @@ mod tests {
             assert!(matches!(c.as_ref(), Zval::Undef));
             free_frame_slots(c, 5);
         }
+    }
+
+    #[test]
+    fn leaf_capacity_tracks_the_contiguous_tail() {
+        use crate::args::ArgumentValues;
+
+        assert!(!frame_slots_available(0));
+        assert!(!frame_slots_available(MAX_FRAME_SLOTS + 1));
+        let mut owners = Vec::new();
+        let mut remaining = STACK_SLOTS;
+        while remaining > MAX_FRAME_SLOTS {
+            owners.push(ArgumentValues::try_stack_capacity(MAX_FRAME_SLOTS).unwrap());
+            remaining -= MAX_FRAME_SLOTS;
+        }
+        assert!(frame_slots_available(remaining));
+        assert!(!frame_slots_available(remaining + 1));
+        let last = ArgumentValues::try_stack_capacity(remaining).unwrap();
+        assert!(!frame_slots_available(1));
+        // A hole below the live top cannot serve an incoming frame.
+        drop(owners.pop());
+        assert!(!frame_slots_available(1));
+        assert!(ArgumentValues::try_stack_capacity(1).is_none());
+        drop(last);
+        assert!(frame_slots_available(MAX_FRAME_SLOTS));
+        while owners.pop().is_some() {}
     }
 
     #[test]

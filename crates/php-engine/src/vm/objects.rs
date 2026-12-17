@@ -74,7 +74,7 @@ pub(super) fn property_receiver<'a>(
 }
 
 /// Compound assignments can also carry the result-handling flag.
-#[inline]
+#[inline(always)]
 pub(super) fn cached_write_target<'a>(
     oa: &crate::opcode::OpArray,
     scope: Option<ClassId>,
@@ -1296,6 +1296,51 @@ impl Vm<'_> {
         }
     }
 
+    /// ASSIGN_OBJ still writes the undefined CV's null value when its
+    /// warning handler throws. Complete ordinary writes without invoking
+    /// a hook, lazy initializer or magic setter under a pending exception.
+    #[cold]
+    pub(super) fn finish_undefined_property_write(&mut self, fi: usize, op: &Op) {
+        let Zval::Str(name) = self.rd_is(fi, op.op2) else {
+            return;
+        };
+        let object = match op.op1 {
+            Operand::Unused => self.frames[fi].this.clone(),
+            Operand::Cv(_) | Operand::Tmp(_) => match self.rd_is(fi, op.op1) {
+                Zval::Obj(o) => Some(o),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(o) = object else { return };
+        let ce = o.ce();
+        let scope = self.scope_of(fi);
+        let ordinary = ce.plain_dynamic_properties
+            && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0
+            && match self.prop_lookup_inner(ce, &name, scope.as_ref(), true) {
+                // Visibility and type checks still run. An access error
+                // chains the warning handler's exception as its previous.
+                PropLookup::Slot(i, _) => {
+                    ce.magic.set.is_none() || o.slot_flags.borrow()[i] & SLOT_UNSET == 0
+                }
+                PropLookup::Wrong(_) => ce.magic.set.is_none(),
+                PropLookup::Dynamic => {
+                    !ce.props.contains_key(&name)
+                        && (o
+                            .dyn_props
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|table| table.find_str_pos(&name).is_some())
+                            || (ce.magic.set.is_none() && allows_dynamic(ce)))
+                }
+                PropLookup::Hooked(_) => false,
+            };
+        if ordinary {
+            self.write_property(fi, &o, &name, Zval::Null);
+        }
+        o.drop_borrow();
+    }
+
     /// `std_write_property`. Returns the assigned value.
     pub fn write_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, v: Zval) -> Option<Zval> {
         self.write_property_at_site(fi, o, name, v, 0)
@@ -1926,7 +1971,7 @@ impl Vm<'_> {
                             {
                                 // `std_get_property_ptr_ptr` promotes only
                                 // when the type allows arrays (`check_type_array_assignable`)
-                                if t.mask & crate::types::mask::NULL != 0 {
+                                if t.mask & crate::types::mask::NULL != 0 || mode == FetchMode::W {
                                     crate::vm::typecheck::auto_init_array_error(self, &info);
                                     return Loc::Err;
                                 }

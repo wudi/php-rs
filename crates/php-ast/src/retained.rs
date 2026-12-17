@@ -33,6 +33,13 @@ pub struct Footprint<'tree> {
     pending: Vec<&'tree dyn Measure>,
 }
 
+impl Footprint<'_> {
+    /// Add storage owned by an opaque retained node.
+    pub fn add_bytes(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
 /// Visit the live owned allocations below this value.
 pub trait Measure {
     fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>);
@@ -57,6 +64,19 @@ impl<T: Measure> Measure for std::sync::Arc<[T]> {
         let overhead = align_of::<T>().max(16);
         heap.bytes = heap.bytes.saturating_add(payload.saturating_add(overhead));
         T::measure_elements(self, heap);
+    }
+}
+
+impl<T: Measure> Measure for std::sync::Arc<T> {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        let before = heap.bytes;
+        self.as_ref().measure(heap);
+        if heap.bytes != before {
+            let payload = size_of::<T>().saturating_add(2 * size_of::<usize>());
+            heap.bytes = heap
+                .bytes
+                .saturating_add(payload.saturating_add(align_of::<T>().max(16)));
+        }
     }
 }
 

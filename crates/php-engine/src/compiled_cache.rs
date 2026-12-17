@@ -16,7 +16,10 @@ use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use php_ast::retained::{Footprint, Measure, retained_bytes};
 use serde::{Deserialize, Serialize};
 
-use crate::compile::{CResult, ClassDeclRef, CompileEnv, CompiledFile, template::Template};
+use crate::compile::{
+    CResult, ClassDeclRef, CompileEnv, CompiledFile,
+    template::{Template, WorkerReuse},
+};
 use crate::func::{Func, FuncBody, FuncRef, acc};
 use crate::opcode::{OpArray, OpArrayRef, Opcode, Operand};
 use crate::types::{TypeClass, TypeDecl};
@@ -773,6 +776,7 @@ struct WorkerEntry {
     stat: StatKey,
     path_epoch: u64,
     checked_at: std::time::Instant,
+    revalidate_on_hit: bool,
     short_tags: bool,
     relax_missing_class: bool,
     reads: Vec<Read>,
@@ -877,7 +881,7 @@ fn collect_worker_handles(file: &CompiledFile) -> (Vec<OpArrayRef>, Vec<FuncRef>
 /// Fast thread-local lookup for FPM workers: reuses thread-local
 /// `OpArrayRef`/`FuncRef`/`ClassDeclRef` with zero file read, zero
 /// `script_encoding`, zero template thaw, and 2-second stat revalidation
-/// (matching PHP's default `opcache.revalidate_freq = 2`).
+/// except for entries that need a stat check on every hit.
 pub(crate) fn lookup_worker_fast(
     env: &dyn CompileEnv,
     filename: &[u8],
@@ -905,7 +909,8 @@ pub(crate) fn lookup_worker_fast(
         // A path invalidation can mean a different file occupies the same name
         // even within the worker's normal revalidation interval.
         let path_epoch = crate::builtins::fs::fast_path_epoch();
-        if entry.path_epoch != path_epoch
+        if entry.revalidate_on_hit
+            || entry.path_epoch != path_epoch
             || now.duration_since(entry.checked_at) >= WORKER_REVALIDATE_FREQ
         {
             let stat = std::fs::metadata(path)
@@ -964,6 +969,13 @@ pub(crate) fn store_worker_from_cache(
     let Some(entry) = lookup(filename, src, short_tags) else {
         return;
     };
+    // Only reuse the immutable template for sparse literals. Keeping the
+    // instantiated graph below would move its allocations out of the request
+    // and change when edits to previously uncached files become visible.
+    let reuse = entry.template.worker_reuse();
+    if reuse == WorkerReuse::RequestOnly {
+        return;
+    }
     let Some(bound_strs) = bind_strings(&entry, env) else {
         return;
     };
@@ -1001,6 +1013,7 @@ pub(crate) fn store_worker_from_cache(
                 stat,
                 path_epoch,
                 checked_at: now,
+                revalidate_on_hit: reuse == WorkerReuse::Revalidate,
                 short_tags,
                 relax_missing_class,
                 reads: entry.reads.clone(),
@@ -1802,7 +1815,7 @@ mod tests {
                 }
             }
             $invoke = static fn(int $n): int => $n + CACHE_VALUE;
-            echo $invoke(3);";
+            echo $invoke(3); return [1 => 2, 4 => 3];";
         let program = php_parser::parse_with(source, false).unwrap();
         let recorder = Recorder {
             strings: RefCell::new(Vec::new()),
@@ -1828,6 +1841,73 @@ mod tests {
             freeze_entry(&recorder, &file, source, false).unwrap()
         });
         assert_eq!(retained_bytes(&entry), observed);
+    }
+
+    #[test]
+    fn worker_reuse_distinguishes_wide_maps_from_newly_cacheable_literals() {
+        let env = Env::default();
+        let name = b"cache-worker-array-policy.php";
+        for (expr, expected) in [
+            ("[0, 1, 2]", WorkerReuse::Normal),
+            ("[8 => 1]", WorkerReuse::RequestOnly),
+            ("[0, 9 => 1]", WorkerReuse::RequestOnly),
+            ("[9 => 1]", WorkerReuse::Revalidate),
+            ("[8234 => 1, 8235 => 2]", WorkerReuse::Revalidate),
+            ("[[100 => 1], [1 => 2]]", WorkerReuse::RequestOnly),
+        ] {
+            let src = format!("<?php return {expr};");
+            let src = src.as_bytes();
+            run(&env, name, src, false).unwrap();
+            let entry = lookup(name, src, false).unwrap_or_else(|| panic!("not cached: {expr}"));
+            assert_eq!(entry.template.worker_reuse(), expected, "{expr}");
+        }
+
+        // Converting a packed table with holes compacts its live buckets.
+        // Its generation records that history, so freezing must decline it.
+        let compacted = b"<?php return [7 => 1, 16 => 2];";
+        run(&env, name, compacted, false).unwrap();
+        assert!(lookup(name, compacted, false).is_none());
+    }
+
+    #[test]
+    fn sparse_literals_replay_bucket_positions_on_cache_and_index_hits() {
+        use crate::array::ArrayHandle;
+
+        let env = Env::default();
+        let name = b"cache-sparse-literals.php";
+        let src = b"<?php return [1 => 10, 3 => 20, 6 => 30, 7 => 40];";
+        let (cold, _) = run(&env, name, src, false).unwrap();
+        let warm = lookup_cached(&env, name, src, false).unwrap();
+        assert_eq!(
+            lookup(name, src, false).unwrap().template.worker_reuse(),
+            WorkerReuse::RequestOnly
+        );
+        let ast = php_parser::parse_with(src, false).unwrap();
+        let (_, _, index) = compile_for_index(&env, &ast, name, src, false).unwrap();
+        let bytes = index.unwrap().encode_bytes().unwrap();
+        let decoded = CompiledEntry::decode_bytes(&bytes).unwrap();
+        let restored = decoded.instantiate_for(&env).unwrap();
+        let literal = |file: &CompiledFile| {
+            file.main
+                .literals
+                .iter()
+                .find_map(|v| match v {
+                    Zval::Arr(a) => Some(a.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let original = literal(&cold);
+        for file in [&cold, &warm, &restored] {
+            let a = literal(file);
+            assert!(a.is_packed() && crate::vm::gc::is_immutable(&a));
+            assert_eq!((a.len(), a.used(), a.ip(), a.next_index()), (4, 8, 1, 8));
+            let positions: Vec<_> = (0..8).filter(|&i| a.valid_pos(i) == i).collect();
+            assert_eq!(positions, [1, 3, 6, 7]);
+        }
+        assert!(!ArrayHandle::ptr_eq(&original, &literal(&warm)));
+        assert!(!ArrayHandle::ptr_eq(&literal(&warm), &literal(&restored)));
+        assert!(lookup_cached(&env, name, b"<?php return [0];", false).is_none());
     }
 
     #[test]

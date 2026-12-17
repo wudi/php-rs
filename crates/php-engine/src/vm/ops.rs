@@ -39,140 +39,110 @@ fn is_ws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
-/// Parse the longest decimal float prefix (`strtod`): returns the
-/// value and the number of bytes consumed (0 if no number).
-pub fn strtod_prefix(b: &[u8]) -> (f64, usize) {
-    let mut i = 0;
-    let n = b.len();
-    if i < n && (b[i] == b'+' || b[i] == b'-') {
+/// Boundaries in a signed decimal prefix, excluding leading whitespace.
+/// An incomplete exponent is not part of the prefix.
+struct DecimalPrefix {
+    integer_start: usize,
+    integer_end: usize,
+    end: usize,
+}
+
+#[inline]
+fn decimal_prefix(s: &[u8]) -> Option<DecimalPrefix> {
+    let integer_start = usize::from(matches!(s.first(), Some(b'+' | b'-')));
+    let mut i = integer_start;
+    while i < s.len() && s[i].is_ascii_digit() {
         i += 1;
     }
-    let ds = i;
-    while i < n && b[i].is_ascii_digit() {
-        i += 1;
+    let integer_end = i;
+    if i == integer_start
+        && !(s.get(i) == Some(&b'.') && s.get(i + 1).is_some_and(u8::is_ascii_digit))
+    {
+        return None;
     }
-    let mut digits = i - ds;
-    if i < n && b[i] == b'.' {
+    if s.get(i) == Some(&b'.') {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
         let mut j = i + 1;
-        while j < n && b[j].is_ascii_digit() {
+        if matches!(s.get(j), Some(b'-' | b'+')) {
             j += 1;
         }
-        digits += j - i - 1;
-        if digits > 0 {
+        let first = j;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j != first {
             i = j;
         }
     }
-    if digits == 0 {
+    Some(DecimalPrefix {
+        integer_start,
+        integer_end,
+        end: i,
+    })
+}
+
+#[inline]
+fn decimal_value(prefix: &[u8]) -> f64 {
+    std::str::from_utf8(prefix)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Return the longest decimal prefix and its byte count, or (0, 0).
+pub fn strtod_prefix(s: &[u8]) -> (f64, usize) {
+    let Some(prefix) = decimal_prefix(s) else {
         return (0.0, 0);
-    }
-    if i < n && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < n && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
-        }
-        if j < n && b[j].is_ascii_digit() {
-            while j < n && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            i = j;
-        }
-    }
-    let s = std::str::from_utf8(&b[..i]).unwrap_or("0");
-    (s.parse::<f64>().unwrap_or(0.0), i)
+    };
+    (decimal_value(&s[..prefix.end]), prefix.end)
+}
+
+/// A predicate needs only the syntax, even for overflowing numbers.
+pub(crate) fn is_numeric_string(s: &[u8]) -> bool {
+    let s = skip_ws(s);
+    decimal_prefix(s).is_some_and(|prefix| skip_ws(&s[prefix.end..]).is_empty())
 }
 
 /// `_is_numeric_string_ex`.
 pub fn is_numeric_str(s: &[u8], allow_errors: bool) -> Option<NumInfo> {
-    let mut i = 0;
-    let n = s.len();
-    if n == 0 {
+    let s = skip_ws(s);
+    let DecimalPrefix {
+        integer_start,
+        integer_end,
+        end,
+    } = decimal_prefix(s)?;
+    let trailing = !skip_ws(&s[end..]).is_empty();
+    if trailing && !allow_errors {
         return None;
     }
-    while i < n && is_ws(s[i]) {
-        i += 1;
-    }
-    let start = i;
-    let mut p = i;
-    if p < n && (s[p] == b'-' || s[p] == b'+') {
-        p += 1;
-    }
-    let neg = start < n && s[start] == b'-';
-    let mut is_double = false;
+
+    let neg = s[0] == b'-';
+    let mut digits = &s[integer_start..integer_end];
     let mut oflow = 0;
-    let end;
-    if p < n && s[p].is_ascii_digit() {
-        // skip leading zeros
-        let mut q = p;
-        while q < n && s[q] == b'0' {
-            q += 1;
+    if end == integer_end && digits.len() >= 19 {
+        while let [b'0', rest @ ..] = digits {
+            digits = rest;
         }
-        let digit_start = q;
-        while q < n && s[q].is_ascii_digit() {
-            q += 1;
-        }
-        let ndigits = q - digit_start;
-        let mut e = q;
-        if q < n && s[q] == b'.' {
-            is_double = true;
-        } else if q < n && (s[q] == b'e' || s[q] == b'E') {
-            let mut k = q + 1;
-            if k < n && (s[k] == b'-' || s[k] == b'+') {
-                k += 1;
-            }
-            if k < n && s[k].is_ascii_digit() {
-                is_double = true;
-            }
-        }
-        if !is_double && ndigits >= 20 {
-            is_double = true;
+        let limit: &[u8] = if neg {
+            b"9223372036854775808"
+        } else {
+            b"9223372036854775807"
+        };
+        if digits.len() > limit.len() || (digits.len() == limit.len() && digits > limit) {
             oflow = if neg { -1 } else { 1 };
         }
-        if is_double {
-            let (_, used) = strtod_prefix(&s[start..]);
-            e = start + used;
-        }
-        end = e;
-        if !is_double && ndigits == 19 {
-            // compare with LONG_MIN digits "9223372036854775808"
-            let d = &s[digit_start..q];
-            let lim = b"9223372036854775808";
-            let cmp = d.cmp(lim);
-            if !(cmp == std::cmp::Ordering::Less || (cmp == std::cmp::Ordering::Equal && neg)) {
-                is_double = true;
-                oflow = if neg { -1 } else { 1 };
-            }
-        }
-    } else if p + 1 < n + 1 && p < n && s[p] == b'.' && p + 1 < n && s[p + 1].is_ascii_digit() {
-        is_double = true;
-        let (_, used) = strtod_prefix(&s[start..]);
-        end = start + used;
-    } else {
-        return None;
     }
-    let mut trailing = false;
-    if end != n {
-        let mut k = end;
-        while k < n && is_ws(s[k]) {
-            k += 1;
-        }
-        if k != n {
-            if !allow_errors {
-                return None;
-            }
-            trailing = true;
-        }
-    }
-    let num = if is_double {
-        let (d, _) = strtod_prefix(&s[start..]);
-        Num::Double(d)
+    let num = if end != integer_end || oflow != 0 {
+        Num::Double(decimal_value(&s[..end]))
     } else {
-        // parse integer (fits by construction)
+        // The magnitude of i64::MIN is one larger than i64::MAX.
         let mut v: i64 = 0;
-        let digits = &s[p..end];
         for &c in digits {
-            if !c.is_ascii_digit() {
-                break;
-            }
             v = v.wrapping_mul(10).wrapping_add((c - b'0') as i64);
         }
         Num::Long(if neg { v.wrapping_neg() } else { v })
@@ -436,7 +406,17 @@ fn threeway(a: f64, b: f64) -> i32 {
 
 /// `smart_strcmp`.
 pub fn smart_strcmp(s1: &[u8], s2: &[u8]) -> i32 {
-    if let (Some(n1), Some(n2)) = (is_numeric_str(s1, false), is_numeric_str(s2, false)) {
+    // A numeric comparison requires two numeric strings. Rule out either
+    // nonnumeric prefix before scanning a potentially long other operand.
+    let candidate = |s: &[u8]| {
+        s.first()
+            .is_some_and(|&c| c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.') || is_ws(c))
+    };
+    if candidate(s1)
+        && candidate(s2)
+        && let Some(n1) = is_numeric_str(s1, false)
+        && let Some(n2) = is_numeric_str(s2, false)
+    {
         let d1 = match n1.num {
             Num::Double(d) => d,
             Num::Long(l) => l as f64,

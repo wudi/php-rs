@@ -556,7 +556,9 @@ impl Vm<'_> {
         match self.verify_type(v, t, &ctx) {
             Ok(v) => Some(v),
             Err(v) => {
-                if self.exception.is_some() {
+                // VERIFY_RETURN_TYPE reports the failed return even when a
+                // conversion threw. Vm::throw chains that exception as previous.
+                if self.bailout || self.unwind_exit_pending() {
                     return None;
                 }
                 let need = self.type_display(t, func, fi);
@@ -746,7 +748,9 @@ impl Vm<'_> {
 
     /// `throw_ref_type_error_zval`.
     pub(crate) fn ref_assign_type_error(&mut self, info: &PropInfoRef, t: &TypeDecl, v: &Zval) {
-        if self.exception.is_some() {
+        // A rejected null cannot have thrown during coercion. A pending
+        // exception from reading the RHS is chained to the reference error.
+        if self.exception.is_some() && !matches!(v, Zval::Null) {
             return;
         }
         let decl = crate::class::class_by_id(info.ce);
