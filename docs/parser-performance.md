@@ -62,7 +62,7 @@ lines, eliminating a second line index and handling lone CR line endings.
 
 The follow-up measurements used the same inputs, release settings, machine
 and seven-pair procedure. Each cell gives median microseconds per pass for
-723aa76e followed by the optimized parser. Full parsing took less time in
+723aa76e followed by 159f13a3. Full parsing took less time in
 all 28 pairs. Lexer medians varied by at most 1.1%.
 
 | Input | Syntax check | Pre-scanned to AST | Full parse | Full time saved |
@@ -76,8 +76,9 @@ Consecutive reductions reuse the lookahead terminal. The action index now
 groups all states for each block of 16 terminals. It stores word offsets
 directly. This removes the multiplication by the block width. During a
 reduction chain the base index stays constant and only the state changes.
-The action and goto tables for both grammars still occupy 213,542 bytes.
-All error entries remain explicit.
+Both measured revisions used 213,542 bytes for the action and goto tables.
+Adding the `T_BAD_CHARACTER` terminal and the reduction before a namespace
+block later brought the total to 215,492 bytes. Error entries remain explicit.
 
 The parser tracks nesting and scanner errors as it fetches terminals. After
 an early syntax error it checks the remaining tokens once, so a retry with

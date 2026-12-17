@@ -446,8 +446,7 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
         }
         b"namespace" => {
             // T_NAMESPACE namespace_declaration_name ';'
-            // T_NAMESPACE namespace_declaration_name '{' top_statement_list '}'
-            // T_NAMESPACE '{' top_statement_list '}'
+            // T_NAMESPACE [namespace_declaration_name] namespace_block_start '{' top_statement_list '}'
             let name = c
                 .get(1)
                 .filter(|x| ridx_if(x) == Some(rules::R_NAMESPACE_DECLARATION_NAME))
@@ -455,9 +454,8 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
             if c.len() == 3 {
                 stmt(StmtKind::Namespace { name, body: None }, line, span)
             } else {
-                let body_idx = if name.is_some() { 3 } else { 2 };
                 let mut body = Vec::new();
-                top_statement_list(ctx, &c[body_idx], &mut body);
+                top_statement_list(ctx, &c[c.len() - 2], &mut body);
                 stmt(
                     StmtKind::Namespace {
                         name,

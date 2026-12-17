@@ -219,7 +219,7 @@ static TERMINAL_IDS: LazyLock<HashMap<&'static str, u32>> =
 /// Grammar terminal name for a lexer token kind (None: dropped before the parser).
 fn terminal(k: K) -> Option<Cow<'static, str>> {
     Some(match k {
-        K::Whitespace | K::Comment | K::DocComment | K::OpenTag | K::BadCharacter => return None,
+        K::Whitespace | K::Comment | K::DocComment | K::OpenTag => return None,
         K::CloseTag => ";".into(),
         K::OpenTagWithEcho => "T_ECHO".into(),
         other => other.name(),
@@ -276,12 +276,10 @@ struct InputDiagnostics {
 }
 
 impl InputDiagnostics {
-    /// Record nesting and scanner diagnostics while fetching LR lookahead.
+    /// Check nesting and terminal mappings while fetching LR lookahead.
     fn tokens<'a>(
         &'a mut self,
-        src: &'a [u8],
         tokens: &'a [php_lexer::Token],
-        lex_errors: &'a mut Vec<php_lexer::LexError>,
     ) -> impl Iterator<Item = (usize, u32)> + 'a {
         let terminals = &*TERMINALS;
         tokens.iter().enumerate().filter_map(move |(i, t)| {
@@ -293,17 +291,7 @@ impl InputDiagnostics {
             if let Some(id) = entry.id {
                 return Some((i, id));
             }
-            if t.kind == K::BadCharacter {
-                // T_BAD_CHARACTER appears in no rule; PHP names the bad byte.
-                lex_errors.push(php_lexer::LexError {
-                    line: t.line,
-                    message: format!(
-                        "syntax error, unexpected character 0x{:02X}",
-                        src.get(t.start).copied().unwrap_or(0)
-                    ),
-                    offset: t.start,
-                });
-            } else if self.missing.is_none() {
+            if self.missing.is_none() {
                 self.missing = terminal(t.kind);
             }
             None
@@ -341,7 +329,7 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
     allow_legacy_offsets: bool,
 ) -> Result<B::Output, ParseError> {
     let mut diagnostics = InputDiagnostics::default();
-    let mut input = diagnostics.tokens(src, tokens, &mut lex_errors);
+    let mut input = diagnostics.tokens(tokens);
     let mut result = grammar::MODERN.parse::<B>(tokens, &mut input);
     // An early error may be followed by a successful legacy parse. Validate
     // the remaining tokens once, without duplicating errors on replay.
@@ -422,7 +410,12 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
             } else {
                 (start + len).min(src.len())
             };
-            let line = 1 + src[..line_at].iter().filter(|&&b| b == b'\n').count() as u32;
+            // The scanner counts CRLF as one line break and lone CR as one.
+            let line = 1 + src[..line_at]
+                .iter()
+                .enumerate()
+                .filter(|&(i, &b)| b == b'\n' || (b == b'\r' && src.get(i + 1) != Some(&b'\n')))
+                .count() as u32;
             let name = ids
                 .iter()
                 .find_map(|(&name, &id)| (id == tok).then_some(name))
@@ -435,8 +428,9 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
             // The clause needs the whole token stream bison saw: it replays the
             // parse to the failing state because default reductions move the
             // error to a later state than strict parsing reports.
-            let mut clause = String::new();
-            if !legacy_offsets {
+            let clause = if legacy_offsets {
+                String::new()
+            } else {
                 let stream: Vec<u32> = grammar_tokens(tokens)
                     .map(|(_, id)| id)
                     .chain(std::iter::once(ERR_EOF))
@@ -445,19 +439,8 @@ fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
                 for (&k, &v) in ids {
                     names[v as usize] = k;
                 }
-                clause = parse_error::expecting_clause(&stream, &names);
-            }
-            // `namespace NAMEspace\xyz` is scanned as a namespace-relative
-            // name. Bison reports the only valid namespace-declaration
-            // continuation here even though the exact table stops sooner.
-            if clause.is_empty()
-                && name == "T_NAME_RELATIVE"
-                && text
-                    .get(..10)
-                    .is_some_and(|p| p.eq_ignore_ascii_case(b"namespace\\"))
-            {
-                clause = ", expecting \"{\"".into();
-            }
+                parse_error::expecting_clause(&stream, &names)
+            };
             let message = format!(
                 "syntax error, unexpected {}{clause}",
                 parse_error::unexpected(name, text, at_eof)
@@ -805,13 +788,32 @@ mod tests {
     }
 
     #[test]
+    fn bad_character_is_a_parser_lookahead() {
+        for (prefix, expected) in [
+            ("<?php ", ", expecting end of file"),
+            ("<?php function f(\r", ", expecting variable"),
+            ("<?php echo \r\n", ""),
+        ] {
+            let src = format!("{prefix}\x7f 08;");
+            let error = check(src.as_bytes()).unwrap_err();
+            assert!(!error.scanner);
+            assert_eq!(error.offset, prefix.len());
+            assert_eq!(error.line, if prefix.contains('\r') { 2 } else { 1 });
+            assert_eq!(
+                error.message,
+                format!("syntax error, unexpected character 0x7F{expected}")
+            );
+        }
+    }
+
+    #[test]
     fn legacy_replay_preserves_errors_after_the_first_brace() {
         let src = b"<?php $x{0};\n\x7f echo 1;";
         let (tokens, errors) = php_lexer::tokenize_and_errors(src, true);
         let error = parse_tree_with_offsets(src, &tokens, errors, true)
             .err()
             .unwrap();
-        assert!(error.scanner);
+        assert!(!error.scanner);
         assert_eq!(error.offset, b"<?php $x{0};\n".len());
         assert_eq!(error.line, 2);
         assert_eq!(error.message, "syntax error, unexpected character 0x7F");

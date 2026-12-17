@@ -1311,10 +1311,12 @@ fn statement_repairs(
     let Some(token) = tokens.get(at) else {
         return [None, None];
     };
+    if token.kind == K::BadCharacter {
+        return [Some(StatementRepair::Mask(token.start, token.end)), None];
+    }
     if error.scanner {
         return [
             match token.kind {
-                K::BadCharacter => Some(StatementRepair::Mask(token.start, token.end)),
                 K::Char(b'}') if error.message.starts_with("Unclosed '") => {
                     broken_statement(text, tokens, at)
                 }
@@ -1772,6 +1774,15 @@ namespace Second {
     }
 
     #[test]
+    fn bad_character_recovery_masks_only_the_invalid_byte() {
+        let source = "<?php function f\x7f() {}";
+        let analysis = analyze_open(source.as_bytes(), true);
+        let error = analysis.parse_error.as_ref().unwrap();
+        assert_eq!(error.offset as usize, source.find('\x7f').unwrap());
+        assert!(analysis.decls.iter().any(|decl| decl.name == "f"));
+    }
+
+    #[test]
     fn syntax_diagnostics_stop_at_the_repair_budget() {
         let source = format!("<?php\n{}", "$bad = ;\n".repeat(8));
         for analysis in [
@@ -1850,7 +1861,11 @@ final class After {}
     fn recovers_a_stray_byte_but_preserves_mismatched_delimiter_errors() {
         let source = b"<?php function edit(Service $value) { \x01; $value->run(); }";
         let original = php_parser::parse_with(source, true).unwrap_err();
-        assert!(original.scanner);
+        assert!(!original.scanner);
+        assert_eq!(
+            original.offset,
+            source.iter().position(|&b| b == 1).unwrap()
+        );
         let analysis = analyze_open(source, true);
         let error = analysis.parse_error.as_ref().unwrap();
         assert_eq!(error.offset as usize, original.offset);
