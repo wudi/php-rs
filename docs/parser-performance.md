@@ -57,3 +57,32 @@ and the unchanged diagnostic replay table. The concrete tree caches token
 indices directly. A nonempty reduction ends at the most recent shift, even
 with trailing empty productions. AST construction reads the scanner's token
 lines, eliminating a second line index and handling lone CR line endings.
+
+## Results against 723aa76e
+
+The follow-up measurements used the same inputs, release settings, machine
+and seven-pair procedure. Each cell gives median microseconds per pass for
+723aa76e followed by the optimized parser. Full parsing took less time in
+all 28 pairs. Lexer medians varied by at most 1.1%.
+
+| Input | Syntax check | Pre-scanned to AST | Full parse | Full time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Laravel | 983 → 830 | 1,385 → 1,167 | 1,811 → 1,589 | 12.3% |
+| WordPress | 2,676 → 2,280 | 3,753 → 3,192 | 4,994 → 4,452 | 10.9% |
+| Repeated expression | 2,096 → 1,655 | 3,268 → 2,766 | 3,856 → 3,373 | 12.5% |
+| 145 repository scripts | 1,494 → 1,253 | 2,336 → 1,971 | 2,950 → 2,602 | 11.8% |
+
+Consecutive reductions reuse the lookahead terminal. The action index now
+groups all states for each block of 16 terminals. It stores word offsets
+directly. This removes the multiplication by the block width. During a
+reduction chain the base index stays constant and only the state changes.
+The action and goto tables for both grammars still occupy 213,542 bytes.
+All error entries remain explicit.
+
+The parser tracks nesting and scanner errors as it fetches terminals. After
+an early syntax error it checks the remaining tokens once, so a retry with
+the legacy grammar sees diagnostics from the whole file. The concrete tree
+builder specializes reductions with zero through three children to give
+the optimizer fixed copy lengths. AST construction collects doc comment
+positions, attribute groups and short echo tags in one pass and skips
+building comment scopes when the file has no doc comments.

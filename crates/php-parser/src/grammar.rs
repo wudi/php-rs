@@ -13,7 +13,7 @@ pub(super) struct Grammar {
 }
 
 struct PackedRows {
-    blocks_per_row: usize,
+    states: usize,
     indices: &'static [u8],
     blocks: &'static [u8],
 }
@@ -22,15 +22,14 @@ include!(concat!(env!("OUT_DIR"), "/grammar_tables.rs"));
 
 impl PackedRows {
     fn get(&self, row: usize, col: usize) -> u16 {
-        let slot = row * self.blocks_per_row + col / BLOCK_WIDTH;
+        let slot = (col / BLOCK_WIDTH) * self.states + row;
         let block = usize::from(word(self.indices, slot));
-        word(self.blocks, block * BLOCK_WIDTH + col % BLOCK_WIDTH)
+        word(self.blocks, block + col % BLOCK_WIDTH)
     }
 }
 
 fn word(bytes: &[u8], slot: usize) -> u16 {
-    let offset = slot * 2;
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    u16::from_le_bytes(bytes.as_chunks::<2>().0[slot])
 }
 
 /// The tree builder and syntax check visit the same states. Syntax checks

@@ -228,12 +228,18 @@ fn terminal(k: K) -> Option<Cow<'static, str>> {
 
 // The grammar gives tokens different IDs than the scanner. Translate them
 // once so the parser can index the table directly for every subsequent token.
-static TERMINALS: LazyLock<[Option<u32>; K::TABLE_SIZE]> = LazyLock::new(|| {
-    let ids: HashMap<_, _> = TOKENS.iter().copied().collect();
-    let mut terminals = [None; K::TABLE_SIZE];
+#[derive(Clone, Copy, Default)]
+struct Terminal {
+    id: Option<u32>,
+    depth_delta: isize,
+}
+
+static TERMINALS: LazyLock<[Terminal; K::TABLE_SIZE]> = LazyLock::new(|| {
+    let ids = &*TERMINAL_IDS;
+    let mut terminals = [Terminal::default(); K::TABLE_SIZE];
     for &kind in K::NAMED {
         if let Some(name) = terminal(kind) {
-            terminals[kind.table_index()] = ids.get(name.as_ref()).copied();
+            terminals[kind.table_index()].id = ids.get(name.as_ref()).copied();
         }
     }
     for &(name, id) in TOKENS {
@@ -242,8 +248,14 @@ static TERMINALS: LazyLock<[Option<u32>; K::TABLE_SIZE]> = LazyLock::new(|| {
             && chars.next().is_none()
             && let Ok(byte) = u8::try_from(c)
         {
-            terminals[K::Char(byte).table_index()] = Some(id);
+            terminals[K::Char(byte).table_index()].id = Some(id);
         }
+    }
+    for byte in b"[({" {
+        terminals[K::Char(*byte).table_index()].depth_delta = 1;
+    }
+    for byte in b"])}" {
+        terminals[K::Char(*byte).table_index()].depth_delta = -1;
     }
     terminals
 });
@@ -253,27 +265,35 @@ fn grammar_tokens(tokens: &[php_lexer::Token]) -> impl Iterator<Item = (usize, u
     tokens
         .iter()
         .enumerate()
-        .filter_map(|(i, t)| Some((i, terminals[t.kind.table_index()]?)))
+        .filter_map(|(i, t)| Some((i, terminals[t.kind.table_index()].id?)))
 }
 
+#[derive(Default)]
 struct InputDiagnostics {
-    lex_errors: Vec<php_lexer::LexError>,
+    depth: usize,
     overflow: Option<(usize, u32)>,
+    missing: Option<Cow<'static, str>>,
 }
 
-/// Validate the token stream before fetching its grammar terminals. Record
-/// the nesting limit here so diagnostics need no extra pass over the tokens.
-fn input_diagnostics(
-    src: &[u8],
-    tokens: &[php_lexer::Token],
-    mut lex_errors: Vec<php_lexer::LexError>,
-) -> Result<InputDiagnostics, String> {
-    let terminals = &*TERMINALS;
-    let mut depth = 0usize;
-    let mut overflow = None;
-    for t in tokens {
-        match t.kind {
-            K::BadCharacter => {
+impl InputDiagnostics {
+    /// Record nesting and scanner diagnostics while fetching LR lookahead.
+    fn tokens<'a>(
+        &'a mut self,
+        src: &'a [u8],
+        tokens: &'a [php_lexer::Token],
+        lex_errors: &'a mut Vec<php_lexer::LexError>,
+    ) -> impl Iterator<Item = (usize, u32)> + 'a {
+        let terminals = &*TERMINALS;
+        tokens.iter().enumerate().filter_map(move |(i, t)| {
+            let entry = terminals[t.kind.table_index()];
+            self.depth = self.depth.saturating_add_signed(entry.depth_delta);
+            if self.depth > YYMAXDEPTH && self.overflow.is_none() {
+                self.overflow = Some((t.start, t.line));
+            }
+            if let Some(id) = entry.id {
+                return Some((i, id));
+            }
+            if t.kind == K::BadCharacter {
                 // T_BAD_CHARACTER appears in no rule; PHP names the bad byte.
                 lex_errors.push(php_lexer::LexError {
                     line: t.line,
@@ -283,28 +303,12 @@ fn input_diagnostics(
                     ),
                     offset: t.start,
                 });
+            } else if self.missing.is_none() {
+                self.missing = terminal(t.kind);
             }
-            K::Char(b'[' | b'(' | b'{') => {
-                depth += 1;
-                if depth > YYMAXDEPTH && overflow.is_none() {
-                    overflow = Some((t.start, t.line));
-                }
-            }
-            K::Char(b']' | b')' | b'}') => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if terminals[t.kind.table_index()].is_none()
-            && let Some(name) = terminal(t.kind)
-        {
-            return Err(name.into_owned());
-        }
+            None
+        })
     }
-    // the first error in source order is the one PHP reports
-    lex_errors.sort_by_key(|e| e.offset);
-    Ok(InputDiagnostics {
-        lex_errors,
-        overflow,
-    })
 }
 
 /// Owned generic tree and scanner tokens.
@@ -333,19 +337,25 @@ fn parse_tree_with_offsets<'a>(
 fn parse_grammar<'a, B: grammar::BuildTree<'a>>(
     src: &[u8],
     tokens: &'a [php_lexer::Token],
-    lex_errors: Vec<php_lexer::LexError>,
+    mut lex_errors: Vec<php_lexer::LexError>,
     allow_legacy_offsets: bool,
 ) -> Result<B::Output, ParseError> {
-    let InputDiagnostics {
-        lex_errors,
-        overflow,
-    } = input_diagnostics(src, tokens, lex_errors).map_err(|name| ParseError {
-        line: 0,
-        message: format!("no grammar terminal for {name}"),
-        offset: 0,
-        scanner: false,
-    })?;
-    let mut result = grammar::MODERN.parse::<B>(tokens, grammar_tokens(tokens));
+    let mut diagnostics = InputDiagnostics::default();
+    let mut input = diagnostics.tokens(src, tokens, &mut lex_errors);
+    let mut result = grammar::MODERN.parse::<B>(tokens, &mut input);
+    // An early error may be followed by a successful legacy parse. Validate
+    // the remaining tokens once, without duplicating errors on replay.
+    input.for_each(drop);
+    if let Some(name) = diagnostics.missing {
+        return Err(ParseError {
+            line: 0,
+            message: format!("no grammar terminal for {name}"),
+            offset: 0,
+            scanner: false,
+        });
+    }
+    let overflow = diagnostics.overflow;
+    lex_errors.sort_by_key(|e| e.offset);
     let mut legacy_offsets = false;
     if allow_legacy_offsets
         && let Err(error) = &result
@@ -729,7 +739,7 @@ fn build_ast(
     tokens: &[php_lexer::Token],
 ) -> Result<php_ast::Program, ParseError> {
     let ctx = tree::Ctx::new(src, tokens, tree);
-    if tokens.iter().any(|token| token.kind == K::OpenTagWithEcho)
+    if ctx.has_open_echo
         && let Some((line, offset)) = tree::invalid_open_echo_identifier(&ctx, tree.root())
     {
         return Err(ParseError {
@@ -792,6 +802,43 @@ mod tests {
         assert!(check(b"<?php function foo($arg1 string) {}").is_err());
         assert!(check(b"<?php $x = 0o0 2;").is_err());
         assert!(check(b"<?php echo \"$arr['foo']\";").is_err());
+    }
+
+    #[test]
+    fn legacy_replay_preserves_errors_after_the_first_brace() {
+        let src = b"<?php $x{0};\n\x7f echo 1;";
+        let (tokens, errors) = php_lexer::tokenize_and_errors(src, true);
+        let error = parse_tree_with_offsets(src, &tokens, errors, true)
+            .err()
+            .unwrap();
+        assert!(error.scanner);
+        assert_eq!(error.offset, b"<?php $x{0};\n".len());
+        assert_eq!(error.line, 2);
+        assert_eq!(error.message, "syntax error, unexpected character 0x7F");
+    }
+
+    #[test]
+    fn nesting_overflow_preserves_the_first_failing_offset() {
+        let prefix = "<?php echo ";
+        let nested = "(".repeat(YYMAXDEPTH + 1);
+        let error = check(format!("{prefix}{nested}\x7f").as_bytes()).unwrap_err();
+        assert_eq!(error.message, "memory exhausted");
+        assert_eq!(error.offset, prefix.len() + YYMAXDEPTH);
+        assert!(!error.scanner);
+
+        let error = check(format!("{prefix}; {nested}\x7f").as_bytes()).unwrap_err();
+        assert_eq!(error.offset, prefix.len());
+        assert!(!error.scanner);
+    }
+
+    #[test]
+    fn adjacent_attributes_preserve_the_outer_doc_comment() {
+        let src = b"<?php /** outer */ #[A([1, 2])] #[B(/** inner */ 3)] class C {}";
+        let program = parse(src).unwrap();
+        let php_ast::StmtKind::Class(class) = &program[0].kind else {
+            panic!("expected a class declaration");
+        };
+        assert_eq!(class.doc.as_deref(), Some(b"/** outer */".as_slice()));
     }
 
     #[test]

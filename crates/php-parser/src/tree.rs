@@ -20,6 +20,7 @@ pub struct Ctx<'a> {
     tokens: &'a [php_lexer::Token],
     doc_scopes: Vec<DocScope>,
     attribute_groups: Vec<(usize, usize)>,
+    pub(super) has_open_echo: bool,
 }
 
 /// Token visibility for backup_doc_comment. An attribute group saves the
@@ -82,10 +83,14 @@ impl<'a> Ctx<'a> {
         // Build the visibility index once, rather than scan/allocate a full
         // file-sized token vector for every declaration (quadratic on classes).
         let mut groups = Vec::new();
+        let mut comments = Vec::new();
+        let mut has_open_echo = false;
         let mut depth = 0usize;
         let mut gstart = 0usize;
-        for t in tokens {
+        for (i, t) in tokens.iter().enumerate() {
             match t.kind {
+                php_lexer::TokenKind::OpenTagWithEcho => has_open_echo = true,
+                php_lexer::TokenKind::DocComment => comments.push(i),
                 php_lexer::TokenKind::Attribute if depth == 0 => {
                     depth = 1;
                     gstart = t.start;
@@ -100,10 +105,12 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
-        let doc_scopes = if groups.is_empty() {
+        let doc_scopes = if comments.is_empty() {
+            Vec::new()
+        } else if groups.is_empty() {
             vec![DocScope {
                 tokens: None,
-                comments: DocScope::comment_positions(tokens),
+                comments,
             }]
         } else {
             let mut scoped = vec![Vec::new(); groups.len() + 1];
@@ -130,6 +137,7 @@ impl<'a> Ctx<'a> {
             tokens,
             doc_scopes,
             attribute_groups: groups,
+            has_open_echo,
         }
     }
 
@@ -149,6 +157,9 @@ impl<'a> Ctx<'a> {
         // it, so a declaration after the group sees the comment before `#[`
         // while a closure inside the group sees only the group's own. A group
         // is opaque: its braces and commas do not separate a declaration.
+        if self.doc_scopes.is_empty() {
+            return None;
+        }
         let group = self.attribute_groups.partition_point(|&(s, _)| s < at);
         let scope = if group > 0 && at < self.attribute_groups[group - 1].1 {
             &self.doc_scopes[group]
@@ -156,8 +167,7 @@ impl<'a> Ctx<'a> {
             &self.doc_scopes[0]
         };
         let vis = scope.tokens.as_deref().unwrap_or(self.tokens);
-        let seen = vis.partition_point(|t| t.start < at);
-        let comment = scope.comments.partition_point(|&i| i < seen);
+        let comment = scope.comments.partition_point(|&i| vis[i].start < at);
         let pos = *scope.comments.get(comment.checked_sub(1)?)?;
         let start = &vis[pos];
         let sep = |t: &php_lexer::Token| {
@@ -200,7 +210,8 @@ impl<'a> Ctx<'a> {
             }
             // a consumer before `at` is this declaration's own keyword
             // (`const A = 1`) only if nothing separated it from `at`
-            let same = t.start >= at || !vis[pos + 1..seen].iter().any(sep);
+            let same =
+                t.start >= at || !vis[pos + 1..].iter().take_while(|t| t.start < at).any(sep);
             return same.then_some(Span {
                 start: start.start as u32,
                 end: start.end as u32,

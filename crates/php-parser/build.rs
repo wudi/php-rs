@@ -244,27 +244,31 @@ fn emit_packed_rows(
     let mut indices = Vec::new();
     let mut blocks = Vec::new();
     let mut unique = HashMap::new();
-    for state in sg.iter_stidxs() {
-        for block in 0..blocks_per_row {
+    // Reductions keep the same lookahead. Store each terminal block's
+    // state indices together and pre-scale the offsets into the word array.
+    for block in 0..blocks_per_row {
+        for state in sg.iter_stidxs() {
             let values = std::array::from_fn::<_, BLOCK_WIDTH, _>(|i| {
                 let col = block * BLOCK_WIDTH + i;
                 if col < columns { cell(state, col) } else { 0 }
             });
-            let id = *unique.entry(values).or_insert_with(|| {
-                let id = u16::try_from(blocks.len() / BLOCK_WIDTH).unwrap();
+            let offset = *unique.entry(values).or_insert_with(|| {
+                let offset =
+                    u16::try_from(blocks.len()).expect("action block offset exceeds 16 bits");
                 blocks.extend(values);
-                id
+                offset
             });
-            indices.push(id);
+            indices.push(offset);
         }
     }
+    let states = usize::from(sg.all_states_len());
     for (suffix, words) in [("indices", indices), ("blocks", blocks)] {
         write_words(out_dir, &format!("{name}_{suffix}"), words);
     }
     writeln!(
         output,
         "PackedRows {{
-            blocks_per_row: {blocks_per_row},
+            states: {states},
             indices: include_bytes!(\"{name}_indices.bin\"),
             blocks: include_bytes!(\"{name}_blocks.bin\"),
         }},",

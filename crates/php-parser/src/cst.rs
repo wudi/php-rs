@@ -130,7 +130,33 @@ impl<'a> BuildTree<'a> for Builder {
         self.stack.push(Node::Term { token });
     }
 
+    #[inline]
     fn reduce(&mut self, ridx: u8, count: u8) {
+        // Fixed arities let the optimizer inline the child copy and unroll
+        // the boundary search for the common short productions.
+        match count {
+            0 => self.reduce_nodes(ridx, 0),
+            1 => self.reduce_nodes(ridx, 1),
+            2 => self.reduce_nodes(ridx, 2),
+            3 => self.reduce_nodes(ridx, 3),
+            _ => self.reduce_nodes(ridx, count),
+        }
+    }
+
+    fn finish(mut self, tokens: &'a [Token]) -> Cst<'a> {
+        debug_assert_eq!(self.stack.len(), 1);
+        Cst {
+            tokens,
+            root: self.stack.pop().expect("accepted parse tree"),
+            nodes: self.nodes,
+            wide: self.wide,
+        }
+    }
+}
+
+impl Builder {
+    #[inline(always)]
+    fn reduce_nodes(&mut self, ridx: u8, count: u8) {
         let pop = self.stack.len() - usize::from(count);
         let start = self.nodes.len();
         let children = &self.stack[pop..];
@@ -157,16 +183,6 @@ impl<'a> BuildTree<'a> for Builder {
             count,
             positions,
         });
-    }
-
-    fn finish(mut self, tokens: &'a [Token]) -> Cst<'a> {
-        debug_assert_eq!(self.stack.len(), 1);
-        Cst {
-            tokens,
-            root: self.stack.pop().expect("accepted parse tree"),
-            nodes: self.nodes,
-            wide: self.wide,
-        }
     }
 }
 
