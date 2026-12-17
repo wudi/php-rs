@@ -8,8 +8,8 @@ pub(super) struct Grammar {
     start: usize,
     eof: u32,
     actions: PackedRows,
-    gotos: PackedRows,
-    productions: &'static [(u8, u8)],
+    offsets: &'static [u8],
+    gotos: &'static [u8],
 }
 
 struct PackedRows {
@@ -61,12 +61,15 @@ impl Grammar {
         mut input: impl Iterator<Item = (usize, u32)>,
     ) -> Result<B::Output, DefaultLexeme<u32>> {
         let mut tree = B::default();
-        let mut states = vec![self.start];
+        // Only the top state needs an action row. Save just the goto
+        // offset for each preceding state, ready for the next reduction.
+        let mut offsets = Vec::with_capacity(32);
+        let mut state = self.start;
         let eof = (tokens.len(), self.eof);
         let (mut index, mut terminal) = input.next().unwrap_or(eof);
         let mut last_shifted = tokens.len();
         loop {
-            let action = self.actions.get(*states.last().unwrap(), terminal as usize);
+            let action = self.actions.get(state, terminal as usize);
             match action {
                 0 => {
                     let error = match tokens.get(index) {
@@ -80,18 +83,25 @@ impl Grammar {
                 }
                 ACCEPT => return Ok(tree.finish(tokens)),
                 action if action & REDUCE != 0 => {
-                    let (count, rule) = self.productions[usize::from(action & !REDUCE)];
-                    states.truncate(states.len() - usize::from(count));
-                    let next = self.gotos.get(*states.last().unwrap(), usize::from(rule));
+                    let count = ((action & !REDUCE) >> 8) as u8;
+                    let rule = action as u8;
+                    if count == 0 {
+                        offsets.push(word(self.offsets, state));
+                    } else {
+                        offsets.truncate(offsets.len() + 1 - usize::from(count));
+                    }
+                    let base = usize::from(*offsets.last().unwrap());
+                    let next = word(self.gotos, base + usize::from(rule));
                     // The table encodes destinations one-based, reserving zero
                     // for a missing entry. Each valid reduction has a goto.
                     debug_assert_ne!(next, 0);
-                    states.push(usize::from(next - 1));
+                    state = usize::from(next - 1);
                     tree.reduce(rule, count);
                 }
                 shift => {
                     debug_assert_ne!(terminal, self.eof);
-                    states.push(usize::from(shift - 1));
+                    offsets.push(word(self.offsets, state));
+                    state = usize::from(shift - 1);
                     last_shifted = index;
                     tree.shift(index);
                     (index, terminal) = input.next().unwrap_or(eof);

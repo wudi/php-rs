@@ -226,6 +226,11 @@ fn emit_err_table(
     std::fs::write(out_dir.join("err_table.rs"), s).unwrap();
 }
 
+fn write_words(out_dir: &Path, name: &str, words: Vec<u16>) {
+    let bytes: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(out_dir.join(format!("{name}.bin")), bytes).unwrap();
+}
+
 /// Intern fixed-width blocks while retaining the exact action at each cell.
 fn emit_packed_rows(
     output: &mut String,
@@ -254,8 +259,7 @@ fn emit_packed_rows(
         }
     }
     for (suffix, words) in [("indices", indices), ("blocks", blocks)] {
-        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_le_bytes).collect();
-        std::fs::write(out_dir.join(format!("{name}_{suffix}.bin")), bytes).unwrap();
+        write_words(out_dir, &format!("{name}_{suffix}"), words);
     }
     writeln!(
         output,
@@ -264,6 +268,71 @@ fn emit_packed_rows(
             indices: include_bytes!(\"{name}_indices.bin\"),
             blocks: include_bytes!(\"{name}_blocks.bin\"),
         }},",
+    )
+    .unwrap();
+}
+
+/// Only defined gotos can be reached after a reduction. Overlay sparse rows
+/// at offsets where all their defined destinations agree, largest rows first.
+fn emit_gotos(
+    output: &mut String,
+    name: &str,
+    grm: &YaccGrammar<u32>,
+    sg: &StateGraph<u32>,
+    st: &StateTable<u32>,
+    out_dir: &Path,
+) {
+    let mut rows: Vec<_> = sg
+        .iter_stidxs()
+        .map(|state| {
+            let entries: Vec<_> = grm
+                .iter_rules()
+                .filter_map(|rule| {
+                    let next = st.goto(state, rule)?;
+                    Some((
+                        usize::from(rule),
+                        u16::try_from(usize::from(next)).unwrap() + 1,
+                    ))
+                })
+                .collect();
+            (usize::from(state), entries)
+        })
+        .collect();
+    rows.sort_by_key(|(_, row)| std::cmp::Reverse(row.len()));
+    let mut offsets = vec![0u16; rows.len()];
+    let mut slots = Vec::new();
+    for (state, row) in &rows {
+        let Some(&(last, _)) = row.last() else {
+            continue;
+        };
+        let mut base = 0;
+        while row
+            .iter()
+            .any(|&(rule, next)| slots.get(base + rule).is_some_and(|&v| v != 0 && v != next))
+        {
+            base += 1;
+        }
+        offsets[*state] = u16::try_from(base).expect("goto row offset exceeds 16 bits");
+        slots.resize(slots.len().max(base + last + 1), 0);
+        for &(rule, next) in row {
+            slots[base + rule] = next;
+        }
+    }
+    // Check every defined transition after all overlapping writes.
+    for (state, row) in rows {
+        let base = usize::from(offsets[state]);
+        for (rule, next) in row {
+            assert_eq!(slots[base + rule], next);
+        }
+    }
+    for (suffix, words) in [("offsets", offsets), ("gotos", slots)] {
+        write_words(out_dir, &format!("{name}_{suffix}"), words);
+    }
+    writeln!(
+        output,
+        r#"
+        offsets: include_bytes!("{name}_offsets.bin"),
+        gotos: include_bytes!("{name}_gotos.bin"),"#
     )
     .unwrap();
 }
@@ -277,7 +346,19 @@ fn emit_runtime_table(
     out_dir: &Path,
 ) {
     assert!(usize::from(sg.all_states_len()) < usize::from(RUNTIME_REDUCE));
-    assert!(usize::from(grm.prods_len()) < usize::from(RUNTIME_REDUCE));
+    // A reduction needs only its arity and left-hand rule. Keep them in
+    // the action word so the driver need not look up the production.
+    let reductions: Vec<_> = grm
+        .iter_pidxs()
+        .map(|prod| {
+            let len = u16::try_from(usize::from(grm.prod_len(prod))).unwrap();
+            let rule = u8::try_from(usize::from(grm.prod_to_rule(prod))).unwrap();
+            assert!(len < 128);
+            let action = RUNTIME_REDUCE | (len << 8) | u16::from(rule);
+            assert_ne!(action, RUNTIME_ACCEPT);
+            action
+        })
+        .collect();
     writeln!(
         output,
         "pub(super) static {name}: Grammar = Grammar {{
@@ -297,29 +378,12 @@ fn emit_runtime_table(
         |state, token| match st.action(state, cfgrammar::TIdx(token as u32)) {
             Action::Error => 0,
             Action::Accept => RUNTIME_ACCEPT,
-            Action::Reduce(prod) => RUNTIME_REDUCE | u16::try_from(usize::from(prod)).unwrap(),
+            Action::Reduce(prod) => reductions[usize::from(prod)],
             Action::Shift(next) => u16::try_from(usize::from(next)).unwrap() + 1,
         },
     );
-    output.push_str("gotos:");
-    emit_packed_rows(
-        output,
-        &format!("{name}_gotos"),
-        usize::from(grm.rules_len()),
-        sg,
-        out_dir,
-        |state, rule| {
-            st.goto(state, cfgrammar::RIdx(rule as u32))
-                .map_or(0, |next| u16::try_from(usize::from(next)).unwrap() + 1)
-        },
-    );
-    output.push_str("productions: &[\n");
-    for prod in grm.iter_pidxs() {
-        let len = u8::try_from(usize::from(grm.prod_len(prod))).unwrap();
-        let rule = u8::try_from(usize::from(grm.prod_to_rule(prod))).unwrap();
-        writeln!(output, "({len}, {rule}),").unwrap();
-    }
-    output.push_str("],\n};\n");
+    emit_gotos(output, name, grm, sg, st, out_dir);
+    output.push_str("};\n");
 }
 
 fn grammar(source: &str, name: &str) -> YaccGrammar<u32> {

@@ -17,8 +17,6 @@ type PNode = Node;
 pub struct Ctx<'a> {
     pub src: &'a [u8],
     tree: &'a Cst<'a>,
-    /// Byte offsets where each line starts (line 1 = offset 0).
-    line_starts: Vec<usize>,
     tokens: &'a [php_lexer::Token],
     doc_scopes: Vec<DocScope>,
     attribute_groups: Vec<(usize, usize)>,
@@ -81,12 +79,6 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn new(src: &'a [u8], tokens: &'a [php_lexer::Token], tree: &'a Cst<'a>) -> Ctx<'a> {
-        let mut line_starts = vec![0usize];
-        for (i, b) in src.iter().enumerate() {
-            if *b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
         // Build the visibility index once, rather than scan/allocate a full
         // file-sized token vector for every declaration (quadratic on classes).
         let mut groups = Vec::new();
@@ -135,7 +127,6 @@ impl<'a> Ctx<'a> {
         Ctx {
             src,
             tree,
-            line_starts,
             tokens,
             doc_scopes,
             attribute_groups: groups,
@@ -243,25 +234,17 @@ impl<'a> Ctx<'a> {
 
     /// Line of the first terminal in the subtree.
     fn line_of(&self, n: &PNode) -> u32 {
-        self.tree.first(n).map_or(0, |l| self.line_of_byte(l.start))
+        self.tree.first(n).map_or(0, |t| t.line)
     }
 
     /// Line of the last terminal in the subtree (the closing `}`).
     fn end_line_of(&self, n: &PNode) -> u32 {
-        self.tree.last(n).map_or(0, |l| self.line_of_byte(l.start))
+        self.tree.last(n).map_or(0, |t| t.line)
     }
 
     /// Byte offset of the first terminal in the subtree.
     fn line_byte(&self, n: &PNode) -> usize {
         self.tree.first(n).map_or(0, |l| l.start)
-    }
-
-    /// 1-based line containing byte offset `at`.
-    fn line_of_byte(&self, at: usize) -> u32 {
-        match self.line_starts.binary_search(&at) {
-            Ok(i) => i as u32 + 1,
-            Err(i) => i as u32,
-        }
     }
 
     /// Source text of a terminal node.
