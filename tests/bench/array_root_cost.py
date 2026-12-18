@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure VM2b array-root metadata and pure write costs."""
+"""Measure array memory use and write costs before and after root scans."""
 
 import argparse
 import hashlib

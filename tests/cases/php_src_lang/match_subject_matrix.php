@@ -1,5 +1,5 @@
 <?php
-// Focused subject-lifetime and dispatch matrix from compiler-performance-investigation.md.
+// Check subject lifetime, dispatch and cleanup order in match and switch.
 // Keep the labels stable: this is intended for byte-for-byte PHP comparisons.
 $warnings = 0;
 set_error_handler(function () use (&$warnings) { ++$warnings; return true; });

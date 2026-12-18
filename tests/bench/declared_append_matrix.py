@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the VM3b controls with the same flags and rotation as frameworks.py."""
+"""Compare array appends and grouping with the flags and rotation from frameworks.py."""
 import argparse
 import json
 import os

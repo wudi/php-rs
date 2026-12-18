@@ -1,7 +1,6 @@
 <?php
-// Isolate the VM generator shortcut invalidation described in
-// docs/generator-performance-investigation.md.  The read and swap paths are
-// separate functions so the timed loops contain no mode branch.
+// Compare reading and advancing an unrelated generator between delegated yields.
+// Separate functions keep the mode check outside the timed loops.
 function swapped_leaf(array $items): Generator
 {
     yield from $items;

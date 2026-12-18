@@ -1,6 +1,5 @@
 <?php
-// VM investigation, "Group insertion and array appends". All result checks
-// run after the timed loop. Each round constructs a fresh destination.
+// Each round constructs a fresh destination. Check results after timing.
 use Illuminate\Support\Collection;
 
 final class AppendDestination

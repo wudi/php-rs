@@ -1,5 +1,5 @@
 <?php
-// Generator placement control from docs/generator-performance-investigation.md.
+// Vary which of eight yields evaluates an arithmetic expression.
 function placement_leaf_before(int $count): Generator
 {
     for ($base = 0; $base < $count; $base += 8) {

@@ -1,6 +1,5 @@
 <?php
-// Supplemental framework inputs from the VM investigation. Keep the nine
-// standard programs and their iteration counts independent of these controls.
+// Measure array iteration in isolation from the standard framework workloads.
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 

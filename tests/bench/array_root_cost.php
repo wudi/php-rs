@@ -1,5 +1,5 @@
 <?php
-/** VM2b probe: array root metadata and the cost of writes after root scans. */
+/** Measure array memory use and the cost of writes after root scans. */
 
 [$script, $suite, $case, $size, $rounds] = array_pad($argv, 5, null);
 $size = (int) $size;
