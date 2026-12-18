@@ -139,7 +139,7 @@ CORPUS = (
     'functions/adjacent_call_sends.php', 'functions/constant_return_calls.php',
     'functions/nested_match_sends.php', 'functions/recycled_call_slots.php',
     'functions/fused_frame_transfer.php', 'functions/frame_local_reuse.php',
-    'functions/positional_sources.php',
+    'functions/positional_sources.php', 'functions/return_slot_bounds.php',
     'functions/return_assignment.php', 'functions/return_argument.php',
     'functions/typed_call_values.php', 'functions/implicit_receiver.php',
     'functions/verified_return_sources.php',

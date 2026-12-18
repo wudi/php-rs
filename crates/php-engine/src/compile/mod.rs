@@ -958,6 +958,7 @@ impl<'e> Compiler<'e> {
         };
         if f.kind != FnKind::Main {
             slots::reuse_temporaries(&mut oa);
+            slots::mark_return_tails(&mut oa);
         }
         // Only a suspended generator uses this index during forced close.
         if oa.is_generator {

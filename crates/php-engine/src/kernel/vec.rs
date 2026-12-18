@@ -455,7 +455,11 @@ impl KernelVec<crate::zval::Zval> {
     #[inline(always)]
     pub(crate) fn clamp_stack_len(&mut self, used: usize) {
         if self.bin == STACK_BIN && used < self.len {
-            self.shorten(used);
+            debug_assert!(self.as_slice()[used..].iter().all(Zval::is_undef));
+            // No values were moved out of this suffix. Preserve the existing
+            // tail flag so Drop need not write Undef back to untouched slots.
+            // A previous move beyond len still requires the ordinary reset.
+            self.len = used;
         }
     }
 
@@ -907,6 +911,27 @@ mod tests {
         assert_eq!(Rc::strong_count(&owner), 25);
         drop(values);
         assert_eq!(Rc::strong_count(&owner), 1);
+    }
+
+    #[test]
+    fn return_bound_preserves_only_an_already_initialized_tail() {
+        let _request = crate::RequestGuard::begin();
+        for moved in [false, true] {
+            let mut slots = KernelVec::frame_slots_on_stack(64);
+            let base = slots.as_ptr();
+            slots[0] = Zval::str("local");
+            if moved {
+                slots[63] = Zval::Long(17);
+                assert!(matches!(slots.pop(), Some(Zval::Long(17))));
+            }
+            slots.clamp_stack_len(1);
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots.flags & FLAG_UNDEF_TAIL != 0, !moved);
+            drop(slots);
+            let reused = KernelVec::frame_slots_on_stack(64);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+        }
     }
 
     #[test]

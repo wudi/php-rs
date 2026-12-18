@@ -5,6 +5,8 @@ release samples with dynamic opcode counts and separates short requests
 from warm loops. It prioritizes method calls, frame cleanup and read paths.
 The [method cost study](vm-method-costs.md) measures the effect of disabling
 individual shortcuts, traces successful calls and checks early returns.
+The [return slot study](vm-return-slots.md) measures how much frame cleanup
+the compiler can eliminate and checks when an empty tail is rewritten.
 
 See the [VM investigation at e93fdc42](vm-performance-investigation.md)
 for the 5× time budgets, WordPress and Laravel profiles, and reproducible
