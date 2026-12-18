@@ -50,7 +50,6 @@ try {
                      "gc/foreach_reference_cache_unwind.php",
                      "gc/foreach_scalar_overwrite.php",
                      "oop/declared_append_transitions.php", "functions/return_assignment.php",
-                     "functions/return_slot_bounds.php",
                      'php_src_lang/match_subject_lifetime.php', 'php_src_lang/dense_case_dispatch.php',
                      'functions/protected_temporaries.php', 'functions/namespace_query_guards.php',
                      'functions/resolved_prefix_guards.php', 'generators/lazy_caller_chain.php',

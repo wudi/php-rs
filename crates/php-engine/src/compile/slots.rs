@@ -360,54 +360,6 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     oa.num_slots = next;
 }
 
-/// Store a count of untouched slots in RETURN.jmp after physical numbering.
-/// Zero keeps the full frame. Only the inline return path uses this hint.
-/// All CVs are potentially initialized, even without an explicit operand.
-/// Include temporary inputs too, since some instructions mutate their inputs.
-pub(super) fn mark_return_tails(oa: &mut OpArray) {
-    let cvs = oa.vars.len() as u32;
-    // Small frames are already cheap to clear. Suspension and exception
-    // handlers can enter code without following the ordinary jump edges.
-    if oa.num_slots < 32 || oa.num_slots - cvs < 8 || oa.is_generator || !oa.try_catch.is_empty() {
-        return;
-    }
-    let high = |op: &Op, mut limit: u32| {
-        for operand in [op.op1, op.op2, op.result] {
-            if let Operand::Tmp(slot) = operand {
-                limit = limit.max(slot + 1);
-            }
-        }
-        limit
-    };
-
-    // A later instruction could already have run if a backward edge crosses
-    // this return. Merge overlapping intervals, including chains of gotos.
-    // Outside such an interval only the lexical prefix can have executed.
-    let mut earliest = oa.ops.len();
-    let mut later = cvs;
-    for (ip, op) in oa.ops.make_mut().iter_mut().enumerate().rev() {
-        if ip < earliest {
-            later = cvs;
-        }
-        if jump_target(op) && (op.jmp as usize) < ip {
-            earliest = earliest.min(op.jmp as usize);
-        }
-        if op.code == Opcode::Return {
-            op.jmp = later;
-        }
-        if ip >= earliest {
-            later = high(op, later);
-        }
-    }
-    let mut prefix = cvs;
-    for op in &mut oa.ops {
-        prefix = high(op, prefix);
-        if op.code == Opcode::Return {
-            op.jmp = oa.num_slots - prefix.max(op.jmp);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,47 +388,6 @@ mod tests {
         )
         .expect("generated PHP compiles");
         file
-    }
-
-    #[test]
-    fn return_tails_follow_physical_slots_and_backward_edges() {
-        let work = "$n += $a[0];".repeat(48);
-        let file = compile_generated(format!(
-            "<?php
-            function early($a, $stop) {{
-                if ($stop) return 1;
-                $n = 0; {work} return $n;
-            }}
-            function chained($a, $stop) {{
-                done: if ($stop) return 1;
-                goto start;
-                middle: goto done;
-                start: $n = 0; {work} $stop = true; goto middle;
-            }}
-            function protected_body($a, $stop) {{
-                try {{ if ($stop) return 1; $n = 0; {work} return $n; }}
-                finally {{ echo 'done'; }}
-            }}
-            function suspended($a, $stop) {{
-                if ($stop) return 1;
-                $n = 0; {work} yield $n;
-            }}"
-        ));
-        let body = |i: usize| file.functions[i].op_array().unwrap();
-        let first = |oa: &OpArray| {
-            oa.ops
-                .iter()
-                .find(|op| matches!(op.code, Opcode::Return | Opcode::GeneratorReturn))
-                .unwrap()
-                .jmp
-        };
-        let early = body(0);
-        assert!(early.num_slots >= 48);
-        assert_eq!(first(early), early.num_slots - early.vars.len() as u32);
-        for i in 1..=3 {
-            assert!(body(i).num_slots >= 48);
-            assert_eq!(first(body(i)), 0);
-        }
     }
 
     /// Only for the forward-only match and switch bodies below. Count live
