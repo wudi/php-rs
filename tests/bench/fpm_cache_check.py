@@ -46,7 +46,8 @@ try {
 
         for case in ("basics/include_replaced_file.php", "oop/trait_autoload_order.php",
                      "spl/array_iterator_cursor_initialization.php", "spl/array_iterator_cursor_unwind.php",
-                     "oop/typed_property_append_matrix.php", "gc/foreach_reference_cache_unwind.php",
+                     "oop/typed_property_append_matrix.php", "oop/empty_property_return.php",
+                     "gc/foreach_reference_cache_unwind.php",
                      "gc/foreach_scalar_overwrite.php",
                      "oop/declared_append_transitions.php", "functions/return_assignment.php",
                      'php_src_lang/match_subject_lifetime.php', 'php_src_lang/dense_case_dispatch.php',

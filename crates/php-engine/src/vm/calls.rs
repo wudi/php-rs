@@ -1160,6 +1160,8 @@ impl Vm<'_> {
         } else {
             used
         };
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::retire(frame, used);
         if frame.cold.is_none() && frame.slots.is_on_stack() {
             frame.slots.clamp_stack_len(used);
             self.frames.truncate(fi);

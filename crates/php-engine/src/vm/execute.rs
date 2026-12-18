@@ -8,6 +8,8 @@ use std::rc::Rc;
 use super::{E, PathBase, Seg, Vm, fflags};
 use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, fetch_class, path_base};
+#[cfg(feature = "vm-profile")]
+use crate::vm_profile::{DispatchStage, dispatch};
 use crate::zval::{ZStr, Zval};
 
 /// Class constant cache indices normally address the declaration table.
@@ -1687,6 +1689,8 @@ impl Vm<'_> {
                             }
                             remaining -= 1;
                         }
+                        #[cfg(feature = "vm-profile")]
+                        dispatch(op.code, DispatchStage::Inner);
                         match op.code {
                             Opcode::IsSmaller | Opcode::IsSmallerOrEqual
                                 if op.ext == crate::opcode::FUSE_NEXT_BRANCH
@@ -3257,6 +3261,8 @@ impl Vm<'_> {
                     return;
                 }
                 let op = &ops[ip];
+                #[cfg(feature = "vm-profile")]
+                dispatch(op.code, DispatchStage::Outer);
                 let mut cursor = DispatchCursor {
                     ops,
                     op,
@@ -3514,6 +3520,8 @@ impl Vm<'_> {
                             {
                                 let mut c = super::Call::new(func.clone());
                                 c.called_scope = Some(ce.clone());
+                                #[cfg(feature = "vm-profile")]
+                                crate::vm_profile::count(|c| &c.method_pending);
                                 c.implicit_this = op.op1.is_unused();
                                 // Leave the receiver untouched until lookup succeeds.
                                 c.this = Some(if let Operand::Tmp(i) = op.op1 {
@@ -3533,7 +3541,17 @@ impl Vm<'_> {
                     }
                     Opcode::InitMethodCall if op.jmp != 0 && op.ext != 0 => {
                         self.frames[fi].ip = ip as u32 + 1;
+                        #[cfg(feature = "vm-profile")]
+                        crate::vm_profile::count(|c| &c.method_adjacent);
                         direct_call = self.try_direct_fused_method_call(fi, &mut cursor);
+                        #[cfg(feature = "vm-profile")]
+                        if direct_call {
+                            if let Some(callee) = self.frames.get(depth) {
+                                crate::vm_profile::method_frame(op.op1, callee);
+                            } else {
+                                crate::vm_profile::count(|c| &c.method_frameless);
+                            }
+                        }
                     }
                     Opcode::InitDynamicCall if op.jmp != 0 => {
                         self.frames[fi].ip = ip as u32 + 1;
@@ -3633,6 +3651,8 @@ impl Vm<'_> {
                     // DO_FCALL, without replaying INIT or any of the sends.
                 } else {
                     self.frames[fi].ip = ip as u32 + 1;
+                    #[cfg(feature = "vm-profile")]
+                    dispatch(op.code, DispatchStage::General);
                     if op.code == Opcode::DoFcall {
                         self.op_do_fcall(fi, op);
                     } else {

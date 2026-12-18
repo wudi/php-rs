@@ -1,5 +1,11 @@
 # Interpreter performance roadmap
 
+The [VM dispatch review at 47551746](vm-dispatch-review.md) compares
+release samples with dynamic opcode counts and separates short requests
+from warm loops. It prioritizes method calls, frame cleanup and read paths.
+The [method cost study](vm-method-costs.md) measures the effect of disabling
+individual shortcuts, traces successful calls and checks early returns.
+
 See the [VM investigation at e93fdc42](vm-performance-investigation.md)
 for the 5× time budgets, WordPress and Laravel profiles, and reproducible
 cursor and property-write discrepancies.

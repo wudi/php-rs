@@ -640,6 +640,7 @@ impl Vm<'_> {
         {
             return false;
         }
+        let mut nonempty_ip = 0;
         let result = 'leaf: {
             if let Some(const_val) = callee_oa.constant_return() {
                 if nargs != 0
@@ -716,20 +717,31 @@ impl Vm<'_> {
                 crate::opcode::LeafPlan::EmptyPropertyReturn {
                     cache_slot,
                     literal,
+                    nonempty_entry,
                 } if nargs == 0
-                    && func.params.is_empty()
-                    && func.ret_type.is_none()
-                    && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
                     && !matches!(op.op1, Operand::Tmp(_))
-                    && recv_ref.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0
-                    && self.can_omit_prefix_frame() =>
+                    && recv_ref.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0 =>
                 {
                     if let Some(slot) = callee_oa.property_cache.get(cache_slot, ce.id, func.scope)
-                        && matches!(&recv_ref.props.borrow()[slot], Zval::Arr(a) if a.is_empty())
+                        && let Zval::Arr(array) = &recv_ref.props.borrow()[slot]
+                        && func.params.is_empty()
+                        && !func.is_static()
+                        && func.flags & acc::CTOR == 0
+                        && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+                        && func.ret_type.as_ref().is_none_or(|ty| {
+                            ty.is_void()
+                                && matches!(callee_oa.literals[literal as usize], Zval::Null)
+                        })
+                        && self.check_leaf_frame(fi, func, call.result).is_some()
                     {
-                        #[cfg(feature = "vm-profile")]
-                        crate::vm_profile::count(|c| &c.empty_property_returns);
-                        break 'leaf Some(callee_oa.literals[literal as usize].clone());
+                        if array.is_empty() {
+                            #[cfg(feature = "vm-profile")]
+                            crate::vm_profile::count(|c| &c.empty_property_returns);
+                            break 'leaf Some(callee_oa.literals[literal as usize].clone());
+                        }
+                        // The count and comparison have no live result past
+                        // the branch. Preserve the real frame for the tail.
+                        nonempty_ip = u32::from(nonempty_entry);
                     }
                 }
                 crate::opcode::LeafPlan::GetThisProp {
@@ -905,6 +917,11 @@ impl Vm<'_> {
                 closure: None,
             },
         );
+        if nonempty_ip != 0 {
+            self.frames[fi + 1].ip = nonempty_ip;
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.nonempty_property_resumes);
+        }
         true
     }
 

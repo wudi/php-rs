@@ -1251,10 +1251,13 @@ pub(crate) enum LeafPlan {
     ArrayKeyLookup {
         missing: Option<u32>,
     },
-    /// `if (!$this->items) return CONST;` for a cached empty array.
+    /// A false property or a strict zero count returns a literal on an empty array.
     EmptyPropertyReturn {
         cache_slot: u32,
         literal: u32,
+        /// A borrowed Count can also resume on the nonempty edge. A plain
+        /// boolean read keeps its normal value lifetime and starts at zero.
+        nonempty_entry: u8,
     },
     /// `return $this->prop;` (with optional `VerifyReturnType`).
     GetThisProp {
@@ -1299,6 +1302,65 @@ impl LeafPlan {
             (Self::ReturnArgument | Self::ArrayPredicate, 1) | (Self::ArrayKeyPredicate, 2)
         )
     }
+}
+
+/// Both guards succeed on an empty array. Only the dedicated Count opcode
+/// proves that the compiler resolved the builtin, including its cache dependency.
+fn empty_property_return(payload: &OpArray) -> Option<LeafPlan> {
+    let [read, test, rest @ ..] = &payload.ops[..] else {
+        return None;
+    };
+    if read.code != Opcode::FetchObjR
+        || !read.op1.is_unused()
+        || read.ext == 0
+        || !matches!(read.result, Operand::Tmp(_))
+        || test.op1 != read.result
+        || !matches!(test.result, Operand::Tmp(_))
+    {
+        return None;
+    }
+    let (condition, tail, exit) = match (test.code, rest) {
+        (Opcode::BoolNot, _) => (test.result, rest, 4),
+        (Opcode::Count, [cmp, tail @ ..]) if cmp.code == Opcode::IsIdentical => {
+            let zero = if cmp.op1 == test.result {
+                cmp.op2
+            } else if cmp.op2 == test.result {
+                cmp.op1
+            } else {
+                return None;
+            };
+            let Operand::Const(i) = zero else {
+                return None;
+            };
+            if !matches!(payload.literals[i as usize], Zval::Long(0))
+                || !matches!(cmp.result, Operand::Tmp(_))
+            {
+                return None;
+            }
+            (cmp.result, tail, 5)
+        }
+        _ => return None,
+    };
+    let [branch, ret, ..] = tail else {
+        return None;
+    };
+    if branch.code == Opcode::JmpZ
+        && branch.op1 == condition
+        && branch.jmp == u32::from(exit)
+        && ret.code == Opcode::Return
+        && let Operand::Const(literal) = ret.op1
+        && matches!(
+            payload.literals[literal as usize],
+            Zval::Null | Zval::Bool(_) | Zval::Long(_)
+        )
+    {
+        return Some(LeafPlan::EmptyPropertyReturn {
+            cache_slot: read.ext,
+            literal,
+            nonempty_entry: if test.code == Opcode::Count { exit } else { 0 },
+        });
+    }
+    None
 }
 
 fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
@@ -1409,28 +1471,8 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         });
         return LeafPlan::ArrayKeyLookup { missing };
     }
-    if let [read, negate, branch, ret, ..] = &ops[..]
-        && read.code == Opcode::FetchObjR
-        && read.op1 == Operand::Unused
-        && read.ext != 0
-        && matches!(read.result, Operand::Tmp(_))
-        && negate.code == Opcode::BoolNot
-        && negate.op1 == read.result
-        && matches!(negate.result, Operand::Tmp(_))
-        && branch.code == Opcode::JmpZ
-        && branch.op1 == negate.result
-        && branch.jmp == 4
-        && ret.code == Opcode::Return
-        && let Operand::Const(literal) = ret.op1
-        && matches!(
-            payload.literals[literal as usize],
-            Zval::Null | Zval::Bool(_) | Zval::Long(_)
-        )
-    {
-        return LeafPlan::EmptyPropertyReturn {
-            cache_slot: read.ext,
-            literal,
-        };
+    if let Some(plan) = empty_property_return(payload) {
+        return plan;
     }
     // Pattern 1: `return $this->prop;`
     if let Some(Op {
