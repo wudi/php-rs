@@ -1174,6 +1174,22 @@ fn try_numeric(slots: &mut [Zval], literals: &[Zval], ops: &[Op], ip: usize) -> 
         if !assign && !slot_is_safe_overwrite(&slots[dst as usize]) {
             return None;
         }
+        if !assign
+            && let Some(next) = ops.get(ip + 1)
+            && next.code == Opcode::Assign
+            && next.op1 == op.op1
+            && next.op2 == op.result
+            && next.result.is_unused()
+            && let Operand::Cv(target) = op.op1
+            && target != dst
+        {
+            // `CV = CV + scalar` has no observable state between ADD and
+            // ASSIGN. Keep the temporary undefined and commit directly to
+            // the original CV, matching the existing compound-assignment
+            // fast path while preserving all overflow/reference fallbacks.
+            write_slot_fast(&mut slots[target as usize], Zval::Long(n));
+            return Some(ip + 2);
+        }
         for operand in [op.op1, op.op2] {
             if let Operand::Tmp(i) = operand
                 && i != dst
