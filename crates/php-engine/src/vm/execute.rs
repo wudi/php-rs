@@ -215,6 +215,66 @@ fn fused_bitand_dimension(
     Some((key_slot, result, value))
 }
 
+#[inline(always)]
+fn fused_bitand_dimension_add(
+    slots: &[Zval],
+    literals: &[Zval],
+    ops: &[Op],
+    ip: usize,
+) -> Option<(u32, u32, u32, u32, i64)> {
+    let op = ops.get(ip)?;
+    let fetch = ops.get(ip + 1)?;
+    let add = ops.get(ip + 2)?;
+    let Operand::Tmp(key_slot) = op.result else {
+        return None;
+    };
+    let Operand::Tmp(result) = fetch.result else {
+        return None;
+    };
+    let Operand::Cv(acc) = add.op1 else {
+        return None;
+    };
+    let Operand::Tmp(add_temp) = add.result else {
+        return None;
+    };
+    if key_slot == result
+        || key_slot == add_temp
+        || key_slot == acc
+        || result == add_temp
+        || result == acc
+        || add_temp == acc
+    {
+        return None;
+    }
+    if !slot_is_safe_overwrite(slots.get(key_slot as usize)?)
+        || !slot_is_safe_overwrite(slots.get(result as usize)?)
+        || !slot_is_safe_overwrite(slots.get(add_temp as usize)?)
+    {
+        return None;
+    }
+    let left = local_or_literal_int(slots, literals, op.op1)?;
+    let right = local_or_literal_int(slots, literals, op.op2)?;
+    let array = match fetch.op1 {
+        Operand::Cv(i) => match slots.get(i as usize)? {
+            Zval::Arr(array) => array,
+            _ => return None,
+        },
+        Operand::Const(i) => match literals.get(i as usize)? {
+            Zval::Arr(array) => array,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Zval::Long(value) = array.query_int(left & right, Zval::deref)? else {
+        return None;
+    };
+    let Zval::Long(current) = slots.get(acc as usize)? else {
+        return None;
+    };
+    let sum = current.checked_add(value)?;
+    Some((key_slot, result, add_temp, acc, sum))
+}
+
 /// A case compares against a retained subject. Only the condition and the
 /// branch's temporary are consumed. Keep the original two instructions
 /// available for warnings, references and user-defined comparisons.
@@ -1836,6 +1896,17 @@ impl Vm<'_> {
                                     ) =>
                             {
                                 integer_branch!(ip, op.code, x, y);
+                                continue;
+                            }
+                            Opcode::FusedBitAndFetchDimAdd
+                                if let Some((key_slot, result, add_temp, acc, sum)) =
+                                    fused_bitand_dimension_add(slots, literals, ops, ip) =>
+                            {
+                                write_slot_fast(&mut slots[key_slot as usize], Zval::Undef);
+                                write_slot_fast(&mut slots[result as usize], Zval::Undef);
+                                write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
+                                write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
+                                ip += 4;
                                 continue;
                             }
                             Opcode::FusedBitAndFetchDim
@@ -4477,6 +4548,16 @@ impl Vm<'_> {
             Nop => {}
             Ticks => self.run_ticks(op.ext),
             FusedBitAndFetchDim => {
+                let a = self.rd(fi, op.op1);
+                let b = self.rd(fi, op.op2);
+                let r = self.binary_op(BwAnd, &a, &b);
+                if self.exception.is_none() {
+                    self.set(fi, op.result, r);
+                }
+                drop(a);
+                drop(b);
+            }
+            FusedBitAndFetchDimAdd => {
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
                 let r = self.binary_op(BwAnd, &a, &b);

@@ -56,6 +56,8 @@ pub enum Opcode {
     BwAnd,
     /// Internal superinstruction for integer bitwise-and followed by FetchDimR.
     FusedBitAndFetchDim,
+    /// Internal superinstruction for integer bitwise-and, FetchDimR, Add and Assign.
+    FusedBitAndFetchDimAdd,
     BwXor,
     Pow,
     BwNot,
@@ -411,6 +413,31 @@ fn mark_adjacent_branches(ops: &mut [Op]) {
 
 fn mark_fused_bitand_dimensions(ops: &mut [Op]) {
     for ip in 0..ops.len().saturating_sub(1) {
+        if ip + 3 < ops.len() {
+            let fetch = ops[ip + 1].clone();
+            let add = ops[ip + 2].clone();
+            let assign = ops[ip + 3].clone();
+            let previous = &mut ops[ip];
+            if previous.code == Opcode::BwAnd
+                && fetch.code == Opcode::FetchDimR
+                && matches!(fetch.ext, 0 | 1)
+                && fetch.op2 == previous.result
+                && matches!(previous.result, Operand::Tmp(_))
+                && matches!(fetch.result, Operand::Tmp(_))
+                && matches!(fetch.op1, Operand::Cv(_) | Operand::Const(_))
+                && add.code == Opcode::Add
+                && add.op2 == fetch.result
+                && matches!(add.op1, Operand::Cv(_))
+                && matches!(add.result, Operand::Tmp(_))
+                && assign.code == Opcode::Assign
+                && assign.op1 == add.op1
+                && assign.op2 == add.result
+                && assign.result.is_unused()
+            {
+                previous.code = Opcode::FusedBitAndFetchDimAdd;
+                continue;
+            }
+        }
         let fetch = ops[ip + 1].clone();
         let previous = &mut ops[ip];
         if previous.code == Opcode::BwAnd
