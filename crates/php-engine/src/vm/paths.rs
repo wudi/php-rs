@@ -2715,7 +2715,9 @@ impl Vm<'_> {
             )
             && let Some(key) = super::ops::zval_to_key_silent(&key)
         {
-            drop(remove(array, &key));
+            if !matches!(key, Key::Int(0)) || !array.try_unset_shared_singleton() {
+                drop(remove(array, &key));
+            }
             return;
         }
         let w = match op.op1 {

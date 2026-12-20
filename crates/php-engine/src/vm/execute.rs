@@ -272,6 +272,42 @@ fn plain_truth(slots: &[Zval], literals: &[Zval], operand: Operand) -> Option<bo
     }
 }
 
+/// Predicate inputs may be borrowed until the test completes. A temporary
+/// must also be safe to release without entering a user handler.
+#[inline]
+fn predicate_input<'a>(
+    slots: &'a [Zval],
+    literals: &'a [Zval],
+    operand: Operand,
+) -> Option<&'a Zval> {
+    match operand {
+        Operand::Const(i) => Some(&literals[i as usize]),
+        Operand::Cv(i) => match &slots[i as usize] {
+            Zval::Undef | Zval::Ref(_) => None,
+            v => Some(v),
+        },
+        Operand::Tmp(i) => {
+            let v = &slots[i as usize];
+            (slot_is_safe_overwrite(v) && !v.is_undef()).then_some(v)
+        }
+        _ => None,
+    }
+}
+
+/// A plain predicate can supply the next boolean conversion or
+/// short-circuit jump directly. Other uses follow the usual temporary
+/// store, including its guarded move to an immediately assigned local.
+#[inline(always)]
+fn store_predicate(slots: &mut [Zval], ops: &[Op], ip: usize, dst: u32, test: bool) -> usize {
+    if let Some(next) = ops.get(ip + 1)
+        && next.op1 == Operand::Tmp(dst)
+        && let Some(target) = store_truth(slots, ops, ip + 1, test)
+    {
+        return target;
+    }
+    store_temporary(slots, ops, ip, dst, Zval::Bool(test))
+}
+
 /// Consume a plain condition, preserving the boolean result of a
 /// short-circuit expression even when the right operand is skipped.
 #[inline(always)]
@@ -553,8 +589,9 @@ fn paired_property_integer_operands(
     }
 }
 
-/// Borrow a declared integer for a comparison. A previous branch may
-/// leave a scalar in the result slot, which has no owner to release.
+/// Borrow a declared integer for a comparison. Both temporary slots may
+/// still contain unrelated scalars from earlier branches. The fused path
+/// can skip writing either slot, so neither may hold a live owner.
 #[inline(always)]
 fn integer_property_operands(
     property: &Zval,
@@ -566,9 +603,7 @@ fn integer_property_operands(
     let (Zval::Long(value), Operand::Tmp(result)) = (property, cmp.result) else {
         return None;
     };
-    if !matches!(slots[dst as usize], Zval::Undef | Zval::Long(_))
-        || !matches!(slots[result as usize], Zval::Undef | Zval::Bool(_))
-    {
+    if !slot_has_no_owner(&slots[dst as usize]) || !slot_has_no_owner(&slots[result as usize]) {
         return None;
     }
     let other = if cmp.op1 == Operand::Tmp(dst) {
@@ -1011,6 +1046,46 @@ pub(super) fn can_release_slot(slot: &Zval) -> bool {
     }
 }
 
+/// Continue a run of declared writes while the receiver and its storage
+/// cannot change. A miss leaves the first uncommitted assignment intact.
+fn write_adjacent_properties(
+    oa: &OpArray,
+    scope: Option<crate::class::ClassId>,
+    object: &crate::object::ZObj,
+    props: &mut [Zval],
+    locals: &[Zval],
+    mut ip: usize,
+) -> usize {
+    let class = object.ce().id;
+    let flags = object.slot_flags.borrow();
+    // mark_adjacent_property_consumers proved the next instruction pair
+    // uses the same receiver, a literal property and a local or literal RHS.
+    while oa.ops[ip - 1].jmp != 0 {
+        let assign = &oa.ops[ip];
+        let data = &oa.ops[ip + 1];
+        let Some((slot, accepted)) = oa.property_cache.get_write(assign.jmp, class, scope) else {
+            break;
+        };
+        // Only the original handler may consume temporaries or update a
+        // reference. No callback can run while the property table is borrowed.
+        let value = match data.op1 {
+            Operand::Const(i) => &oa.literals[i as usize],
+            Operand::Cv(i) => &locals[i as usize],
+            _ => break,
+        };
+        if flags[slot] != 0
+            || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+            || !accepted.accepts(value)
+            || !can_release_slot(&props[slot])
+        {
+            break;
+        }
+        write_slot_fast(&mut props[slot], value.clone());
+        ip += 2;
+    }
+    ip
+}
+
 /// The caller has checked the incoming value and the property site. A
 /// reference can still carry type constraints from other declarations.
 /// Releasing a reference handle after a scalar write cannot add a GC root.
@@ -1117,11 +1192,16 @@ fn store_temporary(slots: &mut [Zval], ops: &[Op], ip: usize, tmp: u32, value: Z
 }
 
 #[inline(always)]
-fn write_slot_fast(slot: &mut Zval, val: Zval) {
-    if matches!(
+fn slot_has_no_owner(slot: &Zval) -> bool {
+    matches!(
         slot,
         Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-    ) {
+    )
+}
+
+#[inline(always)]
+fn write_slot_fast(slot: &mut Zval, val: Zval) {
+    if slot_has_no_owner(slot) {
         std::mem::forget(std::mem::replace(slot, val));
     } else {
         *slot = val;
@@ -2069,6 +2149,11 @@ impl Vm<'_> {
                                         };
                                         write_slot_fast(&mut props[slot], value);
                                         ip += 2;
+                                        if ops[ip - 1].jmp != 0 {
+                                            ip = write_adjacent_properties(
+                                                &oa, scope_id, object, &mut props, locals, ip,
+                                            );
+                                        }
                                         continue;
                                     }
                                     if let Zval::Ref(r) = &props[slot]
@@ -2768,80 +2853,52 @@ impl Vm<'_> {
                                 if let Operand::Tmp(dst) = op.result
                                     && (op.ext == crate::opcode::FUSE_NEXT_BRANCH
                                         || slot_is_safe_overwrite(&slots[dst as usize]))
+                                    && let (Some(a), Some(b)) = (
+                                        predicate_input(slots, literals, op.op1),
+                                        predicate_input(slots, literals, op.op2),
+                                    )
                                 {
-                                    let borrow = |operand: Operand| -> Option<&Zval> {
-                                        match operand {
-                                            Operand::Const(i) => Some(&literals[i as usize]),
-                                            Operand::Cv(i) => match &slots[i as usize] {
-                                                Zval::Undef | Zval::Ref(_) => None,
-                                                v => Some(v),
-                                            },
-                                            Operand::Tmp(i) => match &slots[i as usize] {
-                                                Zval::Null
-                                                | Zval::Bool(_)
-                                                | Zval::Long(_)
-                                                | Zval::Double(_)
-                                                | Zval::Str(_) => Some(&slots[i as usize]),
-                                                _ => None,
-                                            },
-                                            _ => None,
+                                    let same = match (a, b) {
+                                        (Zval::Null, Zval::Null) => Some(true),
+                                        (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
+                                        (Zval::Long(x), Zval::Long(y)) => Some(x == y),
+                                        (Zval::Double(x), Zval::Double(y)) => Some(x == y),
+                                        (Zval::Str(x), Zval::Str(y)) => Some(x == y),
+                                        (Zval::Obj(x), Zval::Obj(y)) => {
+                                            Some(crate::object::ZObj::ptr_eq(x, y))
                                         }
+                                        (Zval::Resource(x), Zval::Resource(y)) => {
+                                            Some(Rc::ptr_eq(x, y))
+                                        }
+                                        (Zval::Arr(x), Zval::Arr(y)) => {
+                                            ArrayHandle::ptr_eq(x, y).then_some(true)
+                                        }
+                                        (Zval::Undef | Zval::Ref(_), _)
+                                        | (_, Zval::Undef | Zval::Ref(_)) => None,
+                                        _ => Some(false),
                                     };
-                                    if let (Some(a), Some(b)) = (borrow(op.op1), borrow(op.op2)) {
-                                        let same = match (a, b) {
-                                            (Zval::Null, Zval::Null) => Some(true),
-                                            (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
-                                            (Zval::Long(x), Zval::Long(y)) => Some(x == y),
-                                            (Zval::Double(x), Zval::Double(y)) => Some(x == y),
-                                            (Zval::Str(x), Zval::Str(y)) => Some(x == y),
-                                            (Zval::Obj(x), Zval::Obj(y)) => {
-                                                Some(crate::object::ZObj::ptr_eq(x, y))
+                                    if let Some(same) = same {
+                                        let res = same == (op.code == Opcode::IsIdentical);
+                                        if let Operand::Tmp(i) = op.op1
+                                            && i != dst
+                                        {
+                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                        }
+                                        if let Operand::Tmp(i) = op.op2
+                                            && i != dst
+                                        {
+                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                        }
+                                        if op.ext == crate::opcode::FUSE_NEXT_BRANCH {
+                                            let branch = &ops[ip + 1];
+                                            let taken = res == (branch.code == Opcode::JmpNz);
+                                            if !taken {
+                                                ip += 2;
+                                                continue;
                                             }
-                                            (Zval::Resource(x), Zval::Resource(y)) => {
-                                                Some(Rc::ptr_eq(x, y))
-                                            }
-                                            (Zval::Arr(x), Zval::Arr(y)) => {
-                                                ArrayHandle::ptr_eq(x, y).then_some(true)
-                                            }
-                                            (Zval::Undef | Zval::Ref(_), _)
-                                            | (_, Zval::Undef | Zval::Ref(_)) => None,
-                                            _ => Some(false),
-                                        };
-                                        if let Some(same) = same {
-                                            let res = same == (op.code == Opcode::IsIdentical);
-                                            if let Operand::Tmp(i) = op.op1
-                                                && i != dst
-                                            {
-                                                write_slot_fast(
-                                                    &mut slots[i as usize],
-                                                    Zval::Undef,
-                                                );
-                                            }
-                                            if let Operand::Tmp(i) = op.op2
-                                                && i != dst
-                                            {
-                                                write_slot_fast(
-                                                    &mut slots[i as usize],
-                                                    Zval::Undef,
-                                                );
-                                            }
-                                            if op.ext == crate::opcode::FUSE_NEXT_BRANCH {
-                                                let branch = &ops[ip + 1];
-                                                let taken = res == (branch.code == Opcode::JmpNz);
-                                                if !taken {
-                                                    ip += 2;
-                                                    continue;
-                                                }
-                                                let target = branch.jmp as usize;
-                                                if target > ip + 1 {
-                                                    ip = target;
-                                                    continue;
-                                                }
-                                                write_slot_fast(
-                                                    &mut slots[dst as usize],
-                                                    Zval::Bool(res),
-                                                );
-                                                ip += 1;
+                                            let target = branch.jmp as usize;
+                                            if target > ip + 1 {
+                                                ip = target;
                                                 continue;
                                             }
                                             write_slot_fast(
@@ -2851,6 +2908,8 @@ impl Vm<'_> {
                                             ip += 1;
                                             continue;
                                         }
+                                        ip = store_predicate(slots, ops, ip, dst, res);
+                                        continue;
                                     }
                                 }
                             }
@@ -2874,54 +2933,31 @@ impl Vm<'_> {
                                         matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
                                             && b.op1 == op.result
                                     });
-                                    if fuse_branch || slot_is_safe_overwrite(&slots[dst as usize]) {
-                                        let val_ref = match op.op1 {
-                                            Operand::Const(i) => Some(&literals[i as usize]),
-                                            Operand::Cv(i) => match &slots[i as usize] {
-                                                Zval::Undef | Zval::Ref(_) => None,
-                                                v => Some(v),
-                                            },
-                                            Operand::Tmp(i) => match &slots[i as usize] {
-                                                Zval::Null
-                                                | Zval::Bool(_)
-                                                | Zval::Long(_)
-                                                | Zval::Double(_)
-                                                | Zval::Str(_) => Some(&slots[i as usize]),
-                                                _ => None,
-                                            },
-                                            _ => None,
-                                        };
-                                        if let Some(v) = val_ref {
-                                            let ok = type_check(v, op.ext);
-                                            if let Operand::Tmp(i) = op.op1
-                                                && i != dst
-                                            {
-                                                write_slot_fast(
-                                                    &mut slots[i as usize],
-                                                    Zval::Undef,
-                                                );
-                                            }
-                                            if fuse_branch {
-                                                let branch = &ops[ip + 1];
-                                                let taken = ok == (branch.code == Opcode::JmpNz);
-                                                if !taken {
-                                                    ip += 2;
-                                                    continue;
-                                                }
-                                                let target = branch.jmp as usize;
-                                                if target > ip + 1 {
-                                                    ip = target;
-                                                    continue;
-                                                }
-                                            }
-                                            if slot_is_safe_overwrite(&slots[dst as usize]) {
-                                                write_slot_fast(
-                                                    &mut slots[dst as usize],
-                                                    Zval::Bool(ok),
-                                                );
-                                                ip += 1;
+                                    if (fuse_branch || slot_is_safe_overwrite(&slots[dst as usize]))
+                                        && let Some(v) = predicate_input(slots, literals, op.op1)
+                                    {
+                                        let ok = type_check(v, op.ext);
+                                        if let Operand::Tmp(i) = op.op1
+                                            && i != dst
+                                        {
+                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                        }
+                                        if fuse_branch {
+                                            let branch = &ops[ip + 1];
+                                            let taken = ok == (branch.code == Opcode::JmpNz);
+                                            if !taken {
+                                                ip += 2;
                                                 continue;
                                             }
+                                            let target = branch.jmp as usize;
+                                            if target > ip + 1 {
+                                                ip = target;
+                                                continue;
+                                            }
+                                        }
+                                        if slot_is_safe_overwrite(&slots[dst as usize]) {
+                                            ip = store_predicate(slots, ops, ip, dst, ok);
+                                            continue;
                                         }
                                     }
                                 }

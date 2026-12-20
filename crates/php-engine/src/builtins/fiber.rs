@@ -401,7 +401,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
             entry.flags |= fflags::INTERNAL | fflags::FIBER_ENTRY;
             entry.call_line = start_line;
             vm.frames.push(entry);
-            let r = if gc_dtor {
+            if gc_dtor {
                 // `gc_destructor_fiber`'s own frame sits above the fiber
                 // entry, so destructor backtraces show it
                 let mut dtor = Frame::new(crate::func::FuncRef::new(gc_dtor_func()), None);
@@ -409,23 +409,26 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
                 vm.frames.push(dtor);
                 gc_dtor_run(vm, yielder);
                 vm.frames.pop();
-                None
             } else {
-                let r = vm.invoke_call_values(call, args);
+                let result = vm.invoke_call_values(call, args);
                 // `fiber_release_callable`: the callback is released
                 // before the fiber switches back. Dropping it can fill the
                 // root buffer, and that collection (and a destructor's
                 // exception) still belongs to this `Fiber::start`.
                 if let Some(f) = fiber() {
-                    let cb =
-                        with_fiber(&f, |d| std::mem::take(&mut d.callable)).unwrap_or(Zval::Null);
+                    let cb = with_fiber(&f, |d| {
+                        if let Some(value) = result {
+                            d.result = value;
+                        }
+                        std::mem::take(&mut d.callable)
+                    })
+                    .unwrap_or(Zval::Null);
                     drop(cb);
                 }
                 if crate::object::dtors_pending() {
                     vm.run_dtors();
                 }
-                r
-            };
+            }
             if vm
                 .frames
                 .last()
@@ -459,8 +462,6 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
                         error: true,
                     };
                 }
-            } else if let Some(v) = r {
-                with_fiber(&me, |f| f.result = v);
             }
             drop(me);
             ContextTransfer {
@@ -651,6 +652,14 @@ fn is_terminated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     Zval::Bool(status(&o) == Status::Dead)
+}
+
+/// The callback writes into the fiber's result before freeing locals
+/// (fibers.c:640). An exception hides the result but does not free it.
+pub(crate) fn retain_interrupted_result(vm: &Vm, result: Zval) {
+    if let Some(fiber) = vm.ext.fiber_chain.last() {
+        with_fiber(fiber, |data| data.result = result);
+    }
 }
 
 fn get_return(vm: &mut Vm, _: &mut CallArgs) -> Zval {

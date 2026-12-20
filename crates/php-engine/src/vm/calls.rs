@@ -3738,8 +3738,13 @@ impl Vm<'_> {
         // the frame in its stack slot before writing into the caller.
         self.pop_or_recycle_frame(fi);
         if flags & fflags::NESTED != 0 {
+            // A local destructor can reenter the VM and use nested_ret
+            // itself. Keep this result on the calling stack until it returns.
+            check_dtors(self);
             self.nested_ret = v;
-        } else if flags & fflags::CTOR == 0
+            return;
+        }
+        if flags & fflags::CTOR == 0
             && let Some(caller) = self.frames.last_mut()
         {
             match ret {
@@ -3973,9 +3978,20 @@ impl Vm<'_> {
         self.frames.push(frame);
         self.execute(base);
         if self.exception.is_some() {
-            // A throwing call never delivers a result. Retire the value
-            // here because it no longer belongs to a frame slot.
-            drop(std::mem::take(&mut self.nested_ret));
+            // Most interrupted returns release the result here. A fiber
+            // entry owns its result even when a local destructor throws.
+            let result = std::mem::take(&mut self.nested_ret);
+            #[cfg(not(target_os = "wasi"))]
+            if !result.is_undef()
+                && self
+                    .frames
+                    .last()
+                    .is_some_and(|f| f.flags & fflags::FIBER_ENTRY != 0)
+            {
+                crate::builtins::fiber::retain_interrupted_result(self, result);
+                return None;
+            }
+            drop(result);
         }
         if self.exception.is_some() || self.exiting || self.bailout {
             return None;

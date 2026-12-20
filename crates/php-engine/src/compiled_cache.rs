@@ -789,8 +789,64 @@ struct WorkerEntry {
     dirty: bool,
 }
 
-struct LinkedClassEntry {
+const MAX_CLASS_VARIANTS: usize = 4;
+
+/// Keep recent link results when requests load classes in different
+/// orders. Only the active result can be dirty. Pin it until request reset so
+/// the dirty queue can identify it by declaration (or builtin name) alone.
+struct ClassVariants<T> {
+    active: T,
+    // Oldest first. The common single-order case needs no allocation.
+    older: Vec<T>,
+    dirty: bool,
+}
+
+impl<T> ClassVariants<T> {
+    fn new(active: T) -> Self {
+        Self {
+            active,
+            older: Vec::new(),
+            dirty: true,
+        }
+    }
+
+    fn select(&mut self, matches: impl Fn(&T) -> bool) -> Option<&T> {
+        if self.dirty {
+            return None;
+        }
+        if !matches(&self.active) {
+            let index = self.older.iter().rposition(matches)?;
+            let hit = self.older.remove(index);
+            self.older.push(std::mem::replace(&mut self.active, hit));
+        }
+        self.dirty = true;
+        Some(&self.active)
+    }
+
+    /// Return the number of additional entries charged to the worker.
+    fn replace(&mut self, value: T, can_grow: bool) -> usize {
+        debug_assert!(!self.dirty);
+        let old = std::mem::replace(&mut self.active, value);
+        self.dirty = true;
+        if can_grow && self.older.len() + 1 < MAX_CLASS_VARIANTS {
+            self.older.push(old);
+            return 1;
+        }
+        if !self.older.is_empty() {
+            self.older.remove(0);
+            self.older.push(old);
+        }
+        0
+    }
+}
+
+struct LinkedClass {
+    // Keep a single declaration owner so cold includes can be reclaimed.
     decl: ClassDeclRef,
+    variants: ClassVariants<LinkedClassEntry>,
+}
+
+struct LinkedClassEntry {
     ce: std::rc::Rc<crate::class::ClassEntry>,
     parent_ptr: Option<*const crate::class::ClassEntry>,
     direct_ifaces: Vec<*const crate::class::ClassEntry>,
@@ -798,14 +854,12 @@ struct LinkedClassEntry {
     funcs_with_statics: Vec<FuncRef>,
     has_expr_consts: bool,
     has_dynamic_defaults: bool,
-    dirty: bool,
 }
 
 struct BuiltinClassEntry {
     ce: std::rc::Rc<crate::class::ClassEntry>,
     parent_lc: Option<Vec<u8>>,
     iface_lcs: Vec<Vec<u8>>,
-    dirty: bool,
 }
 
 #[derive(Default)]
@@ -813,10 +867,30 @@ struct WorkerCache {
     epoch: u64,
     entries: crate::array::FastHashMap<Vec<u8>, WorkerEntry>,
     dirty_keys: Vec<Vec<u8>>,
-    linked_classes: crate::array::FastHashMap<*const crate::compile::ClassDecl, LinkedClassEntry>,
+    linked_classes: crate::array::FastHashMap<*const crate::compile::ClassDecl, LinkedClass>,
+    linked_spares: usize,
     dirty_classes: Vec<*const crate::compile::ClassDecl>,
-    builtin_classes: crate::array::FastHashMap<Vec<u8>, BuiltinClassEntry>,
+    builtin_classes: crate::array::FastHashMap<Vec<u8>, ClassVariants<BuiltinClassEntry>>,
     dirty_builtins: Vec<Vec<u8>>,
+}
+
+impl WorkerCache {
+    fn clear_files(&mut self) {
+        self.entries.clear();
+        self.dirty_keys.clear();
+        self.linked_classes.clear();
+        self.linked_spares = 0;
+        self.dirty_classes.clear();
+    }
+
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.clear_files();
+            self.builtin_classes.clear();
+            self.dirty_builtins.clear();
+            self.epoch = epoch;
+        }
+    }
 }
 
 thread_local! {
@@ -892,16 +966,7 @@ pub(crate) fn lookup_worker_fast(
     let now = std::time::Instant::now();
     let result = WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.epoch != epoch {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
-            cache.builtin_classes.clear();
-            cache.dirty_builtins.clear();
-            cache.epoch = epoch;
-            return None;
-        }
+        cache.sync_epoch(epoch);
         let entry = cache.entries.get_mut(filename)?;
         if entry.short_tags != short_tags {
             return None;
@@ -994,18 +1059,9 @@ pub(crate) fn store_worker_from_cache(
     let now = std::time::Instant::now();
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.epoch != epoch {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
-            cache.epoch = epoch;
-        }
+        cache.sync_epoch(epoch);
         if cache.entries.len() >= MAX_ENTRIES && !cache.entries.contains_key(filename) {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
+            cache.clear_files();
         }
         cache.entries.insert(
             filename.to_vec(),
@@ -1043,36 +1099,22 @@ pub(crate) fn lookup_linked_class(
     let epoch = WORKER_GEN.load(Ordering::Acquire);
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.epoch != epoch {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
-            cache.builtin_classes.clear();
-            cache.dirty_builtins.clear();
-            cache.epoch = epoch;
-            return None;
-        }
-        let entry = cache.linked_classes.get_mut(&key)?;
-        if entry.dirty
-            || entry.ce.id != id
-            || entry.parent_ptr != parent_ptr
-            || entry.direct_ifaces.len() != direct_ifaces.len()
-            || entry.traits.len() != traits.len()
-            || !entry
-                .direct_ifaces
-                .iter()
-                .zip(direct_ifaces)
-                .all(|(&a, b)| a == std::rc::Rc::as_ptr(b))
-            || !entry
-                .traits
-                .iter()
-                .zip(traits)
-                .all(|(&a, b)| a == std::rc::Rc::as_ptr(b))
-        {
-            return None;
-        }
-        entry.dirty = true;
+        cache.sync_epoch(epoch);
+        let class = cache.linked_classes.get_mut(&key)?;
+        let entry = class.variants.select(|entry| {
+            entry.ce.id == id
+                && entry.parent_ptr == parent_ptr
+                && entry
+                    .direct_ifaces
+                    .iter()
+                    .copied()
+                    .eq(direct_ifaces.iter().map(std::rc::Rc::as_ptr))
+                && entry
+                    .traits
+                    .iter()
+                    .copied()
+                    .eq(traits.iter().map(std::rc::Rc::as_ptr))
+        })?;
         let ce = entry.ce.clone();
         let _arena = crate::mem::pause();
         cache.dirty_classes.push(key);
@@ -1101,16 +1143,9 @@ pub(crate) fn store_linked_class(
     let epoch = WORKER_GEN.load(Ordering::Acquire);
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.epoch != epoch {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
-            cache.epoch = epoch;
-        }
-        if cache.linked_classes.len() >= MAX_ENTRIES && !cache.linked_classes.contains_key(&key) {
-            return;
-        }
+        cache.sync_epoch(epoch);
+        // Count every variant against the worker's existing link budget.
+        let room = cache.linked_classes.len() + cache.linked_spares < MAX_ENTRIES;
         let has_expr_consts = ce.consts.values().any(|c| c.expr.is_some());
         let has_dynamic_defaults = ce.props.values().any(|p| {
             !p.is_static()
@@ -1119,20 +1154,32 @@ pub(crate) fn store_linked_class(
                     .as_ref()
                     .is_some_and(|e| !matches!(e, crate::constexpr::CExpr::Lit(_)))
         });
-        cache.linked_classes.insert(
-            key,
-            LinkedClassEntry {
-                decl: decl.clone(),
-                ce: ce.clone(),
-                parent_ptr: parent.map(std::rc::Rc::as_ptr),
-                direct_ifaces: direct_ifaces.iter().map(std::rc::Rc::as_ptr).collect(),
-                traits: traits.iter().map(std::rc::Rc::as_ptr).collect(),
-                funcs_with_statics,
-                has_expr_consts,
-                has_dynamic_defaults,
-                dirty: true,
-            },
-        );
+        let entry = LinkedClassEntry {
+            ce: ce.clone(),
+            parent_ptr: parent.map(std::rc::Rc::as_ptr),
+            direct_ifaces: direct_ifaces.iter().map(std::rc::Rc::as_ptr).collect(),
+            traits: traits.iter().map(std::rc::Rc::as_ptr).collect(),
+            funcs_with_statics,
+            has_expr_consts,
+            has_dynamic_defaults,
+        };
+        if let Some(class) = cache.linked_classes.get_mut(&key) {
+            if class.variants.dirty {
+                return;
+            }
+            let added = class.variants.replace(entry, room);
+            cache.linked_spares += added;
+        } else if room {
+            cache.linked_classes.insert(
+                key,
+                LinkedClass {
+                    decl: decl.clone(),
+                    variants: ClassVariants::new(entry),
+                },
+            );
+        } else {
+            return;
+        }
         cache.dirty_classes.push(key);
     });
 }
@@ -1148,20 +1195,16 @@ pub(crate) fn lookup_builtin_class_deps(
     let epoch = WORKER_GEN.load(Ordering::Acquire);
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.epoch != epoch {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
-            cache.builtin_classes.clear();
-            cache.dirty_builtins.clear();
-            cache.epoch = epoch;
+        cache.sync_epoch(epoch);
+        let variants = cache.builtin_classes.get(lc)?;
+        if variants.dirty {
             return None;
         }
-        let entry = cache.builtin_classes.get(lc)?;
-        if entry.dirty || entry.ce.id != next_id {
-            return None;
-        }
+        // Loading dependencies may reenter the cache. Only select and pin
+        // a variant once all of its live dependencies have been checked.
+        let entry = std::iter::once(&variants.active)
+            .chain(variants.older.iter().rev())
+            .find(|entry| entry.ce.id == next_id)?;
         Some((
             entry.ce.name.clone(),
             entry.parent_lc.clone(),
@@ -1185,19 +1228,15 @@ pub(crate) fn lookup_builtin_class(
     let parent_ptr = parent.map(std::rc::Rc::as_ptr);
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let entry = cache.builtin_classes.get_mut(lc)?;
-        if entry.dirty
-            || entry.ce.id != next_id
-            || entry.ce.parent.as_ref().map(std::rc::Rc::as_ptr) != parent_ptr
-            || !entry.ce.interfaces.iter().all(|ic| {
-                live_classes
-                    .get(&ic.lcname)
-                    .is_some_and(|live| std::rc::Rc::ptr_eq(ic, live))
-            })
-        {
-            return None;
-        }
-        entry.dirty = true;
+        let entry = cache.builtin_classes.get_mut(lc)?.select(|entry| {
+            entry.ce.id == next_id
+                && entry.ce.parent.as_ref().map(std::rc::Rc::as_ptr) == parent_ptr
+                && entry.ce.interfaces.iter().all(|ic| {
+                    live_classes
+                        .get(&ic.lcname)
+                        .is_some_and(|live| std::rc::Rc::ptr_eq(ic, live))
+                })
+        })?;
         let ce = entry.ce.clone();
         let _arena = crate::mem::pause();
         cache.dirty_builtins.push(lc.to_vec());
@@ -1222,24 +1261,22 @@ pub(crate) fn store_builtin_class(lc: &[u8], ce: &std::rc::Rc<crate::class::Clas
     let epoch = WORKER_GEN.load(Ordering::Acquire);
     WORKER_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.epoch != epoch {
-            cache.entries.clear();
-            cache.dirty_keys.clear();
-            cache.linked_classes.clear();
-            cache.dirty_classes.clear();
-            cache.builtin_classes.clear();
-            cache.dirty_builtins.clear();
-            cache.epoch = epoch;
+        cache.sync_epoch(epoch);
+        let entry = BuiltinClassEntry {
+            ce: ce.clone(),
+            parent_lc,
+            iface_lcs,
+        };
+        if let Some(variants) = cache.builtin_classes.get_mut(lc) {
+            if variants.dirty {
+                return;
+            }
+            variants.replace(entry, true);
+        } else {
+            cache
+                .builtin_classes
+                .insert(lc.to_vec(), ClassVariants::new(entry));
         }
-        cache.builtin_classes.insert(
-            lc.to_vec(),
-            BuiltinClassEntry {
-                ce: ce.clone(),
-                parent_lc,
-                iface_lcs,
-                dirty: true,
-            },
-        );
         cache.dirty_builtins.push(lc.to_vec());
     });
 }
@@ -1254,9 +1291,9 @@ pub(crate) fn reset_worker_request() {
         if !cache.dirty_builtins.is_empty() {
             let keys = std::mem::take(&mut cache.dirty_builtins);
             for key in keys {
-                if let Some(entry) = cache.builtin_classes.get_mut(&key) {
-                    entry.dirty = false;
-                    let ce = &entry.ce;
+                if let Some(variants) = cache.builtin_classes.get_mut(&key) {
+                    variants.dirty = false;
+                    let ce = &variants.active.ce;
                     if ce.statics_ready.replace(false) {
                         for cell in &ce.statics {
                             *cell.borrow_mut() = Zval::Undef;
@@ -1273,8 +1310,9 @@ pub(crate) fn reset_worker_request() {
         if !cache.dirty_classes.is_empty() {
             let keys = std::mem::take(&mut cache.dirty_classes);
             for key in keys {
-                if let Some(entry) = cache.linked_classes.get_mut(&key) {
-                    entry.dirty = false;
+                if let Some(class) = cache.linked_classes.get_mut(&key) {
+                    class.variants.dirty = false;
+                    let entry = &class.variants.active;
                     let ce = &entry.ce;
                     if ce.statics_ready.replace(false) {
                         for cell in &ce.statics {
@@ -1303,20 +1341,11 @@ pub(crate) fn reset_worker_request() {
                     // A cold include runs a separate declaration graph. Once
                     // only this entry owns its key, that key cannot be used
                     // by a future request.
-                    if entry.decl.is_sole_owner() {
+                    if class.decl.is_sole_owner() {
+                        let spares = class.variants.older.len();
                         cache.linked_classes.remove(&key);
+                        cache.linked_spares -= spares;
                     }
-                }
-            }
-            // If cold includes produced parent/child chains whose decls became
-            // unreferenced only after children were dropped above, bound
-            // retained linked_classes so uncached compiles cannot leak.
-            if cache.linked_classes.len() > MAX_ENTRIES * 2 {
-                cache
-                    .linked_classes
-                    .retain(|_, entry| !entry.decl.is_sole_owner());
-                if cache.linked_classes.len() > MAX_ENTRIES * 4 {
-                    cache.linked_classes.clear();
                 }
             }
         }
@@ -1607,6 +1636,80 @@ mod tests {
         crate::reset_thread_state();
         assert!(std::rc::Rc::ptr_eq(&linked, &link(decl)));
         crate::reset_thread_state();
+    }
+
+    #[test]
+    fn worker_reuses_both_class_orders_and_releases_their_declaration() {
+        use std::rc::Rc;
+
+        let (file, _) = run(
+            &Env::default(),
+            b"cache-class-order.php",
+            b"<?php class CachedTarget {} class Shift {}",
+            false,
+        )
+        .unwrap();
+        let key = std::ptr::from_ref(&*file.classes[0]);
+        let link = |shift| {
+            let mut vm = crate::Vm::new_for("fpm-fcgi");
+            vm.fpm_fast_cache = true;
+            let start = crate::class::class_count();
+            if shift {
+                vm.declare_class_ref(&file.classes[1], true).unwrap();
+            }
+            let target = vm.declare_class_ref(&file.classes[0], true).unwrap();
+            // Neither cold nor warm links need to materialize Iterator.
+            assert_eq!(crate::class::class_count(), start + 1 + usize::from(shift));
+            let builtin = vm.find_class(b"ArrayIterator").unwrap();
+            (target, builtin)
+        };
+
+        let a = link(false);
+        crate::reset_thread_state();
+        let b = link(true);
+        crate::reset_thread_state();
+        assert_ne!(a.0.id, b.0.id);
+        assert_ne!(a.1.id, b.1.id);
+        for (shift, expected) in [(false, &a), (true, &b)] {
+            let (target, builtin) = link(shift);
+            assert!(Rc::ptr_eq(&expected.0, &target));
+            assert!(Rc::ptr_eq(&expected.1, &builtin));
+            crate::reset_thread_state();
+        }
+        link(false);
+        drop(file);
+        crate::reset_thread_state();
+        WORKER_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            assert!(!cache.linked_classes.contains_key(&key));
+            assert_eq!(cache.linked_spares, 0);
+        });
+    }
+
+    #[test]
+    fn class_variants_pin_the_active_result_and_evict_the_least_recent() {
+        let mut variants = ClassVariants::new(1);
+        variants.dirty = false;
+        variants.replace(2, true);
+        assert_eq!(variants.select(|&n| n == 1), None);
+        assert_eq!(variants.active, 2);
+        variants.dirty = false;
+        assert_eq!(variants.select(|&n| n == 1), Some(&1));
+        for n in 3..=MAX_CLASS_VARIANTS + 1 {
+            variants.dirty = false;
+            assert_eq!(
+                variants.replace(n, true),
+                usize::from(n <= MAX_CLASS_VARIANTS)
+            );
+        }
+        variants.dirty = false;
+        assert_eq!(variants.select(|&n| n == 2), None);
+        assert_eq!(variants.select(|&n| n == 1), Some(&1));
+
+        let mut full = ClassVariants::new(1);
+        full.dirty = false;
+        assert_eq!(full.replace(2, false), 0);
+        assert!(full.older.is_empty());
     }
 
     #[test]

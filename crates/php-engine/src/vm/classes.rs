@@ -1791,16 +1791,26 @@ impl Vm<'_> {
                 }
             }
         }
-        // `implement_iterator` / `implement_aggregate`: a class
-        // (or enum) cannot implement both; interfaces may extend both
+        // The resolved list includes inherited interfaces and their ancestors.
+        // Looking up unrelated builtins here would lazily assign class IDs on
+        // a link miss but skip those IDs on a worker cache hit.
+        let mut iterator = false;
+        let mut aggregate = false;
+        let mut traversable = false;
+        for interface in &b.interfaces {
+            match interface.lcname.as_bytes() {
+                b"iterator" => iterator = true,
+                b"iteratoraggregate" => aggregate = true,
+                b"traversable" => traversable = true,
+                _ => {}
+            }
+        }
+        // Interfaces may extend both, but classes and enums cannot.
         if matches!(
             decl.kind,
             php_ast::ClassKind::Class | php_ast::ClassKind::Enum
-        ) && let (Some(it), Some(agg)) = (
-            self.find_class(b"Iterator"),
-            self.find_class(b"IteratorAggregate"),
-        ) && b.interfaces.iter().any(|y| y.id == it.id)
-            && b.interfaces.iter().any(|y| y.id == agg.id)
+        ) && iterator
+            && aggregate
         {
             self.link_error(
                 format!(
@@ -2175,13 +2185,9 @@ impl Vm<'_> {
         // IteratorAggregate (E_CORE_ERROR reports Unknown on line 0)
         if decl.kind != php_ast::ClassKind::Interface
             && flags & cflags::ABSTRACT == 0
-            && b.interfaces
-                .iter()
-                .any(|i| i.lcname.as_bytes() == b"traversable")
-            && !b
-                .interfaces
-                .iter()
-                .any(|i| matches!(i.lcname.as_bytes(), b"iterator" | b"iteratoraggregate"))
+            && traversable
+            && !iterator
+            && !aggregate
         {
             let msg = format!(
                 "{} {} must implement interface Traversable as part of either Iterator or IteratorAggregate",

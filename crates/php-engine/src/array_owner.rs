@@ -41,9 +41,15 @@ pub struct BoxArray(KernelBox<ArrayData<BOX_REQUEST>>);
 impl ArrayHandle {
     #[inline]
     pub fn new(table: ZArray) -> Self {
+        Self::new_with(|| table)
+    }
+
+    #[inline]
+    pub(super) fn new_with(build: impl FnOnce() -> ZArray) -> Self {
         #[cfg(test)]
         let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
         let allocation = FixedHeader::new_slab();
+        let table = build();
         let owner = KernelRc::new(ArrayData { table, allocation });
         #[cfg(test)]
         observation.attach(KernelRc::as_ptr(&owner) as usize);

@@ -426,6 +426,23 @@ impl Vm<'_> {
         result: Operand,
     ) -> Option<Zval> {
         self.check_leaf_frame(fi, func, result)?;
+        let oa = func.op_array()?;
+        if let crate::opcode::LeafPlan::ArrayPredicate {
+            namespace_fallback: true,
+        } = oa.leaf_plan()
+        {
+            // The first invocation must resolve the call normally. A shadow,
+            // expired binding or custom implementation needs the real frame.
+            let predicate = oa.cached_function(1)?;
+            if self.frames.len() + 1 >= MAX_FRAMES
+                || predicate.fast_builtin() != Some(FastBuiltin::IsArray)
+                || !self.bundled_function_semantics(&predicate)
+                || predicate.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !predicate.accepts_positional_values(1)
+            {
+                return None;
+            }
+        }
         let frame = &self.frames[fi];
         let arg = |i: usize| {
             let value = match sends[i].op1 {
@@ -984,8 +1001,14 @@ impl Vm<'_> {
             return false;
         }
 
-        if callee_oa.leaf_plan().accepts_value_args(sends.len())
-            && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+        // The named static cache selected this exact method. Its successful
+        // array test neither consults late static binding nor calls the OR tail.
+        let plan = callee_oa.leaf_plan();
+        if plan.accepts_value_args(sends.len())
+            && (ce.is_final()
+                || func.flags & (acc::FINAL | acc::PRIVATE) != 0
+                || (func.scope == Some(ce.id)
+                    && matches!(plan, crate::opcode::LeafPlan::ArrayPredicate { .. })))
             && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
         {
             self.finish_direct_result(fi, ip + site.len() - 1, call, value);

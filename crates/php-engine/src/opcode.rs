@@ -410,6 +410,19 @@ fn mark_adjacent_branches(ops: &mut [Op]) {
 fn mark_adjacent_property_consumers(ops: &mut [Op]) {
     for ip in 0..ops.len().saturating_sub(1) {
         let read = &ops[ip];
+        if read.code == Opcode::AssignObj && read.jmp != 0 {
+            // OP_DATA has no jump target. Mark a following cacheable write
+            // to the same receiver without changing either site's cache index.
+            let adjacent = matches!(&ops[ip + 1..], [data, next, rhs, ..]
+                if data.code == Opcode::OpData
+                    && next.code == Opcode::AssignObj
+                    && next.jmp != 0
+                    && next.op1 == read.op1
+                    && rhs.code == Opcode::OpData
+                    && matches!(rhs.op1, Operand::Cv(_) | Operand::Const(_)));
+            ops[ip + 1].jmp = u32::from(adjacent);
+            continue;
+        }
         if !matches!(read.code, Opcode::FetchObjR | Opcode::FetchObjIs) || read.ext == 0 {
             continue;
         }
@@ -1244,7 +1257,9 @@ pub(crate) enum LeafPlan {
     /// A required positional parameter reaches RETURN without a write.
     ReturnArgument,
     /// On an array, the type test returns true without executing the OR tail.
-    ArrayPredicate,
+    ArrayPredicate {
+        namespace_fallback: bool,
+    },
     /// Return the existence of the second parameter as a key of the first.
     ArrayKeyPredicate,
     /// `if (is_array($a) && array_key_exists($k, $a)) return $a[$k];`
@@ -1299,7 +1314,7 @@ impl LeafPlan {
     pub(crate) fn accepts_value_args(self, count: usize) -> bool {
         matches!(
             (self, count),
-            (Self::ReturnArgument | Self::ArrayPredicate, 1) | (Self::ArrayKeyPredicate, 2)
+            (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1) | (Self::ArrayKeyPredicate, 2)
         )
     }
 }
@@ -1393,21 +1408,42 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
     {
         return LeafPlan::ReturnArgument;
     }
-    if let [a, test, next, ..] = &ops[..]
+    // Both forms test the unmodified parameter. A namespace call only
+    // describes a candidate here. Its binding belongs to the request.
+    if let [a, test, ..] = &ops[..]
         && a.code == Opcode::Recv
         && a.result == Operand::Cv(0)
-        && test.code == Opcode::TypeCheck
-        && test.ext == crate::types::mask::ARRAY
-        && test.op1 == a.result
-        && matches!(test.result, Operand::Tmp(_))
-        && (returns(2, test.result)
-            || (next.code == Opcode::JmpNzEx
-                && next.op1 == test.result
-                && matches!(next.result, Operand::Tmp(_))
-                && next.jmp > 2
-                && returns(next.jmp as usize, next.result)))
     {
-        return LeafPlan::ArrayPredicate;
+        let predicate = match test.code {
+            Opcode::TypeCheck if test.ext == crate::types::mask::ARRAY && test.op1 == a.result => {
+                Some((2, test.result, false))
+            }
+            Opcode::InitNsFcallByName
+                if test.jmp == 2
+                    && let [_, _, send, call, ..] = &ops[..]
+                    && send.op1 == a.result
+                    && let Operand::Const(name) = test.op1
+                    && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+                    && name.eq_ignore_ascii_case(b"is_array") =>
+            {
+                // mark_adjacent_calls proved a single positional send.
+                Some((4, call.result, true))
+            }
+            _ => None,
+        };
+        if let Some((at, result, namespace_fallback)) = predicate
+            && matches!(result, Operand::Tmp(_))
+            && (returns(at, result)
+                || ops.get(at).is_some_and(|next| {
+                    next.code == Opcode::JmpNzEx
+                        && next.op1 == result
+                        && matches!(next.result, Operand::Tmp(_))
+                        && next.jmp as usize > at
+                        && returns(next.jmp as usize, next.result)
+                }))
+        {
+            return LeafPlan::ArrayPredicate { namespace_fallback };
+        }
     }
     if let [a, k, test, ..] = &ops[..]
         && a.code == Opcode::Recv

@@ -182,6 +182,40 @@ impl EntryRead<'_> {
     }
 }
 
+impl super::ArrayHandle {
+    /// Separate a shared packed table for unset($a[0]) without acquiring
+    /// and immediately releasing its sole scalar. The original still owns
+    /// that value. Keep the normal header/bucket charges and cursor history.
+    pub(crate) fn try_unset_shared_singleton(&mut self) -> bool {
+        if Self::strong_count(self) == 1 {
+            return false;
+        }
+        let body = self.body.borrow();
+        let ArrayData::Packed(slots) = &body.data else {
+            return false;
+        };
+        if slots.len() != 1
+            || body.storage_flags.get() & 1 != 0
+            || !matches!(
+                &*slots[0],
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            )
+        {
+            return false;
+        }
+        let copy = Self::new_with(|| {
+            let buckets = crate::owned_vec::OwnedVec::with_packed_capacity(body.bucket_capacity());
+            let mut copy = body.copy_with_data(Self::as_ptr(self), ArrayData::Packed(buckets));
+            copy.n_live = 0;
+            copy.record_shrink();
+            ZArray::from_body(copy)
+        });
+        drop(body);
+        *self = copy;
+        true
+    }
+}
+
 impl Clone for ZArray {
     fn clone(&self) -> Self {
         Self::from_body(self.body.borrow().copy(std::ptr::from_ref(self)))

@@ -425,6 +425,11 @@ impl ArrayBody {
                 ),
             }
         };
+        self.copy_with_data(source, data)
+    }
+
+    fn copy_with_data(&self, source: *const ZArray, data: ArrayData) -> ArrayBody {
+        let empty = self.n_live == 0;
         ArrayBody {
             data,
             n_live: self.n_live,
@@ -1438,16 +1443,17 @@ impl ArrayBody {
                     }
                 }
             }
-            let new_len = self.data.len();
-            if self.ip as usize > new_len {
-                self.ip = new_len as u32;
-            }
-            // `hash_iterators_clamp_max`: a cursor one past the old end
-            // follows nNumUsed down, so the element appended next is visited
-            self.shrink_to = new_len as u32;
-            self.shrink_gen = self.shrink_gen.wrapping_add(1);
+            self.record_shrink();
         }
         old
+    }
+
+    fn record_shrink(&mut self) {
+        // `hash_iterators_clamp_max`: a cursor one past the old end
+        // follows nNumUsed down, so the element appended next is visited.
+        self.shrink_to = self.data.len() as u32;
+        self.ip = self.ip.min(self.shrink_to);
+        self.shrink_gen = self.shrink_gen.wrapping_add(1);
     }
 
     // ---- iteration --------------------------------------------------------

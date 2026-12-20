@@ -90,6 +90,7 @@ struct Temp {
     pinned: bool,
     taken: bool,
     scalar_only: bool,
+    short_circuit: bool,
 }
 
 fn jump_target(op: &Op) -> bool {
@@ -120,11 +121,16 @@ fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool
     match (code, operand) {
         (Assign, 1) => true,
         (OpData, 0) => matches!(previous, Some(AssignObj | AssignObjOp)),
+        // Binary handlers take both temporary inputs with rd(). Numeric
+        // shortcuts may leave a plain number behind, but never a live owner.
+        // Keep the result in a separate slot until both reads have finished.
         (
-            Concat | Mod | Sl | Sr | Pow | BoolXor | FetchDimR | FetchDimIs | FetchObjR
-            | FetchObjIs,
+            Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow | BoolXor
+            | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual
+            | Spaceship,
             _,
         ) => true,
+        (FetchDimR | FetchDimIs | FetchObjR | FetchObjIs, _) => true,
         (
             Free | BoolNot | Bool | BwNot | Cast | QmAssign | Count | Strlen | TypeCheck | JmpZ
             | JmpNz | JmpZEx | JmpNzEx | JmpSet | VerifyReturnType | Return | ReturnByRef | Throw
@@ -193,6 +199,8 @@ fn produces_scalar_temporary(code: Opcode) -> bool {
             | BoolNot
             | Bool
             | BoolXor
+            | JmpZEx
+            | JmpNzEx
             | TypeCheck
             | IssetIsEmptyCv
             | IssetIsEmptyDimObj
@@ -261,7 +269,18 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         }
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
-            temp.pinned |= temp.definition.replace(ip).is_some();
+            if let Some(start) = temp.definition {
+                // For && and || the taken edge writes the same boolean as
+                // the final BOOL on the other edge. Keep the entire interval
+                // live, including any nested conditions on the right.
+                let first = &oa.ops[start];
+                temp.short_circuit = matches!(first.code, Opcode::JmpZEx | Opcode::JmpNzEx)
+                    && op.code == Opcode::Bool
+                    && first.jmp as usize == ip + 1;
+                temp.pinned |= !temp.short_circuit;
+            } else {
+                temp.definition = Some(ip);
+            }
             // Arithmetic on extension objects may itself produce an owner.
             temp.scalar_only = produces_scalar_temporary(op.code);
             if !temp.scalar_only && !produces_temporary(op.code) {
@@ -281,10 +300,12 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     let mut depth = 0;
     let mut last_start = 0;
     for (dest, temp) in mapping.iter_mut().zip(temps) {
-        let interval = temp
-            .definition
-            .zip(temp.read)
-            .filter(|&(start, end)| !temp.pinned && start < end && blocks[start] == blocks[end]);
+        let interval = temp.definition.zip(temp.read).filter(|&(start, end)| {
+            !temp.pinned
+                && start < end
+                && (blocks[start] == blocks[end]
+                    || (temp.short_circuit && oa.ops[start].jmp as usize == end))
+        });
         let Some((start, end)) = interval.filter(|&(start, end)| {
             // In a protected function, an owner must be taken immediately
             // by a plain assignment. If an interrupt prevents that read,
@@ -583,6 +604,31 @@ mod tests {
             assert_ne!(concat.result, concat.op1);
             assert_ne!(concat.result, concat.op2);
             assert_eq!(ops[0].result, ops[3].result);
+        }
+    }
+
+    #[test]
+    fn binary_inputs_and_short_circuit_results_have_bounded_storage() {
+        let body = "if ($o->a === $o->b || ($o->c && $o->d + $o->e < 0)) return 1;";
+        let compile = |n| {
+            compile_generated(format!(
+                "<?php function f($o) {{ {} return 0; }}",
+                body.repeat(n)
+            ))
+        };
+        let small = compile(2);
+        let large = compile(128);
+        let oa = large.functions[0].op_array().unwrap();
+        assert_eq!(
+            oa.num_slots,
+            small.functions[0].op_array().unwrap().num_slots
+        );
+        for op in oa.ops.iter() {
+            if matches!(op.code, Opcode::Add | Opcode::IsIdentical) {
+                assert_ne!(op.op1, op.op2);
+                assert_ne!(op.result, op.op1);
+                assert_ne!(op.result, op.op2);
+            }
         }
     }
 

@@ -23,14 +23,16 @@ try {
 }
 """)
 
-        def compare(script):
+        def compare(*scripts):
             nonlocal responses
-            expected = subprocess.check_output([reference, "-n", script])
+            cases = [(script, subprocess.check_output([reference, "-n", script]))
+                     for script in scripts]
             for _ in range(3):
-                body, _ = request(address, script)
-                if body != expected:
-                    raise AssertionError(f"{script.name}: expected {expected!r}, got {body!r}")
-                responses += 1
+                for script, expected in cases:
+                    body, _ = request(address, script)
+                    if body != expected:
+                        raise AssertionError(f"{script.name}: expected {expected!r}, got {body!r}")
+                    responses += 1
 
         # Preserve size and mtime between A and B. The worker must honor
         # explicit invalidation even within its usual revalidation window.
@@ -43,6 +45,44 @@ try {
             os.utime(new, ns=(1700000000000000000, 1700000000000000000))
             new.replace(library)
             compare(main)
+
+        # The same declarations can occupy different class slots, or the same
+        # slots with a different parent. Exercise both variants and eviction.
+        (folder / "shared.php").write_text("""<?php
+interface Contract { public function value(): string; }
+trait Counter {
+    public function value(): string {
+        static $n = 0;
+        return parent::LABEL . (++$n) . (++self::$count);
+    }
+}
+enum Choice: string { case One = 'one'; }
+class Child extends Base implements Contract {
+    use Counter;
+    public string $label = REQUEST_LABEL;
+    public const CURRENT = REQUEST_LABEL;
+}
+$child = new Child;
+echo $child->value(), $child->value(), $child->label, Child::CURRENT,
+     Choice::from('one')->value, get_parent_class($child), "\\n";
+var_dump($child instanceof Contract, (new ArrayIterator([42]))->current());
+""")
+        variants = []
+        for label, shift, parent in (("A", 0, "X"), ("B", 1, "X"), ("C", 0, "Y"),
+                                     ("D", 2, "X"), ("E", 3, "X")):
+            base = folder / f"parent-{parent}.php"
+            base.write_text("<?php class Base { public static int $count = 0; "
+                            f"public const LABEL = '{parent}'; }}")
+            entry = folder / f"order-{label}.php"
+            entry.write_text(f"<?php define('REQUEST_LABEL', '{label}');\n"
+                             + "".join(f"class Shift{i} {{}}\n" for i in range(shift))
+                             + f"require __DIR__ . '/{base.name}';\n"
+                             + "require __DIR__ . '/shared.php';\n")
+            variants.append(entry)
+        a, b, c, d, e = variants
+        compare(a, b)
+        compare(c, a)
+        compare(b, c, d, e, a)
 
         for case in ("basics/include_replaced_file.php", "oop/trait_autoload_order.php",
                      "spl/array_iterator_cursor_initialization.php", "spl/array_iterator_cursor_unwind.php",
