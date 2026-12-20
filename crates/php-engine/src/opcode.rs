@@ -1357,6 +1357,10 @@ const OP_ARRAY_REQUEST: usize = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LeafPlan {
     None,
+    /// A no-argument function returns a one-element scalar array literal.
+    ScalarArrayReturn {
+        literal: u32,
+    },
     /// A required positional parameter reaches RETURN without a write.
     ReturnArgument,
     /// Two untyped scalar parameters feed one arithmetic return.
@@ -1497,6 +1501,23 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         return LeafPlan::None;
     }
     let ops = &payload.ops;
+    if payload.num_slots == 0
+        && let Some(Op {
+            code: Opcode::Return,
+            op1: Operand::Const(index),
+            ..
+        }) = ops.first()
+        && let Some(Zval::Arr(array)) = payload.literals.get(*index as usize)
+        && array.len() == 1
+        && array.get_int(0).is_some_and(|value| {
+            matches!(
+                &*value,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            )
+        })
+    {
+        return LeafPlan::ScalarArrayReturn { literal: *index };
+    }
     // Follow only the successful edge. A type verifier must feed the
     // immediate return, and its declared type is checked again at the call.
     let returns = |at: usize, mut value: Operand| {

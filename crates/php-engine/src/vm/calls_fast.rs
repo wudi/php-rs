@@ -1345,11 +1345,23 @@ impl Vm<'_> {
         if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
             return false;
         }
-        let frame = &self.frames[fi];
         match &func.body {
             FuncBody::User(callee_oa) => {
                 if !callee_oa.auto_globals.is_empty() || func.is_variadic() {
                     return false;
+                }
+                if sends.is_empty()
+                    && func.ret_type.is_none()
+                    && !func.returns_ref()
+                    && matches!(
+                        callee_oa.leaf_plan(),
+                        crate::opcode::LeafPlan::ScalarArrayReturn { .. }
+                    )
+                    && let [_, call] = site
+                    && self.can_omit_literal_result(fi, &func, call.result)
+                    && self.elide_scalar_array_dimension_write(fi, ip, call)
+                {
+                    return true;
                 }
                 if sends.is_empty()
                     && let Some(value) =
@@ -1384,6 +1396,7 @@ impl Vm<'_> {
                 // A single surplus scalar is kept in the frame tail. It is
                 // an actual argument (and must remain visible to
                 // func_get_args/backtrace), but must not occupy a CV/local.
+                let frame = &self.frames[fi];
                 let Some(extra_scalar) =
                     fused_arguments(frame, &func, sends, callee_oa.num_slots as usize)
                 else {
@@ -1478,6 +1491,46 @@ impl Vm<'_> {
             return None;
         }
         Some(Zval::arr(ZArray::from_list(vec![value.to_value()])))
+    }
+
+    #[inline]
+    fn elide_scalar_array_dimension_write(&mut self, fi: usize, ip: usize, call: &Op) -> bool {
+        let caller = self.frames[fi].oa.as_ref().unwrap();
+        let Some(dim) = caller.ops.get(ip + 2) else {
+            return false;
+        };
+        let Some(data) = caller.ops.get(ip + 3) else {
+            return false;
+        };
+        let key_zero = matches!(
+            dim.op2,
+            Operand::Const(index)
+                if matches!(caller.literals.get(index as usize), Some(Zval::Long(0)))
+        );
+        if dim.code != Opcode::AssignDim
+            || dim.op1 != call.result
+            || !key_zero
+            || !dim.result.is_unused()
+            || data.code != Opcode::OpData
+        {
+            return false;
+        }
+        let value = match data.op1 {
+            Operand::Cv(i) => self.frames[fi].slots.get(i as usize),
+            Operand::Const(i) => caller.literals.get(i as usize),
+            _ => None,
+        };
+        if !value
+            .is_some_and(|value| !value.is_undef() && super::execute::slot_is_safe_overwrite(value))
+        {
+            return false;
+        }
+        let Operand::Tmp(result) = call.result else {
+            return false;
+        };
+        self.frames[fi].slots[result as usize] = Zval::Undef;
+        self.frames[fi].ip = (ip + 4) as u32;
+        true
     }
 
     // Keep builtin argument scratch space off the user function call path.
