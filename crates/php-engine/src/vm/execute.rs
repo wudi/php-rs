@@ -5004,6 +5004,10 @@ impl Vm<'_> {
             PreInc | PreDec | PostInc | PostDec => {
                 // PHP's SPEC_CV in-place increment: a plain int CV needs no
                 // reference following, warning, or overflow path.
+                enum FastIncDec {
+                    Long(i64, i64),
+                    Double(f64, f64),
+                }
                 let fast = match op.op1 {
                     // a post-inc whose result *is* the CV would need the old
                     // value left in place; leave that to the generic path
@@ -5016,7 +5020,12 @@ impl Vm<'_> {
                                 } else {
                                     l.checked_sub(1)
                                 };
-                                n.map(|n| (*l, n))
+                                n.map(|n| FastIncDec::Long(*l, n))
+                            }
+                            Zval::Double(d) => {
+                                let inc = matches!(op.code, PreInc | PostInc);
+                                let n = if inc { *d + 1.0 } else { *d - 1.0 };
+                                Some(FastIncDec::Double(*d, n))
                             }
                             _ => None,
                         }
@@ -5024,17 +5033,35 @@ impl Vm<'_> {
                     _ => None,
                 };
                 match fast {
-                    Some((old, new)) => {
-                        let v = if matches!(op.code, PreInc | PreDec) {
-                            Zval::Long(new)
-                        } else {
-                            Zval::Long(old)
-                        };
+                    Some(FastIncDec::Long(old, new)) => {
                         let Operand::Cv(i) = op.op1 else {
                             unreachable!()
                         };
                         self.set(fi, Operand::Cv(i), Zval::Long(new));
-                        self.set(fi, op.result, v);
+                        self.set(
+                            fi,
+                            op.result,
+                            Zval::Long(if matches!(op.code, PreInc | PreDec) {
+                                new
+                            } else {
+                                old
+                            }),
+                        );
+                    }
+                    Some(FastIncDec::Double(old, new)) => {
+                        let Operand::Cv(i) = op.op1 else {
+                            unreachable!()
+                        };
+                        self.set(fi, Operand::Cv(i), Zval::Double(new));
+                        self.set(
+                            fi,
+                            op.result,
+                            Zval::Double(if matches!(op.code, PreInc | PreDec) {
+                                new
+                            } else {
+                                old
+                            }),
+                        );
                     }
                     None => self.op_incdec_var(fi, op),
                 }
