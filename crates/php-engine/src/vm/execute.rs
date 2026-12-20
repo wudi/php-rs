@@ -168,6 +168,53 @@ pub(crate) fn read_dimension_slots(slots: &mut [Zval], literals: &[Zval], op: &O
     Some(result)
 }
 
+#[inline(never)]
+fn fused_bitand_dimension(
+    slots: &[Zval],
+    literals: &[Zval],
+    ops: &[Op],
+    ip: usize,
+) -> Option<(u32, u32, Zval)> {
+    let op = ops.get(ip)?;
+    let fetch = ops.get(ip + 1)?;
+    if fetch.code != Opcode::FetchDimR || !matches!(fetch.ext, 0 | 1) || fetch.op2 != op.result {
+        return None;
+    }
+    let read = |operand| match operand {
+        Operand::Cv(i) | Operand::Tmp(i) => slots.get(i as usize),
+        Operand::Const(i) => literals.get(i as usize),
+        _ => None,
+    };
+    let (Zval::Long(left), Zval::Long(right)) = (read(op.op1)?, read(op.op2)?) else {
+        return None;
+    };
+    let Operand::Tmp(key_slot) = op.result else {
+        return None;
+    };
+    let Operand::Tmp(result) = fetch.result else {
+        return None;
+    };
+    if key_slot == result
+        || !slot_is_safe_overwrite(slots.get(key_slot as usize)?)
+        || !slot_is_safe_overwrite(slots.get(result as usize)?)
+    {
+        return None;
+    }
+    let array = match fetch.op1 {
+        Operand::Cv(i) => match slots.get(i as usize)? {
+            Zval::Arr(array) => array,
+            _ => return None,
+        },
+        Operand::Const(i) => match literals.get(i as usize)? {
+            Zval::Arr(array) => array,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let value = array.query_int(left & right, Zval::deref)?;
+    Some((key_slot, result, value))
+}
+
 /// A case compares against a retained subject. Only the condition and the
 /// branch's temporary are consumed. Keep the original two instructions
 /// available for warnings, references and user-defined comparisons.
@@ -1789,6 +1836,15 @@ impl Vm<'_> {
                                     ) =>
                             {
                                 integer_branch!(ip, op.code, x, y);
+                                continue;
+                            }
+                            Opcode::FusedBitAndFetchDim
+                                if let Some((key_slot, result, value)) =
+                                    fused_bitand_dimension(slots, literals, ops, ip) =>
+                            {
+                                write_slot_fast(&mut slots[key_slot as usize], Zval::Undef);
+                                write_slot_fast(&mut slots[result as usize], value);
+                                ip += 2;
                                 continue;
                             }
                             Opcode::Add
@@ -4420,6 +4476,16 @@ impl Vm<'_> {
         match op.code {
             Nop => {}
             Ticks => self.run_ticks(op.ext),
+            FusedBitAndFetchDim => {
+                let a = self.rd(fi, op.op1);
+                let b = self.rd(fi, op.op2);
+                let r = self.binary_op(BwAnd, &a, &b);
+                if self.exception.is_none() {
+                    self.set(fi, op.result, r);
+                }
+                drop(a);
+                drop(b);
+            }
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {

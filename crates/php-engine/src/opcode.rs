@@ -54,6 +54,8 @@ pub enum Opcode {
     Concat,
     BwOr,
     BwAnd,
+    /// Internal superinstruction for integer bitwise-and followed by FetchDimR.
+    FusedBitAndFetchDim,
     BwXor,
     Pow,
     BwNot,
@@ -403,6 +405,23 @@ fn mark_adjacent_branches(ops: &mut [Op]) {
             && branch.op1 == op.result
         {
             ops[ip].ext = FUSE_NEXT_BRANCH;
+        }
+    }
+}
+
+fn mark_fused_bitand_dimensions(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(1) {
+        let fetch = ops[ip + 1].clone();
+        let previous = &mut ops[ip];
+        if previous.code == Opcode::BwAnd
+            && fetch.code == Opcode::FetchDimR
+            && matches!(fetch.ext, 0 | 1)
+            && fetch.op2 == previous.result
+            && matches!(previous.result, Operand::Tmp(_))
+            && matches!(fetch.result, Operand::Tmp(_))
+            && matches!(fetch.op1, Operand::Cv(_) | Operand::Const(_))
+        {
+            previous.code = Opcode::FusedBitAndFetchDim;
         }
     }
 }
@@ -1994,6 +2013,7 @@ impl OpArrayRef {
             std::sync::Arc::new(dispatch)
         };
         mark_adjacent_branches(ops);
+        mark_fused_bitand_dimensions(ops);
         mark_adjacent_property_consumers(ops);
         mark_adjacent_calls(ops);
         Self::allocate(payload)
