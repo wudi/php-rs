@@ -1454,6 +1454,10 @@ pub(crate) enum LeafPlan {
     BinaryNumeric {
         code: Opcode,
     },
+    /// One scalar parameter feeds both operands of an arithmetic return.
+    UnaryNumeric {
+        code: Opcode,
+    },
     /// A local is initialized from the first parameter and updated by the
     /// second parameter before it reaches RETURN.
     LocalBinaryNumeric {
@@ -1518,6 +1522,7 @@ impl LeafPlan {
         matches!(
             (self, count),
             (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1)
+                | (Self::UnaryNumeric { .. }, 1)
                 | (Self::ArrayKeyPredicate | Self::BinaryNumeric { .. }, 2)
                 | (Self::LocalBinaryNumeric { .. }, 2)
         )
@@ -1642,6 +1647,17 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(3, binary.result)
     {
         return LeafPlan::BinaryNumeric { code: binary.code };
+    }
+    if let [first, binary, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && matches!(binary.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && binary.op1 == first.result
+        && binary.op2 == first.result
+        && matches!(binary.result, Operand::Tmp(_))
+        && returns(2, binary.result)
+    {
+        return LeafPlan::UnaryNumeric { code: binary.code };
     }
     if let [first, second, init, update, ret, ..] = &ops[..]
         && first.code == Opcode::Recv

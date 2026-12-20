@@ -402,6 +402,41 @@ impl Vm<'_> {
             crate::vm_profile::count(|c| &c.binary_numeric_returns);
             return Some(value);
         }
+        if let crate::opcode::LeafPlan::UnaryNumeric { code } = plan {
+            if sends.len() != 1 {
+                return None;
+            }
+            let param = func.params.first()?;
+            if param.by_ref || param.default.is_some() || param.variadic {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            if !matches!(value, Zval::Long(_))
+                || param
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            let value = super::ops::plain_numeric_result(code, value, value)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(value);
+        }
         if plan != crate::opcode::LeafPlan::ReturnArgument {
             return self.array_predicate(fi, func, sends, result);
         }
