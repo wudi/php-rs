@@ -172,6 +172,64 @@ fn fused_reference_array_scalar_write(slots: &mut [Zval], arr_slot: u32, value_s
     array.overwrite_packed_scalar(0, Zval::Long(value))
 }
 
+#[inline(always)]
+fn fused_property_array_scalar_write(
+    scope: Option<crate::class::ClassId>,
+    slots: &mut [Zval],
+    oa: &OpArray,
+    ops: &[Op],
+    ip: usize,
+) -> bool {
+    let begin = &ops[ip];
+    let Some(property) = ops.get(ip + 1) else {
+        return false;
+    };
+    let Some(dim) = ops.get(ip + 2) else {
+        return false;
+    };
+    let Some(data) = ops.get(ip + 3) else {
+        return false;
+    };
+    let Operand::Cv(object_slot) = begin.op1 else {
+        return false;
+    };
+    let Operand::Cv(value_slot) = data.op1 else {
+        return false;
+    };
+    if begin.ext != crate::opcode::path_base::VAR
+        || property.code != Opcode::PathObj
+        || dim.code != Opcode::AssignDim
+        || dim.op1 != Operand::Path
+        || !dim.result.is_unused()
+        || data.code != Opcode::OpData
+        || !matches!(
+            dim.op2,
+            Operand::Const(index)
+                if matches!(oa.literals.get(index as usize), Some(Zval::Long(0)))
+        )
+    {
+        return false;
+    }
+    let Some(Zval::Long(value)) = slots.get(value_slot as usize) else {
+        return false;
+    };
+    let value = *value;
+    let Some(Zval::Obj(object)) = slots.get(object_slot as usize) else {
+        return false;
+    };
+    let Some(slot) = super::objects::path_property_slot(object, scope, oa, property, true) else {
+        return false;
+    };
+    let mut props = object.props.borrow_mut();
+    let Zval::Arr(owner) = &mut props[slot] else {
+        return false;
+    };
+    let Some(array) = ArrayHandle::get_mut(owner) else {
+        return false;
+    };
+    array.overwrite_packed_scalar(0, Zval::Long(value))
+}
+
 /// The caller checks the result slot and decides whether to fuse a branch.
 /// Only consume temporaries that cannot run a destructor on their last drop.
 #[inline]
@@ -2177,6 +2235,25 @@ impl Vm<'_> {
                                     && let Some(next) = try_numeric(slots, literals, ops, ip) =>
                             {
                                 ip = next;
+                                continue;
+                            }
+                            Opcode::PathBegin
+                                if state.exception.is_none()
+                                    && state.safepoint.get() == 0
+                                    && state.delayed_oom.is_none()
+                                    && frame.cold.as_ref().is_none_or(|cold| {
+                                        matches!(cold.path.base, PathBase::None)
+                                            && cold.path.segs.is_empty()
+                                    })
+                                    && fused_property_array_scalar_write(
+                                        property_scope,
+                                        slots,
+                                        &oa,
+                                        ops,
+                                        ip,
+                                    ) =>
+                            {
+                                ip += 4;
                                 continue;
                             }
                             Opcode::AssignDim
