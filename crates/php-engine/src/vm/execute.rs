@@ -136,6 +136,21 @@ fn string_byte(string: &ZStr, offset: i64) -> Option<u8> {
     string.get(usize::try_from(index).ok()?).copied()
 }
 
+#[inline(always)]
+fn fused_plain_array_scalar_write(slots: &mut [Zval], arr_slot: u32, value_slot: u32) -> bool {
+    let value = match slots.get(value_slot as usize) {
+        Some(Zval::Long(value)) => *value,
+        _ => return false,
+    };
+    let Some(Zval::Arr(owner)) = slots.get_mut(arr_slot as usize) else {
+        return false;
+    };
+    let Some(array) = ArrayHandle::get_mut(owner) else {
+        return false;
+    };
+    array.overwrite_packed_scalar(0, Zval::Long(value))
+}
+
 /// The caller checks the result slot and decides whether to fuse a branch.
 /// Only consume temporaries that cannot run a destructor on their last drop.
 #[inline]
@@ -2090,6 +2105,26 @@ impl Vm<'_> {
                                     && let Some(next) = try_numeric(slots, literals, ops, ip) =>
                             {
                                 ip = next;
+                                continue;
+                            }
+                            Opcode::AssignDim
+                                if op.result.is_unused()
+                                    && let Operand::Cv(arr_slot) = op.op1
+                                    && let Operand::Const(key) = op.op2
+                                    && matches!(
+                                        literals.get(key as usize),
+                                        Some(Zval::Long(0))
+                                    )
+                                    && let Some(data_op) = ops
+                                        .get(ip + 1)
+                                        .filter(|next| next.code == Opcode::OpData)
+                                        .map(|next| next.op1)
+                                    && let Operand::Cv(value_slot) = data_op
+                                    && fused_plain_array_scalar_write(
+                                        slots, arr_slot, value_slot,
+                                    ) =>
+                            {
+                                ip += 2;
                                 continue;
                             }
                             Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec
