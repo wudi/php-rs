@@ -330,6 +330,7 @@ pub(crate) const FUSE_PROPERTY_REDUCTION: u32 = 1 << 30;
 pub(crate) const FUSE_COUNT_ADD: u32 = 1 << 29;
 /// Mark an integer accumulator update fused with its loop increment and test.
 pub(crate) const FUSE_INTEGER_LOOP: u32 = 1 << 28;
+pub(crate) const FUSE_INTEGER_ACCUM_LOOP: u32 = 1 << 27;
 
 /// Resolve both successors of a boolean used by a forward conditional.
 /// A short-circuit jump reaches that conditional only on its taken arm.
@@ -450,6 +451,31 @@ fn mark_fused_integer_loops(ops: &mut [Op]) {
             && branch.jmp as usize == ip
         {
             ops[ip].ext = FUSE_INTEGER_LOOP;
+        } else if add.code == Opcode::Add
+            && add.ext == 0
+            && let Operand::Cv(counter) = increment.op1
+            && add.op1 == Operand::Cv(counter)
+            && matches!(add.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::AssignOp
+            && assign.op1 != Operand::Cv(counter)
+            && matches!(assign.op1, Operand::Cv(_))
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+            && assign.ext == Opcode::Add as u32
+            && increment.code == Opcode::PostInc
+            && increment.result.is_unused()
+            && increment.ext == FUSE_NEXT_BRANCH
+            && compare.code == Opcode::IsSmaller
+            && compare.op1 == increment.op1
+            && matches!(compare.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(compare.result, Operand::Tmp(_))
+            && compare.result != add.result
+            && branch.code == Opcode::JmpNz
+            && branch.op1 == compare.result
+            && branch.jmp as usize == ip
+        {
+            ops[ip].ext = FUSE_INTEGER_ACCUM_LOOP;
         }
     }
 }
