@@ -58,6 +58,8 @@ pub enum Opcode {
     FusedBitAndFetchDim,
     /// Internal superinstruction for integer bitwise-and, FetchDimR, Add and Assign.
     FusedBitAndFetchDimAdd,
+    /// Internal superinstruction for array FeFetchR, Add, Assign and backedge.
+    FusedFeFetchAdd,
     BwXor,
     Pow,
     BwNot,
@@ -449,6 +451,37 @@ fn mark_fused_bitand_dimensions(ops: &mut [Op]) {
             && matches!(fetch.op1, Operand::Cv(_) | Operand::Const(_))
         {
             previous.code = Opcode::FusedBitAndFetchDim;
+        }
+    }
+}
+
+fn mark_fused_foreach_reductions(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(3) {
+        let fetch = ops[ip].clone();
+        let add = ops[ip + 1].clone();
+        let assign = ops[ip + 2].clone();
+        let jump = ops[ip + 3].clone();
+        let Operand::Cv(value) = fetch.op2 else {
+            continue;
+        };
+        if fetch.code == Opcode::FeFetchR
+            && fetch.result.is_unused()
+            && matches!(fetch.op1, Operand::Tmp(_))
+            && add.code == Opcode::Add
+            && add.op1 != fetch.op2
+            && add.op2 == fetch.op2
+            && matches!(add.op1, Operand::Cv(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+            && jump.code == Opcode::Jmp
+            && jump.jmp as usize == ip
+            && let Operand::Cv(acc) = add.op1
+            && acc != value
+        {
+            ops[ip].code = Opcode::FusedFeFetchAdd;
         }
     }
 }
@@ -2041,6 +2074,7 @@ impl OpArrayRef {
         };
         mark_adjacent_branches(ops);
         mark_fused_bitand_dimensions(ops);
+        mark_fused_foreach_reductions(ops);
         mark_adjacent_property_consumers(ops);
         mark_adjacent_calls(ops);
         Self::allocate(payload)

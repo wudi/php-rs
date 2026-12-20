@@ -275,6 +275,64 @@ fn fused_bitand_dimension_add(
     Some((key_slot, result, add_temp, acc, sum))
 }
 
+#[inline(always)]
+fn fused_foreach_add(
+    slots: &[Zval],
+    cold: Option<&mut super::FrameCold>,
+    ops: &[Op],
+    ip: usize,
+) -> Option<(u32, u32, u32, i64, i64)> {
+    let fetch = ops.get(ip)?;
+    let add = ops.get(ip + 1)?;
+    let Operand::Tmp(iter) = fetch.op1 else {
+        return None;
+    };
+    let Operand::Cv(dst) = fetch.op2 else {
+        return None;
+    };
+    let Operand::Cv(acc) = add.op1 else {
+        return None;
+    };
+    let Operand::Tmp(add_temp) = add.result else {
+        return None;
+    };
+    if dst == acc
+        || dst == add_temp
+        || acc == add_temp
+        || !slot_is_safe_overwrite(slots.get(dst as usize)?)
+        || !slot_is_safe_overwrite(slots.get(add_temp as usize)?)
+    {
+        return None;
+    }
+    let cold = cold?;
+    let (next, value) = {
+        let (id, iterator) = cold.iters.last_mut()?;
+        if *id != iter {
+            return None;
+        }
+        let super::iter::FeIter::Arr { arr, pos } = iterator else {
+            return None;
+        };
+        let (next, _, value) = arr.next_valid_entry(*pos, false)?;
+        let Zval::Long(value) = value else {
+            return None;
+        };
+        (next, value)
+    };
+    let Zval::Long(current) = slots.get(acc as usize)? else {
+        return None;
+    };
+    let sum = current.checked_add(value)?;
+    let (id, super::iter::FeIter::Arr { pos, .. }) = cold.iters.last_mut()? else {
+        return None;
+    };
+    if *id != iter {
+        return None;
+    }
+    *pos = next;
+    Some((dst, add_temp, acc, value, sum))
+}
+
 /// A case compares against a retained subject. Only the condition and the
 /// branch's temporary are consumed. Keep the original two instructions
 /// available for warnings, references and user-defined comparisons.
@@ -1916,6 +1974,27 @@ impl Vm<'_> {
                                 write_slot_fast(&mut slots[key_slot as usize], Zval::Undef);
                                 write_slot_fast(&mut slots[result as usize], value);
                                 ip += 2;
+                                continue;
+                            }
+                            Opcode::FusedFeFetchAdd
+                                if let Some((dst, add_temp, acc, value, sum)) =
+                                    fused_foreach_add(
+                                        slots,
+                                        frame.cold.as_deref_mut(),
+                                        ops,
+                                        ip,
+                                    ) =>
+                            {
+                                write_slot_fast(&mut slots[dst as usize], Zval::Long(value));
+                                write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
+                                let target = ops[ip + 3].jmp as usize;
+                                write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
+                                if !can_batch_event_check!() {
+                                    ip = target;
+                                    break;
+                                }
+                                timeout_countdown -= 1;
+                                ip = target;
                                 continue;
                             }
                             Opcode::Add
@@ -5475,6 +5554,13 @@ impl Vm<'_> {
             }
 
             FeResetR | FeResetRw => self.op_fe_reset(fi, op),
+            FusedFeFetchAdd => {
+                let fetch = Op {
+                    code: FeFetchR,
+                    ..op.clone()
+                };
+                self.op_fe_fetch(fi, &fetch);
+            }
             FeFetchR | FeFetchRw => self.op_fe_fetch(fi, op),
             FeFree => {
                 if let Operand::Tmp(t) = op.op1 {
