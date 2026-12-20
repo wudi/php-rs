@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::args::Arguments as CallArgs;
@@ -284,6 +285,7 @@ struct PositionalParams {
 struct SharedFunc {
     positional_values: std::cell::OnceCell<PositionalParams>,
     fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
+    plain_binary_leaf: Cell<u8>,
     func: Func,
     _allocation: FixedHeader<FUNC_REQUEST>,
 }
@@ -300,6 +302,7 @@ impl FuncRef {
         Self(Rc::new(SharedFunc {
             positional_values: std::cell::OnceCell::new(),
             fast_builtin: std::cell::OnceCell::new(),
+            plain_binary_leaf: Cell::new(0),
             func,
             _allocation: allocation,
         }))
@@ -312,6 +315,7 @@ impl FuncRef {
         let shared = Rc::get_mut(&mut this.0).expect("unique function after copying");
         shared.fast_builtin.take();
         shared.positional_values.take();
+        shared.plain_binary_leaf.set(0);
         &mut shared.func
     }
 
@@ -380,6 +384,26 @@ impl FuncRef {
                 None
             }
         })
+    }
+
+    #[inline]
+    pub(crate) fn accepts_plain_binary_leaf(&self) -> bool {
+        match self.0.plain_binary_leaf.get() {
+            1 => true,
+            2 => false,
+            _ => {
+                let eligible = self.params.len() == 2
+                    && self.params.iter().all(|param| {
+                        !param.by_ref
+                            && param.ty.is_none()
+                            && param.default.is_none()
+                            && !param.variadic
+                    })
+                    && self.ret_type.is_none();
+                self.0.plain_binary_leaf.set(if eligible { 1 } else { 2 });
+                eligible
+            }
+        }
     }
 
     pub(crate) fn as_ptr(&self) -> *const Func {

@@ -377,13 +377,7 @@ impl Vm<'_> {
         if let crate::opcode::LeafPlan::BinaryNumeric { code }
         | crate::opcode::LeafPlan::LocalBinaryNumeric { code } = plan
         {
-            if sends.len() != 2
-                || func.params.len() != 2
-                || func.params.iter().any(|param| {
-                    param.by_ref || param.ty.is_some() || param.default.is_some() || param.variadic
-                })
-                || func.ret_type.is_some()
-            {
+            if sends.len() != 2 || !func.accepts_plain_binary_leaf() {
                 return None;
             }
             self.check_leaf_frame(fi, func, result)?;
