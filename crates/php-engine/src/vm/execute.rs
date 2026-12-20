@@ -192,6 +192,31 @@ fn fused_reference_array_scalar_write(slots: &mut [Zval], arr_slot: u32, value_s
 }
 
 #[inline(always)]
+fn fused_reference_array_append_scalar_write(
+    slots: &mut [Zval],
+    arr_slot: u32,
+    value_slot: u32,
+) -> bool {
+    let value = match slots.get(value_slot as usize) {
+        Some(Zval::Long(value)) => *value,
+        _ => return false,
+    };
+    let Some(Zval::Ref(reference)) = slots.get(arr_slot as usize) else {
+        return false;
+    };
+    let Ok(mut target) = reference.0.val.try_borrow_mut() else {
+        return false;
+    };
+    let Zval::Arr(owner) = &mut *target else {
+        return false;
+    };
+    let Some(array) = ArrayHandle::get_mut(owner) else {
+        return false;
+    };
+    array.push_reserved(|| Zval::Long(value))
+}
+
+#[inline(always)]
 fn fused_property_array_scalar_write(
     scope: Option<crate::class::ClassId>,
     slots: &mut [Zval],
@@ -2283,9 +2308,11 @@ impl Vm<'_> {
                                         .get(ip + 1)
                                         .filter(|next| next.code == Opcode::OpData)
                                     && let Operand::Cv(value_slot) = data_op.op1
-                                    && fused_plain_array_append_scalar_write(
+                                    && (fused_plain_array_append_scalar_write(
                                         slots, arr_slot, value_slot,
-                                    ) =>
+                                    ) || fused_reference_array_append_scalar_write(
+                                        slots, arr_slot, value_slot,
+                                    )) =>
                             {
                                 ip += 2;
                                 continue;
