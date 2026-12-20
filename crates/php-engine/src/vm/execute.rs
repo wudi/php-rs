@@ -333,6 +333,50 @@ fn fused_foreach_add(
     Some((dst, add_temp, acc, value, sum))
 }
 
+#[inline(always)]
+fn fused_property_add(
+    this: Option<&crate::object::ZObj>,
+    scope: Option<crate::class::ClassId>,
+    slots: &[Zval],
+    oa: &OpArray,
+    ops: &[Op],
+    ip: usize,
+) -> Option<(u32, u32, u32, i64)> {
+    let fetch = ops.get(ip)?;
+    let add = ops.get(ip + 1)?;
+    let Operand::Tmp(result) = fetch.result else {
+        return None;
+    };
+    let Operand::Cv(acc) = add.op1 else {
+        return None;
+    };
+    let Operand::Tmp(add_temp) = add.result else {
+        return None;
+    };
+    if result == acc
+        || result == add_temp
+        || acc == add_temp
+        || !slot_is_safe_overwrite(slots.get(result as usize)?)
+        || !slot_is_safe_overwrite(slots.get(add_temp as usize)?)
+    {
+        return None;
+    }
+    let object = super::objects::property_receiver(this, slots, fetch.op1)?;
+    if object.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
+        return None;
+    }
+    let offset = oa.property_cache.get(fetch.ext, object.ce().id, scope)?;
+    let value = match object.props.borrow().get(offset)? {
+        Zval::Long(value) => *value,
+        _ => return None,
+    };
+    let Zval::Long(current) = slots.get(acc as usize)? else {
+        return None;
+    };
+    let sum = current.checked_add(value)?;
+    Some((result, add_temp, acc, sum))
+}
+
 /// A case compares against a retained subject. Only the condition and the
 /// branch's temporary are consumed. Keep the original two instructions
 /// available for warnings, references and user-defined comparisons.
@@ -1925,6 +1969,8 @@ impl Vm<'_> {
                         }};
                     }
                     let frame = &mut state.frames[fi];
+                    let property_this = frame.this.as_ref();
+                    let property_scope = frame.scope.as_ref().map(|scope| scope.id);
                     let slots: &mut [Zval] = &mut frame.slots;
                     'pure: loop {
                         let op = &ops[ip];
@@ -1995,6 +2041,24 @@ impl Vm<'_> {
                                 }
                                 timeout_countdown -= 1;
                                 ip = target;
+                                continue;
+                            }
+                            Opcode::FetchObjR
+                                if op.jmp == crate::opcode::FUSE_PROPERTY_REDUCTION
+                                    && let Some((result, add_temp, acc, sum)) =
+                                        fused_property_add(
+                                            property_this,
+                                            property_scope,
+                                            slots,
+                                            &oa,
+                                            ops,
+                                            ip,
+                                        ) =>
+                            {
+                                write_slot_fast(&mut slots[result as usize], Zval::Undef);
+                                write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
+                                write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
+                                ip += 3;
                                 continue;
                             }
                             Opcode::Add

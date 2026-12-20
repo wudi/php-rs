@@ -324,6 +324,8 @@ pub struct Op {
 pub(crate) const FUSE_NEXT_BRANCH: u32 = 1 << 31;
 /// Compound writes handled by the integer result-producing path.
 pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
+/// Mark a literal property read followed by an integer reduction.
+pub(crate) const FUSE_PROPERTY_REDUCTION: u32 = 1 << 30;
 
 /// Resolve both successors of a boolean used by a forward conditional.
 /// A short-circuit jump reaches that conditional only on its taken arm.
@@ -482,6 +484,28 @@ fn mark_fused_foreach_reductions(ops: &mut [Op]) {
             && acc != value
         {
             ops[ip].code = Opcode::FusedFeFetchAdd;
+        }
+    }
+}
+
+fn mark_fused_property_reductions(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(2) {
+        let fetch = ops[ip].clone();
+        let add = ops[ip + 1].clone();
+        let assign = ops[ip + 2].clone();
+        if fetch.code == Opcode::FetchObjR
+            && fetch.ext != 0
+            && matches!(fetch.result, Operand::Tmp(_))
+            && add.code == Opcode::Add
+            && add.op2 == fetch.result
+            && matches!(add.op1, Operand::Cv(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+        {
+            ops[ip].jmp = FUSE_PROPERTY_REDUCTION;
         }
     }
 }
@@ -2076,6 +2100,7 @@ impl OpArrayRef {
         mark_fused_bitand_dimensions(ops);
         mark_fused_foreach_reductions(ops);
         mark_adjacent_property_consumers(ops);
+        mark_fused_property_reductions(ops);
         mark_adjacent_calls(ops);
         Self::allocate(payload)
     }
