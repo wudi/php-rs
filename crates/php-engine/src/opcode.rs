@@ -1256,6 +1256,10 @@ pub(crate) enum LeafPlan {
     None,
     /// A required positional parameter reaches RETURN without a write.
     ReturnArgument,
+    /// Two untyped scalar parameters feed one arithmetic return.
+    BinaryNumeric {
+        code: Opcode,
+    },
     /// On an array, the type test returns true without executing the OR tail.
     ArrayPredicate {
         namespace_fallback: bool,
@@ -1314,7 +1318,8 @@ impl LeafPlan {
     pub(crate) fn accepts_value_args(self, count: usize) -> bool {
         matches!(
             (self, count),
-            (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1) | (Self::ArrayKeyPredicate, 2)
+            (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1)
+                | (Self::ArrayKeyPredicate | Self::BinaryNumeric { .. }, 2)
         )
     }
 }
@@ -1407,6 +1412,19 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(1, recv.result)
     {
         return LeafPlan::ReturnArgument;
+    }
+    if let [first, second, binary, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && matches!(binary.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && binary.op1 == first.result
+        && binary.op2 == second.result
+        && matches!(binary.result, Operand::Tmp(_))
+        && returns(3, binary.result)
+    {
+        return LeafPlan::BinaryNumeric { code: binary.code };
     }
     // Both forms test the unmodified parameter. A namespace call only
     // describes a candidate here. Its binding belongs to the request.

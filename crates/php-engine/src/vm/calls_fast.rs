@@ -352,7 +352,40 @@ impl Vm<'_> {
         if func.params.len() != sends.len() {
             return None;
         }
-        if func.op_array()?.leaf_plan() != crate::opcode::LeafPlan::ReturnArgument {
+        let plan = func.op_array()?.leaf_plan();
+        if let crate::opcode::LeafPlan::BinaryNumeric { code } = plan {
+            if sends.len() != 2
+                || func.params.len() != 2
+                || func.params.iter().any(|param| {
+                    param.by_ref || param.ty.is_some() || param.default.is_some() || param.variadic
+                })
+                || func.ret_type.is_some()
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let (left, right) = (value(&sends[0])?, value(&sends[1])?);
+            let (
+                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+            ) = (left, right)
+            else {
+                return None;
+            };
+            let value = super::ops::plain_numeric_result(code, left, right)?;
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(value);
+        }
+        if plan != crate::opcode::LeafPlan::ReturnArgument {
             return self.array_predicate(fi, func, sends, result);
         }
 
