@@ -2146,6 +2146,19 @@ impl Vm<'_> {
                                 }
                                 continue;
                             }
+                            Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec
+                                if op.result.is_unused()
+                                    && let Operand::Cv(i) = op.op1
+                                    && let Zval::Double(n) = &mut slots[i as usize] =>
+                            {
+                                if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
+                                    *n += 1.0;
+                                } else {
+                                    *n -= 1.0;
+                                }
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::Case | Opcode::CaseStrict => {
                                 // A table is indexed only at the first comparison. If the
                                 // pair straddles an idle timer poll, renew its budget here
