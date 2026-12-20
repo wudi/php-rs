@@ -12,7 +12,7 @@ use crate::builtins::string::{explode_value, substr_value};
 use crate::class::ClassEntry;
 use crate::func::{FastBuiltin, FuncBody, FuncRef, acc};
 use crate::object::ZObj;
-use crate::opcode::{METHOD_NAME_LOWERCASE, Op, Opcode, Operand};
+use crate::opcode::{METHOD_NAME_LOWERCASE, Op, OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 impl super::execute::DispatchCursor<'_> {
@@ -1330,6 +1330,13 @@ impl Vm<'_> {
                 if !callee_oa.auto_globals.is_empty() || func.is_variadic() {
                     return false;
                 }
+                if sends.is_empty()
+                    && let Some(value) =
+                        self.scalar_array_return_value(fi, &func, callee_oa, call.result)
+                {
+                    self.finish_direct_result(fi, ip + 1, call, value);
+                    return true;
+                }
                 if let [_, call] = site
                     && let Some(value) = callee_oa.constant_return()
                     && !func.is_closure()
@@ -1394,6 +1401,48 @@ impl Vm<'_> {
             FuncBody::Builtin(_) => self.try_direct_fused_builtin(fi, ip, site, &func),
             FuncBody::Native(_) | FuncBody::None => false,
         }
+    }
+
+    #[inline]
+    fn scalar_array_return_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        callee_oa: &OpArray,
+        result: Operand,
+    ) -> Option<Zval> {
+        if func.is_closure()
+            || func.returns_ref()
+            || !func.params.is_empty()
+            || func.ret_type.is_some()
+            || callee_oa.num_slots != 0
+            || callee_oa.is_generator
+            || !self.can_omit_literal_result(fi, func, result)
+        {
+            return None;
+        }
+        let Op {
+            code: Opcode::Return,
+            op1: Operand::Const(index),
+            ..
+        } = callee_oa.ops.first()?
+        else {
+            return None;
+        };
+        let Zval::Arr(array) = callee_oa.literals.get(*index as usize)? else {
+            return None;
+        };
+        if array.len() != 1 {
+            return None;
+        }
+        let value = array.get_int(0)?;
+        if !matches!(
+            &*value,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+        ) {
+            return None;
+        }
+        Some(Zval::arr(ZArray::from_list(vec![value.to_value()])))
     }
 
     // Keep builtin argument scratch space off the user function call path.
