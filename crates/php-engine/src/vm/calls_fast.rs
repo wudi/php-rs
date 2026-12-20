@@ -1345,6 +1345,19 @@ impl Vm<'_> {
                     self.finish_direct_result(fi, ip + 1, call, value.clone());
                     return true;
                 }
+                let leaf_plan = callee_oa.leaf_plan();
+                let numeric_leaf = matches!(
+                    leaf_plan,
+                    crate::opcode::LeafPlan::BinaryNumeric { .. }
+                        | crate::opcode::LeafPlan::LocalBinaryNumeric { .. }
+                );
+                if numeric_leaf
+                    && leaf_plan.accepts_value_args(sends.len())
+                    && let Some(value) = self.try_value_leaf(fi, &func, sends, call.result)
+                {
+                    self.finish_direct_result(fi, ip + site.len() - 1, call, value);
+                    return true;
+                }
                 // Validate sends once for both the leaf and frame paths.
                 // An ineligible reference must go back to ordinary SEND.
                 // A single surplus scalar is kept in the frame tail. It is
@@ -1355,7 +1368,8 @@ impl Vm<'_> {
                 else {
                     return false;
                 };
-                if callee_oa.leaf_plan().accepts_value_args(sends.len())
+                if !numeric_leaf
+                    && leaf_plan.accepts_value_args(sends.len())
                     && let Some(value) = self.try_value_leaf(fi, &func, sends, call.result)
                 {
                     self.finish_direct_result(fi, ip + site.len() - 1, call, value);
