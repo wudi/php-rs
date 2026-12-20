@@ -236,7 +236,7 @@ fn fused_bitand_dimension_add(
     literals: &[Zval],
     ops: &[Op],
     ip: usize,
-) -> Option<(u32, u32, u32, u32, i64)> {
+) -> Option<(u32, u32, u32, u32, i64, bool)> {
     let op = ops.get(ip)?;
     let fetch = ops.get(ip + 1)?;
     let add = ops.get(ip + 2)?;
@@ -261,9 +261,13 @@ fn fused_bitand_dimension_add(
     {
         return None;
     }
-    if !slot_is_safe_overwrite(slots.get(key_slot as usize)?)
-        || !slot_is_safe_overwrite(slots.get(result as usize)?)
-        || !slot_is_safe_overwrite(slots.get(add_temp as usize)?)
+    let temps_undef = slots.get(key_slot as usize)?.is_undef()
+        && slots.get(result as usize)?.is_undef()
+        && slots.get(add_temp as usize)?.is_undef();
+    if !temps_undef
+        && (!slot_is_safe_overwrite(slots.get(key_slot as usize)?)
+            || !slot_is_safe_overwrite(slots.get(result as usize)?)
+            || !slot_is_safe_overwrite(slots.get(add_temp as usize)?))
     {
         return None;
     }
@@ -287,7 +291,7 @@ fn fused_bitand_dimension_add(
         return None;
     };
     let sum = current.checked_add(value)?;
-    Some((key_slot, result, add_temp, acc, sum))
+    Some((key_slot, result, add_temp, acc, sum, temps_undef))
 }
 
 #[inline(always)]
@@ -2034,12 +2038,20 @@ impl Vm<'_> {
                                 continue;
                             }
                             Opcode::FusedBitAndFetchDimAdd
-                                if let Some((key_slot, result, add_temp, acc, sum)) =
-                                    fused_bitand_dimension_add(slots, literals, ops, ip) =>
+                                if let Some((
+                                    key_slot,
+                                    result,
+                                    add_temp,
+                                    acc,
+                                    sum,
+                                    temps_undef,
+                                )) = fused_bitand_dimension_add(slots, literals, ops, ip) =>
                             {
-                                write_slot_fast(&mut slots[key_slot as usize], Zval::Undef);
-                                write_slot_fast(&mut slots[result as usize], Zval::Undef);
-                                write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
+                                if !temps_undef {
+                                    write_slot_fast(&mut slots[key_slot as usize], Zval::Undef);
+                                    write_slot_fast(&mut slots[result as usize], Zval::Undef);
+                                    write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
+                                }
                                 write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
                                 ip += 4;
                                 continue;
