@@ -1260,6 +1260,11 @@ pub(crate) enum LeafPlan {
     BinaryNumeric {
         code: Opcode,
     },
+    /// A local is initialized from the first parameter and updated by the
+    /// second parameter before it reaches RETURN.
+    LocalBinaryNumeric {
+        code: Opcode,
+    },
     /// On an array, the type test returns true without executing the OR tail.
     ArrayPredicate {
         namespace_fallback: bool,
@@ -1320,6 +1325,7 @@ impl LeafPlan {
             (self, count),
             (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1)
                 | (Self::ArrayKeyPredicate | Self::BinaryNumeric { .. }, 2)
+                | (Self::LocalBinaryNumeric { .. }, 2)
         )
     }
 }
@@ -1425,6 +1431,33 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(3, binary.result)
     {
         return LeafPlan::BinaryNumeric { code: binary.code };
+    }
+    if let [first, second, init, update, ret, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && init.code == Opcode::Assign
+        && let Operand::Cv(local) = init.op1
+        && local != 1
+        && init.op2 == first.result
+        && init.result.is_unused()
+        && update.code == Opcode::AssignOp
+        && update.op1 == Operand::Cv(local)
+        && update.op2 == second.result
+        && update.result.is_unused()
+        && matches!(update.ext, x if x == Opcode::Add as u32 || x == Opcode::Sub as u32 || x == Opcode::Mul as u32)
+        && ret.code == Opcode::Return
+        && ret.op1 == Operand::Cv(local)
+    {
+        return LeafPlan::LocalBinaryNumeric {
+            code: match update.ext {
+                x if x == Opcode::Add as u32 => Opcode::Add,
+                x if x == Opcode::Sub as u32 => Opcode::Sub,
+                x if x == Opcode::Mul as u32 => Opcode::Mul,
+                _ => unreachable!(),
+            },
+        };
     }
     // Both forms test the unmodified parameter. A namespace call only
     // describes a candidate here. Its binding belongs to the request.

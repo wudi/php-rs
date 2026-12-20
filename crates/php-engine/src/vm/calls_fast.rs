@@ -353,7 +353,9 @@ impl Vm<'_> {
             return None;
         }
         let plan = func.op_array()?.leaf_plan();
-        if let crate::opcode::LeafPlan::BinaryNumeric { code } = plan {
+        if let crate::opcode::LeafPlan::BinaryNumeric { code }
+        | crate::opcode::LeafPlan::LocalBinaryNumeric { code } = plan
+        {
             if sends.len() != 2
                 || func.params.len() != 2
                 || func.params.iter().any(|param| {
