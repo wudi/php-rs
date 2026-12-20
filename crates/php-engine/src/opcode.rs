@@ -328,6 +328,8 @@ pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
 pub(crate) const FUSE_PROPERTY_REDUCTION: u32 = 1 << 30;
 /// Mark a count followed by an integer accumulator update.
 pub(crate) const FUSE_COUNT_ADD: u32 = 1 << 29;
+/// Mark an integer accumulator update fused with its loop increment and test.
+pub(crate) const FUSE_INTEGER_LOOP: u32 = 1 << 28;
 
 /// Resolve both successors of a boolean used by a forward conditional.
 /// A short-circuit jump reaches that conditional only on its taken arm.
@@ -413,6 +415,41 @@ fn mark_adjacent_branches(ops: &mut [Op]) {
             && branch.op1 == op.result
         {
             ops[ip].ext = FUSE_NEXT_BRANCH;
+        }
+    }
+}
+
+fn mark_fused_integer_loops(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(4) {
+        let add = &ops[ip];
+        let assign = &ops[ip + 1];
+        let increment = &ops[ip + 2];
+        let compare = &ops[ip + 3];
+        let branch = &ops[ip + 4];
+        if add.code == Opcode::Add
+            && add.ext == 0
+            && matches!(add.op1, Operand::Cv(_))
+            && matches!(add.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+            && increment.code == Opcode::PostInc
+            && increment.result.is_unused()
+            && increment.ext == FUSE_NEXT_BRANCH
+            && matches!(increment.op1, Operand::Cv(_))
+            && increment.op1 != add.op1
+            && compare.code == Opcode::IsSmaller
+            && compare.op1 == increment.op1
+            && matches!(compare.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(compare.result, Operand::Tmp(_))
+            && compare.result != add.result
+            && branch.code == Opcode::JmpNz
+            && branch.op1 == compare.result
+            && branch.jmp as usize == ip
+        {
+            ops[ip].ext = FUSE_INTEGER_LOOP;
         }
     }
 }
@@ -2142,6 +2179,7 @@ impl OpArrayRef {
             std::sync::Arc::new(dispatch)
         };
         mark_adjacent_branches(ops);
+        mark_fused_integer_loops(ops);
         mark_fused_bitand_dimensions(ops);
         mark_fused_foreach_reductions(ops);
         mark_adjacent_property_consumers(ops);

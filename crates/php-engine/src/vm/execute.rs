@@ -1434,6 +1434,52 @@ fn try_numeric(slots: &mut [Zval], literals: &[Zval], ops: &[Op], ip: usize) -> 
 }
 
 #[inline(always)]
+fn fused_integer_loop(
+    slots: &[Zval],
+    literals: &[Zval],
+    ops: &[Op],
+    ip: usize,
+) -> Option<(u32, i64, u32, i64, bool, usize)> {
+    let add = ops.get(ip)?;
+    if add.ext != crate::opcode::FUSE_INTEGER_LOOP {
+        return None;
+    }
+    let increment = ops.get(ip + 2)?;
+    let compare = ops.get(ip + 3)?;
+    let branch = ops.get(ip + 4)?;
+    let Operand::Cv(acc) = add.op1 else {
+        return None;
+    };
+    let Operand::Cv(counter) = increment.op1 else {
+        return None;
+    };
+    let Operand::Tmp(add_temp) = add.result else {
+        return None;
+    };
+    let Operand::Tmp(compare_temp) = compare.result else {
+        return None;
+    };
+    if !slots.get(add_temp as usize)?.is_undef() || !slots.get(compare_temp as usize)?.is_undef() {
+        return None;
+    }
+    let Zval::Long(left) = slots.get(acc as usize)? else {
+        return None;
+    };
+    let right = local_or_literal_int(slots, literals, add.op2)?;
+    let sum = left.checked_add(right)?;
+    let Zval::Long(current) = slots.get(counter as usize)? else {
+        return None;
+    };
+    let next = current.checked_add(1)?;
+    let limit = match compare.op2 {
+        Operand::Cv(i) if i == acc => sum,
+        Operand::Cv(i) if i == counter => next,
+        operand => local_or_literal_int(slots, literals, operand)?,
+    };
+    Some((acc, sum, counter, next, next < limit, branch.jmp as usize))
+}
+
+#[inline(always)]
 pub(super) fn slot_is_safe_overwrite(slot: &Zval) -> bool {
     matches!(
         slot,
@@ -2264,6 +2310,23 @@ impl Vm<'_> {
                                 write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
                                 write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
                                 ip += 3;
+                                continue;
+                            }
+                            Opcode::Add
+                                if let Some((acc, sum, counter, next, repeat, target)) =
+                                    fused_integer_loop(slots, literals, ops, ip) =>
+                            {
+                                write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
+                                write_slot_fast(&mut slots[counter as usize], Zval::Long(next));
+                                if repeat {
+                                    if !can_batch_event_check!() {
+                                        break;
+                                    }
+                                    timeout_countdown -= 1;
+                                    ip = target;
+                                } else {
+                                    ip += 5;
+                                }
                                 continue;
                             }
                             Opcode::Add
