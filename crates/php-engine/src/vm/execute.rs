@@ -3978,7 +3978,7 @@ impl Vm<'_> {
                         return;
                     }
                     if self.safepoint.get() == 0 {
-                        ip = cursor.ip + 1;
+                        ip = self.frames[fi].ip as usize;
                         continue;
                     }
                     // A frameless call may have queued a destructor while

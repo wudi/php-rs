@@ -267,6 +267,27 @@ fn fast_substr_compare(
 impl Vm<'_> {
     #[inline]
     fn finish_direct_result(&mut self, fi: usize, end: usize, call: &Op, value: Zval) {
+        if call.ext & crate::compile::stmt::RESULT_UNUSED == 0
+            && matches!(
+                value,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            )
+            && let Operand::Tmp(temp) = call.result
+            && let Some(next) = self.frames[fi]
+                .oa
+                .as_ref()
+                .and_then(|oa| oa.ops.get(end + 1))
+            && next.code == Opcode::Assign
+            && next.op2 == Operand::Tmp(temp)
+            && next.result.is_unused()
+            && let Operand::Cv(destination) = next.op1
+            && !matches!(self.frames[fi].slots[destination as usize], Zval::Ref(_))
+        {
+            self.frames[fi].slots[temp as usize] = Zval::Undef;
+            self.frames[fi].slots[destination as usize] = value;
+            self.frames[fi].ip = (end + 2) as u32;
+            return;
+        }
         self.frames[fi].ip = end as u32 + 1;
         if call.ext & crate::compile::stmt::RESULT_UNUSED == 0 {
             self.set(fi, call.result, value);
