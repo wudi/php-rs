@@ -326,6 +326,8 @@ pub(crate) const FUSE_NEXT_BRANCH: u32 = 1 << 31;
 pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
 /// Mark a literal property read followed by an integer reduction.
 pub(crate) const FUSE_PROPERTY_REDUCTION: u32 = 1 << 30;
+/// Mark a count followed by an integer accumulator update.
+pub(crate) const FUSE_COUNT_ADD: u32 = 1 << 29;
 
 /// Resolve both successors of a boolean used by a forward conditional.
 /// A short-circuit jump reaches that conditional only on its taken arm.
@@ -506,6 +508,28 @@ fn mark_fused_property_reductions(ops: &mut [Op]) {
             && assign.result.is_unused()
         {
             ops[ip].jmp = FUSE_PROPERTY_REDUCTION;
+        }
+    }
+}
+
+fn mark_fused_count_add(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(2) {
+        let count = &ops[ip];
+        let add = &ops[ip + 1];
+        let assign = &ops[ip + 2];
+        if count.code == Opcode::Count
+            && matches!(count.op1, Operand::Cv(_))
+            && matches!(count.result, Operand::Tmp(_))
+            && add.code == Opcode::Add
+            && matches!(add.op1, Operand::Cv(_))
+            && add.op2 == count.result
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+        {
+            ops[ip].jmp = FUSE_COUNT_ADD;
         }
     }
 }
@@ -2122,6 +2146,7 @@ impl OpArrayRef {
         mark_fused_foreach_reductions(ops);
         mark_adjacent_property_consumers(ops);
         mark_fused_property_reductions(ops);
+        mark_fused_count_add(ops);
         mark_adjacent_calls(ops);
         Self::allocate(payload)
     }

@@ -396,6 +396,45 @@ fn fused_property_add(
     Some((result, add_temp, acc, sum))
 }
 
+#[inline(always)]
+fn fused_count_add(slots: &mut [Zval], ops: &[Op], ip: usize) -> Option<()> {
+    let count = &ops[ip];
+    let add = &ops[ip + 1];
+    let assign = &ops[ip + 2];
+    let Operand::Cv(array_slot) = count.op1 else {
+        return None;
+    };
+    let Operand::Tmp(count_temp) = count.result else {
+        return None;
+    };
+    let (Operand::Cv(acc), Operand::Tmp(add_temp)) = (add.op1, add.result) else {
+        return None;
+    };
+    if add.op2 != count.result
+        || assign.op1 != add.op1
+        || assign.op2 != add.result
+        || count_temp == add_temp
+        || count_temp == acc
+        || add_temp == acc
+        || !slot_is_safe_overwrite(slots.get(count_temp as usize)?)
+        || !slot_is_safe_overwrite(slots.get(add_temp as usize)?)
+    {
+        return None;
+    }
+    let Zval::Arr(array) = slots.get(array_slot as usize)? else {
+        return None;
+    };
+    let Zval::Long(current) = slots.get(acc as usize)? else {
+        return None;
+    };
+    let size = i64::try_from(array.len()).ok()?;
+    let sum = current.checked_add(size)?;
+    write_slot_fast(&mut slots[acc as usize], Zval::Long(sum));
+    write_slot_fast(&mut slots[count_temp as usize], Zval::Undef);
+    write_slot_fast(&mut slots[add_temp as usize], Zval::Undef);
+    Some(())
+}
+
 /// A case compares against a retained subject. Only the condition and the
 /// branch's temporary are consumed. Keep the original two instructions
 /// available for warnings, references and user-defined comparisons.
@@ -2337,6 +2376,13 @@ impl Vm<'_> {
                                     Operand::Tmp(i) => store_temporary(slots, ops, ip, i, key),
                                     _ => ip + 1,
                                 };
+                                continue;
+                            }
+                            Opcode::Count
+                                if op.jmp == crate::opcode::FUSE_COUNT_ADD
+                                    && fused_count_add(slots, ops, ip).is_some() =>
+                            {
+                                ip += 3;
                                 continue;
                             }
                             Opcode::Strlen | Opcode::Count
