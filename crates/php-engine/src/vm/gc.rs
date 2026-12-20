@@ -500,7 +500,6 @@ struct Graph {
 
 impl Graph {
     fn reserve(&self, additional: usize) {
-        let _metadata = crate::mem::pause();
         let mut registry = self.registry.borrow_mut();
         registry.indices.reserve(additional);
         registry.entries.reserve(additional);
@@ -513,7 +512,6 @@ impl Graph {
     #[inline]
     fn remember(&self, id: Identity, handle: impl FnOnce() -> WeakNode) -> Key {
         // Both the index and the weak handles are collector bookkeeping.
-        let _metadata = crate::mem::pause();
         let Registry { indices, entries } = &mut *self.registry.borrow_mut();
         let key = *indices.entry(id).or_insert_with(|| {
             entries.push((id, None));
@@ -1348,6 +1346,10 @@ impl Vm<'_> {
     /// One collection pass. Returns the count, roots scanned, and, if destructors ran, the
     /// objects to keep as roots for the rerun.
     fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, usize, Option<Vec<ZObj>>) {
+        // The complete collection pass owns only collector bookkeeping. Keep
+        // its allocations outside the request heap accounting, including root
+        // discovery before the graph is built.
+        let _gc_pause = crate::mem::pause();
         let graph = Graph::default();
         // possible roots, in buffer order
         let mut roots: Vec<KernelRc<ZObject>> = Vec::new();
@@ -1441,9 +1443,6 @@ impl Vm<'_> {
         }
         set_flag(GC_FLAG_COLLECTING, true);
         STATS.with(|s| s.borrow_mut().runs += 1);
-        // PHP's GC uses its own allocator arena, not request memory: these
-        // Rust maps must not count against memory_limit or trip a second OOM.
-        let _gc_pause = crate::mem::pause();
         let mut c = Collector {
             graph,
             nodes: Vec::with_capacity(root_count),
