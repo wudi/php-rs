@@ -151,6 +151,27 @@ fn fused_plain_array_scalar_write(slots: &mut [Zval], arr_slot: u32, value_slot:
     array.overwrite_packed_scalar(0, Zval::Long(value))
 }
 
+#[inline(always)]
+fn fused_reference_array_scalar_write(slots: &mut [Zval], arr_slot: u32, value_slot: u32) -> bool {
+    let value = match slots.get(value_slot as usize) {
+        Some(Zval::Long(value)) => *value,
+        _ => return false,
+    };
+    let Some(Zval::Ref(reference)) = slots.get(arr_slot as usize) else {
+        return false;
+    };
+    let Ok(mut target) = reference.0.val.try_borrow_mut() else {
+        return false;
+    };
+    let Zval::Arr(owner) = &mut *target else {
+        return false;
+    };
+    let Some(array) = ArrayHandle::get_mut(&mut *owner) else {
+        return false;
+    };
+    array.overwrite_packed_scalar(0, Zval::Long(value))
+}
+
 /// The caller checks the result slot and decides whether to fuse a branch.
 /// Only consume temporaries that cannot run a destructor on their last drop.
 #[inline]
@@ -2171,9 +2192,11 @@ impl Vm<'_> {
                                         .filter(|next| next.code == Opcode::OpData)
                                         .map(|next| next.op1)
                                     && let Operand::Cv(value_slot) = data_op
-                                    && fused_plain_array_scalar_write(
+                                    && (fused_plain_array_scalar_write(
                                         slots, arr_slot, value_slot,
-                                    ) =>
+                                    ) || fused_reference_array_scalar_write(
+                                        slots, arr_slot, value_slot,
+                                    )) =>
                             {
                                 ip += 2;
                                 continue;
