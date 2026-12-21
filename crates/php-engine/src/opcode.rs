@@ -331,6 +331,8 @@ pub(crate) const FUSE_COUNT_ADD: u32 = 1 << 29;
 /// Mark an integer accumulator update fused with its loop increment and test.
 pub(crate) const FUSE_INTEGER_LOOP: u32 = 1 << 28;
 pub(crate) const FUSE_INTEGER_ACCUM_LOOP: u32 = 1 << 27;
+/// Mark a pure scalar expression feeding a unary numeric user call.
+pub(crate) const FUSE_PURE_NUMERIC_CALL: u32 = 1 << 26;
 
 /// Resolve both successors of a boolean used by a forward conditional.
 /// A short-circuit jump reaches that conditional only on its taken arm.
@@ -699,6 +701,30 @@ fn property_call_span(ops: &[Op]) -> Option<u32> {
     None
 }
 
+/// A single integer bitwise expression can be evaluated directly for a
+/// unary numeric leaf call. Runtime guards keep non-integer conversions on
+/// the original opcode path.
+fn pure_numeric_call(ops: &[Op]) -> bool {
+    let [init, expr, send, call, ..] = ops else {
+        return false;
+    };
+    matches!(
+        init.code,
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName
+    ) && matches!(init.op2, Operand::Const(_))
+        && expr.code == Opcode::BwAnd
+        && matches!(expr.op1, Operand::Cv(_) | Operand::Const(_))
+        && matches!(expr.op2, Operand::Cv(_) | Operand::Const(_))
+        && matches!(expr.result, Operand::Tmp(_))
+        && send.code == Opcode::SendVal
+        && send.op1 == expr.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_FROM_CALL == 0
+        && (send.ext & crate::compile::expr::SEND_ARGS) == 1
+        && call.code == Opcode::DoFcall
+        && call.result != expr.result
+}
+
 /// Keep the original instructions so the VM can resume at any send/call
 /// boundary.
 fn mark_adjacent_calls(ops: &mut [Op]) {
@@ -724,7 +750,13 @@ fn mark_adjacent_calls(ops: &mut [Op]) {
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName
             ) {
                 ops[ip].ext = if ops[ip].jmp == 0 {
-                    property_call_span(&ops[ip..]).unwrap_or(0)
+                    property_call_span(&ops[ip..]).unwrap_or_else(|| {
+                        if pure_numeric_call(&ops[ip..]) {
+                            FUSE_PURE_NUMERIC_CALL
+                        } else {
+                            0
+                        }
+                    })
                 } else {
                     0
                 };

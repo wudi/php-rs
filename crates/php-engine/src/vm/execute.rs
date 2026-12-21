@@ -4278,13 +4278,34 @@ impl Vm<'_> {
                         self.frames[fi].ip = ip as u32 + 1;
                         direct_call = self.try_direct_fused_fcall(fi, &mut cursor);
                     }
-                    Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.ext != 0 => {
+                    Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                        if op.ext == crate::opcode::FUSE_PURE_NUMERIC_CALL => {}
+                    Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                        if op.ext != 0 && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
+                    {
                         self.frames[fi].ip = ip as u32 + 1;
                         direct_call = self.try_property_builtin(fi, &mut cursor);
                     }
                     Opcode::DoFcall => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        direct_call = self.try_fast_do_fcall_user(fi, op);
+                        let pure_unary_call = ip >= 3
+                            && ops[ip - 3].ext == crate::opcode::FUSE_PURE_NUMERIC_CALL
+                            && self.frames[fi].calls.last().is_some_and(|call| {
+                                matches!(
+                                    &call.func.body,
+                                    crate::func::FuncBody::User(callee)
+                                        if matches!(
+                                            callee.leaf_plan(),
+                                            crate::opcode::LeafPlan::UnaryNumeric { .. }
+                                        )
+                                )
+                            });
+                        direct_call = if pure_unary_call {
+                            self.try_pending_pure_unary_leaf(fi, op)
+                                || self.try_fast_do_fcall_user(fi, op)
+                        } else {
+                            self.try_fast_do_fcall_user(fi, op)
+                        };
                     }
                     Opcode::Return
                         if fi == base

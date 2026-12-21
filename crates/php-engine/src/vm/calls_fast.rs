@@ -359,6 +359,42 @@ impl Vm<'_> {
             .then_some(())
     }
 
+    #[inline(always)]
+    fn unary_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        code: Opcode,
+        value: &Zval,
+        result: Operand,
+    ) -> Option<Zval> {
+        let param = func.params.first()?;
+        if func.params.len() != 1
+            || param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || !matches!(value, Zval::Long(_))
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let value = super::ops::plain_numeric_result(code, value, value)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
     /// Both callers validated the positional sends and the plan's arity.
     #[inline(always)]
     fn try_value_leaf(
@@ -403,39 +439,13 @@ impl Vm<'_> {
             return Some(value);
         }
         if let crate::opcode::LeafPlan::UnaryNumeric { code } = plan {
-            if sends.len() != 1 {
-                return None;
-            }
-            let param = func.params.first()?;
-            if param.by_ref || param.default.is_some() || param.variadic {
-                return None;
-            }
-            self.check_leaf_frame(fi, func, result)?;
             let frame = &self.frames[fi];
             let value = match sends[0].op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
                 Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
                 _ => return None,
             };
-            if !matches!(value, Zval::Long(_))
-                || param
-                    .ty
-                    .as_ref()
-                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
-            {
-                return None;
-            }
-            let value = super::ops::plain_numeric_result(code, value, value)?;
-            if func
-                .ret_type
-                .as_ref()
-                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
-            {
-                return None;
-            }
-            #[cfg(feature = "vm-profile")]
-            crate::vm_profile::count(|c| &c.binary_numeric_returns);
-            return Some(value);
+            return self.unary_numeric_leaf_value(fi, func, code, value, result);
         }
         if plan != crate::opcode::LeafPlan::ReturnArgument {
             return self.array_predicate(fi, func, sends, result);
@@ -1275,6 +1285,56 @@ impl Vm<'_> {
         cursor: &mut super::execute::DispatchCursor<'_>,
     ) -> bool {
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| self.try_function_at(fi, ip, site))
+    }
+
+    /// A pure bitwise expression has already filled a pending positional
+    /// argument. Omit only the user frame, keeping the ordinary expression
+    /// and SEND side effects intact.
+    pub(super) fn try_pending_pure_unary_leaf(&mut self, fi: usize, op: &Op) -> bool {
+        let Some(call_ip) = self.frames[fi].ip.checked_sub(1).map(|ip| ip as usize) else {
+            return false;
+        };
+        let Some(oa) = self.frames[fi].oa.as_ref() else {
+            return false;
+        };
+        if call_ip < 3 || oa.ops[call_ip - 3].ext != crate::opcode::FUSE_PURE_NUMERIC_CALL {
+            return false;
+        }
+        let Some(call) = self.frames[fi].calls.last() else {
+            return false;
+        };
+        if call.has_named
+            || call.named.is_some()
+            || call.magic_name.is_some()
+            || call.this.is_some()
+            || call.closure.is_some()
+            || call.is_ctor
+            || call.dynamic
+            || call.extra_named
+            || call.args.len() != 1
+            || call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+        {
+            return false;
+        }
+        let FuncBody::User(callee_oa) = &call.func.body else {
+            return false;
+        };
+        if !callee_oa.auto_globals.is_empty() || call.func.is_variadic() {
+            return false;
+        }
+        let crate::opcode::LeafPlan::UnaryNumeric { code } = callee_oa.leaf_plan() else {
+            return false;
+        };
+        let Some(argument) = call.args.first() else {
+            return false;
+        };
+        let Some(value) = self.unary_numeric_leaf_value(fi, &call.func, code, argument, op.result)
+        else {
+            return false;
+        };
+        self.frames[fi].calls.pop();
+        self.finish_direct_result(fi, call_ip, op, value);
+        true
     }
 
     /// A property path may be passed by reference or trigger user code.

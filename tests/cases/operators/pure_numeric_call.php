@@ -1,0 +1,18 @@
+<?php
+function square_int(int $x): int {
+    return $x * $x;
+}
+function square_any($x) {
+    return $x * $x;
+}
+function choose_int(int $x): int {
+    return $x < 4 ? $x + 1 : $x - 1;
+}
+
+var_dump(square_int(11 & 7), square_any(11 & 7), choose_int(11 & 7));
+
+$value = 11;
+$alias =& $value;
+var_dump(square_int($value & 7), square_any($alias & 7));
+
+var_dump(square_any('11' & '7'));
