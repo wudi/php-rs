@@ -35,6 +35,13 @@ pub struct GcStats {
     pub free_ns: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct GcScratch {
+    roots: Vec<KernelRc<ZObject>>,
+    refs: Vec<KernelRc<Reference>>,
+    slots: Vec<Option<Key>>,
+}
+
 /// `hrtime()`: a monotonic nanosecond clock.
 fn hrtime() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1223,10 +1230,10 @@ impl Collector {
 /// `keys` is the buffer in slot order, including the unused holes removal
 /// left behind; black roots are holes too. The result is the buffer PHP walks
 /// when it calls destructors.
-fn compact_white_roots(mut buf: Vec<Option<Key>>, c: &Collector) -> Vec<Key> {
+fn compact_white_roots(buf: &mut Vec<Option<Key>>, c: &Collector) -> Vec<Key> {
     // Keep the unused index zero from the original root buffer.
     let mut whites = 0;
-    for slot in &mut buf {
+    for slot in &mut *buf {
         if slot.is_some_and(|k| c.get(k).is_some_and(|n| n.color == Color::White)) {
             whites += 1;
         } else {
@@ -1259,7 +1266,9 @@ fn compact_white_roots(mut buf: Vec<Option<Key>>, c: &Collector) -> Vec<Key> {
             }
         }
     }
-    buf.into_iter().flatten().collect()
+    let out = buf.iter().flatten().copied().collect();
+    buf.clear();
+    out
 }
 
 fn needs_dtor(o: &ZObject) -> bool {
@@ -1319,11 +1328,12 @@ impl Vm<'_> {
         let start = hrtime();
         let mut total = 0;
         let mut roots_scanned = 0u64;
+        let mut scratch = std::mem::take(&mut self.gc_scratch);
         // objects whose destructors ran stay (as zombies) in the buffer
         let mut carry: Vec<ZObj> = Vec::new();
         let mut rerun = false;
         loop {
-            let (count, scanned, next) = self.gc_run(std::mem::take(&mut carry));
+            let (count, scanned, next) = self.gc_run(std::mem::take(&mut carry), &mut scratch);
             total += count;
             roots_scanned = roots_scanned.saturating_add(scanned as u64);
             if let Some(next) = next {
@@ -1340,24 +1350,32 @@ impl Vm<'_> {
         let elapsed = hrtime().saturating_sub(start);
         STATS.with(|s| s.borrow_mut().collector_ns += elapsed);
         crate::metrics::record_gc_run(automatic, total as u64, roots_scanned, elapsed);
+        self.gc_scratch = scratch;
         total as i64
     }
 
     /// One collection pass. Returns the count, roots scanned, and, if destructors ran, the
     /// objects to keep as roots for the rerun.
-    fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, usize, Option<Vec<ZObj>>) {
+    fn gc_run(
+        &mut self,
+        carry: Vec<ZObj>,
+        scratch: &mut GcScratch,
+    ) -> (usize, usize, Option<Vec<ZObj>>) {
         // The complete collection pass owns only collector bookkeeping. Keep
         // its allocations outside the request heap accounting, including root
         // discovery before the graph is built.
         let _gc_pause = crate::mem::pause();
         let graph = Graph::default();
         // possible roots, in buffer order
-        let mut roots: Vec<KernelRc<ZObject>> = Vec::new();
-        let mut refs: Vec<KernelRc<Reference>> = Vec::new();
+        let roots = &mut scratch.roots;
+        roots.clear();
+        let refs = &mut scratch.refs;
+        refs.clear();
         // slot order, holes included: `gc_compact` needs them to decide
         // which end of the buffer a white root moves to. Index zero
         // is reserved for the sentinel used by gc_compact.
-        let mut slots = Vec::new();
+        let slots = &mut scratch.slots;
+        slots.clear();
         let mut root_count = 0;
         for o in &carry {
             o.gc_idx.set(0);
@@ -1384,6 +1402,9 @@ impl Vm<'_> {
         {
             let _metadata = crate::mem::pause();
             if root_count == 0 && live == 0 {
+                roots.clear();
+                refs.clear();
+                slots.clear();
                 return (0, 0, None);
             }
             graph.reserve(live);
@@ -1439,6 +1460,9 @@ impl Vm<'_> {
         // occupy a contiguous prefix even when slots contain holes.
         debug_assert_eq!(root_count, graph.len());
         if root_count == 0 {
+            roots.clear();
+            refs.clear();
+            slots.clear();
             return (0, root_count, None);
         }
         set_flag(GC_FLAG_COLLECTING, true);
@@ -1490,7 +1514,7 @@ impl Vm<'_> {
         for &k in &starts {
             count += c.collect_white(k, &mut garbage, &mut work);
         }
-        drop(refs);
+        refs.clear();
         // keep everything alive while we work
         let mut held_objs: Vec<ZObj> = Vec::new();
         // Arrays and references have no handles, but dismantling an object's
@@ -1522,7 +1546,7 @@ impl Vm<'_> {
         // here also matches PHP: their handles are gone before the
         // destructors run, so a destructor sees itself at refcount 1.
         let mut weak_alive: Vec<ZObj> = Vec::new();
-        for rc in roots {
+        for rc in roots.drain(..) {
             let o = ZObj::from_rc(rc);
             if crate::builtins::classobj::has_registered_maps()
                 && c.get(c.graph.object_key(o.as_ptr())).unwrap().color != Color::Dead

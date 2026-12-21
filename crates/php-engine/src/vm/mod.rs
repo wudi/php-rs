@@ -505,6 +505,7 @@ pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
 pub struct VmState {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
+    pub(crate) gc_scratch: crate::vm::gc::GcScratch,
     pub frames: FrameStack,
     parked_chain: Option<generator::ParkedChain>,
     pub functions: crate::array::FastHashMap<ZStr, FuncRef>,
@@ -1121,6 +1122,7 @@ impl Vm<'_> {
         let state = VmState {
             request_identity,
             abandoning: false,
+            gc_scratch: Default::default(),
             frames: FrameStack::new(),
             parked_chain: None,
             functions: Default::default(),
