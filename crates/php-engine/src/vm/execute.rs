@@ -148,7 +148,7 @@ fn fused_plain_array_scalar_write(slots: &mut [Zval], arr_slot: u32, value_slot:
     let Some(array) = ArrayHandle::get_mut(owner) else {
         return false;
     };
-    array.overwrite_packed_scalar(0, Zval::Long(value))
+    array.overwrite_packed_long(0, value)
 }
 
 #[inline(always)]

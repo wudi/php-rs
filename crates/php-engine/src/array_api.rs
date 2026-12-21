@@ -485,6 +485,28 @@ impl ZArray {
             .is_some_and(|slot| Self::overwrite_scalar(slot, value))
     }
 
+    #[inline(always)]
+    pub(crate) fn overwrite_packed_long(&self, idx: usize, value: i64) -> bool {
+        let mut body = self.body.borrow_for_scalar_overwrite();
+        if body.storage_flags.get() & 1 != 0 {
+            return false;
+        }
+        let ArrayData::Packed(slots) = &mut body.data else {
+            return false;
+        };
+        let Some(slot) = slots.get_mut(idx) else {
+            return false;
+        };
+        let Some(current) = slot.unshared_mut() else {
+            return false;
+        };
+        if !matches!(current, Zval::Long(_)) {
+            return false;
+        }
+        *current = Zval::Long(value);
+        true
+    }
+
     /// Integer keys can remain live after a string key converts the table
     /// to hash storage. Do not insert missing keys or replace references.
     #[inline]
