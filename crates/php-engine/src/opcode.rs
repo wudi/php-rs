@@ -1515,6 +1515,11 @@ pub(crate) enum LeafPlan {
         first: Opcode,
         second: Opcode,
     },
+    /// A linear arithmetic chain consumes all positional scalar parameters.
+    NumericChain {
+        code: Opcode,
+        args: u8,
+    },
     /// A local is initialized from the first parameter and updated by the
     /// second parameter before it reaches RETURN.
     LocalBinaryNumeric {
@@ -1576,17 +1581,18 @@ pub(crate) enum LeafPlan {
 impl LeafPlan {
     /// Only these plans can return from borrowed positional values alone.
     pub(crate) fn accepts_value_args(self, count: usize) -> bool {
-        matches!(
-            (self, count),
-            (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1)
-                | (
-                    Self::UnaryNumeric { .. } | Self::ConditionalNumeric { .. },
-                    1
-                )
-                | (Self::LocalChainNumeric { .. }, 3)
-                | (Self::ArrayKeyPredicate | Self::BinaryNumeric { .. }, 2)
-                | (Self::LocalBinaryNumeric { .. }, 2)
-        )
+        match self {
+            Self::ReturnArgument
+            | Self::ArrayPredicate { .. }
+            | Self::UnaryNumeric { .. }
+            | Self::ConditionalNumeric { .. } => count == 1,
+            Self::LocalChainNumeric { .. } => count == 3,
+            Self::NumericChain { args, .. } => count == args as usize,
+            Self::ArrayKeyPredicate
+            | Self::BinaryNumeric { .. }
+            | Self::LocalBinaryNumeric { .. } => count == 2,
+            _ => false,
+        }
     }
 }
 
@@ -1861,6 +1867,41 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
                 _ => unreachable!(),
             },
         };
+    }
+    let mut recv_count = 0usize;
+    while let Some(recv) = ops.get(recv_count)
+        && recv.code == Opcode::Recv
+        && recv.result == Operand::Cv(recv_count as u32)
+    {
+        recv_count += 1;
+    }
+    if recv_count >= 3
+        && let Some(first) = ops.get(recv_count)
+        && matches!(first.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && first.op1 == Operand::Cv(0)
+        && first.op2 == Operand::Cv(1)
+        && matches!(first.result, Operand::Tmp(_))
+    {
+        let code = first.code;
+        let mut result = first.result;
+        let mut at = recv_count + 1;
+        let mut arg = 2u32;
+        while let Some(op) = ops.get(at)
+            && op.code == code
+            && op.op1 == result
+            && op.op2 == Operand::Cv(arg)
+            && matches!(op.result, Operand::Tmp(_))
+        {
+            result = op.result;
+            at += 1;
+            arg += 1;
+        }
+        if arg as usize == recv_count && returns(at, result) {
+            return LeafPlan::NumericChain {
+                code,
+                args: recv_count as u8,
+            };
+        }
     }
     // Both forms test the unmodified parameter. A namespace call only
     // describes a candidate here. Its binding belongs to the request.

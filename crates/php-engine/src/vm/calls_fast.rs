@@ -537,6 +537,46 @@ impl Vm<'_> {
             return None;
         }
         let plan = func.op_array()?.leaf_plan();
+        if let crate::opcode::LeafPlan::NumericChain { code, args } = plan {
+            if sends.len() != args as usize
+                || func.params.iter().any(|param| {
+                    param.by_ref || param.default.is_some() || param.variadic || param.ty.is_some()
+                })
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let first = value(&sends[0])?;
+            if !matches!(first, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+                return None;
+            }
+            let mut accumulated = first.clone();
+            for send in &sends[1..] {
+                let rhs = value(send)?;
+                if !matches!(rhs, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+                    return None;
+                }
+                accumulated = super::ops::plain_numeric_result(code, &accumulated, rhs)?;
+            }
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(accumulated.ty()))
+            {
+                return None;
+            }
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(accumulated);
+        }
         if let crate::opcode::LeafPlan::LocalChainNumeric { first, second } = plan {
             if sends.len() != 3
                 || func
@@ -1682,6 +1722,7 @@ impl Vm<'_> {
                     crate::opcode::LeafPlan::BinaryNumeric { .. }
                         | crate::opcode::LeafPlan::LocalBinaryNumeric { .. }
                         | crate::opcode::LeafPlan::LocalChainNumeric { .. }
+                        | crate::opcode::LeafPlan::NumericChain { .. }
                 );
                 if numeric_leaf
                     && leaf_plan.accepts_value_args(sends.len())
