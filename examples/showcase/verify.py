@@ -4,6 +4,7 @@ import collections
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,15 +13,21 @@ base = (sys.argv[1] if len(sys.argv) > 1 else "https://examples.php-rs.com").rst
 han = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
 
 
-def request(path, status=200, method="GET"):
+def request(path, status=200, method="GET", payload=None):
+    req = urllib.request.Request(base + path, method=method)
+    if payload is not None:
+        req.add_header("Content-Type", "application/json")
+        req.data = json.dumps(payload).encode()
     try:
-        response = urllib.request.urlopen(urllib.request.Request(base + path, method=method), timeout=20)
+        response = urllib.request.urlopen(req, timeout=20)
     except urllib.error.HTTPError as exc:
         response = exc
     with response:
         assert response.status == status, (path, response.status, status)
         if status != 200:
             return
+        if path.startswith("/grafana/"):
+            return json.load(response)
         if path.startswith("/api/"):
             assert response.headers["X-Runtime"] == "php-rs", path
             assert response.headers.get_content_type() == "application/json", path
@@ -36,6 +43,38 @@ def request(path, status=200, method="GET"):
         if response.headers.get_content_type() == "text/html":
             assert b'<html lang="en">' in body, path
         return body
+
+
+def monitoring():
+    dto = "/grafana/apis/dashboard.grafana.app/v2/namespaces/default/dashboards/php-rs/dto"
+    board = request(dto)
+    access = board["access"]
+    assert all(access[key] is False for key in ("canSave", "canAdmin", "canDelete", "canEdit"))
+    assert not any(access["annotationsPermissions"]["dashboard"].values())
+    assert board["spec"]["editable"] is False
+    for path in ("/metrics", "/process-metrics", "/grafana/login", "/grafana/api/admin/settings",
+                 "/grafana/api/datasources", "/grafana/api/datasources/proxy/uid/runtime/api/v1/status/config"):
+        request(path, 404)
+    for method, path in (("POST", "/api/dashboards/db"), ("POST", "/api/annotations"),
+                         ("POST", "/api/datasources"), ("PUT", "/api/datasources/uid/test"),
+                         ("PATCH", "/api/org"), ("DELETE", "/api/dashboards/uid/test"),
+                         ("POST", "/login"), ("POST", "/api/user/stars/dashboard/uid/php-rs")):
+        request("/grafana" + path, 405, method, {})
+
+    # Wait for both initial scrapes when verifying a fresh deployment.
+    queries = [{"refId": ref, "datasource": {"type": "prometheus", "uid": "runtime"},
+                "expr": expr, "instant": True, "range": False}
+               for ref, expr in (("A", "phprs_workers"), ("B", "phprs_process_resident_memory_bytes"),
+                                 ("C", "phprs_request_duration_seconds_count"))]
+    for _ in range(20):
+        results = request("/grafana/api/ds/query", 200, "POST",
+                          {"from": "now-5m", "to": "now", "queries": queries})["results"]
+        if all(results[ref]["status"] == 200 and results[ref]["frames"]
+               and results[ref]["frames"][0]["data"]["values"][1][-1] > 0 for ref in "ABC"):
+            print("Grafana read-only permissions, gateway rules and live metrics passed")
+            return
+        time.sleep(2)
+    raise AssertionError(results)
 
 
 def example(name, count, column):
@@ -84,7 +123,8 @@ def category(row, column):
     return row[column]
 
 
-assert b"/app.js" in request("/")
+home = request("/")
+assert b"/app.js" in home and b'href="/grafana/"' in home
 assert b"/app.js" in request("/runtime/")
 for asset in ["chip.svg", "style.css", "project.css", "app.js", "mark.svg"]:
     assert len(request("/" + asset)) > 100
@@ -127,4 +167,5 @@ for row in workshops:
     assert int(row["capacity"]) == int(row["enrolled"]) + row["spots_left"]
 posts = example("wordpress", 9, "topic")
 assert all(len(post["body"]) > 20 for post in posts)
+monitoring()
 print("All example checks passed.")

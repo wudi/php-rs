@@ -8,3 +8,5 @@
 !ci/composer.*
 !src
 !src/**
+!monitoring
+!monitoring/**

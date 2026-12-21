@@ -53,6 +53,21 @@ function report(string $version, callable $query): array
 define('START', microtime(true));
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 header('X-Runtime: ' . basename(PHP_BINARY));
+if ($path === '/process-metrics') {
+    // The public gateway does not route this internal Prometheus endpoint.
+    $usage = getrusage();
+    $status = file_get_contents('/proc/self/status');
+    header('Content-Type: text/plain; version=0.0.4; charset=utf-8');
+    if (!preg_match('/^VmRSS:\s+(\d+) kB/m', $status, $rss) || !$usage) {
+        http_response_code(503);
+        return;
+    }
+    $cpu = $usage['ru_utime.tv_sec'] + $usage['ru_stime.tv_sec']
+        + ($usage['ru_utime.tv_usec'] + $usage['ru_stime.tv_usec']) / 1000000;
+    echo "phprs_process_cpu_seconds_total $cpu\n";
+    echo "phprs_process_resident_memory_bytes ", $rss[1] * 1024, "\n";
+    return;
+}
 if ($path === '/api/runtime') {
     $mysql = database()->query('SELECT VERSION()')->fetchColumn();
     $redis = cacheStore()->info('server');

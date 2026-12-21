@@ -1,13 +1,57 @@
+(grafana) {
+	reverse_proxy grafana:3000 {
+		header_up -Authorization
+		header_up -Cookie
+		header_up -X-Grafana-Org-Id
+		header_down -Set-Cookie
+	}
+}
+
 (showcase) {
 	encode zstd gzip
 	header {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
-		Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
 	}
 	route {
+		# Grafana uses POST for read queries. Keep the upstream path fixed.
+		@query {
+			method POST
+			path /grafana/api/ds/query
+			header Content-Type application/json*
+		}
+		handle @query {
+			request_body {
+				max_size 32KB
+			}
+			rewrite * /grafana/api/ds/query
+			import grafana
+		}
+		@flags {
+			method POST
+			path /grafana/ofrep/v1/evaluate/flags
+		}
+		handle @flags {
+			request_body {
+				max_size 8KB
+			}
+			rewrite * /grafana/ofrep/v1/evaluate/flags
+			import grafana
+		}
 		@blocked not method GET HEAD
 		respond @blocked 405
+		@monitor path /grafana /grafana/
+		redir @monitor /grafana/d/php-rs/runtime?kiosk&refresh=30s 302
+		@view {
+			path /grafana/d/php-rs/runtime /grafana/public/*
+			path /grafana/apis/discovery/v1alpha2/manifests /grafana/apis/dashboard.grafana.app/
+			path /grafana/apis/dashboard.grafana.app/v2/namespaces/default/dashboards/php-rs/dto
+		}
+		handle @view {
+			import grafana
+		}
+		respond /grafana/* 404
+		header Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
 		@dynamic path /api/* /projects/*
 		handle @dynamic {
 			header Cache-Control "no-store"

@@ -58,13 +58,59 @@ services:
       mysql: {condition: service_healthy}
       redis: {condition: service_healthy}
     volumes: [keys:/keys:ro]
-    networks: [backend]
+    networks: [backend, scrape]
     healthcheck:
       test: ["CMD", "php-rs", "-r", "exit(json_decode(file_get_contents('http://127.0.0.1:8080/api/runtime'))->engine === 'php-rs' ? 0 : 1);"]
       interval: 20s
       start_interval: 2s
       start_period: 60s
       timeout: 8s
+
+  prometheus:
+    build:
+      context: .
+      target: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --query.max-concurrency=4
+      - --query.max-samples=250000
+      - --query.timeout=5s
+    volumes: [metrics:/prometheus]
+    networks: [scrape, monitoring]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 2s
+
+  grafana:
+    build:
+      context: .
+      target: grafana
+    restart: unless-stopped
+    environment:
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-https://examples.php-rs.com/grafana/}
+    networks: [monitoring]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /var/lib/grafana:uid=472,gid=0,size=128m
+      - /tmp:size=32m
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/grafana/api/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 2s
 
   gateway:
     build:
@@ -78,7 +124,7 @@ services:
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
-    networks: [default, backend]
+    networks: [default, backend, monitoring]
     volumes:
       - certificates:/data
       - config:/config
@@ -99,9 +145,14 @@ services:
       gateway: {condition: service_healthy}
 
 networks:
+  monitoring:
+    internal: true
+  scrape:
+    internal: true
   backend:
     internal: true
 volumes:
+  metrics:
   keys:
   database:
   certificates:

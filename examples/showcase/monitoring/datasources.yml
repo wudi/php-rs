@@ -1,0 +1,14 @@
+apiVersion: 1
+datasources:
+  - name: Runtime metrics
+    type: prometheus
+    uid: runtime
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 15s
+      prometheusType: Prometheus
+      prometheusVersion: 3.17.0

@@ -148,3 +148,11 @@ dd { font:14px/1.6 var(--mono); overflow-wrap:anywhere; margin-top:6px }
   .catalog .tabs button { padding:6px 9px }
   footer { font-size:11px }
 }
+@media(max-width:420px) {
+  nav { gap:11px; font-size:12px }
+  .brand { font-size:18px; gap:5px }
+  .brand img { width:20px }
+}
+@media(max-width:360px) {
+  .github { display:none }
+}

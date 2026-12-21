@@ -2,7 +2,7 @@
 
 The default public URL is `https://examples.php-rs.com`. One Compose project
 contains Caddy, the [php-rs Linux release](../../docs/releases.md), MySQL 8.4,
-Redis 8.4 and the code for all six examples. The build uses the release's
+Redis 8.4, Prometheus, Grafana and the code for all six examples. The build uses the release's
 built-in Composer and both checked-in lock files. The host needs Docker with
 Compose v2.20.2 or newer, an internet connection for the first build, and no
 host PHP, Composer or Node installation.
@@ -48,7 +48,7 @@ python3 verify.py http://127.0.0.1:18655
 ```
 
 Open [the preview](http://127.0.0.1:18655/). The preview changes the gateway
-address only. WordPress uses the public canonical URL internally. Running
+address and Grafana root URL. WordPress uses the public canonical URL internally. Running
 the deployment command without `--env-file preview.env` switches the same
 project to public ports and automatic HTTPS.
 
@@ -90,7 +90,36 @@ python3 verify.py
 
 The optional Python 3 check uses only the standard library. It verifies
 gateway responses, runtime identity, filter results, caching, article content,
-order amounts, stock, sales ranks, workshop seats and delivery counts.
+order amounts, stock, sales ranks, workshop seats, delivery counts, dashboard
+permissions, gateway restrictions and live metric values.
+
+## Public runtime monitoring
+
+Open [Grafana](https://examples.php-rs.com/grafana/) from the navigation bar.
+The dashboard refreshes every 30 seconds. Prometheus samples the same php-rs
+process that serves the six examples every 15 seconds. The internal `/metrics`
+endpoint provides uptime, workers, responses by status and the request duration
+histogram. The internal `/process-metrics` route reads process CPU time from
+`getrusage()` and resident memory from Linux `/proc/self/status`. Request counts
+include health checks and monitoring requests. Rates and latency percentiles
+need at least two samples.
+
+Grafana runs with an anonymous Viewer and no initial admin, login, signup or
+editable data source. Its database lives in memory and is recreated from the
+files in `monitoring/` on startup. Caddy strips credentials and only forwards
+the dashboard, its assets and discovery metadata, plus two read-only POST
+operations for metric queries and feature flag evaluation. Management routes,
+the data source proxy and raw scrape paths stay private. Neither monitoring
+container publishes a host port or joins the MySQL and Redis network.
+
+Treat every series in this dedicated Prometheus instance as public. Viewers can
+submit PromQL queries beyond those shown on the dashboard. Keep private scrape
+targets and credentials out of this stack. The `metrics` volume retains up to
+three days of history with a 256 MiB size target. Reserve extra disk space for
+the write-ahead log, active chunks and compaction. When changing the domain,
+set `GRAFANA_ROOT_URL` to the full public URL ending in `/grafana/`.
+After Grafana upgrades, check the dashboard in a browser and rerun the verifier
+before updating the gateway's list of permitted routes.
 
 ## Operations
 
