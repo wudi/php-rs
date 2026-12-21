@@ -1499,6 +1499,11 @@ pub(crate) enum LeafPlan {
         call_ip: u32,
         builtin: crate::func::FastBuiltin,
     },
+    /// One string parameter feeds a resolved allocating string transform.
+    StringUnaryTransform {
+        call_ip: u32,
+        builtin: crate::func::FastBuiltin,
+    },
     /// Two untyped scalar parameters feed one arithmetic return.
     BinaryNumeric {
         code: Opcode,
@@ -1612,6 +1617,7 @@ impl LeafPlan {
             | Self::ArrayPredicate { .. }
             | Self::UnaryNumeric { .. }
             | Self::ConditionalNumeric { .. } => count == 1,
+            Self::StringUnaryTransform { .. } => count == 1,
             Self::StringBinaryQuery { .. } => count == 2,
             Self::LocalChainNumeric { .. } => count == 3,
             Self::NumericChain { args, .. } => count == args as usize,
@@ -1798,6 +1804,31 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
     {
         return LeafPlan::StringBinaryQuery {
             call_ip: 2,
+            builtin,
+        };
+    }
+    if let [first, init, send, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && let Some(
+            builtin @ (crate::func::FastBuiltin::Strtolower | crate::func::FastBuiltin::Strtoupper),
+        ) = crate::func::FastBuiltin::from_name(name.as_bytes())
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op1 == first.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_ARGS == 1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(4, call.result)
+    {
+        return LeafPlan::StringUnaryTransform {
+            call_ip: 1,
             builtin,
         };
     }

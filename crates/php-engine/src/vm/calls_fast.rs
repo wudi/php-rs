@@ -671,6 +671,50 @@ impl Vm<'_> {
             }
             return Some(Zval::Long(string.len() as i64));
         }
+        if let crate::opcode::LeafPlan::StringUnaryTransform { call_ip, builtin } = plan {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(builtin)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(1)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            if !matches!(value, Zval::Str(_))
+                || func.params[0]
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            let value = self.eval_fast_fused_builtin(builtin, &[value])?;
+            let value = self.guard_builtin_oom(value)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
         if let crate::opcode::LeafPlan::StringBinaryQuery { call_ip, builtin } = plan {
             if sends.len() != 2
                 || func.params.len() != 2

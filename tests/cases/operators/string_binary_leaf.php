@@ -15,6 +15,14 @@ function find_text($haystack, $needle) {
     return strpos($haystack, $needle);
 }
 
+function lower_text($value) {
+    return strtolower($value);
+}
+
+function upper_text($value): string {
+    return strtoupper($value);
+}
+
 var_dump(has_text('hello world', 'world'));
 var_dump(has_text('hello world', ''));
 var_dump(starts_text('hello world', 'hello'));
@@ -23,3 +31,5 @@ var_dump(has_text('hello', 'x'));
 var_dump(has_text(12, 2));
 var_dump(find_text('hello world', 'world'));
 var_dump(find_text('hello world', 'x'));
+var_dump(lower_text('Hello WORLD'));
+var_dump(upper_text('Hello world'));
