@@ -715,6 +715,71 @@ impl Vm<'_> {
             }
             return Some(value);
         }
+        if let crate::opcode::LeafPlan::StringSubstring { call_ip, args } = plan {
+            let count = args as usize;
+            if sends.len() != count
+                || func.params.len() != count
+                || func
+                    .params
+                    .iter()
+                    .any(|param| param.by_ref || param.default.is_some() || param.variadic)
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(crate::func::FastBuiltin::Substr)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(count)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let first = value(&sends[0])?;
+            let second = value(&sends[1])?;
+            let third = (count == 3).then(|| value(&sends[2])).flatten();
+            if !matches!(first, Zval::Str(_))
+                || !matches!(second, Zval::Long(_))
+                || (count == 3 && !matches!(third, Some(Zval::Long(_) | Zval::Null)))
+            {
+                return None;
+            }
+            let null = Zval::Null;
+            let values = [first, second, third.unwrap_or(&null)];
+            if func
+                .params
+                .iter()
+                .zip(&values[..count])
+                .any(|(param, value)| {
+                    param
+                        .ty
+                        .as_ref()
+                        .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+                })
+            {
+                return None;
+            }
+            let value =
+                self.eval_fast_fused_builtin(crate::func::FastBuiltin::Substr, &values[..count])?;
+            let value = self.guard_builtin_oom(value)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
         if let crate::opcode::LeafPlan::StringBinaryQuery { call_ip, builtin } = plan {
             if sends.len() != 2
                 || func.params.len() != 2

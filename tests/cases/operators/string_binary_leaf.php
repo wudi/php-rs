@@ -23,6 +23,14 @@ function upper_text($value): string {
     return strtoupper($value);
 }
 
+function slice_text($value, $offset) {
+    return substr($value, $offset);
+}
+
+function slice_text_length($value, $offset, $length) {
+    return substr($value, $offset, $length);
+}
+
 var_dump(has_text('hello world', 'world'));
 var_dump(has_text('hello world', ''));
 var_dump(starts_text('hello world', 'hello'));
@@ -33,3 +41,5 @@ var_dump(find_text('hello world', 'world'));
 var_dump(find_text('hello world', 'x'));
 var_dump(lower_text('Hello WORLD'));
 var_dump(upper_text('Hello world'));
+var_dump(slice_text('hello world', 6));
+var_dump(slice_text_length('hello world', 0, 5));

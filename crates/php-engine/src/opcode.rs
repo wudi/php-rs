@@ -1504,6 +1504,11 @@ pub(crate) enum LeafPlan {
         call_ip: u32,
         builtin: crate::func::FastBuiltin,
     },
+    /// Two or three values feed a resolved substring operation.
+    StringSubstring {
+        call_ip: u32,
+        args: u8,
+    },
     /// Two untyped scalar parameters feed one arithmetic return.
     BinaryNumeric {
         code: Opcode,
@@ -1619,6 +1624,7 @@ impl LeafPlan {
             | Self::ConditionalNumeric { .. } => count == 1,
             Self::StringUnaryTransform { .. } => count == 1,
             Self::StringBinaryQuery { .. } => count == 2,
+            Self::StringSubstring { args, .. } => count == args as usize,
             Self::LocalChainNumeric { .. } => count == 3,
             Self::NumericChain { args, .. } => count == args as usize,
             Self::ComposedChainNumeric { .. } => count == 2,
@@ -1830,6 +1836,79 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         return LeafPlan::StringUnaryTransform {
             call_ip: 1,
             builtin,
+        };
+    }
+    if let [first, second, third, init, send_a, send_b, send_c, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && third.code == Opcode::Recv
+        && third.result == Operand::Cv(2)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && name.eq_ignore_ascii_case(b"substr")
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && matches!(
+            send_c.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_c.op1 == third.result
+        && send_c.op2.is_unused()
+        && send_c.ext & crate::compile::expr::SEND_ARGS == 3
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(8, call.result)
+    {
+        return LeafPlan::StringSubstring {
+            call_ip: 3,
+            args: 3,
+        };
+    }
+    if let [first, second, init, send_a, send_b, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && name.eq_ignore_ascii_case(b"substr")
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(6, call.result)
+    {
+        return LeafPlan::StringSubstring {
+            call_ip: 2,
+            args: 2,
         };
     }
     if let [first, second, binary, ..] = &ops[..]
