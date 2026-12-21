@@ -84,7 +84,9 @@ def monitoring():
         for query in queries:
             result = results[query["refId"]]
             assert result["status"] == 200, (query["expr"], result)
-            yield [frame["data"]["values"][1][-1] for frame in result.get("frames", [])]
+            # Grafana can return an empty frame until a rate has two samples.
+            frames = (frame["data"]["values"] for frame in result.get("frames", []))
+            yield [values[1][-1] for values in frames if len(values) >= 2 and values[1]]
 
     # Allow a new server to receive traffic and publish two samples for rate().
     for _ in range(15):
