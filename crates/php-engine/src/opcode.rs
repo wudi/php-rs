@@ -1509,6 +1509,10 @@ pub(crate) enum LeafPlan {
         call_ip: u32,
         args: u8,
     },
+    /// A single-byte string parameter feeds a resolved ord operation.
+    StringOrd {
+        call_ip: u32,
+    },
     /// Two untyped scalar parameters feed one arithmetic return.
     BinaryNumeric {
         code: Opcode,
@@ -1625,6 +1629,7 @@ impl LeafPlan {
             Self::StringUnaryTransform { .. } => count == 1,
             Self::StringBinaryQuery { .. } => count == 2,
             Self::StringSubstring { args, .. } => count == args as usize,
+            Self::StringOrd { .. } => count == 1,
             Self::LocalChainNumeric { .. } => count == 3,
             Self::NumericChain { args, .. } => count == args as usize,
             Self::ComposedChainNumeric { .. } => count == 2,
@@ -1910,6 +1915,26 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             call_ip: 2,
             args: 2,
         };
+    }
+    if let [first, init, send, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && name.eq_ignore_ascii_case(b"ord")
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op1 == first.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_ARGS == 1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(4, call.result)
+    {
+        return LeafPlan::StringOrd { call_ip: 1 };
     }
     if let [first, second, binary, ..] = &ops[..]
         && first.code == Opcode::Recv
