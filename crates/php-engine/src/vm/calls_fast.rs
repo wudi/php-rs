@@ -671,6 +671,41 @@ impl Vm<'_> {
             }
             return Some(Zval::Long(string.len() as i64));
         }
+        if let crate::opcode::LeafPlan::TypePredicate { mask } = plan {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            if value.is_undef()
+                || value.is_ref()
+                || func.params[0]
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            let accepted = super::typecheck::plain_type_mask(value) & mask != 0;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::True))
+            {
+                return None;
+            }
+            return Some(Zval::Bool(accepted));
+        }
         if let crate::opcode::LeafPlan::NumericChain { code, args } = plan {
             if sends.len() != args as usize
                 || func.params.iter().any(|param| {

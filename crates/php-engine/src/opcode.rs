@@ -1486,6 +1486,10 @@ pub(crate) enum LeafPlan {
     ReturnArgument,
     /// A string parameter reaches the dedicated Strlen opcode and RETURN.
     StringLength,
+    /// A scalar parameter reaches a statically resolved TypeCheck and RETURN.
+    TypePredicate {
+        mask: u32,
+    },
     /// Two untyped scalar parameters feed one arithmetic return.
     BinaryNumeric {
         code: Opcode,
@@ -1594,6 +1598,7 @@ impl LeafPlan {
         match self {
             Self::ReturnArgument
             | Self::StringLength
+            | Self::TypePredicate { .. }
             | Self::ArrayPredicate { .. }
             | Self::UnaryNumeric { .. }
             | Self::ConditionalNumeric { .. } => count == 1,
@@ -1723,6 +1728,17 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(2, length.result)
     {
         return LeafPlan::StringLength;
+    }
+    if let [first, check, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && check.code == Opcode::TypeCheck
+        && check.op1 == first.result
+        && check.ext != crate::types::mask::RESOURCE
+        && matches!(check.result, Operand::Tmp(_))
+        && returns(2, check.result)
+    {
+        return LeafPlan::TypePredicate { mask: check.ext };
     }
     if let [first, second, binary, ..] = &ops[..]
         && first.code == Opcode::Recv
