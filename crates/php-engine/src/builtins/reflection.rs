@@ -2999,7 +2999,7 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None => v,
     };
     if i < o.props.borrow().len() {
-        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        o.clear_slot_flag(i, crate::object::SLOT_UNSET);
         vm.assign_to_declared_slot(&o, i, v);
     }
     Zval::Null
@@ -3079,11 +3079,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let Some(p) = eff else { return Zval::Null };
     let i = p.slot as usize;
-    let was_lazy = o
-        .slot_flags
-        .borrow()
-        .get(i)
-        .is_some_and(|f| f & crate::object::SLOT_LAZY != 0);
+    let was_lazy = o.slot_flag(i) & crate::object::SLOT_LAZY != 0;
     // reflection_property_set_raw_value -> std_write_property: a readonly
     // slot that already holds a value refuses the second write
     if p.is_readonly() && !o.props.borrow()[i].is_undef() {
@@ -3095,7 +3091,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // do not trigger initialization, but do skip hooks: write the slot itself
-    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+    o.clear_slot_flag(i, crate::object::SLOT_LAZY);
     let v = arg(args, 1).unref();
     let v = match &p.ty {
         Some(t) => match vm.coerce_prop_value_strict(&p, t, v, false) {
@@ -3103,17 +3099,17 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             None => {
                 // the failed coercion leaves the property uninitialized again
                 if was_lazy && o.props.borrow()[i].is_undef() && lazy::must_init(&o) {
-                    o.slot_flags.borrow_mut()[i] |= crate::object::SLOT_LAZY;
+                    o.set_slot_flag(i, crate::object::SLOT_LAZY);
                 }
                 return Zval::Null;
             }
         },
         None => v,
     };
-    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+    o.clear_slot_flag(i, crate::object::SLOT_UNSET);
     vm.assign_to_declared_slot(&o, i, v);
     if was_lazy
-        && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
+        && o.slot_flag(i) & crate::object::SLOT_LAZY == 0
         && lazy::must_init(&o)
         && lazy::decr_lazy_props(&o)
     {
@@ -3135,12 +3131,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let Some(p) = eff else { return Zval::Null };
     let i = p.slot as usize;
-    if !o
-        .slot_flags
-        .borrow()
-        .get(i)
-        .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
-    {
+    if o.slot_flag(i) & crate::object::SLOT_LAZY == 0 {
         // no effect on non-lazy properties
         return Zval::Null;
     }
@@ -3151,7 +3142,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let default = ce.defaults.borrow().get(i).cloned().unwrap_or(Zval::Undef);
     o.props.borrow_mut()[i] = default;
-    o.slot_flags.borrow_mut()[i] &= !(crate::object::SLOT_LAZY | crate::object::SLOT_UNSET);
+    o.clear_slot_flag(i, crate::object::SLOT_LAZY | crate::object::SLOT_UNSET);
     if lazy::must_init(&o) && lazy::decr_lazy_props(&o) {
         lazy::realize(&o);
     }
@@ -3169,12 +3160,7 @@ fn rprop_is_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if p.is_static() || p.is_virtual() {
         return Zval::Bool(false);
     }
-    Zval::Bool(
-        o.slot_flags
-            .borrow()
-            .get(p.slot as usize)
-            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0),
-    )
+    Zval::Bool(o.slot_flag(p.slot as usize) & crate::object::SLOT_LAZY != 0)
 }
 fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let p = get_prop(&this(vm));
@@ -3230,10 +3216,7 @@ fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 if o.props.borrow().get(slot).is_some_and(|v| !v.is_undef()) {
                     return Zval::Bool(true);
                 }
-                o.slot_flags
-                    .borrow()
-                    .get(slot)
-                    .is_some_and(|flags| flags & crate::object::SLOT_LAZY != 0)
+                o.slot_flag(slot) & crate::object::SLOT_LAZY != 0
             }
             _ => {
                 if o.dyn_props

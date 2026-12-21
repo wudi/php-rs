@@ -1073,7 +1073,7 @@ impl Vm<'_> {
                         })
                         && let Some((slot0, acc0)) =
                             oa.property_cache.get_write(write_slot, ce.id, scope_id)
-                        && obj.slot_flags.borrow().get(slot0).copied() == Some(0)
+                        && obj.slot_flag(slot0) == 0
                         && acc0.accepts(arg0)
                     {
                         let mut props = obj.props.borrow_mut();
@@ -1110,10 +1110,8 @@ impl Vm<'_> {
                         && let Some((slot1, acc1)) =
                             oa.property_cache.get_write(write_slot1, ce.id, scope_id)
                         && slot0 != slot1
-                        && {
-                            let sf = obj.slot_flags.borrow();
-                            sf.get(slot0).copied() == Some(0) && sf.get(slot1).copied() == Some(0)
-                        }
+                        && obj.slot_flag(slot0) == 0
+                        && obj.slot_flag(slot1) == 0
                         && acc0.accepts(arg0)
                         && acc1.accepts(arg1)
                     {

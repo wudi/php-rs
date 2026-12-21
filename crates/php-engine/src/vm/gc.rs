@@ -57,6 +57,7 @@ pub(crate) struct GcScratch {
     fast_garbage: Vec<u32>,
     fast_release: Vec<u32>,
     fast_rel_stack: Vec<u64>,
+    fast_newly_found: Vec<KernelRc<ZObject>>,
 }
 
 /// `hrtime()`: a monotonic nanosecond clock.
@@ -202,8 +203,10 @@ fn buffer_possible_root(
 
 fn defer_overflow(item: Overflow) {
     OVERFLOW.with(|q| q.borrow_mut().push(item));
-    set_flag(GC_FLAG_PENDING, true);
-    crate::object::request_safepoint();
+    if !get_flag(GC_FLAG_PENDING) {
+        set_flag(GC_FLAG_PENDING, true);
+        crate::object::request_safepoint();
+    }
 }
 
 /// `vm_stack_free_args` frees argument zvals with `zval_ptr_dtor_nogc`,
@@ -1853,6 +1856,7 @@ impl Vm<'_> {
         let garbage = &mut scratch.fast_garbage;
         let release_order = &mut scratch.fast_release;
         let rel_stack = &mut scratch.fast_rel_stack;
+        let newly_found = &mut scratch.fast_newly_found;
         let slots = &mut scratch.slots;
 
         objs.clear();
@@ -1864,6 +1868,7 @@ impl Vm<'_> {
         garbage.clear();
         release_order.clear();
         rel_stack.clear();
+        newly_found.clear();
         slots.clear();
 
         objs.reserve(live);
@@ -1931,7 +1936,7 @@ impl Vm<'_> {
                 }
                 nodes[k].color = Color::Grey;
                 let edge_start = edges.len() as u32;
-                let mut newly_found: Vec<KernelRc<ZObject>> = Vec::new();
+                newly_found.clear();
                 {
                     let obj = objs[k].as_ref().unwrap();
                     let flags = obj.flags.get();
@@ -1945,7 +1950,8 @@ impl Vm<'_> {
                     if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0 {
                         any_weak_or_lazy = true;
                     }
-                    if needs_dtor(obj) {
+                    // Plain objects (extra == Extra::None) only need a dtor when ce.magic.dtor is Some or NATIVE_DTOR is set.
+                    if obj.ce.magic.dtor.is_some() || flags & oflags::NATIVE_DTOR != 0 {
                         any_dtor = true;
                     }
                     #[cfg(all(unix, feature = "ext-ev"))]
@@ -1980,8 +1986,10 @@ impl Vm<'_> {
                         }
                     }
                 }
-                for child_rc in newly_found {
-                    objs.push(Some(child_rc));
+                if !newly_found.is_empty() {
+                    for child_rc in newly_found.drain(..) {
+                        objs.push(Some(child_rc));
+                    }
                 }
                 if !ok {
                     break 'grey;
@@ -2233,8 +2241,7 @@ impl Vm<'_> {
         }
         for &ku in garbage.iter() {
             let o = objs[ku as usize].as_ref().unwrap();
-            let mut props = std::mem::take(&mut *o.props.borrow_mut());
-            props.retire_slots();
+            let props = std::mem::take(&mut *o.props.borrow_mut());
             drop(props);
         }
 

@@ -371,6 +371,28 @@ impl OpArrayJit {
                 }
                 Some(Zval::Long(ret.value))
             }
+            func_jit::CompiledFunc::ObjMethodArrayInt {
+                entry,
+                expected_ce_id,
+            } => {
+                let obj = this_obj?;
+                if obj.ce().id != expected_ce_id || sends.len() != 1 {
+                    return None;
+                }
+                let val = match sends[0].op1 {
+                    Operand::Cv(i) => &frame.slots[i as usize],
+                    Operand::Const(i) => &caller_literals[i as usize],
+                    _ => return None,
+                };
+                let Zval::Arr(arr) = val else { return None };
+                let (ptr, len) = arr.jit_packed_slice_ptr()?;
+                let (depth, budget) = self.func_budgets(vm)?;
+                let ret = unsafe { entry(depth, budget, obj.as_ptr(), ptr, len) };
+                if ret.status != 0 {
+                    return None;
+                }
+                Some(Zval::Long(ret.value))
+            }
             func_jit::CompiledFunc::ObjFactoryInt { entry } => {
                 if sends.len() != 1 {
                     return None;
@@ -534,6 +556,24 @@ impl OpArrayJit {
                 let ret = unsafe { entry(depth, budget, obj.as_ptr(), iargs[0], iargs[1]) };
                 if ret.status != 0 {
                     self.note_obj_pic_deopt();
+                    return None;
+                }
+                Some(Zval::Long(ret.value))
+            }
+            func_jit::CompiledFunc::ObjMethodArrayInt {
+                entry,
+                expected_ce_id,
+            } => {
+                let obj = this_obj?;
+                if obj.ce().id != expected_ce_id || args.len() != 1 {
+                    return None;
+                }
+                let Zval::Arr(arr) = &args[0] else {
+                    return None;
+                };
+                let (ptr, len) = arr.jit_packed_slice_ptr()?;
+                let ret = unsafe { entry(depth, budget, obj.as_ptr(), ptr, len) };
+                if ret.status != 0 {
                     return None;
                 }
                 Some(Zval::Long(ret.value))
@@ -1254,6 +1294,81 @@ mod tests {
             after_fe - before_fe <= 3,
             "Runner2::run spuriously recompiled! compiled={} loops",
             after_fe - before_fe
+        );
+    }
+
+    #[test]
+    fn concat_hashmap_escape_and_array_method_jit_correctness() {
+        // 1. Deferred string concat (`$s = "x" . $i`) + exact post-loop `$s`
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                $s = '';
+                for ($i = 0; $i < 200; $i++) {
+                    $s = 'x' . $i;
+                }
+                echo $s;",
+                "string_concat"
+            ),
+            "x199"
+        );
+        // 2. Fused HashMap counter (`$k = "key_" . ($i % 50); $map[$k] = ($map[$k] ?? 0) + 1;`)
+        //    plus exact post-loop `$k` value!
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                $map = [];
+                for ($i = 0; $i < 500; $i++) {
+                    $k = 'key_' . ($i % 50);
+                    $map[$k] = ($map[$k] ?? 0) + 1;
+                }
+                echo count($map) . ',' . $map['key_0'] . ',' . $map['key_49'] . ',' . $k;",
+                "hash_map_counter"
+            ),
+            "50,10,10,key_49"
+        );
+        // 3. Escape analysis: `typed_array_literal($i)[0]` inside closure + `temporary_write_target()[0] = $i`
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                function typed_arr(int $v): array { return [$v]; }
+                function temp_arr() { return [0]; }
+                $cl = static fn(int $i): int => typed_arr($i)[0];
+                $sum = 0;
+                for ($i = 0; $i < 200; $i++) {
+                    $sum += $cl($i);
+                    temp_arr()[0] = $i;
+                }
+                echo $sum;",
+                "escape_array_literals"
+            ),
+            "19900"
+        );
+        // 4. Standalone `ObjMethodArrayInt` (`GuardLoop::run(array $rows): int`)!
+        assert_eq!(
+            eval_php_assert_func_jit(
+                "<?php
+                final class GRow { public function __construct(public int $start) {} }
+                final class GLoop {
+                    public function __construct(public int $limit) {}
+                    public function run(array $rows): int {
+                        $sum = 0;
+                        foreach ($rows as $row) {
+                            if ($row->start >= $this->limit) $sum += $row->start;
+                            else $sum += 1;
+                        }
+                        return $sum;
+                    }
+                }
+                $rows = [];
+                for ($i = 0; $i < 32; $i++) $rows[] = new GRow($i % 11);
+                $g = new GLoop(5);
+                $tot = 0;
+                for ($k = 0; $k < 60; $k++) $tot += $g->run($rows);
+                echo $tot;",
+                "obj_method_array_int"
+            ),
+            "8400"
         );
     }
 }

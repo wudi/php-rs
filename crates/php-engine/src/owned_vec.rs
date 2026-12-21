@@ -154,6 +154,18 @@ impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         slots.values.extend_from_iter(iter);
         slots
     }
+
+    #[inline]
+    pub(crate) fn from_packed_fill_with(
+        capacity: usize,
+        count: usize,
+        mut f: impl FnMut() -> crate::array_storage::ArraySlot<crate::zval::Zval>,
+    ) -> Self {
+        debug_assert!(capacity >= count);
+        let mut slots = Self::with_packed_capacity(capacity);
+        slots.values.resize_with(count, &mut f);
+        slots
+    }
 }
 
 impl OwnedVec<crate::zval::Zval> {

@@ -180,10 +180,8 @@ fn unset_ex_prop(o: &crate::object::ZObj, slot: usize) {
     let mut props = o.props.borrow_mut();
     if slot < props.len() {
         props[slot] = Zval::Undef;
-    }
-    drop(props);
-    if slot < o.slot_flags.borrow().len() {
-        o.slot_flags.borrow_mut()[slot] |= crate::object::SLOT_UNSET;
+        drop(props);
+        o.set_slot_flag(slot, crate::object::SLOT_UNSET);
         o.set_flag(crate::object::oflags::HAS_UNSET_PROP);
     }
 }

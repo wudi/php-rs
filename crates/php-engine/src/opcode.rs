@@ -1270,6 +1270,24 @@ impl PropertyCache {
             .map(|entry| entry.offset as usize)
     }
 
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn recent_for_scope(
+        &self,
+        site: u32,
+        scope: Option<ClassId>,
+    ) -> Option<(ClassId, usize)> {
+        let entry = self
+            .slots
+            .get(site.checked_sub(1)? as usize)?
+            .recent
+            .get()?;
+        (entry.scope == scope).then_some((entry.class, entry.offset as usize))
+    }
+
     /// A literal class name has one binding per request. A rebound closure
     /// can still change the visibility scope at the same instruction.
     #[inline]

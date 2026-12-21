@@ -571,7 +571,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_declared_prop(
         if accepted.mask & write_mask == 0 {
             return std::ptr::null_mut();
         }
-        if obj.slot_flags.borrow().get(slot).copied() != Some(0) {
+        if obj.slot_flag(slot) != 0 {
             return std::ptr::null_mut();
         }
         slot
@@ -620,7 +620,6 @@ pub(crate) unsafe extern "C" fn jit_resolve_dynamic_prop(
     };
     let ce = obj.ce();
     if !ce.plain_dynamic_properties
-        || obj.slot_flags.try_borrow().is_err()
         || name.first() == Some(&0)
         || (!ce.props.is_empty() && ce.props.contains_key(name))
     {
@@ -678,7 +677,7 @@ pub(crate) unsafe extern "C" fn jit_resolve_prop_packed_write(
             len: 0,
         };
     };
-    if obj.slot_flags.borrow().get(slot).copied() != Some(0) {
+    if obj.slot_flag(slot) != 0 {
         return PackedView {
             ptr: std::ptr::null_mut(),
             len: 0,
@@ -1038,13 +1037,17 @@ pub(crate) unsafe extern "C" fn jit_verify_closure(
 /// Allocate a plain 2-property object with two optional child `ZObj` handles
 /// (`0` = `Zval::Null`, non-zero = owned `ZObj` transferred by raw bits),
 /// preserving constructor GC root semantics. Returns owned `ZObj` raw bits.
+/// Takes a direct `*const ClassEntry` (avoiding `class_by_id` TLS lookup).
 pub(crate) unsafe extern "C" fn jit_new_obj_two_opt(
-    ce_id: u32,
+    ce_ptr: *const crate::class::ClassEntry,
     p0_raw: usize,
     p1_raw: usize,
 ) -> usize {
     const _: () = assert!(std::mem::size_of::<ZObj>() == std::mem::size_of::<usize>());
-    let ce = crate::class::class_by_id(ce_id);
+    let ce = unsafe {
+        std::rc::Rc::increment_strong_count(ce_ptr);
+        std::rc::Rc::from_raw(ce_ptr)
+    };
     let v0 = if p0_raw == 0 {
         Zval::Null
     } else {
@@ -1055,12 +1058,7 @@ pub(crate) unsafe extern "C" fn jit_new_obj_two_opt(
     } else {
         Zval::Obj(unsafe { std::mem::transmute::<usize, ZObj>(p1_raw) })
     };
-    let obj = ZObj::new_owned(
-        ce,
-        crate::object::ObjectProps::from_two(v0, v1),
-        crate::object::Extra::None,
-    );
-    obj.note_possible_root();
+    let obj = ZObj::new_two_plain_with_root(ce, v0, v1);
     unsafe { std::mem::transmute::<ZObj, usize>(obj) }
 }
 
@@ -1068,6 +1066,111 @@ pub(crate) unsafe extern "C" fn jit_new_obj_two_opt(
 pub(crate) unsafe extern "C" fn jit_drop_raw_obj(raw: usize) {
     if raw != 0 {
         drop(unsafe { std::mem::transmute::<usize, ZObj>(raw) });
+    }
+}
+
+/// Materialize `slots[dst_cv] = literals[prefix_ci] . val` in place (reusing unique
+/// string capacity when possible). Used on loop exit/deopt for deferred string concat.
+pub(crate) unsafe extern "C" fn jit_concat_prefix_int(
+    dst_slot: *mut Zval,
+    literals: *const Zval,
+    prefix_ci: usize,
+    val: i64,
+) {
+    let Zval::Str(prefix) = (unsafe { &*literals.add(prefix_ci) }) else {
+        return;
+    };
+    let mut ibuf = itoa::Buffer::new();
+    let digits = ibuf.format(val).as_bytes();
+    let valid_utf8 = prefix.is_valid_utf8();
+    let slot = unsafe { &mut *dst_slot };
+    if let Zval::Str(dst_str) = slot
+        && dst_str.try_overwrite_concat_bytes(prefix.as_bytes(), digits, valid_utf8)
+    {
+        return;
+    }
+    let _infallible = crate::mem::infallible();
+    *slot = Zval::Str(ZStr::concat_bytes(prefix.as_bytes(), digits, valid_utf8));
+}
+
+/// Fused `$arr[prefix . val] = ($arr[prefix . val] ?? default_val) + delta_val`
+/// using a stack-allocated key buffer (zero heap allocation on hash hit!).
+///
+/// Returns:
+/// - `1` on fast-path success
+/// - `2` on success where `safepoint::OVERFLOW` became set (caller should advance
+///   deferred key state and deopt right after the fused span)
+/// - `0` on bailout with zero mutation to `arr_slot` (caller deopts to `Concat`)
+pub(crate) unsafe extern "C" fn jit_hashmap_prefix_int_add(
+    arr_slot: *mut Zval,
+    literals: *const Zval,
+    prefix_ci: usize,
+    val: i64,
+    default_val: i64,
+    delta_val: i64,
+) -> usize {
+    let Zval::Str(prefix) = (unsafe { &*literals.add(prefix_ci) }) else {
+        return 0;
+    };
+    let pbytes = prefix.as_bytes();
+    let plen = pbytes.len();
+    if plen > 40 {
+        return 0;
+    }
+    let Zval::Arr(owner) = (unsafe { &mut *arr_slot }) else {
+        return 0;
+    };
+    if ArrayHandle::strong_count(owner) != 1 {
+        return 0;
+    }
+    let Some(arr) = ArrayHandle::get_mut(owner) else {
+        return 0;
+    };
+    let mut kbuf = [0u8; 64];
+    kbuf[..plen].copy_from_slice(pbytes);
+    let total_len = if (0..10_000).contains(&val) {
+        let v = val as usize;
+        if v < 10 {
+            kbuf[plen] = b'0' + v as u8;
+            plen + 1
+        } else if v < 100 {
+            kbuf[plen] = b'0' + (v / 10) as u8;
+            kbuf[plen + 1] = b'0' + (v % 10) as u8;
+            plen + 2
+        } else if v < 1000 {
+            kbuf[plen] = b'0' + (v / 100) as u8;
+            kbuf[plen + 1] = b'0' + ((v / 10) % 10) as u8;
+            kbuf[plen + 2] = b'0' + (v % 10) as u8;
+            plen + 3
+        } else {
+            kbuf[plen] = b'0' + (v / 1000) as u8;
+            kbuf[plen + 1] = b'0' + ((v / 100) % 10) as u8;
+            kbuf[plen + 2] = b'0' + ((v / 10) % 10) as u8;
+            kbuf[plen + 3] = b'0' + (v % 10) as u8;
+            plen + 4
+        }
+    } else {
+        let mut ibuf = itoa::Buffer::new();
+        let digits = ibuf.format(val).as_bytes();
+        let dlen = digits.len();
+        kbuf[plen..plen + dlen].copy_from_slice(digits);
+        plen + dlen
+    };
+    match arr.update_or_insert_bytes_int(
+        &kbuf[..total_len],
+        prefix.is_valid_utf8(),
+        default_val,
+        delta_val,
+    ) {
+        0 => 0,
+        1 => 1,
+        _ => {
+            if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+                2
+            } else {
+                1
+            }
+        }
     }
 }
 

@@ -354,10 +354,7 @@ impl ZArray {
     }
 
     pub(crate) fn filled_packed(start: usize, count: usize, value: Zval) -> Self {
-        Self::from_body(ArrayBody::from_packed_values(
-            start,
-            std::iter::repeat_n(value, count),
-        ))
+        Self::from_body(ArrayBody::from_packed_filled(start, count, value))
     }
 
     pub(crate) fn from_owned_list(values: crate::owned_vec::OwnedVec<Zval>) -> Self {
@@ -644,6 +641,51 @@ impl ZArray {
         let mut body = self.body.borrow_mut();
         body.insert_missing(Key::Str(key.clone()), Zval::Long(next));
         true
+    }
+
+    /// Single-probe update or insertion for `$arr[$key] = ($arr[$key] ?? default) + delta`
+    /// where `key` is a non-numeric string byte slice and the array is uniquely owned.
+    /// Zero heap allocation on cache hit.
+    /// Returns `1` on in-place hit, `2` on new key insertion, `0` on bailout.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn update_or_insert_bytes_int(
+        &mut self,
+        key: &[u8],
+        key_utf8: bool,
+        default: i64,
+        delta: i64,
+    ) -> u8 {
+        let mut body = self.body.borrow_for_scalar_overwrite();
+        if let Some(position) = body.find_str_pos(key) {
+            let slot = body.val_slot_mut(position);
+            return match &**slot {
+                Zval::Long(cur) => match cur.checked_add(delta) {
+                    Some(next) => u8::from(Self::overwrite_scalar(slot, Zval::Long(next))),
+                    None => 0,
+                },
+                Zval::Null => match default.checked_add(delta) {
+                    Some(next) => u8::from(Self::overwrite_scalar(slot, Zval::Long(next))),
+                    None => 0,
+                },
+                _ => 0,
+            };
+        }
+        drop(body);
+        if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            return 0;
+        }
+        let Some(next) = default.checked_add(delta) else {
+            return 0;
+        };
+        let key_str = ZStr::concat_bytes(key, b"", key_utf8);
+        let _infallible = crate::mem::infallible();
+        let mut body = self.body.borrow_mut();
+        body.insert_missing(Key::Str(key_str), Zval::Long(next));
+        2
     }
 
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {

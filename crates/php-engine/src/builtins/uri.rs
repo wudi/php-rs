@@ -304,7 +304,7 @@ fn set_ro_prop(o: &ZObj, name: &[u8], v: Zval) {
     let ce = o.ce().clone();
     if let Some(i) = ce.slots.iter().position(|p| p.name.as_bytes() == name) {
         o.props.borrow_mut()[i] = v;
-        o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+        o.set_slot_flag(i, SLOT_RO_INIT);
     }
 }
 
@@ -1010,7 +1010,7 @@ fn new_validation_error(
     for (name, v) in vals {
         if let Some(i) = ce.slots.iter().position(|p| p.name.as_bytes() == name) {
             o.props.borrow_mut()[i] = v;
-            o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+            o.set_slot_flag(i, SLOT_RO_INIT);
         }
     }
     Zval::Obj(o)

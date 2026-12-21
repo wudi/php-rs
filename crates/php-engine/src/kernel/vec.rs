@@ -373,6 +373,24 @@ impl<T> KernelVec<T> {
         }
     }
 
+    #[inline]
+    pub(crate) fn resize_with(&mut self, count: usize, mut f: impl FnMut() -> T) {
+        if count <= self.len {
+            self.truncate(count);
+            return;
+        }
+        let add = count - self.len;
+        self.reserve(add);
+        let base = self.ptr.as_ptr();
+        let start = self.len;
+        for i in 0..add {
+            unsafe {
+                base.add(start + i).write(f());
+            }
+        }
+        self.len = count;
+    }
+
     pub(crate) fn into_iter_owned(mut self) -> KernelIntoIter<T> {
         let ptr = self.ptr;
         let len = self.len;

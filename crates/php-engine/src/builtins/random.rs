@@ -671,8 +671,8 @@ fn load_props(vm: &mut Vm, o: &ZObj, data: &ZArray) -> bool {
         match info {
             Some(info) if !info.is_static() => {
                 let slot = info.slot as usize;
-                let initialized = !o.props.borrow()[slot].is_undef()
-                    || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0;
+                let initialized =
+                    !o.props.borrow()[slot].is_undef() || o.slot_flag(slot) & SLOT_RO_INIT != 0;
                 if info.is_readonly() && initialized {
                     vm.plain_error(format!(
                         "Cannot modify readonly property {}::${}",
@@ -683,9 +683,9 @@ fn load_props(vm: &mut Vm, o: &ZObj, data: &ZArray) -> bool {
                 }
                 o.props.borrow_mut()[slot] = v;
                 if info.is_readonly() {
-                    o.slot_flags.borrow_mut()[slot] |= SLOT_RO_INIT;
+                    o.set_slot_flag(slot, SLOT_RO_INIT);
                 }
-                o.slot_flags.borrow_mut()[slot] &= !SLOT_UNSET;
+                o.clear_slot_flag(slot, SLOT_UNSET);
             }
             _ => {
                 vm.plain_error(format!(

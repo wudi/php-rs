@@ -180,7 +180,7 @@ fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
     for (k, v) in entries {
         if let Some(i) = obj_slot(obj, k) {
             obj.props.borrow_mut()[i] = v.clone();
-            obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+            obj.clear_slot_flag(i, crate::object::SLOT_UNSET);
         } else {
             dyn_props.set(k.clone(), v.clone());
         }
@@ -268,7 +268,7 @@ fn obj_get(obj: &ZObj, key: &Key) -> Option<Zval> {
 fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
     if let Some(i) = obj_slot(obj, key) {
         obj.props.borrow_mut()[i] = v;
-        obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        obj.clear_slot_flag(i, crate::object::SLOT_UNSET);
         return;
     }
     let mut d = obj.dyn_props.borrow_mut();
@@ -279,7 +279,7 @@ fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
 fn obj_unset(obj: &ZObj, key: &Key) {
     if let Some(i) = obj_slot(obj, key) {
         let old = std::mem::take(&mut obj.props.borrow_mut()[i]);
-        obj.slot_flags.borrow_mut()[i] |= crate::object::SLOT_UNSET;
+        obj.set_slot_flag(i, crate::object::SLOT_UNSET);
         obj.set_flag(crate::object::oflags::HAS_UNSET_PROP);
         // spl_array_unset_dimension_ex clears the indirect slot and marks the
         // rebuilt table empty before the value's destructor runs
@@ -1526,7 +1526,7 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
                 match found {
                     Some(info) => {
                         o.props.borrow_mut()[info.slot as usize] = v.clone();
-                        o.slot_flags.borrow_mut()[info.slot as usize] &= !crate::object::SLOT_UNSET;
+                        o.clear_slot_flag(info.slot as usize, crate::object::SLOT_UNSET);
                         continue;
                     }
                     None => (

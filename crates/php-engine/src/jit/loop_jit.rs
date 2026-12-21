@@ -12,8 +12,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::abi::{
-    ExpectedCapture, LoopExit, ZvalAbi, jit_array_count, jit_check_obj_class, jit_foreach_enter,
-    jit_foreach_sync, jit_foreach_sync_obj, jit_materialize_foreach_iter, jit_obj_prop_ptr,
+    ExpectedCapture, LoopExit, ZvalAbi, jit_array_count, jit_check_obj_class,
+    jit_concat_prefix_int, jit_foreach_enter, jit_foreach_sync, jit_foreach_sync_obj,
+    jit_hashmap_prefix_int_add, jit_materialize_foreach_iter, jit_obj_prop_ptr,
     jit_packed_read_view, jit_packed_write_view, jit_resolve_declared_prop,
     jit_resolve_dynamic_prop, jit_resolve_prop_packed_write, jit_resolve_static_prop,
     jit_verify_closure, jit_verify_fn_cache,
@@ -166,6 +167,15 @@ struct InlinedCall {
     kind: InlinedKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlinedReturn {
+    Int,
+    Float,
+    /// Returns a 1-element packed array `[0 => int]` (e.g. `return [$v];` or `return [0];`),
+    /// scalar-replaced when immediately consumed by `[0]` read or dead `[k] = scalar` write.
+    SingleArrayInt,
+}
+
 #[derive(Clone)]
 enum InlinedKind {
     /// `strlen(arg)` -> literal constant length or `PhpStringHeader::len`
@@ -186,8 +196,10 @@ enum InlinedKind {
         nested_calls: HashMap<usize, InlinedCall>,
         /// If invoked via `InitDynamicCall`, the closure CV index in caller frame.
         closure_cv: Option<u32>,
-        /// Whether this body returns `Float` instead of `Int`.
-        returns_float: bool,
+        /// Return kind (`Int`, `Float`, or scalar-replaced `SingleArrayInt`).
+        ret_kind: InlinedReturn,
+        /// Optional dead-write RHS operand validated as a scalar (for `f()[0] = $x`).
+        dead_write_rhs: Option<Operand>,
     },
 }
 
@@ -198,6 +210,32 @@ struct DeoptSite {
     nested_fe: Option<(u32, u32, Loc)>,
     /// Live virtual TMPs `(tmp_slot, loc, ty)` to flush to `slots[]` before returning.
     live_tmps: Vec<(u32, Loc, ValType)>,
+}
+
+/// Analyzed `Concat(Const(prefix), int_op) -> Tmp; Assign(Cv(dst_cv), Tmp)` span,
+/// optionally fused with `$arr[$k] = ($arr[$k] ?? default) + delta`.
+#[derive(Clone, Copy, Debug)]
+struct HashMapCounterPlan {
+    arr_cv: u32,
+    default_val: i64,
+    delta_val: i64,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredConcatPlan {
+    dst_cv: u32,
+    prefix_ci: u32,
+    int_op: Operand,
+    hashmap: Option<HashMapCounterPlan>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeferredConcatState {
+    dst_cv: u32,
+    prefix_ci: u32,
+    val_loc: Loc,
+    written_loc: Loc,
+    call_arg_save_loc: Option<Loc>,
 }
 
 struct FrameAlloc {
@@ -340,13 +378,21 @@ pub(crate) fn compile_loop(
     let mut prop_dim_writes: Vec<usize> = Vec::new(); // PathBegin ip
     let mut static_prop_writes: Vec<usize> = Vec::new();
     let mut static_prop_reads: Vec<usize> = Vec::new();
+    let mut deferred_concats: HashMap<usize, DeferredConcatPlan> = HashMap::new();
+    let mut deferred_concat_cvs: HashSet<u32> = HashSet::new();
+    let mut hashmap_arr_cvs: HashSet<u32> = HashSet::new();
+    let mut has_ticks = false;
 
     // First scan for written CVs and recognized multi-op spans.
     let mut ip = header_ip;
     while ip <= backedge_ip {
         let op = &ops[ip];
         match op.code {
-            Opcode::Nop | Opcode::Free | Opcode::CopyTmp | Opcode::Ticks => {
+            Opcode::Nop | Opcode::Free | Opcode::CopyTmp => {
+                ip += 1;
+            }
+            Opcode::Ticks => {
+                has_ticks = true;
                 ip += 1;
             }
             Opcode::Add
@@ -593,6 +639,13 @@ pub(crate) fn compile_loop(
                 for &arg in &call.arg_ops {
                     note_read(arg, &mut read_cvs);
                 }
+                if let InlinedKind::UserFunc {
+                    dead_write_rhs: Some(rhs),
+                    ..
+                } = &call.kind
+                {
+                    note_read(*rhs, &mut read_cvs);
+                }
                 let next_ip = call.do_fcall_ip + 1;
                 inlined_calls.insert(ip, call);
                 ip = next_ip;
@@ -614,6 +667,96 @@ pub(crate) fn compile_loop(
                 let next_ip = call.do_fcall_ip + 1;
                 inlined_calls.insert(ip, call);
                 ip = next_ip;
+            }
+            Opcode::Concat => {
+                let Operand::Const(prefix_ci) = op.op1 else {
+                    return None;
+                };
+                let Some(Zval::Str(prefix)) = literals.get(prefix_ci as usize) else {
+                    return None;
+                };
+                if prefix.len() > 40 {
+                    return None;
+                }
+                let Operand::Tmp(t_cat) = op.result else {
+                    return None;
+                };
+                let assign_op = ops.get(ip + 1)?;
+                if assign_op.code != Opcode::Assign
+                    || assign_op.op2 != Operand::Tmp(t_cat)
+                    || !assign_op.result.is_unused()
+                {
+                    return None;
+                }
+                let Operand::Cv(dst_cv) = assign_op.op1 else {
+                    return None;
+                };
+                if !deferred_concat_cvs.insert(dst_cv) {
+                    return None;
+                }
+                note_read(op.op2, &mut read_cvs);
+
+                // Check for fused 8-op HashMap counter update:
+                // `$k = "prefix" . $int; $map[$k] = ($map[$k] ?? default) + delta;`
+                let mut hm_plan = None;
+                if ip + 7 <= backedge_ip
+                    && !prefix.is_empty()
+                    && !prefix.as_bytes()[0].is_ascii_digit()
+                    && prefix.as_bytes()[0] != b'-'
+                    && ops[ip + 2].code == Opcode::FetchDimIs
+                    && (ops[ip + 2].ext == 0 || ops[ip + 2].ext == 1)
+                    && let Operand::Cv(arr_cv) = ops[ip + 2].op1
+                    && arr_cv != dst_cv
+                    && ops[ip + 2].op2 == Operand::Cv(dst_cv)
+                    && let Operand::Tmp(t_dim) = ops[ip + 2].result
+                    && ops[ip + 3].code == Opcode::Coalesce
+                    && ops[ip + 3].op1 == Operand::Tmp(t_dim)
+                    && ops[ip + 3].jmp as usize == ip + 5
+                    && let Operand::Tmp(t_coal) = ops[ip + 3].result
+                    && ops[ip + 4].code == Opcode::QmAssign
+                    && ops[ip + 4].result == Operand::Tmp(t_coal)
+                    && let Operand::Const(def_ci) = ops[ip + 4].op1
+                    && let Some(Zval::Long(default_val)) = literals.get(def_ci as usize)
+                    && ops[ip + 5].code == Opcode::Add
+                    && let Operand::Tmp(t_add) = ops[ip + 5].result
+                    && ops[ip + 6].code == Opcode::AssignDim
+                    && ops[ip + 6].op1 == Operand::Cv(arr_cv)
+                    && ops[ip + 6].op2 == Operand::Cv(dst_cv)
+                    && ops[ip + 6].result.is_unused()
+                    && ops[ip + 7].code == Opcode::OpData
+                    && ops[ip + 7].op1 == Operand::Tmp(t_add)
+                    && let Some(delta_val) = match (ops[ip + 5].op1, ops[ip + 5].op2) {
+                        (Operand::Tmp(a), Operand::Const(ci))
+                        | (Operand::Const(ci), Operand::Tmp(a))
+                            if a == t_coal =>
+                        {
+                            match literals.get(ci as usize) {
+                                Some(Zval::Long(d)) => Some(*d),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                {
+                    hashmap_arr_cvs.insert(arr_cv);
+                    hm_plan = Some(HashMapCounterPlan {
+                        arr_cv,
+                        default_val: *default_val,
+                        delta_val,
+                    });
+                }
+
+                let span = if hm_plan.is_some() { 8 } else { 2 };
+                deferred_concats.insert(
+                    ip,
+                    DeferredConcatPlan {
+                        dst_cv,
+                        prefix_ci,
+                        int_op: op.op2,
+                        hashmap: hm_plan,
+                    },
+                );
+                ip += span;
             }
             _ => return None,
         }
@@ -662,6 +805,33 @@ pub(crate) fn compile_loop(
             return None;
         }
     }
+    // Validate deferred concat / fused HashMap CVs.
+    if !deferred_concats.is_empty() {
+        if has_ticks {
+            return None;
+        }
+        for &cv in &deferred_concat_cvs {
+            if read_cvs.contains(&cv)
+                || written_cvs.contains(&cv)
+                || array_read_cvs.contains(&cv)
+                || array_write_cvs.contains(&cv)
+                || array_count_cvs.contains(&cv)
+                || hashmap_arr_cvs.contains(&cv)
+            {
+                return None;
+            }
+        }
+        for &cv in &hashmap_arr_cvs {
+            if read_cvs.contains(&cv)
+                || written_cvs.contains(&cv)
+                || array_read_cvs.contains(&cv)
+                || array_write_cvs.contains(&cv)
+                || array_count_cvs.contains(&cv)
+            {
+                return None;
+            }
+        }
+    }
     for &p_ip in prop_reads
         .iter()
         .chain(prop_dim_writes.iter())
@@ -698,20 +868,35 @@ pub(crate) fn compile_loop(
         array_read_cvs.remove(&cv);
     }
 
-    // Sample live packed arrays to detect `float` arrays (e.g. `matmul` `$a[$i*$n+$k] * $b[...]`).
+    // Sample live packed arrays to detect `float` and `bool` arrays
+    // (e.g. `matmul` `$a[$i*$n+$k] * $b[...]` and `sieve` `$flags[$i]`).
     let mut float_array_cvs: HashSet<u32> = HashSet::new();
+    let mut bool_array_cvs: HashSet<u32> = HashSet::new();
     for &arr_cv in array_read_cvs.iter().chain(array_write_cvs.iter()) {
-        let is_float_arr = match frame.slots.get(arr_cv as usize) {
-            Some(Zval::Arr(arr)) => arr
-                .query(&crate::array::Key::Int(0), |v| matches!(v, Zval::Double(_)))
-                .unwrap_or(false),
-            Some(Zval::Ref(r)) => r.0.val.try_borrow().ok().is_some_and(|v| {
-                matches!(&*v, Zval::Arr(arr) if arr.query(&crate::array::Key::Int(0), |e| matches!(e, Zval::Double(_))).unwrap_or(false))
+        let sample = match frame.slots.get(arr_cv as usize) {
+            Some(Zval::Arr(arr)) => arr.query(&crate::array::Key::Int(0), |v| match v {
+                Zval::Double(_) => 1u8,
+                Zval::Bool(_) => 2u8,
+                _ => 0u8,
             }),
-            _ => false,
+            Some(Zval::Ref(r)) => r.0.val.try_borrow().ok().and_then(|v| match &*v {
+                Zval::Arr(arr) => arr.query(&crate::array::Key::Int(0), |e| match e {
+                    Zval::Double(_) => 1u8,
+                    Zval::Bool(_) => 2u8,
+                    _ => 0u8,
+                }),
+                _ => None,
+            }),
+            _ => None,
         };
-        if is_float_arr {
-            float_array_cvs.insert(arr_cv);
+        match sample {
+            Some(1) => {
+                float_array_cvs.insert(arr_cv);
+            }
+            Some(2) => {
+                bool_array_cvs.insert(arr_cv);
+            }
+            _ => {}
         }
     }
 
@@ -765,7 +950,19 @@ pub(crate) fn compile_loop(
             str_cvs.insert(cv);
         }
     }
-    all_scalar_cvs.retain(|cv| !str_cvs.contains(cv));
+    all_scalar_cvs.retain(|cv| {
+        !str_cvs.contains(cv) && !deferred_concat_cvs.contains(cv) && !hashmap_arr_cvs.contains(cv)
+    });
+    for &cv in &deferred_concat_cvs {
+        if obj_cvs.contains(&cv) || str_cvs.contains(&cv) {
+            return None;
+        }
+    }
+    for &cv in &hashmap_arr_cvs {
+        if obj_cvs.contains(&cv) || str_cvs.contains(&cv) {
+            return None;
+        }
+    }
 
     let mut fa = FrameAlloc::new();
 
@@ -795,6 +992,61 @@ pub(crate) fn compile_loop(
                 written: written_cvs.contains(&cv),
             },
         );
+    }
+
+    // If any loop body statement performs a C-ABI helper call, verify no Float CVs
+    // (XMM registers are caller-saved on System V AMD64) and no TMP lives across a C call.
+    let has_body_c_calls = deferred_concats.values().any(|p| p.hashmap.is_some());
+    if has_body_c_calls {
+        if cv_map.values().any(|c| c.ty == ValType::Float) {
+            return None;
+        }
+        for (&span_ip, plan) in &deferred_concats {
+            if plan.hashmap.is_none() {
+                continue;
+            }
+            let mut written_before: HashSet<u32> = HashSet::new();
+            for j in header_ip..span_ip {
+                if let Operand::Tmp(t) = ops[j].result {
+                    written_before.insert(t);
+                }
+            }
+            for j in (span_ip + 8)..=backedge_ip {
+                let mop = &ops[j];
+                for opr in [mop.op1, mop.op2] {
+                    if let Operand::Tmp(t) = opr
+                        && written_before.contains(&t)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // Allocate callee-saved/stack state for deferred concat & HashMap spans.
+    let mut deferred_states: HashMap<usize, DeferredConcatState> = HashMap::new();
+    let mut deferred_list: Vec<DeferredConcatState> = Vec::new();
+    let mut concat_ips: Vec<usize> = deferred_concats.keys().copied().collect();
+    concat_ips.sort_unstable();
+    for cip in concat_ips {
+        let plan = &deferred_concats[&cip];
+        let val_loc = fa.gpr();
+        let written_loc = fa.gpr();
+        let call_arg_save_loc = if plan.hashmap.is_some() {
+            Some(Loc::Stack(fa.stack(8)))
+        } else {
+            None
+        };
+        let st = DeferredConcatState {
+            dst_cv: plan.dst_cv,
+            prefix_ci: plan.prefix_ci,
+            val_loc,
+            written_loc,
+            call_arg_save_loc,
+        };
+        deferred_states.insert(cip, st);
+        deferred_list.push(st);
     }
 
     // Allocate hoisted resources.
@@ -979,7 +1231,7 @@ pub(crate) fn compile_loop(
                             && let Some(info) = obj.ce().props.get(pname)
                             && !info.is_static()
                             && !info.has_hooks()
-                            && obj.slot_flags.borrow().get(info.slot as usize).copied() == Some(0)
+                            && obj.slot_flag(info.slot as usize) == 0
                         {
                             info.slot as usize
                         } else {
@@ -1105,6 +1357,24 @@ pub(crate) fn compile_loop(
             let tgt = cop.jmp as usize;
             if tgt >= header_ip && tgt <= backedge_ip {
                 internal_targets.insert(tgt);
+            }
+        }
+    }
+
+    // Reject any internal jump landing inside a deferred concat / HashMap fused span
+    // or inside an inlined call span (e.g. fused `f()[0] = $i`).
+    for (&cip, plan) in &deferred_concats {
+        let span = if plan.hashmap.is_some() { 8 } else { 2 };
+        for j in (cip + 1)..(cip + span) {
+            if internal_targets.contains(&j) {
+                return None;
+            }
+        }
+    }
+    for (&cip, call) in &inlined_calls {
+        for j in (cip + 1)..=call.do_fcall_ip {
+            if internal_targets.contains(&j) {
+                return None;
             }
         }
     }
@@ -1332,6 +1602,30 @@ pub(crate) fn compile_loop(
         }
     }
 
+    // Pre-header: guard deferred concat target CVs (must hold Str or non-owning scalar
+    // so overwriting on exit has no Ref or __destruct side effect) and HashMap array CVs.
+    for st in &deferred_list {
+        let ok_lbl = a.label();
+        a.ldrb_slot(SCR0, REG_SLOTS, st.dst_cv, SCR2);
+        a.cmp_w_imm(SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Lo, ok_lbl);
+        a.cmp_w_imm(SCR0, 32);
+        a.b_cond(Cond::Hs, preheader_deopt);
+        a.mov_imm64(SCR3, abi.scalar_tag_mask as u64);
+        a.test_bit_zero(SCR3, SCR0, preheader_deopt);
+        a.bind(ok_lbl);
+        a.movz(SCR0, 0, 0);
+        store_gpr(&mut a, st.val_loc, SCR0);
+        store_gpr(&mut a, st.written_loc, SCR0);
+    }
+    let mut sorted_hm_arrs: Vec<u32> = hashmap_arr_cvs.iter().copied().collect();
+    sorted_hm_arrs.sort_unstable();
+    for arr_cv in sorted_hm_arrs {
+        a.ldrb_slot(SCR0, REG_SLOTS, arr_cv, SCR2);
+        a.cmp_w_imm(SCR0, abi.tag_arr as u16);
+        a.b_cond(Cond::Ne, preheader_deopt);
+    }
+
     // Create a label for every bytecode IP in `[header_ip ..= backedge_ip]`.
     let region_len = backedge_ip - header_ip + 1;
     let ip_labels: Vec<Label> = (0..region_len).map(|_| a.label()).collect();
@@ -1519,22 +1813,53 @@ pub(crate) fn compile_loop(
                 } else {
                     ValType::Int
                 };
-                let dst_loc = tmps.alloc(dst, res_ty);
                 let live = collect_live_tmps_for_op(op, &tmps.locs);
                 let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
-                emit_binop(
-                    &mut a,
-                    effective_code,
-                    op.op1,
-                    op.op2,
-                    res_ty,
-                    dst_loc,
-                    deopt,
-                    literals,
-                    &cv_map,
-                    &tmps.locs,
-                )?;
-                ip += 1;
+                // Fuse `BinOp -> Tmp(dst); Assign(Cv(cv), Tmp(dst))` directly into `cv`
+                // to eliminate intermediate tmp writes/reads on hot arithmetic chains!
+                let fused_assign_cv = if ip < backedge_ip
+                    && !internal_targets.contains(&(ip + 1))
+                    && ops[ip + 1].code == Opcode::Assign
+                    && ops[ip + 1].op2 == op.result
+                    && ops[ip + 1].result.is_unused()
+                    && let Operand::Cv(cv) = ops[ip + 1].op1
+                    && cv_map.get(&cv).is_some_and(|c| c.ty == res_ty)
+                {
+                    Some(cv)
+                } else {
+                    None
+                };
+                if let Some(cv) = fused_assign_cv {
+                    let dst_loc = cv_map[&cv].loc;
+                    emit_binop(
+                        &mut a,
+                        effective_code,
+                        op.op1,
+                        op.op2,
+                        res_ty,
+                        dst_loc,
+                        deopt,
+                        literals,
+                        &cv_map,
+                        &tmps.locs,
+                    )?;
+                    ip += 2;
+                } else {
+                    let dst_loc = tmps.alloc(dst, res_ty);
+                    emit_binop(
+                        &mut a,
+                        effective_code,
+                        op.op1,
+                        op.op2,
+                        res_ty,
+                        dst_loc,
+                        deopt,
+                        literals,
+                        &cv_map,
+                        &tmps.locs,
+                    )?;
+                    ip += 1;
+                }
             }
             Opcode::BwNot => {
                 let Operand::Tmp(dst) = op.result else {
@@ -1614,6 +1939,35 @@ pub(crate) fn compile_loop(
                         a.b_cond(take_cond, tgt_lbl);
                     }
                     // Bind ip+1 label too in case anything jumped straight to the branch.
+                    ip += 2;
+                } else if ip < backedge_ip
+                    && !internal_targets.contains(&(ip + 1))
+                    && matches!(ops[ip + 1].code, Opcode::JmpZEx | Opcode::JmpNzEx)
+                    && ops[ip + 1].op1 == op.result
+                    && let Operand::Tmp(ex_dst) = ops[ip + 1].result
+                {
+                    let ex = &ops[ip + 1];
+                    a.cset(SCR0, cond);
+                    let dst_loc = tmps.alloc(ex_dst, ValType::Bool);
+                    store_gpr(&mut a, dst_loc, SCR0);
+                    let take_cond = if ex.code == Opcode::JmpNzEx {
+                        cond
+                    } else {
+                        cond.invert()
+                    };
+                    let tgt_lbl = get_target_label(ex.jmp as usize, &mut a);
+                    a.b_cond(take_cond, tgt_lbl);
+                    ip += 2;
+                } else if ip < backedge_ip
+                    && !internal_targets.contains(&(ip + 1))
+                    && ops[ip + 1].code == Opcode::Bool
+                    && ops[ip + 1].op1 == op.result
+                    && let Operand::Tmp(bool_dst) = ops[ip + 1].result
+                {
+                    // `Compare -> t; Bool(t) -> b`: compare already produces a 0/1 Bool!
+                    a.cset(SCR0, cond);
+                    let dst_loc = tmps.alloc(bool_dst, ValType::Bool);
+                    store_gpr(&mut a, dst_loc, SCR0);
                     ip += 2;
                 } else {
                     a.cset(SCR0, cond);
@@ -1699,14 +2053,15 @@ pub(crate) fn compile_loop(
                 a.ldrb(SCR2, SCR1, 0);
 
                 // Peek consumer to see if Bool or Int or Float is expected!
-                let expect_bool = ip < backedge_ip
+                let expect_bool = bool_array_cvs.contains(&arr_cv)
+                    && ip < backedge_ip
                     && matches!(
                         ops[ip + 1].code,
                         Opcode::JmpZ | Opcode::JmpNz | Opcode::Bool | Opcode::BoolNot
                     )
                     && ops[ip + 1].op1 == op.result;
                 if expect_bool {
-                    // Accept Bool directly (fast path for sieve `$a[$i]`) or Int.
+                    // Accept Bool directly (fast path for bool sieve `$a[$i]`).
                     a.cmp_w_imm(SCR2, abi.slot_tag_bool as u16);
                     a.b_cond(Cond::Ne, deopt);
                     a.ldrb(SCR0, SCR1, abi.slot_bool_byte_offset);
@@ -2086,9 +2441,14 @@ pub(crate) fn compile_loop(
                         this_props,
                         captures,
                         nested_calls,
-                        returns_float,
+                        ret_kind,
+                        dead_write_rhs,
                         ..
                     } => {
+                        if let Some(rhs) = *dead_write_rhs {
+                            // Verify the discarded write RHS is a valid scalar operand.
+                            operand_type(rhs, literals, &cv_map, &tmps.locs)?;
+                        }
                         let FuncBody::User(callee_oa) = &func.body else {
                             return None;
                         };
@@ -2102,7 +2462,7 @@ pub(crate) fn compile_loop(
                             this_props,
                             captures,
                             nested_calls,
-                            *returns_float,
+                            *ret_kind,
                             deopt,
                             literals,
                             &cv_map,
@@ -2112,6 +2472,47 @@ pub(crate) fn compile_loop(
                     }
                 }
                 ip = call.do_fcall_ip + 1;
+            }
+            Opcode::Concat => {
+                let plan = deferred_concats.get(&ip)?;
+                let st = deferred_states.get(&ip)?;
+                if operand_type(plan.int_op, literals, &cv_map, &tmps.locs)? != ValType::Int {
+                    return None;
+                }
+                if let Some(hm) = plan.hashmap {
+                    let save_loc = st.call_arg_save_loc?;
+                    load_int_operand(&mut a, SCR0, plan.int_op, literals, &cv_map, &tmps.locs)?;
+                    store_gpr(&mut a, save_loc, SCR0);
+                    let live_before = if let Operand::Tmp(t) = plan.int_op {
+                        vec![(t, save_loc, ValType::Int)]
+                    } else {
+                        Vec::new()
+                    };
+                    let deopt_before = make_deopt(ip, active_nested_fe, live_before, &mut a);
+                    let deopt_after = make_deopt(ip + 8, active_nested_fe, Vec::new(), &mut a);
+
+                    a.slot_addr(ARG0, REG_SLOTS, hm.arr_cv);
+                    a.ldr(ARG1, SP, OFF_LITERALS);
+                    a.mov_imm64(ARG2, plan.prefix_ci as u64);
+                    load_gpr(&mut a, ARG3, save_loc);
+                    a.mov_imm64(ARG4, hm.default_val as u64);
+                    a.mov_imm64(ARG5, hm.delta_val as u64);
+                    a.call_abs(SCR_CALL, jit_hashmap_prefix_int_add as *const () as usize);
+                    a.cbz(RET0, deopt_before);
+                    load_gpr(&mut a, SCR0, save_loc);
+                    store_gpr(&mut a, st.val_loc, SCR0);
+                    a.movz(SCR1, 1, 0);
+                    store_gpr(&mut a, st.written_loc, SCR1);
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Eq, deopt_after);
+                    ip += 8;
+                } else {
+                    load_int_operand(&mut a, SCR0, plan.int_op, literals, &cv_map, &tmps.locs)?;
+                    store_gpr(&mut a, st.val_loc, SCR0);
+                    a.movz(SCR1, 1, 0);
+                    store_gpr(&mut a, st.written_loc, SCR1);
+                    ip += 2;
+                }
             }
             _ => return None,
         }
@@ -2127,6 +2528,7 @@ pub(crate) fn compile_loop(
     for (target_ip, lbl) in sorted_exits {
         a.bind(lbl);
         emit_sync_written_cvs(&mut a, abi, &sorted_cvs);
+        emit_sync_deferred_concats(&mut a, &deferred_list);
         if let Some((iter_tmp, _, _, pos_loc)) = standalone_fe {
             a.ldr(ARG0, SP, OFF_VM);
             a.ldr(ARG1, SP, OFF_FI);
@@ -2151,6 +2553,7 @@ pub(crate) fn compile_loop(
         for &(tmp_slot, loc, ty) in &site.live_tmps {
             emit_store_zval_to_slot(&mut a, abi, tmp_slot, loc, ty);
         }
+        emit_sync_deferred_concats(&mut a, &deferred_list);
         if let Some((iter_tmp, _, _, pos_loc)) = standalone_fe {
             a.ldr(ARG0, SP, OFF_VM);
             a.ldr(ARG1, SP, OFF_FI);
@@ -2326,11 +2729,16 @@ fn analyze_inlined_func_call(
     }
 
     // Small pure user function?
-    let (captures, nested_calls, returns_float) =
+    let (captures, nested_calls, ret_kind) =
         analyze_user_func_body(&func, None, arg_ops.len(), oa.strict_types, 0)?;
+    let (final_ip, final_res, dead_write_rhs) = if ret_kind == InlinedReturn::SingleArrayInt {
+        consume_single_array_call(ops, &oa.literals, cur, backedge_ip)?
+    } else {
+        (cur, result_op, None)
+    };
     Some(InlinedCall {
-        do_fcall_ip: cur,
-        result_op,
+        do_fcall_ip: final_ip,
+        result_op: final_res,
         arg_ops,
         kind: InlinedKind::UserFunc {
             func,
@@ -2338,9 +2746,86 @@ fn analyze_inlined_func_call(
             captures,
             nested_calls,
             closure_cv: None,
-            returns_float,
+            ret_kind,
+            dead_write_rhs,
         },
     })
+}
+
+/// Match a non-escaping consumption of a `SingleArrayInt` call result immediately
+/// after `DoFcall` (`f()[0]` read or dead `f()[int] = scalar` write).
+fn consume_single_array_call(
+    ops: &[Op],
+    literals: &[Zval],
+    do_fcall_ip: usize,
+    end_ip: usize,
+) -> Option<(usize, Operand, Option<Operand>)> {
+    let Operand::Tmp(arr_tmp) = ops[do_fcall_ip].result else {
+        return None;
+    };
+    // Helper: confirm `arr_tmp` is never read after `consumed_ip`.
+    let tmp_dead_after = |consumed_ip: usize| -> bool {
+        for op in &ops[(consumed_ip + 1)..=end_ip] {
+            if op.op1 == Operand::Tmp(arr_tmp) || op.op2 == Operand::Tmp(arr_tmp) {
+                return false;
+            }
+            if op.result == Operand::Tmp(arr_tmp) {
+                return true; // overwritten
+            }
+        }
+        true
+    };
+
+    // Case 1: `f(...)[0]` (`FetchDimR(Tmp(arr_tmp), Const(0)) -> dst`).
+    if do_fcall_ip < end_ip {
+        let next = &ops[do_fcall_ip + 1];
+        if next.code == Opcode::FetchDimR
+            && next.op1 == Operand::Tmp(arr_tmp)
+            && let Operand::Const(ci) = next.op2
+            && matches!(literals.get(ci as usize), Some(Zval::Long(0)))
+            && tmp_dead_after(do_fcall_ip + 1)
+        {
+            return Some((do_fcall_ip + 1, next.result, None));
+        }
+    }
+
+    // Case 2a: `f(...)[int] = rhs` (`AssignDim(Tmp(arr_tmp), Const(int), Unused); OpData(rhs)`).
+    if do_fcall_ip + 2 <= end_ip {
+        let dim = &ops[do_fcall_ip + 1];
+        let data = &ops[do_fcall_ip + 2];
+        if dim.code == Opcode::AssignDim
+            && dim.op1 == Operand::Tmp(arr_tmp)
+            && dim.result.is_unused()
+            && let Operand::Const(ci) = dim.op2
+            && matches!(literals.get(ci as usize), Some(Zval::Long(_)))
+            && data.code == Opcode::OpData
+            && tmp_dead_after(do_fcall_ip + 2)
+        {
+            return Some((do_fcall_ip + 2, Operand::Unused, Some(data.op1)));
+        }
+    }
+
+    // Case 2b: `PathBegin(Tmp(arr_tmp), VAR); AssignDim(Path, Const(int), Unused); OpData(rhs)`.
+    if do_fcall_ip + 3 <= end_ip {
+        let pb = &ops[do_fcall_ip + 1];
+        let dim = &ops[do_fcall_ip + 2];
+        let data = &ops[do_fcall_ip + 3];
+        if pb.code == Opcode::PathBegin
+            && pb.op1 == Operand::Tmp(arr_tmp)
+            && pb.ext == path_base::VAR
+            && dim.code == Opcode::AssignDim
+            && dim.op1 == Operand::Path
+            && dim.result.is_unused()
+            && let Operand::Const(ci) = dim.op2
+            && matches!(literals.get(ci as usize), Some(Zval::Long(_)))
+            && data.code == Opcode::OpData
+            && tmp_dead_after(do_fcall_ip + 3)
+        {
+            return Some((do_fcall_ip + 3, Operand::Unused, Some(data.op1)));
+        }
+    }
+
+    None
 }
 
 fn analyze_inlined_method_call(
@@ -2390,8 +2875,11 @@ fn analyze_inlined_method_call(
     if cur > backedge_ip || ops[cur].code != Opcode::DoFcall {
         return None;
     }
-    let (captures, nested_calls, returns_float) =
+    let (captures, nested_calls, ret_kind) =
         analyze_user_func_body(&func, None, arg_ops.len(), oa.strict_types, 0)?;
+    if ret_kind == InlinedReturn::SingleArrayInt {
+        return None;
+    }
     Some(InlinedCall {
         do_fcall_ip: cur,
         result_op: ops[cur].result,
@@ -2402,7 +2890,8 @@ fn analyze_inlined_method_call(
             captures,
             nested_calls,
             closure_cv: None,
-            returns_float,
+            ret_kind,
+            dead_write_rhs: None,
         },
     })
 }
@@ -2455,10 +2944,10 @@ fn analyze_inlined_dynamic_call(
     if cur > backedge_ip || ops[cur].code != Opcode::DoFcall {
         return None;
     }
-    let (captures, nested_calls, returns_float) =
+    let (captures, nested_calls, ret_kind) =
         analyze_user_func_body(&func, Some(cl_obj), arg_ops.len(), oa.strict_types, 0)?;
-    if returns_float {
-        // Outer loop expects int/float; keep outer inlined calls returning int for now.
+    if ret_kind != InlinedReturn::Int {
+        // Outer loop expects int/float; keep outer inlined closures returning int for now.
         return None;
     }
     Some(InlinedCall {
@@ -2471,16 +2960,17 @@ fn analyze_inlined_dynamic_call(
             captures,
             nested_calls,
             closure_cv: Some(cl_cv),
-            returns_float,
+            ret_kind,
+            dead_write_rhs: None,
         },
     })
 }
 
-/// Analyzed captures, nested inlined calls, and float-return flag for an inlined user body.
+/// Analyzed captures, nested inlined calls, and return kind for an inlined user body.
 type AnalyzedUserBody = (
     HashMap<u32, (usize, CapturedVal)>,
     HashMap<usize, InlinedCall>,
-    bool,
+    InlinedReturn,
 );
 
 /// Analyze a small straight-line user function, method, or closure body for inlining,
@@ -2512,12 +3002,16 @@ fn analyze_user_func_body(
             }
         }
     }
-    let mut returns_float = false;
+    let mut ret_kind = InlinedReturn::Int;
+    let mut explicit_array_ret = false;
     if let Some(rt) = &func.ret_type {
         if rt.mask & mask::LONG != 0 {
-            returns_float = false;
+            ret_kind = InlinedReturn::Int;
         } else if rt.mask & mask::DOUBLE != 0 {
-            returns_float = true;
+            ret_kind = InlinedReturn::Float;
+        } else if rt.mask & mask::ARRAY != 0 {
+            ret_kind = InlinedReturn::SingleArrayInt;
+            explicit_array_ret = true;
         } else {
             return None;
         }
@@ -2538,6 +3032,7 @@ fn analyze_user_func_body(
 
     let mut captures: HashMap<u32, (usize, CapturedVal)> = HashMap::new();
     let mut nested_calls: HashMap<usize, InlinedCall> = HashMap::new();
+    let mut array_tmps: HashSet<u32> = HashSet::new();
     let ops = &oa.ops;
     let mut ip = 0usize;
     let mut saw_return = false;
@@ -2562,8 +3057,29 @@ fn analyze_user_func_body(
             | Opcode::PreDec
             | Opcode::PostDec
             | Opcode::QmAssign
-            | Opcode::CopyTmp
-            | Opcode::VerifyReturnType => {
+            | Opcode::CopyTmp => {
+                ip += 1;
+            }
+            Opcode::VerifyReturnType => {
+                if let (Operand::Tmp(src), Operand::Tmp(dst)) = (op.op1, op.result)
+                    && array_tmps.contains(&src)
+                {
+                    array_tmps.insert(dst);
+                }
+                ip += 1;
+            }
+            Opcode::InitArray => {
+                if !op.op2.is_unused()
+                    || op.ext != 0
+                    || op.op1.is_unused()
+                    || !array_tmps.is_empty()
+                {
+                    return None;
+                }
+                let Operand::Tmp(dst) = op.result else {
+                    return None;
+                };
+                array_tmps.insert(dst);
                 ip += 1;
             }
             Opcode::Cast if op.ext == CAST_LONG || op.ext == CAST_DOUBLE => {
@@ -2619,18 +3135,24 @@ fn analyze_user_func_body(
                 if cur >= ops.len() || ops[cur].code != Opcode::DoFcall {
                     return None;
                 }
-                let (sub_caps, sub_nested, sub_ret_f) = analyze_user_func_body(
+                let (sub_caps, sub_nested, sub_ret_kind) = analyze_user_func_body(
                     &sub_func,
                     None,
                     sub_args.len(),
                     oa.strict_types,
                     depth + 1,
                 )?;
+                let (final_ip, final_res, dead_write_rhs) =
+                    if sub_ret_kind == InlinedReturn::SingleArrayInt {
+                        consume_single_array_call(ops, &oa.literals, cur, ops.len() - 1)?
+                    } else {
+                        (cur, ops[cur].result, None)
+                    };
                 nested_calls.insert(
                     ip,
                     InlinedCall {
-                        do_fcall_ip: cur,
-                        result_op: ops[cur].result,
+                        do_fcall_ip: final_ip,
+                        result_op: final_res,
                         arg_ops: sub_args,
                         kind: InlinedKind::UserFunc {
                             func: sub_func,
@@ -2638,11 +3160,12 @@ fn analyze_user_func_body(
                             captures: sub_caps,
                             nested_calls: sub_nested,
                             closure_cv: None,
-                            returns_float: sub_ret_f,
+                            ret_kind: sub_ret_kind,
+                            dead_write_rhs,
                         },
                     },
                 );
-                ip = cur + 1;
+                ip = final_ip + 1;
             }
             Opcode::InitDynamicCall if depth < 2 => {
                 let Operand::Cv(sub_cv) = op.op2 else {
@@ -2679,13 +3202,16 @@ fn analyze_user_func_body(
                 if cur >= ops.len() || ops[cur].code != Opcode::DoFcall {
                     return None;
                 }
-                let (sub_caps, sub_nested, sub_ret_f) = analyze_user_func_body(
+                let (sub_caps, sub_nested, sub_ret_kind) = analyze_user_func_body(
                     &sub_func,
                     Some(&sub_cl),
                     sub_args.len(),
                     oa.strict_types,
                     depth + 1,
                 )?;
+                if sub_ret_kind == InlinedReturn::SingleArrayInt {
+                    return None;
+                }
                 nested_calls.insert(
                     ip,
                     InlinedCall {
@@ -2698,20 +3224,35 @@ fn analyze_user_func_body(
                             captures: sub_caps,
                             nested_calls: sub_nested,
                             closure_cv: None,
-                            returns_float: sub_ret_f,
+                            ret_kind: sub_ret_kind,
+                            dead_write_rhs: None,
                         },
                     },
                 );
                 ip = cur + 1;
             }
             Opcode::Return => {
+                if let Operand::Tmp(t) = op.op1
+                    && array_tmps.contains(&t)
+                {
+                    ret_kind = InlinedReturn::SingleArrayInt;
+                } else if let Operand::Const(ci) = op.op1
+                    && let Some(Zval::Arr(arr)) = oa.literals.get(ci as usize)
+                    && !arr.is_empty()
+                    && arr.query(&crate::array::Key::Int(0), |v| matches!(v, Zval::Long(_)))
+                        == Some(true)
+                {
+                    ret_kind = InlinedReturn::SingleArrayInt;
+                } else if explicit_array_ret || !array_tmps.is_empty() {
+                    return None;
+                }
                 saw_return = true;
                 break;
             }
             _ => return None,
         }
     }
-    saw_return.then_some((captures, nested_calls, returns_float))
+    saw_return.then_some((captures, nested_calls, ret_kind))
 }
 
 // ---- Low-level AArch64 Emission Helpers ------------------------------------
@@ -2801,6 +3342,44 @@ fn load_int_operand(
             Some(())
         }
         _ => None,
+    }
+}
+
+/// Return the hardware `FReg` directly if `op` is already a register-resident
+/// `ValType::Float` CV or TMP; otherwise load/convert it into `fallback` and return `fallback`.
+fn resolve_float_reg(
+    a: &mut Assembler,
+    fallback: FReg,
+    op: Operand,
+    literals: &[Zval],
+    cv_map: &HashMap<u32, CvInfo>,
+    tmp_locs: &HashMap<u32, (Loc, ValType)>,
+) -> Option<FReg> {
+    match op {
+        Operand::Cv(cv) => {
+            let info = cv_map.get(&cv)?;
+            if info.ty == ValType::Float
+                && let Loc::Fpr(r) = info.loc
+            {
+                return Some(r);
+            }
+            load_float_operand(a, fallback, op, literals, cv_map, tmp_locs)?;
+            Some(fallback)
+        }
+        Operand::Tmp(t) => {
+            let &(loc, ty) = tmp_locs.get(&t)?;
+            if ty == ValType::Float
+                && let Loc::Fpr(r) = loc
+            {
+                return Some(r);
+            }
+            load_float_operand(a, fallback, op, literals, cv_map, tmp_locs)?;
+            Some(fallback)
+        }
+        _ => {
+            load_float_operand(a, fallback, op, literals, cv_map, tmp_locs)?;
+            Some(fallback)
+        }
     }
 }
 
@@ -2969,21 +3548,36 @@ fn emit_binop(
             Some(())
         }
         ValType::Float => {
-            load_float_operand(a, FSCR0, op1, literals, cv_map, tmp_locs)?;
-            load_float_operand(a, FSCR1, op2, literals, cv_map, tmp_locs)?;
+            // Read register-resident float operands directly without bouncing through
+            // FSCR0/FSCR1, and write directly into `dst_loc` when it is an FPR!
+            let lhs = resolve_float_reg(a, FSCR0, op1, literals, cv_map, tmp_locs)?;
+            let rhs = resolve_float_reg(a, FSCR1, op2, literals, cv_map, tmp_locs)?;
+            let direct_dst = match dst_loc {
+                Loc::Fpr(rd) => {
+                    // For 2-address non-commutative x86_64 ops (`Sub`/`Div`), avoid `rd == rhs && rd != lhs`.
+                    if matches!(code, Opcode::Sub | Opcode::Div) && rd == rhs && rd != lhs {
+                        FSCR0
+                    } else {
+                        rd
+                    }
+                }
+                _ => FSCR0,
+            };
             match code {
-                Opcode::Add => a.fadd_d(FSCR0, FSCR0, FSCR1),
-                Opcode::Sub => a.fsub_d(FSCR0, FSCR0, FSCR1),
-                Opcode::Mul => a.fmul_d(FSCR0, FSCR0, FSCR1),
+                Opcode::Add => a.fadd_d(direct_dst, lhs, rhs),
+                Opcode::Sub => a.fsub_d(direct_dst, lhs, rhs),
+                Opcode::Mul => a.fmul_d(direct_dst, lhs, rhs),
                 Opcode::Div => {
                     // Division by 0.0 throws DivisionByZeroError in PHP 8!
-                    a.fcmp_zero_test(FSCR1, SCR0);
+                    a.fcmp_zero_test(rhs, SCR0);
                     a.b_cond(Cond::Eq, deopt);
-                    a.fdiv_d(FSCR0, FSCR0, FSCR1);
+                    a.fdiv_d(direct_dst, lhs, rhs);
                 }
                 _ => return None,
             }
-            store_fpr(a, dst_loc, FSCR0);
+            if Loc::Fpr(direct_dst) != dst_loc {
+                store_fpr(a, dst_loc, direct_dst);
+            }
             Some(())
         }
         ValType::Bool => None,
@@ -3025,9 +3619,9 @@ fn emit_compare(
                 Cond::Eq
             });
         }
-        load_float_operand(a, FSCR0, op1, literals, cv_map, tmp_locs)?;
-        load_float_operand(a, FSCR1, op2, literals, cv_map, tmp_locs)?;
-        return a.fcmp_cond(code, FSCR0, FSCR1, SCR0, SCR1);
+        let lhs = resolve_float_reg(a, FSCR0, op1, literals, cv_map, tmp_locs)?;
+        let rhs = resolve_float_reg(a, FSCR1, op2, literals, cv_map, tmp_locs)?;
+        return a.fcmp_cond(code, lhs, rhs, SCR0, SCR1);
     }
     None
 }
@@ -3144,8 +3738,7 @@ fn emit_slot_scalar_store_addr(
     a.cmp_w_imm(SCR2, 32);
     a.b_cond(Cond::Hs, deopt);
     a.mov_imm64(SCR3, mask as u64);
-    a.lsrv_w(SCR3, SCR3, SCR2);
-    a.tbz(SCR3, 0, deopt);
+    a.test_bit_zero(SCR3, SCR2, deopt);
 
     // Handle Null literal directly.
     if let Operand::Const(ci) = val_op
@@ -3275,13 +3868,14 @@ fn emit_inlined_user_body(
     this_props: &HashMap<usize, Loc>,
     captures: &HashMap<u32, (usize, CapturedVal)>,
     nested_calls: &HashMap<usize, InlinedCall>,
-    returns_float: bool,
+    ret_kind: InlinedReturn,
     deopt: Label,
     caller_literals: &[Zval],
     caller_cvs: &HashMap<u32, CvInfo>,
     tmps: &mut TmpAlloc,
     depth: u8,
 ) -> Option<()> {
+    let returns_float = ret_kind == InlinedReturn::Float;
     let mut callee_cvs: HashMap<u32, CvInfo> = HashMap::new();
     let mut callee_tmps: HashMap<u32, (Loc, ValType)> = HashMap::new();
     let mut next_id = 10000u32 + (depth as u32) * 4096 + (tmps.locs.len() as u32) * 32;
@@ -3374,6 +3968,27 @@ fn emit_inlined_user_body(
                 }
                 cip += 1;
             }
+            Opcode::InitArray => {
+                let Operand::Tmp(dst) = cop.result else {
+                    return None;
+                };
+                if operand_type(cop.op1, clits, &callee_cvs, &callee_tmps)? != ValType::Int {
+                    return None;
+                }
+                let loc = tmps.alloc(next_id, ValType::Int);
+                next_id += 1;
+                emit_copy_operand(
+                    a,
+                    cop.op1,
+                    ValType::Int,
+                    loc,
+                    clits,
+                    &callee_cvs,
+                    &callee_tmps,
+                )?;
+                callee_tmps.insert(dst, (loc, ValType::Int));
+                cip += 1;
+            }
             Opcode::VerifyReturnType => {
                 if !cop.op1.is_unused()
                     && let Operand::Tmp(dst) = cop.result
@@ -3440,12 +4055,16 @@ fn emit_inlined_user_body(
                     this_props: ref sub_props,
                     captures: ref sub_caps,
                     nested_calls: ref sub_nested,
-                    returns_float: sub_ret_f,
+                    ret_kind: sub_ret_kind,
+                    dead_write_rhs: sub_dead_rhs,
                     ..
                 } = sub.kind
                 else {
                     return None;
                 };
+                if let Some(rhs) = sub_dead_rhs {
+                    operand_type(rhs, clits, &callee_cvs, &callee_tmps)?;
+                }
                 let FuncBody::User(sub_oa) = &sub_func.body else {
                     return None;
                 };
@@ -3462,7 +4081,7 @@ fn emit_inlined_user_body(
                     sub_props,
                     sub_caps,
                     sub_nested,
-                    sub_ret_f,
+                    sub_ret_kind,
                     deopt,
                     clits,
                     &callee_cvs,
@@ -3586,21 +4205,34 @@ fn emit_inlined_user_body(
             }
             Opcode::Return => {
                 if let Operand::Tmp(res) = result_op {
-                    let ret_ty = if returns_float {
-                        ValType::Float
+                    if ret_kind == InlinedReturn::SingleArrayInt
+                        && let Operand::Const(ci) = cop.op1
+                        && let Some(Zval::Arr(arr)) = clits.get(ci as usize)
+                    {
+                        let elem0 = arr.query(&crate::array::Key::Int(0), |v| match v {
+                            Zval::Long(n) => Some(*n),
+                            _ => None,
+                        })??;
+                        let res_loc = tmps.alloc(res, ValType::Int);
+                        a.mov_imm64(SCR0, elem0 as u64);
+                        store_gpr(a, res_loc, SCR0);
                     } else {
-                        operand_type(cop.op1, clits, &callee_cvs, &callee_tmps)?
-                    };
-                    let res_loc = tmps.alloc(res, ret_ty);
-                    emit_copy_operand(
-                        a,
-                        cop.op1,
-                        ret_ty,
-                        res_loc,
-                        clits,
-                        &callee_cvs,
-                        &callee_tmps,
-                    )?;
+                        let ret_ty = if returns_float {
+                            ValType::Float
+                        } else {
+                            operand_type(cop.op1, clits, &callee_cvs, &callee_tmps)?
+                        };
+                        let res_loc = tmps.alloc(res, ret_ty);
+                        emit_copy_operand(
+                            a,
+                            cop.op1,
+                            ret_ty,
+                            res_loc,
+                            clits,
+                            &callee_cvs,
+                            &callee_tmps,
+                        )?;
+                    }
                 }
                 return Some(());
             }
@@ -3616,6 +4248,20 @@ fn emit_sync_written_cvs(a: &mut Assembler, abi: &ZvalAbi, sorted_cvs: &[(u32, C
             continue;
         }
         emit_store_zval_to_slot(a, abi, cv, info.loc, info.ty);
+    }
+}
+
+fn emit_sync_deferred_concats(a: &mut Assembler, deferred_list: &[DeferredConcatState]) {
+    for st in deferred_list {
+        let skip = a.label();
+        load_gpr(a, SCR0, st.written_loc);
+        a.cbz(SCR0, skip);
+        a.slot_addr(ARG0, REG_SLOTS, st.dst_cv);
+        a.ldr(ARG1, SP, OFF_LITERALS);
+        a.mov_imm64(ARG2, st.prefix_ci as u64);
+        load_gpr(a, ARG3, st.val_loc);
+        a.call_abs(SCR_CALL, jit_concat_prefix_int as *const () as usize);
+        a.bind(skip);
     }
 }
 

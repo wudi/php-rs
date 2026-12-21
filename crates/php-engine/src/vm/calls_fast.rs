@@ -1591,7 +1591,7 @@ impl Vm<'_> {
                         && let Some((slot, accepted)) = callee_oa
                             .property_cache
                             .get_write(write_slot, ce.id, func.scope)
-                        && recv_ref.slot_flags.borrow()[slot] == 0
+                        && recv_ref.slot_flag(slot) == 0
                         && accepted.accepts(rhs)
                         && (!return_this || !verify_ret || returns_receiver())
                     {

@@ -2120,9 +2120,9 @@ impl<'a> Parser<'a> {
                         }
                     };
                     if info.is_readonly() {
-                        o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+                        o.set_slot_flag(i, SLOT_RO_INIT);
                     }
-                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+                    o.clear_slot_flag(i, crate::object::SLOT_UNSET);
                     if info.ty.is_some() {
                         typed = Some(info.clone());
                     }

@@ -1636,7 +1636,6 @@ fn write_adjacent_properties(
     mut ip: usize,
 ) -> usize {
     let class = object.ce().id;
-    let flags = object.slot_flags.borrow();
     // mark_adjacent_property_consumers proved the next instruction pair
     // uses the same receiver, a literal property and a local or literal RHS.
     while oa.ops[ip - 1].jmp != 0 {
@@ -1652,7 +1651,7 @@ fn write_adjacent_properties(
             Operand::Cv(i) => &locals[i as usize],
             _ => break,
         };
-        if flags[slot] != 0
+        if object.slot_flag(slot) != 0
             || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
             || !accepted.accepts(value)
             || !can_release_slot(&props[slot])

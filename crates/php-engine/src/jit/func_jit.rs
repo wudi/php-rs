@@ -49,6 +49,11 @@ pub(crate) type RefArrayFuncEntry =
 pub(crate) type ObjMethodEntry =
     unsafe extern "C" fn(i64, i64, *const ZObject, i64, i64) -> FuncRet;
 
+/// Object method taking 1 read-only packed array of objects and returning `int`:
+/// `(depth_rem, timeout_rem, this_obj, arr_ptr, arr_len) -> FuncRet`.
+pub(crate) type ObjMethodArrayEntry =
+    unsafe extern "C" fn(i64, i64, *const ZObject, *const ArraySlot<Zval>, usize) -> FuncRet;
+
 /// Recursive binary-tree object factory: `(depth_rem, timeout_rem, n) -> FuncRet`
 /// where `value` is a raw owned `ZObj` handle (`usize`).
 pub(crate) type ObjFactoryEntry = unsafe extern "C" fn(i64, i64, i64) -> FuncRet;
@@ -71,6 +76,10 @@ pub(crate) enum CompiledFunc {
         entry: ObjMethodEntry,
         expected_ce_id: ClassId,
         num_params: u8,
+    },
+    ObjMethodArrayInt {
+        entry: ObjMethodArrayEntry,
+        expected_ce_id: ClassId,
     },
     ObjFactoryInt {
         entry: ObjFactoryEntry,
@@ -156,7 +165,8 @@ pub(crate) fn compile_func(
         return None;
     }
     if let Some(this_obj) = this_obj {
-        return compile_obj_method_int(func, oa, this_obj);
+        return compile_obj_method_int(func, oa, this_obj)
+            .or_else(|| compile_obj_method_array_int(func, oa, this_obj));
     }
     // Check if param 0 is `array &$a` (by-ref array parameter).
     if !func.params.is_empty() && func.params[0].by_ref {
@@ -2151,9 +2161,10 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
 
     a.bind(right_ok);
     // Construct `Node(left, right)` directly in one C helper call!
+    let ce_raw = std::rc::Rc::as_ptr(&ce) as u64;
     // Save `right` (`RET1`) into `SCR0` first to avoid aliasing `ARG1`/`ARG2` across ABIs.
     a.mov(SCR0, RET1);
-    a.mov_imm64(ARG0, ce.id as u64);
+    a.mov_imm64(ARG0, ce_raw);
     if swap_slots {
         a.mov(ARG1, SCR0);
         a.mov(ARG2, FACTORY_LEFT);
@@ -2168,7 +2179,7 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
 
     // Leaf case: construct `Node(null, null)`.
     a.bind(leaf_lbl);
-    a.mov_imm64(ARG0, ce.id as u64);
+    a.mov_imm64(ARG0, ce_raw);
     a.movz(ARG1, 0, 0);
     a.movz(ARG2, 0, 0);
     a.call_abs(CALL_TMP, jit_new_obj_two_opt as *const () as usize);
@@ -2405,6 +2416,590 @@ fn resolve_this_prop_slot(
         return None;
     }
     Some(info.slot as usize)
+}
+
+// ============================================================================
+// Kind 5: Object Method Iterating a Packed Object Array -> Int (`GuardLoop::run`)
+// ============================================================================
+
+fn compile_obj_method_array_int(
+    func: &FuncRef,
+    oa: &OpArray,
+    this_obj: &ZObj,
+) -> Option<CompiledFunc> {
+    let abi = ZvalAbi::get();
+    if !abi.zobj_fast_layout || !abi.slot_size_16 || abi.slot_tag_obj == 0 {
+        return None;
+    }
+    if func.params.len() != 1 || func.required != 1 || func.params[0].by_ref {
+        return None;
+    }
+    if let Some(ty) = &func.params[0].ty
+        && ty.mask & mask::ARRAY == 0
+    {
+        return None;
+    }
+    if let Some(rt) = &func.ret_type
+        && rt.mask & mask::LONG == 0
+    {
+        return None;
+    }
+
+    let this_ce = this_obj.ce();
+    let expected_ce_id = this_ce.id;
+    let ops = &oa.ops;
+    let literals = &oa.literals;
+
+    // Pass 1: Validate single `foreach ($arr as $row)` over param 0, resolving
+    // `$this->prop` and `$row->prop` slots from `oa.property_cache`!
+    let mut fe_iter_tmp: Option<u32> = None;
+    let mut fe_row_cv: Option<u32> = None;
+    let mut row_ce_id: Option<ClassId> = None;
+    let mut prop_reads: HashMap<usize, (bool, usize)> = HashMap::new(); // ip -> (is_this, prop_slot)
+    let mut int_cvs: HashSet<u32> = HashSet::new();
+    let mut all_tmps: HashSet<u32> = HashSet::new();
+    let mut internal_targets: HashSet<usize> = HashSet::new();
+
+    for (ip, op) in ops.iter().enumerate() {
+        match op.code {
+            Opcode::Recv | Opcode::Nop | Opcode::Free | Opcode::Ticks => {}
+            Opcode::FeResetR => {
+                if fe_iter_tmp.is_some() || op.op1 != Operand::Cv(0) {
+                    return None;
+                }
+                let Operand::Tmp(t) = op.result else {
+                    return None;
+                };
+                fe_iter_tmp = Some(t);
+                internal_targets.insert(op.jmp as usize);
+            }
+            Opcode::FeFetchR | Opcode::FusedFeFetchAdd => {
+                let iter_t = fe_iter_tmp?;
+                if op.op1 != Operand::Tmp(iter_t) || fe_row_cv.is_some() {
+                    return None;
+                }
+                let Operand::Cv(val_cv) = op.op2 else {
+                    return None;
+                };
+                if val_cv == 0 {
+                    return None;
+                }
+                if let Operand::Cv(key_cv) = op.result {
+                    if key_cv == 0 || key_cv == val_cv {
+                        return None;
+                    }
+                    int_cvs.insert(key_cv);
+                } else if !op.result.is_unused() {
+                    return None;
+                }
+                fe_row_cv = Some(val_cv);
+                internal_targets.insert(op.jmp as usize);
+            }
+            Opcode::FeFree => {
+                if Some(op.op1) != fe_iter_tmp.map(Operand::Tmp) {
+                    return None;
+                }
+            }
+            Opcode::FetchObjR | Opcode::FetchObjIs => {
+                let Operand::Tmp(dst) = op.result else {
+                    return None;
+                };
+                if op.op1.is_unused() {
+                    let slot = resolve_this_prop_slot(this_ce, oa, op, func.scope)?;
+                    prop_reads.insert(ip, (true, slot));
+                } else if Some(op.op1) == fe_row_cv.map(Operand::Cv) {
+                    if op.ext == 0 {
+                        return None;
+                    }
+                    let (ce_id, slot) = oa.property_cache.recent_for_scope(op.ext, func.scope)?;
+                    if let Some(prev_ce) = row_ce_id {
+                        if prev_ce != ce_id {
+                            return None;
+                        }
+                    } else {
+                        row_ce_id = Some(ce_id);
+                    }
+                    prop_reads.insert(ip, (false, slot));
+                } else {
+                    return None;
+                }
+                all_tmps.insert(dst);
+            }
+            Opcode::Assign => {
+                let Operand::Cv(dst) = op.op1 else {
+                    return None;
+                };
+                if dst == 0 || Some(dst) == fe_row_cv {
+                    return None;
+                }
+                int_cvs.insert(dst);
+                check_arr_method_int_op(op.op2, fe_row_cv, literals, &mut int_cvs, &mut all_tmps)?;
+                if let Operand::Tmp(r) = op.result {
+                    all_tmps.insert(r);
+                }
+            }
+            Opcode::AssignOp => {
+                let Operand::Cv(dst) = op.op1 else {
+                    return None;
+                };
+                if dst == 0 || Some(dst) == fe_row_cv {
+                    return None;
+                }
+                let bin = crate::vm::paths::opcode_from_ext(op.ext);
+                if !matches!(
+                    bin,
+                    Opcode::Add
+                        | Opcode::Sub
+                        | Opcode::Mul
+                        | Opcode::BwAnd
+                        | Opcode::BwOr
+                        | Opcode::BwXor
+                        | Opcode::Sl
+                        | Opcode::Sr
+                ) {
+                    return None;
+                }
+                int_cvs.insert(dst);
+                check_arr_method_int_op(op.op2, fe_row_cv, literals, &mut int_cvs, &mut all_tmps)?;
+                if let Operand::Tmp(r) = op.result {
+                    all_tmps.insert(r);
+                }
+            }
+            Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
+                let Operand::Cv(dst) = op.op1 else {
+                    return None;
+                };
+                if dst == 0 || Some(dst) == fe_row_cv {
+                    return None;
+                }
+                int_cvs.insert(dst);
+                if let Operand::Tmp(r) = op.result {
+                    all_tmps.insert(r);
+                }
+            }
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Mod
+            | Opcode::BwAnd
+            | Opcode::BwOr
+            | Opcode::BwXor
+            | Opcode::Sl
+            | Opcode::Sr
+            | Opcode::IsSmaller
+            | Opcode::IsSmallerOrEqual
+            | Opcode::IsIdentical
+            | Opcode::IsNotIdentical
+            | Opcode::IsEqual
+            | Opcode::IsNotEqual => {
+                let Operand::Tmp(dst) = op.result else {
+                    return None;
+                };
+                check_arr_method_int_op(op.op1, fe_row_cv, literals, &mut int_cvs, &mut all_tmps)?;
+                check_arr_method_int_op(op.op2, fe_row_cv, literals, &mut int_cvs, &mut all_tmps)?;
+                all_tmps.insert(dst);
+            }
+            Opcode::QmAssign | Opcode::CopyTmp | Opcode::VerifyReturnType => {
+                if !op.op1.is_unused() {
+                    check_arr_method_int_op(
+                        op.op1,
+                        fe_row_cv,
+                        literals,
+                        &mut int_cvs,
+                        &mut all_tmps,
+                    )?;
+                    if let Operand::Tmp(dst) = op.result {
+                        all_tmps.insert(dst);
+                    }
+                }
+            }
+            Opcode::Jmp => {
+                internal_targets.insert(op.jmp as usize);
+            }
+            Opcode::JmpZ | Opcode::JmpNz => {
+                check_arr_method_int_op(op.op1, fe_row_cv, literals, &mut int_cvs, &mut all_tmps)?;
+                internal_targets.insert(op.jmp as usize);
+            }
+            Opcode::Return => {
+                if op.ext == crate::opcode::IMPLICIT_RETURN
+                    && (op.op1.is_unused() || is_null_const(literals, op.op1))
+                {
+                    // Trailing unreachable implicit return.
+                } else {
+                    if op.op1.is_unused() {
+                        return None;
+                    }
+                    check_arr_method_int_op(
+                        op.op1,
+                        fe_row_cv,
+                        literals,
+                        &mut int_cvs,
+                        &mut all_tmps,
+                    )?;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let expected_row_ce_id = row_ce_id?;
+    let _row_cv = fe_row_cv?;
+    if int_cvs.contains(&0) || int_cvs.contains(&_row_cv) {
+        return None;
+    }
+
+    // Pass 2: Allocate locations (hot loop variables first so they stay in GPRs!).
+    let mut sa = SlotAlloc::new();
+    let arr_ptr_loc = sa.alloc();
+    let arr_len_loc = sa.alloc();
+    let pos_loc = sa.alloc();
+    let row_ptr_loc = sa.alloc();
+    let mut cv_locs: HashMap<u32, Loc> = HashMap::new();
+    let mut sorted_cvs: Vec<u32> = int_cvs.into_iter().collect();
+    sorted_cvs.sort_unstable();
+    for cv in sorted_cvs {
+        cv_locs.insert(cv, sa.alloc());
+    }
+    let this_loc = sa.alloc();
+    let mut tmp_locs: HashMap<u32, Loc> = HashMap::new();
+    let mut sorted_tmps: Vec<u32> = all_tmps.into_iter().collect();
+    sorted_tmps.sort_unstable();
+    for t in sorted_tmps {
+        tmp_locs.insert(t, sa.alloc());
+    }
+
+    let frame_size = align_frame_size(sa.next_stack);
+    if frame_size >= 4080 {
+        return None;
+    }
+
+    // Pass 3: Emit native machine code!
+    let mut a = Assembler::new();
+    let deopt_lbl = a.label();
+    let epilogue_lbl = a.label();
+
+    a.emit_func_prologue(frame_size);
+
+    a.subs_imm(REG_DEPTH, ARG0, 1);
+    a.b_cond(Cond::Le, deopt_lbl);
+    a.subs_imm(REG_TIMEOUT, ARG1, 1);
+    a.b_cond(Cond::Le, deopt_lbl);
+
+    // Save `this_obj` (ARG2), `arr_ptr` (ARG3), `arr_len` (ARG4).
+    store(&mut a, this_loc, ARG2);
+    store(&mut a, arr_ptr_loc, ARG3);
+    store(&mut a, arr_len_loc, ARG4);
+
+    // Guard `this_obj` has no blocked flags and its props are unborrowed.
+    const BLOCKED: u32 =
+        oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
+    a.ldr_w(SCR0, ARG2, abi.zobj_flags_off);
+    a.mov_imm64(SCR1, BLOCKED as u64);
+    a.tst_w(SCR0, SCR1);
+    a.b_cond(Cond::Ne, deopt_lbl);
+    a.ldr(SCR0, ARG2, abi.zobj_props_borrow_off);
+    a.cbnz(SCR0, deopt_lbl);
+
+    let ip_labels: Vec<Label> = (0..ops.len()).map(|_| a.label()).collect();
+    let mut ip = 0usize;
+    while ip < ops.len() {
+        a.bind(ip_labels[ip]);
+        let op = &ops[ip];
+        match op.code {
+            Opcode::Recv | Opcode::Nop | Opcode::Free | Opcode::Ticks | Opcode::FeFree => {
+                ip += 1;
+            }
+            Opcode::FeResetR => {
+                a.movz(SCR0, 0, 0);
+                store(&mut a, pos_loc, SCR0);
+                load(&mut a, SCR1, arr_len_loc);
+                a.cbz(SCR1, ip_labels[op.jmp as usize]);
+                ip += 1;
+            }
+            Opcode::FeFetchR | Opcode::FusedFeFetchAdd => {
+                load(&mut a, SCR0, pos_loc);
+                load(&mut a, SCR1, arr_len_loc);
+                a.cmp(SCR0, SCR1);
+                a.b_cond(Cond::Hs, ip_labels[op.jmp as usize]);
+                load(&mut a, SCR1, arr_ptr_loc);
+                a.add_lsl(SCR1, SCR1, SCR0, 4); // &arr_ptr[pos]
+                a.ldrb(SCR2, SCR1, 0);
+                a.cmp_w_imm(SCR2, abi.slot_tag_obj as u16);
+                a.b_cond(Cond::Ne, deopt_lbl);
+                // row_ptr = payload + zobj_rc_delta
+                a.ldr(SCR2, SCR1, 8);
+                a.add_imm(SCR2, SCR2, abi.zobj_rc_delta as u16);
+                // Guard row_ptr->ce->id == expected_row_ce_id
+                a.ldr(SCR3, SCR2, abi.zobj_ce_off);
+                a.ldr_w(SCR3, SCR3, abi.ce_rc_id_off);
+                a.mov_imm64(SCR4, expected_row_ce_id as u64);
+                a.cmp_w(SCR3, SCR4);
+                a.b_cond(Cond::Ne, deopt_lbl);
+                // Guard row_ptr->flags & BLOCKED == 0 and row_ptr->props unborrowed
+                a.ldr_w(SCR3, SCR2, abi.zobj_flags_off);
+                a.mov_imm64(SCR4, BLOCKED as u64);
+                a.tst_w(SCR3, SCR4);
+                a.b_cond(Cond::Ne, deopt_lbl);
+                a.ldr(SCR3, SCR2, abi.zobj_props_borrow_off);
+                a.cbnz(SCR3, deopt_lbl);
+                store(&mut a, row_ptr_loc, SCR2);
+                if let Operand::Cv(key_cv) = op.result {
+                    store(&mut a, cv_locs[&key_cv], SCR0);
+                }
+                a.add_imm(SCR0, SCR0, 1);
+                store(&mut a, pos_loc, SCR0);
+                ip += 1;
+            }
+            Opcode::FetchObjR | Opcode::FetchObjIs => {
+                let Operand::Tmp(dst) = op.result else {
+                    return None;
+                };
+                let (is_this, slot) = prop_reads[&ip];
+                load(&mut a, SCR0, if is_this { this_loc } else { row_ptr_loc });
+                emit_load_zobj_long_prop(&mut a, abi, SCR0, slot, SCR1, SCR2, SCR3, deopt_lbl);
+                store(&mut a, tmp_locs[&dst], SCR1);
+                ip += 1;
+            }
+            Opcode::Assign => {
+                let Operand::Cv(dst) = op.op1 else {
+                    return None;
+                };
+                load_int_op(&mut a, SCR0, op.op2, literals, &cv_locs, &tmp_locs)?;
+                store(&mut a, cv_locs[&dst], SCR0);
+                if let Operand::Tmp(r) = op.result {
+                    store(&mut a, tmp_locs[&r], SCR0);
+                }
+                ip += 1;
+            }
+            Opcode::AssignOp => {
+                let Operand::Cv(dst) = op.op1 else {
+                    return None;
+                };
+                let bin = crate::vm::paths::opcode_from_ext(op.ext);
+                load(&mut a, SCR0, cv_locs[&dst]);
+                load_int_op(&mut a, SCR1, op.op2, literals, &cv_locs, &tmp_locs)?;
+                emit_alu_regs(&mut a, bin, SCR0, SCR1, deopt_lbl)?;
+                store(&mut a, cv_locs[&dst], SCR0);
+                if let Operand::Tmp(r) = op.result {
+                    store(&mut a, tmp_locs[&r], SCR0);
+                }
+                ip += 1;
+            }
+            Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
+                let Operand::Cv(dst) = op.op1 else {
+                    return None;
+                };
+                let is_inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
+                let is_post = matches!(op.code, Opcode::PostInc | Opcode::PostDec);
+                load(&mut a, SCR0, cv_locs[&dst]);
+                if is_post && let Operand::Tmp(r) = op.result {
+                    store(&mut a, tmp_locs[&r], SCR0);
+                }
+                if is_inc {
+                    a.adds_imm(SCR1, SCR0, 1);
+                } else {
+                    a.subs_imm(SCR1, SCR0, 1);
+                }
+                a.b_cond(Cond::Vs, deopt_lbl);
+                store(&mut a, cv_locs[&dst], SCR1);
+                if !is_post && let Operand::Tmp(r) = op.result {
+                    store(&mut a, tmp_locs[&r], SCR1);
+                }
+                ip += 1;
+            }
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Mod
+            | Opcode::BwAnd
+            | Opcode::BwOr
+            | Opcode::BwXor
+            | Opcode::Sl
+            | Opcode::Sr => {
+                let Operand::Tmp(dst) = op.result else {
+                    return None;
+                };
+                load_int_op(&mut a, SCR0, op.op1, literals, &cv_locs, &tmp_locs)?;
+                load_int_op(&mut a, SCR1, op.op2, literals, &cv_locs, &tmp_locs)?;
+                emit_alu_regs(&mut a, op.code, SCR0, SCR1, deopt_lbl)?;
+                store(&mut a, tmp_locs[&dst], SCR0);
+                ip += 1;
+            }
+            Opcode::IsSmaller
+            | Opcode::IsSmallerOrEqual
+            | Opcode::IsIdentical
+            | Opcode::IsNotIdentical
+            | Opcode::IsEqual
+            | Opcode::IsNotEqual => {
+                let Operand::Tmp(dst) = op.result else {
+                    return None;
+                };
+                load_int_op(&mut a, SCR0, op.op1, literals, &cv_locs, &tmp_locs)?;
+                load_int_op(&mut a, SCR1, op.op2, literals, &cv_locs, &tmp_locs)?;
+                a.cmp(SCR0, SCR1);
+                let cond = match op.code {
+                    Opcode::IsSmaller => Cond::Lt,
+                    Opcode::IsSmallerOrEqual => Cond::Le,
+                    Opcode::IsIdentical | Opcode::IsEqual => Cond::Eq,
+                    Opcode::IsNotIdentical | Opcode::IsNotEqual => Cond::Ne,
+                    _ => return None,
+                };
+                if ip + 1 < ops.len()
+                    && !internal_targets.contains(&(ip + 1))
+                    && matches!(ops[ip + 1].code, Opcode::JmpZ | Opcode::JmpNz)
+                    && ops[ip + 1].op1 == op.result
+                {
+                    let branch = &ops[ip + 1];
+                    let take = if branch.code == Opcode::JmpNz {
+                        cond
+                    } else {
+                        cond.invert()
+                    };
+                    a.b_cond(take, ip_labels[branch.jmp as usize]);
+                    ip += 2;
+                } else {
+                    a.cset(SCR0, cond);
+                    store(&mut a, tmp_locs[&dst], SCR0);
+                    ip += 1;
+                }
+            }
+            Opcode::QmAssign | Opcode::CopyTmp | Opcode::VerifyReturnType => {
+                if !op.op1.is_unused()
+                    && let Operand::Tmp(dst) = op.result
+                {
+                    load_int_op(&mut a, SCR0, op.op1, literals, &cv_locs, &tmp_locs)?;
+                    store(&mut a, tmp_locs[&dst], SCR0);
+                }
+                ip += 1;
+            }
+            Opcode::Jmp => {
+                let target = op.jmp as usize;
+                if target <= ip {
+                    a.subs_imm(REG_TIMEOUT, REG_TIMEOUT, 1);
+                    a.b_cond(Cond::Le, deopt_lbl);
+                }
+                a.b(ip_labels[target]);
+                ip += 1;
+            }
+            Opcode::JmpZ | Opcode::JmpNz => {
+                load_int_op(&mut a, SCR0, op.op1, literals, &cv_locs, &tmp_locs)?;
+                a.cmp_imm(SCR0, 0);
+                let take = if op.code == Opcode::JmpNz {
+                    Cond::Ne
+                } else {
+                    Cond::Eq
+                };
+                a.b_cond(take, ip_labels[op.jmp as usize]);
+                ip += 1;
+            }
+            Opcode::Return => {
+                if op.ext == crate::opcode::IMPLICIT_RETURN
+                    && (op.op1.is_unused() || is_null_const(literals, op.op1))
+                {
+                    a.b(deopt_lbl);
+                } else {
+                    load_int_op(&mut a, RET1, op.op1, literals, &cv_locs, &tmp_locs)?;
+                    a.movz(RET0, 0, 0);
+                    a.b(epilogue_lbl);
+                }
+                ip += 1;
+            }
+            _ => return None,
+        }
+    }
+
+    a.bind(deopt_lbl);
+    a.movz(RET0, 1, 0);
+    a.movz(RET1, 0, 0);
+
+    a.bind(epilogue_lbl);
+    a.emit_func_epilogue(frame_size);
+
+    let words = a.finish()?;
+    let ptr = emit_code(&words)?;
+    Some(CompiledFunc::ObjMethodArrayInt {
+        entry: unsafe { std::mem::transmute::<*const u8, ObjMethodArrayEntry>(ptr) },
+        expected_ce_id,
+    })
+}
+
+fn check_arr_method_int_op(
+    op: Operand,
+    row_cv: Option<u32>,
+    literals: &[Zval],
+    int_cvs: &mut HashSet<u32>,
+    all_tmps: &mut HashSet<u32>,
+) -> Option<()> {
+    match op {
+        Operand::Cv(c) => {
+            if c == 0 || Some(c) == row_cv {
+                return None;
+            }
+            int_cvs.insert(c);
+            Some(())
+        }
+        Operand::Tmp(t) => {
+            all_tmps.insert(t);
+            Some(())
+        }
+        Operand::Const(ci) => match literals.get(ci as usize)? {
+            Zval::Long(_) => Some(()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Emit an inline read of a `Zval::Long` property slot from `obj_reg` (`*const ZObject`,
+/// already verified unborrowed) into `dst_reg`, branching to `deopt` if missing or non-Long.
+#[allow(clippy::too_many_arguments)]
+fn emit_load_zobj_long_prop(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    obj_reg: Reg,
+    slot: usize,
+    dst_reg: Reg,
+    tmp1: Reg,
+    tmp2: Reg,
+    deopt: Label,
+) {
+    if slot < 2 {
+        let heap_lbl = a.label();
+        let done_lbl = a.label();
+        a.ldrb(tmp1, obj_reg, abi.zobj_props_tag_off);
+        a.cmp_w_imm(tmp1, 3);
+        a.b_cond(Cond::Eq, heap_lbl);
+        a.cmp_w_imm(tmp1, (slot + 1) as u16);
+        a.b_cond(Cond::Lo, deopt);
+        let off = abi.zobj_props_inline_off + (slot as u32) * 16;
+        a.ldrb(tmp2, obj_reg, off);
+        a.cmp_w_imm(tmp2, abi.tag_long as u16);
+        a.b_cond(Cond::Ne, deopt);
+        a.ldr(dst_reg, obj_reg, off + 8);
+        a.b(done_lbl);
+        a.bind(heap_lbl);
+        a.ldr(tmp1, obj_reg, abi.zobj_props_len_off);
+        a.cmp_imm(tmp1, (slot + 1) as u16);
+        a.b_cond(Cond::Lo, deopt);
+        a.ldr(tmp1, obj_reg, abi.zobj_props_ptr_off);
+        a.ldrb_slot(tmp2, tmp1, slot as u32, dst_reg);
+        a.cmp_w_imm(tmp2, abi.tag_long as u16);
+        a.b_cond(Cond::Ne, deopt);
+        a.ldr_slot_payload(dst_reg, tmp1, slot as u32, tmp2);
+        a.bind(done_lbl);
+    } else {
+        a.ldrb(tmp1, obj_reg, abi.zobj_props_tag_off);
+        a.cmp_w_imm(tmp1, 3);
+        a.b_cond(Cond::Ne, deopt);
+        a.ldr(tmp1, obj_reg, abi.zobj_props_len_off);
+        a.cmp_imm(tmp1, (slot + 1) as u16);
+        a.b_cond(Cond::Lo, deopt);
+        a.ldr(tmp1, obj_reg, abi.zobj_props_ptr_off);
+        a.ldrb_slot(tmp2, tmp1, slot as u32, dst_reg);
+        a.cmp_w_imm(tmp2, abi.tag_long as u16);
+        a.b_cond(Cond::Ne, deopt);
+        a.ldr_slot_payload(dst_reg, tmp1, slot as u32, tmp2);
+    }
 }
 
 /// Classify a zero-argument leaf method (`return $this->prop;` or `return <int>;`)

@@ -339,11 +339,8 @@ fn write_slot(o: &ZObj, i: usize, v: Zval) {
     let mut props = o.props.borrow_mut();
     if i < props.len() {
         props[i] = v;
-    }
-    drop(props);
-    let mut flags = o.slot_flags.borrow_mut();
-    if i < flags.len() {
-        flags[i] = 0;
+        drop(props);
+        o.write_slot_flag(i, 0);
     }
 }
 

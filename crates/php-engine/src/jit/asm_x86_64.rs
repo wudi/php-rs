@@ -1064,6 +1064,17 @@ impl Assembler {
         self.b_cond(Cond::Eq, deopt);
     }
 
+    /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 0.
+    /// Uses native `BT r32, r32` (1 cycle, zero register swaps or clobbers!).
+    pub(crate) fn test_bit_zero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
+        // `bt mask_reg_32, bit_reg_32` sets CF = bit; `jnc` (Cond::Hs) branches if 0.
+        self.rex(false, bit_reg.ext(), 0, mask_reg.ext(), false);
+        self.b1(0x0F);
+        self.b1(0xA3);
+        self.modrm(3, bit_reg.low(), mask_reg.low());
+        self.b_cond(Cond::Hs, target);
+    }
+
     /// Set flags so `Cond::Eq` is unconditionally true and `Cond::Ne` is false.
     pub(crate) fn cmp_always_true(&mut self) {
         self.cmp(Reg::Rax, Reg::Rax);

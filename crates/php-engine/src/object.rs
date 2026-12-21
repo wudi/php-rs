@@ -83,6 +83,9 @@ pub mod oflags {
     /// Set by GC batch teardown once the object's handle was already removed
     /// from `STORE` and returned to `free` in exact release order.
     pub const HANDLE_RELEASED: u32 = 1 << 17;
+    /// Sticky bit: at least one declared property slot >= 8 has a non-zero
+    /// `SLOT_*` flag stored in `ObjectCold::slot_flags_overflow`.
+    pub const HAS_OVERFLOW_SLOT_FLAGS: u32 = 1 << 18;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -251,6 +254,8 @@ pub struct ObjectCold {
     /// property-table order after a sort reordered it (`array_sort` moves
     /// the HashTable entries, not the values); `None` = slot order then dynamics
     pub prop_order: Option<Vec<Key>>,
+    /// Per-slot flags (`SLOT_*`) for declared properties with index >= 8.
+    pub slot_flags_overflow: Vec<u8>,
 }
 
 /// Inline storage for up to 2 declared properties directly inside `ZObject`
@@ -391,9 +396,10 @@ pub struct ZObject {
     pub dyn_props: RefCell<Option<BoxArray>>,
     pub flags: Cell<u32>,
     pub extra: RefCell<Extra>,
-    /// per-slot flags (`SLOT_*`)
-    pub slot_flags: RefCell<smallvec::SmallVec<[u8; 8]>>,
-    /// rarely used magic-method recursion guards and sort order
+    /// Packed per-slot flags (`SLOT_*`, 4 bits each) for declared slots 0..8;
+    /// slots >= 8 spill lazily into `ObjectCold::slot_flags_overflow`.
+    pub slot_flags_inline: Cell<u32>,
+    /// rarely used magic-method recursion guards, sort order, and overflow slot flags
     pub cold: RefCell<Option<Box<ObjectCold>>>,
     /// the object's property table's `nInternalPointer` (reset/next/prev)
     pub pos: Cell<u32>,
@@ -407,7 +413,171 @@ pub struct ZObject {
 const _: () = {
     assert!(size_of::<WeakZObj>() == 8);
     assert!(size_of::<Option<WeakZObj>>() == 8);
+    assert!(size_of::<ZObject>() <= 144);
 };
+
+impl ZObject {
+    #[inline(always)]
+    pub fn slot_flag(&self, slot: usize) -> u8 {
+        if slot < 8 {
+            ((self.slot_flags_inline.get() >> (slot * 4)) & 0x0F) as u8
+        } else if self.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS == 0 {
+            0
+        } else {
+            self.slot_flag_overflow(slot)
+        }
+    }
+
+    #[cold]
+    fn slot_flag_overflow(&self, slot: usize) -> u8 {
+        self.cold
+            .borrow()
+            .as_deref()
+            .and_then(|c| c.slot_flags_overflow.get(slot - 8).copied())
+            .unwrap_or(0)
+    }
+
+    #[inline(always)]
+    pub fn set_slot_flag(&self, slot: usize, bits: u8) {
+        debug_assert!(bits <= 0x0F);
+        if slot < 8 {
+            let shift = slot * 4;
+            self.slot_flags_inline
+                .set(self.slot_flags_inline.get() | (((bits & 0x0F) as u32) << shift));
+        } else if bits != 0 {
+            self.set_slot_flag_overflow(slot, bits);
+        }
+    }
+
+    #[cold]
+    fn set_slot_flag_overflow(&self, slot: usize, bits: u8) {
+        let idx = slot - 8;
+        let mut cold = self.cold.borrow_mut();
+        let c = cold.get_or_insert_with(Default::default);
+        if c.slot_flags_overflow.len() <= idx {
+            c.slot_flags_overflow.resize(idx + 1, 0);
+        }
+        c.slot_flags_overflow[idx] |= bits;
+        self.flags
+            .set(self.flags.get() | oflags::HAS_OVERFLOW_SLOT_FLAGS);
+    }
+
+    #[inline(always)]
+    pub fn clear_slot_flag(&self, slot: usize, bits: u8) {
+        debug_assert!(bits <= 0x0F);
+        if slot < 8 {
+            let shift = slot * 4;
+            self.slot_flags_inline
+                .set(self.slot_flags_inline.get() & !(((bits & 0x0F) as u32) << shift));
+        } else if self.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS != 0 {
+            self.clear_slot_flag_overflow(slot, bits);
+        }
+    }
+
+    #[cold]
+    fn clear_slot_flag_overflow(&self, slot: usize, bits: u8) {
+        let idx = slot - 8;
+        if let Some(c) = self.cold.borrow_mut().as_deref_mut()
+            && let Some(entry) = c.slot_flags_overflow.get_mut(idx)
+        {
+            *entry &= !bits;
+        }
+    }
+
+    #[inline(always)]
+    pub fn write_slot_flag(&self, slot: usize, val: u8) {
+        debug_assert!(val <= 0x0F);
+        if slot < 8 {
+            let shift = slot * 4;
+            let cur = self.slot_flags_inline.get();
+            self.slot_flags_inline
+                .set((cur & !(0x0Fu32 << shift)) | (((val & 0x0F) as u32) << shift));
+        } else if val != 0 || self.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS != 0 {
+            self.write_slot_flag_overflow(slot, val);
+        }
+    }
+
+    #[cold]
+    fn write_slot_flag_overflow(&self, slot: usize, val: u8) {
+        let idx = slot - 8;
+        let mut cold = self.cold.borrow_mut();
+        let c = cold.get_or_insert_with(Default::default);
+        if c.slot_flags_overflow.len() <= idx {
+            if val == 0 {
+                return;
+            }
+            c.slot_flags_overflow.resize(idx + 1, 0);
+        }
+        c.slot_flags_overflow[idx] = val;
+        if val != 0 {
+            self.flags
+                .set(self.flags.get() | oflags::HAS_OVERFLOW_SLOT_FLAGS);
+        }
+    }
+
+    #[inline]
+    pub fn set_all_slot_flags(&self, count: usize, bits: u8) {
+        for i in 0..count {
+            self.set_slot_flag(i, bits);
+        }
+    }
+
+    #[inline]
+    pub fn clear_all_slot_flags(&self, count: usize, bits: u8) {
+        for i in 0..count {
+            self.clear_slot_flag(i, bits);
+        }
+    }
+
+    pub fn snapshot_slot_flags(&self) -> (u32, Option<Vec<u8>>) {
+        let inline = self.slot_flags_inline.get();
+        let overflow = if self.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS != 0 {
+            self.cold
+                .borrow()
+                .as_deref()
+                .map(|c| c.slot_flags_overflow.clone())
+        } else {
+            None
+        };
+        (inline, overflow)
+    }
+
+    pub fn restore_slot_flags(&self, snap: &(u32, Option<Vec<u8>>)) {
+        self.slot_flags_inline.set(snap.0);
+        if let Some(ov) = &snap.1 {
+            let mut cold = self.cold.borrow_mut();
+            let c = cold.get_or_insert_with(Default::default);
+            c.slot_flags_overflow.clone_from(ov);
+            self.flags
+                .set(self.flags.get() | oflags::HAS_OVERFLOW_SLOT_FLAGS);
+        } else if self.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS != 0 {
+            if let Some(c) = self.cold.borrow_mut().as_deref_mut() {
+                c.slot_flags_overflow.clear();
+            }
+            self.flags
+                .set(self.flags.get() & !oflags::HAS_OVERFLOW_SLOT_FLAGS);
+        }
+    }
+
+    pub fn clone_slot_flags_from(&self, other: &ZObject) {
+        self.slot_flags_inline.set(other.slot_flags_inline.get());
+        if other.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS != 0 {
+            let ov = other
+                .cold
+                .borrow()
+                .as_deref()
+                .map(|c| c.slot_flags_overflow.clone())
+                .unwrap_or_default();
+            if !ov.is_empty() {
+                let mut cold = self.cold.borrow_mut();
+                cold.get_or_insert_with(Default::default)
+                    .slot_flags_overflow = ov;
+                self.flags
+                    .set(self.flags.get() | oflags::HAS_OVERFLOW_SLOT_FLAGS);
+            }
+        }
+    }
+}
 
 /// Enter or leave the shutdown destructor sweep.
 pub fn set_no_reuse(v: bool) {
@@ -570,7 +740,12 @@ impl Drop for ZObj {
     fn drop(&mut self) {
         let s = KernelRc::strong_count(&self.0);
         if s == 1 {
-            self.drop_last_cold();
+            let f = self.0.flags.get();
+            if f & oflags::DESTRUCTOR_CALLED == 0
+                && (self.0.ce.magic.dtor.is_some() || f & oflags::NATIVE_DTOR != 0)
+            {
+                self.drop_last_cold();
+            }
         } else if self.0.gc_idx.get() == 0 && self.0.flags.get() & oflags::FREE_CALLED == 0 {
             self.note_possible_root();
         }
@@ -598,8 +773,7 @@ impl ZObj {
         }
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     pub(crate) fn note_possible_root(&self) {
         crate::vm::gc::possible_root(&self.0);
     }
@@ -742,11 +916,12 @@ impl Drop for ZObject {
         // destructor therefore runs now, not at the next map operation)
         // class statics outlive the request and are dropped with the class
         // registry; the destructor queue may already be gone by then
-        let queued = if has_weak || has_compound {
-            DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0)
-        } else {
-            0
-        };
+        let queued =
+            if (has_weak || has_compound) && crate::safepoint::test(crate::safepoint::DTORS) {
+                DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0)
+            } else {
+                0
+            };
         if has_weak {
             crate::builtins::classobj::notify_freed(self);
         }
@@ -777,10 +952,9 @@ impl Drop for ZObject {
         // A value with a destructor is only queued here; PHP's `free_obj`
         // runs that destructor (and frees its handle) before the object's own
         // handle goes on the free list, so ours waits for the queue to drain.
-        let defer_handle = ((has_weak || has_compound)
-            && DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued)
-            // a deferred collection runs before this handle would be reused
-            || crate::vm::gc::is_pending();
+        let defer_dtor = (has_weak || has_compound)
+            && crate::safepoint::test(crate::safepoint::DTORS)
+            && DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued;
         let h = self.handle;
         let _ = STORE.try_with(|s| {
             if let Ok(mut s) = s.try_borrow_mut() {
@@ -795,7 +969,8 @@ impl Drop for ZObject {
                     return;
                 }
                 *slot = None;
-                if defer_handle {
+                // A deferred collection also runs before this handle is reused.
+                if defer_dtor || s.gc_pending {
                     let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
                 } else if !s.no_reuse {
                     s.free.push(h);
@@ -825,7 +1000,6 @@ impl ZObj {
     ))]
     pub(crate) fn new_unregistered_for_probe(ce: Rc<ClassEntry>, props: Vec<Zval>) -> ZObj {
         let props = ObjectProps::from_exact_iter(props.into_iter());
-        let n = props.len();
         let obj = KernelRc::new(ZObject {
             handle: 0,
             ce,
@@ -835,13 +1009,25 @@ impl ZObj {
                 oflags::FREE_CALLED | oflags::HANDLE_RELEASED | oflags::DESTRUCTOR_CALLED,
             ),
             extra: RefCell::new(Extra::None),
-            slot_flags: RefCell::new(smallvec::smallvec![0; n]),
+            slot_flags_inline: Cell::new(0),
             cold: RefCell::new(None),
             pos: Cell::new(0),
             gc_idx: Cell::new(0),
             gc_mark: Cell::new(u32::MAX),
         });
         Self::from_rc(obj)
+    }
+
+    /// Fast constructor for JIT 2-property plain objects (no `Zval::Ref` possible).
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn new_two_plain_with_root(ce: Rc<ClassEntry>, v0: Zval, v1: Zval) -> ZObj {
+        let obj = Self::allocate(ce, ObjectProps::from_two(v0, v1), Extra::None);
+        obj.note_possible_root();
+        obj
     }
 
     // A copied property table can carry references directly into a new
@@ -886,7 +1072,6 @@ impl ZObj {
 
     #[inline]
     fn allocate(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
-        let n = props.len();
         let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -917,7 +1102,7 @@ impl ZObj {
                 dyn_props: RefCell::new(None),
                 flags: Cell::new(0),
                 extra: RefCell::new(extra),
-                slot_flags: RefCell::new(smallvec::smallvec![0; n]),
+                slot_flags_inline: Cell::new(0),
                 cold: RefCell::new(None),
                 pos: Cell::new(0),
                 gc_idx: Cell::new(0),

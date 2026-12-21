@@ -674,7 +674,11 @@ impl Assembler {
     }
 
     pub(crate) fn fmov_d(&mut self, dd: FReg, dn: FReg) {
-        self.emit(0x1e60_4000 | (dn.code() << 5) | dd.code());
+        if dd != dn {
+            // 128-bit `ORR Vd.16B, Vn.16B, Vn.16B` is 0-cycle register-renamed on
+            // Apple Silicon / modern ARM64 (unlike 64-bit scalar `FMOV Dd, Dn`).
+            self.emit(0x4ea0_1c00 | (dn.code() << 16) | (dn.code() << 5) | dd.code());
+        }
     }
 
     pub(crate) fn fmov_d_from_x(&mut self, dd: FReg, xn: Reg) {
@@ -721,10 +725,48 @@ impl Assembler {
         self.emit(0x1e60_2008 | (dn.code() << 5));
     }
 
-    /// Load an `f64` immediate into `dd` via scratch GPR `tmp`.
+    /// Load an `f64` immediate into `dd` using single-cycle FP immediates where
+    /// representable (avoiding GPR->FPR crossing), falling back to `tmp`.
     pub(crate) fn fmov_imm(&mut self, dd: FReg, tmp: Reg, val: f64) {
-        self.mov_imm64(tmp, val.to_bits());
+        let bits = val.to_bits();
+        if bits == 0 {
+            // `EOR Vd.16B, Vd.16B, Vd.16B` (0-cycle zero idiom).
+            self.emit(0x6e20_1c00 | (dd.code() << 16) | (dd.code() << 5) | dd.code());
+            return;
+        }
+        if let Some(imm8) = Self::encode_fmov_imm8(bits) {
+            self.emit(0x1e60_1000 | ((imm8 as u32) << 13) | dd.code());
+            return;
+        }
+        self.mov_imm64(tmp, bits);
         self.fmov_d_from_x(dd, tmp);
+    }
+
+    /// Encode IEEE-754 `f64` bits into ARM64 8-bit `FMOV (immediate)` `aBbbbbbb_cdefgh00...`
+    /// format when exactly representable (`0.5`, `1.0`, `1.5`, `2.0`, `4.0`, `-1.0`, `-1.5`, ...).
+    #[inline]
+    fn encode_fmov_imm8(bits: u64) -> Option<u8> {
+        // Low 48 mantissa bits must be zero.
+        if bits & ((1u64 << 48) - 1) != 0 {
+            return None;
+        }
+        let sign = ((bits >> 63) & 1) as u8;
+        let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+        if !(-3..=4).contains(&exp) {
+            return None;
+        }
+        let frac = ((bits >> 48) & 0xf) as u8;
+        let exp_enc = (exp + 3) as u8; // 0..=7
+        let b = ((exp_enc >> 2) ^ 1) & 1;
+        let cd = exp_enc & 0x3;
+        Some((sign << 7) | (b << 6) | (cd << 4) | frac)
+    }
+
+    /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 0.
+    /// May clobber `mask_reg`.
+    pub(crate) fn test_bit_zero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
+        self.lsrv_w(mask_reg, mask_reg, bit_reg);
+        self.tbz(mask_reg, 0, target);
     }
 
     // ---- Compound Helpers for Large Offsets --------------------------------

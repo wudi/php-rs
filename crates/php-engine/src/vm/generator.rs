@@ -182,10 +182,27 @@ impl GeneratorData {
         };
         if op.code == Opcode::Jmp {
             let jump = op.jmp as usize;
-            return self.yield_array_loop(jump, free);
+            if self.yield_array_loop(jump, free) {
+                return true;
+            }
+            return self.yield_int_loop(ip, free);
         }
         if matches!(op.code, Opcode::Add | Opcode::Sub | Opcode::Mul) {
-            return self.yield_numeric(ip, free);
+            if self.yield_numeric(ip, free) {
+                return true;
+            }
+            return self.yield_int_loop(ip, free);
+        }
+        if matches!(
+            op.code,
+            Opcode::PreInc
+                | Opcode::PostInc
+                | Opcode::PreDec
+                | Opcode::PostDec
+                | Opcode::Assign
+                | Opcode::AssignOp
+        ) {
+            return self.yield_int_loop(ip, free);
         }
         if op.code != Opcode::Yield || op.ext & 1 != 0 {
             return false;
@@ -389,6 +406,292 @@ impl GeneratorData {
         true
     }
 
+    /// Advance a parked generator across a short straight-line pure-integer loop
+    /// step (e.g. `for ($group = 0; $group < $groups; $group++) { $base = ...; yield $base; }`)
+    /// directly in place without lifting the frame or invalidating `parked_chain`.
+    /// Validates and stages every write before committing at `Opcode::Yield`.
+    #[inline(never)]
+    fn yield_int_loop(&mut self, start_ip: usize, free: Option<usize>) -> bool {
+        let frame = self.frame.as_mut().unwrap();
+        let oa = frame.oa.as_ref().unwrap();
+        let ops = &oa.ops;
+        let literals = &oa.literals;
+
+        let mut cv_writes: smallvec::SmallVec<[(u32, i64); 4]> = smallvec::SmallVec::new();
+        let mut tmp_vals: smallvec::SmallVec<[(u32, i64); 6]> = smallvec::SmallVec::new();
+        let mut ip = start_ip;
+
+        let read_int =
+            |operand: Operand, cv_writes: &[(u32, i64)], tmp_vals: &[(u32, i64)]| -> Option<i64> {
+                match operand {
+                    Operand::Const(i) => match literals.get(i as usize)? {
+                        Zval::Long(n) => Some(*n),
+                        _ => None,
+                    },
+                    Operand::Cv(c) => {
+                        if let Some(&(_, v)) = cv_writes.iter().rev().find(|&&(k, _)| k == c) {
+                            return Some(v);
+                        }
+                        match frame.slots.get(c as usize)? {
+                            Zval::Long(n) => Some(*n),
+                            _ => None,
+                        }
+                    }
+                    Operand::Tmp(t) => tmp_vals
+                        .iter()
+                        .rev()
+                        .find(|&&(k, _)| k == t)
+                        .map(|&(_, v)| v),
+                    _ => None,
+                }
+            };
+
+        let set_cv =
+            |cv_writes: &mut smallvec::SmallVec<[(u32, i64); 4]>, c: u32, v: i64| -> bool {
+                let Some(slot) = frame.slots.get(c as usize) else {
+                    return false;
+                };
+                if !matches!(
+                    slot,
+                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                ) {
+                    return false;
+                }
+                if let Some(entry) = cv_writes.iter_mut().find(|(k, _)| *k == c) {
+                    entry.1 = v;
+                } else {
+                    cv_writes.push((c, v));
+                }
+                true
+            };
+
+        let set_tmp =
+            |tmp_vals: &mut smallvec::SmallVec<[(u32, i64); 6]>, t: u32, v: i64| -> bool {
+                let Some(slot) = frame.slots.get(t as usize) else {
+                    return false;
+                };
+                if !slot.is_undef() && free != Some(t as usize) {
+                    return false;
+                }
+                if let Some(entry) = tmp_vals.iter_mut().find(|(k, _)| *k == t) {
+                    entry.1 = v;
+                } else {
+                    tmp_vals.push((t, v));
+                }
+                true
+            };
+
+        for _ in 0..16 {
+            let Some(op) = ops.get(ip) else {
+                return false;
+            };
+            match op.code {
+                Opcode::Nop => {
+                    ip += 1;
+                }
+                Opcode::Free => {
+                    let Operand::Tmp(t) = op.op1 else {
+                        return false;
+                    };
+                    if !tmp_vals.iter().any(|&(k, _)| k == t) {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
+                    let Operand::Cv(c) = op.op1 else {
+                        return false;
+                    };
+                    let Some(cur) = read_int(op.op1, &cv_writes, &tmp_vals) else {
+                        return false;
+                    };
+                    let next = if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
+                        cur.checked_add(1)
+                    } else {
+                        cur.checked_sub(1)
+                    };
+                    let Some(next) = next else { return false };
+                    if !set_cv(&mut cv_writes, c, next) {
+                        return false;
+                    }
+                    if let Operand::Tmp(r) = op.result {
+                        let out = if matches!(op.code, Opcode::PostInc | Opcode::PostDec) {
+                            cur
+                        } else {
+                            next
+                        };
+                        if !set_tmp(&mut tmp_vals, r, out) {
+                            return false;
+                        }
+                    }
+                    ip += 1;
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::BwAnd
+                | Opcode::BwOr
+                | Opcode::BwXor => {
+                    let Operand::Tmp(r) = op.result else {
+                        return false;
+                    };
+                    let (Some(a), Some(b)) = (
+                        read_int(op.op1, &cv_writes, &tmp_vals),
+                        read_int(op.op2, &cv_writes, &tmp_vals),
+                    ) else {
+                        return false;
+                    };
+                    let res = match op.code {
+                        Opcode::Add => a.checked_add(b),
+                        Opcode::Sub => a.checked_sub(b),
+                        Opcode::Mul => a.checked_mul(b),
+                        Opcode::BwAnd => Some(a & b),
+                        Opcode::BwOr => Some(a | b),
+                        Opcode::BwXor => Some(a ^ b),
+                        _ => None,
+                    };
+                    let Some(res) = res else { return false };
+                    if !set_tmp(&mut tmp_vals, r, res) {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::Assign => {
+                    let Operand::Cv(c) = op.op1 else {
+                        return false;
+                    };
+                    let Some(val) = read_int(op.op2, &cv_writes, &tmp_vals) else {
+                        return false;
+                    };
+                    if !set_cv(&mut cv_writes, c, val) {
+                        return false;
+                    }
+                    if let Operand::Tmp(r) = op.result
+                        && !set_tmp(&mut tmp_vals, r, val)
+                    {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::AssignOp => {
+                    let Operand::Cv(c) = op.op1 else {
+                        return false;
+                    };
+                    let (Some(a), Some(b)) = (
+                        read_int(op.op1, &cv_writes, &tmp_vals),
+                        read_int(op.op2, &cv_writes, &tmp_vals),
+                    ) else {
+                        return false;
+                    };
+                    let res = match super::paths::opcode_from_ext(op.ext) {
+                        Opcode::Add => a.checked_add(b),
+                        Opcode::Sub => a.checked_sub(b),
+                        Opcode::Mul => a.checked_mul(b),
+                        _ => None,
+                    };
+                    let Some(res) = res else { return false };
+                    if !set_cv(&mut cv_writes, c, res) {
+                        return false;
+                    }
+                    if let Operand::Tmp(r) = op.result
+                        && !set_tmp(&mut tmp_vals, r, res)
+                    {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::IsSmaller
+                | Opcode::IsSmallerOrEqual
+                | Opcode::IsIdentical
+                | Opcode::IsNotIdentical
+                | Opcode::IsEqual
+                | Opcode::IsNotEqual => {
+                    let Operand::Tmp(r) = op.result else {
+                        return false;
+                    };
+                    let (Some(a), Some(b)) = (
+                        read_int(op.op1, &cv_writes, &tmp_vals),
+                        read_int(op.op2, &cv_writes, &tmp_vals),
+                    ) else {
+                        return false;
+                    };
+                    let bres = match op.code {
+                        Opcode::IsSmaller => a < b,
+                        Opcode::IsSmallerOrEqual => a <= b,
+                        Opcode::IsIdentical | Opcode::IsEqual => a == b,
+                        Opcode::IsNotIdentical | Opcode::IsNotEqual => a != b,
+                        _ => false,
+                    };
+                    if !set_tmp(&mut tmp_vals, r, i64::from(bres)) {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::Jmp => {
+                    ip = op.jmp as usize;
+                }
+                Opcode::JmpZ | Opcode::JmpNz => {
+                    let Some(cond) = read_int(op.op1, &cv_writes, &tmp_vals) else {
+                        return false;
+                    };
+                    let take = if op.code == Opcode::JmpNz {
+                        cond != 0
+                    } else {
+                        cond == 0
+                    };
+                    ip = if take { op.jmp as usize } else { ip + 1 };
+                }
+                Opcode::Yield => {
+                    if op.ext & 1 != 0 {
+                        return false;
+                    }
+                    let result = match op.result {
+                        Operand::Unused => None,
+                        Operand::Tmp(i)
+                            if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) =>
+                        {
+                            Some(i as usize)
+                        }
+                        _ => return false,
+                    };
+                    let value = match op.op1 {
+                        Operand::Unused => Zval::Null,
+                        operand => {
+                            let Some(v) = read_int(operand, &cv_writes, &tmp_vals) else {
+                                return false;
+                            };
+                            Zval::Long(v)
+                        }
+                    };
+                    let key = match op.op2 {
+                        Operand::Unused => None,
+                        operand => {
+                            let Some(k) = read_int(operand, &cv_writes, &tmp_vals) else {
+                                return false;
+                            };
+                            Some(Zval::Long(k))
+                        }
+                    };
+                    if let Some(i) = free {
+                        frame.slots[i] = Zval::Undef;
+                    }
+                    for (c, v) in cv_writes {
+                        frame.slots[c as usize] = Zval::Long(v);
+                    }
+                    if let Some(i) = result {
+                        frame.slots[i] = Zval::Null;
+                    }
+                    frame.ip = ip as u32 + 1;
+                    let target = op.result;
+                    self.publish_yield(key, value, target);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn next_plain(&mut self, want_key: bool) -> Option<(Zval, Zval)> {
         if self.state != GenState::Suspended || !self.yield_parked() {
             return None;
@@ -437,7 +740,11 @@ impl Vm<'_> {
             pending_throw: None,
             closure: f.closure.clone(),
         };
-        let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
+        let o = ZObj::new_owned(
+            ce,
+            crate::object::ObjectProps::empty(),
+            Extra::Generator(Box::new(data)),
+        );
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
         f.cold_mut().generator = Some(o.downgrade());
         with_gen(&o, |g| g.frame = Some(f));
@@ -1551,7 +1858,7 @@ impl Vm<'_> {
             if placeholder && let Some(p) = self.frames.last_mut() {
                 p.flags |= fflags::PLACEHOLDER;
             }
-            with_gen(&g, |gd| {
+            let plain_end = with_gen(&g, |gd| {
                 gd.retval = v;
                 gd.returned = true;
                 gd.state = GenState::Finished;
@@ -1561,7 +1868,12 @@ impl Vm<'_> {
                 gd.delegate = None;
                 gd.child = None;
                 gd.parent = None;
-            });
+                gd.frame.is_none() && plain(&gd.value) && plain(&gd.key)
+            })
+            .unwrap_or(false);
+            if plain_end {
+                g.clear_flag(crate::object::oflags::NATIVE_DTOR);
+            }
         }
         drop(f);
         if crate::object::dtors_pending() {
@@ -1576,14 +1888,19 @@ impl Vm<'_> {
     pub(crate) fn generator_frame_unwound(&mut self, f: Frame) {
         self.parked_chain = None;
         if let Some(g) = Self::frame_gen(&f) {
-            with_gen(&g, |gd| {
+            let plain_end = with_gen(&g, |gd| {
                 gd.state = GenState::Finished;
                 gd.value = Zval::Null;
                 gd.key = Zval::Null;
                 gd.delegate = None;
                 gd.child = None;
                 gd.parent = None;
-            });
+                gd.frame.is_none()
+            })
+            .unwrap_or(false);
+            if plain_end {
+                g.clear_flag(crate::object::oflags::NATIVE_DTOR);
+            }
         }
         drop(f);
     }

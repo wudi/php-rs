@@ -712,6 +712,50 @@ impl ArrayBody {
         Self::from_packed_values(0, vals)
     }
 
+    fn from_packed_filled(start: usize, count: usize, value: Zval) -> ArrayBody {
+        if start == 0 {
+            let used = count;
+            let capacity_shift = Self::capacity_shift(used);
+            let capacity = if used == 0 { 0 } else { 1 << capacity_shift };
+            let data = match value {
+                Zval::Bool(b) => OwnedVec::from_packed_fill_with(capacity, used, || {
+                    ArraySlot::new(Zval::Bool(b))
+                }),
+                Zval::Long(n) => OwnedVec::from_packed_fill_with(capacity, used, || {
+                    ArraySlot::new(Zval::Long(n))
+                }),
+                Zval::Double(d) => OwnedVec::from_packed_fill_with(capacity, used, || {
+                    ArraySlot::new(Zval::Double(d))
+                }),
+                Zval::Null => {
+                    OwnedVec::from_packed_fill_with(capacity, used, || ArraySlot::new(Zval::Null))
+                }
+                other => return Self::from_packed_values(0, std::iter::repeat_n(other, count)),
+            };
+            return ArrayBody {
+                data: ArrayData::Packed(data),
+                n_live: count as u32,
+                next_free: used as i64,
+                next_free_present: count > 0,
+                has_duplicate_keys: false,
+                flags: Cell::new(0),
+                ip: 0,
+                generation: 0,
+                foreach_offset: 0,
+                foreach_epoch: 0,
+                iter_id: next_table_id(),
+                shrink_gen: 0,
+                shrink_to: 0,
+                splice_gen: 0,
+                splice_map: CursorMap::default(),
+                copy_src: None,
+                bucket_storage: None,
+                storage_flags: Cell::new((capacity_shift << 1) | if count > 0 { 0x80 } else { 0 }),
+            };
+        }
+        Self::from_packed_values(start, std::iter::repeat_n(value, count))
+    }
+
     fn from_packed_values(
         start: usize,
         mut vals: impl ExactSizeIterator<Item = Zval>,
