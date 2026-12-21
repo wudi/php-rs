@@ -70,6 +70,10 @@ python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
 Exact output differences help diagnose behavior differences. See
 [the development workflow](AGENTS.md) for test verdicts and known limits.
 
+## Examples
+
+Frameworks and Wordpress run examples -> https://examples.php-rs.com/
+
 ## License
 
 The project's original code is [MIT-licensed](LICENSE). See
