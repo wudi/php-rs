@@ -1775,7 +1775,8 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && let Some(
             builtin @ (crate::func::FastBuiltin::StrContains
             | crate::func::FastBuiltin::StrStartsWith
-            | crate::func::FastBuiltin::StrEndsWith),
+            | crate::func::FastBuiltin::StrEndsWith
+            | crate::func::FastBuiltin::Strpos),
         ) = crate::func::FastBuiltin::from_name(name.as_bytes())
         && matches!(
             send_a.code,
