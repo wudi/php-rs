@@ -1287,7 +1287,7 @@ impl Vm<'_> {
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| self.try_function_at(fi, ip, site))
     }
 
-    /// A pure bitwise expression has already filled a pending positional
+    /// A pure scalar expression has already filled a pending positional
     /// argument. Omit only the user frame, keeping the ordinary expression
     /// and SEND side effects intact.
     pub(super) fn try_pending_pure_unary_leaf(&mut self, fi: usize, op: &Op) -> bool {

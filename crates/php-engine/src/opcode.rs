@@ -701,9 +701,8 @@ fn property_call_span(ops: &[Op]) -> Option<u32> {
     None
 }
 
-/// A single integer bitwise expression can be evaluated directly for a
-/// unary numeric leaf call. Runtime guards keep non-integer conversions on
-/// the original opcode path.
+/// A single scalar arithmetic expression can feed a unary numeric leaf call.
+/// Runtime guards keep non-integer conversions on the original opcode path.
 fn pure_numeric_call(ops: &[Op]) -> bool {
     let [init, expr, send, call, ..] = ops else {
         return false;
@@ -712,7 +711,10 @@ fn pure_numeric_call(ops: &[Op]) -> bool {
         init.code,
         Opcode::InitFcallByName | Opcode::InitNsFcallByName
     ) && matches!(init.op2, Operand::Const(_))
-        && expr.code == Opcode::BwAnd
+        && matches!(
+            expr.code,
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::BwAnd
+        )
         && matches!(expr.op1, Operand::Cv(_) | Operand::Const(_))
         && matches!(expr.op2, Operand::Cv(_) | Operand::Const(_))
         && matches!(expr.result, Operand::Tmp(_))
