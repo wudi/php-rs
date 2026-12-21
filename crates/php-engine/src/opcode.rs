@@ -1509,6 +1509,12 @@ pub(crate) enum LeafPlan {
         code: Opcode,
         literal: u32,
     },
+    /// A local accumulator applies two positional numeric arguments in order
+    /// and returns the accumulator.
+    LocalChainNumeric {
+        first: Opcode,
+        second: Opcode,
+    },
     /// A local is initialized from the first parameter and updated by the
     /// second parameter before it reaches RETURN.
     LocalBinaryNumeric {
@@ -1577,6 +1583,7 @@ impl LeafPlan {
                     Self::UnaryNumeric { .. } | Self::ConditionalNumeric { .. },
                     1
                 )
+                | (Self::LocalChainNumeric { .. }, 3)
                 | (Self::ArrayKeyPredicate | Self::BinaryNumeric { .. }, 2)
                 | (Self::LocalBinaryNumeric { .. }, 2)
         )
@@ -1785,6 +1792,47 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             call_ip: 1,
             code: outer.code,
             literal,
+        };
+    }
+    if let [first, second, third, first_update, second_update, ret, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && third.code == Opcode::Recv
+        && third.result == Operand::Cv(2)
+        && matches!(first_update.code, Opcode::AssignOp)
+        && first_update.op1 == first.result
+        && first_update.op2 == second.result
+        && first_update.result.is_unused()
+        && matches!(
+            first_update.ext,
+            x if x == Opcode::Add as u32 || x == Opcode::Sub as u32 || x == Opcode::Mul as u32
+        )
+        && matches!(second_update.code, Opcode::AssignOp)
+        && second_update.op1 == first.result
+        && second_update.op2 == third.result
+        && second_update.result.is_unused()
+        && matches!(
+            second_update.ext,
+            x if x == Opcode::Add as u32 || x == Opcode::Sub as u32 || x == Opcode::Mul as u32
+        )
+        && ret.code == Opcode::Return
+        && ret.op1 == first.result
+    {
+        return LeafPlan::LocalChainNumeric {
+            first: match first_update.ext {
+                x if x == Opcode::Add as u32 => Opcode::Add,
+                x if x == Opcode::Sub as u32 => Opcode::Sub,
+                x if x == Opcode::Mul as u32 => Opcode::Mul,
+                _ => unreachable!(),
+            },
+            second: match second_update.ext {
+                x if x == Opcode::Add as u32 => Opcode::Add,
+                x if x == Opcode::Sub as u32 => Opcode::Sub,
+                x if x == Opcode::Mul as u32 => Opcode::Mul,
+                _ => unreachable!(),
+            },
         };
     }
     if let [first, second, init, update, ret, ..] = &ops[..]

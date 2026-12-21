@@ -537,6 +537,48 @@ impl Vm<'_> {
             return None;
         }
         let plan = func.op_array()?.leaf_plan();
+        if let crate::opcode::LeafPlan::LocalChainNumeric { first, second } = plan {
+            if sends.len() != 3
+                || func
+                    .params
+                    .iter()
+                    .any(|param| param.by_ref || param.default.is_some() || param.variadic)
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let (left, middle, right) = (value(&sends[0])?, value(&sends[1])?, value(&sends[2])?);
+            if !matches!(
+                (left, middle, right),
+                (
+                    Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+                    Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+                    Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)
+                )
+            ) {
+                return None;
+            }
+            let value = super::ops::plain_numeric_result(first, left, middle)?;
+            let value = super::ops::plain_numeric_result(second, &value, right)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(value);
+        }
         if let crate::opcode::LeafPlan::BinaryNumeric { code }
         | crate::opcode::LeafPlan::LocalBinaryNumeric { code } = plan
         {
@@ -1639,6 +1681,7 @@ impl Vm<'_> {
                     leaf_plan,
                     crate::opcode::LeafPlan::BinaryNumeric { .. }
                         | crate::opcode::LeafPlan::LocalBinaryNumeric { .. }
+                        | crate::opcode::LeafPlan::LocalChainNumeric { .. }
                 );
                 if numeric_leaf
                     && leaf_plan.accepts_value_args(sends.len())
