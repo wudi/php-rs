@@ -186,8 +186,8 @@ impl Assembler {
         self.labels[label.0] = Some(self.code.len());
     }
 
-    /// Resolve all branch fixups and return the final instruction slice.
-    pub(crate) fn finish(mut self) -> Option<Vec<u32>> {
+    /// Resolve all branch fixups and return the final little-endian machine code bytes.
+    pub(crate) fn finish(mut self) -> Option<Vec<u8>> {
         if self.failed {
             return None;
         }
@@ -238,7 +238,11 @@ impl Assembler {
             };
             self.code[fix.pos] = insn;
         }
-        Some(self.code)
+        let mut bytes = Vec::with_capacity(self.code.len() * 4);
+        for w in self.code {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        Some(bytes)
     }
 
     // ---- Branches & Calls --------------------------------------------------
@@ -778,5 +782,165 @@ impl Assembler {
             self.slot_addr(tmp, base, slot_idx);
             self.stp(lo, hi, tmp, 0);
         }
+    }
+
+    // ---- Portable Macro-Ops Shared with `asm_x86_64` -----------------------
+
+    /// Emit OSR loop prologue saving FP/LR, X19..X28, and D8..D15.
+    pub(crate) fn emit_loop_prologue(&mut self, frame_size: u32) {
+        self.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+        self.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        self.mov_sp(Reg::Fp, Reg::SpZr);
+        self.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
+        self.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+        self.stp(Reg::X23, Reg::X24, Reg::SpZr, 48);
+        self.stp(Reg::X25, Reg::X26, Reg::SpZr, 64);
+        self.stp(Reg::X27, Reg::X28, Reg::SpZr, 80);
+        self.stp_d(FReg::D8, FReg::D9, Reg::SpZr, 96);
+        self.stp_d(FReg::D10, FReg::D11, Reg::SpZr, 112);
+        self.stp_d(FReg::D12, FReg::D13, Reg::SpZr, 128);
+        self.stp_d(FReg::D14, FReg::D15, Reg::SpZr, 144);
+    }
+
+    /// Emit OSR loop epilogue restoring D8..D15, X19..X28, FP/LR, and returning.
+    pub(crate) fn emit_loop_epilogue(&mut self, frame_size: u32) {
+        self.ldp_d(FReg::D14, FReg::D15, Reg::SpZr, 144);
+        self.ldp_d(FReg::D12, FReg::D13, Reg::SpZr, 128);
+        self.ldp_d(FReg::D10, FReg::D11, Reg::SpZr, 112);
+        self.ldp_d(FReg::D8, FReg::D9, Reg::SpZr, 96);
+        self.ldp(Reg::X27, Reg::X28, Reg::SpZr, 80);
+        self.ldp(Reg::X25, Reg::X26, Reg::SpZr, 64);
+        self.ldp(Reg::X23, Reg::X24, Reg::SpZr, 48);
+        self.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+        self.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
+        self.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        self.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+        self.ret();
+    }
+
+    /// Emit function/method prologue saving FP/LR and X19..X28.
+    pub(crate) fn emit_func_prologue(&mut self, frame_size: u32) {
+        self.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+        self.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        self.mov_sp(Reg::Fp, Reg::SpZr);
+        self.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
+        self.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+        self.stp(Reg::X23, Reg::X24, Reg::SpZr, 48);
+        self.stp(Reg::X25, Reg::X26, Reg::SpZr, 64);
+        self.stp(Reg::X27, Reg::X28, Reg::SpZr, 80);
+    }
+
+    /// Emit function/method epilogue restoring X19..X28, FP/LR, and returning.
+    pub(crate) fn emit_func_epilogue(&mut self, frame_size: u32) {
+        self.ldp(Reg::X27, Reg::X28, Reg::SpZr, 80);
+        self.ldp(Reg::X25, Reg::X26, Reg::SpZr, 64);
+        self.ldp(Reg::X23, Reg::X24, Reg::SpZr, 48);
+        self.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+        self.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
+        self.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        self.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
+        self.ret();
+    }
+
+    /// Emit compact prologue for `ObjFactoryInt` (FP/LR + X19..X22).
+    pub(crate) fn emit_factory_prologue(&mut self) {
+        self.sub_imm(Reg::SpZr, Reg::SpZr, 48);
+        self.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        self.mov_sp(Reg::Fp, Reg::SpZr);
+        self.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
+        self.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+    }
+
+    /// Emit compact epilogue for `ObjFactoryInt`.
+    pub(crate) fn emit_factory_epilogue(&mut self) {
+        self.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+        self.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
+        self.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
+        self.add_imm(Reg::SpZr, Reg::SpZr, 48);
+        self.ret();
+    }
+
+    /// Signed 64-bit multiply `dst = lhs * rhs`, jumping to `deopt` on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mul_checked(
+        &mut self,
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+        tmp1: Reg,
+        tmp2: Reg,
+        tmp3: Reg,
+        deopt: Label,
+    ) {
+        self.mul(tmp1, lhs, rhs);
+        self.smulh(tmp2, lhs, rhs);
+        self.asr_imm(tmp3, tmp1, 63);
+        self.cmp(tmp2, tmp3);
+        self.b_cond(Cond::Ne, deopt);
+        self.mov(dst, tmp1);
+    }
+
+    /// Signed 64-bit modulo `dst = lhs % rhs`, jumping to `deopt` on `rhs == 0`
+    /// or `i64::MIN % -1`.
+    pub(crate) fn smod_checked(&mut self, dst: Reg, lhs: Reg, rhs: Reg, tmp: Reg, deopt: Label) {
+        self.cbz(rhs, deopt);
+        let ok = self.label();
+        self.adds_imm(tmp, rhs, 1);
+        self.b_cond(Cond::Ne, ok);
+        self.mov_imm64(tmp, i64::MIN as u64);
+        self.cmp(lhs, tmp);
+        self.b_cond(Cond::Eq, deopt);
+        self.bind(ok);
+        self.sdiv(tmp, lhs, rhs);
+        self.msub(dst, tmp, rhs, lhs);
+    }
+
+    /// Compare `dn` against `0.0`: sets flags so `Cond::Eq` iff `dn == ±0.0`
+    /// and `Cond::Ne` iff `dn != 0.0` (including NaN).
+    pub(crate) fn fcmp_zero_test(&mut self, dn: FReg, _tmp: Reg) {
+        self.fcmp_d_zero(dn);
+    }
+
+    /// Compare `dn` and `dm` for PHP float comparison `code`, returning the
+    /// exact IEEE-754 / NaN-safe branch `Cond` (whose `.invert()` is also exact).
+    pub(crate) fn fcmp_cond(
+        &mut self,
+        code: crate::opcode::Opcode,
+        dn: FReg,
+        dm: FReg,
+        _tmp1: Reg,
+        _tmp2: Reg,
+    ) -> Option<Cond> {
+        self.fcmp_d(dn, dm);
+        Some(match code {
+            crate::opcode::Opcode::IsSmaller => Cond::Mi,
+            crate::opcode::Opcode::IsSmallerOrEqual => Cond::Ls,
+            crate::opcode::Opcode::IsIdentical | crate::opcode::Opcode::IsEqual => Cond::Eq,
+            crate::opcode::Opcode::IsNotIdentical | crate::opcode::Opcode::IsNotEqual => Cond::Ne,
+            _ => return None,
+        })
+    }
+
+    /// Truncate `dn` to `i64` in `dst`, jumping to `deopt` on NaN, Inf, or out-of-range.
+    pub(crate) fn f64_to_i64_checked(
+        &mut self,
+        dst: Reg,
+        dn: FReg,
+        ftmp: FReg,
+        tmp: Reg,
+        deopt: Label,
+    ) {
+        self.fmov_imm(ftmp, tmp, -9223372036854775808.0_f64);
+        self.fcmp_d(dn, ftmp);
+        self.b_cond(Cond::Lt, deopt);
+        self.fmov_imm(ftmp, tmp, 9223372036854775808.0_f64);
+        self.fcmp_d(dn, ftmp);
+        self.b_cond(Cond::Hs, deopt);
+        self.fcvtzs_x_d(dst, dn);
+    }
+
+    /// Set flags so `Cond::Eq` is unconditionally true and `Cond::Ne` is false.
+    pub(crate) fn cmp_always_true(&mut self) {
+        self.cmp(Reg::SpZr, Reg::SpZr);
     }
 }

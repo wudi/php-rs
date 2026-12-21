@@ -12,7 +12,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::abi::{ZvalAbi, jit_drop_raw_obj, jit_new_obj_two_opt};
-use super::asm_arm64::{Assembler, Cond, Label, Reg};
+use super::arch::{
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, FACTORY_D, FACTORY_LEFT,
+    FUNC_ALLOC_GPRS, FUNC_DEPTH, FUNC_SAVE_BYTES, FUNC_SCR0, FUNC_SCR1, FUNC_SCR2, FUNC_SCR3,
+    FUNC_SCR4, FUNC_SCR5, FUNC_TIMEOUT, Label, RET0, RET1, Reg, SP, align_frame_size,
+};
 use super::memory::emit_code;
 use crate::array::ArrayHandle;
 use crate::array_storage::ArraySlot;
@@ -73,33 +77,18 @@ pub(crate) enum CompiledFunc {
     },
 }
 
-// Callee-saved GPRs available inside compiled functions: X19..X28 (10 registers!).
-// Fixed roles:
-//   X19 = depth_rem (decremented before recursive calls)
-//   X20 = timeout_rem (decremented on entry & backedges)
-//   X21..X28 (8 registers) = parameters, locals, and array/this pointers!
-// Scratch GPRs: X9, X10, X11, X12, X13, X14, X15, X16, X17
-// Note: TMPs live in stack slots (or X21..X28) so they survive recursive `bl` calls!
-const REG_DEPTH: Reg = Reg::X19;
-const REG_TIMEOUT: Reg = Reg::X20;
-const ALLOC_GPRS: [Reg; 8] = [
-    Reg::X21,
-    Reg::X22,
-    Reg::X23,
-    Reg::X24,
-    Reg::X25,
-    Reg::X26,
-    Reg::X27,
-    Reg::X28,
-];
-const SCR0: Reg = Reg::X9;
-const SCR1: Reg = Reg::X10;
-const SCR2: Reg = Reg::X11;
-const SCR3: Reg = Reg::X12;
-const SCR4: Reg = Reg::X13;
-const SCR5: Reg = Reg::X14;
+// Architecture-selected register bank (AArch64 AAPCS64 or System V AMD64).
+const REG_DEPTH: Reg = FUNC_DEPTH;
+const REG_TIMEOUT: Reg = FUNC_TIMEOUT;
+const ALLOC_GPRS: &[Reg] = FUNC_ALLOC_GPRS;
+const SCR0: Reg = FUNC_SCR0;
+const SCR1: Reg = FUNC_SCR1;
+const SCR2: Reg = FUNC_SCR2;
+const SCR3: Reg = FUNC_SCR3;
+const SCR4: Reg = FUNC_SCR4;
+const SCR5: Reg = FUNC_SCR5;
 
-const OFF_LOCALS_BASE: u32 = 96; // X29/X30 (16) + X19..X28 (80) = 96 bytes
+const OFF_LOCALS_BASE: u32 = FUNC_SAVE_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loc {
@@ -137,7 +126,7 @@ fn load(a: &mut Assembler, dst: Reg, loc: Loc) {
     match loc {
         Loc::Gpr(r) if r != dst => a.mov(dst, r),
         Loc::Gpr(_) => {}
-        Loc::Stack(off) => a.ldr(dst, Reg::SpZr, off),
+        Loc::Stack(off) => a.ldr(dst, SP, off),
     }
 }
 
@@ -145,7 +134,7 @@ fn store(a: &mut Assembler, loc: Loc, src: Reg) {
     match loc {
         Loc::Gpr(r) if r != src => a.mov(r, src),
         Loc::Gpr(_) => {}
-        Loc::Stack(off) => a.str(src, Reg::SpZr, off),
+        Loc::Stack(off) => a.str(src, SP, off),
     }
 }
 
@@ -638,44 +627,36 @@ fn compile_int_or_array_body(
         }
     }
 
-    let frame_size = sa.next_stack.next_multiple_of(16);
+    let frame_size = align_frame_size(sa.next_stack);
     if frame_size >= 4080 {
         return None;
     }
 
-    // Pass 3: Emit AArch64 machine code!
+    // Pass 3: Emit native machine code!
     let mut a = Assembler::new();
     let entry_lbl = a.label();
     let deopt_lbl = a.label();
     let epilogue_lbl = a.label();
 
     a.bind(entry_lbl);
-    // Prologue.
-    a.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-    a.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.mov_sp(Reg::Fp, Reg::SpZr);
-    a.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.stp(Reg::X23, Reg::X24, Reg::SpZr, 48);
-    a.stp(Reg::X25, Reg::X26, Reg::SpZr, 64);
-    a.stp(Reg::X27, Reg::X28, Reg::SpZr, 80);
+    a.emit_func_prologue(frame_size);
 
     // Check recursion depth & timeout on entry.
-    a.subs_imm(REG_DEPTH, Reg::X0, 1);
+    a.subs_imm(REG_DEPTH, ARG0, 1);
     a.b_cond(Cond::Le, deopt_lbl);
-    a.subs_imm(REG_TIMEOUT, Reg::X1, 1);
+    a.subs_imm(REG_TIMEOUT, ARG1, 1);
     a.b_cond(Cond::Le, deopt_lbl);
 
-    // Bind incoming arguments from X2..X5 into allocated CV / array locations.
+    // Bind incoming arguments from ARG2..ARG5 into allocated CV / array locations.
     if has_ref_array {
-        store(&mut a, arr_ptr_loc.unwrap(), Reg::X2);
-        store(&mut a, arr_len_loc.unwrap(), Reg::X3);
-        let arg_regs = [Reg::X4, Reg::X5];
+        store(&mut a, arr_ptr_loc.unwrap(), ARG2);
+        store(&mut a, arr_len_loc.unwrap(), ARG3);
+        let arg_regs = [ARG4, ARG5];
         for i in 1..num_params {
             store(&mut a, cv_locs[&(i as u32)], arg_regs[i - 1]);
         }
     } else {
-        let arg_regs = [Reg::X2, Reg::X3, Reg::X4, Reg::X5];
+        let arg_regs = [ARG2, ARG3, ARG4, ARG5];
         for i in 0..num_params {
             store(&mut a, cv_locs[&(i as u32)], arg_regs[i]);
         }
@@ -715,25 +696,25 @@ fn compile_int_or_array_body(
             }
             Opcode::DoFcall => {
                 let &(d, res_op) = do_fcall_map.get(&ip)?;
-                a.mov(Reg::X0, REG_DEPTH);
-                a.mov(Reg::X1, REG_TIMEOUT);
+                a.mov(ARG0, REG_DEPTH);
+                a.mov(ARG1, REG_TIMEOUT);
                 if has_ref_array {
-                    load(&mut a, Reg::X2, arr_ptr_loc.unwrap());
-                    load(&mut a, Reg::X3, arr_len_loc.unwrap());
-                    let arg_regs = [Reg::X4, Reg::X5];
+                    load(&mut a, ARG2, arr_ptr_loc.unwrap());
+                    load(&mut a, ARG3, arr_len_loc.unwrap());
+                    let arg_regs = [ARG4, ARG5];
                     for arg_idx in 1..num_params {
                         load(&mut a, arg_regs[arg_idx - 1], call_arg_locs[&(d, arg_idx)]);
                     }
                 } else {
-                    let arg_regs = [Reg::X2, Reg::X3, Reg::X4, Reg::X5];
+                    let arg_regs = [ARG2, ARG3, ARG4, ARG5];
                     for arg_idx in 0..num_params {
                         load(&mut a, arg_regs[arg_idx], call_arg_locs[&(d, arg_idx)]);
                     }
                 }
                 a.bl(entry_lbl);
-                a.cbnz(Reg::X0, deopt_lbl);
+                a.cbnz(RET0, deopt_lbl);
                 if let Operand::Tmp(dst) = res_op {
-                    store(&mut a, tmp_locs[&dst], Reg::X1);
+                    store(&mut a, tmp_locs[&dst], RET1);
                 }
                 ip += 1;
             }
@@ -982,16 +963,16 @@ fn compile_int_or_array_body(
             }
             Opcode::Return => {
                 if returns_void || op.op1.is_unused() {
-                    a.movz(Reg::X1, 0, 0);
-                    a.movz(Reg::X0, 0, 0); // status = OK
+                    a.movz(RET1, 0, 0);
+                    a.movz(RET0, 0, 0); // status = OK
                     a.b(epilogue_lbl);
                 } else if op.ext == crate::opcode::IMPLICIT_RETURN
                     && is_null_const(literals, op.op1)
                 {
                     a.b(deopt_lbl);
                 } else {
-                    load_int_op(&mut a, Reg::X1, op.op1, literals, &cv_locs, &tmp_locs)?;
-                    a.movz(Reg::X0, 0, 0); // status = OK
+                    load_int_op(&mut a, RET1, op.op1, literals, &cv_locs, &tmp_locs)?;
+                    a.movz(RET0, 0, 0); // status = OK
                     a.b(epilogue_lbl);
                 }
                 ip += 1;
@@ -1002,19 +983,12 @@ fn compile_int_or_array_body(
 
     // Deopt exit: status = 1.
     a.bind(deopt_lbl);
-    a.movz(Reg::X0, 1, 0);
-    a.movz(Reg::X1, 0, 0);
+    a.movz(RET0, 1, 0);
+    a.movz(RET1, 0, 0);
 
     // Epilogue.
     a.bind(epilogue_lbl);
-    a.ldp(Reg::X27, Reg::X28, Reg::SpZr, 80);
-    a.ldp(Reg::X25, Reg::X26, Reg::SpZr, 64);
-    a.ldp(Reg::X23, Reg::X24, Reg::SpZr, 48);
-    a.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-    a.ret();
+    a.emit_func_epilogue(frame_size);
 
     let returns_bool = seen_ret_bool.unwrap_or(false);
     if returns_bool && !do_fcall_map.is_empty() {
@@ -1335,35 +1309,28 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
         }
     }
 
-    let frame_size = sa.next_stack.next_multiple_of(16);
+    let frame_size = align_frame_size(sa.next_stack);
     if frame_size >= 4080 {
         return None;
     }
 
-    // Pass 3: Emit AArch64 machine code!
+    // Pass 3: Emit native machine code!
     let mut a = Assembler::new();
     let entry_lbl = a.label();
     let deopt_lbl = a.label();
     let epilogue_lbl = a.label();
 
     a.bind(entry_lbl);
-    a.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-    a.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.mov_sp(Reg::Fp, Reg::SpZr);
-    a.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.stp(Reg::X23, Reg::X24, Reg::SpZr, 48);
-    a.stp(Reg::X25, Reg::X26, Reg::SpZr, 64);
-    a.stp(Reg::X27, Reg::X28, Reg::SpZr, 80);
+    a.emit_func_prologue(frame_size);
 
-    a.subs_imm(REG_DEPTH, Reg::X0, 1);
+    a.subs_imm(REG_DEPTH, ARG0, 1);
     a.b_cond(Cond::Le, deopt_lbl);
-    a.subs_imm(REG_TIMEOUT, Reg::X1, 1);
+    a.subs_imm(REG_TIMEOUT, ARG1, 1);
     a.b_cond(Cond::Le, deopt_lbl);
 
-    // Save `this_obj` (X2) and int args (X3, X4).
-    store(&mut a, this_loc, Reg::X2);
-    let arg_regs = [Reg::X3, Reg::X4];
+    // Save `this_obj` (ARG2) and int args (ARG3, ARG4).
+    store(&mut a, this_loc, ARG2);
+    let arg_regs = [ARG3, ARG4];
     for i in 0..num_params {
         store(&mut a, cv_locs[&(i as u32)], arg_regs[i]);
     }
@@ -1371,7 +1338,7 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
     // Guard `this_obj` has no blocked flags (lazy/frozen) and unborrowed props!
     const BLOCKED: u32 =
         oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
-    a.ldr_w(SCR0, Reg::X2, abi.zobj_flags_off);
+    a.ldr_w(SCR0, ARG2, abi.zobj_flags_off);
     a.mov_imm64(SCR1, BLOCKED as u64);
     a.tst_w(SCR0, SCR1);
     a.b_cond(Cond::Ne, deopt_lbl);
@@ -1687,12 +1654,12 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                             a.mov_imm64(SCR3, ce_id as u64);
                             a.cmp_w(SCR2, SCR3);
                             a.b_cond(Cond::Ne, next_arm);
-                            a.mov(Reg::X0, REG_DEPTH);
-                            a.mov(Reg::X1, REG_TIMEOUT);
-                            a.mov(Reg::X2, SCR1);
+                            a.mov(ARG0, REG_DEPTH);
+                            a.mov(ARG1, REG_TIMEOUT);
+                            a.mov(ARG2, SCR1);
                             a.bl(entry_lbl);
-                            a.cbnz(Reg::X0, deopt_lbl);
-                            a.mov(SCR0, Reg::X1);
+                            a.cbnz(RET0, deopt_lbl);
+                            a.mov(SCR0, RET1);
                             a.b(call_done);
                         }
                         PicArm::InlinePropReturn { ce_id, prop_slot } => {
@@ -1756,13 +1723,13 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                             a.mov_imm64(SCR3, ce_id as u64);
                             a.cmp_w(SCR2, SCR3);
                             a.b_cond(Cond::Ne, next_arm);
-                            a.mov(Reg::X0, REG_DEPTH);
-                            a.mov(Reg::X1, REG_TIMEOUT);
-                            a.mov(Reg::X2, SCR1);
-                            a.mov_imm64(SCR5, entry as usize as u64);
-                            a.blr(SCR5);
-                            a.cbnz(Reg::X0, deopt_lbl);
-                            a.mov(SCR0, Reg::X1);
+                            a.mov(ARG0, REG_DEPTH);
+                            a.mov(ARG1, REG_TIMEOUT);
+                            a.mov(ARG2, SCR1);
+                            a.mov_imm64(CALL_TMP, entry as usize as u64);
+                            a.blr(CALL_TMP);
+                            a.cbnz(RET0, deopt_lbl);
+                            a.mov(SCR0, RET1);
                             a.b(call_done);
                         }
                     }
@@ -1785,7 +1752,7 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                     load_obj_int_op(
                         &mut a,
                         abi,
-                        Reg::X1,
+                        RET1,
                         op.op1,
                         literals,
                         &cv_locs,
@@ -1793,7 +1760,7 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                         &tmp_prop_locs,
                         deopt_lbl,
                     )?;
-                    a.movz(Reg::X0, 0, 0);
+                    a.movz(RET0, 0, 0);
                     a.b(epilogue_lbl);
                 }
                 ip += 1;
@@ -1803,18 +1770,11 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
     }
 
     a.bind(deopt_lbl);
-    a.movz(Reg::X0, 1, 0);
-    a.movz(Reg::X1, 0, 0);
+    a.movz(RET0, 1, 0);
+    a.movz(RET1, 0, 0);
 
     a.bind(epilogue_lbl);
-    a.ldp(Reg::X27, Reg::X28, Reg::SpZr, 80);
-    a.ldp(Reg::X25, Reg::X26, Reg::SpZr, 64);
-    a.ldp(Reg::X23, Reg::X24, Reg::SpZr, 48);
-    a.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-    a.ret();
+    a.emit_func_epilogue(frame_size);
 
     let words = a.finish()?;
     let ptr = emit_code(&words)?;
@@ -2153,20 +2113,16 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
     let epilogue_lbl = a.label();
 
     a.bind(entry_lbl);
-    a.sub_imm(Reg::SpZr, Reg::SpZr, 48);
-    a.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.mov_sp(Reg::Fp, Reg::SpZr);
-    a.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
+    a.emit_factory_prologue();
 
-    a.subs_imm(Reg::X19, Reg::X0, 1);
+    a.subs_imm(REG_DEPTH, ARG0, 1);
     a.b_cond(Cond::Le, deopt_lbl);
-    a.subs_imm(Reg::X20, Reg::X1, 1);
+    a.subs_imm(REG_TIMEOUT, ARG1, 1);
     a.b_cond(Cond::Le, deopt_lbl);
-    a.mov(Reg::X21, Reg::X2);
+    a.mov(FACTORY_D, ARG2);
 
     // Check base case (`d == 0` or `d <= 0`).
-    a.cmp_imm(Reg::X21, 0);
+    a.cmp_imm(FACTORY_D, 0);
     a.b_cond(if cmp_le { Cond::Le } else { Cond::Eq }, leaf_lbl);
     // Guard against negative `$d` under `=== 0` (avoid infinite recursion).
     if !cmp_le {
@@ -2174,59 +2130,58 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
     }
 
     // Recursive case: left = make(d - 1)
-    a.mov(Reg::X0, Reg::X19);
-    a.mov(Reg::X1, Reg::X20);
-    a.sub_imm(Reg::X2, Reg::X21, 1);
+    a.mov(ARG0, REG_DEPTH);
+    a.mov(ARG1, REG_TIMEOUT);
+    a.sub_imm(ARG2, FACTORY_D, 1);
     a.bl(entry_lbl);
-    a.cbnz(Reg::X0, deopt_lbl);
-    a.mov(Reg::X22, Reg::X1);
+    a.cbnz(RET0, deopt_lbl);
+    a.mov(FACTORY_LEFT, RET1);
 
     // right = make(d - 1)
-    a.mov(Reg::X0, Reg::X19);
-    a.mov(Reg::X1, Reg::X20);
-    a.sub_imm(Reg::X2, Reg::X21, 1);
+    a.mov(ARG0, REG_DEPTH);
+    a.mov(ARG1, REG_TIMEOUT);
+    a.sub_imm(ARG2, FACTORY_D, 1);
     a.bl(entry_lbl);
     let right_ok = a.label();
-    a.cbz(Reg::X0, right_ok);
-    // Right child deopted: drop owned `left` in X22 before propagating deopt!
-    a.mov(Reg::X0, Reg::X22);
-    a.call_abs(Reg::X16, jit_drop_raw_obj as *const () as usize);
+    a.cbz(RET0, right_ok);
+    // Right child deopted: drop owned `left` before propagating deopt!
+    a.mov(ARG0, FACTORY_LEFT);
+    a.call_abs(CALL_TMP, jit_drop_raw_obj as *const () as usize);
     a.b(deopt_lbl);
 
     a.bind(right_ok);
     // Construct `Node(left, right)` directly in one C helper call!
-    a.mov_imm64(Reg::X0, ce.id as u64);
+    // Save `right` (`RET1`) into `SCR0` first to avoid aliasing `ARG1`/`ARG2` across ABIs.
+    a.mov(SCR0, RET1);
+    a.mov_imm64(ARG0, ce.id as u64);
     if swap_slots {
-        a.mov(Reg::X2, Reg::X22); // X1 already holds right!
+        a.mov(ARG1, SCR0);
+        a.mov(ARG2, FACTORY_LEFT);
     } else {
-        a.mov(Reg::X2, Reg::X1); // right -> X2
-        a.mov(Reg::X1, Reg::X22); // left -> X1
+        a.mov(ARG1, FACTORY_LEFT);
+        a.mov(ARG2, SCR0);
     }
-    a.call_abs(Reg::X16, jit_new_obj_two_opt as *const () as usize);
-    a.mov(Reg::X1, Reg::X0);
-    a.movz(Reg::X0, 0, 0);
+    a.call_abs(CALL_TMP, jit_new_obj_two_opt as *const () as usize);
+    a.mov(RET1, RET0);
+    a.movz(RET0, 0, 0);
     a.b(epilogue_lbl);
 
     // Leaf case: construct `Node(null, null)`.
     a.bind(leaf_lbl);
-    a.mov_imm64(Reg::X0, ce.id as u64);
-    a.movz(Reg::X1, 0, 0);
-    a.movz(Reg::X2, 0, 0);
-    a.call_abs(Reg::X16, jit_new_obj_two_opt as *const () as usize);
-    a.mov(Reg::X1, Reg::X0);
-    a.movz(Reg::X0, 0, 0);
+    a.mov_imm64(ARG0, ce.id as u64);
+    a.movz(ARG1, 0, 0);
+    a.movz(ARG2, 0, 0);
+    a.call_abs(CALL_TMP, jit_new_obj_two_opt as *const () as usize);
+    a.mov(RET1, RET0);
+    a.movz(RET0, 0, 0);
     a.b(epilogue_lbl);
 
     a.bind(deopt_lbl);
-    a.movz(Reg::X0, 1, 0);
-    a.movz(Reg::X1, 0, 0);
+    a.movz(RET0, 1, 0);
+    a.movz(RET1, 0, 0);
 
     a.bind(epilogue_lbl);
-    a.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.add_imm(Reg::SpZr, Reg::SpZr, 48);
-    a.ret();
+    a.emit_factory_epilogue();
 
     let words = a.finish()?;
     let ptr = emit_code(&words)?;
@@ -2313,24 +2268,10 @@ fn emit_alu_regs(a: &mut Assembler, code: Opcode, lhs: Reg, rhs: Reg, deopt: Lab
             a.b_cond(Cond::Vs, deopt);
         }
         Opcode::Mul => {
-            a.mul(SCR2, lhs, rhs);
-            a.smulh(SCR3, lhs, rhs);
-            a.asr_imm(SCR4, SCR2, 63);
-            a.cmp(SCR3, SCR4);
-            a.b_cond(Cond::Ne, deopt);
-            a.mov(lhs, SCR2);
+            a.mul_checked(lhs, lhs, rhs, SCR2, SCR3, SCR4, deopt);
         }
         Opcode::Mod => {
-            a.cbz(rhs, deopt);
-            let ok = a.label();
-            a.adds_imm(SCR2, rhs, 1);
-            a.b_cond(Cond::Ne, ok);
-            a.mov_imm64(SCR2, i64::MIN as u64);
-            a.cmp(lhs, SCR2);
-            a.b_cond(Cond::Eq, deopt);
-            a.bind(ok);
-            a.sdiv(SCR2, lhs, rhs);
-            a.msub(lhs, SCR2, rhs, lhs);
+            a.smod_checked(lhs, lhs, rhs, SCR2, deopt);
         }
         Opcode::BwAnd => a.and(lhs, lhs, rhs),
         Opcode::BwOr => a.orr(lhs, lhs, rhs),

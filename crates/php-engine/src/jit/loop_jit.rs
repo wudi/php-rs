@@ -18,7 +18,12 @@ use super::abi::{
     jit_resolve_dynamic_prop, jit_resolve_prop_packed_write, jit_resolve_static_prop,
     jit_verify_closure, jit_verify_fn_cache,
 };
-use super::asm_arm64::{Assembler, Cond, FReg, Label, Reg};
+use super::arch::{
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, FReg, FSCR0, FSCR1,
+    LOOP_CV_FPRS, LOOP_CV_GPRS, LOOP_SAVE_BYTES, LOOP_SCR0, LOOP_SCR1, LOOP_SCR2, LOOP_SCR3,
+    LOOP_SLOTS, LOOP_TIMEOUT, LOOP_TMP_FPRS, LOOP_TMP_GPRS, Label, RET0, RET1, Reg, SP,
+    align_frame_size,
+};
 use super::memory::emit_code;
 use crate::compile::expr::{CAST_DOUBLE, CAST_LONG};
 use crate::compile::stmt::{STATIC_ASSIGN_INIT, STATIC_BIND_REF, STATIC_IDX_MASK};
@@ -39,60 +44,25 @@ pub(crate) type LoopEntryFn = unsafe extern "C" fn(
     timeout: u64,
 ) -> LoopExit;
 
-// Callee-saved registers reserved across the loop body.
-const REG_SLOTS: Reg = Reg::X19;
-const REG_TIMEOUT: Reg = Reg::X20;
-const CV_GPRS: [Reg; 8] = [
-    Reg::X21,
-    Reg::X22,
-    Reg::X23,
-    Reg::X24,
-    Reg::X25,
-    Reg::X26,
-    Reg::X27,
-    Reg::X28,
-];
-const CV_FPRS: [FReg; 8] = [
-    FReg::D8,
-    FReg::D9,
-    FReg::D10,
-    FReg::D11,
-    FReg::D12,
-    FReg::D13,
-    FReg::D14,
-    FReg::D15,
-];
-// Scratch / virtual TMP registers (free throughout loop body; never live across C calls).
-const TMP_GPRS: [Reg; 12] = [
-    Reg::X0,
-    Reg::X1,
-    Reg::X2,
-    Reg::X3,
-    Reg::X4,
-    Reg::X5,
-    Reg::X6,
-    Reg::X7,
-    Reg::X12,
-    Reg::X13,
-    Reg::X14,
-    Reg::X15,
-];
-const TMP_FPRS: [FReg; 6] = [FReg::D2, FReg::D3, FReg::D4, FReg::D5, FReg::D6, FReg::D7];
-// Dedicated per-instruction lowering scratches.
-const SCR0: Reg = Reg::X9;
-const SCR1: Reg = Reg::X10;
-const SCR2: Reg = Reg::X11;
-const SCR_CALL: Reg = Reg::X16;
-const SCR3: Reg = Reg::X17;
-const FSCR0: FReg = FReg::D0;
-const FSCR1: FReg = FReg::D1;
+// Architecture-selected register bank (AArch64 AAPCS64 or System V AMD64).
+const REG_SLOTS: Reg = LOOP_SLOTS;
+const REG_TIMEOUT: Reg = LOOP_TIMEOUT;
+const CV_GPRS: &[Reg] = LOOP_CV_GPRS;
+const CV_FPRS: &[FReg] = LOOP_CV_FPRS;
+const TMP_GPRS: &[Reg] = LOOP_TMP_GPRS;
+const TMP_FPRS: &[FReg] = LOOP_TMP_FPRS;
+const SCR0: Reg = LOOP_SCR0;
+const SCR1: Reg = LOOP_SCR1;
+const SCR2: Reg = LOOP_SCR2;
+const SCR_CALL: Reg = CALL_TMP;
+const SCR3: Reg = LOOP_SCR3;
 
-// Fixed stack frame offsets (above saved X29/X30, X19..X28, D8..D15).
-const OFF_VM: u32 = 160;
-const OFF_LITERALS: u32 = 168;
-const OFF_OA: u32 = 176;
-const OFF_FI: u32 = 184;
-const OFF_LOCALS_BASE: u32 = 192;
+// Fixed stack frame offsets (above any callee-saved spill area).
+const OFF_VM: u32 = LOOP_SAVE_BYTES;
+const OFF_LITERALS: u32 = LOOP_SAVE_BYTES + 8;
+const OFF_OA: u32 = LOOP_SAVE_BYTES + 16;
+const OFF_FI: u32 = LOOP_SAVE_BYTES + 24;
+const OFF_LOCALS_BASE: u32 = LOOP_SAVE_BYTES + 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValType {
@@ -1139,40 +1109,29 @@ pub(crate) fn compile_loop(
         }
     }
 
-    let frame_size = fa.next_stack_off.next_multiple_of(16);
+    let frame_size = align_frame_size(fa.next_stack_off);
     if frame_size >= 4080 {
         return None;
     }
 
-    // ---- Pass 3: Code Generation (AArch64) ----
+    // ---- Pass 3: Code Generation (AArch64 / x86_64) ----
     let mut a = Assembler::new();
 
-    // Prologue: save FP/LR, X19..X28, D8..D15, and input arguments.
-    a.sub_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-    a.stp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.mov_sp(Reg::Fp, Reg::SpZr);
-    a.stp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.stp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.stp(Reg::X23, Reg::X24, Reg::SpZr, 48);
-    a.stp(Reg::X25, Reg::X26, Reg::SpZr, 64);
-    a.stp(Reg::X27, Reg::X28, Reg::SpZr, 80);
-    a.stp_d(FReg::D8, FReg::D9, Reg::SpZr, 96);
-    a.stp_d(FReg::D10, FReg::D11, Reg::SpZr, 112);
-    a.stp_d(FReg::D12, FReg::D13, Reg::SpZr, 128);
-    a.stp_d(FReg::D14, FReg::D15, Reg::SpZr, 144);
+    // Prologue: save callee-saved registers and input arguments.
+    a.emit_loop_prologue(frame_size);
 
-    // Save arguments: X0=vm, X1=slots, X2=literals, X3=oa, X4=fi, X5=timeout.
-    a.str(Reg::X0, Reg::SpZr, OFF_VM);
-    a.mov(REG_SLOTS, Reg::X1);
-    a.str(Reg::X2, Reg::SpZr, OFF_LITERALS);
-    a.str(Reg::X3, Reg::SpZr, OFF_OA);
-    a.str(Reg::X4, Reg::SpZr, OFF_FI);
-    a.mov(REG_TIMEOUT, Reg::X5);
+    // Save arguments: ARG0=vm, ARG1=slots, ARG2=literals, ARG3=oa, ARG4=fi, ARG5=timeout.
+    a.str(ARG0, SP, OFF_VM);
+    a.mov(REG_SLOTS, ARG1);
+    a.str(ARG2, SP, OFF_LITERALS);
+    a.str(ARG3, SP, OFF_OA);
+    a.str(ARG4, SP, OFF_FI);
+    a.mov(REG_TIMEOUT, ARG5);
 
     let preheader_deopt = a.label();
     let epilogue = a.label();
 
-    // Pre-header: resolve & guard all hoisted resources FIRST (uses C calls, clobbering X0..X17).
+    // Pre-header: resolve & guard all hoisted resources FIRST (uses C calls).
     for item in &hoisted {
         match item {
             Hoisted::PackedRead {
@@ -1180,92 +1139,92 @@ pub(crate) fn compile_loop(
                 ptr_loc,
                 len_loc,
             } => {
-                a.slot_addr(Reg::X0, REG_SLOTS, *arr_cv);
+                a.slot_addr(ARG0, REG_SLOTS, *arr_cv);
                 a.call_abs(SCR_CALL, jit_packed_read_view as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
-                store_gpr(&mut a, *ptr_loc, Reg::X0);
-                store_gpr(&mut a, *len_loc, Reg::X1);
+                a.cbz(RET0, preheader_deopt);
+                store_gpr(&mut a, *ptr_loc, RET0);
+                store_gpr(&mut a, *len_loc, RET1);
             }
             Hoisted::PackedWrite {
                 arr_cv,
                 ptr_loc,
                 len_loc,
             } => {
-                a.slot_addr(Reg::X0, REG_SLOTS, *arr_cv);
+                a.slot_addr(ARG0, REG_SLOTS, *arr_cv);
                 a.call_abs(SCR_CALL, jit_packed_write_view as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
-                store_gpr(&mut a, *ptr_loc, Reg::X0);
-                store_gpr(&mut a, *len_loc, Reg::X1);
+                a.cbz(RET0, preheader_deopt);
+                store_gpr(&mut a, *ptr_loc, RET0);
+                store_gpr(&mut a, *len_loc, RET1);
             }
             Hoisted::ArrayCount { arr_cv, count_loc } => {
-                a.slot_addr(Reg::X0, REG_SLOTS, *arr_cv);
+                a.slot_addr(ARG0, REG_SLOTS, *arr_cv);
                 a.call_abs(SCR_CALL, jit_array_count as *const () as usize);
-                a.tbnz(Reg::X0, 63, preheader_deopt);
-                store_gpr(&mut a, *count_loc, Reg::X0);
+                a.tbnz(RET0, 63, preheader_deopt);
+                store_gpr(&mut a, *count_loc, RET0);
             }
             Hoisted::DeclaredProp {
                 op_ip,
                 write_mask,
                 ptr_loc,
             } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.ldr(Reg::X2, Reg::SpZr, OFF_OA);
-                a.mov_imm64(Reg::X3, *op_ip as u64);
-                a.mov_imm64(Reg::X4, *write_mask as u64);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.ldr(ARG2, SP, OFF_OA);
+                a.mov_imm64(ARG3, *op_ip as u64);
+                a.mov_imm64(ARG4, *write_mask as u64);
                 a.call_abs(SCR_CALL, jit_resolve_declared_prop as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
-                store_gpr(&mut a, *ptr_loc, Reg::X0);
+                a.cbz(RET0, preheader_deopt);
+                store_gpr(&mut a, *ptr_loc, RET0);
             }
             Hoisted::DynamicProp { op_ip, ptr_loc } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.ldr(Reg::X2, Reg::SpZr, OFF_OA);
-                a.mov_imm64(Reg::X3, *op_ip as u64);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.ldr(ARG2, SP, OFF_OA);
+                a.mov_imm64(ARG3, *op_ip as u64);
                 a.call_abs(SCR_CALL, jit_resolve_dynamic_prop as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
-                store_gpr(&mut a, *ptr_loc, Reg::X0);
+                a.cbz(RET0, preheader_deopt);
+                store_gpr(&mut a, *ptr_loc, RET0);
             }
             Hoisted::PropPackedWrite {
                 begin_ip,
                 ptr_loc,
                 len_loc,
             } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.ldr(Reg::X2, Reg::SpZr, OFF_OA);
-                a.mov_imm64(Reg::X3, *begin_ip as u64);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.ldr(ARG2, SP, OFF_OA);
+                a.mov_imm64(ARG3, *begin_ip as u64);
                 a.call_abs(
                     SCR_CALL,
                     jit_resolve_prop_packed_write as *const () as usize,
                 );
-                a.cbz(Reg::X0, preheader_deopt);
-                store_gpr(&mut a, *ptr_loc, Reg::X0);
-                store_gpr(&mut a, *len_loc, Reg::X1);
+                a.cbz(RET0, preheader_deopt);
+                store_gpr(&mut a, *ptr_loc, RET0);
+                store_gpr(&mut a, *len_loc, RET1);
             }
             Hoisted::StaticProp {
                 op_ip,
                 write_mask,
                 ptr_loc,
             } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.ldr(Reg::X2, Reg::SpZr, OFF_OA);
-                a.mov_imm64(Reg::X3, *op_ip as u64);
-                a.mov_imm64(Reg::X4, *write_mask as u64);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.ldr(ARG2, SP, OFF_OA);
+                a.mov_imm64(ARG3, *op_ip as u64);
+                a.mov_imm64(ARG4, *write_mask as u64);
                 a.call_abs(SCR_CALL, jit_resolve_static_prop as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
-                store_gpr(&mut a, *ptr_loc, Reg::X0);
+                a.cbz(RET0, preheader_deopt);
+                store_gpr(&mut a, *ptr_loc, RET0);
             }
             Hoisted::VerifyFn {
                 call_ip,
                 expected_func,
             } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_OA);
-                a.mov_imm64(Reg::X1, *call_ip as u64);
-                a.mov_imm64(Reg::X2, *expected_func as u64);
+                a.ldr(ARG0, SP, OFF_OA);
+                a.mov_imm64(ARG1, *call_ip as u64);
+                a.mov_imm64(ARG2, *expected_func as u64);
                 a.call_abs(SCR_CALL, jit_verify_fn_cache as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
+                a.cbz(RET0, preheader_deopt);
             }
             Hoisted::VerifyMethod {
                 recv_cv,
@@ -1274,35 +1233,30 @@ pub(crate) fn compile_loop(
                 prop_slots,
                 ..
             } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.mov_imm64(Reg::X2, *recv_cv as u64);
-                a.mov_imm64(Reg::X3, u64::from(*is_this));
-                a.mov_imm64(Reg::X4, *expected_ce_id as u64);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.mov_imm64(ARG2, *recv_cv as u64);
+                a.mov_imm64(ARG3, u64::from(*is_this));
+                a.mov_imm64(ARG4, *expected_ce_id as u64);
                 a.call_abs(SCR_CALL, jit_check_obj_class as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
+                a.cbz(RET0, preheader_deopt);
                 if !prop_slots.is_empty() {
-                    // Save obj_ptr across prop lookups using SCR3? No, X17 is caller-saved!
-                    // Keep obj_ptr in first prop_loc temporarily if needed, or reload!
-                    // Simply store obj_ptr at the first prop_loc, then resolve each in reverse
-                    // or call jit_check_obj_class/store in a scratch slot. Even simpler:
-                    // keep obj_ptr in the LAST prop_loc while resolving earlier ones, then resolve last!
                     let last_idx = prop_slots.len() - 1;
                     let obj_save_loc = prop_slots[last_idx].1;
-                    store_gpr(&mut a, obj_save_loc, Reg::X0);
+                    store_gpr(&mut a, obj_save_loc, RET0);
                     for &(slot_idx, dst_loc) in &prop_slots[..last_idx] {
-                        load_gpr(&mut a, Reg::X0, obj_save_loc);
-                        a.mov_imm64(Reg::X1, slot_idx as u64);
+                        load_gpr(&mut a, ARG0, obj_save_loc);
+                        a.mov_imm64(ARG1, slot_idx as u64);
                         a.call_abs(SCR_CALL, jit_obj_prop_ptr as *const () as usize);
-                        a.cbz(Reg::X0, preheader_deopt);
-                        store_gpr(&mut a, dst_loc, Reg::X0);
+                        a.cbz(RET0, preheader_deopt);
+                        store_gpr(&mut a, dst_loc, RET0);
                     }
                     let (last_slot, last_loc) = prop_slots[last_idx];
-                    load_gpr(&mut a, Reg::X0, obj_save_loc);
-                    a.mov_imm64(Reg::X1, last_slot as u64);
+                    load_gpr(&mut a, ARG0, obj_save_loc);
+                    a.mov_imm64(ARG1, last_slot as u64);
                     a.call_abs(SCR_CALL, jit_obj_prop_ptr as *const () as usize);
-                    a.cbz(Reg::X0, preheader_deopt);
-                    store_gpr(&mut a, last_loc, Reg::X0);
+                    a.cbz(RET0, preheader_deopt);
+                    store_gpr(&mut a, last_loc, RET0);
                 }
             }
             Hoisted::VerifyClosure {
@@ -1319,14 +1273,14 @@ pub(crate) fn compile_loop(
                         Box::leak(expected_caps.clone().into_boxed_slice());
                     (leaked.as_ptr() as usize, leaked.len())
                 };
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.mov_imm64(Reg::X2, *cv as u64);
-                a.mov_imm64(Reg::X3, *expected_func as u64);
-                a.mov_imm64(Reg::X4, caps_ptr as u64);
-                a.mov_imm64(Reg::X5, caps_len as u64);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.mov_imm64(ARG2, *cv as u64);
+                a.mov_imm64(ARG3, *expected_func as u64);
+                a.mov_imm64(ARG4, caps_ptr as u64);
+                a.mov_imm64(ARG5, caps_len as u64);
                 a.call_abs(SCR_CALL, jit_verify_closure as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
+                a.cbz(RET0, preheader_deopt);
             }
             Hoisted::StandaloneForeach {
                 iter_tmp,
@@ -1334,17 +1288,17 @@ pub(crate) fn compile_loop(
                 len_loc,
                 pos_loc,
             } => {
-                a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-                a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-                a.mov_imm64(Reg::X2, *iter_tmp as u64);
-                a.add_imm(Reg::X3, Reg::SpZr, fe_view_scratch as u16);
+                a.ldr(ARG0, SP, OFF_VM);
+                a.ldr(ARG1, SP, OFF_FI);
+                a.mov_imm64(ARG2, *iter_tmp as u64);
+                a.add_imm(ARG3, SP, fe_view_scratch as u16);
                 a.call_abs(SCR_CALL, jit_foreach_enter as *const () as usize);
-                a.cbz(Reg::X0, preheader_deopt);
-                a.ldr(SCR0, Reg::SpZr, fe_view_scratch);
+                a.cbz(RET0, preheader_deopt);
+                a.ldr(SCR0, SP, fe_view_scratch);
                 store_gpr(&mut a, *ptr_loc, SCR0);
-                a.ldr(SCR0, Reg::SpZr, fe_view_scratch + 8);
+                a.ldr(SCR0, SP, fe_view_scratch + 8);
                 store_gpr(&mut a, *len_loc, SCR0);
-                a.ldr(SCR0, Reg::SpZr, fe_view_scratch + 16);
+                a.ldr(SCR0, SP, fe_view_scratch + 16);
                 store_gpr(&mut a, *pos_loc, SCR0);
             }
         }
@@ -2174,19 +2128,19 @@ pub(crate) fn compile_loop(
         a.bind(lbl);
         emit_sync_written_cvs(&mut a, abi, &sorted_cvs);
         if let Some((iter_tmp, _, _, pos_loc)) = standalone_fe {
-            a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-            a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-            a.mov_imm64(Reg::X2, iter_tmp as u64);
-            load_gpr(&mut a, Reg::X3, pos_loc);
+            a.ldr(ARG0, SP, OFF_VM);
+            a.ldr(ARG1, SP, OFF_FI);
+            a.mov_imm64(ARG2, iter_tmp as u64);
+            load_gpr(&mut a, ARG3, pos_loc);
             if let Some((obj_cv, _)) = fe_obj_val_loc {
-                a.mov_imm64(Reg::X4, obj_cv as u64);
+                a.mov_imm64(ARG4, obj_cv as u64);
                 a.call_abs(SCR_CALL, jit_foreach_sync_obj as *const () as usize);
             } else {
                 a.call_abs(SCR_CALL, jit_foreach_sync as *const () as usize);
             }
         }
-        a.mov_imm64(Reg::X0, target_ip as u64);
-        a.mov(Reg::X1, REG_TIMEOUT);
+        a.mov_imm64(RET0, target_ip as u64);
+        a.mov(RET1, REG_TIMEOUT);
         a.b(epilogue);
     }
 
@@ -2198,49 +2152,38 @@ pub(crate) fn compile_loop(
             emit_store_zval_to_slot(&mut a, abi, tmp_slot, loc, ty);
         }
         if let Some((iter_tmp, _, _, pos_loc)) = standalone_fe {
-            a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-            a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-            a.mov_imm64(Reg::X2, iter_tmp as u64);
-            load_gpr(&mut a, Reg::X3, pos_loc);
+            a.ldr(ARG0, SP, OFF_VM);
+            a.ldr(ARG1, SP, OFF_FI);
+            a.mov_imm64(ARG2, iter_tmp as u64);
+            load_gpr(&mut a, ARG3, pos_loc);
             if let Some((obj_cv, _)) = fe_obj_val_loc {
-                a.mov_imm64(Reg::X4, obj_cv as u64);
+                a.mov_imm64(ARG4, obj_cv as u64);
                 a.call_abs(SCR_CALL, jit_foreach_sync_obj as *const () as usize);
             } else {
                 a.call_abs(SCR_CALL, jit_foreach_sync as *const () as usize);
             }
         }
         if let Some((iter_tmp, arr_cv, pos_loc)) = site.nested_fe {
-            a.ldr(Reg::X0, Reg::SpZr, OFF_VM);
-            a.ldr(Reg::X1, Reg::SpZr, OFF_FI);
-            a.mov_imm64(Reg::X2, iter_tmp as u64);
-            a.mov_imm64(Reg::X3, arr_cv as u64);
-            load_gpr(&mut a, Reg::X4, pos_loc);
+            a.ldr(ARG0, SP, OFF_VM);
+            a.ldr(ARG1, SP, OFF_FI);
+            a.mov_imm64(ARG2, iter_tmp as u64);
+            a.mov_imm64(ARG3, arr_cv as u64);
+            load_gpr(&mut a, ARG4, pos_loc);
             a.call_abs(SCR_CALL, jit_materialize_foreach_iter as *const () as usize);
         }
-        a.mov_imm64(Reg::X0, site.exit_ip as u64);
-        a.mov(Reg::X1, REG_TIMEOUT);
+        a.mov_imm64(RET0, site.exit_ip as u64);
+        a.mov(RET1, REG_TIMEOUT);
         a.b(epilogue);
     }
 
     // ---- Pre-header Deopt (zero slots modified!) ----
     a.bind(preheader_deopt);
-    a.mov_imm64(Reg::X0, header_ip as u64);
-    a.mov(Reg::X1, REG_TIMEOUT);
+    a.mov_imm64(RET0, header_ip as u64);
+    a.mov(RET1, REG_TIMEOUT);
 
     // ---- Shared Epilogue ----
     a.bind(epilogue);
-    a.ldp_d(FReg::D14, FReg::D15, Reg::SpZr, 144);
-    a.ldp_d(FReg::D12, FReg::D13, Reg::SpZr, 128);
-    a.ldp_d(FReg::D10, FReg::D11, Reg::SpZr, 112);
-    a.ldp_d(FReg::D8, FReg::D9, Reg::SpZr, 96);
-    a.ldp(Reg::X27, Reg::X28, Reg::SpZr, 80);
-    a.ldp(Reg::X25, Reg::X26, Reg::SpZr, 64);
-    a.ldp(Reg::X23, Reg::X24, Reg::SpZr, 48);
-    a.ldp(Reg::X21, Reg::X22, Reg::SpZr, 32);
-    a.ldp(Reg::X19, Reg::X20, Reg::SpZr, 16);
-    a.ldp(Reg::Fp, Reg::Lr, Reg::SpZr, 0);
-    a.add_imm(Reg::SpZr, Reg::SpZr, frame_size as u16);
-    a.ret();
+    a.emit_loop_epilogue(frame_size);
 
     if tmps.stack_next > tmps.stack_limit {
         return None;
@@ -2777,7 +2720,7 @@ fn load_gpr(a: &mut Assembler, dst: Reg, loc: Loc) {
     match loc {
         Loc::Gpr(r) if r != dst => a.mov(dst, r),
         Loc::Gpr(_) => {}
-        Loc::Stack(off) => a.ldr(dst, Reg::SpZr, off),
+        Loc::Stack(off) => a.ldr(dst, SP, off),
         Loc::Fpr(_) => unreachable!("GPR load from FPR"),
     }
 }
@@ -2786,7 +2729,7 @@ fn store_gpr(a: &mut Assembler, loc: Loc, src: Reg) {
     match loc {
         Loc::Gpr(r) if r != src => a.mov(r, src),
         Loc::Gpr(_) => {}
-        Loc::Stack(off) => a.str(src, Reg::SpZr, off),
+        Loc::Stack(off) => a.str(src, SP, off),
         Loc::Fpr(_) => unreachable!("GPR store to FPR"),
     }
 }
@@ -2795,7 +2738,7 @@ fn load_fpr(a: &mut Assembler, dst: FReg, loc: Loc) {
     match loc {
         Loc::Fpr(r) if r != dst => a.fmov_d(dst, r),
         Loc::Fpr(_) => {}
-        Loc::Stack(off) => a.ldr_d(dst, Reg::SpZr, off),
+        Loc::Stack(off) => a.ldr_d(dst, SP, off),
         Loc::Gpr(_) => unreachable!("FPR load from GPR"),
     }
 }
@@ -2804,7 +2747,7 @@ fn store_fpr(a: &mut Assembler, loc: Loc, src: FReg) {
     match loc {
         Loc::Fpr(r) if r != src => a.fmov_d(r, src),
         Loc::Fpr(_) => {}
-        Loc::Stack(off) => a.str_d(src, Reg::SpZr, off),
+        Loc::Stack(off) => a.str_d(src, SP, off),
         Loc::Gpr(_) => unreachable!("FPR store to GPR"),
     }
 }
@@ -2986,19 +2929,11 @@ fn emit_binop(
                     a.b_cond(Cond::Vs, deopt);
                 }
                 Opcode::Mul => {
-                    a.mul(SCR2, SCR0, SCR1);
-                    a.smulh(SCR3, SCR0, SCR1);
-                    a.asr_imm(SCR0, SCR2, 63);
-                    a.cmp(SCR3, SCR0);
-                    a.b_cond(Cond::Ne, deopt);
-                    a.mov(SCR0, SCR2);
+                    a.mul_checked(SCR0, SCR0, SCR1, SCR2, SCR3, SCR0, deopt);
                 }
                 Opcode::Mod => {
                     // Guard divisor == 0 or (MIN % -1).
-                    a.cbz(SCR1, deopt);
-                    a.cmn_one_check_min(SCR0, SCR1, deopt);
-                    a.sdiv(SCR2, SCR0, SCR1);
-                    a.msub(SCR0, SCR2, SCR1, SCR0);
+                    a.smod_checked(SCR0, SCR0, SCR1, SCR2, deopt);
                 }
                 Opcode::BwAnd => a.and(SCR0, SCR0, SCR1),
                 Opcode::BwOr => a.orr(SCR0, SCR0, SCR1),
@@ -3042,7 +2977,7 @@ fn emit_binop(
                 Opcode::Mul => a.fmul_d(FSCR0, FSCR0, FSCR1),
                 Opcode::Div => {
                     // Division by 0.0 throws DivisionByZeroError in PHP 8!
-                    a.fcmp_d_zero(FSCR1);
+                    a.fcmp_zero_test(FSCR1, SCR0);
                     a.b_cond(Cond::Eq, deopt);
                     a.fdiv_d(FSCR0, FSCR0, FSCR1);
                 }
@@ -3083,7 +3018,7 @@ fn emit_compare(
     {
         if matches!(code, Opcode::IsIdentical | Opcode::IsNotIdentical) && t1 != t2 {
             // Int === Float is always false.
-            a.cmp(Reg::SpZr, Reg::SpZr); // Eq true
+            a.cmp_always_true();
             return Some(if code == Opcode::IsIdentical {
                 Cond::Ne
             } else {
@@ -3092,15 +3027,7 @@ fn emit_compare(
         }
         load_float_operand(a, FSCR0, op1, literals, cv_map, tmp_locs)?;
         load_float_operand(a, FSCR1, op2, literals, cv_map, tmp_locs)?;
-        a.fcmp_d(FSCR0, FSCR1);
-        // For AArch64 FCMP: Mi = less than, Ls = less than or equal, Eq = equal, Ne = not equal/NaN.
-        return Some(match code {
-            Opcode::IsSmaller => Cond::Mi,
-            Opcode::IsSmallerOrEqual => Cond::Ls,
-            Opcode::IsIdentical | Opcode::IsEqual => Cond::Eq,
-            Opcode::IsNotIdentical | Opcode::IsNotEqual => Cond::Ne,
-            _ => return None,
-        });
+        return a.fcmp_cond(code, FSCR0, FSCR1, SCR0, SCR1);
     }
     None
 }
@@ -3134,7 +3061,7 @@ fn emit_truthy_test(
         }
         ValType::Float => {
             load_float_operand(a, FSCR0, op, literals, cv_map, tmp_locs)?;
-            a.fcmp_d_zero(FSCR0);
+            a.fcmp_zero_test(FSCR0, SCR0);
             Some(())
         }
     }
@@ -3482,15 +3409,7 @@ fn emit_inlined_user_body(
                     }
                     (CAST_LONG, ValType::Float) => {
                         load_float_operand(a, FSCR0, cop.op1, clits, &callee_cvs, &callee_tmps)?;
-                        // Guard finite & within exact i64 range `[-2^63, 2^63)`:
-                        // NaN sets C=1,V=1 so `Lt` (N!=V) or `Hs` (C=1) deopts!
-                        a.fmov_imm(FSCR1, SCR0, -9223372036854775808.0_f64);
-                        a.fcmp_d(FSCR0, FSCR1);
-                        a.b_cond(Cond::Lt, deopt);
-                        a.fmov_imm(FSCR1, SCR0, 9223372036854775808.0_f64);
-                        a.fcmp_d(FSCR0, FSCR1);
-                        a.b_cond(Cond::Hs, deopt);
-                        a.fcvtzs_x_d(SCR0, FSCR0);
+                        a.f64_to_i64_checked(SCR0, FSCR0, FSCR1, SCR1, deopt);
                         let loc = tmps.alloc(next_id, ValType::Int);
                         next_id += 1;
                         store_gpr(a, loc, SCR0);
@@ -3721,22 +3640,5 @@ fn emit_store_zval_to_slot(a: &mut Assembler, abi: &ZvalAbi, slot: u32, loc: Loc
             a.slot_addr(SCR2, REG_SLOTS, slot);
             a.strb(SCR1, SCR2, abi.bool_byte_offset);
         }
-    }
-}
-
-trait AssemblerExt {
-    fn cmn_one_check_min(&mut self, dividend: Reg, divisor: Reg, deopt: Label);
-}
-
-impl AssemblerExt for Assembler {
-    fn cmn_one_check_min(&mut self, dividend: Reg, divisor: Reg, deopt: Label) {
-        // Deopt if divisor == -1 and dividend == i64::MIN.
-        let ok = self.label();
-        self.adds_imm(SCR2, divisor, 1);
-        self.b_cond(Cond::Ne, ok);
-        self.mov_imm64(SCR2, i64::MIN as u64);
-        self.cmp(dividend, SCR2);
-        self.b_cond(Cond::Eq, deopt);
-        self.bind(ok);
     }
 }

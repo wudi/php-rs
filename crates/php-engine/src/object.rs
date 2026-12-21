@@ -819,7 +819,10 @@ impl ZObj {
 
     /// Allocate an unregistered probe object for JIT ABI layout detection without
     /// touching the request-local object store, handle numbering, or GC roots.
-    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     pub(crate) fn new_unregistered_for_probe(ce: Rc<ClassEntry>, props: Vec<Zval>) -> ZObj {
         let props = ObjectProps::from_exact_iter(props.into_iter());
         let n = props.len();

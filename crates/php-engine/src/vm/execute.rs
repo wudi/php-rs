@@ -2289,7 +2289,10 @@ impl Vm<'_> {
             let depth = fi + 1;
             let mut ip = self.frames[fi].ip as usize;
             loop {
-                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                #[cfg(all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
                 if !PARKED
                     && oa.jit().has_loops()
                     && self.exception.is_none()
@@ -2314,7 +2317,10 @@ impl Vm<'_> {
                     continue;
                 }
                 let mut verified_source = None;
-                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                #[cfg(all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
                 let mut osr_jump = false;
                 // Keep the frame and its slots borrowed across pure opcodes.
                 // Read signature and scope metadata only where it is used.
@@ -2357,7 +2363,10 @@ impl Vm<'_> {
                                         break;
                                     }
                                     timeout_countdown -= 1;
-                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    #[cfg(all(
+                                        not(target_os = "wasi"),
+                                        any(target_arch = "aarch64", target_arch = "x86_64")
+                                    ))]
                                     if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                         ip = target;
                                         osr_jump = true;
@@ -2451,7 +2460,10 @@ impl Vm<'_> {
                                 }
                                 timeout_countdown -= 1;
                                 ip = target;
-                                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                #[cfg(all(
+                                    not(target_os = "wasi"),
+                                    any(target_arch = "aarch64", target_arch = "x86_64")
+                                ))]
                                 if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                     osr_jump = true;
                                     break;
@@ -2488,7 +2500,10 @@ impl Vm<'_> {
                                     }
                                     timeout_countdown -= 1;
                                     ip = target;
-                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    #[cfg(all(
+                                        not(target_os = "wasi"),
+                                        any(target_arch = "aarch64", target_arch = "x86_64")
+                                    ))]
                                     if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                         osr_jump = true;
                                         break;
@@ -2510,7 +2525,10 @@ impl Vm<'_> {
                                     }
                                     timeout_countdown -= 1;
                                     ip = target;
-                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    #[cfg(all(
+                                        not(target_os = "wasi"),
+                                        any(target_arch = "aarch64", target_arch = "x86_64")
+                                    ))]
                                     if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                         osr_jump = true;
                                         break;
@@ -2644,7 +2662,7 @@ impl Vm<'_> {
                                         ip = target;
                                         #[cfg(all(
                                             not(target_os = "wasi"),
-                                            target_arch = "aarch64"
+                                            any(target_arch = "aarch64", target_arch = "x86_64")
                                         ))]
                                         if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                             osr_jump = true;
@@ -3708,7 +3726,10 @@ impl Vm<'_> {
                                         break;
                                     }
                                     timeout_countdown -= 1;
-                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    #[cfg(all(
+                                        not(target_os = "wasi"),
+                                        any(target_arch = "aarch64", target_arch = "x86_64")
+                                    ))]
                                     if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                         ip = target;
                                         osr_jump = true;
@@ -3738,7 +3759,10 @@ impl Vm<'_> {
                                     slots[i as usize] = Zval::Undef;
                                 }
                                 if target <= ip {
-                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    #[cfg(all(
+                                        not(target_os = "wasi"),
+                                        any(target_arch = "aarch64", target_arch = "x86_64")
+                                    ))]
                                     if !PARKED && oa.jit().should_osr_at_backedge(target) {
                                         ip = target;
                                         osr_jump = true;
@@ -4308,7 +4332,10 @@ impl Vm<'_> {
                         break;
                     }
                 }
-                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                #[cfg(all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
                 if osr_jump {
                     continue;
                 }

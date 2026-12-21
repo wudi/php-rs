@@ -1,39 +1,80 @@
-//! Native AArch64 Tier-1 JIT compiler for `php-engine`.
+//! Native AArch64 & x86_64 Tier-1 JIT compiler for `php-engine`.
 //!
 //! Architecture:
 //! - `memory`: executable `MAP_JIT` / RWX code arena outside PHP's request heap.
-//! - `asm_arm64`: zero-dependency AArch64 macro-assembler with label patching.
+//! - `asm_arm64` / `asm_x86_64`: zero-dependency native macro-assemblers with label patching.
+//! - `arch`: target ABI register constants and stack-frame helpers.
 //! - `abi`: runtime-verified `Zval`/`ArraySlot` layout constants and safe C-ABI bridges.
 //! - `loop_jit`: OSR hot-loop compiler with unboxed register promotion, LICM, and inlining.
 //! - `func_jit`: standalone native function/method compiler with direct native calls & PICs.
 //!
-//! On WASI and non-AArch64 targets, `OpArrayJit` compiles to a zero-overhead stub.
+//! On WASI and other targets, `OpArrayJit` compiles to a zero-overhead stub.
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub(crate) mod abi;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) mod arch;
 #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
 pub(crate) mod asm_arm64;
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(not(target_os = "wasi"), target_arch = "x86_64"))]
+pub(crate) mod asm_x86_64;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub(crate) mod func_jit;
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub(crate) mod loop_jit;
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub(crate) mod memory;
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use std::cell::{Cell, RefCell};
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use std::sync::OnceLock;
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use crate::func::FuncRef;
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use crate::object::ZObj;
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use crate::opcode::{Op, OpArray, Opcode, Operand};
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use crate::vm::Vm;
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 use crate::zval::Zval;
 
 #[cfg(test)]
@@ -42,19 +83,31 @@ static TEST_COMPILED_LOOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 static TEST_COMPILED_FUNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Iterations before OSR compiles a hot loop.
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 const LOOP_HOT_THRESHOLD: u16 = 8;
 
 /// Calls before Method/Function JIT compiles a hot user function.
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 const FUNC_HOT_THRESHOLD: u16 = 4;
 
 /// Budget given to JIT loops when no execution timer or async interrupt is armed.
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 const UNARMED_JIT_BUDGET: u64 = 1 << 28;
 
 /// Check whether the native JIT tier is enabled (`PHPRS_JIT=0` disables it).
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -65,14 +118,20 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-#[cfg(not(all(not(target_os = "wasi"), target_arch = "aarch64")))]
+#[cfg(not(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 #[inline(always)]
 #[allow(dead_code)]
 pub(crate) fn enabled() -> bool {
     false
 }
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 #[derive(Clone, Copy)]
 enum LoopState {
     Cold,
@@ -80,7 +139,10 @@ enum LoopState {
     Unsupported,
 }
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 struct LoopSlot {
     header_ip: u32,
     backedge_ip: u32,
@@ -93,7 +155,10 @@ struct LoopSlot {
     state: LoopState,
 }
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 #[derive(Clone, Copy)]
 enum FuncState {
     Cold,
@@ -102,7 +167,10 @@ enum FuncState {
 }
 
 /// Request-local JIT compilation cache attached to `SharedOpArray`.
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 pub(crate) struct OpArrayJit {
     has_loops: bool,
     dirty: Cell<bool>,
@@ -112,7 +180,10 @@ pub(crate) struct OpArrayJit {
     pic_recompiles: Cell<u8>,
 }
 
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 impl OpArrayJit {
     /// Scan bytecode once at `OpArrayRef` creation to record all loop headers
     /// `(header_ip, max_backedge_ip)`. Zero allocation for loop-free functions!
@@ -638,7 +709,10 @@ impl OpArrayJit {
 
 /// If `[header_ip..=backedge_ip]` contains an `InitDynamicCall` targeting a CV
 /// closure, return that closure's `Func` pointer identity (or 0 otherwise).
-#[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 #[inline]
 fn active_dynamic_closure_func(
     vm: &Vm<'_>,
@@ -661,10 +735,16 @@ fn active_dynamic_closure_func(
 }
 
 /// Zero-size stub for WASI and non-AArch64 targets.
-#[cfg(not(all(not(target_os = "wasi"), target_arch = "aarch64")))]
+#[cfg(not(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 pub(crate) struct OpArrayJit;
 
-#[cfg(not(all(not(target_os = "wasi"), target_arch = "aarch64")))]
+#[cfg(not(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
 impl OpArrayJit {
     #[inline(always)]
     pub(crate) fn for_ops(_ops: &[crate::opcode::Op]) -> Self {
@@ -675,10 +755,16 @@ impl OpArrayJit {
     pub(crate) fn clear(&self) {}
 }
 
-#[cfg(all(test, not(target_os = "wasi"), target_arch = "aarch64"))]
+#[cfg(all(
+    test,
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 mod tests {
     use super::abi::ZvalAbi;
-    use super::asm_arm64::{Assembler, Cond, FReg, Reg};
+    use super::arch::{
+        ARG0, Assembler, Cond, FSCR0, FSCR1, LOOP_SCR0, LOOP_SCR1, LOOP_SCR2, LOOP_TMP_FPRS, RET0,
+    };
     use super::memory::emit_code;
 
     #[test]
@@ -699,35 +785,36 @@ mod tests {
     }
 
     #[test]
-    fn arm64_jit_executes_sum_loop_and_floats() {
+    fn native_jit_executes_sum_loop_and_floats() {
         let mut a = Assembler::new();
         let loop_lbl = a.label();
         let done_lbl = a.label();
-        a.movz(Reg::X1, 0, 0);
-        a.movz(Reg::X2, 0, 0);
+        a.movz(LOOP_SCR0, 0, 0);
+        a.movz(LOOP_SCR1, 0, 0);
         a.bind(loop_lbl);
-        a.cmp(Reg::X2, Reg::X0);
+        a.cmp(LOOP_SCR1, ARG0);
         a.b_cond(Cond::Ge, done_lbl);
-        a.add(Reg::X1, Reg::X1, Reg::X2);
-        a.add_imm(Reg::X2, Reg::X2, 1);
+        a.add(LOOP_SCR0, LOOP_SCR0, LOOP_SCR1);
+        a.add_imm(LOOP_SCR1, LOOP_SCR1, 1);
         a.b(loop_lbl);
         a.bind(done_lbl);
-        a.mov(Reg::X0, Reg::X1);
+        a.mov(RET0, LOOP_SCR0);
         a.ret();
-        let words = a.finish().expect("assemble");
-        let code = emit_code(&words).expect("emit executable code");
+        let bytes = a.finish().expect("assemble");
+        let code = emit_code(&bytes).expect("emit executable code");
         let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
         assert_eq!(f(100), 4950);
         assert_eq!(f(10_000), 49_995_000);
 
         let mut fa = Assembler::new();
-        fa.fmov_imm(FReg::D1, Reg::X9, 2.5);
-        fa.fmov_imm(FReg::D2, Reg::X9, 1.25);
-        fa.fmul_d(FReg::D0, FReg::D0, FReg::D1);
-        fa.fadd_d(FReg::D0, FReg::D0, FReg::D2);
+        let f2 = LOOP_TMP_FPRS[0];
+        fa.fmov_imm(FSCR1, LOOP_SCR2, 2.5);
+        fa.fmov_imm(f2, LOOP_SCR2, 1.25);
+        fa.fmul_d(FSCR0, FSCR0, FSCR1);
+        fa.fadd_d(FSCR0, FSCR0, f2);
         fa.ret();
-        let fwords = fa.finish().expect("assemble fp");
-        let fcode = emit_code(&fwords).expect("emit fp code");
+        let fbytes = fa.finish().expect("assemble fp");
+        let fcode = emit_code(&fbytes).expect("emit fp code");
         let ff: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(fcode) };
         assert!((ff(4.0) - 11.25).abs() < 1e-12);
     }

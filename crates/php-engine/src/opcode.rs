@@ -1039,7 +1039,10 @@ impl ClassMemberCache {
         Some((entry.class, entry.index))
     }
 
-    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     pub(crate) fn entries_at(&self, slot: u32) -> Vec<(ClassId, usize)> {
         let mut out = Vec::new();
         let Some(slots) = self.slots.get() else {
@@ -2924,7 +2927,10 @@ impl OpArrayRef {
         self.0.payload.clear_runtime_caches();
     }
 
-    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     #[inline(always)]
     pub(crate) fn jit(&self) -> &crate::jit::OpArrayJit {
         &self.0.jit

@@ -1638,7 +1638,10 @@ impl Vm<'_> {
             return false;
         }
 
-        #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
         if nonempty_ip == 0
             && let Some(ret) =
                 callee_oa
@@ -2194,7 +2197,10 @@ impl Vm<'_> {
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
                     return false;
                 }
-                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                #[cfg(all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
                 if !extra_scalar
                     && let Some(ret) = callee_oa
                         .jit()

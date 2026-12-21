@@ -510,7 +510,10 @@ impl ZArray {
     /// Expose the raw packed `ArraySlot<Zval>` slice pointer for a JIT loop
     /// pre-header. Returns `None` if storage is shared, hash-reset, borrowed,
     /// or not packed.
-    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     #[inline]
     pub(crate) fn jit_packed_slice_ptr(
         &self,
@@ -534,7 +537,10 @@ impl ZArray {
 
     /// Expose the raw `ArraySlot<Zval>` pointer for an existing string-keyed
     /// bucket in inline storage (for loop-invariant dynamic property overwrites).
-    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     #[inline]
     pub(crate) fn jit_string_bucket_ptr(
         &mut self,

@@ -1,4 +1,4 @@
-//! Executable JIT code memory arena for AArch64 (macOS `MAP_JIT` & Linux).
+//! Executable JIT code memory arena for AArch64 & x86_64 (macOS & Linux).
 //!
 //! All executable code pages are allocated via raw `mmap`, completely outside
 //! PHP's `RequestHeap` / `Counting` allocator so `memory_get_usage()` and
@@ -9,13 +9,13 @@ use std::ptr;
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB per executable slab
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" {
     fn pthread_jit_write_protect_np(enabled: libc::c_int);
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
 unsafe extern "C" {
     fn __clear_cache(start: *mut libc::c_void, end: *mut libc::c_void);
 }
@@ -29,12 +29,12 @@ struct CodeSlab {
 impl CodeSlab {
     fn allocate(size: usize) -> Option<Self> {
         let len = size.max(CHUNK_SIZE).next_multiple_of(16384);
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let (prot, flags) = (
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
             libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let (prot, flags) = (
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
             libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -70,12 +70,12 @@ impl CodeArena {
         }
     }
 
-    fn emit(&mut self, words: &[u32]) -> Option<*const u8> {
-        let byte_len = words.len() * 4;
+    fn emit(&mut self, bytes: &[u8]) -> Option<*const u8> {
+        let byte_len = bytes.len();
         if byte_len == 0 {
             return None;
         }
-        // Align every entry point to 16 bytes for optimal AArch64 fetch alignment.
+        // Align every entry point to 16 bytes for optimal instruction fetch alignment.
         let aligned_len = byte_len.next_multiple_of(16);
         let need_new = self
             .slabs
@@ -94,17 +94,17 @@ impl CodeArena {
         slab.used += aligned_len;
 
         unsafe {
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             pthread_jit_write_protect_np(0);
 
-            ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst, byte_len);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, byte_len);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
                 pthread_jit_write_protect_np(1);
                 sys_icache_invalidate(dst.cast::<libc::c_void>(), byte_len);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
             {
                 __clear_cache(
                     dst.cast::<libc::c_void>(),
@@ -120,8 +120,8 @@ thread_local! {
     static ARENA: RefCell<CodeArena> = const { RefCell::new(CodeArena::new()) };
 }
 
-/// Copy assembled AArch64 instruction words into executable memory, flush the
-/// instruction cache, and return the 16-byte-aligned entry pointer.
-pub(crate) fn emit_code(words: &[u32]) -> Option<*const u8> {
-    ARENA.with(|arena| arena.borrow_mut().emit(words))
+/// Copy assembled machine code bytes into executable memory, flush the
+/// instruction cache where required, and return the 16-byte-aligned entry pointer.
+pub(crate) fn emit_code(bytes: &[u8]) -> Option<*const u8> {
+    ARENA.with(|arena| arena.borrow_mut().emit(bytes))
 }

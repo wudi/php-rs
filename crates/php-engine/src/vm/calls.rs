@@ -1142,7 +1142,10 @@ impl Vm<'_> {
                 return true;
             }
         }
-        #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
         if !call.is_ctor
             && call.closure.is_none()
             && let Some(ret) =
