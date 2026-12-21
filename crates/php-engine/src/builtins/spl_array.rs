@@ -187,7 +187,10 @@ fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
         order.push(k.clone());
     }
     *obj.dyn_props.borrow_mut() = (!dyn_props.is_empty()).then(|| BoxArray::new(dyn_props));
-    *obj.prop_order.borrow_mut() = Some(order);
+    obj.cold
+        .borrow_mut()
+        .get_or_insert_with(|| Box::new(crate::object::ObjectCold::default()))
+        .prop_order = Some(order);
 }
 
 /// `spl_array_skip_protected`: private/protected entries are not visible.

@@ -2921,7 +2921,7 @@ mod declared_location_tests {
         let mut values = Vec::with_capacity(previous.capacity() + 128);
         values.push(Zval::Long(2));
         *object.props.borrow_mut() =
-            crate::owned_vec::OwnedVec::from_exact_iter(values.into_iter());
+            crate::object::ObjectProps::from_exact_iter(values.into_iter());
         drop(previous);
         keep.push(Keep::obj(object.clone()));
         bind_property_slot(&mut slot, &mut keep);

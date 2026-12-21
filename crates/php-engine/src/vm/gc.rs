@@ -35,11 +35,28 @@ pub struct GcStats {
     pub free_ns: u64,
 }
 
+#[derive(Clone, Copy)]
+struct FastGcNode {
+    rc: isize,
+    color: Color,
+    edge_start: u32,
+    edge_len: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct GcScratch {
     roots: Vec<KernelRc<ZObject>>,
     refs: Vec<KernelRc<Reference>>,
     slots: Vec<Option<Key>>,
+    fast_objs: Vec<Option<KernelRc<ZObject>>>,
+    fast_nodes: Vec<FastGcNode>,
+    fast_edges: Vec<u32>,
+    fast_stack: Vec<u32>,
+    fast_black: Vec<u32>,
+    fast_starts: Vec<u32>,
+    fast_garbage: Vec<u32>,
+    fast_release: Vec<u32>,
+    fast_rel_stack: Vec<u64>,
 }
 
 /// `hrtime()`: a monotonic nanosecond clock.
@@ -61,6 +78,8 @@ thread_local! {
         RefCell::new(RootBuffer {
             slots: Vec::new(),
             holes: Vec::new(),
+            flags: GC_FLAG_ENABLED,
+            threshold: THRESHOLD_DEFAULT,
         })
     };
     static THRESHOLD: Cell<usize> = const { Cell::new(THRESHOLD_DEFAULT) };
@@ -79,8 +98,17 @@ thread_local! {
 fn set_flag(bit: u8, on: bool) {
     GC_FLAGS.with(|f| {
         let cur = f.get();
-        f.set(if on { cur | bit } else { cur & !bit });
+        let next = if on { cur | bit } else { cur & !bit };
+        f.set(next);
+        let _ = ROOTS.try_with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                r.flags = next;
+            }
+        });
     });
+    if bit == GC_FLAG_PENDING {
+        crate::object::set_store_gc_pending(on);
+    }
 }
 
 #[inline(always)]
@@ -102,6 +130,10 @@ struct RootBuffer {
     slots: Vec<Option<Root>>,
     /// `gc_link_unused` pushes each freed index onto the unused list.
     holes: Vec<usize>,
+    /// Mirror of `GC_FLAGS` so `possible_root` completes in a single TLS lookup.
+    flags: u8,
+    /// Mirror of `THRESHOLD` so `possible_root` completes in a single TLS lookup.
+    threshold: usize,
 }
 
 // Persistent root slots and collector metadata are outside the request
@@ -185,7 +217,13 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
             if let Some(old_bit) = self.0 {
                 let _ = GC_FLAGS.try_with(|s| {
                     let cur = s.get();
-                    s.set((cur & !GC_FLAG_SUPPRESS) | old_bit);
+                    let next = (cur & !GC_FLAG_SUPPRESS) | old_bit;
+                    s.set(next);
+                    let _ = ROOTS.try_with(|r| {
+                        if let Ok(mut r) = r.try_borrow_mut() {
+                            r.flags = next;
+                        }
+                    });
                 });
             }
         }
@@ -193,7 +231,13 @@ pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
     let old = GC_FLAGS
         .try_with(|s| {
             let cur = s.get();
-            s.set(cur | GC_FLAG_SUPPRESS);
+            let next = cur | GC_FLAG_SUPPRESS;
+            s.set(next);
+            let _ = ROOTS.try_with(|r| {
+                if let Ok(mut r) = r.try_borrow_mut() {
+                    r.flags = next;
+                }
+            });
             cur & GC_FLAG_SUPPRESS
         })
         .ok();
@@ -207,18 +251,25 @@ pub(crate) fn possible_root(o: &KernelRc<ZObject>) {
     if o.gc_idx.get() != 0 {
         return;
     }
-    let Ok(flags) = GC_FLAGS.try_with(Cell::get) else {
-        return;
-    };
-    if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
-        return;
+    let full = ROOTS.try_with(|roots| {
+        let mut roots = roots.borrow_mut();
+        let flags = roots.flags;
+        if flags & (GC_FLAG_COLLECTING | GC_FLAG_SUPPRESS) != 0 {
+            return false;
+        }
+        if flags & (GC_FLAG_ACTIVE | GC_FLAG_ENABLED) == GC_FLAG_ENABLED && roots.holes.is_empty() {
+            let threshold = roots.threshold;
+            if threshold > 0 && roots.slots.len() >= threshold - 1 {
+                return true;
+            }
+        }
+        let idx = roots.push(Root::Obj(WeakZObj::from_rc(o)));
+        o.gc_idx.set(idx);
+        false
+    });
+    if matches!(full, Ok(true)) && OVERFLOW.try_with(|_| ()).is_ok() {
+        defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
     }
-    buffer_possible_root(
-        flags,
-        &o.gc_idx,
-        || Root::Obj(WeakZObj::from_rc(o)),
-        || Overflow::Obj(ZObj::from_rc(o.clone())),
-    );
 }
 
 /// ... for a reference.
@@ -329,11 +380,21 @@ pub fn is_immutable(a: &ArrayHandle) -> bool {
 }
 
 pub fn take_pending() -> bool {
-    GC_FLAGS.with(|f| {
+    let was = GC_FLAGS.with(|f| {
         let cur = f.get();
-        f.set(cur & !GC_FLAG_PENDING);
+        let next = cur & !GC_FLAG_PENDING;
+        f.set(next);
+        let _ = ROOTS.try_with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                r.flags = next;
+            }
+        });
         cur & GC_FLAG_PENDING != 0
-    })
+    });
+    if was {
+        crate::object::set_store_gc_pending(false);
+    }
+    was
 }
 
 /// A root-buffer overflow is waiting for the next safepoint. PHP collects
@@ -360,6 +421,7 @@ pub fn reset() {
         });
     });
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
+    ROOTS.with(|r| r.borrow_mut().threshold = THRESHOLD_DEFAULT);
     BUF_SIZE.with(|b| b.set(BUF_DEFAULT));
     set_flag(GC_FLAG_ENABLED, true);
     set_flag(GC_FLAG_ACTIVE, false);
@@ -1296,9 +1358,12 @@ fn adjust_threshold(count: i64) {
             }
             if next <= BUF_SIZE.with(|b| b.get()) {
                 t.set(next);
+                ROOTS.with(|r| r.borrow_mut().threshold = next);
             }
         } else if cur > THRESHOLD_DEFAULT {
-            t.set((cur - THRESHOLD_STEP).max(THRESHOLD_DEFAULT));
+            let next = (cur - THRESHOLD_STEP).max(THRESHOLD_DEFAULT);
+            t.set(next);
+            ROOTS.with(|r| r.borrow_mut().threshold = next);
         }
     });
 }
@@ -1365,6 +1430,9 @@ impl Vm<'_> {
         // its allocations outside the request heap accounting, including root
         // discovery before the graph is built.
         let _gc_pause = crate::mem::pause();
+        if let Some(result) = self.try_gc_run_plain_objects(&carry, scratch) {
+            return result;
+        }
         let graph = Graph::default();
         // possible roots, in buffer order
         let roots = &mut scratch.roots;
@@ -1745,6 +1813,457 @@ impl Vm<'_> {
         });
         (count, root_count, zombies)
     }
+
+    /// Zero-HashMap, zero-allocation fast cycle collector for graphs consisting
+    /// solely of plain `ZObject`s (no `WeakMap`, no `Array`/`Ref` edges, no
+    /// lazy/dynamic/extra state, no destructors). Uses intrusive `ZObject::gc_mark`
+    /// for O(1) dense node lookup and batch-releases handles in a single `STORE`
+    /// borrow. Falls back cleanly to the general collector on any non-plain node.
+    fn try_gc_run_plain_objects(
+        &mut self,
+        carry: &[ZObj],
+        scratch: &mut GcScratch,
+    ) -> Option<(usize, usize, Option<Vec<ZObj>>)> {
+        if !carry.is_empty() || crate::builtins::classobj::has_registered_maps() {
+            return None;
+        }
+        // Peek whether the root buffer is empty before taking slots.
+        let (mut buffered, live) = ROOTS.with(|roots| {
+            let mut roots = roots.borrow_mut();
+            let live = roots.len();
+            if live == 0 {
+                return (Vec::new(), 0);
+            }
+            if roots.slots.iter().any(|e| matches!(e, Some(Root::Ref(_)))) {
+                return (Vec::new(), usize::MAX);
+            }
+            roots.holes.clear();
+            (std::mem::take(&mut roots.slots), live)
+        });
+        if live == 0 || live == usize::MAX {
+            return None;
+        }
+
+        let objs = &mut scratch.fast_objs;
+        let nodes = &mut scratch.fast_nodes;
+        let edges = &mut scratch.fast_edges;
+        let stack = &mut scratch.fast_stack;
+        let black = &mut scratch.fast_black;
+        let starts = &mut scratch.fast_starts;
+        let garbage = &mut scratch.fast_garbage;
+        let release_order = &mut scratch.fast_release;
+        let rel_stack = &mut scratch.fast_rel_stack;
+        let slots = &mut scratch.slots;
+
+        objs.clear();
+        nodes.clear();
+        edges.clear();
+        stack.clear();
+        black.clear();
+        starts.clear();
+        garbage.clear();
+        release_order.clear();
+        rel_stack.clear();
+        slots.clear();
+
+        objs.reserve(live);
+        nodes.reserve(live);
+        slots.reserve(buffered.len() + 1);
+        slots.push(None); // index 0 sentinel for gc_compact
+
+        // Helper closure to restore buffered roots and clear gc_mark on fallback.
+        let mut root_count = 0usize;
+        for entry in buffered.drain(..) {
+            let Some(Root::Obj(weak)) = entry else {
+                slots.push(None);
+                continue;
+            };
+            let Some(rc) = weak.upgrade() else {
+                slots.push(None);
+                continue;
+            };
+            let existing = rc.gc_mark.get();
+            if existing == u32::MAX {
+                let k = root_count;
+                root_count += 1;
+                rc.gc_mark.set(k as u32);
+                // Strong count includes our newly upgraded hold.
+                let heap_rc = KernelRc::strong_count(&rc) as isize - 1;
+                nodes.push(FastGcNode {
+                    rc: heap_rc,
+                    color: Color::Black,
+                    edge_start: 0,
+                    edge_len: 0,
+                });
+                objs.push(Some(rc));
+                slots.push(Some(k));
+            } else {
+                slots.push(Some(existing as usize));
+            }
+        }
+        // Return the backing allocation of `buffered` to `ROOTS` immediately.
+        if buffered.capacity() != 0 {
+            ROOTS.with(|roots| {
+                let mut roots = roots.borrow_mut();
+                if roots.slots.is_empty() && roots.slots.capacity() < buffered.capacity() {
+                    roots.slots = buffered;
+                }
+            });
+        }
+        if root_count == 0 {
+            slots.clear();
+            return Some((0, 0, None));
+        }
+
+        // Phase 1: mark_grey over plain objects, bailing out cleanly if any
+        // non-plain object or Array/Ref edge is discovered. Also track whether
+        // any visited object has weak/lazy flags or a destructor so we avoid
+        // extra passes later.
+        let mut ok = true;
+        let mut any_dtor = false;
+        let mut any_weak_or_lazy = false;
+        'grey: for root in 0..root_count {
+            stack.push(root as u32);
+            while let Some(ku) = stack.pop() {
+                let k = ku as usize;
+                if nodes[k].color == Color::Grey {
+                    continue;
+                }
+                nodes[k].color = Color::Grey;
+                let edge_start = edges.len() as u32;
+                let mut newly_found: Vec<KernelRc<ZObject>> = Vec::new();
+                {
+                    let obj = objs[k].as_ref().unwrap();
+                    let flags = obj.flags.get();
+                    if flags & (oflags::FREE_CALLED | oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0
+                        || obj.dyn_props.borrow().is_some()
+                        || !matches!(*obj.extra.borrow(), Extra::None)
+                    {
+                        ok = false;
+                        break 'grey;
+                    }
+                    if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) != 0 {
+                        any_weak_or_lazy = true;
+                    }
+                    if needs_dtor(obj) {
+                        any_dtor = true;
+                    }
+                    #[cfg(all(unix, feature = "ext-ev"))]
+                    if crate::builtins::ev::gc_hidden_data_slot(obj).is_some() {
+                        ok = false;
+                        break 'grey;
+                    }
+                    let props = obj.props.borrow();
+                    for v in props.iter() {
+                        match v {
+                            Zval::Obj(child) => {
+                                let mut ck = child.gc_mark.get();
+                                if ck == u32::MAX {
+                                    ck = (objs.len() + newly_found.len()) as u32;
+                                    child.gc_mark.set(ck);
+                                    let heap_rc = KernelRc::strong_count(child.rc()) as isize;
+                                    nodes.push(FastGcNode {
+                                        rc: heap_rc,
+                                        color: Color::Black,
+                                        edge_start: 0,
+                                        edge_len: 0,
+                                    });
+                                    newly_found.push(child.rc().clone());
+                                }
+                                edges.push(ck);
+                            }
+                            Zval::Arr(_) | Zval::Ref(_) => {
+                                ok = false;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for child_rc in newly_found {
+                    objs.push(Some(child_rc));
+                }
+                if !ok {
+                    break 'grey;
+                }
+                let edge_end = edges.len();
+                nodes[k].edge_start = edge_start;
+                nodes[k].edge_len = (edge_end - edge_start as usize) as u32;
+                for &edge in &edges[edge_start as usize..edge_end] {
+                    let ck = edge as usize;
+                    nodes[ck].rc -= 1;
+                    if nodes[ck].color != Color::Grey {
+                        stack.push(ck as u32);
+                    }
+                }
+            }
+        }
+
+        if !ok {
+            // Restore original root entries into `ROOTS` and let the general
+            // collector handle this pass. No `gc_idx` was cleared yet!
+            for o in objs.iter().flatten() {
+                o.gc_mark.set(u32::MAX);
+            }
+            ROOTS.with(|roots| {
+                let mut roots = roots.borrow_mut();
+                roots.holes.clear();
+                roots.slots.clear();
+                for (i, slot) in slots.iter().skip(1).enumerate() {
+                    if let Some(k) = slot {
+                        let o = objs[*k].as_ref().unwrap();
+                        o.gc_idx.set((i + 1) as u32);
+                        roots.slots.push(Some(Root::Obj(WeakZObj::from_rc(o))));
+                    } else {
+                        roots.slots.push(None);
+                        roots.holes.push(i);
+                    }
+                }
+            });
+            // Drop temporary holds with GC_FLAG_COLLECTING set so no extra roots are buffered.
+            set_flag(GC_FLAG_COLLECTING, true);
+            objs.clear();
+            set_flag(GC_FLAG_COLLECTING, false);
+            nodes.clear();
+            edges.clear();
+            stack.clear();
+            slots.clear();
+            return None;
+        }
+
+        // Phase 2: scan + scan_black.
+        // Fast path: if every discovered node dropped to `rc <= 0` (100% pure
+        // garbage cycles, no external owners), every node is immediately White!
+        let all_zero_rc = nodes.iter().all(|n| n.rc <= 0);
+        if all_zero_rc {
+            for node in nodes.iter_mut() {
+                node.color = Color::White;
+            }
+        } else {
+            for root in 0..root_count {
+                stack.push(root as u32);
+                while let Some(ku) = stack.pop() {
+                    let k = ku as usize;
+                    if nodes[k].color != Color::Grey {
+                        continue;
+                    }
+                    if nodes[k].rc > 0 {
+                        // scan_black
+                        black.push(ku);
+                        nodes[k].color = Color::Black;
+                        while let Some(bu) = black.pop() {
+                            let b = bu as usize;
+                            let s = nodes[b].edge_start as usize;
+                            let e = s + nodes[b].edge_len as usize;
+                            for &cku in &edges[s..e] {
+                                let ck = cku as usize;
+                                nodes[ck].rc += 1;
+                                if nodes[ck].color != Color::Black {
+                                    nodes[ck].color = Color::Black;
+                                    black.push(cku);
+                                }
+                            }
+                        }
+                    } else {
+                        nodes[k].color = Color::White;
+                        let s = nodes[k].edge_start as usize;
+                        let e = s + nodes[k].edge_len as usize;
+                        stack.extend_from_slice(&edges[s..e]);
+                    }
+                }
+            }
+        }
+
+        // Check if any white object needs a destructor BEFORE mutating `slots`
+        // for compaction, so fallback preserves the exact root-buffer holes.
+        let has_dtor = any_dtor
+            && nodes.iter().enumerate().any(|(k, node)| {
+                node.color == Color::White && needs_dtor(objs[k].as_ref().unwrap())
+            });
+        if has_dtor {
+            for o in objs.iter().flatten() {
+                o.gc_mark.set(u32::MAX);
+            }
+            ROOTS.with(|roots| {
+                let mut roots = roots.borrow_mut();
+                roots.holes.clear();
+                roots.slots.clear();
+                for (i, slot) in slots.iter().skip(1).enumerate() {
+                    if let Some(k) = slot {
+                        let o = objs[*k].as_ref().unwrap();
+                        o.gc_idx.set((i + 1) as u32);
+                        roots.slots.push(Some(Root::Obj(WeakZObj::from_rc(o))));
+                    } else {
+                        roots.slots.push(None);
+                        roots.holes.push(i);
+                    }
+                }
+            });
+            set_flag(GC_FLAG_COLLECTING, true);
+            objs.clear();
+            set_flag(GC_FLAG_COLLECTING, false);
+            nodes.clear();
+            edges.clear();
+            stack.clear();
+            slots.clear();
+            return None;
+        }
+
+        // Phase 3: two-finger compaction of white roots.
+        let mut whites = 0usize;
+        for slot in &mut *slots {
+            if let Some(k) = *slot
+                && nodes[k].color == Color::White
+            {
+                whites += 1;
+            } else {
+                *slot = None;
+            }
+        }
+        let first_unused = slots.len();
+        if whites > 0 && whites + 1 != first_unused {
+            let end = whites as isize;
+            let mut free = 1isize;
+            let mut scan = first_unused as isize - 1;
+            while free < scan {
+                while (free as usize) < slots.len() && slots[free as usize].is_some() {
+                    free += 1;
+                }
+                while scan > 0 && slots[scan as usize].is_none() {
+                    scan -= 1;
+                }
+                if scan > free {
+                    slots[free as usize] = slots[scan as usize].take();
+                    free += 1;
+                    scan -= 1;
+                    if scan <= end {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for slot in slots.iter().flatten() {
+            starts.push(*slot as u32);
+        }
+        slots.clear();
+
+        // Phase 4: collect_white.
+        for &start in starts.iter() {
+            stack.push(start);
+            while let Some(ku) = stack.pop() {
+                let k = ku as usize;
+                if nodes[k].color != Color::White {
+                    continue;
+                }
+                nodes[k].color = Color::Dead;
+                nodes[k].rc = 0;
+                garbage.push(ku);
+                let s = nodes[k].edge_start as usize;
+                let e = s + nodes[k].edge_len as usize;
+                for &cku in edges[s..e].iter().rev() {
+                    stack.push(cku);
+                }
+            }
+        }
+
+        // Committed to fast collection! Clear `gc_idx` and `gc_mark` now.
+        for o in objs.iter().take(root_count).flatten() {
+            o.gc_idx.set(0);
+        }
+        for o in objs.iter().flatten() {
+            o.gc_mark.set(u32::MAX);
+        }
+
+        set_flag(GC_FLAG_COLLECTING, true);
+        STATS.with(|s| s.borrow_mut().runs += 1);
+        let count = garbage.len();
+
+        // Phase 5: object_release_order (encoded u64: bit 63 = Finish, bit 62 = Edge, low 32 = k).
+        const REL_FINISH: u64 = 1 << 63;
+        const REL_EDGE: u64 = 1 << 62;
+        if count > 1 {
+            release_order.reserve(count);
+            for &root in starts.iter().chain(garbage.iter()) {
+                rel_stack.push(root as u64);
+                while let Some(action) = rel_stack.pop() {
+                    if action & REL_FINISH != 0 {
+                        release_order.push(action as u32);
+                        continue;
+                    }
+                    let edge = action & REL_EDGE != 0;
+                    let ku = action as u32;
+                    let k = ku as usize;
+                    if nodes[k].color != Color::Dead {
+                        continue;
+                    }
+                    if edge {
+                        if nodes[k].rc == 0 {
+                            nodes[k].rc =
+                                KernelRc::strong_count(objs[k].as_ref().unwrap()) as isize - 1;
+                        }
+                        nodes[k].rc -= 1;
+                        if nodes[k].rc > 0 {
+                            continue;
+                        }
+                    }
+                    nodes[k].color = Color::Done;
+                    rel_stack.push(REL_FINISH | (ku as u64));
+                    let s = nodes[k].edge_start as usize;
+                    let e = s + nodes[k].edge_len as usize;
+                    for &cku in edges[s..e].iter().rev() {
+                        rel_stack.push(REL_EDGE | (cku as u64));
+                    }
+                }
+            }
+        } else if count == 1 {
+            release_order.push(garbage[0]);
+        }
+
+        // Phase 6: dismantle garbage properties and batch-release handles.
+        // Mark `FREE_CALLED | DESTRUCTOR_CALLED` on ALL garbage objects FIRST so
+        // dismantling `props` skips `ZObj::drop -> note_possible_root()` TLS calls!
+        let free_start = hrtime();
+        crate::object::set_no_dtors(true);
+        for &ku in garbage.iter() {
+            let o = objs[ku as usize].as_ref().unwrap();
+            o.flags
+                .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+        }
+        for &ku in garbage.iter() {
+            let o = objs[ku as usize].as_ref().unwrap();
+            let mut props = std::mem::take(&mut *o.props.borrow_mut());
+            props.retire_slots();
+            drop(props);
+        }
+
+        // Check whether all garbage objects can release their STORE handles
+        // in one batched borrow in exact `release_order`.
+        let can_batch = !any_weak_or_lazy
+            && !release_order.is_empty()
+            && release_order.iter().all(|&ku| {
+                let rc = objs[ku as usize].as_ref().unwrap();
+                KernelRc::strong_count(rc) == 1 && rc.gc_idx.get() == 0
+            });
+        if can_batch {
+            crate::object::batch_release_gc_handles(objs, release_order);
+        }
+
+        for &ku in release_order.iter() {
+            drop(objs[ku as usize].take());
+        }
+        objs.clear();
+        crate::object::set_no_dtors(false);
+        set_flag(GC_FLAG_COLLECTING, false);
+        let free_ns = hrtime().saturating_sub(free_start);
+        STATS.with(|s| {
+            let mut s = s.borrow_mut();
+            s.free_ns += free_ns;
+            s.collected += count as i64;
+        });
+        Some((count, root_count, None))
+    }
 }
 
 #[cfg(test)]
@@ -1809,7 +2328,10 @@ mod request_reset_tests {
         let baseline = crate::mem::usage_now();
         let graph = Graph::default();
         let reference = ZRef::new(Zval::Null);
-        graph.reference(&reference.0);
+        {
+            let _pause = crate::mem::pause();
+            graph.reference(&reference.0);
+        }
         let retained = crate::mem::usage_now();
         assert!(retained > baseline);
         drop(reference);
@@ -1895,6 +2417,7 @@ mod request_reset_tests {
         let mut vm = Vm::new();
         reset();
         THRESHOLD.with(|t| t.set(3));
+        ROOTS.with(|r| r.borrow_mut().threshold = 3);
         let register = || {
             let reference = ZRef::new(Zval::new_arr());
             possible_ref_root(&reference.0);

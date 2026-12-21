@@ -80,6 +80,9 @@ pub mod oflags {
     pub const HAS_WEAK: u32 = 1 << 15;
     /// Sticky bit: at least one declared property slot has `SLOT_UNSET` set.
     pub const HAS_UNSET_PROP: u32 = 1 << 16;
+    /// Set by GC batch teardown once the object's handle was already removed
+    /// from `STORE` and returned to `free` in exact release order.
+    pub const HANDLE_RELEASED: u32 = 1 << 17;
 }
 
 /// Slot flag: readonly property initialized at least once.
@@ -239,26 +242,165 @@ impl Default for WeakZObj {
     }
 }
 
+/// Cold, rarely populated per-object metadata moved out of `ZObject` so hot
+/// objects fit in a smaller slab bin and skip empty `Vec` drops.
+#[derive(Default)]
+pub struct ObjectCold {
+    /// active __get/__set/__isset/__unset guards: (prop name, kind bits)
+    pub guards: Vec<(ZStr, u8)>,
+    /// property-table order after a sort reordered it (`array_sort` moves
+    /// the HashTable entries, not the values); `None` = slot order then dynamics
+    pub prop_order: Option<Vec<Key>>,
+}
+
+/// Inline storage for up to 2 declared properties directly inside `ZObject`
+/// (zero second slab allocation/free and zero pointer chase for 0..=2 prop
+/// classes); larger classes spill to `OwnedVec<Zval>`.
+/// The discriminant byte itself encodes the inline count (`0`/`1`/`2`) or `3` (`Heap`).
+#[repr(C, u8)]
+pub enum ObjectProps {
+    Empty = 0,
+    One([Zval; 1]) = 1,
+    Two([Zval; 2]) = 2,
+    Heap(OwnedVec<Zval>) = 3,
+}
+
+impl Default for ObjectProps {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+impl ObjectProps {
+    #[inline(always)]
+    pub(crate) fn empty() -> Self {
+        Self::Empty
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_one(a: Zval) -> Self {
+        Self::One([a])
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_two(a: Zval, b: Zval) -> Self {
+        Self::Two([a, b])
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(slice: &[Zval]) -> Self {
+        match slice {
+            [] => Self::Empty,
+            [a] => Self::One([a.clone()]),
+            [a, b] => Self::Two([a.clone(), b.clone()]),
+            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().cloned())),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_exact_iter(mut iter: impl ExactSizeIterator<Item = Zval>) -> Self {
+        match iter.len() {
+            0 => Self::Empty,
+            1 => Self::One([iter.next().unwrap()]),
+            2 => {
+                let a = iter.next().unwrap();
+                let b = iter.next().unwrap();
+                Self::Two([a, b])
+            }
+            _ => Self::Heap(OwnedVec::from_exact_iter(iter)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_values(&self) -> Self {
+        Self::from_slice(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        match self {
+            Self::Empty | Self::One(_) | Self::Two(_) => 2,
+            Self::Heap(v) => v.capacity(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Heap(v) => v.reserve(additional),
+            other => {
+                let old = std::mem::take(other);
+                let mut vec = OwnedVec::with_capacity(old.len() + additional);
+                match old {
+                    Self::Empty => {}
+                    Self::One([a]) => vec.push(a),
+                    Self::Two([a, b]) => {
+                        vec.push(a);
+                        vec.push(b);
+                    }
+                    Self::Heap(_) => unreachable!(),
+                }
+                *other = Self::Heap(vec);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn retire_slots(&mut self) {
+        match self {
+            Self::Empty => {}
+            Self::One(_) | Self::Two(_) => *self = Self::Empty,
+            Self::Heap(v) => v.retire_slots(),
+        }
+    }
+}
+
+impl std::ops::Deref for ObjectProps {
+    type Target = [Zval];
+
+    #[inline(always)]
+    fn deref(&self) -> &[Zval] {
+        match self {
+            Self::Empty => &[],
+            Self::One(v) => v,
+            Self::Two(v) => v,
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ObjectProps {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Zval] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(v) => v,
+            Self::Two(v) => v,
+            Self::Heap(v) => v,
+        }
+    }
+}
+
 pub struct ZObject {
     pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
-    pub props: RefCell<OwnedVec<Zval>>,
+    pub props: RefCell<ObjectProps>,
     /// dynamic properties (and the order they were added)
     pub dyn_props: RefCell<Option<BoxArray>>,
     pub flags: Cell<u32>,
     pub extra: RefCell<Extra>,
-    /// active __get/__set/__isset/__unset guards: (prop name, kind bits)
-    pub guards: RefCell<Vec<(ZStr, u8)>>,
     /// per-slot flags (`SLOT_*`)
     pub slot_flags: RefCell<smallvec::SmallVec<[u8; 8]>>,
-    /// property-table order after a sort reordered it (`array_sort` moves
-    /// the HashTable entries, not the values); `None` = slot order then dynamics
-    pub prop_order: RefCell<Option<Vec<Key>>>,
+    /// rarely used magic-method recursion guards and sort order
+    pub cold: RefCell<Option<Box<ObjectCold>>>,
     /// the object's property table's `nInternalPointer` (reset/next/prev)
     pub pos: Cell<u32>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: Cell<u32>,
+    /// Transient dense GC node index during cycle collection (`u32::MAX` = unvisited).
+    pub(crate) gc_mark: Cell<u32>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -343,6 +485,17 @@ struct Store {
     // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `objects_store_call_destructors`
     // a freed handle is NOT put back on the free list.
     no_reuse: bool,
+    /// Mirror of `GC_FLAG_PENDING` so `ZObject::drop` checks it without a second TLS lookup.
+    gc_pending: bool,
+}
+
+#[inline]
+pub(crate) fn set_store_gc_pending(v: bool) {
+    let _ = STORE.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.gc_pending = v;
+        }
+    });
 }
 
 impl Store {
@@ -378,7 +531,7 @@ pub(crate) fn warm_store() {
 }
 
 thread_local! {
-    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new(), no_reuse: false }) };
+    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new(), no_reuse: false, gc_pending: false }) };
     static DTOR_QUEUE: RefCell<Vec<KernelRc<ZObject>>> = const { RefCell::new(Vec::new()) };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
@@ -418,7 +571,7 @@ impl Drop for ZObj {
         let s = KernelRc::strong_count(&self.0);
         if s == 1 {
             self.drop_last_cold();
-        } else if self.0.gc_idx.get() == 0 {
+        } else if self.0.gc_idx.get() == 0 && self.0.flags.get() & oflags::FREE_CALLED == 0 {
             self.note_possible_root();
         }
     }
@@ -505,9 +658,14 @@ pub(crate) fn release_property_source(r: &ZRef, info: &PropInfoRef) {
 
 impl Drop for ZObject {
     fn drop(&mut self) {
+        let flags = self.flags.get();
+        if flags & oflags::HANDLE_RELEASED != 0 {
+            self.props.get_mut().retire_slots();
+            return;
+        }
         let self_ptr = self as *const ZObject;
-        let has_weak = self.flags.get() & oflags::HAS_WEAK != 0;
-        let had_lazy = self.flags.get() & oflags::HAD_LAZY != 0;
+        let has_weak = flags & oflags::HAS_WEAK != 0;
+        let had_lazy = flags & oflags::HAD_LAZY != 0;
         let has_gc = self.gc_idx.get() != 0;
         let props = self.props.get_mut();
         let mut has_compound =
@@ -551,7 +709,7 @@ impl Drop for ZObject {
                         return;
                     }
                     *slot = None;
-                    if crate::vm::gc::is_pending() {
+                    if s.gc_pending {
                         let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
                     } else if !s.no_reuse {
                         s.free.push(h);
@@ -649,14 +807,38 @@ impl Drop for ZObject {
 
 impl ZObj {
     pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
-        Self::new_owned(ce, OwnedVec::from_exact_iter(props.into_iter()), extra)
+        Self::new_owned(ce, ObjectProps::from_exact_iter(props.into_iter()), extra)
     }
 
-    pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
+    pub(crate) fn new_owned(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
         for value in props.iter() {
             Self::mark_shared_source(value);
         }
         Self::allocate(ce, props, extra)
+    }
+
+    /// Allocate an unregistered probe object for JIT ABI layout detection without
+    /// touching the request-local object store, handle numbering, or GC roots.
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    pub(crate) fn new_unregistered_for_probe(ce: Rc<ClassEntry>, props: Vec<Zval>) -> ZObj {
+        let props = ObjectProps::from_exact_iter(props.into_iter());
+        let n = props.len();
+        let obj = KernelRc::new(ZObject {
+            handle: 0,
+            ce,
+            props: RefCell::new(props),
+            dyn_props: RefCell::new(None),
+            flags: Cell::new(
+                oflags::FREE_CALLED | oflags::HANDLE_RELEASED | oflags::DESTRUCTOR_CALLED,
+            ),
+            extra: RefCell::new(Extra::None),
+            slot_flags: RefCell::new(smallvec::smallvec![0; n]),
+            cold: RefCell::new(None),
+            pos: Cell::new(0),
+            gc_idx: Cell::new(0),
+            gc_mark: Cell::new(u32::MAX),
+        });
+        Self::from_rc(obj)
     }
 
     // A copied property table can carry references directly into a new
@@ -669,18 +851,38 @@ impl ZObj {
     }
 
     /// Copy initialized defaults for a class with no native create handler.
+    #[inline]
     pub(crate) fn from_defaults(ce: &Rc<ClassEntry>) -> ZObj {
-        let props = {
-            let defaults = ce.defaults.borrow();
-            OwnedVec::from_exact_iter(defaults.iter().map(|value| {
-                Self::mark_shared_source(value);
-                value.clone()
-            }))
-        };
-        Self::allocate(ce.clone(), props, Extra::None)
+        Self::from_defaults_owned(ce.clone())
     }
 
-    fn allocate(ce: Rc<ClassEntry>, props: OwnedVec<Zval>, extra: Extra) -> ZObj {
+    /// Like `from_defaults`, consuming an already-owned `Rc<ClassEntry>` without an extra clone.
+    #[inline]
+    pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
+        let props = {
+            let defaults = ce.defaults.borrow();
+            match defaults.as_slice() {
+                [] => ObjectProps::empty(),
+                [a] => {
+                    Self::mark_shared_source(a);
+                    ObjectProps::from_one(a.clone())
+                }
+                [a, b] => {
+                    Self::mark_shared_source(a);
+                    Self::mark_shared_source(b);
+                    ObjectProps::from_two(a.clone(), b.clone())
+                }
+                many => ObjectProps::Heap(OwnedVec::from_exact_iter(many.iter().map(|value| {
+                    Self::mark_shared_source(value);
+                    value.clone()
+                }))),
+            }
+        };
+        Self::allocate(ce, props, Extra::None)
+    }
+
+    #[inline]
+    fn allocate(ce: Rc<ClassEntry>, props: ObjectProps, extra: Extra) -> ZObj {
         let n = props.len();
         let obj = KernelRc::new_cyclic(|weak: &KernelWeak<ZObject>| {
             let handle = STORE.with(|s| {
@@ -698,7 +900,9 @@ impl ZObj {
                         (s.objects.len() - 1) as u32
                     }
                 };
-                if let Some(serial) = s.serials.get_mut(handle as usize) {
+                if !s.serials.is_empty()
+                    && let Some(serial) = s.serials.get_mut(handle as usize)
+                {
                     *serial = 0;
                 }
                 handle
@@ -710,11 +914,11 @@ impl ZObj {
                 dyn_props: RefCell::new(None),
                 flags: Cell::new(0),
                 extra: RefCell::new(extra),
-                guards: RefCell::new(Vec::new()),
                 slot_flags: RefCell::new(smallvec::smallvec![0; n]),
-                prop_order: RefCell::new(None),
+                cold: RefCell::new(None),
                 pos: Cell::new(0),
                 gc_idx: Cell::new(0),
+                gc_mark: Cell::new(u32::MAX),
             }
         });
         Self::from_rc(obj)
@@ -772,14 +976,20 @@ impl ZObj {
     /// `zobj->properties` exists: the property table was materialized (a sort
     /// or an ArrayObject write did it), which foreach treats as all-dynamic.
     pub fn props_materialized(&self) -> bool {
-        self.0.prop_order.borrow().is_some()
+        self.0
+            .cold
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.prop_order.is_some())
     }
 
     /// Reorder a property list into the table order a sort left behind
     /// (`prop_order`); keys the order does not mention stay at the end.
     pub fn order_props<T>(&self, list: &mut [(Key, T)]) {
-        let order = self.0.prop_order.borrow();
-        let Some(order) = order.as_ref() else { return };
+        let cold = self.0.cold.borrow();
+        let Some(order) = cold.as_ref().and_then(|c| c.prop_order.as_ref()) else {
+            return;
+        };
         list.sort_by_key(|(k, _)| order.iter().position(|o| o == k).unwrap_or(usize::MAX));
     }
     pub(crate) fn rc(&self) -> &KernelRc<ZObject> {
@@ -844,6 +1054,41 @@ impl std::ops::Deref for ZObj {
 // `safepoint::DTORS` is set whenever a destructor is queued; read on every VM
 // op. Thread-local because the object store is: a worker thread must never
 // drain another worker's queue (one `Vm` per thread).
+
+/// Batch-release `STORE` handles for plain GC-collected objects in exact
+/// release order under a single TLS borrow. Every object in `order` must
+/// already have its properties/extras dismantled, no weak/lazy/gc flags, and
+/// strong count == 1.
+pub(crate) fn batch_release_gc_handles(objs: &[Option<KernelRc<ZObject>>], order: &[u32]) {
+    if order.is_empty() {
+        return;
+    }
+    let _ = STORE.try_with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            if s.gc_pending {
+                return;
+            }
+            let reuse = !s.no_reuse;
+            if reuse {
+                s.free.reserve(order.len());
+            }
+            for &ku in order {
+                let obj: &ZObject = objs[ku as usize].as_ref().unwrap();
+                let h = obj.handle;
+                let self_ptr = obj as *const ZObject;
+                if let Some(slot) = s.objects.get_mut(h as usize)
+                    && slot.as_ref().is_some_and(|w| w.as_ptr() == self_ptr)
+                {
+                    *slot = None;
+                    if reuse {
+                        s.free.push(h);
+                    }
+                    obj.flags.set(obj.flags.get() | oflags::HANDLE_RELEASED);
+                }
+            }
+        }
+    });
+}
 
 /// Ask the VM to stop at the next safepoint (destructors / GC).
 #[inline]
@@ -1011,6 +1256,7 @@ mod tests {
             serials: Vec::new(),
             free: vec![2, 467, 1],
             no_reuse: false,
+            gc_pending: false,
         };
         assert_eq!(s.pop_free(), Some(1));
         assert_eq!(s.pop_free(), Some(2));

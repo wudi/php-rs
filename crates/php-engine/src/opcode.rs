@@ -1039,6 +1039,25 @@ impl ClassMemberCache {
         Some((entry.class, entry.index))
     }
 
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    pub(crate) fn entries_at(&self, slot: u32) -> Vec<(ClassId, usize)> {
+        let mut out = Vec::new();
+        let Some(slots) = self.slots.get() else {
+            return out;
+        };
+        let Some(site) = slots.get(slot as usize - 1) else {
+            return out;
+        };
+        for cell in [&site.e0, &site.e1, &site.e2, &site.e3] {
+            if let Some(entry) = cell.get()
+                && !out.iter().any(|&(c, _)| c == entry.class)
+            {
+                out.push((entry.class, entry.index));
+            }
+        }
+        out
+    }
+
     pub(crate) fn insert(&self, slot: u32, class: ClassId, index: usize) {
         self.insert_scoped(slot, class, None, index);
     }
@@ -1594,6 +1613,11 @@ pub(crate) enum LeafPlan {
         write_slot: u32,
         return_this: bool,
         verify_ret: bool,
+    },
+    /// `$this->p0 = $arg0; $this->p1 = $arg1; return null;` (two-arg constructor/setter).
+    InitTwoThisProps {
+        write_slot0: u32,
+        write_slot1: u32,
     },
     /// `return isset($this->prop[$arg0]);` (1-arg key existence check).
     IssetThisPropDim {
@@ -2679,6 +2703,78 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             _ => {}
         }
     }
+    // Two-arg property-initializing constructor/setter:
+    //   Recv(1) -> Cv(0); Recv(2) -> Cv(1);
+    //   AssignObj($this->p0) + OpData(Cv(0));
+    //   AssignObj($this->p1) + OpData(Cv(1));
+    //   Return(Unused | Const(Null))
+    if let (
+        Some(Op {
+            code: Opcode::Recv | Opcode::RecvInit,
+            op1: Operand::Const(l1),
+            result: Operand::Cv(0),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::Recv | Opcode::RecvInit,
+            op1: Operand::Const(l2),
+            result: Operand::Cv(1),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::AssignObj,
+            op1: Operand::Unused,
+            jmp: ws0,
+            ext: 0,
+            result: Operand::Unused,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::OpData,
+            op1: Operand::Cv(0),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::AssignObj,
+            op1: Operand::Unused,
+            jmp: ws1,
+            ext: 0,
+            result: Operand::Unused,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::OpData,
+            op1: Operand::Cv(1),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::Return,
+            op1: ret_op,
+            ..
+        }),
+    ) = (
+        ops.first(),
+        ops.get(1),
+        ops.get(2),
+        ops.get(3),
+        ops.get(4),
+        ops.get(5),
+        ops.get(6),
+    ) && *ws0 != 0
+        && *ws1 != 0
+        && matches!(payload.literals.get(*l1 as usize), Some(Zval::Long(1)))
+        && matches!(payload.literals.get(*l2 as usize), Some(Zval::Long(2)))
+        && (ret_op.is_unused()
+            || matches!(
+                ret_op,
+                Operand::Const(ci) if matches!(payload.literals.get(*ci as usize), Some(Zval::Null))
+            ))
+    {
+        return LeafPlan::InitTwoThisProps {
+            write_slot0: *ws0,
+            write_slot1: *ws1,
+        };
+    }
     LeafPlan::None
 }
 
@@ -2695,6 +2791,7 @@ struct SharedOpArray {
     payload: OpArray,
     constant_return: Option<std::num::NonZeroU32>,
     leaf_plan: LeafPlan,
+    jit: crate::jit::OpArrayJit,
     _allocation: FixedHeader<OP_ARRAY_REQUEST>,
 }
 
@@ -2798,12 +2895,14 @@ impl OpArrayRef {
         } else {
             detect_leaf_plan(&payload)
         };
+        let jit = crate::jit::OpArrayJit::for_ops(&payload.ops);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedOpArray {
             payload,
             constant_return,
             leaf_plan,
+            jit,
             _allocation: allocation,
         }))
     }
@@ -2817,6 +2916,18 @@ impl OpArrayRef {
     #[inline(always)]
     pub(crate) fn leaf_plan(&self) -> LeafPlan {
         self.0.leaf_plan
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_runtime_caches(&self) {
+        self.0.jit.clear();
+        self.0.payload.clear_runtime_caches();
+    }
+
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[inline(always)]
+    pub(crate) fn jit(&self) -> &crate::jit::OpArrayJit {
+        &self.0.jit
     }
 
     pub fn as_ptr(&self) -> *const OpArray {

@@ -1638,6 +1638,22 @@ impl Vm<'_> {
             return false;
         }
 
+        #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+        if nonempty_ip == 0
+            && let Some(ret) =
+                callee_oa
+                    .jit()
+                    .try_call_sends(self, fi, func, callee_oa, Some(recv_ref), sends)
+        {
+            match op.op1 {
+                Operand::Cv(_) if recv_ref.gc_idx.get() == 0 => recv_ref.note_possible_root(),
+                Operand::Tmp(i) => self.frames[fi].slots[i as usize] = Zval::Undef,
+                _ => {}
+            }
+            self.finish_direct_result(fi, end, call, ret);
+            return true;
+        }
+
         // Everything validated: execute zero-Call direct user frame push.
         let func = func.clone();
         let callee_oa = callee_oa.clone();
@@ -2177,6 +2193,16 @@ impl Vm<'_> {
                 }
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
                     return false;
+                }
+                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                if !extra_scalar
+                    && let Some(ret) = callee_oa
+                        .jit()
+                        .try_call_sends(self, fi, &func, callee_oa, None, sends)
+                {
+                    let end = ip + site.len() - 1;
+                    self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                    return true;
                 }
                 let callee_oa = callee_oa.clone();
                 let scope = func.scope.map(crate::class::class_by_id);

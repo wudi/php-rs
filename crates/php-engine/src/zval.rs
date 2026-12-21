@@ -179,6 +179,16 @@ impl ZStr {
     }
 
     #[inline]
+    pub(crate) fn try_overwrite_concat_bytes(
+        &mut self,
+        left: &[u8],
+        right: &[u8],
+        valid_utf8: bool,
+    ) -> bool {
+        self.0.try_overwrite_concat(left, right, valid_utf8)
+    }
+
+    #[inline]
     pub(crate) fn concat_exact(left: &Self, right: &Self) -> Self {
         if left.is_empty() {
             return right.clone();

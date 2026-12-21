@@ -323,6 +323,46 @@ impl StringHandle {
         out
     }
 
+    /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
+    /// when it already has enough capacity (zero slab alloc/free!).
+    #[inline]
+    pub(crate) fn try_overwrite_concat(
+        &mut self,
+        left: &[u8],
+        right: &[u8],
+        valid_utf8: bool,
+    ) -> bool {
+        if !matches!(
+            self.flags,
+            StringViewFlags::Plain | StringViewFlags::ValidUtf8
+        ) {
+            return false;
+        }
+        let Some(total) = left.len().checked_add(right.len()) else {
+            return false;
+        };
+        let header = self.header();
+        if header.bin == BUFFER_BIN || header.rc.get() != 1 || (header.cap as usize) < total {
+            return false;
+        }
+        // SAFETY: `self` is uniquely owned (`rc == 1`), slab-backed with `cap >= total`,
+        // and neither `left` nor `right` borrows `self` (enforced by caller).
+        unsafe {
+            let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            ptr::copy_nonoverlapping(left.as_ptr(), data, left.len());
+            ptr::copy_nonoverlapping(right.as_ptr(), data.add(left.len()), right.len());
+            (*self.ptr.as_ptr()).len = total as u32;
+        }
+        header.hash.set(0);
+        header.checked_utf8.set(valid_utf8);
+        self.flags = if valid_utf8 {
+            StringViewFlags::ValidUtf8
+        } else {
+            StringViewFlags::Plain
+        };
+        true
+    }
+
     #[inline]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self::alloc_with_bytes(&[], capacity, StringViewFlags::Plain)

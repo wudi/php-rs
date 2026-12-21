@@ -507,6 +507,52 @@ impl ZArray {
         true
     }
 
+    /// Expose the raw packed `ArraySlot<Zval>` slice pointer for a JIT loop
+    /// pre-header. Returns `None` if storage is shared, hash-reset, borrowed,
+    /// or not packed.
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn jit_packed_slice_ptr(
+        &self,
+    ) -> Option<(*mut crate::array_storage::ArraySlot<Zval>, usize)> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let mut body = self.body.inline.try_borrow_mut().ok()?;
+        if body.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        let ArrayData::Packed(slots) = &mut body.data else {
+            return None;
+        };
+        let len = slots.len();
+        if len == 0 {
+            return None;
+        }
+        Some((slots.as_mut_ptr(), len))
+    }
+
+    /// Expose the raw `ArraySlot<Zval>` pointer for an existing string-keyed
+    /// bucket in inline storage (for loop-invariant dynamic property overwrites).
+    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+    #[inline]
+    pub(crate) fn jit_string_bucket_ptr(
+        &mut self,
+        name: &ZStr,
+    ) -> Option<*mut crate::array_storage::ArraySlot<Zval>> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let mut body = self.body.inline.try_borrow_mut().ok()?;
+        if body.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        let pos = body.find_zstr_pos(name)?;
+        let slot = body.val_slot_mut(pos);
+        slot.unshared_mut()?;
+        Some(slot as *mut _)
+    }
+
     /// Integer keys can remain live after a string key converts the table
     /// to hash storage. Do not insert missing keys or replace references.
     #[inline]
@@ -558,6 +604,40 @@ impl ZArray {
             return false;
         };
         Self::overwrite_scalar(body.val_slot_mut(position), value)
+    }
+
+    /// Single-probe update or insertion for `$arr[$key] = ($arr[$key] ?? default) + delta`
+    /// where `key` is a non-numeric string key and the array is uniquely owned.
+    #[inline]
+    pub(crate) fn update_or_insert_str_int(
+        &mut self,
+        key: &ZStr,
+        default: i64,
+        delta: i64,
+    ) -> bool {
+        let mut body = self.body.borrow_for_scalar_overwrite();
+        if let Some(position) = body.find_zstr_pos(key) {
+            let slot = body.val_slot_mut(position);
+            return match &**slot {
+                Zval::Long(cur) => match cur.checked_add(delta) {
+                    Some(next) => Self::overwrite_scalar(slot, Zval::Long(next)),
+                    None => false,
+                },
+                Zval::Null => match default.checked_add(delta) {
+                    Some(next) => Self::overwrite_scalar(slot, Zval::Long(next)),
+                    None => false,
+                },
+                _ => false,
+            };
+        }
+        drop(body);
+        let Some(next) = default.checked_add(delta) else {
+            return false;
+        };
+        let _infallible = crate::mem::infallible();
+        let mut body = self.body.borrow_mut();
+        body.insert_missing(Key::Str(key.clone()), Zval::Long(next));
+        true
     }
 
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {

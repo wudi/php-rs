@@ -181,7 +181,7 @@ pub(crate) fn accepts_plain_value_cached(
 }
 
 #[inline]
-pub(super) fn accepts_plain_object(
+pub(crate) fn accepts_plain_object(
     ty: &crate::types::TypeDecl,
     ce: &ClassEntry,
     cache: Option<&std::cell::Cell<u32>>,
@@ -1048,6 +1048,117 @@ impl Vm<'_> {
             unreachable!()
         };
         let oa = oa.clone();
+        // Zero-frame execution for simple property-initializing constructors
+        // (e.g., `new Node($l, $r)`, `new Add($l, $r)`, `new Lit($v)`).
+        if call.is_ctor
+            && call.closure.is_none()
+            && !call.func.is_variadic()
+            && call.func.hook.is_none()
+            && let Some(ref obj) = call.this
+            && obj.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0
+        {
+            let ce = obj.ce();
+            let scope_id = call.func.scope;
+            let n = call.args.len();
+            let applied = match oa.leaf_plan() {
+                crate::opcode::LeafPlan::SetThisProp {
+                    write_slot,
+                    return_this: false,
+                    ..
+                } if n == 1 && call.func.params.len() == 1 && !call.func.params[0].by_ref => {
+                    let arg0 = &call.args[0];
+                    if !matches!(arg0, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+                        && call.func.params[0].ty.as_ref().is_none_or(|ty| {
+                            accepts_plain_value_cached(ty, arg0, oa.param_ce_cache.first())
+                        })
+                        && let Some((slot0, acc0)) =
+                            oa.property_cache.get_write(write_slot, ce.id, scope_id)
+                        && obj.slot_flags.borrow().get(slot0).copied() == Some(0)
+                        && acc0.accepts(arg0)
+                    {
+                        let mut props = obj.props.borrow_mut();
+                        if super::execute::can_release_slot(&props[slot0]) {
+                            props[slot0] = std::mem::take(&mut call.args[0]);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                crate::opcode::LeafPlan::InitTwoThisProps {
+                    write_slot0,
+                    write_slot1,
+                } if n == 2
+                    && call.func.params.len() == 2
+                    && !call.func.params[0].by_ref
+                    && !call.func.params[1].by_ref =>
+                {
+                    let arg0 = &call.args[0];
+                    let arg1 = &call.args[1];
+                    if !matches!(arg0, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+                        && !matches!(arg1, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+                        && call.func.params[0].ty.as_ref().is_none_or(|ty| {
+                            accepts_plain_value_cached(ty, arg0, oa.param_ce_cache.first())
+                        })
+                        && call.func.params[1].ty.as_ref().is_none_or(|ty| {
+                            accepts_plain_value_cached(ty, arg1, oa.param_ce_cache.get(1))
+                        })
+                        && let Some((slot0, acc0)) =
+                            oa.property_cache.get_write(write_slot0, ce.id, scope_id)
+                        && let Some((slot1, acc1)) =
+                            oa.property_cache.get_write(write_slot1, ce.id, scope_id)
+                        && slot0 != slot1
+                        && {
+                            let sf = obj.slot_flags.borrow();
+                            sf.get(slot0).copied() == Some(0) && sf.get(slot1).copied() == Some(0)
+                        }
+                        && acc0.accepts(arg0)
+                        && acc1.accepts(arg1)
+                    {
+                        let mut props = obj.props.borrow_mut();
+                        if super::execute::can_release_slot(&props[slot0])
+                            && super::execute::can_release_slot(&props[slot1])
+                        {
+                            props[slot0] = std::mem::take(&mut call.args[0]);
+                            props[slot1] = std::mem::take(&mut call.args[1]);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if applied {
+                // Dropping `call` drops `call.this` (which registers the object as a
+                // GC possible root just like a real constructor frame teardown!).
+                if !op.result.is_unused() {
+                    self.set(fi, op.result, Zval::Null);
+                }
+                return true;
+            }
+        }
+        #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+        if !call.is_ctor
+            && call.closure.is_none()
+            && let Some(ret) =
+                oa.jit()
+                    .try_call_func(self, &call.func, &oa, call.this.as_ref(), &mut call.args)
+        {
+            if call.implicit_this
+                && let Some(receiver) = call.this.take()
+            {
+                receiver.drop_borrow();
+            }
+            if !op.result.is_unused() {
+                self.set(fi, op.result, ret);
+            }
+            return true;
+        }
         let num_slots = oa.num_slots as usize;
         let nparams = call.func.num_params();
         let n = call.args.len();

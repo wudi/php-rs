@@ -1078,26 +1078,105 @@ fn overwrite_dimension(
         Operand::Const(i) => &literals[i as usize],
         _ => return false,
     };
-    let key = match key {
-        Zval::Long(i) => crate::array::Key::Int(*i),
-        Zval::Str(name) => crate::array::Key::from_zstr(name),
-        _ => return false,
-    };
-    let replace = |slot: &mut Zval| {
-        let Zval::Arr(owner) = slot else {
-            return false;
-        };
-        let Some(array) = ArrayHandle::get_mut(owner) else {
-            return false;
-        };
-        match key {
-            crate::array::Key::Int(i) => array.overwrite_int_scalar(i, value),
-            crate::array::Key::Str(name) => array.overwrite_string_scalar(&name, value),
+    let updated = match key {
+        Zval::Long(i) => {
+            let i = *i;
+            let replace = |slot: &mut Zval| {
+                let Zval::Arr(owner) = slot else {
+                    return false;
+                };
+                let Some(array) = ArrayHandle::get_mut(owner) else {
+                    return false;
+                };
+                array.overwrite_int_scalar(i, value)
+            };
+            match &mut slots[target as usize] {
+                Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
+                slot => replace(slot),
+            }
         }
-    };
-    let updated = match &mut slots[target as usize] {
-        Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
-        slot => replace(slot),
+        Zval::Str(name) => {
+            let int_key = crate::array::numeric_key(name.as_bytes());
+            if let Some(i) = int_key {
+                let replace = |slot: &mut Zval| {
+                    let Zval::Arr(owner) = slot else {
+                        return false;
+                    };
+                    let Some(array) = ArrayHandle::get_mut(owner) else {
+                        return false;
+                    };
+                    array.overwrite_int_scalar(i, value)
+                };
+                match &mut slots[target as usize] {
+                    Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
+                    slot => replace(slot),
+                }
+            } else {
+                // Avoid cloning `ZStr` on string-keyed overwrite!
+                let key_idx = match offset {
+                    Operand::Cv(i) | Operand::Tmp(i) if i != target => Some(i as usize),
+                    _ => None,
+                };
+                if let Some(ki) = key_idx {
+                    let (target_slot, key_slot) = if (target as usize) < ki {
+                        let (lo, hi) = slots.split_at_mut(ki);
+                        (&mut lo[target as usize], &hi[0])
+                    } else {
+                        let (lo, hi) = slots.split_at_mut(target as usize);
+                        (&mut hi[0], &lo[ki])
+                    };
+                    let Zval::Str(name_ref) = key_slot else {
+                        unreachable!()
+                    };
+                    let replace = |slot: &mut Zval| {
+                        let Zval::Arr(owner) = slot else {
+                            return false;
+                        };
+                        let Some(array) = ArrayHandle::get_mut(owner) else {
+                            return false;
+                        };
+                        array.overwrite_string_scalar(name_ref, value)
+                    };
+                    match target_slot {
+                        Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
+                        slot => replace(slot),
+                    }
+                } else if let Operand::Const(ci) = offset {
+                    let Zval::Str(name_ref) = &literals[ci as usize] else {
+                        unreachable!()
+                    };
+                    let replace = |slot: &mut Zval| {
+                        let Zval::Arr(owner) = slot else {
+                            return false;
+                        };
+                        let Some(array) = ArrayHandle::get_mut(owner) else {
+                            return false;
+                        };
+                        array.overwrite_string_scalar(name_ref, value)
+                    };
+                    match &mut slots[target as usize] {
+                        Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
+                        slot => replace(slot),
+                    }
+                } else {
+                    let cloned = name.clone();
+                    let replace = |slot: &mut Zval| {
+                        let Zval::Arr(owner) = slot else {
+                            return false;
+                        };
+                        let Some(array) = ArrayHandle::get_mut(owner) else {
+                            return false;
+                        };
+                        array.overwrite_string_scalar(&cloned, value)
+                    };
+                    match &mut slots[target as usize] {
+                        Zval::Ref(reference) => replace(&mut reference.borrow_mut()),
+                        slot => replace(slot),
+                    }
+                }
+            }
+        }
+        _ => return false,
     };
     if updated {
         for operand in [offset, data] {
@@ -2210,7 +2289,33 @@ impl Vm<'_> {
             let depth = fi + 1;
             let mut ip = self.frames[fi].ip as usize;
             loop {
+                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                if !PARKED
+                    && oa.jit().has_loops()
+                    && self.exception.is_none()
+                    && !self.exiting
+                    && !self.bailout
+                    && !self.abandoning
+                    && self.delayed_oom.is_none()
+                    && self.safepoint.get() == 0
+                    && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+                    && self.frames[fi].flags & (fflags::SHARED_SYMBOLS | fflags::ATTACHED) == 0
+                    && let Some(next_ip) =
+                        oa.jit().try_osr(self, fi, &oa, ip, &mut timeout_countdown)
+                {
+                    ip = next_ip;
+                    if timeout_countdown == 0 {
+                        timeout_countdown = crate::timer::POLL_INTERVAL;
+                        self.frames[fi].ip = ip as u32;
+                        if !self.timer_tick_at(true) {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 let mut verified_source = None;
+                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                let mut osr_jump = false;
                 // Keep the frame and its slots borrowed across pure opcodes.
                 // Read signature and scope metadata only where it is used.
                 {
@@ -2252,6 +2357,12 @@ impl Vm<'_> {
                                         break;
                                     }
                                     timeout_countdown -= 1;
+                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                        ip = target;
+                                        osr_jump = true;
+                                        break;
+                                    }
                                 }
                                 ip = target;
                             } else {
@@ -2340,6 +2451,11 @@ impl Vm<'_> {
                                 }
                                 timeout_countdown -= 1;
                                 ip = target;
+                                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                    osr_jump = true;
+                                    break;
+                                }
                                 continue;
                             }
                             Opcode::FetchObjR
@@ -2372,6 +2488,11 @@ impl Vm<'_> {
                                     }
                                     timeout_countdown -= 1;
                                     ip = target;
+                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                        osr_jump = true;
+                                        break;
+                                    }
                                 } else {
                                     ip += 5;
                                 }
@@ -2389,6 +2510,11 @@ impl Vm<'_> {
                                     }
                                     timeout_countdown -= 1;
                                     ip = target;
+                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                        osr_jump = true;
+                                        break;
+                                    }
                                 } else {
                                     ip += 5;
                                 }
@@ -2514,7 +2640,16 @@ impl Vm<'_> {
                                             break;
                                         }
                                         timeout_countdown -= 1;
-                                        ip = op.jmp as usize;
+                                        let target = op.jmp as usize;
+                                        ip = target;
+                                        #[cfg(all(
+                                            not(target_os = "wasi"),
+                                            target_arch = "aarch64"
+                                        ))]
+                                        if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                            osr_jump = true;
+                                            break;
+                                        }
                                     } else {
                                         ip += 2;
                                     }
@@ -3334,6 +3469,75 @@ impl Vm<'_> {
                                 ip += 1;
                                 continue;
                             }
+                            Opcode::UnsetCv
+                                if frame.flags & fflags::SHARED_SYMBOLS == 0
+                                    && let Operand::Cv(i) = op.op1
+                                    && matches!(
+                                        &slots[i as usize],
+                                        Zval::Obj(o)
+                                            if o.ce.magic.dtor.is_none()
+                                                && o.flags() & crate::object::oflags::NATIVE_DTOR == 0
+                                    )
+                                    && can_batch_event_check!() =>
+                            {
+                                // Plain object unset (may register a GC possible root or free inline).
+                                write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                timeout_countdown -= 1;
+                                ip += 1;
+                                if state.safepoint.get() != 0 {
+                                    frame.ip = ip as u32;
+                                    self.service_opcode_events(depth, &oa, ip - 1, &mut None);
+                                    return;
+                                }
+                                continue;
+                            }
+                            Opcode::New
+                                if matches!(op.op1, Operand::Const(_))
+                                    && let Operand::Tmp(dst) = op.result
+                                    && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && let Some(ce) = oa.cached_class(ip)
+                                    && ce.plain_instantiation
+                                    && ce.defaults_ready.get()
+                                    && ce.statics_ready.get()
+                                    && ce.magic.ctor.is_none()
+                                    && ops
+                                        .get(ip + 1)
+                                        .is_some_and(|n| n.code == Opcode::DoFcall)
+                                    && can_batch_event_check!() =>
+                            {
+                                let _infallible = crate::mem::infallible();
+                                let obj = crate::object::ZObj::from_defaults_owned(ce);
+                                timeout_countdown -= 1;
+                                if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+                                    write_slot_fast(&mut slots[dst as usize], Zval::Obj(obj));
+                                    frame.ip = op.jmp;
+                                    self.service_opcode_events(depth, &oa, ip, &mut None);
+                                    return;
+                                }
+                                let next_ip = op.jmp as usize;
+                                // Fuse `New + DoFcall(skip) + Assign($cv = tmp)` directly into `$cv`!
+                                if let Some(assign) = ops.get(next_ip)
+                                    && assign.code == Opcode::Assign
+                                    && assign.op2 == Operand::Tmp(dst)
+                                    && assign.result.is_unused()
+                                    && let Operand::Cv(cv) = assign.op1
+                                    && matches!(
+                                        &slots[cv as usize],
+                                        Zval::Undef
+                                            | Zval::Null
+                                            | Zval::Bool(_)
+                                            | Zval::Long(_)
+                                            | Zval::Double(_)
+                                    )
+                                {
+                                    write_slot_fast(&mut slots[cv as usize], Zval::Obj(obj));
+                                    ip = next_ip + 1;
+                                } else {
+                                    write_slot_fast(&mut slots[dst as usize], Zval::Obj(obj));
+                                    ip = next_ip;
+                                }
+                                continue;
+                            }
                             Opcode::Free => {
                                 if let Operand::Tmp(t) = op.op1
                                     && can_release_slot(&slots[t as usize])
@@ -3504,6 +3708,12 @@ impl Vm<'_> {
                                         break;
                                     }
                                     timeout_countdown -= 1;
+                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                        ip = target;
+                                        osr_jump = true;
+                                        break;
+                                    }
                                 }
                                 ip = target;
                                 continue;
@@ -3526,6 +3736,14 @@ impl Vm<'_> {
                                     && matches!(slots[i as usize], Zval::Str(_))
                                 {
                                     slots[i as usize] = Zval::Undef;
+                                }
+                                if target <= ip {
+                                    #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                        ip = target;
+                                        osr_jump = true;
+                                        break;
+                                    }
                                 }
                                 ip = target;
                                 continue;
@@ -3728,6 +3946,83 @@ impl Vm<'_> {
                                     continue;
                                 }
                             }
+                            Opcode::FetchDimIs
+                                if op.ext == 0
+                                    && let (
+                                        Operand::Cv(arr_cv),
+                                        Operand::Cv(key_cv),
+                                        Operand::Tmp(t0),
+                                    ) = (op.op1, op.op2, op.result)
+                                    && arr_cv != key_cv
+                                    && ip + 5 < ops.len()
+                                    && ops[ip + 1].code == Opcode::Coalesce
+                                    && ops[ip + 1].op1 == Operand::Tmp(t0)
+                                    && ops[ip + 1].jmp as usize == ip + 3
+                                    && let Operand::Tmp(t1) = ops[ip + 1].result
+                                    && ops[ip + 2].code == Opcode::QmAssign
+                                    && ops[ip + 2].result == Operand::Tmp(t1)
+                                    && let Operand::Const(def_ci) = ops[ip + 2].op1
+                                    && let Zval::Long(default_val) = literals[def_ci as usize]
+                                    && ops[ip + 3].code == Opcode::Add
+                                    && let Operand::Tmp(t2) = ops[ip + 3].result
+                                    && ops[ip + 4].code == Opcode::AssignDim
+                                    && ops[ip + 4].op1 == Operand::Cv(arr_cv)
+                                    && ops[ip + 4].op2 == Operand::Cv(key_cv)
+                                    && ops[ip + 4].result.is_unused()
+                                    && ops[ip + 5].code == Opcode::OpData
+                                    && ops[ip + 5].op1 == Operand::Tmp(t2)
+                                    && can_batch_event_check!()
+                                    && let Some(delta_val) =
+                                        match (ops[ip + 3].op1, ops[ip + 3].op2) {
+                                            (Operand::Tmp(a), Operand::Const(ci)) if a == t1 => {
+                                                match literals[ci as usize] {
+                                                    Zval::Long(d) => Some(d),
+                                                    _ => None,
+                                                }
+                                            }
+                                            (Operand::Const(ci), Operand::Tmp(a)) if a == t1 => {
+                                                match literals[ci as usize] {
+                                                    Zval::Long(d) => Some(d),
+                                                    _ => None,
+                                                }
+                                            }
+                                            _ => None,
+                                        }
+                                    && matches!(
+                                        &slots[key_cv as usize],
+                                        Zval::Str(k)
+                                            if crate::array::numeric_key(k.as_bytes()).is_none()
+                                    )
+                                    && matches!(&slots[arr_cv as usize], Zval::Arr(a) if ArrayHandle::strong_count(a) == 1) =>
+                            {
+                                let (arr_slot, key_slot) = if (arr_cv as usize) < (key_cv as usize)
+                                {
+                                    let (lo, hi) = slots.split_at_mut(key_cv as usize);
+                                    (&mut lo[arr_cv as usize], &hi[0])
+                                } else {
+                                    let (lo, hi) = slots.split_at_mut(arr_cv as usize);
+                                    (&mut hi[0], &lo[key_cv as usize])
+                                };
+                                let Zval::Str(key_str) = key_slot else {
+                                    unreachable!()
+                                };
+                                let Zval::Arr(owner) = arr_slot else {
+                                    unreachable!()
+                                };
+                                let updated = ArrayHandle::get_mut(owner).is_some_and(|arr| {
+                                    arr.update_or_insert_str_int(key_str, default_val, delta_val)
+                                });
+                                if updated {
+                                    timeout_countdown = timeout_countdown.saturating_sub(5);
+                                    if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+                                        frame.ip = (ip + 6) as u32;
+                                        self.service_opcode_events(depth, &oa, ip + 4, &mut None);
+                                        return;
+                                    }
+                                    ip += 6;
+                                    continue;
+                                }
+                            }
                             Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::IssetIsEmptyDimObj
                                 if op.ext == 0
                                     || op.ext == 1
@@ -3861,6 +4156,48 @@ impl Vm<'_> {
                                 continue;
                             }
                             Opcode::Concat => {
+                                // Fast zero-allocation in-place overwrite when `Const(Str) . Long`
+                                // immediately assigns into a uniquely owned `ZStr` local (e.g.
+                                // `$s = "x" . $i` or `$k = "key_" . ($i & 4095)`).
+                                if let (Operand::Const(ci), Operand::Tmp(tmp_dst)) =
+                                    (op.op1, op.result)
+                                    && let Zval::Str(prefix) = &literals[ci as usize]
+                                    && let Some(next_op) = ops.get(ip + 1)
+                                    && next_op.code == Opcode::Assign
+                                    && next_op.op2 == Operand::Tmp(tmp_dst)
+                                    && next_op.result.is_unused()
+                                    && let Operand::Cv(dst_cv) = next_op.op1
+                                    && op.op2 != Operand::Cv(dst_cv)
+                                    && slot_is_safe_overwrite(&slots[tmp_dst as usize])
+                                    && let Some(rhs_int) = match op.op2 {
+                                        Operand::Cv(i) | Operand::Tmp(i) => {
+                                            match slots[i as usize] {
+                                                Zval::Long(n) => Some(n),
+                                                _ => None,
+                                            }
+                                        }
+                                        Operand::Const(i) => match literals[i as usize] {
+                                            Zval::Long(n) => Some(n),
+                                            _ => None,
+                                        },
+                                        _ => None,
+                                    }
+                                    && let Zval::Str(dst_str) = &mut slots[dst_cv as usize]
+                                {
+                                    let mut ibuf = itoa::Buffer::new();
+                                    let digits = ibuf.format(rhs_int).as_bytes();
+                                    if dst_str.try_overwrite_concat_bytes(
+                                        prefix.as_bytes(),
+                                        digits,
+                                        prefix.is_valid_utf8(),
+                                    ) {
+                                        if let Operand::Tmp(i) = op.op2 {
+                                            write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                        }
+                                        ip += 2;
+                                        continue;
+                                    }
+                                }
                                 let read = |operand| match operand {
                                     Operand::Const(i) => Some(&literals[i as usize]),
                                     Operand::Cv(i) | Operand::Tmp(i) => Some(&slots[i as usize]),
@@ -3970,6 +4307,10 @@ impl Vm<'_> {
                         }
                         break;
                     }
+                }
+                #[cfg(all(not(target_os = "wasi"), target_arch = "aarch64"))]
+                if osr_jump {
+                    continue;
                 }
                 if PARKED {
                     // The ordinary resume will lift the parents and continue

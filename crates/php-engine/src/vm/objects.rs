@@ -674,24 +674,31 @@ impl Vm<'_> {
     }
 
     fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
-        o.guards
-            .borrow()
-            .iter()
-            .any(|(n, k)| n.as_bytes() == name && k & kind != 0)
+        o.cold.borrow().as_ref().is_some_and(|c| {
+            c.guards
+                .iter()
+                .any(|(n, k)| n.as_bytes() == name && k & kind != 0)
+        })
     }
 
     fn guard_set(o: &ZObj, name: &ZStr, kind: u8, on: bool) {
-        let mut g = o.guards.borrow_mut();
+        let mut cold = o.cold.borrow_mut();
         if on {
+            let g = &mut cold
+                .get_or_insert_with(|| Box::new(crate::object::ObjectCold::default()))
+                .guards;
             if let Some(e) = g.iter_mut().find(|(n, _)| n == name) {
                 e.1 |= kind;
             } else {
                 g.push((name.clone(), kind));
             }
-        } else if let Some(i) = g.iter().position(|(n, _)| n == name) {
-            g[i].1 &= !kind;
-            if g[i].1 == 0 {
-                g.remove(i);
+        } else if let Some(c) = cold.as_mut() {
+            let g = &mut c.guards;
+            if let Some(i) = g.iter().position(|(n, _)| n == name) {
+                g[i].1 &= !kind;
+                if g[i].1 == 0 {
+                    g.remove(i);
+                }
             }
         }
     }
@@ -3486,11 +3493,7 @@ impl Vm<'_> {
         }
         let props = {
             let defaults = ce.defaults.borrow();
-            if defaults.is_empty() {
-                crate::owned_vec::OwnedVec::new()
-            } else {
-                crate::owned_vec::OwnedVec::from_exact_iter(defaults.iter().cloned())
-            }
+            crate::object::ObjectProps::from_slice(&defaults)
         };
         let mut create = ce.builtin.and_then(|b| b.create);
         if create.is_none()
@@ -3690,7 +3693,7 @@ impl Vm<'_> {
         };
         let props = {
             let src = o.props.borrow();
-            crate::owned_vec::OwnedVec::from_exact_iter(src.iter().map(Self::separate_clone_prop))
+            crate::object::ObjectProps::from_exact_iter(src.iter().map(Self::separate_clone_prop))
         };
         let n = ZObj::new_owned(ce.clone(), props, extra);
         let native_dtor = ce.builtin.is_some_and(|handlers| {

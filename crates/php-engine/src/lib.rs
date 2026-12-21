@@ -22,6 +22,7 @@ mod heap_allocation;
 pub mod http_pool;
 mod identity_set;
 mod include_stat;
+pub(crate) mod jit;
 pub(crate) mod kernel;
 pub mod mem;
 pub mod metrics;
