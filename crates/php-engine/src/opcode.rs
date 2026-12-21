@@ -1502,6 +1502,13 @@ pub(crate) enum LeafPlan {
         else_code: Opcode,
         else_literal: u32,
     },
+    /// A unary numeric leaf call feeds one arithmetic operation with a
+    /// literal before the outer function returns.
+    ComposedUnaryNumeric {
+        call_ip: u32,
+        code: Opcode,
+        literal: u32,
+    },
     /// A local is initialized from the first parameter and updated by the
     /// second parameter before it reaches RETURN.
     LocalBinaryNumeric {
@@ -1748,6 +1755,36 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             then_literal,
             else_code: else_op.code,
             else_literal,
+        };
+    }
+    if let [first, init, send, call, outer, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && matches!(
+            init.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        )
+        && matches!(init.op2, Operand::Const(_))
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op1 == first.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_ARGS == 1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && call.result == outer.op1
+        && matches!(outer.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && let Operand::Const(literal) = outer.op2
+        && matches!(outer.result, Operand::Tmp(_))
+        && returns(5, outer.result)
+        && matches!(payload.literals.get(literal as usize), Some(Zval::Long(_)))
+    {
+        return LeafPlan::ComposedUnaryNumeric {
+            call_ip: 1,
+            code: outer.code,
+            literal,
         };
     }
     if let [first, second, init, update, ret, ..] = &ops[..]

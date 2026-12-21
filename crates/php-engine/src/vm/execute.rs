@@ -4298,6 +4298,7 @@ impl Vm<'_> {
                                             callee.leaf_plan(),
                                             crate::opcode::LeafPlan::UnaryNumeric { .. }
                                                 | crate::opcode::LeafPlan::ConditionalNumeric { .. }
+                                                | crate::opcode::LeafPlan::ComposedUnaryNumeric { .. }
                                         )
                                 )
                             });

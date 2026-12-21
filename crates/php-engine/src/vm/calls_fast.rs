@@ -460,6 +460,68 @@ impl Vm<'_> {
         Some(value)
     }
 
+    #[inline(always)]
+    fn composed_unary_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        outer_oa: &crate::opcode::OpArrayRef,
+        plan: crate::opcode::LeafPlan,
+        value: &Zval,
+        result: Operand,
+    ) -> Option<Zval> {
+        let crate::opcode::LeafPlan::ComposedUnaryNumeric {
+            call_ip,
+            code,
+            literal,
+        } = plan
+        else {
+            return None;
+        };
+        let param = func.params.first()?;
+        if func.params.len() != 1
+            || param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || !matches!(value, Zval::Long(_))
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let inner = outer_oa.cached_function(call_ip as usize)?;
+        if inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
+            return None;
+        }
+        let FuncBody::User(inner_oa) = &inner.body else {
+            return None;
+        };
+        if !inner_oa.auto_globals.is_empty() || inner.is_variadic() {
+            return None;
+        }
+        let crate::opcode::LeafPlan::UnaryNumeric { code: inner_code } = inner_oa.leaf_plan()
+        else {
+            return None;
+        };
+        let value =
+            self.unary_numeric_leaf_value(fi, &inner, inner_code, value, Operand::Unused)?;
+        let rhs = outer_oa.literals.get(literal as usize)?;
+        let value = super::ops::plain_numeric_result(code, &value, rhs)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
     /// Both callers validated the positional sends and the plan's arity.
     #[inline(always)]
     fn try_value_leaf(
@@ -1408,6 +1470,7 @@ impl Vm<'_> {
             plan,
             crate::opcode::LeafPlan::UnaryNumeric { .. }
                 | crate::opcode::LeafPlan::ConditionalNumeric { .. }
+                | crate::opcode::LeafPlan::ComposedUnaryNumeric { .. }
         ) {
             return false;
         }
@@ -1426,6 +1489,10 @@ impl Vm<'_> {
                     &callee_oa.literals,
                     argument,
                     op.result,
+                ),
+            crate::opcode::LeafPlan::ComposedUnaryNumeric { .. } => self
+                .composed_unary_numeric_leaf_value(
+                    fi, &call.func, callee_oa, plan, argument, op.result,
                 ),
             _ => None,
         };
