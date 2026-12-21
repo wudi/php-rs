@@ -1204,14 +1204,8 @@ impl Vm<'_> {
             if !recv_is_safe_tmp || func.returns_ref() {
                 break 'leaf None;
             }
-            let numeric_plan = matches!(
-                callee_oa.leaf_plan(),
-                crate::opcode::LeafPlan::LocalChainNumeric { .. }
-                    | crate::opcode::LeafPlan::NumericChain { .. }
-            );
-            if numeric_plan
+            if callee_oa.leaf_plan().accepts_value_args(nargs)
                 && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
-                && callee_oa.leaf_plan().accepts_value_args(nargs)
                 && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
             {
                 break 'leaf Some(value);
