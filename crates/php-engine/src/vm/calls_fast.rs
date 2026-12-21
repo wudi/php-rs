@@ -671,6 +671,57 @@ impl Vm<'_> {
             }
             return Some(Zval::Long(string.len() as i64));
         }
+        if let crate::opcode::LeafPlan::StringBinaryQuery { call_ip, builtin } = plan {
+            if sends.len() != 2
+                || func.params.len() != 2
+                || func
+                    .params
+                    .iter()
+                    .any(|param| param.by_ref || param.default.is_some() || param.variadic)
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(builtin)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(2)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let left = value(&sends[0])?;
+            let right = value(&sends[1])?;
+            if !matches!(left, Zval::Str(_)) || !matches!(right, Zval::Str(_)) {
+                return None;
+            }
+            if func.params.iter().zip([left, right]).any(|(param, value)| {
+                param
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            }) {
+                return None;
+            }
+            let value = self.eval_fast_fused_builtin(builtin, &[left, right])?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
         if matches!(plan, crate::opcode::LeafPlan::CountReturn { .. }) {
             if sends.len() != 1
                 || func.params.len() != 1

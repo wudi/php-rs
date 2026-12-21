@@ -1494,6 +1494,11 @@ pub(crate) enum LeafPlan {
     TypePredicate {
         mask: u32,
     },
+    /// Two string parameters feed a resolved binary string query and RETURN.
+    StringBinaryQuery {
+        call_ip: u32,
+        builtin: crate::func::FastBuiltin,
+    },
     /// Two untyped scalar parameters feed one arithmetic return.
     BinaryNumeric {
         code: Opcode,
@@ -1607,6 +1612,7 @@ impl LeafPlan {
             | Self::ArrayPredicate { .. }
             | Self::UnaryNumeric { .. }
             | Self::ConditionalNumeric { .. } => count == 1,
+            Self::StringBinaryQuery { .. } => count == 2,
             Self::LocalChainNumeric { .. } => count == 3,
             Self::NumericChain { args, .. } => count == args as usize,
             Self::ComposedChainNumeric { .. } => count == 2,
@@ -1757,6 +1763,42 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(2, check.result)
     {
         return LeafPlan::TypePredicate { mask: check.ext };
+    }
+    if let [first, second, init, send_a, send_b, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && let Some(
+            builtin @ (crate::func::FastBuiltin::StrContains
+            | crate::func::FastBuiltin::StrStartsWith
+            | crate::func::FastBuiltin::StrEndsWith),
+        ) = crate::func::FastBuiltin::from_name(name.as_bytes())
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(6, call.result)
+    {
+        return LeafPlan::StringBinaryQuery {
+            call_ip: 2,
+            builtin,
+        };
     }
     if let [first, second, binary, ..] = &ops[..]
         && first.code == Opcode::Recv
