@@ -1,0 +1,18 @@
+{
+    "name": "php-rs/showcase",
+    "type": "project",
+    "description": "Framework examples for php-rs",
+    "license": "MIT",
+    "require": {
+        "php": "^8.5",
+        "doctrine/dbal": "^4.4",
+        "johnpbloch/wordpress-core": "^7.2",
+        "laravel/framework": "^13.0",
+        "symfony/framework-bundle": "^8.1",
+        "yidas/yii2-composer-bower-skip": "^2.0",
+        "yiisoft/yii2": "^2.0.55"
+    },
+    "config": {
+        "allow-plugins": false
+    }
+}

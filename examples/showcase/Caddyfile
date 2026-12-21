@@ -1,0 +1,39 @@
+(showcase) {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+	}
+	route {
+		@blocked not method GET HEAD
+		respond @blocked 405
+		@dynamic path /api/* /projects/*
+		handle @dynamic {
+			header Cache-Control "no-store"
+			reverse_proxy app:8080 {
+				transport http {
+					keepalive off
+				}
+			}
+		}
+		handle {
+			root * /srv
+			header Cache-Control "no-cache"
+			rewrite /favicon.ico /mark.svg
+			@page path_regexp ^/(laravel|wordpress|yii|symfony|codeigniter|redis|runtime)/?$
+			rewrite @page /index.html
+			file_server
+		}
+	}
+}
+
+{$SITE_ADDRESS} {
+	import showcase
+}
+
+# Check the same routes inside the gateway before public DNS or TLS is ready.
+http://:9080 {
+	bind 127.0.0.1
+	import showcase
+}

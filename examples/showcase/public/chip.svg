@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320" fill="none">
+  <defs>
+    <linearGradient id="edge">
+      <stop stop-color="#6597ff"/><stop offset=".45" stop-color="#2b52ee"/><stop offset=".5" stop-color="#4564ff"/>
+      <stop offset=".51" stop-color="#142ebd"/><stop offset="1" stop-color="#415bf6"/>
+    </linearGradient>
+    <linearGradient id="face" x2=".84" y2=".85">
+      <stop stop-color="#87b8ff"/><stop offset=".5" stop-color="#4b79ff"/><stop offset="1" stop-color="#2547ef"/>
+    </linearGradient>
+    <linearGradient id="glass" x2="1" y2=".4">
+      <stop stop-color="#e8f7ff"/><stop offset=".6" stop-color="#bccfff"/><stop offset="1" stop-color="#eef7ff"/>
+    </linearGradient>
+    <filter id="blur" x="-50%" y="-90%" width="200%" height="300%">
+      <feGaussianBlur stdDeviation="15"/>
+    </filter>
+    <pattern id="grid" width="34" height="18" patternUnits="userSpaceOnUse">
+      <path d="m0 0 34 18m0-18L0 18" stroke="#839fff" stroke-width=".6"/>
+    </pattern>
+    <pattern id="pins" width="11" height="16" patternUnits="userSpaceOnUse">
+      <rect width="6" height="12" rx="1.5" fill="#afc6ff" stroke="#597eff" stroke-width=".8"/>
+    </pattern>
+    <path id="lid" d="M-132-6-12-71Q0-78 12-71L132-6Q144 0 132 6L12 71Q0 78-12 71L-132 6Q-144 0-132-6Z"/>
+    <path id="side" d="M-138 0H138V15Q138 18 132 21L12 86Q0 93-12 86L-132 21Q-138 18-138 15Z"/>
+    <g id="plate" stroke-width="1.2">
+      <use href="#side" fill="url(#glass)" stroke="#88a9ff"/>
+      <use href="#lid" fill="url(#glass)" stroke="#7599ff"/>
+      <use href="#lid" transform="scale(.94)" stroke="white"/>
+      <use href="#lid" transform="scale(.80)" fill="#8cabff" stroke="#789bff"/>
+    </g>
+    <g id="rail" stroke="#a6bcff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-90 23-160 61H-224L-298 101M-90 38-162 77H-209L-244 96M-75 47-175 101V126M-63 56-111 82V101L-163 129M-48 65-91 89V112L-123 130M-29 71-67 93V137"/>
+      <path d="M-129 9H-192L-251 42H-307M-124 21H-180L-236 52H-266M-127-4H-179L-244-39H-301M-131-16H-162L-239-58H-283M-101-30-190-79V-110M-81-40-160-83V-125M-60-52-124-88V-142M-36-65-76-87V-118L-121-143"/>
+      <g fill="#fff" stroke="#7092ff" stroke-width="1.5">
+        <circle cx="-244" cy="96" r="3.5"/><circle cx="-175" cy="126" r="3.5"/>
+        <circle cx="-111" cy="101" r="3"/><circle cx="-266" cy="52" r="3"/>
+        <circle cx="-190" cy="-110" r="3.5"/><circle cx="-76" cy="-118" r="3"/>
+        <circle cx="-239" cy="-58" r="3"/><circle cx="-179" cy="-4" r="3"/>
+      </g>
+      <path d="M-105 15-160 45H-216L-269 74M-115-26H-151L-212-59V-85M-46 77-72 91V119" stroke="#4e77ff" stroke-width="2"/>
+      <g fill="#426cff" stroke="#d4e1ff" stroke-width="2">
+        <circle cx="-269" cy="74" r="5"/><circle cx="-212" cy="-85" r="5"/><circle cx="-72" cy="119" r="5"/>
+      </g>
+    </g>
+  </defs>
+  <g transform="translate(320 174)">
+    <path d="M-308 14 0-153 308 14 0 181Z" fill="url(#grid)" opacity=".25"/>
+    <use href="#rail"/><use href="#rail" transform="scale(-1 1)"/>
+    <use href="#lid" transform="translate(0 41) scale(1.12)" fill="#385bf5" opacity=".38" filter="url(#blur)"/>
+    <use href="#plate" transform="translate(0 24) scale(1.08)"/>
+    <use href="#side" fill="url(#edge)" stroke="#2547e6"/>
+    <use href="#lid" fill="url(#face)" stroke="#fff"/>
+    <rect x="0" y="0" width="121" height="13" transform="matrix(1 .54 0 1 -127 10)" fill="url(#pins)"/>
+    <rect x="0" y="0" width="121" height="13" transform="matrix(-1 .54 0 1 127 10)" fill="url(#pins)"/>
+    <use href="#plate" transform="translate(0 -24)"/>
+    <use href="#lid" transform="translate(0 -26) scale(.85)" fill="#3d62fd" opacity=".6" filter="url(#blur)"/>
+    <g transform="translate(0 -59)">
+      <use href="#side" fill="url(#edge)" stroke="#244eeb" stroke-width="1.5"/>
+      <use href="#lid" fill="url(#face)" stroke="#e1f3ff" stroke-width="2"/>
+      <use href="#lid" transform="scale(.913)" stroke="#bedcff"/>
+      <use href="#lid" transform="scale(.874)" stroke="#a3c5ff" stroke-width=".7"/>
+      <path d="m-127 13 114 62q13 7 26 0l114-62" stroke="#92d1ff" stroke-width="1.7"/>
+      <text transform="matrix(.97 .525 -.93 .55 -10 7)" text-anchor="middle" fill="white" font-family="Arial, sans-serif" font-weight="bold" font-size="39" letter-spacing="-1.5">php-rs</text>
+      <circle cx="0" cy="-54" r="2.5" fill="white"/>
+    </g>
+  </g>
+</svg>

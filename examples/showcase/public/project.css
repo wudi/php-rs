@@ -1,0 +1,38 @@
+.project { --accent:#3159ed }
+.identity,.categories,.totals { display:flex; align-items:center; gap:12px }
+.identity { font-size:20px; font-weight:650; letter-spacing:-.5px }
+.identity span { font:13px var(--mono); color:var(--muted) }
+.project main { padding:45px 0; min-height:calc(100vh - 150px) }
+.project h1 { margin:0 0 25px; font-size:clamp(34px,4vw,50px) }
+.categories { height:auto; flex-wrap:wrap; gap:6px; margin-bottom:30px }
+.categories a { border-radius:30px; padding:7px 16px }
+.categories [aria-current] { background:var(--accent); color:white }
+.totals { gap:24px; color:var(--muted) }
+.totals strong { color:var(--ink); padding-left:6px }
+.project .panel { margin:18px 0 0; padding:6px 16px }
+.project tr:last-child td { border:0 }
+.wordpress { --ink:#143c35; --accent:#216054; --blue:var(--accent); background:#f7f7ef }
+.wordpress h1, .wordpress h2 { font-family:Georgia,serif; font-weight:normal }
+.wordpress h1 { font-size:clamp(50px,7vw,84px); margin:0 0 16px }
+.wordpress .categories { border-bottom:1px solid #c7d6ca; padding-bottom:25px }
+.journal { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr)); gap:22px }
+.wordpress article { padding:28px; background:#fff; border:1px solid #dde3d7; border-radius:10px; display:flex; flex-direction:column; align-items:start }
+.wordpress small { margin:0; padding:0; font:600 12px var(--mono); letter-spacing:1px; text-transform:uppercase; color:#4e7465; background:none }
+.wordpress h2 { font-size:28px; line-height:1.2; margin:14px 0 }
+.wordpress article p { font-size:16px; margin-bottom:20px; color:#465f57 }
+.wordpress .read { margin-top:auto; font-weight:600 }
+.wordpress article a:hover { text-decoration:underline }
+.story { margin-top:24px; max-width:760px }
+.story h2 { font-size:clamp(30px,4vw,46px) }
+.story article p { font:21px/1.75 Georgia,serif }
+@media(max-width:740px) {
+  .identity { gap:6px; font-size:16px }
+  .identity img { width:22px; height:22px }
+  .identity span { display:none }
+  .project nav { font-size:12px; gap:8px }
+  .project main { padding:28px 0 }
+  .categories a { padding:6px 10px }
+  .project .panel { margin-right:0; padding:5px 8px }
+  .totals { font-size:13px; gap:16px }
+  .project td { min-width:0 }
+}

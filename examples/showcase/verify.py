@@ -1,0 +1,130 @@
+"""Exercise the public gateway, framework queries, cross-case totals and Redis cache."""
+
+import collections
+import json
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+base = (sys.argv[1] if len(sys.argv) > 1 else "https://examples.php-rs.com").rstrip("/")
+han = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
+
+
+def request(path, status=200, method="GET"):
+    try:
+        response = urllib.request.urlopen(urllib.request.Request(base + path, method=method), timeout=20)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        assert response.status == status, (path, response.status, status)
+        if status != 200:
+            return
+        if path.startswith("/api/"):
+            assert response.headers["X-Runtime"] == "php-rs", path
+            assert response.headers.get_content_type() == "application/json", path
+            data = json.load(response)
+            assert data["engine"] == "php-rs", path
+            assert not han.search(json.dumps(data, ensure_ascii=False)), path
+            return data
+        body = response.read()
+        assert not han.search(body.decode("utf-8")), path
+        if path.startswith("/projects/"):
+            assert response.headers["X-Runtime"] == "php-rs", path
+            assert response.headers.get_content_type() == "text/html", path
+        if response.headers.get_content_type() == "text/html":
+            assert b'<html lang="en">' in body, path
+        return body
+
+
+def example(name, count, column):
+    assert b'/app.js' in request(f"/{name}/")
+    assert b"<svg" in request(f"/icons/{name}.svg")
+    path = "/api/" + name
+    full = request(path + "?fresh=1")
+    assert full["demo"] == name and full["version"] and full["cache"] == "REFRESH"
+    assert len(full["rows"]) == count and len(full["filters"]) == 3, name
+    for value in [""] + full["filters"]:
+        url = path + "?filter=" + urllib.parse.quote(value)
+        first = request(url + "&fresh=1")
+        second = request(url)
+        assert first["cache"] == "REFRESH" and second["cache"] == "HIT", (name, value)
+        assert 0 <= second["ttl"] <= 60 and second["elapsed_ms"] >= 0
+        assert first["rows"] == second["rows"] and second["filter"] == value
+        expected = [row for row in full["rows"] if not value or category(row, column) == value]
+        if name == "redis":
+            expected = [dict(row, rank=i + 1) for i, row in enumerate(expected)]
+        assert expected and expected == second["rows"], (name, value, len(expected), len(second["rows"]))
+        project = f"/projects/{name}/"
+        page = request(project + ("?filter=" + urllib.parse.quote(value) if value else ""))
+        assert f'href="/{name}/">Inspect data'.encode() in page
+        assert b"/app.js" not in page
+        if name == "wordpress":
+            assert page.count(b"<article>") == len(expected)
+            for post in expected:
+                assert post["title"].encode() in page
+            if not value:
+                links = re.findall(rb'class="read" href="(\?post=\d+)"', page)
+                assert len(set(links)) == len(expected)
+                for link, post in zip(links, expected):
+                    story = request(project + link.decode())
+                    assert post["body"].encode() in story and story.count(b"<article>") == 1
+        else:
+            assert page.count(b"<tr>") == len(expected) + 1
+            assert str(next(iter(expected[0].values()))).encode() in page
+    request(path + "?filter=invalid", 400)
+    print(name, full["version"], count, "rows, all filters and cache checks passed")
+    return full["rows"]
+
+
+def category(row, column):
+    if column == "product_category":
+        return products[row["product"]]["category"]
+    return row[column]
+
+
+assert b"/app.js" in request("/")
+assert b"/app.js" in request("/runtime/")
+for asset in ["chip.svg", "style.css", "project.css", "app.js", "mark.svg"]:
+    assert len(request("/" + asset)) > 100
+runtime = request("/api/runtime")
+assert runtime["mysql"] and runtime["redis"] and runtime["build"].startswith("php-rs ")
+assert {"pdo_mysql", "mysqli", "redis"}.issubset(runtime["extensions"])
+print(runtime["build"], "MySQL", runtime["mysql"], "Redis", runtime["redis"])
+request("/api/missing", 404)
+request("/api/laravel", 405, "POST")
+request("/wp-admin/", 404)
+request("/projects/wordpress/wp-admin/", 404)
+request("/projects/wordpress/?post=999999", 404)
+request("/src/seed.php", 404)
+
+inventory = example("yii", 18, "category")
+products = {row["product"]: row for row in inventory}
+assert inventory == sorted(inventory, key=lambda item: int(item["stock"]))
+orders = example("laravel", 96, "status")
+sales = collections.Counter()
+deliveries = collections.Counter()
+for order in orders:
+    quantity = int(order["quantity"])
+    product = order["product"]
+    assert int(products[product]["price"][1:]) * quantity == int(order["total"][1:])
+    sales[product] += quantity
+    if order["status"] == "Delivered":
+        deliveries[order["destination"]] += 1
+
+ranking = example("redis", 18, "product_category")
+assert {row["product"]: row["units_sold"] for row in ranking} == sales
+assert [row["units_sold"] for row in ranking] == sorted(sales.values(), reverse=True)
+shipping = example("symfony", 17, "carrier")
+for row in shipping:
+    deliveries[row["destination"]] -= int(row["deliveries"])
+    assert 0 < float(row["avg_hours"]) <= int(row["max_hours"])
+assert not any(deliveries.values())
+
+workshops = example("codeigniter", 18, "level")
+for row in workshops:
+    assert int(row["capacity"]) == int(row["enrolled"]) + row["spots_left"]
+posts = example("wordpress", 9, "topic")
+assert all(len(post["body"]) > 20 for post in posts)
+print("All example checks passed.")

@@ -1,0 +1,8 @@
+{
+    "name": "php-rs/showcase-codeigniter",
+    "description": "CodeIgniter example for php-rs",
+    "license": "MIT",
+    "require": {
+        "codeigniter4/appstarter": "^4.7.7"
+    }
+}

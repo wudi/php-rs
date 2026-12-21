@@ -1,0 +1,108 @@
+name: php-rs-examples
+services:
+  secrets:
+    image: ghcr.io/wudi/php-rs:v0.1.0-exp.5
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if [ ! -s /keys/password ]; then
+          openssl rand -hex 32 > /keys/new
+          mv /keys/new /keys/password
+        fi
+        chown 10001 /keys/password
+        if [ ! -s /keys/root ]; then
+          openssl rand -hex 32 > /keys/new
+          mv /keys/new /keys/root
+        fi
+    volumes: [keys:/keys]
+    network_mode: none
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+    environment:
+      MYSQL_DATABASE: showcase
+      MYSQL_USER: showcase
+      MYSQL_PASSWORD_FILE: /keys/password
+      MYSQL_ROOT_PASSWORD_FILE: /keys/root
+    volumes:
+      - keys:/keys:ro
+      - database:/var/lib/mysql
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$(cat /keys/password) mysql -h 127.0.0.1 -ushowcase showcase -e 'SELECT 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  redis:
+    image: redis:8.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    restart: unless-stopped
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  app:
+    build:
+      context: .
+      target: app
+    restart: unless-stopped
+    depends_on:
+      mysql: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    volumes: [keys:/keys:ro]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "php-rs", "-r", "exit(json_decode(file_get_contents('http://127.0.0.1:8080/api/runtime'))->engine === 'php-rs' ? 0 : 1);"]
+      interval: 20s
+      start_interval: 2s
+      start_period: 60s
+      timeout: 8s
+
+  gateway:
+    build:
+      context: .
+      target: gateway
+    restart: unless-stopped
+    depends_on:
+      app: {condition: service_healthy}
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-examples.php-rs.com}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    networks: [default, backend]
+    volumes:
+      - certificates:/data
+      - config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9080/ | grep -q /app.js && wget -qO- http://127.0.0.1:9080/api/runtime | grep -q php-rs"]
+      interval: 20s
+      start_interval: 2s
+      start_period: 30s
+      timeout: 8s
+
+  verify:
+    profiles: [verify]
+    build:
+      context: .
+      target: verify
+    network_mode: service:gateway
+    depends_on:
+      gateway: {condition: service_healthy}
+
+networks:
+  backend:
+    internal: true
+volumes:
+  keys:
+  database:
+  certificates:
+  config:

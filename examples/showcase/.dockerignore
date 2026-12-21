@@ -1,0 +1,10 @@
+**
+!Caddyfile
+!public
+!public/**
+!verify.py
+!composer.*
+!ci
+!ci/composer.*
+!src
+!src/**

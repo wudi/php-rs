@@ -24,6 +24,10 @@ cargo build --release --locked -p php-cli
 See the [build guide](docs/build.md) for CLI options and PHP-FPM. To run PHP with
 Wasmtime or in a browser, follow the [WASI guide](docs/wasi.md).
 
+Run the [framework showcase](examples/showcase/README.md) with Docker Compose
+to try Laravel, WordPress, Yii, Symfony and CodeIgniter on php-rs with MySQL
+and Redis.
+
 ## Architecture
 
 The pipeline runs from lexer to parser and AST, then compiles to bytecode

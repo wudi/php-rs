@@ -1,0 +1,150 @@
+* { box-sizing:border-box }
+:root { --blue:#3159ed; --ink:#111b35; --muted:#5b6880; --line:#e2e7f0; --mono:ui-monospace,'SFMono-Regular',Consolas,monospace }
+body { margin:0; background:#f8fafd; color:var(--ink); font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif }
+h1,h2,h3,p,dl,dd { margin:0 }
+a { text-decoration:none; color:inherit }
+a:hover, .active, .raw, .trace a, h1 span { color:var(--blue) }
+button, a { -webkit-tap-highlight-color:transparent }
+:focus-visible { outline:3px solid #7892ff; outline-offset:3px }
+button { background:white; font:inherit; font-size:14px; color:var(--muted); border:1px solid var(--line); cursor:pointer; border-radius:8px; padding:7px 15px }
+button:hover:enabled { border-color:#adbcff; color:var(--blue) }
+button:disabled { opacity:.5; cursor:default }
+[hidden] { display:none !important }
+.wrap { width:min(1140px,90%); margin:auto }
+header { background:white; border-bottom:1px solid var(--line) }
+.bar,nav,nav a,.brand,.section-head,.card-head,.result,.trace,.pages,.controls,.status,footer,.tags,.tabs,.environment,.detail h1,.result span { display:flex; align-items:center }
+.bar, .section-head,.result,footer { justify-content:space-between }
+.bar { height:72px }
+.brand { font-size:24px; font-weight:750; letter-spacing:-.9px; gap:9px }
+.brand span { font-size:18px; font-weight:500; color:#55617a; letter-spacing:-.4px }
+.brand span:before { content:'/'; color:#c7cfde; margin:0 14px 0 6px }
+nav { height:100%; gap:34px; font-size:14px; font-weight:550; color:#48556e }
+nav a { height:100%; gap:8px; position:relative }
+.active:after { position:absolute; content:''; height:3px; background:currentColor; bottom:-1px; left:0; right:0 }
+.github { color:var(--ink) }
+.github:before { content:''; height:18px; width:1px; background:var(--line); margin-right:20px }
+.hero { overflow:hidden; background:linear-gradient(108deg,#f7faff 10%,#eef3ff 55%,#e5edff); border-bottom:1px solid #dfe7fb }
+.hero .wrap { position:relative; padding:48px 0 44px }
+.hero .wrap:before { content:''; position:absolute; inset:0 -30%; background:radial-gradient(#bdcbf6 .8px,transparent 1px) 0 0/17px 17px; mask-image:linear-gradient(90deg,transparent 38%,black 76%); opacity:.74 }
+.chip { width:56%; position:absolute; top:50%; right:-3.5%; transform:translateY(-50%); mask-image:linear-gradient(90deg,transparent,#000 17% 84%,transparent) }
+.intro { position:relative }
+.status,.version,.result,.tags,.trace,.pages { font-size:13px; color:var(--muted) }
+.status { font:500 13px var(--mono); gap:11px; color:#41527a; min-height:20px }
+.status b { width:1px; height:13px; background:#b7c5e0; margin:0 3px }
+.dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#17b578; flex:none }
+.status .dot { box-shadow:0 0 0 4px #d5f4ea; margin-left:4px }
+h1 { margin:14px 0; font-size:clamp(40px,4.1vw,56px); letter-spacing:-1.7px; line-height:1.24 }
+.intro p { max-width:min(48%,505px); color:#52617e; font-size:17px; line-height:1.8 }
+.environment { margin-top:22px; color:var(--blue); font-size:15px; font-weight:600; gap:9px; width:fit-content }
+.environment span { font-size:20px; line-height:1 }
+.environment:hover { text-decoration:underline }
+.catalog { padding:38px 0 52px }
+.section-head { gap:16px; flex-wrap:wrap; margin-bottom:22px }
+h2 { font-size:23px; letter-spacing:-.6px }
+small { vertical-align:middle; background:#eaf0ff; color:var(--blue); font-size:13px; border-radius:6px; padding:3px 8px; font-weight:600; margin-left:4px }
+.tabs { gap:5px; flex-wrap:wrap }
+.tabs button { border:0; background:none; font-weight:500; padding:6px 16px }
+.tabs [aria-pressed=true], .tabs [aria-pressed=true]:hover { color:var(--blue); background:#e5edff; font-weight:600 }
+.cards, .articles, dl { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:20px }
+.card, .panel { padding:24px 25px 0; border-radius:16px; border:1px solid var(--line); background:#fff; box-shadow:0 3px 8px #243a7405 }
+.card { position:relative; display:flex; flex-direction:column; transition:box-shadow .18s, border-color .18s, transform .18s }
+.card:hover { border-color:#aec1ff; box-shadow:0 8px 20px #344e9912; transform:translateY(-2px); color:inherit }
+.card-head { gap:15px; margin-bottom:18px }
+.logo { object-fit:contain }
+h3 { font-size:21px; font-weight:650; line-height:1.3; letter-spacing:-.45px }
+.version { font:13px var(--mono); display:block; min-height:15px; margin-top:4px }
+.arrow { color:#75849d; margin-left:auto; width:32px; height:32px; display:grid; place-items:center; border:1px solid var(--line); border-radius:9px }
+.card:hover .arrow { color:white; border-color:var(--blue); background:var(--blue) }
+.card strong { font-size:16px; font-weight:600; margin-bottom:4px }
+.card p,article p,.hint { font-size:14px; line-height:1.75; color:var(--muted) }
+.tags { flex-wrap:wrap; gap:7px; margin:16px 0 20px; font-size:12px }
+.tags span { padding:3px 9px; border-radius:6px; color:#50617c; background:#f1f4f9; font-weight:500 }
+.catalog .hint { margin-top:22px; font-size:13px }
+.inspect:after { content:''; position:absolute; inset:0; border-radius:16px }
+.project-links { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:auto 0 16px; font-size:14px }
+.project-links a { position:relative; z-index:1; color:var(--muted); padding:4px 0 }
+.project-links .open-project { color:var(--blue); font-weight:600 }
+.project-links a:hover { text-decoration:underline }
+.detail .project-links { justify-content:flex-start; gap:22px; margin:14px 0 0 }
+.result { border-top:1px solid #ebeff5; padding:13px 0; min-height:48px }
+.result span { gap:8px; color:#15815e }
+.result span + span { font:13px var(--mono); color:#66738a }
+.error, .result .error { color:#bf3333 }
+footer { font-size:13px; color:#66738a; padding:24px 0; border-top:1px solid var(--line) }
+.detail { padding:35px 0 60px; min-height:calc(100vh - 148px) }
+.back { color:var(--muted); font-size:14px }
+.detail h1 { gap:15px; font-size:36px; margin:28px 0 15px }
+.detail h1 span { font-size:22px; letter-spacing:0; color:var(--muted); font-weight:500 }
+.detail p { color:var(--muted) }
+.panel { padding:26px; margin:28px 0 16px; min-height:150px }
+.controls, .pages { gap:10px; flex-wrap:wrap }
+#fresh { background:var(--blue); color:white; border-color:var(--blue) }
+#fresh:hover { background:#1f46d6 }
+.trace { gap:12px 24px; flex-wrap:wrap; border-radius:10px; padding:14px 16px; background:#f1f5ff; color:#405278; margin-bottom:12px }
+.trace a { margin-left:auto }
+.trace i { margin-right:5px }
+.scroll { overflow:auto }
+table { border-collapse:collapse; width:100%; white-space:nowrap; font-size:14px; text-align:left }
+th,td { padding:14px 16px; border-bottom:1px solid var(--line) }
+th,dt { color:var(--muted); font-weight:500 }
+tbody tr:hover { background:#fafbff }
+.pages { justify-content:flex-end; margin-top:20px }
+.pages button { padding:4px 12px }
+.articles { gap:24px; margin-top:24px }
+article h3 { margin:12px 0; font-size:18px }
+article small { margin:0 }
+dl { grid-template-columns:repeat(2,minmax(0,1fr)); margin-bottom:28px; gap:0 36px }
+dl div { padding:16px 0; border-bottom:1px solid var(--line) }
+dd { font:14px/1.6 var(--mono); overflow-wrap:anywhere; margin-top:6px }
+@media(max-width:990px) {
+  .cards,.articles { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .chip { width:50%; right:-6% }
+  .intro p { font-size:15px }
+}
+@media(max-width:740px) {
+  .brand span,.github span,.github:before { display:none }
+  .bar { height:60px }
+  .brand { font-size:21px }
+  .brand img { width:24px }
+  nav { gap:16px; font-size:13px }
+  .hero .wrap { padding:33px 0 }
+  .chip { right:-12%; width:57%; opacity:.32 }
+  .intro p { max-width:75% }
+  .controls button { font-size:13px; padding:7px 10px }
+  .status { font-size:11px; gap:7px }
+  h1 { font-size:36px }
+  .catalog,.detail { padding:25px 0 }
+  .card,.panel { padding:20px }
+  .card { padding-bottom:0 }
+  .cards,.articles,dl { grid-template-columns:1fr; gap:15px }
+  .section-head { gap:12px; margin-bottom:16px }
+  .tabs { gap:2px }
+  .tabs button { padding:6px 10px; font-size:13px }
+  h2 { font-size:19px }
+  .trace { gap:8px 12px }
+  .trace a { margin:0 }
+  .detail h1 { font-size:26px; gap:10px; flex-wrap:wrap }
+  .detail h1 span { font-size:17px }
+  .detail img { width:34px }
+  .panel { padding:16px }
+  .scroll { overflow:visible }
+  table,tbody { display:block }
+  thead { position:absolute; clip-path:inset(100%); width:1px; overflow:hidden }
+  tr { display:grid; grid-template-columns:repeat(2,1fr); border-bottom:1px solid var(--line); padding:10px 0; gap:8px }
+  td { display:block; border:0; white-space:normal; overflow-wrap:anywhere }
+  td:before { display:block; content:attr(data-label); color:var(--muted); font-size:12px }
+  .pages { flex-wrap:wrap; justify-content:center; gap:8px }
+  td { padding:0 5px }
+  dl { gap:0 }
+}
+@media(max-width:520px) {
+  .hero .wrap { padding:30px 0 26px }
+  .hero .wrap:before { opacity:.45 }
+  .chip { width:51%; right:-10%; top:74%; opacity:1 }
+  h1 { font-size:clamp(30px,8vw,38px); margin:14px 0 10px }
+  .intro p { max-width:61%; font-size:14px }
+  .environment { margin-top:14px; font-size:14px }
+  .catalog .section-head { gap:12px; align-items:flex-start; flex-direction:column }
+  .catalog .tabs button { padding:6px 9px }
+  footer { font-size:11px }
+}
