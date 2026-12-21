@@ -1105,6 +1105,18 @@ impl Vm<'_> {
             if !recv_is_safe_tmp || func.returns_ref() {
                 break 'leaf None;
             }
+            let numeric_plan = matches!(
+                callee_oa.leaf_plan(),
+                crate::opcode::LeafPlan::LocalChainNumeric { .. }
+                    | crate::opcode::LeafPlan::NumericChain { .. }
+            );
+            if numeric_plan
+                && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+                && callee_oa.leaf_plan().accepts_value_args(nargs)
+                && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
+            {
+                break 'leaf Some(value);
+            }
             // Use the same type checks as RECV and VERIFY_RETURN_TYPE.
             // A failed check leaves every operand available for normal dispatch.
             // adjacent_call_end admits only ordered positional sends from
