@@ -1484,6 +1484,8 @@ pub(crate) enum LeafPlan {
     },
     /// A required positional parameter reaches RETURN without a write.
     ReturnArgument,
+    /// A string parameter reaches the dedicated Strlen opcode and RETURN.
+    StringLength,
     /// Two untyped scalar parameters feed one arithmetic return.
     BinaryNumeric {
         code: Opcode,
@@ -1591,6 +1593,7 @@ impl LeafPlan {
     pub(crate) fn accepts_value_args(self, count: usize) -> bool {
         match self {
             Self::ReturnArgument
+            | Self::StringLength
             | Self::ArrayPredicate { .. }
             | Self::UnaryNumeric { .. }
             | Self::ConditionalNumeric { .. } => count == 1,
@@ -1710,6 +1713,16 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(1, recv.result)
     {
         return LeafPlan::ReturnArgument;
+    }
+    if let [first, length, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && length.code == Opcode::Strlen
+        && length.op1 == first.result
+        && matches!(length.result, Operand::Tmp(_))
+        && returns(2, length.result)
+    {
+        return LeafPlan::StringLength;
     }
     if let [first, second, binary, ..] = &ops[..]
         && first.code == Opcode::Recv
