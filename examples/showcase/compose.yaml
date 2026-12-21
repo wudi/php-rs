@@ -1,7 +1,11 @@
 name: php-rs-examples
 services:
   secrets:
-    image: ghcr.io/wudi/php-rs:v0.1.0-exp.5
+    build:
+      context: ../../docker/linux-release
+      target: runtime
+      args:
+        PHP_RS_REVISION: fb65e20648b74afc96a78be820e2b49816d4a681
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -53,6 +57,8 @@ services:
     build:
       context: .
       target: app
+      additional_contexts:
+        engine: service:secrets
     restart: unless-stopped
     depends_on:
       mysql: {condition: service_healthy}
@@ -94,6 +100,8 @@ services:
     build:
       context: .
       target: grafana
+      additional_contexts:
+        dashboards: ../observability/grafana/dashboards
     restart: unless-stopped
     environment:
       GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:-https://examples.php-rs.com/grafana/}

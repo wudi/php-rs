@@ -53,7 +53,7 @@ def monitoring():
     assert not any(access["annotationsPermissions"]["dashboard"].values())
     assert board["spec"]["editable"] is False
     for path in ("/metrics", "/process-metrics", "/grafana/login", "/grafana/api/admin/settings",
-                 "/grafana/api/datasources", "/grafana/api/datasources/proxy/uid/runtime/api/v1/status/config"):
+                 "/grafana/api/datasources", "/grafana/api/datasources/proxy/uid/prometheus/api/v1/status/config"):
         request(path, 404)
     for method, path in (("POST", "/api/dashboards/db"), ("POST", "/api/annotations"),
                          ("POST", "/api/datasources"), ("PUT", "/api/datasources/uid/test"),
@@ -61,20 +61,42 @@ def monitoring():
                          ("POST", "/login"), ("POST", "/api/user/stars/dashboard/uid/php-rs")):
         request("/grafana" + path, 405, method, {})
 
-    # Wait for both initial scrapes when verifying a fresh deployment.
-    queries = [{"refId": ref, "datasource": {"type": "prometheus", "uid": "runtime"},
-                "expr": expr, "instant": True, "range": False}
-               for ref, expr in (("A", "phprs_workers"), ("B", "phprs_process_resident_memory_bytes"),
-                                 ("C", "phprs_request_duration_seconds_count"))]
-    for _ in range(20):
+    # Verify the provisioned panel queries, including series that can legitimately be zero.
+    expressions = []
+    for panel in board["spec"]["elements"].values():
+        for target in panel["spec"]["data"]["spec"]["queries"]:
+            query = target["spec"]["query"]
+            assert query["datasource"]["name"] == "prometheus"
+            expressions.append(query["spec"]["expr"])
+    metrics = sorted(set(re.findall(r"\bphprs_\w+", " ".join(expressions))))
+    assert not any("phpfpm_" in expr for expr in expressions)
+    required = {"phprs_runtime_vm_completed_total", "phprs_runtime_compiled_cache_hits_total",
+                "phprs_runtime_gc_pause_seconds_bucket", "phprs_runtime_fibers_started_total",
+                "phprs_runtime_process_resident_memory_bytes", "phprs_request_duration_seconds_bucket",
+                "phprs_responses_by_status_total"}
+    assert required.issubset(metrics), metrics
+
+    def query_values(expressions):
+        queries = [{"refId": f"Q{i}", "datasource": {"type": "prometheus", "uid": "prometheus"},
+                    "expr": expr, "instant": True, "range": False} for i, expr in enumerate(expressions)]
         results = request("/grafana/api/ds/query", 200, "POST",
                           {"from": "now-5m", "to": "now", "queries": queries})["results"]
-        if all(results[ref]["status"] == 200 and results[ref]["frames"]
-               and results[ref]["frames"][0]["data"]["values"][1][-1] > 0 for ref in "ABC"):
-            print("Grafana read-only permissions, gateway rules and live metrics passed")
-            return
+        for query in queries:
+            result = results[query["refId"]]
+            assert result["status"] == 200, (query["expr"], result)
+            yield [frame["data"]["values"][1][-1] for frame in result.get("frames", [])]
+
+    # Allow a new server to receive traffic and publish two samples for rate().
+    for _ in range(15):
+        values = dict(zip(metrics, query_values(metrics)))
+        if all(values.values()) and all(values[key][0] > 0 for key in
+                ("phprs_runtime_vm_completed_total", "phprs_runtime_compiled_cache_hits_total",
+                 "phprs_runtime_process_resident_memory_bytes")):
+            if all(query_values(expressions)):
+                print("Grafana read-only permissions, gateway rules and", len(metrics), "live metrics passed")
+                return
         time.sleep(2)
-    raise AssertionError(results)
+    raise AssertionError(values)
 
 
 def example(name, count, column):

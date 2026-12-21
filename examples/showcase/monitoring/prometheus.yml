@@ -1,6 +1,6 @@
 global:
-  scrape_interval: 15s
-  scrape_timeout: 5s
+  scrape_interval: 5s
+  scrape_timeout: 3s
 
 storage:
   tsdb:
@@ -14,9 +14,5 @@ scrape_configs:
       - targets: [app:8080]
     metric_relabel_configs:
       - source_labels: [__name__]
-        regex: phprs_(up|uptime_seconds|workers|requests_total|responses_by_status_total|request_duration_seconds_.*)
+        regex: phprs_(up|uptime_seconds|workers|requests_total|responses_by_status_total|request_duration_seconds_.*|runtime_(vm_.*|compiled_cache_.*|gc_.*|fibers_.*|process_.*))
         action: keep
-  - job_name: process
-    metrics_path: /process-metrics
-    static_configs:
-      - targets: [app:8080]

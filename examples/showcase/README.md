@@ -1,9 +1,9 @@
 # php-rs framework showcase
 
 The default public URL is `https://examples.php-rs.com`. One Compose project
-contains Caddy, the [php-rs Linux release](../../docs/releases.md), MySQL 8.4,
-Redis 8.4, Prometheus, Grafana and the code for all six examples. The build uses the release's
-built-in Composer and both checked-in lock files. The host needs Docker with
+contains Caddy, a source build of php-rs, MySQL 8.4, Redis 8.4, Prometheus,
+Grafana and the code for all six examples. The build uses php-rs's built-in
+Composer and both checked-in lock files. The host needs Docker with
 Compose v2.20.2 or newer, an internet connection for the first build, and no
 host PHP, Composer or Node installation.
 
@@ -19,6 +19,19 @@ docker compose ps
 
 For a remote host, select its Docker context before running the same commands.
 The build packages the application, Caddy configuration and UI into images.
+Keep the repository layout intact. Compose uses the sibling observability
+dashboard and the [Linux release toolchain](../../docker/linux-release/Dockerfile).
+The `secrets` and `app` services share the runtime image built from the exact
+`PHP_RS_REVISION` in `compose.yaml`. The first build downloads that revision
+and compiles both binaries with all features. The published image supplies
+the Linux libraries. Check the running Git revision on `/runtime/`.
+
+For a small server, build the images on a machine of the same architecture
+and transfer them with `docker image save` and `docker image load`. Include
+`php-rs-examples-secrets`, `php-rs-examples-app`, `php-rs-examples-gateway`,
+`php-rs-examples-grafana` and `php-rs-examples-prometheus`. Then run
+`docker compose up -d --no-build --wait` on the server.
+
 No source directories are mounted from the server. To check the whole stack
 before DNS propagates, run this from the same directory:
 
@@ -96,13 +109,19 @@ permissions, gateway restrictions and live metric values.
 ## Public runtime monitoring
 
 Open [Grafana](https://examples.php-rs.com/grafana/) from the navigation bar.
-The dashboard refreshes every 30 seconds. Prometheus samples the same php-rs
-process that serves the six examples every 15 seconds. The internal `/metrics`
-endpoint provides uptime, workers, responses by status and the request duration
-histogram. The internal `/process-metrics` route reads process CPU time from
-`getrusage()` and resident memory from Linux `/proc/self/status`. Request counts
-include health checks and monitoring requests. Rates and latency percentiles
-need at least two samples.
+At image build time, [dashboard.py](monitoring/dashboard.py) adapts the
+[shared runtime dashboard](../observability/grafana/dashboards/php-rs-runtime-dashboard.json)
+for `php-rs serve`. The public version uses HTTP server health and worker counts
+in place of FPM pool data. It adds response status, HTTP latency percentiles
+and totals since startup. Change the shared JSON for changes common to both
+dashboards. Rebuild the Grafana image to apply them.
+
+The dashboard refreshes every 30 seconds. Prometheus scrapes the server's
+native `/metrics` endpoint every five seconds. VM completions include application
+health checks. The HTTP request total also includes the native metrics scrapes,
+which bypass the VM. CPU usage is relative to one core. Rates and percentiles
+need at least two samples. GC pause percentiles require a collection in the
+five-minute window. Idle fiber counters can stay at zero.
 
 Grafana runs with an anonymous Viewer and no initial admin, login, signup or
 editable data source. Its database lives in memory and is recreated from the
