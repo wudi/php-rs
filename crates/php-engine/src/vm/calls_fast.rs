@@ -522,6 +522,98 @@ impl Vm<'_> {
         Some(value)
     }
 
+    #[inline(always)]
+    fn composed_chain_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        outer_oa: &crate::opcode::OpArrayRef,
+        plan: crate::opcode::LeafPlan,
+        sends: &[Op],
+        result: Operand,
+    ) -> Option<Zval> {
+        let crate::opcode::LeafPlan::ComposedChainNumeric {
+            call_ip,
+            inner_literal,
+            code,
+            literal,
+        } = plan
+        else {
+            return None;
+        };
+        if sends.len() != 2
+            || func.params.len() != 2
+            || func.params.iter().any(|param| {
+                param.by_ref || param.default.is_some() || param.variadic || param.ty.is_some()
+            })
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let frame = &self.frames[fi];
+        let value = |send: &Op| -> Option<&Zval> {
+            match send.op1 {
+                Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                _ => None,
+            }
+        };
+        let left = value(&sends[0])?;
+        let right = value(&sends[1])?;
+        if !matches!(left, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+            || !matches!(right, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+        {
+            return None;
+        }
+        let inner = outer_oa.cached_function(call_ip as usize)?;
+        if inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
+            return None;
+        }
+        let FuncBody::User(inner_oa) = &inner.body else {
+            return None;
+        };
+        if !inner_oa.auto_globals.is_empty() || inner.is_variadic() {
+            return None;
+        }
+        let crate::opcode::LeafPlan::LocalChainNumeric { first, second } = inner_oa.leaf_plan()
+        else {
+            return None;
+        };
+        if inner.params.len() != 3
+            || inner.params.iter().any(|param| {
+                param.by_ref || param.default.is_some() || param.variadic || param.ty.is_some()
+            })
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, &inner, Operand::Unused)?;
+        let third = outer_oa.literals.get(inner_literal as usize)?;
+        if !matches!(third, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+            return None;
+        }
+        let mut value = super::ops::plain_numeric_result(first, left, right)?;
+        value = super::ops::plain_numeric_result(second, &value, third)?;
+        if inner
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        let rhs = outer_oa.literals.get(literal as usize)?;
+        let value = super::ops::plain_numeric_result(code, &value, rhs)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
     /// Both callers validated the positional sends and the plan's arity.
     #[inline(always)]
     fn try_value_leaf(
@@ -537,6 +629,16 @@ impl Vm<'_> {
             return None;
         }
         let plan = func.op_array()?.leaf_plan();
+        if matches!(plan, crate::opcode::LeafPlan::ComposedChainNumeric { .. }) {
+            return self.composed_chain_numeric_leaf_value(
+                fi,
+                func,
+                func.op_array()?,
+                plan,
+                sends,
+                result,
+            );
+        }
         if let crate::opcode::LeafPlan::NumericChain { code, args } = plan {
             if sends.len() != args as usize
                 || func.params.iter().any(|param| {
@@ -1723,6 +1825,7 @@ impl Vm<'_> {
                         | crate::opcode::LeafPlan::LocalBinaryNumeric { .. }
                         | crate::opcode::LeafPlan::LocalChainNumeric { .. }
                         | crate::opcode::LeafPlan::NumericChain { .. }
+                        | crate::opcode::LeafPlan::ComposedChainNumeric { .. }
                 );
                 if numeric_leaf
                     && leaf_plan.accepts_value_args(sends.len())

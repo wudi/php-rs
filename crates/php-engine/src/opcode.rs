@@ -1520,6 +1520,14 @@ pub(crate) enum LeafPlan {
         code: Opcode,
         args: u8,
     },
+    /// A fixed three-argument numeric chain call feeds one outer arithmetic
+    /// operation with a literal.
+    ComposedChainNumeric {
+        call_ip: u32,
+        inner_literal: u32,
+        code: Opcode,
+        literal: u32,
+    },
     /// A local is initialized from the first parameter and updated by the
     /// second parameter before it reaches RETURN.
     LocalBinaryNumeric {
@@ -1588,6 +1596,7 @@ impl LeafPlan {
             | Self::ConditionalNumeric { .. } => count == 1,
             Self::LocalChainNumeric { .. } => count == 3,
             Self::NumericChain { args, .. } => count == args as usize,
+            Self::ComposedChainNumeric { .. } => count == 2,
             Self::ArrayKeyPredicate
             | Self::BinaryNumeric { .. }
             | Self::LocalBinaryNumeric { .. } => count == 2,
@@ -1796,6 +1805,57 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
     {
         return LeafPlan::ComposedUnaryNumeric {
             call_ip: 1,
+            code: outer.code,
+            literal,
+        };
+    }
+    if let [first, second, init, send_a, send_b, send_c, call, outer, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && matches!(
+            init.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        )
+        && matches!(init.op2, Operand::Const(_))
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && send_c.code == Opcode::SendVal
+        && send_c.op2.is_unused()
+        && send_c.ext & crate::compile::expr::SEND_ARGS == 3
+        && let Operand::Const(inner_literal) = send_c.op1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && call.result == outer.op1
+        && matches!(outer.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && let Operand::Const(literal) = outer.op2
+        && matches!(outer.result, Operand::Tmp(_))
+        && returns(8, outer.result)
+        && matches!(
+            payload.literals.get(literal as usize),
+            Some(Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+        )
+        && matches!(
+            payload.literals.get(inner_literal as usize),
+            Some(Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+        )
+    {
+        return LeafPlan::ComposedChainNumeric {
+            call_ip: 2,
+            inner_literal,
             code: outer.code,
             literal,
         };
