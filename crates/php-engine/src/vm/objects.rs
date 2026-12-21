@@ -172,7 +172,7 @@ pub(super) fn read_dynamic_property(o: &ZObj, op: &Op, literals: &[Zval]) -> Opt
 
 /// Move a temporary only after checking the existing bucket. Release the
 /// previous value after both the table and object borrows have ended.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn overwrite_dynamic_property(
     this: Option<&ZObj>,
     locals: &[Zval],
