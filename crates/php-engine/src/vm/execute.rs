@@ -4288,7 +4288,7 @@ impl Vm<'_> {
                     }
                     Opcode::DoFcall => {
                         self.frames[fi].ip = ip as u32 + 1;
-                        let pure_unary_call = ip >= 3
+                        let pure_numeric_leaf_call = ip >= 3
                             && ops[ip - 3].ext == crate::opcode::FUSE_PURE_NUMERIC_CALL
                             && self.frames[fi].calls.last().is_some_and(|call| {
                                 matches!(
@@ -4297,11 +4297,12 @@ impl Vm<'_> {
                                         if matches!(
                                             callee.leaf_plan(),
                                             crate::opcode::LeafPlan::UnaryNumeric { .. }
+                                                | crate::opcode::LeafPlan::ConditionalNumeric { .. }
                                         )
                                 )
                             });
-                        direct_call = if pure_unary_call {
-                            self.try_pending_pure_unary_leaf(fi, op)
+                        direct_call = if pure_numeric_leaf_call {
+                            self.try_pending_pure_numeric_leaf(fi, op)
                                 || self.try_fast_do_fcall_user(fi, op)
                         } else {
                             self.try_fast_do_fcall_user(fi, op)

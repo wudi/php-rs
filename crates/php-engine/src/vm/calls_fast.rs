@@ -395,6 +395,71 @@ impl Vm<'_> {
         Some(value)
     }
 
+    #[inline(always)]
+    fn conditional_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        plan: crate::opcode::LeafPlan,
+        literals: &[Zval],
+        value: &Zval,
+        result: Operand,
+    ) -> Option<Zval> {
+        let crate::opcode::LeafPlan::ConditionalNumeric {
+            compare,
+            compare_literal,
+            then_code,
+            then_literal,
+            else_code,
+            else_literal,
+        } = plan
+        else {
+            return None;
+        };
+        let param = func.params.first()?;
+        if func.params.len() != 1
+            || param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || !matches!(value, Zval::Long(_))
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let Zval::Long(input) = value else {
+            return None;
+        };
+        let Zval::Long(bound) = literals.get(compare_literal as usize)? else {
+            return None;
+        };
+        let take_then = match compare {
+            Opcode::IsSmaller => input < bound,
+            Opcode::IsSmallerOrEqual => input <= bound,
+            _ => return None,
+        };
+        let (code, literal) = if take_then {
+            (then_code, then_literal)
+        } else {
+            (else_code, else_literal)
+        };
+        let rhs = literals.get(literal as usize)?;
+        let value = super::ops::plain_numeric_result(code, value, rhs)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
     /// Both callers validated the positional sends and the plan's arity.
     #[inline(always)]
     fn try_value_leaf(
@@ -446,6 +511,22 @@ impl Vm<'_> {
                 _ => return None,
             };
             return self.unary_numeric_leaf_value(fi, func, code, value, result);
+        }
+        if matches!(plan, crate::opcode::LeafPlan::ConditionalNumeric { .. }) {
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            return self.conditional_numeric_leaf_value(
+                fi,
+                func,
+                plan,
+                &frame.oa.as_ref()?.literals,
+                value,
+                result,
+            );
         }
         if plan != crate::opcode::LeafPlan::ReturnArgument {
             return self.array_predicate(fi, func, sends, result);
@@ -1290,7 +1371,7 @@ impl Vm<'_> {
     /// A pure scalar expression has already filled a pending positional
     /// argument. Omit only the user frame, keeping the ordinary expression
     /// and SEND side effects intact.
-    pub(super) fn try_pending_pure_unary_leaf(&mut self, fi: usize, op: &Op) -> bool {
+    pub(super) fn try_pending_pure_numeric_leaf(&mut self, fi: usize, op: &Op) -> bool {
         let Some(call_ip) = self.frames[fi].ip.checked_sub(1).map(|ip| ip as usize) else {
             return false;
         };
@@ -1322,14 +1403,33 @@ impl Vm<'_> {
         if !callee_oa.auto_globals.is_empty() || call.func.is_variadic() {
             return false;
         }
-        let crate::opcode::LeafPlan::UnaryNumeric { code } = callee_oa.leaf_plan() else {
+        let plan = callee_oa.leaf_plan();
+        if !matches!(
+            plan,
+            crate::opcode::LeafPlan::UnaryNumeric { .. }
+                | crate::opcode::LeafPlan::ConditionalNumeric { .. }
+        ) {
             return false;
-        };
+        }
         let Some(argument) = call.args.first() else {
             return false;
         };
-        let Some(value) = self.unary_numeric_leaf_value(fi, &call.func, code, argument, op.result)
-        else {
+        let value = match plan {
+            crate::opcode::LeafPlan::UnaryNumeric { code } => {
+                self.unary_numeric_leaf_value(fi, &call.func, code, argument, op.result)
+            }
+            crate::opcode::LeafPlan::ConditionalNumeric { .. } => self
+                .conditional_numeric_leaf_value(
+                    fi,
+                    &call.func,
+                    plan,
+                    &callee_oa.literals,
+                    argument,
+                    op.result,
+                ),
+            _ => None,
+        };
+        let Some(value) = value else {
             return false;
         };
         self.frames[fi].calls.pop();

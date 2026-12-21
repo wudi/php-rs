@@ -1492,6 +1492,16 @@ pub(crate) enum LeafPlan {
     UnaryNumeric {
         code: Opcode,
     },
+    /// A scalar parameter selects one of two arithmetic returns by an integer
+    /// comparison against a literal.
+    ConditionalNumeric {
+        compare: Opcode,
+        compare_literal: u32,
+        then_code: Opcode,
+        then_literal: u32,
+        else_code: Opcode,
+        else_literal: u32,
+    },
     /// A local is initialized from the first parameter and updated by the
     /// second parameter before it reaches RETURN.
     LocalBinaryNumeric {
@@ -1556,7 +1566,10 @@ impl LeafPlan {
         matches!(
             (self, count),
             (Self::ReturnArgument | Self::ArrayPredicate { .. }, 1)
-                | (Self::UnaryNumeric { .. }, 1)
+                | (
+                    Self::UnaryNumeric { .. } | Self::ConditionalNumeric { .. },
+                    1
+                )
                 | (Self::ArrayKeyPredicate | Self::BinaryNumeric { .. }, 2)
                 | (Self::LocalBinaryNumeric { .. }, 2)
         )
@@ -1692,6 +1705,50 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && returns(2, binary.result)
     {
         return LeafPlan::UnaryNumeric { code: binary.code };
+    }
+    if let [first, compare, branch, then_op, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && matches!(compare.code, Opcode::IsSmaller | Opcode::IsSmallerOrEqual)
+        && compare.op1 == first.result
+        && let Operand::Const(compare_literal) = compare.op2
+        && let Operand::Tmp(compare_result) = compare.result
+        && branch.code == Opcode::JmpZ
+        && branch.op1 == Operand::Tmp(compare_result)
+        && (branch.jmp as usize) > 4
+        && (branch.jmp as usize) < ops.len()
+        && matches!(then_op.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && then_op.op1 == first.result
+        && let Operand::Const(then_literal) = then_op.op2
+        && matches!(then_op.result, Operand::Tmp(_))
+        && returns(4, then_op.result)
+        && let Some(else_op) = ops.get(branch.jmp as usize)
+        && matches!(else_op.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && else_op.op1 == first.result
+        && let Operand::Const(else_literal) = else_op.op2
+        && matches!(else_op.result, Operand::Tmp(_))
+        && returns(branch.jmp as usize + 1, else_op.result)
+        && matches!(
+            payload.literals.get(compare_literal as usize),
+            Some(Zval::Long(_))
+        )
+        && matches!(
+            payload.literals.get(then_literal as usize),
+            Some(Zval::Long(_))
+        )
+        && matches!(
+            payload.literals.get(else_literal as usize),
+            Some(Zval::Long(_))
+        )
+    {
+        return LeafPlan::ConditionalNumeric {
+            compare: compare.code,
+            compare_literal,
+            then_code: then_op.code,
+            then_literal,
+            else_code: else_op.code,
+            else_literal,
+        };
     }
     if let [first, second, init, update, ret, ..] = &ops[..]
         && first.code == Opcode::Recv
