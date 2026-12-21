@@ -2,8 +2,10 @@
 
 A PHP 8.5 interpreter written in Rust.
 
-php-rs is a work in progress. It targets behavior compatible with PHP
-8.5.15-dev at php-src commit `3a62728f53b`.
+Compatible with PHP 8.5.15-dev at php-src commit `3a62728f53b`.
+
+> [!WARNING]
+> php-rs is work in process and not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
 ## Get started
 
