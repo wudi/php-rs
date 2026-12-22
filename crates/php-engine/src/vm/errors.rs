@@ -806,6 +806,8 @@ impl Vm<'_> {
         provide_object: bool,
         ignore_args: bool,
     ) -> ZArray {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.trace_requests);
         #[cfg(not(target_os = "wasi"))]
         let lens = crate::builtins::fiber::splice_frames(self);
         let out = self.debug_backtrace_inner(skip, provide_object, ignore_args);

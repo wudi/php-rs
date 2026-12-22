@@ -14,7 +14,7 @@ use crate::class::{
 };
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::{CClass, CExpr};
-use crate::func::{Func, FuncBody, FuncRef, acc};
+use crate::func::{Func, FuncRef, acc};
 use crate::zval::{ZStr, Zval};
 
 pub fn valid_class_name(name: &[u8]) -> bool {
@@ -253,7 +253,7 @@ impl Vm<'_> {
             self.link_error(msg, decl);
             return None;
         }
-        let ce = match self.link_class(decl, decl_ref, early) {
+        let ce = match self.link_class(decl, decl_ref, early, &lc) {
             Some(ce) => ce,
             None => {
                 // a failed link removes the class from the table
@@ -266,7 +266,11 @@ impl Vm<'_> {
             }
         };
         self.classes.insert(lc.clone(), ce.clone());
-        self.class_order.push(lc.clone());
+        // Internal declarations already have a position in the module
+        // registry. Lazy linking must not append a second visible name.
+        if !internal {
+            self.class_order.push(lc.clone());
+        }
         // `ACC_NEARLY_LINKED` path only: a class without unresolved
         // variance must not drain `CG(delayed_autoloads)` — those names belong
         // to a class still mid-`load_delayed_classes` above us on the stack.
@@ -276,7 +280,9 @@ impl Vm<'_> {
             // would (so an autoloader's trailing `var_dump(new Self)` never
             // runs against a half-linked entry).
             self.classes.remove(&lc);
-            self.class_order.pop();
+            if !internal {
+                self.class_order.pop();
+            }
             self.delayed_obligations.remove(&ce.id);
             self.unresolved_variance.remove(&ce.id);
             self.recording_errors = None;
@@ -293,6 +299,7 @@ impl Vm<'_> {
         decl: &ClassDecl,
         decl_ref: Option<&crate::compile::ClassDeclRef>,
         early: bool,
+        lc_name: &ZStr,
     ) -> Option<Rc<ClassEntry>> {
         // taken first: linking may recursively load builtin parents
         let own_builtin = self.pending_builtin.take();
@@ -331,10 +338,18 @@ impl Vm<'_> {
         // triggers can already see it -- unlinked, and (as in PHP) with its
         // parent only known by name.
         let id = reserve_class_id(&name);
-        crate::class::register_unlinked_pending(id, &name, decl.parent.as_ref(), &decl.interfaces);
-        self.linking.insert(name.to_ascii_lowercase(), id);
+        // The reserved slot already contains the name-only view.
+        if decl.parent.is_some() || !decl.interfaces.is_empty() {
+            crate::class::register_unlinked_pending(
+                id,
+                &name,
+                decl.parent.as_ref(),
+                &decl.interfaces,
+            );
+        }
+        self.linking.insert(lc_name.clone(), id);
         self.classes
-            .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
+            .insert(lc_name.clone(), crate::class::class_by_id(id));
         // A previous variance check may have recorded this CE in
         // `CG(unlinked_uses)` while it was still in the table from a failed
         // attempt; clear that marker for a fresh link (do_link_class).
@@ -440,6 +455,83 @@ impl Vm<'_> {
             }
             None => None,
         };
+        // Dependency lookup can invoke user autoloaders. Resolve traits after
+        // the parent and before interfaces (inheritance.c:3529).
+        let mut traits: Vec<Rc<ClassEntry>> = Vec::new();
+        for tname in &decl.traits {
+            let tc = match self.find_class(tname) {
+                Some(c) => c,
+                None => {
+                    if self.ext.opcache.preload_linking {
+                        self.ext.opcache.preload_link_error = Some((
+                            format!("Unknown trait {}", tname.c_str()),
+                            decl.filename.clone(),
+                            decl.line_start,
+                        ));
+                        return None;
+                    }
+                    if self.exception.is_none() {
+                        self.throw_error_bytes(
+                            "Error",
+                            &[b"Trait \"".as_slice(), tname, b"\" not found"].concat(),
+                        );
+                    }
+                    return None;
+                }
+            };
+            if !tc.is_trait() {
+                // `do_traits_method_binding` throws this, so the class
+                // link aborts with an uncaught Error instead of a compile fatal
+                self.throw_error_bytes(
+                    "Error",
+                    format!(
+                        "{} cannot use {} - it is not a trait",
+                        name.c_str(),
+                        tc.name.c_str()
+                    )
+                    .as_bytes(),
+                );
+                // the error carries the declaration's location
+                if let Some(ex) = self.exception.take() {
+                    set_ex_prop(
+                        &ex,
+                        crate::vm::errors::EX_FILE,
+                        Zval::Str(decl.filename.clone()),
+                    );
+                    set_ex_prop(
+                        &ex,
+                        crate::vm::errors::EX_LINE,
+                        Zval::Long(decl.line_start as i64),
+                    );
+                    self.exception = Some(ex);
+                }
+                return None;
+            }
+            if tc.flags & cflags::DEPRECATED != 0 {
+                // `use_of_deprecated_trait` (inheritance.c:3545);
+                // the message names the class that uses the trait
+                if let Some((since, message)) = deprecation_suffix(self, &tc.attrs, Some(&tc)) {
+                    let mut msg = format!(
+                        "Trait {} used by {} is deprecated",
+                        tc.name.c_str(),
+                        name.c_str()
+                    );
+                    if !since.is_empty() {
+                        msg.push_str(&format!(" since {since}"));
+                    }
+                    if !message.is_empty() {
+                        msg.push_str(&format!(", {message}"));
+                    }
+                    let file = decl.filename.clone();
+                    self.error_at(E::USER_DEPRECATED, &msg, file, decl.line_start);
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+            }
+            traits.push(tc);
+        }
+
         // interfaces
         let mut ifaces: Vec<Rc<ClassEntry>> = Vec::new();
         let mut iface_names = decl.interfaces.clone();
@@ -596,81 +688,6 @@ impl Vm<'_> {
             }
             ifaces.push(ic);
         }
-        // traits
-        let mut traits: Vec<Rc<ClassEntry>> = Vec::new();
-        for tname in &decl.traits {
-            let tc = match self.find_class(tname) {
-                Some(c) => c,
-                None => {
-                    if self.ext.opcache.preload_linking {
-                        self.ext.opcache.preload_link_error = Some((
-                            format!("Unknown trait {}", tname.c_str()),
-                            decl.filename.clone(),
-                            decl.line_start,
-                        ));
-                        return None;
-                    }
-                    if self.exception.is_none() {
-                        self.throw_error_bytes(
-                            "Error",
-                            &[b"Trait \"".as_slice(), tname, b"\" not found"].concat(),
-                        );
-                    }
-                    return None;
-                }
-            };
-            if !tc.is_trait() {
-                // `do_traits_method_binding` throws this, so the class
-                // link aborts with an uncaught Error instead of a compile fatal
-                self.throw_error_bytes(
-                    "Error",
-                    format!(
-                        "{} cannot use {} - it is not a trait",
-                        name.c_str(),
-                        tc.name.c_str()
-                    )
-                    .as_bytes(),
-                );
-                // the error carries the declaration's location
-                if let Some(ex) = self.exception.take() {
-                    set_ex_prop(
-                        &ex,
-                        crate::vm::errors::EX_FILE,
-                        Zval::Str(decl.filename.clone()),
-                    );
-                    set_ex_prop(
-                        &ex,
-                        crate::vm::errors::EX_LINE,
-                        Zval::Long(decl.line_start as i64),
-                    );
-                    self.exception = Some(ex);
-                }
-                return None;
-            }
-            if tc.flags & cflags::DEPRECATED != 0 {
-                // `use_of_deprecated_trait` (inheritance.c:3545);
-                // the message names the class that uses the trait
-                if let Some((since, message)) = deprecation_suffix(self, &tc.attrs, Some(&tc)) {
-                    let mut msg = format!(
-                        "Trait {} used by {} is deprecated",
-                        tc.name.c_str(),
-                        name.c_str()
-                    );
-                    if !since.is_empty() {
-                        msg.push_str(&format!(" since {since}"));
-                    }
-                    if !message.is_empty() {
-                        msg.push_str(&format!(", {message}"));
-                    }
-                    let file = decl.filename.clone();
-                    self.error_at(E::USER_DEPRECATED, &msg, file, decl.line_start);
-                    if self.exception.is_some() {
-                        return None;
-                    }
-                }
-            }
-            traits.push(tc);
-        }
 
         // `add_stringable_interface` happens before inheritance checks in
         // PHP, so the unlinked view used by variance must expose it too.
@@ -714,11 +731,13 @@ impl Vm<'_> {
             return Some(ce);
         }
 
-        // the parent is known now: `unlinked_instanceof` follows it from here.
-        // `self.classes` holds the *previous* placeholder, so refresh it.
-        crate::class::register_unlinked(id, &name, parent.clone(), ifaces.clone(), decl.flags);
-        self.classes
-            .insert(name.to_ascii_lowercase(), crate::class::class_by_id(id));
+        // Refresh the unlinked view when dependencies or flags add information
+        // for `unlinked_instanceof`. Keep the original slot for a plain class.
+        if parent.is_some() || !ifaces.is_empty() || decl.flags != 0 {
+            crate::class::register_unlinked(id, &name, parent.clone(), ifaces.clone(), decl.flags);
+            self.classes
+                .insert(lc_name.clone(), crate::class::class_by_id(id));
+        }
         // `add_dependency_obligation`: a parent / interface that is still
         // nearly-linked (unresolved variance) must finish before this class
         // does — otherwise a child of a delayed class can complete and dump
@@ -916,7 +935,7 @@ impl Vm<'_> {
         }
 
         // own properties (enums get readonly `name` / `value`)
-        let mut own_props: Vec<(crate::compile::PropDecl, Option<ZStr>)> = Vec::new();
+        let mut own_props = Vec::with_capacity(decl.props.len());
         if decl.kind == php_ast::ClassKind::Enum {
             let mk = |n: &str, ty: crate::types::TypeDecl| crate::compile::PropDecl {
                 name: ZStr::from(n),
@@ -928,31 +947,30 @@ impl Vm<'_> {
                 doc: None,
                 line: decl.line_start,
             };
-            own_props.push((
-                mk(
-                    "name",
-                    crate::types::TypeDecl::simple(crate::types::mask::STRING),
-                ),
-                None,
+            own_props.push(mk(
+                "name",
+                crate::types::TypeDecl::simple(crate::types::mask::STRING),
             ));
             if decl.enum_backing != 0 {
-                own_props.push((
-                    mk("value", crate::types::TypeDecl::simple(decl.enum_backing)),
-                    None,
+                own_props.push(mk(
+                    "value",
+                    crate::types::TypeDecl::simple(decl.enum_backing),
                 ));
             }
         }
-        own_props.extend(decl.props.iter().map(|p| (p.clone(), None)));
+        own_props.extend(decl.props.iter().cloned());
         // `do_traits_property_binding`: a trait property that collides
         // with one the class already has must match it exactly, including the
         // default value. `origins` maps each inserted name to the class that
         // literally declared it, which is what the message names first.
         let mut prop_origins: IndexMap<ZStr, u32> = IndexMap::default();
-        for p in &decl.props {
-            prop_origins.insert(p.name.clone(), id);
-        }
-        for (pn, pi) in b.props.iter() {
-            prop_origins.entry(pn.clone()).or_insert(pi.origin);
+        if !traits.is_empty() {
+            for p in &decl.props {
+                prop_origins.insert(p.name.clone(), id);
+            }
+            for (pn, pi) in b.props.iter() {
+                prop_origins.entry(pn.clone()).or_insert(pi.origin);
+            }
         }
         for t in &traits {
             for (pn, pi) in &t.props {
@@ -962,8 +980,8 @@ impl Vm<'_> {
                 if pi.hooks.iter().any(|h| h.is_some()) {
                     let colliding = own_props
                         .iter()
-                        .find(|(p, _)| p.name == *pn)
-                        .is_some_and(|(p, _)| p.hooks.iter().any(|h| h.is_some()))
+                        .find(|p| p.name == *pn)
+                        .is_some_and(|p| p.hooks.iter().any(|h| h.is_some()))
                         || prop_origins.contains_key(pn)
                             && b.props
                                 .get(pn)
@@ -1015,10 +1033,7 @@ impl Vm<'_> {
                     (None, None) => true,
                     _ => false,
                 };
-                let existing_own = own_props
-                    .iter()
-                    .position(|(p, _)| p.name == *pn)
-                    .map(|i| &own_props[i].0);
+                let existing_own = own_props.iter().find(|p| p.name == *pn);
                 if let Some(cp) = existing_own
                     && cp.hooks.iter().any(|h| h.is_some()) == pi.hooks.iter().any(|h| h.is_some())
                     && !cp.hooks.iter().any(|h| h.is_some())
@@ -1043,19 +1058,16 @@ impl Vm<'_> {
                         );
                         return None;
                     }
-                    own_props.push((
-                        crate::compile::PropDecl {
-                            name: pn.clone(),
-                            flags: pi.flags,
-                            ty: pi.ty.clone(),
-                            default: pi.default.borrow().clone(),
-                            hooks: pi.hooks.clone(),
-                            attrs: pi.attrs.clone(),
-                            doc: pi.doc.clone(),
-                            line: decl.line_start,
-                        },
-                        Some(t.name.clone()),
-                    ));
+                    own_props.push(crate::compile::PropDecl {
+                        name: pn.clone(),
+                        flags: pi.flags,
+                        ty: pi.ty.clone(),
+                        default: pi.default.borrow().clone(),
+                        hooks: pi.hooks.clone(),
+                        attrs: pi.attrs.clone(),
+                        doc: pi.doc.clone(),
+                        line: decl.line_start,
+                    });
                     prop_origins.insert(pn.clone(), t.id);
                     continue;
                 };
@@ -1099,7 +1111,7 @@ impl Vm<'_> {
                 }
             }
         }
-        for (pd, _from_trait) in own_props {
+        for pd in own_props {
             let is_static = pd.flags & acc::STATIC != 0;
             let parent_info = b.props.get(&pd.name).cloned();
             let mut flags = pd.flags;
@@ -1407,13 +1419,13 @@ impl Vm<'_> {
                 name: pd.name.clone(),
                 flags,
                 slot,
-                ty: pd.ty.clone(),
+                ty: pd.ty,
                 ce: id,
                 has_default: pd.default.is_some(),
-                default: RefCell::new(pd.default.clone()),
+                default: RefCell::new(pd.default),
                 hooks,
-                attrs: pd.attrs.clone(),
-                doc: pd.doc.clone(),
+                attrs: pd.attrs,
+                doc: pd.doc,
                 origin: id,
             });
             if !is_static {
@@ -1423,7 +1435,7 @@ impl Vm<'_> {
                     b.slots.push(info.clone());
                 }
             }
-            b.props.insert(pd.name.clone(), info);
+            b.props.insert(pd.name, info);
         }
         // `inheritance_check_override` for hooks: an `#[\Override]` that
         // inheritance did not satisfy has no matching parent hook (traits are
@@ -1659,7 +1671,7 @@ impl Vm<'_> {
         }
 
         // own methods
-        let mut own: IndexMap<ZStr, FuncRef> = IndexMap::default();
+        let mut own = IndexMap::with_capacity_and_hasher(decl.methods.len(), Default::default());
         for m in &decl.methods {
             let mut f = (**m).clone();
             f.scope = Some(id);
@@ -1706,7 +1718,10 @@ impl Vm<'_> {
             }
             own.insert(lc, f);
         }
-        // inheritance checks + merge
+        // Without inherited methods the declaration table is already final.
+        if b.methods.is_empty() {
+            b.methods = std::mem::take(&mut own);
+        }
         for (lc, f) in own {
             if let Some(pf) = b.methods.get(&lc).cloned() {
                 // the trait's abstract declaration is a requirement, already
@@ -1776,16 +1791,26 @@ impl Vm<'_> {
                 }
             }
         }
-        // `implement_iterator` / `implement_aggregate`: a class
-        // (or enum) cannot implement both; interfaces may extend both
+        // The resolved list includes inherited interfaces and their ancestors.
+        // Looking up unrelated builtins here would lazily assign class IDs on
+        // a link miss but skip those IDs on a worker cache hit.
+        let mut iterator = false;
+        let mut aggregate = false;
+        let mut traversable = false;
+        for interface in &b.interfaces {
+            match interface.lcname.as_bytes() {
+                b"iterator" => iterator = true,
+                b"iteratoraggregate" => aggregate = true,
+                b"traversable" => traversable = true,
+                _ => {}
+            }
+        }
+        // Interfaces may extend both, but classes and enums cannot.
         if matches!(
             decl.kind,
             php_ast::ClassKind::Class | php_ast::ClassKind::Enum
-        ) && let (Some(it), Some(agg)) = (
-            self.find_class(b"Iterator"),
-            self.find_class(b"IteratorAggregate"),
-        ) && b.interfaces.iter().any(|y| y.id == it.id)
-            && b.interfaces.iter().any(|y| y.id == agg.id)
+        ) && iterator
+            && aggregate
         {
             self.link_error(
                 format!(
@@ -2160,13 +2185,9 @@ impl Vm<'_> {
         // IteratorAggregate (E_CORE_ERROR reports Unknown on line 0)
         if decl.kind != php_ast::ClassKind::Interface
             && flags & cflags::ABSTRACT == 0
-            && b.interfaces
-                .iter()
-                .any(|i| i.lcname.as_bytes() == b"traversable")
-            && !b
-                .interfaces
-                .iter()
-                .any(|i| matches!(i.lcname.as_bytes(), b"iterator" | b"iteratoraggregate"))
+            && traversable
+            && !iterator
+            && !aggregate
         {
             let msg = format!(
                 "{} {} must implement interface Traversable as part of either Iterator or IteratorAggregate",
@@ -2188,7 +2209,6 @@ impl Vm<'_> {
 
         // ACC_NOT_SERIALIZABLE covers internal declarations, anonymous
         // classes, and descendants of classes with this flag.
-        let lc_name = name.to_ascii_lowercase();
         if decl.flags & cflags::ANON != 0
             || parent
                 .as_ref()
@@ -2196,9 +2216,9 @@ impl Vm<'_> {
             || (decl.flags & cflags::INTERNAL != 0
                 && self
                     .extension_registry()
-                    .class_definition(&lc_name)
+                    .class_definition(lc_name)
                     .is_none()
-                && crate::builtins::declarations::is_not_serializable(&lc_name))
+                && crate::builtins::declarations::is_not_serializable(lc_name))
         {
             flags |= cflags::NOT_SERIALIZABLE;
         }
@@ -2206,9 +2226,9 @@ impl Vm<'_> {
         if decl.flags & cflags::INTERNAL != 0
             && self
                 .extension_registry()
-                .class_definition(&lc_name)
+                .class_definition(lc_name)
                 .is_none()
-            && crate::builtins::declarations::is_strict_properties(&lc_name)
+            && crate::builtins::declarations::is_strict_properties(lc_name)
         {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
         }
@@ -2320,7 +2340,7 @@ impl Vm<'_> {
         });
         let _ = b.defaults_n;
         register_class(ce.clone());
-        self.linking.remove(&name.to_ascii_lowercase());
+        self.linking.remove(lc_name);
         if let Some(bc) = builtin
             && let Some(on_inherit) = bc.on_inherit
         {
@@ -3150,6 +3170,9 @@ pub use super::classes_variance::VarianceObligation;
 /// PHP appends inherited members after the class's own, so a listing walks
 /// own entries first (in declaration order) then the inherited ones.
 fn own_first<T>(map: IndexMap<ZStr, T>, own: impl Fn(&T) -> bool) -> IndexMap<ZStr, T> {
+    if map.values().is_sorted_by_key(|v| !own(v)) {
+        return map;
+    }
     let mut mine = IndexMap::with_capacity_and_hasher(map.len(), Default::default());
     let mut rest = Vec::new();
     for (k, v) in map {
@@ -3256,12 +3279,10 @@ fn rebind_hooks(h: &[Option<FuncRef>; 2], id: u32) -> [Option<FuncRef>; 2] {
 }
 
 pub(crate) fn build_magic(methods: &IndexMap<ZStr, FuncRef>) -> Magic {
-    let get = |n: &[u8]| {
-        methods
-            .get(n)
-            .cloned()
-            .filter(|f| !matches!(f.body, FuncBody::None) || true)
-    };
+    if methods.keys().all(|name| !name.starts_with(b"__")) {
+        return Magic::default();
+    }
+    let get = |n: &[u8]| methods.get(n).cloned();
     Magic {
         ctor: get(b"__construct"),
         dtor: get(b"__destruct"),

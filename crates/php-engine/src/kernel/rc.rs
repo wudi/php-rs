@@ -24,6 +24,13 @@ fn rc_bin<T>() -> u8 {
 
 #[inline(always)]
 unsafe fn free_rc_inner<T>(ptr: NonNull<RcInner<T>>) {
+    #[cfg(test)]
+    {
+        // SAFETY: the payload address is used only as an identity. The
+        // implicit weak count kept this allocation alive through destruction.
+        let address = unsafe { ptr::addr_of!((*ptr.as_ptr()).value) };
+        crate::mem::SlabObservation::release(address as usize);
+    }
     let bin = rc_bin::<T>();
     let actual = if bin == LARGE_BIN {
         size_of::<RcInner<T>>().next_multiple_of(8)
@@ -96,6 +103,10 @@ impl<T> KernelRc<T> {
             ptr,
             _marker: PhantomData,
         };
+        // Cyclic object allocations have no separate payload ticket. The
+        // test allocator observes their full physical weak-header lifetime.
+        #[cfg(test)]
+        crate::mem::SlabObservation::new(bytes, false).attach(init_weak.as_ptr() as usize);
         let value = data_fn(&init_weak);
         unsafe {
             ptr::addr_of_mut!((*ptr.as_ptr()).value).write(value);

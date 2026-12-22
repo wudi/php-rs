@@ -304,7 +304,7 @@ fn set_ro_prop(o: &ZObj, name: &[u8], v: Zval) {
     let ce = o.ce().clone();
     if let Some(i) = ce.slots.iter().position(|p| p.name.as_bytes() == name) {
         o.props.borrow_mut()[i] = v;
-        o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+        o.set_slot_flag(i, SLOT_RO_INIT);
     }
 }
 
@@ -1010,7 +1010,7 @@ fn new_validation_error(
     for (name, v) in vals {
         if let Some(i) = ce.slots.iter().position(|p| p.name.as_bytes() == name) {
             o.props.borrow_mut()[i] = v;
-            o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+            o.set_slot_flag(i, SLOT_RO_INIT);
         }
     }
     Zval::Obj(o)
@@ -1043,6 +1043,19 @@ fn fill_errors(vm: &mut Vm) -> (Zval, Option<&'static str>) {
         let context = unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes();
         let Some(&(name, failure)) = ERROR_TYPES.get(id as usize) else {
             continue;
+        };
+        // The reference parses IPv4 parts in a terminated host buffer.
+        // Newer Lexbor logs positions in the original URL, including its tail.
+        let context = if matches!(
+            name,
+            "Ipv4TooManyParts" | "Ipv4NonNumericPart" | "Ipv4OutOfRangePart"
+        ) {
+            context
+                .split(|b| matches!(b, b':' | b'/' | b'?' | b'#' | b'\\'))
+                .next()
+                .unwrap_or_default()
+        } else {
+            context
         };
         let v = new_validation_error(vm, context, name, failure);
         if failure {

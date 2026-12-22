@@ -74,7 +74,7 @@ pub(super) fn property_receiver<'a>(
 }
 
 /// Compound assignments can also carry the result-handling flag.
-#[inline]
+#[inline(always)]
 pub(super) fn cached_write_target<'a>(
     oa: &crate::opcode::OpArray,
     scope: Option<ClassId>,
@@ -88,7 +88,7 @@ pub(super) fn cached_write_target<'a>(
     }
     let site = op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE;
     let (slot, accepted) = oa.property_cache.get_write(site, o.ce().id, scope)?;
-    (o.slot_flags.borrow()[slot] == 0).then_some((o, slot, accepted))
+    (o.slot_flag(slot) == 0).then_some((o, slot, accepted))
 }
 
 /// Update a declared integer only after validating the receiver and the
@@ -172,7 +172,7 @@ pub(super) fn read_dynamic_property(o: &ZObj, op: &Op, literals: &[Zval]) -> Opt
 
 /// Move a temporary only after checking the existing bucket. Release the
 /// previous value after both the table and object borrows have ended.
-#[inline(never)]
+#[inline(always)]
 pub(super) fn overwrite_dynamic_property(
     this: Option<&ZObj>,
     locals: &[Zval],
@@ -248,7 +248,7 @@ pub(super) fn path_property_slot(
             index as usize
         }
     };
-    (object.slot_flags.borrow().get(index).copied() == Some(0)).then_some(index)
+    (object.slot_flag(index) == 0).then_some(index)
 }
 
 fn resolve_path_property(
@@ -674,24 +674,31 @@ impl Vm<'_> {
     }
 
     fn guard_active(o: &ZObj, name: &[u8], kind: u8) -> bool {
-        o.guards
-            .borrow()
-            .iter()
-            .any(|(n, k)| n.as_bytes() == name && k & kind != 0)
+        o.cold.borrow().as_ref().is_some_and(|c| {
+            c.guards
+                .iter()
+                .any(|(n, k)| n.as_bytes() == name && k & kind != 0)
+        })
     }
 
     fn guard_set(o: &ZObj, name: &ZStr, kind: u8, on: bool) {
-        let mut g = o.guards.borrow_mut();
+        let mut cold = o.cold.borrow_mut();
         if on {
+            let g = &mut cold
+                .get_or_insert_with(|| Box::new(crate::object::ObjectCold::default()))
+                .guards;
             if let Some(e) = g.iter_mut().find(|(n, _)| n == name) {
                 e.1 |= kind;
             } else {
                 g.push((name.clone(), kind));
             }
-        } else if let Some(i) = g.iter().position(|(n, _)| n == name) {
-            g[i].1 &= !kind;
-            if g[i].1 == 0 {
-                g.remove(i);
+        } else if let Some(c) = cold.as_mut() {
+            let g = &mut c.guards;
+            if let Some(i) = g.iter().position(|(n, _)| n == name) {
+                g[i].1 &= !kind;
+                if g[i].1 == 0 {
+                    g.remove(i);
+                }
             }
         }
     }
@@ -947,7 +954,7 @@ impl Vm<'_> {
                     }
                     return value;
                 }
-                let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                let was_unset = o.slot_flag(i) & SLOT_UNSET != 0;
                 // a lazily-initialized slot initializes the object before
                 // __get() can see it (std_read_property's uninit_error)
                 if Self::must_init_slot(o, Some(&info)) {
@@ -1034,10 +1041,7 @@ impl Vm<'_> {
 
     /// The declared slot still carries `IS_PROP_LAZY`.
     fn slot_lazy(o: &ZObj, info: &PropInfoRef) -> bool {
-        o.slot_flags
-            .borrow()
-            .get(info.slot as usize)
-            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
+        o.slot_flag(info.slot as usize) & crate::object::SLOT_LAZY != 0
     }
 
     /// `check_property_access`: a private slot is reachable only from the
@@ -1296,6 +1300,51 @@ impl Vm<'_> {
         }
     }
 
+    /// ASSIGN_OBJ still writes the undefined CV's null value when its
+    /// warning handler throws. Complete ordinary writes without invoking
+    /// a hook, lazy initializer or magic setter under a pending exception.
+    #[cold]
+    pub(super) fn finish_undefined_property_write(&mut self, fi: usize, op: &Op) {
+        let Zval::Str(name) = self.rd_is(fi, op.op2) else {
+            return;
+        };
+        let object = match op.op1 {
+            Operand::Unused => self.frames[fi].this.clone(),
+            Operand::Cv(_) | Operand::Tmp(_) => match self.rd_is(fi, op.op1) {
+                Zval::Obj(o) => Some(o),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(o) = object else { return };
+        let ce = o.ce();
+        let scope = self.scope_of(fi);
+        let ordinary = ce.plain_dynamic_properties
+            && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0
+            && match self.prop_lookup_inner(ce, &name, scope.as_ref(), true) {
+                // Visibility and type checks still run. An access error
+                // chains the warning handler's exception as its previous.
+                PropLookup::Slot(i, _) => {
+                    ce.magic.set.is_none() || o.slot_flag(i) & SLOT_UNSET == 0
+                }
+                PropLookup::Wrong(_) => ce.magic.set.is_none(),
+                PropLookup::Dynamic => {
+                    !ce.props.contains_key(&name)
+                        && (o
+                            .dyn_props
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|table| table.find_str_pos(&name).is_some())
+                            || (ce.magic.set.is_none() && allows_dynamic(ce)))
+                }
+                PropLookup::Hooked(_) => false,
+            };
+        if ordinary {
+            self.write_property(fi, &o, &name, Zval::Null);
+        }
+        o.drop_borrow();
+    }
+
     /// `std_write_property`. Returns the assigned value.
     pub fn write_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, v: Zval) -> Option<Zval> {
         self.write_property_at_site(fi, o, name, v, 0)
@@ -1355,7 +1404,7 @@ impl Vm<'_> {
                 // an uninitialized lazy slot behaves like an unset one for
                 // __set(): the guard runs first (std_write_property)
                 let lazy_undef = cur_undef && crate::builtins::lazy::must_init(o);
-                if ((cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
+                if ((cur_undef && o.slot_flag(i) & SLOT_UNSET != 0)
                     || (lazy_undef && !Self::guard_active(o, name, GUARD_SET)))
                     && let Some(s) = ce.magic.set.clone()
                     && !Self::guard_active(o, name, GUARD_SET)
@@ -1371,7 +1420,7 @@ impl Vm<'_> {
                     // plain slot write; an initialized proxy keeps its
                     // slots lazy so they keep forwarding
                     if crate::builtins::lazy::is_lazy_uninit(o) {
-                        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                        o.clear_slot_flag(i, crate::object::SLOT_LAZY);
                     }
                     return Some(v);
                 }
@@ -1419,11 +1468,11 @@ impl Vm<'_> {
                     self.cache_property_write(fi, site, o, scope, &info, verified_class);
                 }
                 if info.is_readonly() {
-                    o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+                    o.set_slot_flag(i, SLOT_RO_INIT);
                 }
-                o.slot_flags.borrow_mut()[i] &= !(SLOT_UNSET | SLOT_REINIT);
+                o.clear_slot_flag(i, SLOT_UNSET | SLOT_REINIT);
                 if crate::builtins::lazy::is_lazy_uninit(o) {
-                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                    o.clear_slot_flag(i, crate::object::SLOT_LAZY);
                 }
                 // xsl_objects_write_property_with_validation: validate *after*
                 // the typed slot coerced the value, then put the old one back
@@ -1573,10 +1622,10 @@ impl Vm<'_> {
     ) -> Option<bool> {
         let decl = crate::class::class_by_id(info.ce);
         if info.is_readonly() {
-            let reinit = o.slot_flags.borrow()[slot] & SLOT_REINIT != 0;
-            let initialized = (!o.props.borrow()[slot].is_undef()
-                || o.slot_flags.borrow()[slot] & SLOT_RO_INIT != 0)
-                && !reinit;
+            let sf = o.slot_flag(slot);
+            let reinit = sf & SLOT_REINIT != 0;
+            let initialized =
+                (!o.props.borrow()[slot].is_undef() || sf & SLOT_RO_INIT != 0) && !reinit;
             if initialized {
                 self.plain_error(format!(
                     "Cannot modify readonly property {}::${}",
@@ -1711,7 +1760,7 @@ impl Vm<'_> {
                     r.bind_property_source(&info);
                 }
                 if info.is_readonly() {
-                    o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
+                    o.set_slot_flag(i, SLOT_RO_INIT);
                 }
                 let old = std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));
                 if let Zval::Ref(previous) = &old
@@ -1815,7 +1864,7 @@ impl Vm<'_> {
                 }
                 let undef = o.props.borrow()[i].is_undef();
                 if undef {
-                    let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
+                    let was_unset = o.slot_flag(i) & SLOT_UNSET != 0;
                     // a lazy slot initializes the object before __get() sees
                     // it (std_get_property_ptr_ptr calls lazy_init first)
                     if Self::must_init_slot(o, Some(&info)) {
@@ -1872,7 +1921,7 @@ impl Vm<'_> {
                     }
                 }
                 if info.is_readonly() || !Self::has_set_access(&info, scope.as_ref()) {
-                    let initialized = !undef || o.slot_flags.borrow()[i] & SLOT_RO_INIT != 0;
+                    let initialized = !undef || o.slot_flag(i) & SLOT_RO_INIT != 0;
                     let cur = o.props.borrow()[i].deref();
                     if mode == FetchMode::RwQuiet {
                         return Loc::Temp(cur);
@@ -1926,7 +1975,7 @@ impl Vm<'_> {
                             {
                                 // `std_get_property_ptr_ptr` promotes only
                                 // when the type allows arrays (`check_type_array_assignable`)
-                                if t.mask & crate::types::mask::NULL != 0 {
+                                if t.mask & crate::types::mask::NULL != 0 || mode == FetchMode::W {
                                     crate::vm::typecheck::auto_init_array_error(self, &info);
                                     return Loc::Err;
                                 }
@@ -2108,7 +2157,7 @@ impl Vm<'_> {
                         return Loc::Err;
                     }
                     if let Zval::Ref(r) = &v {
-                        r.0.may_share_source.set(true);
+                        r.0.allocation.mark_shared_source();
                         let i = info.slot as usize;
                         let old =
                             std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));
@@ -2575,7 +2624,7 @@ impl Vm<'_> {
                     Some(v.deref())
                 } else {
                     let lazy = Self::must_init_slot(o, Some(&info));
-                    if (lazy || o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
+                    if (lazy || o.slot_flag(i) & SLOT_UNSET != 0)
                         && ce.magic.isset.is_some()
                         && !Self::guard_active(o, name, GUARD_ISSET)
                     {
@@ -2637,7 +2686,7 @@ impl Vm<'_> {
                         }
                         return r;
                     }
-                    if o.slot_flags.borrow()[i] & SLOT_UNSET == 0 {
+                    if o.slot_flag(i) & SLOT_UNSET == 0 {
                         return check_empty;
                     }
                     None
@@ -2786,11 +2835,11 @@ impl Vm<'_> {
             PropLookup::Slot(i, info) => {
                 let undef = o.props.borrow()[i].is_undef();
                 // a lazy slot under __unset() becomes a plain unset slot
-                if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
-                    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+                if undef && o.slot_flag(i) & SLOT_UNSET != 0 {
+                    o.clear_slot_flag(i, crate::object::SLOT_LAZY);
                 }
                 if undef
-                    && o.slot_flags.borrow()[i] & SLOT_UNSET != 0
+                    && o.slot_flag(i) & SLOT_UNSET != 0
                     && let Some(u) = ce.magic.unset.clone()
                     && !Self::guard_active(o, name, GUARD_UNSET)
                 {
@@ -2806,9 +2855,9 @@ impl Vm<'_> {
                 }
                 let decl = crate::class::class_by_id(info.ce);
                 if info.is_readonly() {
-                    let reinit = o.slot_flags.borrow()[i] & SLOT_REINIT != 0;
-                    let initialized =
-                        (!undef || o.slot_flags.borrow()[i] & SLOT_RO_INIT != 0) && !reinit;
+                    let sf = o.slot_flag(i);
+                    let reinit = sf & SLOT_REINIT != 0;
+                    let initialized = (!undef || sf & SLOT_RO_INIT != 0) && !reinit;
                     if initialized {
                         self.plain_error(format!(
                             "Cannot unset readonly property {}::${}",
@@ -2826,7 +2875,7 @@ impl Vm<'_> {
                 if let Zval::Ref(r) = &old {
                     crate::object::release_property_source(r, &info);
                 }
-                o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
+                o.set_slot_flag(i, SLOT_UNSET);
                 o.set_flag(crate::object::oflags::HAS_UNSET_PROP);
                 let defined = !old.is_undef();
                 // the slot is already undef, but HASH_FLAG_HAS_EMPTY_IND is
@@ -3441,11 +3490,7 @@ impl Vm<'_> {
         }
         let props = {
             let defaults = ce.defaults.borrow();
-            if defaults.is_empty() {
-                crate::owned_vec::OwnedVec::new()
-            } else {
-                crate::owned_vec::OwnedVec::from_exact_iter(defaults.iter().cloned())
-            }
+            crate::object::ObjectProps::from_slice(&defaults)
         };
         let mut create = ce.builtin.and_then(|b| b.create);
         if create.is_none()
@@ -3558,12 +3603,11 @@ impl Vm<'_> {
 
     /// A property reference only the source object holds is copied as its
     /// value, so a later write does not alias the original (bug #68262). A
-    /// reference something else still aliases is shared. Typed references
-    /// stay references so their type source is not dropped.
-    fn separate_clone_prop(v: &Zval) -> Zval {
+    /// reference something else still aliases is shared. This also applies
+    /// to typed properties (variables.c, zval_add_ref).
+    pub(crate) fn separate_clone_prop(v: &Zval) -> Zval {
         if let Zval::Ref(r) = v
             && r.refcount() == 1
-            && !r.has_sources()
         {
             return r.get();
         }
@@ -3599,7 +3643,7 @@ impl Vm<'_> {
         #[cfg(feature = "ext-curl")]
         if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
             let n = ZObj::new_owned(ce.clone(), o.props.borrow().copy_values(), e);
-            n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
+            n.clone_slot_flags_from(o);
             if o.flags() & crate::object::oflags::HAS_UNSET_PROP != 0 {
                 n.set_flag(crate::object::oflags::HAS_UNSET_PROP);
             }
@@ -3645,7 +3689,7 @@ impl Vm<'_> {
         };
         let props = {
             let src = o.props.borrow();
-            crate::owned_vec::OwnedVec::from_exact_iter(src.iter().map(Self::separate_clone_prop))
+            crate::object::ObjectProps::from_exact_iter(src.iter().map(Self::separate_clone_prop))
         };
         let n = ZObj::new_owned(ce.clone(), props, extra);
         let native_dtor = ce.builtin.is_some_and(|handlers| {
@@ -3661,7 +3705,7 @@ impl Vm<'_> {
         if !plain && crate::builtins::classobj::is_weakmap(&n) {
             crate::builtins::classobj::register_map(&n);
         }
-        n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
+        n.clone_slot_flags_from(o);
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().as_ref().map(|a| {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {

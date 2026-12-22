@@ -92,7 +92,7 @@ pub enum CExpr {
         /// `ast_fcc.fptr`: PHP resolves the function once per AST node
         /// and keeps it, so a name that falls back to global today stays
         /// global after the namespace gains its own function
-        cache: Rc<std::cell::RefCell<Option<crate::func::FuncRef>>>,
+        cache: Rc<std::cell::RefCell<Option<crate::func::WeakFuncRef>>>,
     },
     StaticMethodRef {
         class: CClass,

@@ -91,6 +91,11 @@ impl ValueBuffer {
     }
 
     #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Zval> {
+        self.values.pop()
+    }
+
+    #[inline]
     pub fn resize(&mut self, len: usize, value: Zval) {
         self.values.resize_values(len, value);
     }

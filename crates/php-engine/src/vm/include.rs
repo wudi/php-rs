@@ -26,14 +26,9 @@ fn path_mtime_ns(path: &std::path::Path) -> Option<u64> {
     Some(dur.as_nanos() as u64)
 }
 
-/// `plain_wrapper.c:1225`: open for include, reject `!S_ISREG`.
-fn include_reject_non_regular(path: &std::path::Path) -> Result<(), String> {
-    crate::include_stat::reject_non_regular(path)
-}
-
-/// Second include/require diagnostic after "Failed to open stream".
 type EncodedSource = (Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info);
 
+/// Second include/require diagnostic after "Failed to open stream".
 #[allow(
     clippy::too_many_arguments,
     reason = "Preserve the original include operand and failure diagnostic context"
@@ -217,21 +212,17 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
         .any(|start| haystack[start..start + needle_lower.len()].eq_ignore_ascii_case(needle_lower))
 }
 
-/// Collect every `declare(encoding=...)` in the file, in source order.
-/// `handle_encoding_declaration` runs per declaration in the grammar
-/// action, so each one reports its own warning before the compile stage runs.
-fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingDecl> {
+pub(crate) fn has_encoding_declare(src: &[u8], short_tags: bool) -> bool {
     // The second parse is only worth it when both `declare` and `encoding`
     // appear in the source at all. Checking `encoding` first avoids lexing
     // every `declare(strict_types=1)` file.
     if !contains_ascii_ci(src, b"encoding") || !contains_ascii_ci(src, b"declare") {
-        return Vec::new();
+        return false;
     }
     // Documentation or variables mentioning "declare"/"encoding" are common in
     // large libraries. Only a real `declare(... encoding = ...)` can carry an
     // encoding directive; avoid a second full parse otherwise.
     let toks = php_lexer::tokenize_with(src, short_tags);
-    let mut has_encoding_declare = false;
     let mut i = 0;
     while i < toks.len() {
         if toks[i].kind == php_lexer::TokenKind::Declare {
@@ -247,22 +238,32 @@ fn encoding_decls(src: &[u8], precision: i32, short_tags: bool) -> Vec<EncodingD
                         php_lexer::TokenKind::Char(b'(') => depth += 1,
                         php_lexer::TokenKind::Char(b')') => depth -= 1,
                         _ if depth == 1 && toks[i].text(src).eq_ignore_ascii_case(b"encoding") => {
-                            has_encoding_declare = true;
-                            break;
+                            return true;
                         }
                         _ => {}
                     }
                     i += 1;
-                }
-                if has_encoding_declare {
-                    break;
                 }
             }
         } else {
             i += 1;
         }
     }
-    if !has_encoding_declare {
+    false
+}
+
+/// Collect every `declare(encoding=...)` in source order. Each one reports
+/// its own warning before the compile stage runs.
+fn encoding_decls(
+    src: &[u8],
+    precision: i32,
+    short_tags: bool,
+    cached: Option<&crate::compiled_cache::Entry>,
+) -> Vec<EncodingDecl> {
+    if !cached.map_or_else(
+        || has_encoding_declare(src, short_tags),
+        crate::compiled_cache::Entry::has_encoding_declare,
+    ) {
         return Vec::new();
     }
     let Ok(prog) = php_parser::parse_with(src, true) else {
@@ -897,6 +898,7 @@ impl Vm<'_> {
         src: &[u8],
         filename: &[u8],
         short_tags: bool,
+        cached: Option<&crate::compiled_cache::Entry>,
     ) -> Result<Option<EncodedSource>, CompileFail> {
         let ini_on = |vm: &Vm, k: &[u8]| {
             vm.ini.get(k).is_some_and(|v| {
@@ -931,7 +933,9 @@ impl Vm<'_> {
             }
             _ => std::borrow::Cow::Borrowed(src),
         };
-        let decls = encoding_decls(&scan_src, self.precision, short_tags);
+        // BOM removal and conversion can change the bytes being scanned.
+        let cached = if on { None } else { cached };
+        let decls = encoding_decls(&scan_src, self.precision, short_tags, cached);
         // `handle_encoding_declaration` runs per directive while parsing,
         // in source order: each gets its warning, and the first non-literal one
         // throws a CompileError (whatever CG(multibyte) says)
@@ -1105,20 +1109,23 @@ impl Vm<'_> {
         let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
             !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
         });
-        // With multibyte support, the scanner's output filter converts string
-        // literals, identifiers and inline HTML from the script encoding to
-        // the internal encoding; the code itself is scanned in place
-        let mb = self.script_encoding(&src, filename, short_tags)?;
-        let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
-        // Check the compiled template cache BEFORE touching `source_cache` so a
-        // warm hit avoids locking SOURCE_CACHE and re-hashing the raw source.
         let is_plain_file = !is_eval
             && !filename.is_empty()
             && filename != b"Command line code"
             && filename != b"Standard input code"
             && filename != b"-"
             && crate::builtins::streams::path_scheme(filename).is_none();
-        let opcache_active = self.ext.opcache.enabled && is_plain_file && mb.is_none();
+        // Match exact scanned bytes and short-tag mode once. Keep file-cache
+        // priority and defer all request-dependent checks until after warnings.
+        let use_opcache = self.ext.opcache.enabled && is_plain_file;
+        let entry = if self.cache_source && !is_eval && !use_opcache {
+            crate::compiled_cache::lookup(filename, &src, short_tags)
+        } else {
+            None
+        };
+        let mb = self.script_encoding(&src, filename, short_tags, entry.as_deref())?;
+        let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
+        let opcache_active = use_opcache && mb.is_none();
         let opcache_mtime = if opcache_active {
             std::fs::metadata(String::from_utf8_lossy(filename).as_ref())
                 .ok()
@@ -1208,7 +1215,7 @@ impl Vm<'_> {
         } else if self.cache_source && !is_eval && mb.is_none() {
             let env = super::Env { vm: self };
             let allocations = crate::mem::infallible();
-            let cached = crate::compiled_cache::lookup_cached(&env, filename, lex_src, short_tags);
+            let cached = entry.and_then(|e| e.instantiate_cached(&env));
             drop(allocations);
             if let Some(cf) = cached {
                 Ok((cf, Vec::new()))
@@ -1354,16 +1361,16 @@ impl Vm<'_> {
         fi: usize,
         path: &[u8],
     ) -> Option<std::path::PathBuf> {
-        use crate::platform::OsStrExt;
-        let fast = self.fpm_fast_cache;
-        let realpath_buf = |p: &std::path::Path| -> Option<std::path::PathBuf> {
-            let bytes = if fast {
-                crate::builtins::fs::tsrm_realpath_cached(p.as_os_str().as_bytes())?
+        use crate::platform::{OsStrExt, OsStringExt};
+        let realpath_buf = |vm: &mut Vm, p: &std::path::Path| -> Option<std::path::PathBuf> {
+            let path = p.as_os_str().as_bytes();
+            let bytes = if vm.fpm_fast_cache {
+                crate::builtins::fs::tsrm_realpath_cached(path)?
             } else {
-                crate::builtins::fs::tsrm_realpath(p.as_os_str().as_bytes())?
+                crate::builtins::fs::request_realpath(vm, path)?
             };
-            Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
-                &bytes,
+            Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+                bytes,
             )))
         };
         let p = std::ffi::OsStr::from_bytes(path);
@@ -1377,14 +1384,14 @@ impl Vm<'_> {
             };
         }
         if pb.is_absolute() {
-            return realpath_buf(pb);
+            return realpath_buf(self, pb);
         }
         if let Some(url) = crate::builtins::phar::stream::relative_include_path(self, path) {
             return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&url)));
         }
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&self.cwd));
         if path.starts_with(b"./") || path.starts_with(b"../") {
-            return realpath_buf(&cwd.join(pb));
+            return realpath_buf(self, &cwd.join(pb));
         }
         // include_path, then the calling script's directory. The separator is
         // the first ':' *after* a scheme prefix, so "scheme://host:scheme://x"
@@ -1415,7 +1422,7 @@ impl Vm<'_> {
                 cwd.join(d)
             };
             // first include_path entry that realpaths wins, including dirs
-            if let Some(resolved) = realpath_buf(&base.join(pb)) {
+            if let Some(resolved) = realpath_buf(self, &base.join(pb)) {
                 return Some(resolved);
             }
         }
@@ -1443,12 +1450,12 @@ impl Vm<'_> {
                 }
             } else if let Some(dir) =
                 std::path::Path::new(std::ffi::OsStr::from_bytes(&caller)).parent()
-                && let Some(resolved) = realpath_buf(&dir.join(pb))
+                && let Some(resolved) = realpath_buf(self, &dir.join(pb))
             {
                 return Some(resolved);
             }
         }
-        realpath_buf(&cwd.join(pb))
+        realpath_buf(self, &cwd.join(pb))
     }
 
     /// `php_stream_stat_path_ex(url, STREAM_URL_STAT_QUIET, ...) != FAILURE`:
@@ -1597,8 +1604,7 @@ impl Vm<'_> {
             let path_bytes = path.as_os_str().as_bytes();
             let is_url = crate::builtins::streams::path_scheme(path_bytes)
                 .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
-            let canon = path.clone();
-            let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
+            let canon_z = ZStr::from_slice(path_bytes);
             // include_once checks EG(included_files) before the opener, so a
             // file already run stays true even if basedir was tightened.
             if (kind == 2 || kind == 4) && self.included.contains(&canon_z) {
@@ -1615,7 +1621,7 @@ impl Vm<'_> {
             // Fast FPM worker cache: validate file stat (with 2s revalidate window
             // matching PHP's default opcache.revalidate_freq) + compile dependencies
             // without opening, reading, scanning, or thawing the file.
-            let mut fpm_stat: Option<(crate::compiled_cache::StatKey, bool)> = None;
+            let mut fpm_miss = None;
             if self.fpm_fast_cache
                 && self.cache_source
                 && !is_url
@@ -1631,7 +1637,7 @@ impl Vm<'_> {
                     let res = crate::compiled_cache::lookup_worker_fast(
                         &env,
                         canon_z.as_bytes(),
-                        &canon,
+                        &path,
                         short_tags,
                     );
                     drop(allocations);
@@ -1645,30 +1651,11 @@ impl Vm<'_> {
                     self.exec_cached_include(fi, op, kind, canon_z, cf, exec_mode);
                     return;
                 }
-                if let Some(stat) = std::fs::metadata(&canon)
-                    .ok()
-                    .and_then(|md| crate::compiled_cache::StatKey::from_metadata(&md))
-                {
-                    fpm_stat = Some((stat, short_tags));
-                }
+                // Capture this before opening the file. The included program
+                // itself can invalidate the path before we store its template.
+                fpm_miss = Some((short_tags, crate::builtins::fs::fast_path_epoch()));
             }
-            // plain_wrapper.c:1225: open, then reject !S_ISREG. The stream
-            // ctor's isatty probe leaves ENOTTY on directories and /dev/null;
-            // open failures (e.g. /dev/tty) keep that errno. The caption
-            // quotes the resolved path (streams.c:2311 + 2420).
-            if !is_url && let Err(why) = include_reject_non_regular(&path) {
-                let shown = String::from_utf8_lossy(path_bytes);
-                let origin = format!("{fname_str}({shown})");
-                let (f, l) = self.current_location();
-                let mut msg = b"Failed to open stream: ".to_vec();
-                msg.extend_from_slice(why.as_bytes());
-                self.docref_error_at(E::WARNING, &origin, &msg, f.clone(), l);
-                if self.exception.is_some() {
-                    return;
-                }
-                include_failed_opening(self, kind, fname_str, &arg, f, l, fi, op);
-                return;
-            }
+            let mut fpm_stat = None;
             let mut had_embedded_stub = false;
             let src = match if is_url {
                 // through the wrapper: phar:// hands back the entry. The
@@ -1676,20 +1663,47 @@ impl Vm<'_> {
                 // needs allow_url_include (streams.c:2161)
                 crate::builtins::streams::open_for_read_include(self, path_bytes, fname_str)
             } else {
-                ByteBuffer::read_file(&path).ok().map(|bytes| {
-                    // stream_open registers a stream the include then
-                    // drops: its id stays spent (list.c:36)
-                    crate::resource::burn_resource_id(self);
-                    let stub = crate::builtins::phar::stream::embedded_stub(
-                        self,
-                        canon_z.as_bytes(),
-                        &bytes,
-                    );
-                    if stub.is_some() {
-                        had_embedded_stub = true;
+                let (file, metadata) = match crate::include_stat::open(&path) {
+                    Ok(opened) => opened,
+                    Err(why) => {
+                        let shown = String::from_utf8_lossy(path_bytes);
+                        let origin = format!("{fname_str}({shown})");
+                        let (f, l) = self.current_location();
+                        let mut msg = b"Failed to open stream: ".to_vec();
+                        msg.extend_from_slice(why.as_bytes());
+                        self.docref_error_at(E::WARNING, &origin, &msg, f.clone(), l);
+                        if self.exception.is_some() {
+                            return;
+                        }
+                        include_failed_opening(self, kind, fname_str, &arg, f, l, fi, op);
+                        return;
                     }
-                    StreamContents::Owned(stub.map(ByteBuffer::from).unwrap_or(bytes))
-                })
+                };
+                // The *_once opener receives the resolved name after the
+                // included-files check. Plain include opens the original name.
+                if matches!(kind, 2 | 4) && path_bytes != lookup && !self.fpm_fast_cache {
+                    crate::builtins::fs::cache_opened_script(self, path_bytes);
+                }
+                if let Some((short_tags, path_epoch)) = fpm_miss {
+                    fpm_stat = crate::compiled_cache::StatKey::from_metadata(&metadata)
+                        .map(|stat| (stat, short_tags, path_epoch));
+                }
+                ByteBuffer::read_open_file(file, Some(metadata.len()))
+                    .ok()
+                    .map(|bytes| {
+                        // stream_open registers a stream the include then
+                        // drops: its id stays spent (list.c:36)
+                        crate::resource::burn_resource_id(self);
+                        let stub = crate::builtins::phar::stream::embedded_stub(
+                            self,
+                            canon_z.as_bytes(),
+                            &bytes,
+                        );
+                        if stub.is_some() {
+                            had_embedded_stub = true;
+                        }
+                        StreamContents::Owned(stub.map(ByteBuffer::from).unwrap_or(bytes))
+                    })
             } {
                 Some(s) => s,
                 None => {
@@ -1722,10 +1736,10 @@ impl Vm<'_> {
                 self.included.insert(report.clone());
                 self.included_order.push(report.clone());
             }
-            if let Some((stat, short_tags)) = fpm_stat
+            if let Some((stat, short_tags, path_epoch)) = fpm_stat
                 && !had_embedded_stub
                 && !src.as_ref().starts_with(b"#!")
-                && encoding_decls(src.as_ref(), self.precision, short_tags).is_empty()
+                && encoding_decls(src.as_ref(), self.precision, short_tags, None).is_empty()
             {
                 let Some(r) = self.exec_include(fi, src.as_ref(), &report, false) else {
                     if self.exception.is_none() && !self.bailout {
@@ -1738,6 +1752,7 @@ impl Vm<'_> {
                     &env,
                     canon_z.as_bytes(),
                     stat,
+                    path_epoch,
                     short_tags,
                     src.as_ref(),
                 );
@@ -1871,7 +1886,7 @@ impl Vm<'_> {
 
             let raw_len = raw_src.len();
             let src = super::strip_shebang(&raw_src);
-            let mb = match self.script_encoding(&src, path_bytes, short_tags) {
+            let mb = match self.script_encoding(&src, path_bytes, short_tags, None) {
                 Ok(m) => m,
                 Err(CompileFail::Parse(msg, line)) => {
                     self.throw_parse_error(path_bytes, msg, line);

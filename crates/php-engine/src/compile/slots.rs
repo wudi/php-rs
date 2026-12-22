@@ -90,6 +90,7 @@ struct Temp {
     pinned: bool,
     taken: bool,
     scalar_only: bool,
+    short_circuit: bool,
 }
 
 fn jump_target(op: &Op) -> bool {
@@ -111,7 +112,8 @@ fn jump_target(op: &Op) -> bool {
             | FeFetchRw
             | AssertCheck
             | New
-    ) || (op.code == BindStatic && op.ext & super::stmt::STATIC_INIT_OR_JMP != 0)
+    ) || (op.code == CaseStrict && op.jmp != 0)
+        || (op.code == BindStatic && op.ext & super::stmt::STATIC_INIT_OR_JMP != 0)
 }
 
 fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool {
@@ -119,15 +121,20 @@ fn takes_operand(code: Opcode, operand: usize, previous: Option<Opcode>) -> bool
     match (code, operand) {
         (Assign, 1) => true,
         (OpData, 0) => matches!(previous, Some(AssignObj | AssignObjOp)),
+        // Binary handlers take both temporary inputs with rd(). Numeric
+        // shortcuts may leave a plain number behind, but never a live owner.
+        // Keep the result in a separate slot until both reads have finished.
         (
-            Concat | Mod | Sl | Sr | Pow | BoolXor | FetchDimR | FetchDimIs | FetchObjR
-            | FetchObjIs,
+            Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow | BoolXor
+            | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual
+            | Spaceship,
             _,
         ) => true,
+        (FetchDimR | FetchDimIs | FetchObjR | FetchObjIs, _) => true,
         (
-            Free | BoolNot | Bool | BwNot | Cast | QmAssign | Count | Strlen | TypeCheck | JmpZEx
-            | JmpNzEx | JmpSet | VerifyReturnType | Return | ReturnByRef | Throw | Echo | SendVal
-            | SendVar | SendVarEx,
+            Free | BoolNot | Bool | BwNot | Cast | QmAssign | Count | Strlen | TypeCheck | JmpZ
+            | JmpNz | JmpZEx | JmpNzEx | JmpSet | VerifyReturnType | Return | ReturnByRef | Throw
+            | Echo | SendVal | SendVar | SendVarEx,
             0,
         ) => true,
         _ => false,
@@ -189,16 +196,11 @@ fn produces_scalar_temporary(code: Opcode) -> bool {
             | IsSmaller
             | IsSmallerOrEqual
             | Spaceship
-            | Sub
-            | Mul
-            | Div
-            | Mod
-            | Sl
-            | Sr
-            | Pow
             | BoolNot
             | Bool
             | BoolXor
+            | JmpZEx
+            | JmpNzEx
             | TypeCheck
             | IssetIsEmptyCv
             | IssetIsEmptyDimObj
@@ -212,19 +214,37 @@ fn produces_scalar_temporary(code: Opcode) -> bool {
 pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     let cvs = oa.vars.len() as u32;
     let temp_count = (oa.num_slots - cvs) as usize;
-    if temp_count < 8 || oa.is_generator || !oa.try_catch.is_empty() {
+    // Suspended values use tmp_def for forced close. They need a stable
+    // definition even if their next normal read is in the same block.
+    if temp_count < 8 || oa.is_generator {
         return;
     }
 
     let _scratch = crate::mem::pause();
     let mut boundary = vec![false; oa.ops.len() + 1];
+    let handlers = !oa.try_catch.is_empty();
+    for region in &oa.try_catch {
+        // Exception dispatch can enter a handler without executing the
+        // preceding instruction. FAST_RET also resumes at a FAST_CALL exit.
+        for entry in [
+            region.try_op,
+            region.catch_op,
+            region.finally_op,
+            region.finally_end,
+        ] {
+            boundary[entry as usize] = true;
+        }
+    }
+    let mut backedge = false;
     for (ip, op) in oa.ops.iter().enumerate() {
         if jump_target(op) {
+            backedge |= op.jmp as usize <= ip && !(op.code == Opcode::Catch && op.jmp == 0);
             boundary[op.jmp as usize] = true;
             boundary[ip + 1] = true;
         } else if matches!(
             op.code,
             Opcode::Return
+                | Opcode::FastRet
                 | Opcode::ReturnByRef
                 | Opcode::Throw
                 | Opcode::MatchError
@@ -249,7 +269,19 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         }
         if let Operand::Tmp(slot) = op.result {
             let temp = &mut temps[(slot - cvs) as usize];
-            temp.pinned |= temp.definition.replace(ip).is_some();
+            if let Some(start) = temp.definition {
+                // For && and || the taken edge writes the same boolean as
+                // the final BOOL on the other edge. Keep the entire interval
+                // live, including any nested conditions on the right.
+                let first = &oa.ops[start];
+                temp.short_circuit = matches!(first.code, Opcode::JmpZEx | Opcode::JmpNzEx)
+                    && op.code == Opcode::Bool
+                    && first.jmp as usize == ip + 1;
+                temp.pinned |= !temp.short_circuit;
+            } else {
+                temp.definition = Some(ip);
+            }
+            // Arithmetic on extension objects may itself produce an owner.
             temp.scalar_only = produces_scalar_temporary(op.code);
             if !temp.scalar_only && !produces_temporary(op.code) {
                 temp.pinned = true;
@@ -268,11 +300,25 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     let mut depth = 0;
     let mut last_start = 0;
     for (dest, temp) in mapping.iter_mut().zip(temps) {
-        let interval = temp
-            .definition
-            .zip(temp.read)
-            .filter(|&(start, end)| !temp.pinned && start < end && blocks[start] == blocks[end]);
-        let Some((start, end)) = interval.filter(|_| temp.scalar_only || temp.taken) else {
+        let interval = temp.definition.zip(temp.read).filter(|&(start, end)| {
+            !temp.pinned
+                && start < end
+                && (blocks[start] == blocks[end]
+                    || (temp.short_circuit && oa.ops[start].jmp as usize == end))
+        });
+        let Some((start, end)) = interval.filter(|&(start, end)| {
+            // In a protected function, an owner must be taken immediately
+            // by a plain assignment. If an interrupt prevents that read,
+            // unwinding leaves the block and cannot reenter it or reuse the
+            // slot from a handler. Pin all owners in cyclic control flow.
+            temp.scalar_only
+                || (temp.taken
+                    && (!handlers
+                        || (!backedge
+                            && end == start + 1
+                            && oa.ops[end].code == Opcode::Assign
+                            && matches!(oa.ops[end].op1, Operand::Cv(_)))))
+        }) else {
             // An owner with unknown lifetime must keep its position relative
             // to every other owner, including on exceptional exits.
             owners.clear();
@@ -301,7 +347,7 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         // Keep live owners ordered by logical slot. Reuse only an expired
         // suffix, never a hole below another live owner. If allocation and
         // definition order differ, start a fresh run.
-        if start < last_start {
+        if start < last_start || (handlers && blocks[start] != blocks[last_start]) {
             owners.clear();
             depth = 0;
         }
@@ -338,6 +384,121 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestEnv;
+
+    impl crate::compile::CompileEnv for TestEnv {
+        fn class_exists(&self, _: &[u8]) -> bool {
+            false
+        }
+
+        fn function_exists(&self, _: &[u8]) -> bool {
+            false
+        }
+    }
+
+    fn compile_generated(source: String) -> crate::compile::CompiledFile {
+        let ast = php_parser::parse(source.as_bytes()).expect("generated PHP parses");
+        let (file, _) = crate::compile::compile(
+            &TestEnv,
+            &ast,
+            b"slots-regression.php",
+            source.as_bytes(),
+            false,
+            false,
+        )
+        .expect("generated PHP compiles");
+        file
+    }
+
+    /// Only for the forward-only match and switch bodies below. Count live
+    /// values at opcode boundaries, including the branch input and subject,
+    /// independently of the number of reserved frame slots.
+    fn dispatch_peak_live(oa: &OpArray) -> u32 {
+        let bit = |operand| match operand {
+            Operand::Cv(i) | Operand::Tmp(i) => 1_u64 << i,
+            Operand::Const(_) | Operand::Unused => 0,
+            Operand::Path => panic!("unexpected path operand"),
+        };
+        assert!(oa.num_slots <= 64);
+        let mut live = vec![0_u64; oa.ops.len() + 1];
+        for (ip, op) in oa.ops.iter().enumerate().rev() {
+            let target = op.jmp as usize;
+            let next = live[ip + 1];
+            let out = match op.code {
+                Opcode::Return => 0,
+                Opcode::Jmp if target > ip => live[target],
+                Opcode::JmpNz if target > ip => next | live[target],
+                Opcode::CaseStrict if target > ip => next | live[target],
+                Opcode::Recv | Opcode::Case | Opcode::CaseStrict | Opcode::QmAssign => next,
+                _ => panic!("unexpected dispatch control flow at {ip}"),
+            };
+            live[ip] = (out & !bit(op.result)) | bit(op.op1) | bit(op.op2);
+        }
+        live.into_iter().map(u64::count_ones).max().unwrap()
+    }
+
+    #[test]
+    #[ignore = "isolated compiler measurement, run optimized with --ignored --nocapture"]
+    fn literal_dispatch_metrics() {
+        use std::fmt::Write;
+        use std::time::Instant;
+        for size in [4, 16, 256, 1024] {
+            for strict in [false, true] {
+                for integers in [false, true] {
+                    let mut source = String::from("<?php function f($x) {");
+                    source.push_str(if strict {
+                        "return match ($x) {"
+                    } else {
+                        "switch ($x) {"
+                    });
+                    for i in 0..size {
+                        let key = if integers {
+                            (i - size / 2).to_string()
+                        } else {
+                            format!("'id{i:04}'")
+                        };
+                        if strict {
+                            write!(source, "{key}=>{i},").unwrap();
+                        } else {
+                            write!(source, "case {key}:return {i};").unwrap();
+                        }
+                    }
+                    source.push_str(if strict {
+                        "default=>-1};}"
+                    } else {
+                        "default:return -1;}}"
+                    });
+                    let src = source.as_bytes();
+                    let ast = php_parser::parse(src).unwrap();
+                    let compile = || {
+                        crate::compile::compile(&TestEnv, &ast, b"dispatch.php", src, false, false)
+                            .unwrap()
+                    };
+                    let (file, warnings) = compile();
+                    assert!(warnings.is_empty());
+                    let oa = file.functions[0].op_array().unwrap();
+                    let peak = dispatch_peak_live(oa);
+                    assert_eq!(peak, 2);
+                    let mut samples = [0; 11];
+                    for sample in &mut samples {
+                        let start = Instant::now();
+                        let result = std::hint::black_box(compile());
+                        *sample = start.elapsed().as_nanos();
+                        drop(result);
+                    }
+                    samples.sort_unstable();
+                    println!(
+                        "labels={size} strict={strict} integers={integers} ops={} slots={} peak_live={peak} table_bytes={} compile_ns={}",
+                        oa.ops.len(),
+                        oa.num_slots,
+                        oa.case_dispatch.heap_size(),
+                        samples[5]
+                    );
+                }
+            }
+        }
+    }
 
     fn op(code: Opcode, op1: Operand, op2: Operand, result: Operand) -> Op {
         Op {
@@ -447,6 +608,31 @@ mod tests {
     }
 
     #[test]
+    fn binary_inputs_and_short_circuit_results_have_bounded_storage() {
+        let body = "if ($o->a === $o->b || ($o->c && $o->d + $o->e < 0)) return 1;";
+        let compile = |n| {
+            compile_generated(format!(
+                "<?php function f($o) {{ {} return 0; }}",
+                body.repeat(n)
+            ))
+        };
+        let small = compile(2);
+        let large = compile(128);
+        let oa = large.functions[0].op_array().unwrap();
+        assert_eq!(
+            oa.num_slots,
+            small.functions[0].op_array().unwrap().num_slots
+        );
+        for op in oa.ops.iter() {
+            if matches!(op.code, Opcode::Add | Opcode::IsIdentical) {
+                assert_ne!(op.op1, op.op2);
+                assert_ne!(op.result, op.op1);
+                assert_ne!(op.result, op.op2);
+            }
+        }
+    }
+
+    #[test]
     fn scalar_temporaries_reuse_slots_across_blocks() {
         let mut oa = OpArray {
             num_slots: 41,
@@ -473,6 +659,94 @@ mod tests {
         for (index, assign) in reads.by_ref().enumerate() {
             let expected = if index == 19 { 2 } else { 1 };
             assert_eq!(assign.op2, Operand::Tmp(expected));
+        }
+    }
+
+    #[test]
+    fn protected_blocks_reuse_private_slots_and_keep_handlers_separate() {
+        let assignments = "$v = $v + 1;".repeat(1024);
+        let file = compile_generated(format!(
+            "<?php function f($v) {{ try {{ {assignments} }} catch (Throwable) {{ {assignments} }} finally {{ {assignments} }} return $v; }}"
+        ));
+        let oa = file.functions[0].op_array().unwrap();
+        let slots: Vec<_> = oa
+            .ops
+            .iter()
+            .filter(|op| op.code == Opcode::Add)
+            .map(|op| op.result)
+            .collect();
+        assert_eq!(slots.len(), 3072);
+        for group in slots.as_chunks::<1024>().0 {
+            assert!(group.iter().all(|slot| *slot == group[0]));
+        }
+        assert_ne!(slots[0], slots[1024]);
+        assert_ne!(slots[0], slots[2048]);
+        assert_ne!(slots[1024], slots[2048]);
+        assert!(oa.num_slots < 16);
+    }
+
+    #[test]
+    fn literal_return_proof_does_not_erase_missing_return_or_coercion() {
+        let file = compile_generated(
+            "<?php function exact(): int { return 7; }
+            function widen(): float { return 7; }
+            function missing(): int {}
+            function &byref(): int { return 7; }"
+                .to_owned(),
+        );
+        let body = |i: usize| file.functions[i].op_array().unwrap();
+        assert!(matches!(
+            body(0).constant_return(),
+            Some(crate::zval::Zval::Long(7))
+        ));
+        assert!(
+            body(0)
+                .ops
+                .iter()
+                .any(|op| op.code == Opcode::VerifyReturnType && op.op1 == Operand::Unused)
+        );
+        for i in 1..4 {
+            assert!(body(i).constant_return().is_none());
+        }
+    }
+
+    #[test]
+    fn generated_match_and_switch_do_not_grow_slots_per_case() {
+        let arms = (0..512)
+            .map(|i| format!("{i} => {i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let match_file = compile_generated(format!(
+            "<?php function generated_match() {{ $x = 17; $y = match ($x) {{{arms}}}; }}"
+        ));
+        let switch_cases = (0..512)
+            .map(|i| format!("case {i}: $y = {i}; break;"))
+            .collect::<Vec<_>>()
+            .join("");
+        let switch_file = compile_generated(format!(
+            "<?php function generated_switch() {{ $x = 17; switch ($x) {{{switch_cases} default: $y = -1;}} }}"
+        ));
+
+        // The top-level op array only binds the declarations. Inspect the
+        // generated function bodies, where compiler slot reuse runs.
+        let match_oa = match_file.functions[0].op_array().expect("match body");
+        let switch_oa = switch_file.functions[0].op_array().expect("switch body");
+        for (oa, case_code) in [(match_oa, Opcode::CaseStrict), (switch_oa, Opcode::Case)] {
+            assert_eq!(oa.ops.iter().filter(|op| op.code == case_code).count(), 512);
+            assert!(
+                oa.num_slots < 64,
+                "case count leaked into slots: {}",
+                oa.num_slots
+            );
+            for (index, op) in oa.ops.iter().enumerate() {
+                if op.code == case_code {
+                    let Operand::Tmp(value) = op.result else {
+                        panic!("case comparison did not produce a temporary")
+                    };
+                    assert_eq!(oa.ops[index + 1].code, Opcode::JmpNz);
+                    assert_eq!(oa.ops[index + 1].op1, Operand::Tmp(value));
+                }
+            }
         }
     }
 }

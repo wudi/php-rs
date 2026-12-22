@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code)]
 
+use crate::mem::request_epoch as epoch;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
@@ -11,17 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 // Transitional compatibility amount: the former 64-byte Reference plus its
 // 16-byte Rc header. This is the existing model's request, not sizeof(reference).
-const REFERENCE_REQUEST: usize = 80;
+pub(crate) const REFERENCE_REQUEST: usize = 80;
 // Preserve the original Rc<Vec<u8>> request; buffer provenance is Rust metadata.
-#[cfg(test)]
 pub(crate) const STRING_HEADER_REQUEST: usize = 40;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-// The inline string ticket stores a seven-byte epoch and a typed flag byte.
-// Restricting flags to 0..15 preserves a discriminant niche for the 16-byte
-// Zval enum even while a consumed string handle temporarily holds None.
-const MAX_EPOCH: u64 = u64::MAX >> 8;
+// Slab owners store a 46-bit request epoch and two allocation-kind bits
+// in the six bytes available beside a vector's bin and flags.
+const MAX_EPOCH: u64 = (1 << 46) - 1;
 #[cfg(test)]
 const METADATA_MASK: u8 = 3;
 #[cfg(test)]
@@ -79,7 +78,6 @@ impl StringFlags {
 }
 
 thread_local! {
-    static EPOCH: Cell<u64> = const { Cell::new(0) };
     static NEXT_OPAQUE_ID: Cell<u64> = const { Cell::new(1) };
     static LEDGER: RefCell<Ledger> = const {
         RefCell::new(Ledger { records: Vec::new(), free: Vec::new() })
@@ -96,29 +94,14 @@ struct Allocation {
     raw: bool,
 }
 
-fn next_epoch() -> u64 {
+#[cold]
+#[inline(never)]
+pub(crate) fn next_epoch() -> u64 {
     NEXT_EPOCH
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             n.checked_add(1).filter(|next| *next <= MAX_EPOCH)
         })
         .expect("heap epoch exhausted")
-}
-
-fn epoch() -> u64 {
-    EPOCH.with(|epoch| {
-        let current = epoch.get();
-        if current != 0 {
-            current
-        } else {
-            let current = next_epoch();
-            epoch.set(current);
-            current
-        }
-    })
-}
-
-pub(crate) fn reset_request() {
-    EPOCH.with(|epoch| epoch.set(next_epoch()));
 }
 
 /// Buffer provenance travels with the Vec, including across string transfers.
@@ -155,12 +138,10 @@ impl BufferAllocation {
     pub(crate) fn is_packed_buckets(&self) -> bool {
         self.state & 255 == 4
     }
+    #[inline(always)]
     fn new_kind(kind: u64) -> Self {
-        let state = if crate::mem::accounting_paused() {
-            1
-        } else {
-            (epoch() << 8) | kind
-        };
+        let ep = crate::mem::epoch_if_active();
+        let state = if ep == 0 { 1 } else { (ep << 8) | kind };
         Self {
             state,
             _thread: PhantomData,
@@ -197,36 +178,153 @@ impl BufferAllocation {
         if self.state <= 1 || old_size == new_size {
             return;
         }
-        self.changed_slow(old, old_size, new, new_size);
+        Self::record_change(self.state, old, old_size, new, new_size);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn changed_slow(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
-        if self.state >> 8 != epoch() {
-            return;
-        }
-        let kind = self.state & 7;
+    #[inline]
+    fn record_change(state: u64, old: usize, old_size: usize, new: usize, new_size: usize) {
+        let state_epoch = state >> 8;
+        let kind = state & 7;
         let raw = kind == 3 || kind == 4;
         let (old_size, new_size) = if kind == 4 {
-            // Rust retains the key slot for safe borrows even though PHP's
-            // packed allocation stores just each zval and two hash slots.
-            let request = |bytes| if bytes == 0 { 0 } else { bytes / 2 + 8 };
+            // A packed ArraySlot already has the zval stride. PHP adds two
+            // hash slots to the allocation, even for packed arrays.
+            let request = |bytes| if bytes == 0 { 0 } else { bytes + 8 };
             (request(old_size), request(new_size))
         } else {
             (old_size, new_size)
         };
         #[cfg(all(test, feature = "heap-accounting-shadow"))]
-        if self.state & 8 != 0 {
+        if state & 8 != 0 && state_epoch == epoch() {
             crate::mem::observe_reused_buffer(old, old_size, new, new_size, raw);
         }
-        if old_size == 0 {
-            crate::mem::note_alloc_kind(new_size, raw, new);
-        } else if new_size == 0 {
-            crate::mem::note_free_kind(old_size, raw, old);
-        } else {
-            crate::mem::note_reallocation(old, old_size, new, new_size, raw);
+        crate::mem::note_buffer_change(state_epoch, old, old_size, new, new_size, raw);
+    }
+}
+
+/// A compact owner for payloads carved out of kernel storage. The
+/// backing allocator does not know the request lifetime of each slot.
+#[derive(Default)]
+pub(crate) struct SlabAllocation([u8; 6]);
+
+impl SlabAllocation {
+    pub(crate) const fn empty() -> Self {
+        Self([0; 6])
+    }
+
+    /// Construct a slab provenance ticket from a pre-charged epoch (zero extra TLS).
+    #[inline(always)]
+    pub(crate) fn from_charged_epoch(
+        ep: u64,
+        packed: bool,
+        raw: bool,
+        #[allow(unused_variables)] new: usize,
+        #[allow(unused_variables)] new_size: usize,
+    ) -> Self {
+        if ep == 0 {
+            return Self::empty();
         }
+        let kind = if packed { 2 } else { u64::from(raw) };
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        {
+            let charged_size = if packed && new_size != 0 {
+                new_size + 8
+            } else {
+                new_size
+            };
+            if charged_size != 0 {
+                crate::mem::observe_reused_buffer(0, 0, new, charged_size, kind != 0);
+            }
+        }
+        let state = (ep << 2) | kind;
+        let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+
+    /// Unpack `(state_epoch, charged_old_size, raw)` for freeing an owned slab buffer.
+    /// Returns `None` when untracked or `old_size == 0`.
+    #[inline(always)]
+    pub(crate) fn unpack_free(
+        &self,
+        #[allow(unused_variables)] old: usize,
+        old_size: usize,
+    ) -> Option<(u64, usize, bool)> {
+        let [a, b, c, d, e, f] = self.0;
+        let state = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        if state == 0 || old_size == 0 {
+            return None;
+        }
+        let state_epoch = state >> 2;
+        let kind = state & 3;
+        let raw = kind != 0;
+        let charged_old_size = if kind == 2 { old_size + 8 } else { old_size };
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if state_epoch == epoch() {
+            crate::mem::observe_reused_buffer(old, charged_old_size, 0, 0, raw);
+        }
+        Some((state_epoch, charged_old_size, raw))
+    }
+
+    /// Allocate a new slab provenance ticket and charge its initial size in a single TLS lookup.
+    #[inline(always)]
+    pub(crate) fn alloc_and_charge(packed: bool, new: usize, new_size: usize) -> Self {
+        let raw = crate::mem::take_slab_raw();
+        let kind = if packed { 2 } else { u64::from(raw) };
+        let charged_size = if packed && new_size != 0 {
+            new_size + 8
+        } else {
+            new_size
+        };
+        let is_raw = kind != 0;
+        let ep = crate::mem::epoch_and_note_buffer_alloc(new, charged_size, is_raw);
+        if ep == 0 {
+            return Self::empty();
+        }
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if charged_size != 0 {
+            crate::mem::observe_reused_buffer(0, 0, new, charged_size, is_raw);
+        }
+        let state = (ep << 2) | kind;
+        let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+
+    #[inline(always)]
+    pub(crate) fn new(packed: bool) -> Self {
+        let ep = crate::mem::epoch_if_active();
+        if ep == 0 {
+            return Self::empty();
+        }
+        let raw = crate::mem::take_slab_raw();
+        let kind = if packed { 2 } else { u64::from(raw) };
+        let state = ep << 2 | kind;
+        let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+
+    #[inline(always)]
+    pub(crate) fn changed(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
+        let [a, b, c, d, e, f] = self.0;
+        let state = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        if state == 0 || old_size == new_size {
+            return;
+        }
+        let state_epoch = state >> 2;
+        let kind = state & 3;
+        let raw = kind != 0;
+        let (old_size, new_size) = if kind == 2 {
+            (
+                if old_size == 0 { 0 } else { old_size + 8 },
+                if new_size == 0 { 0 } else { new_size + 8 },
+            )
+        } else {
+            (old_size, new_size)
+        };
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if state_epoch == epoch() {
+            crate::mem::observe_reused_buffer(old, old_size, new, new_size, raw);
+        }
+        crate::mem::note_buffer_change(state_epoch, old, old_size, new, new_size, raw);
     }
 }
 
@@ -317,12 +415,28 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
     pub(crate) const fn unowned() -> Self {
         Self(BufferAllocation::legacy())
     }
+    #[inline(always)]
     pub(crate) fn new() -> Self {
-        let allocation = BufferAllocation::new();
-        if allocation.active() {
-            crate::mem::charge_header(REQUEST, allocation.state & 255 == 3);
+        let raw = crate::mem::next_is_raw();
+        let ep = crate::mem::epoch_and_charge_header(REQUEST, raw);
+        let state = if ep == 0 {
+            1
+        } else {
+            (ep << 8) | if raw { 3 } else { 2 }
+        };
+        Self(BufferAllocation {
+            state,
+            _thread: PhantomData,
+        })
+    }
+    /// Slab storage bypasses the global allocator's one-shot raw marker.
+    #[inline(always)]
+    pub(crate) fn new_slab() -> Self {
+        let header = Self::new();
+        if !header.0.is_untracked() {
+            crate::mem::take_slab_raw();
         }
-        Self(allocation)
+        header
     }
     pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
         crate::mem::owned_header_scope(self.0.state > 1, REQUEST)
@@ -330,25 +444,42 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
 }
 
 impl<const REQUEST: usize> Drop for FixedHeader<REQUEST> {
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.0.active() {
-            crate::mem::release_header(REQUEST, self.0.state & 255 == 3);
+        if self.0.state > 1 {
+            crate::mem::release_header_if_epoch(
+                self.0.state >> 8,
+                REQUEST,
+                self.0.state & 255 == 3,
+            );
         }
     }
 }
 
 /// A move-only four-byte reference ticket fits its existing tail space.
 pub(crate) struct ReferenceAllocation {
-    index: u32,
+    // The high bit records a potentially shared property source, including
+    // for an uncharged reference. Keep the reference payload at 64 bytes.
+    index: Cell<u32>,
     _thread: PhantomData<Rc<()>>,
 }
 
 impl ReferenceAllocation {
+    const SHARED: u32 = 1 << 31;
+
+    pub(crate) fn mark_shared_source(&self) {
+        self.index.set(self.index.get() | Self::SHARED);
+    }
+
+    pub(crate) fn may_share_source(&self) -> bool {
+        self.index.get() & Self::SHARED != 0
+    }
+
     pub(crate) fn new() -> Self {
         let index = if crate::mem::accounting_paused() {
             0
         } else {
-            let raw = crate::mem::next_is_raw();
+            let raw = crate::mem::take_slab_raw();
             let record = Allocation {
                 epoch: NonZeroU64::new(epoch()).unwrap(),
                 raw,
@@ -365,6 +496,7 @@ impl ReferenceAllocation {
                     None => {
                         let index = u32::try_from(ledger.records.len() + 1)
                             .expect("allocation ledger exhausted");
+                        assert!(index < Self::SHARED, "allocation ledger exhausted");
                         ledger.records.push(Some(record));
                         index
                     }
@@ -372,30 +504,27 @@ impl ReferenceAllocation {
             })
         };
         Self {
-            index,
+            index: Cell::new(index),
             _thread: PhantomData,
         }
-    }
-
-    pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
-        crate::mem::owned_allocation_scope(self.index != 0)
     }
 }
 
 impl Drop for ReferenceAllocation {
     fn drop(&mut self) {
-        if self.index == 0 {
+        let index = self.index.get() & !Self::SHARED;
+        if index == 0 {
             return;
         }
         // TLS destruction already drops any remaining ledger records.
         let record = LEDGER
             .try_with(|ledger| {
                 let mut ledger = ledger.borrow_mut();
-                let record = ledger.records[self.index as usize - 1]
+                let record = ledger.records[index as usize - 1]
                     .take()
                     .expect("live reference allocation");
                 let _metadata = crate::mem::pause();
-                ledger.free.push(self.index);
+                ledger.free.push(index);
                 Some(record)
             })
             .ok()

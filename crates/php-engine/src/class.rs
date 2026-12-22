@@ -37,6 +37,8 @@ pub mod cflags {
     /// declared with `enum Foo: int|string`
     pub const BACKED_ENUM: u32 = 1 << 13;
     pub const NO_DYNAMIC_PROPERTIES: u32 = 1 << 14;
+    /// Set when the class has internal property handlers, property hooks, or virtual properties.
+    pub const NONPLAIN_PROPS: u32 = 1 << 15;
     pub(crate) const NOT_INSTANTIABLE: u32 =
         INTERFACE | TRAIT | ENUM | ABSTRACT | IMPLICIT_ABSTRACT;
 }
@@ -243,7 +245,7 @@ impl std::fmt::Debug for ClassEntry {
 }
 
 impl ClassEntry {
-    pub(crate) fn shared(data: ClassEntryData) -> Rc<Self> {
+    pub(crate) fn shared(mut data: ClassEntryData) -> Rc<Self> {
         // PhpToken and its subclasses use ordinary declared properties.
         let uses_token_properties = match data.builtin {
             Some(builtin) => std::ptr::eq(builtin, &crate::builtins::tokenizer::PHP_TOKEN),
@@ -256,6 +258,11 @@ impl ClassEntry {
             }
         };
         let has_internal_property_handlers = data.has_internal_handlers && !uses_token_properties;
+        if has_internal_property_handlers
+            || data.slots.iter().any(|p| p.has_hooks() || p.is_virtual())
+        {
+            data.flags |= cflags::NONPLAIN_PROPS;
+        }
         // FFI dispatches by name even before the internal handler check.
         let plain_dynamic_properties = if data.has_internal_handlers {
             data.lcname.as_bytes() == b"stdclass"
@@ -577,5 +584,25 @@ pub fn reserve_classes_capacity(additional: usize) {
 /// Drop every registered class. A worker thread reusing this thread for the
 /// next request must not let stale ids resolve (the previous Vm is gone).
 pub fn reset_classes() {
-    CLASSES.with(|c| c.borrow_mut().clear());
+    // Even after the object store has dismantled properties and native
+    // payloads, each object still owns its class. Break the reverse edges
+    // from static properties and enum singletons before releasing the arena.
+    // Drop values outside the TLS borrow and retain the arena's capacity.
+    let mut classes = CLASSES.take();
+    for ce in classes.drain(..) {
+        for cell in &ce.statics {
+            cell.replace(Zval::Undef);
+        }
+        ce.statics_ready.set(false);
+        if ce.is_enum() {
+            ce.enum_cases.borrow_mut().clear();
+            ce.backed_ok.set(false);
+            for constant in ce.consts.values() {
+                if constant.expr.is_some() {
+                    constant.value.replace(Zval::Undef);
+                }
+            }
+        }
+    }
+    CLASSES.set(classes);
 }

@@ -8,12 +8,13 @@ pub(super) struct Grammar {
     start: usize,
     eof: u32,
     actions: PackedRows,
-    gotos: PackedRows,
-    productions: &'static [(u8, u8)],
+    inner_rules: &'static [u8],
+    offsets: &'static [u8],
+    gotos: &'static [u8],
 }
 
 struct PackedRows {
-    blocks_per_row: usize,
+    states: usize,
     indices: &'static [u8],
     blocks: &'static [u8],
 }
@@ -22,15 +23,14 @@ include!(concat!(env!("OUT_DIR"), "/grammar_tables.rs"));
 
 impl PackedRows {
     fn get(&self, row: usize, col: usize) -> u16 {
-        let slot = row * self.blocks_per_row + col / BLOCK_WIDTH;
+        let slot = (col / BLOCK_WIDTH) * self.states + row;
         let block = usize::from(word(self.indices, slot));
-        word(self.blocks, block * BLOCK_WIDTH + col % BLOCK_WIDTH)
+        word(self.blocks, block + col % BLOCK_WIDTH)
     }
 }
 
 fn word(bytes: &[u8], slot: usize) -> u16 {
-    let offset = slot * 2;
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    u16::from_le_bytes(bytes.as_chunks::<2>().0[slot])
 }
 
 /// The tree builder and syntax check visit the same states. Syntax checks
@@ -61,12 +61,15 @@ impl Grammar {
         mut input: impl Iterator<Item = (usize, u32)>,
     ) -> Result<B::Output, DefaultLexeme<u32>> {
         let mut tree = B::default();
-        let mut states = vec![self.start];
+        // Only the top state needs an action row. Save just the goto
+        // offset for each preceding state, ready for the next reduction.
+        let mut offsets = Vec::with_capacity(32);
+        let mut state = self.start;
         let eof = (tokens.len(), self.eof);
         let (mut index, mut terminal) = input.next().unwrap_or(eof);
         let mut last_shifted = tokens.len();
         loop {
-            let action = self.actions.get(*states.last().unwrap(), terminal as usize);
+            let action = self.actions.get(state, terminal as usize);
             match action {
                 0 => {
                     let error = match tokens.get(index) {
@@ -80,18 +83,31 @@ impl Grammar {
                 }
                 ACCEPT => return Ok(tree.finish(tokens)),
                 action if action & REDUCE != 0 => {
-                    let (count, rule) = self.productions[usize::from(action & !REDUCE)];
-                    states.truncate(states.len() - usize::from(count));
-                    let next = self.gotos.get(*states.last().unwrap(), usize::from(rule));
+                    let mut count = ((action & !REDUCE) >> 8) as u8;
+                    let rule = action as u8;
+                    // Unit reductions leave the offset stack unchanged. A
+                    // fused pair still contributes both nodes to the tree.
+                    match count {
+                        1 => {}
+                        UNIT_PAIR.. => {
+                            tree.reduce(self.inner_rules[usize::from(count - UNIT_PAIR)], 1);
+                            count = 1;
+                        }
+                        0 => offsets.push(word(self.offsets, state)),
+                        _ => offsets.truncate(offsets.len() + 1 - usize::from(count)),
+                    }
+                    let base = usize::from(*offsets.last().unwrap());
+                    let next = word(self.gotos, base + usize::from(rule));
                     // The table encodes destinations one-based, reserving zero
                     // for a missing entry. Each valid reduction has a goto.
                     debug_assert_ne!(next, 0);
-                    states.push(usize::from(next - 1));
+                    state = usize::from(next - 1);
                     tree.reduce(rule, count);
                 }
                 shift => {
                     debug_assert_ne!(terminal, self.eof);
-                    states.push(usize::from(shift - 1));
+                    offsets.push(word(self.offsets, state));
+                    state = usize::from(shift - 1);
                     last_shifted = index;
                     tree.shift(index);
                     (index, terminal) = input.next().unwrap_or(eof);

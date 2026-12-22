@@ -79,8 +79,9 @@ fn with_gen<R>(o: &ZObject, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R
 }
 
 /// A single request-local shortcut for a fully parked delegation chain.
-/// Both identities are weak. A resume that can run PHP, a promotion or a
-/// destructor invalidates the shortcut before changing any links.
+/// The suspended generators own the logical caller chain. These weak
+/// endpoints are valid only until a participant resumes or a link changes.
+/// A non-delegating generator other than the leaf cannot be on the chain.
 pub(super) struct ParkedChain {
     root: WeakZObj,
     leaf: WeakZObj,
@@ -180,8 +181,28 @@ impl GeneratorData {
             return false;
         };
         if op.code == Opcode::Jmp {
-            let target = op.jmp as usize;
-            return self.yield_array_loop(target, free);
+            let jump = op.jmp as usize;
+            if self.yield_array_loop(jump, free) {
+                return true;
+            }
+            return self.yield_int_loop(ip, free);
+        }
+        if matches!(op.code, Opcode::Add | Opcode::Sub | Opcode::Mul) {
+            if self.yield_numeric(ip, free) {
+                return true;
+            }
+            return self.yield_int_loop(ip, free);
+        }
+        if matches!(
+            op.code,
+            Opcode::PreInc
+                | Opcode::PostInc
+                | Opcode::PreDec
+                | Opcode::PostDec
+                | Opcode::Assign
+                | Opcode::AssignOp
+        ) {
+            return self.yield_int_loop(ip, free);
         }
         if op.code != Opcode::Yield || op.ext & 1 != 0 {
             return false;
@@ -215,6 +236,81 @@ impl GeneratorData {
                 Some(k.clone())
             }
         };
+        if let Some(i) = free {
+            frame.slots[i] = Zval::Undef;
+        }
+        if let Some(i) = result {
+            frame.slots[i] = Zval::Null;
+        }
+        frame.ip = ip as u32 + 1;
+        let target = op.result;
+        self.publish_yield(key, value, target);
+        true
+    }
+
+    #[inline(never)]
+    fn yield_numeric(&mut self, numeric_ip: usize, free: Option<usize>) -> bool {
+        let frame = self.frame.as_mut().unwrap();
+        let oa = frame.oa.as_ref().unwrap();
+        let numeric = &oa.ops[numeric_ip];
+        let Operand::Tmp(tmp) = numeric.result else {
+            return false;
+        };
+        if !matches!(frame.slots.get(tmp as usize), Some(Zval::Undef)) {
+            return false;
+        }
+        // Share normal arithmetic, including overflow promotion. Exclude
+        // consuming operands, references, conversions and extension calls.
+        let input = |operand| match operand {
+            Operand::Cv(i) => frame.slots.get(i as usize),
+            Operand::Const(i) => oa.literals.get(i as usize),
+            _ => None,
+        };
+        let (Some(left), Some(right)) = (input(numeric.op1), input(numeric.op2)) else {
+            return false;
+        };
+        let Some(value) = super::ops::plain_numeric_result(numeric.code, left, right) else {
+            return false;
+        };
+        let ip = numeric_ip + 1;
+        let Some(op) = oa.ops.get(ip) else {
+            return false;
+        };
+        if op.code != Opcode::Yield
+            || op.ext & 1 != 0
+            || op.op1 != Operand::Tmp(tmp)
+            || op.result == Operand::Tmp(tmp)
+        {
+            return false;
+        }
+        let result = match op.result {
+            Operand::Unused => None,
+            Operand::Tmp(i) if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) => {
+                Some(i as usize)
+            }
+            _ => return false,
+        };
+        let read = |operand| {
+            match operand {
+                Operand::Const(i) => Some(&oa.literals[i as usize]),
+                Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                _ => None,
+            }
+            .filter(|v| plain(v))
+        };
+        let key = match op.op2 {
+            Operand::Unused => None,
+            operand => {
+                let Some(v) = read(operand) else { return false };
+                Some(v.clone())
+            }
+        };
+        #[cfg(feature = "vm-profile")]
+        if numeric.code == Opcode::Add && matches!(value, Zval::Long(_)) {
+            crate::vm_profile::count(|c| &c.parked_integer_adds);
+        } else {
+            crate::vm_profile::count(|c| &c.parked_other_numeric);
+        }
         if let Some(i) = free {
             frame.slots[i] = Zval::Undef;
         }
@@ -310,6 +406,292 @@ impl GeneratorData {
         true
     }
 
+    /// Advance a parked generator across a short straight-line pure-integer loop
+    /// step (e.g. `for ($group = 0; $group < $groups; $group++) { $base = ...; yield $base; }`)
+    /// directly in place without lifting the frame or invalidating `parked_chain`.
+    /// Validates and stages every write before committing at `Opcode::Yield`.
+    #[inline(never)]
+    fn yield_int_loop(&mut self, start_ip: usize, free: Option<usize>) -> bool {
+        let frame = self.frame.as_mut().unwrap();
+        let oa = frame.oa.as_ref().unwrap();
+        let ops = &oa.ops;
+        let literals = &oa.literals;
+
+        let mut cv_writes: smallvec::SmallVec<[(u32, i64); 4]> = smallvec::SmallVec::new();
+        let mut tmp_vals: smallvec::SmallVec<[(u32, i64); 6]> = smallvec::SmallVec::new();
+        let mut ip = start_ip;
+
+        let read_int =
+            |operand: Operand, cv_writes: &[(u32, i64)], tmp_vals: &[(u32, i64)]| -> Option<i64> {
+                match operand {
+                    Operand::Const(i) => match literals.get(i as usize)? {
+                        Zval::Long(n) => Some(*n),
+                        _ => None,
+                    },
+                    Operand::Cv(c) => {
+                        if let Some(&(_, v)) = cv_writes.iter().rev().find(|&&(k, _)| k == c) {
+                            return Some(v);
+                        }
+                        match frame.slots.get(c as usize)? {
+                            Zval::Long(n) => Some(*n),
+                            _ => None,
+                        }
+                    }
+                    Operand::Tmp(t) => tmp_vals
+                        .iter()
+                        .rev()
+                        .find(|&&(k, _)| k == t)
+                        .map(|&(_, v)| v),
+                    _ => None,
+                }
+            };
+
+        let set_cv =
+            |cv_writes: &mut smallvec::SmallVec<[(u32, i64); 4]>, c: u32, v: i64| -> bool {
+                let Some(slot) = frame.slots.get(c as usize) else {
+                    return false;
+                };
+                if !matches!(
+                    slot,
+                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                ) {
+                    return false;
+                }
+                if let Some(entry) = cv_writes.iter_mut().find(|(k, _)| *k == c) {
+                    entry.1 = v;
+                } else {
+                    cv_writes.push((c, v));
+                }
+                true
+            };
+
+        let set_tmp =
+            |tmp_vals: &mut smallvec::SmallVec<[(u32, i64); 6]>, t: u32, v: i64| -> bool {
+                let Some(slot) = frame.slots.get(t as usize) else {
+                    return false;
+                };
+                if !slot.is_undef() && free != Some(t as usize) {
+                    return false;
+                }
+                if let Some(entry) = tmp_vals.iter_mut().find(|(k, _)| *k == t) {
+                    entry.1 = v;
+                } else {
+                    tmp_vals.push((t, v));
+                }
+                true
+            };
+
+        for _ in 0..16 {
+            let Some(op) = ops.get(ip) else {
+                return false;
+            };
+            match op.code {
+                Opcode::Nop => {
+                    ip += 1;
+                }
+                Opcode::Free => {
+                    let Operand::Tmp(t) = op.op1 else {
+                        return false;
+                    };
+                    if !tmp_vals.iter().any(|&(k, _)| k == t) {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
+                    let Operand::Cv(c) = op.op1 else {
+                        return false;
+                    };
+                    let Some(cur) = read_int(op.op1, &cv_writes, &tmp_vals) else {
+                        return false;
+                    };
+                    let next = if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
+                        cur.checked_add(1)
+                    } else {
+                        cur.checked_sub(1)
+                    };
+                    let Some(next) = next else { return false };
+                    if !set_cv(&mut cv_writes, c, next) {
+                        return false;
+                    }
+                    if let Operand::Tmp(r) = op.result {
+                        let out = if matches!(op.code, Opcode::PostInc | Opcode::PostDec) {
+                            cur
+                        } else {
+                            next
+                        };
+                        if !set_tmp(&mut tmp_vals, r, out) {
+                            return false;
+                        }
+                    }
+                    ip += 1;
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::BwAnd
+                | Opcode::BwOr
+                | Opcode::BwXor => {
+                    let Operand::Tmp(r) = op.result else {
+                        return false;
+                    };
+                    let (Some(a), Some(b)) = (
+                        read_int(op.op1, &cv_writes, &tmp_vals),
+                        read_int(op.op2, &cv_writes, &tmp_vals),
+                    ) else {
+                        return false;
+                    };
+                    let res = match op.code {
+                        Opcode::Add => a.checked_add(b),
+                        Opcode::Sub => a.checked_sub(b),
+                        Opcode::Mul => a.checked_mul(b),
+                        Opcode::BwAnd => Some(a & b),
+                        Opcode::BwOr => Some(a | b),
+                        Opcode::BwXor => Some(a ^ b),
+                        _ => None,
+                    };
+                    let Some(res) = res else { return false };
+                    if !set_tmp(&mut tmp_vals, r, res) {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::Assign => {
+                    let Operand::Cv(c) = op.op1 else {
+                        return false;
+                    };
+                    let Some(val) = read_int(op.op2, &cv_writes, &tmp_vals) else {
+                        return false;
+                    };
+                    if !set_cv(&mut cv_writes, c, val) {
+                        return false;
+                    }
+                    if let Operand::Tmp(r) = op.result
+                        && !set_tmp(&mut tmp_vals, r, val)
+                    {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::AssignOp => {
+                    let Operand::Cv(c) = op.op1 else {
+                        return false;
+                    };
+                    let (Some(a), Some(b)) = (
+                        read_int(op.op1, &cv_writes, &tmp_vals),
+                        read_int(op.op2, &cv_writes, &tmp_vals),
+                    ) else {
+                        return false;
+                    };
+                    let res = match super::paths::opcode_from_ext(op.ext) {
+                        Opcode::Add => a.checked_add(b),
+                        Opcode::Sub => a.checked_sub(b),
+                        Opcode::Mul => a.checked_mul(b),
+                        _ => None,
+                    };
+                    let Some(res) = res else { return false };
+                    if !set_cv(&mut cv_writes, c, res) {
+                        return false;
+                    }
+                    if let Operand::Tmp(r) = op.result
+                        && !set_tmp(&mut tmp_vals, r, res)
+                    {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::IsSmaller
+                | Opcode::IsSmallerOrEqual
+                | Opcode::IsIdentical
+                | Opcode::IsNotIdentical
+                | Opcode::IsEqual
+                | Opcode::IsNotEqual => {
+                    let Operand::Tmp(r) = op.result else {
+                        return false;
+                    };
+                    let (Some(a), Some(b)) = (
+                        read_int(op.op1, &cv_writes, &tmp_vals),
+                        read_int(op.op2, &cv_writes, &tmp_vals),
+                    ) else {
+                        return false;
+                    };
+                    let bres = match op.code {
+                        Opcode::IsSmaller => a < b,
+                        Opcode::IsSmallerOrEqual => a <= b,
+                        Opcode::IsIdentical | Opcode::IsEqual => a == b,
+                        Opcode::IsNotIdentical | Opcode::IsNotEqual => a != b,
+                        _ => false,
+                    };
+                    if !set_tmp(&mut tmp_vals, r, i64::from(bres)) {
+                        return false;
+                    }
+                    ip += 1;
+                }
+                Opcode::Jmp => {
+                    ip = op.jmp as usize;
+                }
+                Opcode::JmpZ | Opcode::JmpNz => {
+                    let Some(cond) = read_int(op.op1, &cv_writes, &tmp_vals) else {
+                        return false;
+                    };
+                    let take = if op.code == Opcode::JmpNz {
+                        cond != 0
+                    } else {
+                        cond == 0
+                    };
+                    ip = if take { op.jmp as usize } else { ip + 1 };
+                }
+                Opcode::Yield => {
+                    if op.ext & 1 != 0 {
+                        return false;
+                    }
+                    let result = match op.result {
+                        Operand::Unused => None,
+                        Operand::Tmp(i)
+                            if matches!(frame.slots[i as usize], Zval::Undef | Zval::Null) =>
+                        {
+                            Some(i as usize)
+                        }
+                        _ => return false,
+                    };
+                    let value = match op.op1 {
+                        Operand::Unused => Zval::Null,
+                        operand => {
+                            let Some(v) = read_int(operand, &cv_writes, &tmp_vals) else {
+                                return false;
+                            };
+                            Zval::Long(v)
+                        }
+                    };
+                    let key = match op.op2 {
+                        Operand::Unused => None,
+                        operand => {
+                            let Some(k) = read_int(operand, &cv_writes, &tmp_vals) else {
+                                return false;
+                            };
+                            Some(Zval::Long(k))
+                        }
+                    };
+                    if let Some(i) = free {
+                        frame.slots[i] = Zval::Undef;
+                    }
+                    for (c, v) in cv_writes {
+                        frame.slots[c as usize] = Zval::Long(v);
+                    }
+                    if let Some(i) = result {
+                        frame.slots[i] = Zval::Null;
+                    }
+                    frame.ip = ip as u32 + 1;
+                    let target = op.result;
+                    self.publish_yield(key, value, target);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn next_plain(&mut self, want_key: bool) -> Option<(Zval, Zval)> {
         if self.state != GenState::Suspended || !self.yield_parked() {
             return None;
@@ -358,7 +740,11 @@ impl Vm<'_> {
             pending_throw: None,
             closure: f.closure.clone(),
         };
-        let o = ZObj::new(ce, Vec::new(), Extra::Generator(Box::new(data)));
+        let o = ZObj::new_owned(
+            ce,
+            crate::object::ObjectProps::empty(),
+            Extra::Generator(Box::new(data)),
+        );
         o.set_flag(crate::object::oflags::NATIVE_DTOR);
         f.cold_mut().generator = Some(o.downgrade());
         with_gen(&o, |g| g.frame = Some(f));
@@ -423,7 +809,7 @@ impl Vm<'_> {
 
     /// Preserve the parked instruction pointer until the leaf knows whether
     /// it will continue execution or handle an injected exception.
-    fn lift_frame(&mut self, owner: &ZObj) -> bool {
+    fn lift_frame(&mut self, owner: &ZObj, _parent: bool) -> bool {
         let frames = &mut self.frames;
         with_gen(owner, |g| {
             let Some(frame) = g.frame.as_mut() else {
@@ -431,6 +817,10 @@ impl Vm<'_> {
             };
             frame.flags |= fflags::NESTED | fflags::GENERATOR;
             frames.push_with(|| g.frame.take().unwrap());
+            #[cfg(feature = "vm-profile")]
+            if _parent {
+                crate::vm_profile::count(|c| &c.generator_parents_lifted);
+            }
             true
         })
         .unwrap_or(false)
@@ -456,26 +846,110 @@ impl Vm<'_> {
     /// Only the outer generator advances for rewind checks. A shared leaf
     /// still owns its current value and cursor, never a cached copy of them.
     pub(super) fn gen_fetch_parked(&self, root: &ZObj, want_key: bool) -> Option<(Zval, Zval)> {
+        let result = self.gen_fetch_parked_inner(root, want_key);
+        #[cfg(feature = "vm-profile")]
+        if result.is_some() {
+            crate::vm_profile::count(|c| &c.parked_hits);
+        } else {
+            crate::vm_profile::count(|c| &c.parked_misses);
+        }
+        result
+    }
+
+    fn gen_fetch_parked_inner(&self, root: &ZObj, want_key: bool) -> Option<(Zval, Zval)> {
         if !self.can_yield_parked() {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.parked_disabled);
             return None;
         }
-        with_gen(root, |g| {
+        let result = with_gen(root, |g| {
             if g.state != GenState::Suspended || g.frame.is_none() || g.do_init {
+                #[cfg(feature = "vm-profile")]
+                crate::vm_profile::count(|c| &c.parked_absent);
                 return None;
             }
             let item = if matches!(g.delegate, Some(Delegate::Gen(_))) {
-                let chain = self.parked_chain.as_ref()?;
+                let Some(chain) = self.parked_chain.as_ref() else {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.parked_missing_chain);
+                    return None;
+                };
                 if chain.root.as_ptr() != root.as_ptr() {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.parked_invalid_root);
                     return None;
                 }
-                let leaf = chain.leaf.upgrade()?;
-                with_gen(&leaf, |inner| inner.next_plain(want_key))??
+                let Some(leaf) = chain.leaf.upgrade() else {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.parked_unavailable);
+                    return None;
+                };
+                let Some((_state, next)) = with_gen(&leaf, |inner| {
+                    let state = inner.state;
+                    let next = inner.next_plain(want_key);
+                    (state, next)
+                }) else {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.parked_unavailable);
+                    return None;
+                };
+                let Some(next) = next else {
+                    #[cfg(feature = "vm-profile")]
+                    if _state != GenState::Suspended {
+                        crate::vm_profile::count(|c| &c.parked_absent);
+                    } else {
+                        self.profile_leaf_failure(&leaf);
+                    }
+                    return None;
+                };
+                next
             } else {
-                g.next_plain(want_key)?
+                let Some(item) = g.next_plain(want_key) else {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.parked_absent);
+                    return None;
+                };
+                item
             };
             g.advanced = true;
             Some(item)
-        })?
+        });
+        #[cfg(feature = "vm-profile")]
+        if result.is_none() && !Self::is_generator(root) {
+            crate::vm_profile::count(|c| &c.parked_unavailable);
+        }
+        result?
+    }
+
+    #[cfg(feature = "vm-profile")]
+    fn profile_leaf_failure(&self, leaf: &ZObject) {
+        // Read-only diagnosis: the shortcut is already known to have failed.
+        // A non-yield instruction explains an intervening miss; supported
+        // shapes that failed their guards remain invalid leaves.
+        let intervening = with_gen(leaf, |g| {
+            let Some(frame) = g.frame.as_ref() else {
+                return false;
+            };
+            let Some(oa) = frame.oa.as_ref() else {
+                return false;
+            };
+            let mut ip = frame.ip as usize;
+            if oa.ops.get(ip).is_some_and(|op| op.code == Opcode::Free) {
+                ip += 1;
+            }
+            !oa.ops.get(ip).is_some_and(|op| {
+                matches!(
+                    op.code,
+                    Opcode::Yield | Opcode::Jmp | Opcode::Add | Opcode::Sub | Opcode::Mul
+                )
+            })
+        })
+        .unwrap_or(false);
+        crate::vm_profile::count_select(
+            intervening,
+            |c| &c.parked_intervening,
+            |c| &c.parked_invalid_leaf,
+        );
     }
 
     /// Put lifted frames back into their generators before returning to the
@@ -493,8 +967,12 @@ impl Vm<'_> {
     /// A regular YIELD can also precede a plain yield. Remember the
     /// delegation only after all parents have parked their frames again.
     fn park_yield(&mut self, stacked: &mut Parents, root: &ZObj, leaf: &ZObj) {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.generator_yields);
         self.unlift_frames(stacked);
         if !ZObj::ptr_eq(root, leaf) {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.parked_publications);
             self.parked_chain = Some(ParkedChain {
                 root: root.downgrade(),
                 leaf: leaf.downgrade(),
@@ -510,13 +988,97 @@ impl Vm<'_> {
         self.gen_resume_inner(o, send, throw);
     }
 
+    /// Run a bounded scalar prefix with only the leaf on the VM stack.
+    /// No borrows into the generator survive the move. Restore its frame
+    /// before attempting a yield or materializing the logical callers.
+    fn resume_parked_prefix(&mut self, leaf: &ZObject) -> bool {
+        #[cfg(feature = "ext-parallel")]
+        if self.parallel_interrupt.is_some() {
+            return false;
+        }
+        let fi = self.frames.len();
+        if fi == self.frames.capacity()
+            || self.timer.armed()
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        {
+            return false;
+        }
+        let Some(oa) = with_gen(leaf, |g| {
+            if g.state != GenState::Suspended
+                || g.forced_close
+                || g.pending_throw.is_some()
+                || g.delegate.is_some()
+                || !plain(&g.value)
+                || !plain(&g.key)
+            {
+                return None;
+            }
+            let oa = g.frame.as_ref()?.oa.clone()?;
+            self.frames.push_with(|| g.frame.take().unwrap());
+            Some(oa)
+        })
+        .flatten() else {
+            return false;
+        };
+        self.run_ops::<true>(fi, fi, oa);
+        let frame = self.frames.pop().expect("parked generator frame");
+        let yielded = with_gen(leaf, |g| {
+            g.frame = Some(frame);
+            self.can_yield_parked() && g.yield_parked()
+        }) == Some(true);
+        #[cfg(feature = "vm-profile")]
+        if yielded {
+            crate::vm_profile::count(|c| &c.parked_prefix_yields);
+        }
+        yielded
+    }
+
     fn gen_resume_inner(
         &mut self,
         o: &ZObj,
         mut send: Option<Zval>,
         mut throw: Option<ZObj>,
     ) -> Option<ZObj> {
-        self.parked_chain = None;
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.generator_resumes);
+        if let Some(chain) = &self.parked_chain {
+            let participant = chain.leaf.as_ptr() == o.as_ptr()
+                || with_gen(o, |g| matches!(g.delegate, Some(Delegate::Gen(_)))) != Some(false);
+            // Explicit next() can resume the logical leaf just like foreach.
+            // Anything observable falls through to the existing descent and
+            // unwind loop, which lifts the exact caller frames before PHP runs.
+            if send.is_none()
+                && throw.is_none()
+                && chain.root.as_ptr() == o.as_ptr()
+                && self.can_yield_parked()
+                && with_gen(o, |g| {
+                    g.state == GenState::Suspended
+                        && g.frame.is_some()
+                        && !g.do_init
+                        && !g.forced_close
+                        && g.pending_throw.is_none()
+                        && matches!(g.delegate, Some(Delegate::Gen(_)))
+                }) == Some(true)
+                && let Some(leaf) = chain.leaf.upgrade()
+                && (with_gen(&leaf, |g| {
+                    g.state == GenState::Suspended && g.yield_parked()
+                }) == Some(true)
+                    || self.resume_parked_prefix(&leaf))
+            {
+                #[cfg(feature = "vm-profile")]
+                {
+                    crate::vm_profile::count(|c| &c.lazy_resumes);
+                    crate::vm_profile::count(|c| &c.generator_yields);
+                }
+                return Some(ZObj::from_rc(leaf));
+            }
+            // Every interior node owns a Gen delegate. A separate generator
+            // may run without invalidating these endpoints. Reentrant link
+            // changes and destruction invalidate them at their own sites.
+            if participant {
+                self.parked_chain = None;
+            }
+        }
         let mut cur = o.clone();
         // Only the prefix [..lifted] is on the VM stack. A plain yield can
         // leave the rest parked. Before callbacks, diagnostics or execution,
@@ -568,6 +1130,8 @@ impl Vm<'_> {
             .unwrap_or(Step::Finished);
             match step {
                 Step::Descend(inner) => {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.generator_parent_edges);
                     if !already {
                         stacked.push(cur);
                     }
@@ -583,7 +1147,7 @@ impl Vm<'_> {
                 _ => {}
             }
             while lifted < stacked.len() {
-                if !self.lift_frame(&stacked[lifted]) {
+                if !self.lift_frame(&stacked[lifted], true) {
                     break 'resume;
                 }
                 lifted += 1;
@@ -601,7 +1165,7 @@ impl Vm<'_> {
                 }
                 Step::Promote(inner) => {
                     if !already {
-                        if !self.lift_frame(&cur) {
+                        if !self.lift_frame(&cur, true) {
                             break;
                         }
                         stacked.push(cur.clone());
@@ -613,7 +1177,7 @@ impl Vm<'_> {
                 Step::Enter => {}
                 _ => unreachable!(),
             }
-            if !already && !self.lift_frame(&cur) {
+            if !already && !self.lift_frame(&cur, false) {
                 break;
             }
             let (target, pending, repoll) = with_gen(&cur, |g| {
@@ -652,6 +1216,8 @@ impl Vm<'_> {
                 );
                 frame.ip -= 1;
             }
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.generator_full_resumes);
             self.execute(fi);
             // The frame is popped on yield and on return alike.
             lifted = stacked.len();
@@ -997,10 +1563,23 @@ impl Vm<'_> {
         });
     }
 
+    /// Releasing an old ReflectionGenerator can destroy its already
+    /// finished subject while a different chain is suspended. A finished
+    /// generator has no delegate, so it cannot be an interior caller.
+    fn invalidate_closing_chain(&mut self, owner: &ZObj) {
+        if self.parked_chain.as_ref().is_some_and(|chain| {
+            chain.root.as_ptr() == owner.as_ptr()
+                || chain.leaf.as_ptr() == owner.as_ptr()
+                || Self::gen_state(owner) != GenState::Finished
+        }) {
+            self.parked_chain = None;
+        }
+    }
+
     /// `generator_dtor_storage`: a suspended generator being destroyed
     /// runs the finally block enclosing its current position.
     pub(crate) fn generator_dtor(&mut self, o: &ZObj) {
-        self.parked_chain = None;
+        self.invalidate_closing_chain(o);
         // A suspended generator whose frame is not parked in it is running on
         // a (fiber) stack: that stack's unwinding closes it, and its `finally`
         // must still run (gh15275). The shutdown dtor pass reaches the
@@ -1185,6 +1764,7 @@ impl Vm<'_> {
 
     /// `generator_close`.
     fn gen_close(&mut self, o: &ZObj) {
+        self.invalidate_closing_chain(o);
         let f = with_gen(o, |g| {
             g.state = GenState::Finished;
             g.value = Zval::Null;
@@ -1237,6 +1817,13 @@ impl Vm<'_> {
     pub(crate) fn generator_returned(&mut self, f: Frame, v: Zval) {
         let mut placeholder = false;
         if let Some(g) = Self::frame_gen(&f) {
+            // An interior node must promote its delegate (which clears
+            // the hint) before returning. An unrelated leaf can finish.
+            if self.parked_chain.as_ref().is_some_and(|chain| {
+                chain.leaf.as_ptr() == g.as_ptr() || chain.root.as_ptr() == g.as_ptr()
+            }) {
+                self.parked_chain = None;
+            }
             // a `yield from` still suspended on this generator keeps the last
             // yielded value (`generator_update_current` copies it before
             // the finished generator drops its own)
@@ -1271,7 +1858,7 @@ impl Vm<'_> {
             if placeholder && let Some(p) = self.frames.last_mut() {
                 p.flags |= fflags::PLACEHOLDER;
             }
-            with_gen(&g, |gd| {
+            let plain_end = with_gen(&g, |gd| {
                 gd.retval = v;
                 gd.returned = true;
                 gd.state = GenState::Finished;
@@ -1281,7 +1868,12 @@ impl Vm<'_> {
                 gd.delegate = None;
                 gd.child = None;
                 gd.parent = None;
-            });
+                gd.frame.is_none() && plain(&gd.value) && plain(&gd.key)
+            })
+            .unwrap_or(false);
+            if plain_end {
+                g.clear_flag(crate::object::oflags::NATIVE_DTOR);
+            }
         }
         drop(f);
         if crate::object::dtors_pending() {
@@ -1294,15 +1886,21 @@ impl Vm<'_> {
 
     /// A generator frame was unwound by an exception / exit.
     pub(crate) fn generator_frame_unwound(&mut self, f: Frame) {
+        self.parked_chain = None;
         if let Some(g) = Self::frame_gen(&f) {
-            with_gen(&g, |gd| {
+            let plain_end = with_gen(&g, |gd| {
                 gd.state = GenState::Finished;
                 gd.value = Zval::Null;
                 gd.key = Zval::Null;
                 gd.delegate = None;
                 gd.child = None;
                 gd.parent = None;
-            });
+                gd.frame.is_none()
+            })
+            .unwrap_or(false);
+            if plain_end {
+                g.clear_flag(crate::object::oflags::NATIVE_DTOR);
+            }
         }
         drop(f);
     }
@@ -1361,6 +1959,7 @@ impl Vm<'_> {
                     self.plain_error("Impossible to yield from the Generator being currently run");
                     return;
                 }
+                self.parked_chain = None;
                 with_gen(inner, |gd| gd.parent = Some(g.downgrade()));
                 with_gen(&g, |gd| gd.child = Some(inner.downgrade()));
             }

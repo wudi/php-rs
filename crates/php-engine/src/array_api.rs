@@ -38,6 +38,21 @@ impl ArrayStorage {
     pub(super) fn borrow_mut(&self) -> RefMut<'_, ArrayBody> {
         match self.shared.get() {
             Some(body) => body.borrow_mut(),
+            None => {
+                let body = self.inline.borrow_mut();
+                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
+                body
+            }
+        }
+    }
+
+    /// Only for overwrite_scalar, which checks both the old and new value
+    /// before writing. Neither a miss nor a scalar replacement can introduce
+    /// a reference. Shared storage remains ineligible for negative scans.
+    #[inline]
+    fn borrow_for_scalar_overwrite(&self) -> RefMut<'_, ArrayBody> {
+        match self.shared.get() {
+            Some(body) => body.borrow_mut(),
             None => self.inline.borrow_mut(),
         }
     }
@@ -49,6 +64,8 @@ impl ArrayStorage {
                 // changed. Allocation invokes no PHP; std Rc allocation failure
                 // aborts. Once published, the shared body never moves again.
                 let body = self.inline.replace(ArrayBody::placeholder());
+                // Escaped bucket tokens can write without borrow_mut above.
+                body.clear_flag(ArrayBody::NO_DIRECT_REFS);
                 let _metadata = crate::mem::pause();
                 Rc::new(RefCell::new(body))
             })
@@ -165,6 +182,67 @@ impl EntryRead<'_> {
     }
 }
 
+impl super::ArrayHandle {
+    /// Separate a shared packed table for unset($a[0]) without acquiring
+    /// and immediately releasing its sole scalar. The original still owns
+    /// that value. Keep the normal header/bucket charges and cursor history.
+    pub(crate) fn try_unset_shared_singleton(&mut self) -> bool {
+        if Self::strong_count(self) == 1 {
+            return false;
+        }
+        let body = self.body.borrow();
+        let ArrayData::Packed(slots) = &body.data else {
+            return false;
+        };
+        if slots.len() != 1
+            || body.storage_flags.get() & 1 != 0
+            || !matches!(
+                &*slots[0],
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            )
+        {
+            return false;
+        }
+        if body.next_free == 1 && body.next_free_present && body.ip == 0 && !body.has_duplicate_keys
+        {
+            drop(body);
+            *self = Self::empty_next_free_1();
+            return true;
+        }
+        let copy = Self::new_with(|| {
+            let buckets = crate::owned_vec::OwnedVec::with_packed_capacity(body.bucket_capacity());
+            let mut copy = body.copy_with_data(Self::as_ptr(self), ArrayData::Packed(buckets));
+            copy.n_live = 0;
+            copy.record_shrink();
+            ZArray::from_body(copy)
+        });
+        drop(body);
+        *self = copy;
+        true
+    }
+
+    #[inline]
+    fn empty_next_free_1() -> Self {
+        thread_local! {
+            static EMPTY_NEXT1: std::cell::OnceCell<super::owner::ArrayHandle> =
+                const { std::cell::OnceCell::new() };
+        }
+        EMPTY_NEXT1.with(|cell| {
+            cell.get_or_init(|| {
+                let _pause = crate::mem::pause();
+                let arr = ZArray::new();
+                {
+                    let mut b = arr.body.borrow_mut();
+                    b.next_free = 1;
+                    b.next_free_present = true;
+                }
+                Self::new(arr)
+            })
+            .clone()
+        })
+    }
+}
+
 impl Clone for ZArray {
     fn clone(&self) -> Self {
         Self::from_body(self.body.borrow().copy(std::ptr::from_ref(self)))
@@ -192,6 +270,17 @@ impl ZArray {
             body: ArrayStorage::new(body),
         }
     }
+
+    #[inline]
+    pub(crate) fn set_immutable(&self) {
+        self.body.borrow().set_flag(ArrayBody::IMMUTABLE);
+    }
+
+    #[inline]
+    pub(crate) fn is_immutable(&self) -> bool {
+        self.body.borrow().has_flag(ArrayBody::IMMUTABLE)
+    }
+
     scalar_queries! {
         len -> usize, is_empty -> bool, next_index -> i64,
         generation -> u32, foreach_epoch -> u32, foreach_offset -> i64,
@@ -203,6 +292,48 @@ impl ZArray {
     exclusive_operations! {
         compact(), make_hash(), bump_iter_id(),
         set_ip(position: usize), reset_ip(), end_ip(), set_next_free(next: i64),
+    }
+
+    /// Can replaying the live keys reconstruct this literal's bucket positions?
+    /// The raw cursor starts at zero even when the first bucket is a hole.
+    pub(crate) fn can_replay_literal(&self) -> bool {
+        let body = self.body.borrow();
+        if body.ip != 0
+            || body.generation != 0
+            || body.foreach_epoch != 0
+            || body.shrink_gen != 0
+            || body.splice_gen != 0
+            || body.copy_src.is_some()
+        {
+            return false;
+        }
+        let used = body.used();
+        let mut capacity = body.len().max(8).next_power_of_two();
+        if used == body.len() {
+            // Repeated keys can leave a larger initial table than the
+            // live-entry count would reserve on a cache hit.
+            return !body.is_packed() || capacity == body.bucket_capacity();
+        }
+        if !body.is_packed()
+            || !body.has_flag(ArrayBody::IMMUTABLE)
+            || body.next_index() != used as i64
+        {
+            return false;
+        }
+        // Hash tombstones have no key to replay. For packed tables every gap
+        // must be followed by an integer key that keeps insertion packed.
+        let mut end = 0;
+        for live in 0..body.len() {
+            let key = body.valid_pos(end);
+            if key == used || !ArrayBody::fits_packed(key as u64, capacity, live) {
+                return false;
+            }
+            if key >= capacity {
+                capacity *= 2;
+            }
+            end = key + 1;
+        }
+        end == used && capacity == body.bucket_capacity()
     }
 
     pub fn contains_key(&self, key: &Key) -> bool {
@@ -228,6 +359,14 @@ impl ZArray {
         Self::from_body(ArrayBody::new())
     }
 
+    /// Set the literal's initial table size without allocating storage
+    /// during a speculative constant fold that may fail.
+    pub(crate) fn for_literal(elements: usize) -> Self {
+        let body = ArrayBody::new();
+        body.set_bucket_capacity(elements);
+        Self::from_body(body)
+    }
+
     pub fn with_capacity(n: usize) -> Self {
         Self::from_body(ArrayBody::with_capacity(n))
     }
@@ -242,10 +381,7 @@ impl ZArray {
     }
 
     pub(crate) fn filled_packed(start: usize, count: usize, value: Zval) -> Self {
-        Self::from_body(ArrayBody::from_packed_values(
-            start,
-            std::iter::repeat_n(value, count),
-        ))
+        Self::from_body(ArrayBody::from_packed_filled(start, count, value))
     }
 
     pub(crate) fn from_owned_list(values: crate::owned_vec::OwnedVec<Zval>) -> Self {
@@ -361,7 +497,7 @@ impl ZArray {
 
     #[inline]
     pub(crate) fn overwrite_packed_scalar(&self, idx: usize, value: Zval) -> bool {
-        let mut body = self.body.borrow_mut();
+        let mut body = self.body.borrow_for_scalar_overwrite();
         if body.storage_flags.get() & 1 != 0 {
             return false;
         }
@@ -373,11 +509,118 @@ impl ZArray {
             .is_some_and(|slot| Self::overwrite_scalar(slot, value))
     }
 
+    #[inline(always)]
+    pub(crate) fn overwrite_packed_long(&self, idx: usize, value: i64) -> bool {
+        let mut body = self.body.borrow_for_scalar_overwrite();
+        if body.storage_flags.get() & 1 != 0 {
+            return false;
+        }
+        let ArrayData::Packed(slots) = &mut body.data else {
+            return false;
+        };
+        let Some(slot) = slots.get_mut(idx) else {
+            return false;
+        };
+        let Some(current) = slot.unshared_mut() else {
+            return false;
+        };
+        if !matches!(current, Zval::Long(_)) {
+            return false;
+        }
+        *current = Zval::Long(value);
+        true
+    }
+
+    /// Expose the raw packed `ArraySlot<Zval>` slice pointer for a JIT loop
+    /// pre-header. Returns `None` if storage is shared, hash-reset, borrowed,
+    /// or not packed.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn jit_packed_slice_ptr(
+        &self,
+    ) -> Option<(*mut crate::array_storage::ArraySlot<Zval>, usize)> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let mut body = self.body.inline.try_borrow_mut().ok()?;
+        if body.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        let ArrayData::Packed(slots) = &mut body.data else {
+            return None;
+        };
+        let len = slots.len();
+        if len == 0 {
+            return None;
+        }
+        Some((slots.as_mut_ptr(), len))
+    }
+
+    /// Expose a read-only raw `ArraySlot<Zval>` slice pointer for a JIT
+    /// `foreach` (by-value) loop whose iterator owns an `ArrayHandle` clone.
+    /// Returns `(data_ptr, len, is_hash)`:
+    /// - `is_hash == false`: `Packed`, stride = 16 bytes (`<< 4`), `data_ptr = &slots[0]`
+    /// - `is_hash == true`: `Hash`, stride = 32 bytes (`<< 5`), `data_ptr = &buckets[0].val`
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn jit_fe_read_slice_ptr(&self) -> Option<(*const u8, usize, bool)> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let body = self.body.inline.try_borrow().ok()?;
+        match &body.data {
+            ArrayData::Packed(slots) => {
+                let len = slots.len();
+                if len == 0 {
+                    return None;
+                }
+                Some((slots.as_ptr() as *const u8, len, false))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let len = buckets.len();
+                if len == 0 || std::mem::size_of::<super::Bucket>() != 32 {
+                    return None;
+                }
+                Some((std::ptr::addr_of!(buckets[0].val).cast(), len, true))
+            }
+        }
+    }
+
+    /// Expose the raw `ArraySlot<Zval>` pointer for an existing string-keyed
+    /// bucket in inline storage (for loop-invariant dynamic property overwrites).
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn jit_string_bucket_ptr(
+        &mut self,
+        name: &ZStr,
+    ) -> Option<*mut crate::array_storage::ArraySlot<Zval>> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let mut body = self.body.inline.try_borrow_mut().ok()?;
+        if body.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        let pos = body.find_zstr_pos(name)?;
+        let slot = body.val_slot_mut(pos);
+        slot.unshared_mut()?;
+        Some(slot as *mut _)
+    }
+
     /// Integer keys can remain live after a string key converts the table
     /// to hash storage. Do not insert missing keys or replace references.
     #[inline]
     pub(crate) fn overwrite_int_scalar(&mut self, index: i64, value: Zval) -> bool {
-        let mut body = self.body.borrow_mut();
+        let mut body = self.body.borrow_for_scalar_overwrite();
         let Some(pos) = body.find_int_pos(index) else {
             return false;
         };
@@ -419,11 +662,90 @@ impl ZArray {
     /// must apply PHP's numeric key conversion before reaching this point.
     #[inline]
     pub(crate) fn overwrite_string_scalar(&mut self, name: &ZStr, value: Zval) -> bool {
-        let mut body = self.body.borrow_mut();
+        let mut body = self.body.borrow_for_scalar_overwrite();
         let Some(position) = body.find_zstr_pos(name) else {
             return false;
         };
         Self::overwrite_scalar(body.val_slot_mut(position), value)
+    }
+
+    /// Single-probe update or insertion for `$arr[$key] = ($arr[$key] ?? default) + delta`
+    /// where `key` is a non-numeric string key and the array is uniquely owned.
+    #[inline]
+    pub(crate) fn update_or_insert_str_int(
+        &mut self,
+        key: &ZStr,
+        default: i64,
+        delta: i64,
+    ) -> bool {
+        let mut body = self.body.borrow_for_scalar_overwrite();
+        if let Some(position) = body.find_zstr_pos(key) {
+            let slot = body.val_slot_mut(position);
+            return match &**slot {
+                Zval::Long(cur) => match cur.checked_add(delta) {
+                    Some(next) => Self::overwrite_scalar(slot, Zval::Long(next)),
+                    None => false,
+                },
+                Zval::Null => match default.checked_add(delta) {
+                    Some(next) => Self::overwrite_scalar(slot, Zval::Long(next)),
+                    None => false,
+                },
+                _ => false,
+            };
+        }
+        drop(body);
+        let Some(next) = default.checked_add(delta) else {
+            return false;
+        };
+        let _infallible = crate::mem::infallible();
+        let mut body = self.body.borrow_mut();
+        body.insert_missing(Key::Str(key.clone()), Zval::Long(next));
+        true
+    }
+
+    /// Single-probe update or insertion for `$arr[$key] = ($arr[$key] ?? default) + delta`
+    /// where `key` is a non-numeric string byte slice and the array is uniquely owned.
+    /// Zero heap allocation on cache hit.
+    /// Returns `1` on in-place hit, `2` on new key insertion, `0` on bailout.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn update_or_insert_bytes_int(
+        &mut self,
+        key: &[u8],
+        key_utf8: bool,
+        default: i64,
+        delta: i64,
+    ) -> u8 {
+        let mut body = self.body.borrow_for_scalar_overwrite();
+        if let Some(position) = body.find_str_pos(key) {
+            let slot = body.val_slot_mut(position);
+            return match &**slot {
+                Zval::Long(cur) => match cur.checked_add(delta) {
+                    Some(next) => u8::from(Self::overwrite_scalar(slot, Zval::Long(next))),
+                    None => 0,
+                },
+                Zval::Null => match default.checked_add(delta) {
+                    Some(next) => u8::from(Self::overwrite_scalar(slot, Zval::Long(next))),
+                    None => 0,
+                },
+                _ => 0,
+            };
+        }
+        drop(body);
+        if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            return 0;
+        }
+        let Some(next) = default.checked_add(delta) else {
+            return 0;
+        };
+        let key_str = ZStr::concat_bytes(key, b"", key_utf8);
+        let _infallible = crate::mem::infallible();
+        let mut body = self.body.borrow_mut();
+        body.insert_missing(Key::Str(key_str), Zval::Long(next));
+        2
     }
 
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
@@ -522,6 +844,26 @@ impl ZArray {
             .borrow()
             .for_each_entry(|key, value| visit(key, value));
         drop(visit);
+    }
+
+    /// A reference's contents can change independently of the table. Only
+    /// cache the absence of references, never their current GC eligibility.
+    /// As for for_each_entry, the visitor must not reenter PHP.
+    pub(crate) fn for_each_direct_ref(&self, mut visit: impl FnMut(&crate::zval::ZRef)) {
+        let body = self.body.borrow();
+        if body.has_flag(ArrayBody::NO_DIRECT_REFS) {
+            return;
+        }
+        let mut found = false;
+        body.for_each_entry(|_, value| {
+            if let Zval::Ref(r) = value {
+                found = true;
+                visit(r);
+            }
+        });
+        if !found && self.body.shared.get().is_none() {
+            body.set_flag(ArrayBody::NO_DIRECT_REFS);
+        }
     }
 
     pub fn query_entry_at<R>(
@@ -999,6 +1341,28 @@ impl ZArray {
         displaced.ok_or_else(|| pending.take().unwrap())
     }
 
+    /// Save iterator keys when inserting a missing bucket could compact
+    /// the table, including an append to a full sparse packed table.
+    pub(crate) fn native_insert_may_move(&self, key: Option<&Key>) -> bool {
+        let body = self.body.borrow();
+        let used = body.used();
+        if used == body.len() {
+            return false;
+        }
+        let append = Key::Int(body.next_index());
+        let key = key.unwrap_or(&append);
+        if body.is_packed() {
+            if matches!(key, Key::Int(i) if *i >= used as i64
+                && ArrayBody::fits_packed(*i as u64, body.bucket_capacity(), body.len()))
+            {
+                return false;
+            }
+        } else if used < body.bucket_capacity() {
+            return false;
+        }
+        body.find_pos(key).is_none()
+    }
+
     /// Native ArrayObject writes address the actual backing table, even if a
     /// PHP snapshot still shares its header. They must not introduce COW from
     /// a temporary Rust Rc. Displaced ownership leaves the borrow first.
@@ -1216,6 +1580,28 @@ mod scalar_tests {
         table.remove(&Key::Str(name.clone()));
         assert!(!table.overwrite_string_scalar(&name, Zval::Long(2)));
     }
+    #[test]
+    fn sparse_replay_requires_fresh_positions_and_reproducible_gaps() {
+        let mut a = ZArray::filled_packed(1, 2, Zval::Null);
+        assert!(!a.can_replay_literal());
+        a.set_immutable();
+        assert!(a.can_replay_literal());
+        a.reset_ip();
+        assert_eq!(a.ip(), 1);
+        assert!(!a.can_replay_literal());
+        a.set_ip(0);
+        a.set_next_free(7);
+        assert!(!a.can_replay_literal());
+        let wide = ZArray::filled_packed(9, 1, Zval::Null);
+        wide.set_immutable();
+        assert!(!wide.can_replay_literal());
+        let mut hash = ZArray::from_list(vec![Zval::Null; 3]);
+        hash.make_hash();
+        hash.remove(&Key::Int(1));
+        hash.set_immutable();
+        assert!(!hash.can_replay_literal());
+    }
+
     #[test]
     fn packed_scalar_updates_preserve_reads_and_reject_non_plain_slots() {
         let _request = crate::RequestGuard::begin();

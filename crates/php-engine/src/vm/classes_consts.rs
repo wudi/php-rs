@@ -76,30 +76,8 @@ impl Vm<'_> {
                     let scope = class_by_id(info.ce);
                     match self.eval_const_expr(e, Some(&scope), Some(ce)) {
                         Some(v) => {
-                            let v = if let Some(t) = &info.ty {
-                                let ctx = super::typecheck::TypeCtx {
-                                    scope: Some(scope.clone()),
-                                    called: None,
-                                    strict: true,
-                                    internal: None,
-
-                                    declared: None,
-                                };
-                                match self.verify_type(v, t, &ctx) {
-                                    Ok(v) => v,
-                                    Err(bad) => {
-                                        self.type_error(format!(
-                                            "Cannot assign {} to property {}::${} of type {}",
-                                            bad.value_name(),
-                                            scope.name.c_str(),
-                                            info.name.c_str(),
-                                            t.to_string_plain()
-                                        ));
-                                        return;
-                                    }
-                                }
-                            } else {
-                                v
+                            let Some(v) = self.check_property_default(info, &scope, v) else {
+                                return;
                             };
                             if self.fpm_fast_cache
                                 && is_pure_const_cexpr(e)
@@ -124,6 +102,37 @@ impl Vm<'_> {
         crate::builtins::xsl::init_class_defaults(ce, &mut defaults);
         *ce.defaults.borrow_mut() = defaults;
         ce.defaults_ready.set(true);
+    }
+
+    fn check_property_default(
+        &mut self,
+        info: &crate::class::PropInfo,
+        scope: &Rc<ClassEntry>,
+        v: Zval,
+    ) -> Option<Zval> {
+        let Some(t) = &info.ty else {
+            return Some(v);
+        };
+        let ctx = super::typecheck::TypeCtx {
+            scope: Some(scope.clone()),
+            called: None,
+            strict: true,
+            internal: None,
+            declared: None,
+        };
+        match self.verify_type(v, t, &ctx) {
+            Ok(v) => Some(v),
+            Err(bad) => {
+                self.type_error(format!(
+                    "Cannot assign {} to property {}::${} of type {}",
+                    bad.value_name(),
+                    scope.name.c_str(),
+                    info.name.c_str(),
+                    t.to_string_plain()
+                ));
+                None
+            }
+        }
     }
 
     /// Initialize static property values on first use.
@@ -155,7 +164,10 @@ impl Vm<'_> {
                     }
                 }
                 Some(CExpr::Lit(v)) => v.clone(),
-                Some(e) => match self.eval_const_expr(e, Some(ce), Some(ce)) {
+                Some(e) => match self
+                    .eval_const_expr(e, Some(ce), Some(ce))
+                    .and_then(|v| self.check_property_default(info, ce, v))
+                {
                     Some(v) => {
                         if self.fpm_fast_cache
                             && is_pure_const_cexpr(e)

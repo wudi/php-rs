@@ -4,7 +4,7 @@
 
 pub mod call_buffer;
 pub mod calls;
-mod calls_fast;
+pub(crate) mod calls_fast;
 pub mod classes;
 pub mod classes_consts;
 pub mod classes_variance;
@@ -505,6 +505,7 @@ pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
 pub struct VmState {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
+    pub(crate) gc_scratch: crate::vm::gc::GcScratch,
     pub frames: FrameStack,
     parked_chain: Option<generator::ParkedChain>,
     pub functions: crate::array::FastHashMap<ZStr, FuncRef>,
@@ -635,6 +636,9 @@ pub struct VmState {
     /// heap `Box` allocation across frames so `Frame.cold` avoids re-boxing).
     #[allow(clippy::vec_box)]
     pub(crate) cold_frame_pool: Vec<Box<FrameCold>>,
+    pub(crate) call_buf_pool: Vec<crate::owned_vec::OwnedVec<Call>>,
+    pub(crate) scoped_closure_cache:
+        std::collections::HashMap<(usize, crate::class::ClassId), FuncRef>,
     /// Recycled `Arguments` storages for zero-alloc builtin calls in FPM fast mode.
     pub(crate) args_pool: Vec<crate::args::Arguments>,
     /// Cached `Closure` class entry to avoid HashMap lookup on every closure creation.
@@ -731,6 +735,22 @@ pub struct VmState {
     pub(crate) index_eager_done: bool,
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    /// Active frameless closure `*const ZObject` as `usize` (`0` when not in a frameless closure).
+    pub(crate) active_closure_obj: usize,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) jit_materialization_depth: usize,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) frameless_code: RefCell<Vec<OpArrayRef>>,
     /// last byte the SAPI wrote (`php_last_char` in the `-a` shell)
     pub sapi_last_char: u8,
     /// `CLIR_G(prompt_str)`: the SAPI write is appended here as well as to
@@ -767,7 +787,7 @@ pub struct VmState {
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
     /// `BG(realpath_cache)`: resolved entries keyed by the requested path.
-    pub(crate) realpath_cache: indexmap::IndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
+    pub(crate) realpath_cache: crate::builtins::fs::RealpathCache,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -1052,6 +1072,15 @@ impl Drop for Vm<'_> {
         #[cfg(not(target_os = "wasi"))]
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
+        // Suspended fibers can still hold native continuations until abandoned.
+        // Now break the cycle from code to its frameless metadata and back.
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        for oa in self.frameless_code.get_mut().drain(..) {
+            oa.jit().clear();
+        }
         drop(self.preload_request.take());
     }
 }
@@ -1121,6 +1150,7 @@ impl Vm<'_> {
         let state = VmState {
             request_identity,
             abandoning: false,
+            gc_scratch: Default::default(),
             frames: FrameStack::new(),
             parked_chain: None,
             functions: Default::default(),
@@ -1182,6 +1212,8 @@ impl Vm<'_> {
             fpm_fast_cache: false,
             slot_pool: Default::default(),
             cold_frame_pool: Vec::new(),
+            call_buf_pool: Vec::new(),
+            scoped_closure_cache: std::collections::HashMap::new(),
             args_pool: Vec::new(),
             closure_ce_cache: None,
             sapi_header_keep: false,
@@ -1231,6 +1263,21 @@ impl Vm<'_> {
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            active_closure_obj: 0,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            jit_materialization_depth: 0,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            frameless_code: RefCell::new(Vec::new()),
             sapi_last_char: 0,
             sapi_capture: None,
             sapi_shell: false,
@@ -1250,7 +1297,7 @@ impl Vm<'_> {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
-            realpath_cache: indexmap::IndexMap::new(),
+            realpath_cache: Default::default(),
             rand: Default::default(),
             ext: Default::default(),
             extensions,
@@ -2455,6 +2502,7 @@ impl Vm<'_> {
                 return None;
             }
         };
+        crate::builtins::fs::cache_main_script(self, path.as_os_str().as_bytes(), filename);
         self.execute_source(&src, filename, want_retval, false)
     }
 
@@ -2472,14 +2520,6 @@ impl Vm<'_> {
         #[cfg(feature = "ext-libxml")]
         let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         self.main_file = ZStr::from_slice(filename);
-        // the main script is opened through VCWD_REALPATH, so its absolute
-        // name and every directory above it enter BG(realpath_cache)
-        if !direct {
-            for prefix in crate::builtins::fs::realpath_prefixes(filename) {
-                crate::builtins::fs::realpath_cache_add(self, prefix, prefix, true);
-            }
-            crate::builtins::fs::realpath_cache_add(self, filename, filename, false);
-        }
         if !self.start_request() {
             return None;
         }
@@ -3939,6 +3979,60 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 #[cfg(test)]
 mod request_state_tests {
     use super::*;
+
+    #[test]
+    fn class_owned_objects_are_released_after_shutdown() {
+        let request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let code = r#"
+            class Base { public static $instances = []; }
+            class Child extends Base {}
+            Child::$instances[] = new Child;
+            enum Choice { case A; const ALIAS = self::A; }
+            $choice = Choice::ALIAS;
+        "#;
+        assert_eq!(vm.run_direct(code), 0);
+        let classes = ["base", "child", "choice"]
+            .map(|name| (name, Rc::downgrade(&vm.classes[name.as_bytes()])));
+        drop(vm);
+        drop(request);
+        for (name, class) in classes {
+            assert!(class.upgrade().is_none(), "retained {name}");
+        }
+    }
+
+    #[test]
+    fn resolved_targets_do_not_keep_request_code_alive() {
+        let request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let code = r#"
+            function recur($n) { if ($n) recur(0); }
+            function first() { second(); }
+            function second($n = 0) { if ($n) first(); }
+            function dynamic($f = null) { if ($f) $f(); }
+            function with_default($f = with_default(...)) {}
+            class Factory {
+                static function make() { return new Factory; }
+                static function check($x) { return $x instanceof Factory; }
+            }
+            recur(1);
+            second(1);
+            dynamic('dynamic');
+            dynamic('first');
+            with_default();
+            Factory::check(Factory::make());
+        "#;
+        assert_eq!(vm.run_direct(code), 0);
+        let functions = ["recur", "first", "second", "dynamic", "with_default"]
+            .map(|name| (name, vm.functions[name.as_bytes()].downgrade()));
+        let class = Rc::downgrade(&vm.classes[b"factory".as_slice()]);
+        drop(vm);
+        drop(request);
+        for (name, function) in functions {
+            assert!(function.upgrade().is_none(), "retained {name}");
+        }
+        assert!(class.upgrade().is_none());
+    }
 
     #[test]
     fn request_can_leave_a_wrapper_without_running_its_teardown() {

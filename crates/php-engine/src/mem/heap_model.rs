@@ -59,11 +59,26 @@ pub(super) struct Model {
     tail: AllocationIdentity,
 }
 
-fn use_request_heap() -> bool {
-    static USE_REQUEST_HEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *USE_REQUEST_HEAP.get_or_init(|| {
-        std::env::var_os("USE_ZEND_ALLOC").as_deref() != Some(std::ffi::OsStr::new("0"))
-    })
+#[inline(always)]
+pub(super) fn use_request_heap() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static USE_REQUEST_HEAP: AtomicU8 = AtomicU8::new(0);
+    match USE_REQUEST_HEAP.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_use_request_heap(&USE_REQUEST_HEAP),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_use_request_heap(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let enabled = std::env::var_os("USE_ZEND_ALLOC").as_deref() != Some(std::ffi::OsStr::new("0"));
+    slot.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    enabled
 }
 
 impl Model {
@@ -79,6 +94,14 @@ impl Model {
         // even if the CLI sets memory_limit before the first tracked allocation.
         model.reset_request_model();
         model
+    }
+
+    pub(super) const fn from_parts(values: [usize; N], tail: AllocationIdentity) -> Self {
+        Self { values, tail }
+    }
+
+    pub(super) const fn tail(&self) -> AllocationIdentity {
+        self.tail
     }
 
     fn add(&mut self, index: usize, bytes: usize) {

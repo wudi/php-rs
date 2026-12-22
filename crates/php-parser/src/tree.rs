@@ -17,11 +17,10 @@ type PNode = Node;
 pub struct Ctx<'a> {
     pub src: &'a [u8],
     tree: &'a Cst<'a>,
-    /// Byte offsets where each line starts (line 1 = offset 0).
-    line_starts: Vec<usize>,
     tokens: &'a [php_lexer::Token],
     doc_scopes: Vec<DocScope>,
     attribute_groups: Vec<(usize, usize)>,
+    pub(super) has_open_echo: bool,
 }
 
 /// Token visibility for backup_doc_comment. An attribute group saves the
@@ -81,19 +80,17 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn new(src: &'a [u8], tokens: &'a [php_lexer::Token], tree: &'a Cst<'a>) -> Ctx<'a> {
-        let mut line_starts = vec![0usize];
-        for (i, b) in src.iter().enumerate() {
-            if *b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
         // Build the visibility index once, rather than scan/allocate a full
         // file-sized token vector for every declaration (quadratic on classes).
         let mut groups = Vec::new();
+        let mut comments = Vec::new();
+        let mut has_open_echo = false;
         let mut depth = 0usize;
         let mut gstart = 0usize;
-        for t in tokens {
+        for (i, t) in tokens.iter().enumerate() {
             match t.kind {
+                php_lexer::TokenKind::OpenTagWithEcho => has_open_echo = true,
+                php_lexer::TokenKind::DocComment => comments.push(i),
                 php_lexer::TokenKind::Attribute if depth == 0 => {
                     depth = 1;
                     gstart = t.start;
@@ -108,10 +105,12 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
-        let doc_scopes = if groups.is_empty() {
+        let doc_scopes = if comments.is_empty() {
+            Vec::new()
+        } else if groups.is_empty() {
             vec![DocScope {
                 tokens: None,
-                comments: DocScope::comment_positions(tokens),
+                comments,
             }]
         } else {
             let mut scoped = vec![Vec::new(); groups.len() + 1];
@@ -135,10 +134,10 @@ impl<'a> Ctx<'a> {
         Ctx {
             src,
             tree,
-            line_starts,
             tokens,
             doc_scopes,
             attribute_groups: groups,
+            has_open_echo,
         }
     }
 
@@ -158,6 +157,9 @@ impl<'a> Ctx<'a> {
         // it, so a declaration after the group sees the comment before `#[`
         // while a closure inside the group sees only the group's own. A group
         // is opaque: its braces and commas do not separate a declaration.
+        if self.doc_scopes.is_empty() {
+            return None;
+        }
         let group = self.attribute_groups.partition_point(|&(s, _)| s < at);
         let scope = if group > 0 && at < self.attribute_groups[group - 1].1 {
             &self.doc_scopes[group]
@@ -165,8 +167,7 @@ impl<'a> Ctx<'a> {
             &self.doc_scopes[0]
         };
         let vis = scope.tokens.as_deref().unwrap_or(self.tokens);
-        let seen = vis.partition_point(|t| t.start < at);
-        let comment = scope.comments.partition_point(|&i| i < seen);
+        let comment = scope.comments.partition_point(|&i| vis[i].start < at);
         let pos = *scope.comments.get(comment.checked_sub(1)?)?;
         let start = &vis[pos];
         let sep = |t: &php_lexer::Token| {
@@ -209,7 +210,8 @@ impl<'a> Ctx<'a> {
             }
             // a consumer before `at` is this declaration's own keyword
             // (`const A = 1`) only if nothing separated it from `at`
-            let same = t.start >= at || !vis[pos + 1..seen].iter().any(sep);
+            let same =
+                t.start >= at || !vis[pos + 1..].iter().take_while(|t| t.start < at).any(sep);
             return same.then_some(Span {
                 start: start.start as u32,
                 end: start.end as u32,
@@ -243,25 +245,17 @@ impl<'a> Ctx<'a> {
 
     /// Line of the first terminal in the subtree.
     fn line_of(&self, n: &PNode) -> u32 {
-        self.tree.first(n).map_or(0, |l| self.line_of_byte(l.start))
+        self.tree.first(n).map_or(0, |t| t.line)
     }
 
     /// Line of the last terminal in the subtree (the closing `}`).
     fn end_line_of(&self, n: &PNode) -> u32 {
-        self.tree.last(n).map_or(0, |l| self.line_of_byte(l.start))
+        self.tree.last(n).map_or(0, |t| t.line)
     }
 
     /// Byte offset of the first terminal in the subtree.
     fn line_byte(&self, n: &PNode) -> usize {
         self.tree.first(n).map_or(0, |l| l.start)
-    }
-
-    /// 1-based line containing byte offset `at`.
-    fn line_of_byte(&self, at: usize) -> u32 {
-        match self.line_starts.binary_search(&at) {
-            Ok(i) => i as u32 + 1,
-            Err(i) => i as u32,
-        }
     }
 
     /// Source text of a terminal node.
@@ -452,8 +446,7 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
         }
         b"namespace" => {
             // T_NAMESPACE namespace_declaration_name ';'
-            // T_NAMESPACE namespace_declaration_name '{' top_statement_list '}'
-            // T_NAMESPACE '{' top_statement_list '}'
+            // T_NAMESPACE [namespace_declaration_name] namespace_block_start '{' top_statement_list '}'
             let name = c
                 .get(1)
                 .filter(|x| ridx_if(x) == Some(rules::R_NAMESPACE_DECLARATION_NAME))
@@ -461,9 +454,8 @@ fn keyword_top_statement(ctx: &Ctx, n: &PNode) -> Stmt {
             if c.len() == 3 {
                 stmt(StmtKind::Namespace { name, body: None }, line, span)
             } else {
-                let body_idx = if name.is_some() { 3 } else { 2 };
                 let mut body = Vec::new();
-                top_statement_list(ctx, &c[body_idx], &mut body);
+                top_statement_list(ctx, &c[c.len() - 2], &mut body);
                 stmt(
                     StmtKind::Namespace {
                         name,

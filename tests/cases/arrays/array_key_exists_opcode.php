@@ -75,3 +75,27 @@ namespace Exists {
     function array_key_exists($key, $array) { return 'namespace'; }
     var_dump(array_key_exists('foo', []), has_key('foo', ['foo' => null]));
 }
+namespace CachedKey {
+    function lookup($key, $array) {
+        return [array_key_exists($key, $array), key_exists($key, $array)];
+    }
+    $items = [1 => null, '01' => null, "a\0" => true];
+    foreach ([1, '1', '01', '+1', 'a', "a\0", false] as $k) {
+        var_dump(lookup($k, $items));
+    }
+    foreach ([[], new \stdClass] as $invalid) {
+        $dynamic = 'key_exists';
+        foreach ([
+            fn() => lookup($invalid, $items),
+            fn() => \array_key_exists($invalid, $items),
+            fn() => array_key_exists(key: $invalid, array: $items),
+            fn() => array_key_exists(...[$invalid, $items]),
+            fn() => array_key_exists(...)($invalid, $items),
+            fn() => key_exists($invalid, $items),
+            fn() => $dynamic($invalid, $items),
+        ] as $call) {
+            try { $call(); }
+            catch (\TypeError $error) { echo $error->getMessage(), "\n"; }
+        }
+    }
+}

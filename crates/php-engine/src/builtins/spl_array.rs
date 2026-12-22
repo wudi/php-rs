@@ -2,7 +2,8 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::{ArrayHandle, BoxArray};
-use std::rc::Rc;
+use std::cell::Cell;
+use std::rc::{Rc, Weak};
 
 use super::{BuiltinClass, arg, this_obj};
 use crate::array::{Key, ZArray};
@@ -27,13 +28,18 @@ pub struct SplArrayData {
     back: Option<ZObj>,
     flags: i64,
     iterator_class: Rc<str>,
-    /// iterator cursor (position index)
-    pub(crate) pos: usize,
+    cursor: Cursor,
     /// `nApplyCount`: writes are prohibited while a sort is running
     sorting: u32,
 }
 
 impl SplArrayData {
+    /// Direct array access under the native data borrow cannot run PHP.
+    /// Object and shared backing stores must be resolved after releasing it.
+    fn direct_array(&self) -> Option<&ZArray> {
+        (self.back.is_none() && self.flags & SPL_ARRAY_IS_SELF == 0).then_some(&self.storage)
+    }
+
     /// `spl_array_get_gc`: the backing store is the only collectable value.
     pub(crate) fn for_each_zval(&self, f: &mut dyn FnMut(&Zval)) {
         match &self.back {
@@ -48,7 +54,7 @@ impl SplArrayData {
             back: None,
             flags,
             iterator_class: Rc::from(iterator_class),
-            pos: 0,
+            cursor: Cursor::default(),
             sorting: 0,
         }
     }
@@ -174,14 +180,17 @@ fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
     for (k, v) in entries {
         if let Some(i) = obj_slot(obj, k) {
             obj.props.borrow_mut()[i] = v.clone();
-            obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+            obj.clear_slot_flag(i, crate::object::SLOT_UNSET);
         } else {
             dyn_props.set(k.clone(), v.clone());
         }
         order.push(k.clone());
     }
     *obj.dyn_props.borrow_mut() = (!dyn_props.is_empty()).then(|| BoxArray::new(dyn_props));
-    *obj.prop_order.borrow_mut() = Some(order);
+    obj.cold
+        .borrow_mut()
+        .get_or_insert_with(|| Box::new(crate::object::ObjectCold::default()))
+        .prop_order = Some(order);
 }
 
 /// `spl_array_skip_protected`: private/protected entries are not visible.
@@ -259,7 +268,7 @@ fn obj_get(obj: &ZObj, key: &Key) -> Option<Zval> {
 fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
     if let Some(i) = obj_slot(obj, key) {
         obj.props.borrow_mut()[i] = v;
-        obj.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        obj.clear_slot_flag(i, crate::object::SLOT_UNSET);
         return;
     }
     let mut d = obj.dyn_props.borrow_mut();
@@ -270,7 +279,7 @@ fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
 fn obj_unset(obj: &ZObj, key: &Key) {
     if let Some(i) = obj_slot(obj, key) {
         let old = std::mem::take(&mut obj.props.borrow_mut()[i]);
-        obj.slot_flags.borrow_mut()[i] |= crate::object::SLOT_UNSET;
+        obj.set_slot_flag(i, crate::object::SLOT_UNSET);
         obj.set_flag(crate::object::oflags::HAS_UNSET_PROP);
         // spl_array_unset_dimension_ex clears the indirect slot and marks the
         // rebuilt table empty before the value's destructor runs
@@ -306,11 +315,109 @@ pub(crate) fn store_get_vm(vm: &mut Vm, o: &ZObj, key: &Key) -> Option<Zval> {
     }
 }
 
+/// Only array-backed iterators use bucket positions. An object's visible
+/// properties still use an ordinal because its property table is rebuilt.
+#[derive(Default)]
+struct Cursor {
+    // An untouched iterator has no hash position yet. Bucket zero can be
+    // a real position even if that bucket has since been deleted.
+    initialized: bool,
+    pos: Rc<Cell<usize>>,
+    owner: Weak<Cell<usize>>,
+    views: Vec<Weak<Cell<usize>>>,
+}
+
+impl Cursor {
+    fn reset_store(&mut self) {
+        // A former owner must no longer adjust this position when its
+        // table shrinks or compacts. Other views of this object stay live.
+        if self.owner.strong_count() != 0 {
+            self.pos = Rc::default();
+        }
+        self.owner = Weak::new();
+        self.initialized = false;
+        self.pos.set(0);
+    }
+
+    fn move_to(&mut self, position: usize) {
+        self.initialized = true;
+        self.pos.set(position);
+    }
+
+    fn set(&mut self, position: usize, owner: &mut Cursor) {
+        if self.owner.as_ptr() != Rc::as_ptr(&owner.pos) {
+            // Rebinding retires any registration on the previous store.
+            self.pos = Rc::new(Cell::new(position));
+            self.owner = Rc::downgrade(&owner.pos);
+            if owner.views.len() == owner.views.capacity() {
+                owner.views.retain(|p| p.strong_count() != 0);
+            }
+            owner.views.push(Rc::downgrade(&self.pos));
+        }
+        self.move_to(position);
+    }
+
+    fn for_each(&mut self, mut visit: impl FnMut(&Rc<Cell<usize>>)) {
+        visit(&self.pos);
+        self.views.retain(|weak| {
+            let Some(pos) = weak.upgrade() else {
+                return false;
+            };
+            visit(&pos);
+            true
+        });
+    }
+}
+
+fn set_position(o: &ZObj, owner: &ZObj, position: usize) {
+    if ZObj::ptr_eq(o, owner) {
+        with_data(o, |d| d.cursor.move_to(position));
+    } else {
+        with_data(owner, |root| {
+            with_data(o, |view| view.cursor.set(position, &mut root.cursor));
+        });
+    }
+}
+
+/// An insertion into a table with holes can compact buckets. Only keep
+/// keys during the mutation, never across a callback or value destruction.
+/// The first new bucket is the successor of an old past-the-end cursor.
+fn insert_array<R>(
+    owner: &ZObj,
+    a: &ArrayHandle,
+    key: Option<&Key>,
+    insert: impl FnOnce() -> R,
+) -> R {
+    if !a.native_insert_may_move(key) {
+        return insert();
+    }
+    let len = a.len();
+    let generation = a.generation();
+    let mut saved = Vec::new();
+    with_data(owner, |d| {
+        d.cursor.for_each(|pos| {
+            if pos.get() != 0 {
+                let key = a.query_entry_at(a.valid_pos(pos.get()), |key, _| key.clone());
+                saved.push((pos.clone(), key));
+            }
+        })
+    });
+    let result = insert();
+    if generation != a.generation() {
+        for (pos, key) in saved {
+            pos.set(key.and_then(|key| a.find_pos(&key)).unwrap_or(len));
+        }
+    }
+    result
+}
+
 fn store_set(o: &ZObj, key: &Key, v: Zval) {
     match store(o) {
-        Store::Arr(_, a) => {
+        Store::Arr(owner, a) => {
             // spl_array_write_dimension writes its backing HashTable directly.
-            drop(a.native_replace(key.clone(), v));
+            drop(insert_array(&owner, &a, Some(key), || {
+                a.native_replace(key.clone(), v)
+            }));
         }
         Store::Obj(obj) => obj_set(&obj, key, v),
     }
@@ -318,8 +425,15 @@ fn store_set(o: &ZObj, key: &Key, v: Zval) {
 
 fn store_unset(o: &ZObj, key: &Key) {
     match store(o) {
-        Store::Arr(_, a) => {
-            drop(a.native_remove(key));
+        Store::Arr(owner, a) => {
+            let used = a.used();
+            let old = a.native_remove(key);
+            if a.used() < used {
+                with_data(&owner, |d| {
+                    d.cursor.for_each(|pos| pos.set(pos.get().min(a.used())))
+                });
+            }
+            drop(old);
         }
         Store::Obj(obj) => obj_unset(&obj, key),
     }
@@ -327,8 +441,8 @@ fn store_unset(o: &ZObj, key: &Key) {
 
 pub(crate) fn store_push(o: &ZObj, v: Zval) {
     match store(o) {
-        Store::Arr(_, a) => {
-            drop(a.native_push(v));
+        Store::Arr(owner, a) => {
+            drop(insert_array(&owner, &a, None, || a.native_push(v)));
         }
         Store::Obj(obj) => {
             // shortcut: next index recomputed from the int keys (PHP keeps a
@@ -359,7 +473,13 @@ fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
 fn apply_sorted(o: &ZObj, entries: Vec<(Key, Zval)>) {
     match store(o) {
         Store::Arr(owner, _) => {
-            let mut pending = Some(ArrayHandle::new(ZArray::from_entries(entries)));
+            // A key-preserving sort packs live buckets into a mixed table
+            // even when the first surviving integer key is not zero.
+            let mut sorted = ZArray::from_entries(entries);
+            if sorted.len() > 1 {
+                sorted.make_hash();
+            }
+            let mut pending = Some(ArrayHandle::new(sorted));
             let old = with_data(&owner, |d| {
                 std::mem::replace(&mut d.storage, pending.take().unwrap())
             });
@@ -376,10 +496,26 @@ fn store_count(o: &ZObj) -> i64 {
     }
 }
 
-/// `spl_array_it_rewind`: the object's own cursor goes back to the first
-/// visible entry (the cursor lives in `pos`, shared with `current`/`next`).
-pub(crate) fn it_rewind(o: &ZObj) {
-    with_data(o, |d| d.pos = 0);
+/// `spl_array_create_ht_iter` and rewind both save the first live bucket.
+/// Later reads skip holes without moving a previously initialized cursor.
+pub(crate) fn it_rewind(o: &ZObj) -> usize {
+    match store(o) {
+        Store::Arr(owner, a) => {
+            let first = a.valid_pos(0);
+            set_position(o, &owner, first);
+            first
+        }
+        Store::Obj(_) => {
+            with_data(o, |d| d.cursor.move_to(0));
+            0
+        }
+    }
+}
+
+fn read_position(o: &ZObj) -> usize {
+    with_data(o, |d| d.cursor.initialized.then(|| d.cursor.pos.get()))
+        .flatten()
+        .unwrap_or_else(|| it_rewind(o))
 }
 
 /// `spl_array_read_dimension_ex(BP_VAR_W)`: the store slot an `ASSIGN_REF`
@@ -392,8 +528,10 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super:
     }
     let key = hash_key(vm, o, d, OffsetCtx::Write)?;
     match store(o) {
-        Store::Arr(_, arr) => {
-            let (p, _) = arr.native_lookup_or_insert(key, Zval::Null);
+        Store::Arr(owner, arr) => {
+            let (p, _) = insert_array(&owner, &arr, Some(&key), || {
+                arr.native_lookup_or_insert(key.clone(), Zval::Null)
+            });
             Some(super::classes::DimSlot::Array(arr.escaping_bucket_token(p)))
         }
         Store::Obj(obj) => {
@@ -418,38 +556,43 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super:
 
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
 pub(crate) fn it_current_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
-    let pos = with_data(o, |d| d.pos)?;
-    entry_at_vm(vm, o, pos)
+    let pos = with_data(o, |d| {
+        let pos = d.cursor.initialized.then(|| d.cursor.pos.get());
+        match (d.direct_array(), pos) {
+            (Some(a), Some(pos)) => Ok(array_entry(a, pos)),
+            _ => Err(pos),
+        }
+    })?;
+    match pos {
+        Ok(entry) => entry,
+        Err(pos) => entry_at_vm(vm, o, pos.unwrap_or_else(|| it_rewind(o))),
+    }
 }
 
 /// `spl_array_it_get_current_data` for `foreach ... as &$v`: the entry
 /// becomes a reference into the store.
 pub(crate) fn it_current_ref_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
-    it_current_ref_inner(Some(vm), o)
-}
-
-fn it_current_ref_inner(mut vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)> {
-    let pos = with_data(o, |d| d.pos)?;
-    let (k, _) = match vm.as_deref_mut() {
-        Some(vm) => entry_at_vm(vm, o, pos)?,
-        None => entry_at(o, pos)?,
-    };
+    let pos = read_position(o);
+    let k;
     let r = match store(o) {
         Store::Arr(_, arr) => {
             let p = arr.valid_pos(pos);
+            k = arr.query_entry_at(p, |key, _| key.clone())?;
             arr.native_update_at(p, crate::vm::make_ref)
         }
         Store::Obj(obj) => {
-            let obj = match vm.as_deref_mut() {
-                Some(vm) => resolve_store_back(vm, &obj)?,
-                None => obj,
-            };
+            let obj = resolve_store_back(vm, &obj)?;
+            k = obj_table(&obj)
+                .iter()
+                .filter(|(k, _)| visible(k))
+                .nth(pos)?
+                .0
+                .clone();
             if let Some(i) = obj_slot(&obj, &k) {
                 let info = obj.ce().slots[i].clone();
                 // `spl_array_it_get_current_data`: a readonly typed property
                 // cannot become a reference at all
                 if info.is_readonly() && info.ty.is_some() {
-                    let vm = vm?;
                     vm.plain_error(format!(
                         "Cannot acquire reference to readonly property {}::${}",
                         crate::class::class_by_id(info.ce).name.c_str(),
@@ -473,45 +616,66 @@ fn it_current_ref_inner(mut vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)
     Some((k, Zval::Ref(r)))
 }
 
-/// `spl_array_it_move_forward`.
+/// `spl_array_it_move_forward`. Normalize a deleted current bucket before
+/// moving. A cursor at the end may become valid after an append.
 pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
-    // hash_move_forward_ex stops at nNumUsed, so a later append can put
-    // the cursor back in range (bug77903)
-    let n = iter_len_vm(vm, o);
-    with_data(o, |d| d.pos = (d.pos + 1).min(n));
+    let pos = with_data(o, |d| {
+        let pos = d.cursor.pos.get();
+        if let Some(a) = d.direct_array() {
+            let next = next_bucket(a, pos);
+            d.cursor.move_to(next);
+            None
+        } else {
+            Some(pos)
+        }
+    });
+    let Some(Some(pos)) = pos else { return };
+    match store(o) {
+        Store::Arr(owner, a) => set_position(o, &owner, next_bucket(&a, pos)),
+        Store::Obj(obj) => {
+            let n = visible_count(vm, &obj);
+            with_data(o, |d| d.cursor.move_to((pos + 1).min(n)));
+        }
+    }
 }
 
-fn entry_at(o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
-    match store(o) {
-        Store::Arr(_, a) => a.nth_entry(pos),
-        Store::Obj(obj) => obj_table(&obj)
-            .iter()
-            .filter(|(k, _)| visible(k))
-            .nth(pos)
-            .map(|(k, v)| (k.clone(), v.clone())),
+fn next_bucket(a: &ZArray, pos: usize) -> usize {
+    let used = a.used();
+    if a.len() == used {
+        return (pos + 1).min(used);
     }
+    let current = a.valid_pos(pos);
+    if current < used {
+        a.valid_pos(current + 1)
+    } else {
+        used
+    }
+}
+
+fn array_entry(a: &ZArray, pos: usize) -> Option<(Key, Zval)> {
+    a.query_entry_at(a.valid_pos(pos), |k, v| (k.clone(), v.clone()))
 }
 
 fn entry_at_vm(vm: &mut Vm, o: &ZObj, pos: usize) -> Option<(Key, Zval)> {
     match store(o) {
-        Store::Arr(_, a) => a.nth_entry(pos),
-        Store::Obj(obj) => resolve_store_back(vm, &obj).and_then(|obj| {
-            obj_table(&obj)
-                .iter()
-                .filter(|(k, _)| visible(k))
-                .nth(pos)
-                .map(|(k, v)| (k.clone(), v.clone()))
-        }),
+        Store::Arr(_, a) => array_entry(&a, pos),
+        Store::Obj(obj) => object_entry(vm, &obj, pos),
     }
 }
 
-fn iter_len_vm(vm: &mut Vm, o: &ZObj) -> usize {
-    match store(o) {
-        Store::Arr(_, a) => a.len(),
-        Store::Obj(obj) => resolve_store_back(vm, &obj).map_or(0, |obj| {
-            obj_table(&obj).iter().filter(|(k, _)| visible(k)).count()
-        }),
-    }
+fn object_entry(vm: &mut Vm, obj: &ZObj, pos: usize) -> Option<(Key, Zval)> {
+    let obj = resolve_store_back(vm, obj)?;
+    obj_table(&obj)
+        .iter()
+        .filter(|(k, _)| visible(k))
+        .nth(pos)
+        .map(|(k, v)| (k.clone(), v.clone()))
+}
+
+fn visible_count(vm: &mut Vm, obj: &ZObj) -> usize {
+    resolve_store_back(vm, obj).map_or(0, |obj| {
+        obj_table(&obj).iter().filter(|(k, _)| visible(k)).count()
+    })
 }
 
 /// `SPL_ARRAY_ARRAY_AS_PROPS`: property access falls back to the store.
@@ -738,7 +902,7 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
             flags
         },
         iterator_class: iter,
-        pos: 0,
+        cursor: Cursor::default(),
         sorting: 0,
     })))
 }
@@ -816,7 +980,7 @@ pub(crate) fn read_dim_w(
         return Some(Zval::Undef);
     };
     match store(o) {
-        Store::Arr(_, arr) => {
+        Store::Arr(owner, arr) => {
             if !arr.contains_key(&key) {
                 if unset {
                     indirect_modification_notice(vm, o);
@@ -826,7 +990,9 @@ pub(crate) fn read_dim_w(
                     undefined_key(vm, &key);
                 }
             }
-            let (position, _) = arr.native_lookup_or_insert(key, Zval::Null);
+            let (position, _) = insert_array(&owner, &arr, Some(&key), || {
+                arr.native_lookup_or_insert(key.clone(), Zval::Null)
+            });
             let r = arr.native_update_at(position, crate::vm::make_ref);
             Some(Zval::Ref(r))
         }
@@ -959,7 +1125,13 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
             let storage = if ArrayHandle::strong_count(&a) == 2 {
                 a
             } else {
-                ArrayHandle::new((*a).clone())
+                // array_dup preserves packed holes but compacts a mixed
+                // table. The difference is visible after a sort or swap.
+                let mut copy = (*a).clone();
+                if !copy.is_packed() && copy.len() != copy.used() {
+                    copy.compact();
+                }
+                ArrayHandle::new(copy)
             };
             (storage, None)
         }
@@ -1020,6 +1192,7 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
             std::mem::replace(&mut d.storage, storage),
             std::mem::replace(&mut d.back, back),
         );
+        d.cursor.reset_store();
         d.flags = (d.flags & !(SPL_ARRAY_IS_SELF | SPL_ARRAY_USE_OTHER)) | ar_flags;
         old
     });
@@ -1353,7 +1526,7 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
                 match found {
                     Some(info) => {
                         o.props.borrow_mut()[info.slot as usize] = v.clone();
-                        o.slot_flags.borrow_mut()[info.slot as usize] &= !crate::object::SLOT_UNSET;
+                        o.clear_slot_flag(info.slot as usize, crate::object::SLOT_UNSET);
                         continue;
                     }
                     None => (
@@ -1416,6 +1589,7 @@ fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
                 d.storage = ArrayHandle::new(ZArray::new());
                 d.back = None;
+                d.cursor.reset_store();
             });
         } else {
             if !matches!(u.peek(), b'a' | b'O' | b'C' | b'r') {
@@ -1521,6 +1695,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         with_data(&o, |d| {
             d.storage = ArrayHandle::new(ZArray::new());
             d.back = None;
+            d.cursor.reset_store();
         });
     } else {
         let storage = storage.unwrap();
@@ -1655,7 +1830,7 @@ fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    with_data(&o, |d| d.pos = 0);
+    it_rewind(&o);
     Zval::Null
 }
 
@@ -1663,7 +1838,7 @@ fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    let pos = with_data(&o, |d| d.pos).unwrap_or(0);
+    let pos = read_position(&o);
     entry_at_vm(vm, &o, pos).map_or(Zval::Null, |(_, v)| v.deref())
 }
 
@@ -1671,7 +1846,7 @@ fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    let pos = with_data(&o, |d| d.pos).unwrap_or(0);
+    let pos = read_position(&o);
     entry_at_vm(vm, &o, pos).map_or(Zval::Null, |(k, _)| k.to_zval())
 }
 
@@ -1687,8 +1862,11 @@ fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    let pos = with_data(&o, |d| d.pos).unwrap_or(0);
-    Zval::Bool(pos < iter_len_vm(vm, &o))
+    let pos = read_position(&o);
+    Zval::Bool(match store(&o) {
+        Store::Arr(_, a) => a.valid_pos(pos) < a.used(),
+        Store::Obj(obj) => pos < visible_count(vm, &obj),
+    })
 }
 
 fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1699,15 +1877,39 @@ fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Long(i) => i,
         _ => 0,
     };
-    // negative positions are not supported
-    if opos < 0 || opos as usize >= iter_len_vm(vm, &o) {
-        vm.throw_error(
-            "OutOfBoundsException",
-            format!("Seek position {opos} is out of range"),
-        );
-        return Zval::Null;
+    // A negative seek leaves the cursor alone. A nonnegative seek
+    // rewinds even when the requested ordinal is beyond the last item.
+    if opos >= 0 {
+        let n = usize::try_from(opos).unwrap_or(usize::MAX);
+        match store(&o) {
+            Store::Arr(owner, a) => {
+                let mut p = n.min(a.used());
+                if a.len() != a.used() && n < a.len() {
+                    p = a.valid_pos(0);
+                    for _ in 0..n {
+                        p = a.valid_pos(p + 1);
+                    }
+                } else if n >= a.len() {
+                    p = a.used();
+                }
+                set_position(&o, &owner, p);
+                if p < a.used() {
+                    return Zval::Null;
+                }
+            }
+            Store::Obj(obj) => {
+                let len = visible_count(vm, &obj);
+                with_data(&o, |d| d.cursor.move_to(n.min(len)));
+                if n < len {
+                    return Zval::Null;
+                }
+            }
+        }
     }
-    with_data(&o, |d| d.pos = opos as usize);
+    vm.throw_error(
+        "OutOfBoundsException",
+        format!("Seek position {opos} is out of range"),
+    );
     Zval::Null
 }
 
@@ -1716,7 +1918,7 @@ fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// The current element, dereferenced (`spl_array_get_current_data`).
 fn current_entry(vm: &mut Vm) -> Option<(ZObj, Zval)> {
     let o = this_obj(vm)?;
-    let pos = with_data(&o, |d| d.pos)?;
+    let pos = read_position(&o);
     let v = entry_at_vm(vm, &o, pos)?.1;
     Some((o, v.deref()))
 }

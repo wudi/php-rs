@@ -1,0 +1,8495 @@
+//! General-Purpose Native Method & Frameless Direct JIT Compiler (AArch64 & x86_64).
+//!
+//! Compiles ANY hot PHP function, method, or closure with mixed `Zval` types
+//! directly to native machine code in two complementary modes:
+//!
+//! 1. **Frame-Resident General Method (`CompiledMethod`)**:
+//!    - Supports ANY entry `start_ip` (`0..ops.len()`), including `prepared_entry`
+//!      (skipping `Recv`/`RecvInit`) and resuming after child calls.
+//!    - Executes ALL hot opcodes natively with direct `ZObject` property access,
+//!      constant-folded `FetchClassConstant`, virtualized `FastBuiltin` calls
+//!      (including `PathBegin($this)+PathObj+SendVarEx(Path)` with ZERO `Path`
+//!      and ZERO `ZStr::clone`!), AND direct 7-instruction `VmStack` calls to
+//!      `CompiledFrameless` callees!
+//! 2. **Frameless Direct Method (`CompiledFrameless`)**:
+//!    - Runs directly on `VmStack` slots with **ZERO `Frame` struct**, **ZERO
+//!      `Rc::clone`**, **ZERO `Call` struct**, and **ZERO `reset_slot_owners`**!
+//!    - Published into `OpArrayJit::frameless_entry: Cell<usize>` so all already-
+//!      compiled callers automatically link to it via a single load + `blr`!
+//!    - On any cold slow-path opcode, warning, or exception, lazily materializes
+//!      a real PHP `Frame` at the exact `ip` (`jit_frameless_materialize`) with
+//!      100% PHP 8.5 semantic parity!
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::abi::{
+    FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MethodExit, ZvalAbi,
+    jit_add_array_elem, jit_arr_is_nonempty, jit_array_count, jit_array_key_exists,
+    jit_assertions_enabled, jit_assign_dim, jit_assign_obj_poly, jit_assign_ref_slot,
+    jit_assign_static_prop, jit_bind_static_closure, jit_bind_static_frameless, jit_case_dispatch,
+    jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop,
+    jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
+    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_free_framed, jit_fe_free_inline,
+    jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_dim_r, jit_fetch_obj_r_poly,
+    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
+    jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_plain_obj,
+    jit_num_arith, jit_num_cmp, jit_prepare_closure_call, jit_prepare_method_call,
+    jit_reset_frameless_slots, jit_restore_closure_obj, jit_resume_materialized_parent,
+    jit_rope_op, jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr,
+    jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare,
+    jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_zval_drop_raw_frameless,
+};
+use super::arch::{
+    ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
+    MJ_OUT_RET, MJ_SAVE_BYTES, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS,
+    MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, RET0, RET1, Reg, SP, align_frame_size,
+};
+use super::memory::emit_code;
+use crate::class::{ClassEntry, ClassId, cflags};
+use crate::func::{FastBuiltin, FuncBody, FuncRef, acc};
+use crate::kernel::stack::{
+    VM_STACK_ACTIVE_CLOSURE_OFFSET, VM_STACK_FRAMELESS_DEPTH_OFFSET, VM_STACK_FRAMELESS_TOP_OFFSET,
+    VM_STACK_HAS_HOLES_OFFSET, VM_STACK_SLOTS_OFFSET,
+};
+use crate::object::{ZObj, ZObject, oflags};
+use crate::opcode::{
+    FUSE_NEXT_BRANCH, INTEGER_PROPERTY_UPDATE, METHOD_NAME_LOWERCASE, Op, OpArray, OpArrayRef,
+    Opcode, Operand, PropertyWrite, fetch_class, path_base,
+};
+use crate::types::{TypeDecl, mask};
+use crate::vm::Vm;
+use crate::zval::Zval;
+
+/// Native entry point for a frame-resident general compiled PHP method/function.
+/// `fi_and_start_ip` packs `fi` in bits `0..32` and `start_ip` in bits `32..64`.
+pub(crate) type MethodEntryFn = unsafe extern "C" fn(
+    vm: *mut Vm<'_>,
+    fi_and_start_ip: usize,
+    slots: *mut Zval,
+    this_obj: *const ZObject,
+    timeout: u64,
+    out_ret: *mut Zval,
+) -> MethodExit;
+
+/// Native entry point for a frameless compiled PHP method/function/closure.
+/// Runs directly on `VmStack` `slots[0..num_slots]` (args in `0..nargs`, rest `Undef`).
+pub(crate) type FramelessEntryFn = unsafe extern "C" fn(
+    vm: *mut Vm<'_>,
+    slots: *mut Zval,
+    this_obj: *const ZObject,
+    timeout: u64,
+    call_info: usize,
+    out_ret: *mut Zval,
+) -> MethodExit;
+
+/// Metadata accessed from compiled code for O(1) native IP re-entry.
+#[repr(C)]
+struct MethodMeta {
+    code_base: usize,
+    ip_offsets: *const u32,
+    ops_len: usize,
+}
+
+/// Request-local compiled frame-resident method artifact owned by `OpArrayJit`.
+pub(crate) struct CompiledMethod {
+    pub(crate) entry: MethodEntryFn,
+    pub(crate) can_inline_return: bool,
+    pub(crate) has_cold_sites: bool,
+    _meta: Box<MethodMeta>,
+    _ip_offsets: Box<[u32]>,
+    _pinned_consts: Box<[Zval]>,
+    _pinned_masks: Box<[Box<[u64; 4]>]>,
+    _pinned_names: Box<[Box<crate::zval::ZStr>]>,
+}
+
+/// Request-local compiled frameless method artifact owned by `OpArrayJit`.
+pub(crate) struct CompiledFrameless {
+    pub(crate) entry: FramelessEntryFn,
+    pub(crate) num_slots: u32,
+    pub(crate) num_params: u32,
+    pub(crate) has_cold_sites: bool,
+    pub(super) meta: Box<FramelessMeta>,
+    _pinned_consts: Box<[Zval]>,
+    _pinned_masks: Box<[Box<[u64; 4]>]>,
+    _pinned_names: Box<[Box<crate::zval::ZStr>]>,
+}
+
+// Stack layout above saved callee-saved registers.
+const OFF_FI_OR_DEPTH: u32 = MJ_SAVE_BYTES; // Framed: fi; Frameless: packed call info
+const OFF_OUT_RET: u32 = MJ_SAVE_BYTES + 8;
+const OFF_LITS: u32 = MJ_SAVE_BYTES + 16;
+const OFF_SCRATCH_ZVAL: u32 = MJ_SAVE_BYTES + 24; // 16 bytes
+const OFF_ARGV: u32 = MJ_SAVE_BYTES + 40; // 5 * 8 = 40 bytes
+const OFF_CV_OBJ: u32 = MJ_SAVE_BYTES + 80;
+const OFF_CV_PROPS: u32 = MJ_SAVE_BYTES + 88;
+const OFF_STACK_HDR: u32 = MJ_SAVE_BYTES + 96;
+const OFF_SAVED_SP: u32 = MJ_SAVE_BYTES + 104;
+const OFF_CALLEE_SLOTS: u32 = MJ_SAVE_BYTES + 112;
+const OFF_CALLEE_THIS: u32 = MJ_SAVE_BYTES + 120;
+const OFF_CALLEE_ENTRY: u32 = MJ_SAVE_BYTES + 128;
+const OFF_MAT_PKT: u32 = MJ_SAVE_BYTES + 136; // MaterializePacket or ClosureCallTarget
+// Only framed code saves a previous closure. Frameless code uses this word for the caller IP.
+const OFF_PREV_CLOSURE: u32 = MJ_SAVE_BYTES + 168;
+const MAX_INLINE_FE_ITERS: usize = 4;
+const FE_ITER_STRIDE: u32 = 32;
+const OFF_FE_ITERS: u32 = MJ_SAVE_BYTES + 176; // 4 * 32 = 128 bytes
+const OFF_SELF_CLOSURE: u32 = MJ_SAVE_BYTES + 304; // 8 bytes (Frameless closure self-object)
+const OFF_PARENT_MAT_PKT: u32 = MJ_SAVE_BYTES + 312; // 40 bytes (MaterializePacket for shadow link)
+const OFF_FL_LINK: u32 = MJ_SAVE_BYTES + 352; // 48 bytes (FramelessLink: 6 words)
+const FRAME_RAW_END: u32 = MJ_SAVE_BYTES + 400;
+
+const BLOCKED_OBJ_FLAGS: u32 =
+    oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
+
+#[derive(Clone, Copy)]
+enum EmitMode {
+    Framed,
+    Frameless {
+        meta_ptr: usize,
+        num_slots: u32,
+        num_fe_iters: usize,
+    },
+}
+
+impl EmitMode {
+    #[inline(always)]
+    fn is_frameless(self) -> bool {
+        matches!(self, Self::Frameless { .. })
+    }
+}
+
+struct SlowSite {
+    label: Label,
+    ip: usize,
+    expected_next: usize,
+    exit_only: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtualArg {
+    Op(Operand),
+    /// Borrowed pointer directly into `$this->props[prop_slot]` (from `PathBegin($this)+PathObj+SendVarEx(Path)`).
+    ThisProp(usize),
+}
+
+enum VirtualInterOp {
+    FetchThis {
+        dst_tmp: u32,
+    },
+    FetchThisProp {
+        dst_tmp: u32,
+        prop_slot: usize,
+    },
+    FoldedConst {
+        dst_tmp: u32,
+        val: Zval,
+    },
+    IntBinOp {
+        code: Opcode,
+        op1: Operand,
+        op2: Operand,
+        dst_tmp: u32,
+    },
+    BoolNot {
+        op1: Operand,
+        dst_tmp: u32,
+    },
+    /// `JmpZ(cond, L1) + QmAssign(dst, true_val) + Jmp(L2) + L1: QmAssign(dst, false_val)`
+    TernarySelect {
+        cond: Operand,
+        true_val: Operand,
+        false_val: Operand,
+        dst_tmp: u32,
+    },
+    /// `FetchObjR($this, prop) -> t1; Clone(t1) -> dst_tmp` (e.g., `clone $this->cursor`)
+    CloneThisProp {
+        prop_slot: usize,
+        dst_tmp: u32,
+    },
+    /// 1-level nested `FastBuiltin` call producing `dst_tmp` (e.g., `str_replace(..., substr(...))`).
+    NestedBuiltin {
+        builtin: FastBuiltin,
+        args: Vec<VirtualArg>,
+        dst_tmp: u32,
+    },
+    /// 1-level monomorphic 0-arg leaf property getter producing `dst_tmp`
+    /// (e.g., `rtrim($compiledRoute->getStaticPrefix(), '/')`).
+    InlinedPropGetter {
+        obj_cv: Option<u32>, // None = $this, Some(cv) = local CV
+        ce_id: ClassId,
+        prop_slot: usize,
+        required_tag_mask: Option<u32>,
+        dst_tmp: u32,
+    },
+}
+
+/// Pre-analyzed virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`).
+struct VirtualBuiltinCall {
+    init_ip: usize,
+    do_ip: usize,
+    builtin: FastBuiltin,
+    args: Vec<VirtualArg>,
+    preg_matches_cv: Option<u32>,
+    produced_tmps: Vec<u32>,
+    inter_ops: Vec<VirtualInterOp>,
+}
+
+#[derive(Clone, Copy)]
+struct UserCallArm {
+    ce_id: Option<ClassId>,
+    entry_slot_ptr: usize,
+    callee_num_slots: u32,
+    callee_num_params: u32,
+}
+
+/// A pure 0-arg leaf method/function body that can be inlined directly into
+/// both Framed and Frameless JIT callers with zero frame or stack overhead.
+#[derive(Clone)]
+enum InlinedLeafBody {
+    /// `return $this->prop;` (plain declared instance property, no hooks).
+    ThisPropRead {
+        prop_slot: usize,
+        /// If `Some(mask)`, runtime value tag must have its bit set in `mask`.
+        required_tag_mask: Option<u32>,
+    },
+    /// `return <const>;` (inline-copyable literal, no side effects).
+    ConstReturn(Zval),
+}
+
+#[derive(Clone)]
+struct InlinedLeafArm {
+    ce_id: Option<ClassId>,
+    body: InlinedLeafBody,
+}
+
+struct InlinedLeafCall {
+    init_ip: usize,
+    do_ip: usize,
+    receiver: UserCallReceiver,
+    arms: Vec<InlinedLeafArm>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserCallReceiver {
+    None,
+    This,
+    Cv(u32),
+    /// `InitMethodCall` on an object held in `Tmp(tmp)` (e.g., `$this->prop->method(...)`).
+    Tmp(u32),
+    /// `InitDynamicCall` on a closure held in `Cv(cv)`.
+    DynamicClosureCv(u32),
+    /// `InitDynamicCall` on a closure held in `Tmp(tmp)` (e.g. `(self::$fn)(...)`, `($this->cbs[$k])(...)`).
+    DynamicClosureTmp(u32),
+    /// `New` + frameless `__construct(...)` writing the new object into `Tmp(dst_tmp)`.
+    NewObject {
+        ce_ptr: usize,
+        dst_tmp: u32,
+    },
+}
+
+/// Pre-analyzed direct frameless JIT-to-JIT user call span (`InitMethodCall` /
+/// `InitStaticMethodCall` / `Init[Ns]FcallByName` / `InitDynamicCall` ... `DoFcall`).
+struct VirtualUserCall {
+    init_ip: usize,
+    do_ip: usize,
+    receiver: UserCallReceiver,
+    /// Up to 4 PIC arms for polymorphic method calls; 1 arm for monomorphic / static / free calls.
+    arms: Vec<UserCallArm>,
+    /// Optional megamorphic fallback `(method_name_zstr, scope_id_plus_1)` for `InitMethodCall`
+    /// when a 5th+ class arrives at a polymorphic interface call site!
+    megamorphic_method: Option<(crate::zval::ZStr, usize)>,
+    args: Vec<Operand>,
+    produced_tmps: Vec<u32>,
+    inter_ops: Vec<VirtualInterOp>,
+}
+
+/// Collect distinct `FeResetR` iterator tmp slots in `oa` (at most `MAX_INLINE_FE_ITERS`).
+/// Returns `None` if `oa` uses `FeResetRw` or exceeds `MAX_INLINE_FE_ITERS` distinct iterators.
+fn collect_fe_iter_tmps(oa: &OpArray) -> Option<Vec<u32>> {
+    let mut tmps = Vec::new();
+    for op in &oa.ops {
+        if matches!(op.code, Opcode::FeResetRw | Opcode::FeFetchRw) {
+            return None;
+        }
+        if op.code == Opcode::FeResetR {
+            let Operand::Tmp(t) = op.result else {
+                return None;
+            };
+            if !tmps.contains(&t) {
+                if tmps.len() >= MAX_INLINE_FE_ITERS {
+                    return None;
+                }
+                tmps.push(t);
+            }
+        }
+    }
+    Some(tmps)
+}
+
+/// Check whether `oa` is eligible for Frameless Direct JIT compilation.
+pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
+    let abi = ZvalAbi::get();
+    if !abi.zobj_fast_layout || !abi.fast_rc_at_zero {
+        return false;
+    }
+    if oa.is_generator
+        || oa.ops.len() < 2
+        || oa.ops.len() > 2048
+        || oa.num_slots == 0
+        || oa.num_slots > 128
+        || !oa.auto_globals.is_empty()
+        || oa.try_catch.iter().any(|tc| tc.finally_op != 0)
+        || (!oa.statics.is_empty() && !func.is_closure())
+        || func.is_variadic()
+        || func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
+            != 0
+        || func.params.iter().any(|p| p.by_ref)
+    {
+        return false;
+    }
+    if collect_fe_iter_tmps(oa).is_none() {
+        return false;
+    }
+    // Reject functions that inspect their own call frame (`func_num_args`, `func_get_args`, `debug_backtrace`).
+    for op in &oa.ops {
+        if matches!(op.code, Opcode::FuncNumArgs | Opcode::FuncGetArgs) {
+            return false;
+        }
+        if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName)
+            && let Operand::Const(ci) = op.op2
+            && let Some(Zval::Str(name)) = oa.literals.get(ci as usize)
+        {
+            let b = name.as_bytes();
+            if b.eq_ignore_ascii_case(b"func_num_args")
+                || b.eq_ignore_ascii_case(b"func_get_arg")
+                || b.eq_ignore_ascii_case(b"func_get_args")
+                || b.eq_ignore_ascii_case(b"debug_backtrace")
+                || b.eq_ignore_ascii_case(b"debug_print_backtrace")
+                || b.eq_ignore_ascii_case(b"get_defined_vars")
+                || b.eq_ignore_ascii_case(b"compact")
+                || b.eq_ignore_ascii_case(b"extract")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Compile an eligible `OpArray` to a frame-resident general native method.
+pub(crate) fn compile_method(
+    vm: &Vm<'_>,
+    func: &FuncRef,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    this_obj: Option<&ZObj>,
+    allow_inline_return: bool,
+) -> Option<CompiledMethod> {
+    let abi = ZvalAbi::get();
+    if !abi.zobj_fast_layout || !abi.fast_rc_at_zero {
+        return None;
+    }
+    if oa.is_generator
+        || oa.ops.len() < 2
+        || oa.ops.len() > 16384
+        || oa.num_slots > 512
+        || (allow_inline_return && !oa.auto_globals.is_empty())
+    {
+        return None;
+    }
+
+    let expected_this_ce = this_obj.map(|o| o.ce().id);
+    let has_finally = oa.try_catch.iter().any(|tc| tc.finally_op != 0);
+    let can_inline_return =
+        allow_inline_return && !has_finally && func.flags & acc::RETURN_REFERENCE == 0;
+
+    let mut meta = Box::new(MethodMeta {
+        code_base: 0,
+        ip_offsets: std::ptr::null(),
+        ops_len: oa.ops.len(),
+    });
+    let meta_ptr = (&*meta as *const MethodMeta) as usize;
+
+    let (code, offsets, pinned_consts, pinned_masks, pinned_names, has_cold_sites) =
+        emit_method_code(
+            vm,
+            func,
+            oa,
+            scope_id,
+            expected_this_ce,
+            can_inline_return,
+            EmitMode::Framed,
+            meta_ptr,
+            &[],
+        )?;
+
+    let entry_ptr = emit_code(&code)?;
+    let ip_offsets = offsets.into_boxed_slice();
+    meta.code_base = entry_ptr as usize;
+    meta.ip_offsets = ip_offsets.as_ptr();
+
+    Some(CompiledMethod {
+        entry: unsafe { std::mem::transmute::<*const u8, MethodEntryFn>(entry_ptr) },
+        can_inline_return,
+        has_cold_sites,
+        _meta: meta,
+        _ip_offsets: ip_offsets,
+        _pinned_consts: pinned_consts.into_boxed_slice(),
+        _pinned_masks: pinned_masks.into_boxed_slice(),
+        _pinned_names: pinned_names.into_boxed_slice(),
+    })
+}
+
+/// Compile an eligible `OpArray` to a frameless direct native method that runs
+/// directly on `VmStack` with ZERO `Frame` struct allocation!
+pub(crate) fn compile_frameless_method(
+    vm: &Vm<'_>,
+    func: &FuncRef,
+    oa_ref: &OpArrayRef,
+    scope: Option<Rc<ClassEntry>>,
+    this_obj: Option<&ZObj>,
+) -> Option<CompiledFrameless> {
+    if !is_frameless_eligible(func, oa_ref) {
+        return None;
+    }
+    let fe_iter_tmps = collect_fe_iter_tmps(oa_ref)?;
+    let scope_id = scope.as_ref().map(|s| s.id);
+    let expected_this_ce = this_obj.map(|o| o.ce().id);
+    let num_fe_iters = fe_iter_tmps.len();
+    let meta = Box::new(FramelessMeta {
+        func: func.clone(),
+        oa: oa_ref.clone(),
+        scope,
+        num_slots: oa_ref.num_slots,
+        fe_iter_tmps: fe_iter_tmps.clone().into_boxed_slice(),
+        consecutive_exits: std::cell::Cell::new(0),
+    });
+    let meta_ptr = (&*meta as *const FramelessMeta) as usize;
+
+    let (code, _offsets, pinned_consts, pinned_masks, pinned_names, has_cold_sites) =
+        emit_method_code(
+            vm,
+            func,
+            oa_ref,
+            scope_id,
+            expected_this_ce,
+            true,
+            EmitMode::Frameless {
+                meta_ptr,
+                num_slots: oa_ref.num_slots,
+                num_fe_iters,
+            },
+            0,
+            &fe_iter_tmps,
+        )?;
+
+    let entry_ptr = emit_code(&code)?;
+    // The published entry and all retired versions share one owner. Keep
+    // the metadata pinned until the VM has finished running user code.
+    if oa_ref.jit().frameless_entry.get() == 0 {
+        vm.frameless_code.borrow_mut().push(oa_ref.clone());
+    }
+    Some(CompiledFrameless {
+        entry: unsafe { std::mem::transmute::<*const u8, FramelessEntryFn>(entry_ptr) },
+        num_slots: oa_ref.num_slots,
+        num_params: func.num_params() as u32,
+        has_cold_sites,
+        meta,
+        _pinned_consts: pinned_consts.into_boxed_slice(),
+        _pinned_masks: pinned_masks.into_boxed_slice(),
+        _pinned_names: pinned_names.into_boxed_slice(),
+    })
+}
+
+// ============================================================================
+// Shared Native Code Generator (Framed + Frameless)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn emit_method_code(
+    vm: &Vm<'_>,
+    func: &FuncRef,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
+    can_inline_return: bool,
+    mode: EmitMode,
+    framed_meta_ptr: usize,
+    fe_iter_tmps: &[u32],
+) -> Option<(
+    Vec<u8>,
+    Vec<u32>,
+    Vec<Zval>,
+    Vec<Box<[u64; 4]>>,
+    Vec<Box<crate::zval::ZStr>>,
+    bool,
+)> {
+    let abi = ZvalAbi::get();
+    let mut has_cold_sites = false;
+    let virtual_builtins =
+        analyze_virtual_builtin_calls(vm, oa, scope_id, expected_this_ce, &mut has_cold_sites);
+    // Pure 0-arg leaf getters/constant returns can be inlined in BOTH Framed
+    // and Frameless callers without risking unframed materialization.
+    let inlined_leaf_calls =
+        analyze_inlined_leaf_calls(abi, oa, mode, &virtual_builtins, &mut has_cold_sites);
+    // Both Framed and Frameless callers can invoke frameless callees directly.
+    // Frameless callers link a stack-allocated `FramelessLink` onto
+    // `VmStackHeader::frameless_top` so any nested materialization reconstructs
+    // the full PHP call stack outermost-to-innermost.
+    let virtual_user_calls = analyze_virtual_user_calls(
+        vm,
+        oa,
+        scope_id,
+        expected_this_ce,
+        mode,
+        &virtual_builtins,
+        &inlined_leaf_calls,
+        &mut has_cold_sites,
+    );
+
+    let mut pinned_consts: Vec<Zval> = Vec::new();
+    let mut pinned_masks: Vec<Box<[u64; 4]>> = Vec::new();
+    let mut pinned_names: Vec<Box<crate::zval::ZStr>> = Vec::new();
+    let mut a = Assembler::new();
+    let frame_size = align_frame_size(FRAME_RAW_END);
+    let jump_targets = collect_jump_targets(oa);
+
+    let op_labels: Vec<Label> = (0..oa.ops.len()).map(|_| a.label()).collect();
+    let mut slow_sites: Vec<SlowSite> = Vec::new();
+
+    let lbl_stub_clone = a.label();
+    let lbl_stub_drop = a.label();
+    let lbl_dispatch_ip = a.label();
+    let lbl_exit_interp = a.label();
+    let lbl_exit_frame_done = a.label();
+    let lbl_exit_return = a.label();
+    let lbl_exit_return_no_cleanup = a.label();
+    let lbl_exit_frame_done_no_cleanup = a.label();
+
+    // ---- Prologue ----------------------------------------------------------
+    a.emit_func_prologue(frame_size);
+    match mode {
+        EmitMode::Framed => {
+            // (vm, fi_and_start_ip, slots, this_obj, timeout, out_ret)
+            a.mov(MJ_VM, ARG0);
+            // Capture arguments before decoding the packed index. On x86-64
+            // the scratch registers used below alias the slots and receiver.
+            a.mov(MJ_SLOTS, ARG2);
+            a.mov(MJ_THIS, ARG3);
+            a.mov(MJ_TIMEOUT, ARG4);
+            store_out_ret(&mut a, ARG5);
+            a.mov_imm64(MJ_SCR0, 0xFFFF_FFFF);
+            a.and(MJ_SCR1, ARG1, MJ_SCR0);
+            store_fi_or_depth(&mut a, MJ_SCR1);
+            a.lsr_imm(MJ_SCR2, ARG1, 32);
+            a.str(MJ_SCR2, SP, OFF_SAVED_SP);
+            a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
+            store_lits(&mut a, MJ_SCR0);
+            if !virtual_user_calls.is_empty() {
+                a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
+                a.str(RET0, SP, OFF_STACK_HDR);
+            } else {
+                a.mov_imm64(MJ_SCR0, 0);
+                a.str(MJ_SCR0, SP, OFF_STACK_HDR);
+            }
+        }
+        EmitMode::Frameless { num_fe_iters, .. } => {
+            // (vm, slots, this_obj, timeout, call_info, out_ret)
+            a.mov(MJ_VM, ARG0);
+            a.mov(MJ_SLOTS, ARG1);
+            a.mov(MJ_THIS, ARG2);
+            a.mov(MJ_TIMEOUT, ARG3);
+            store_fi_or_depth(&mut a, ARG4);
+            store_out_ret(&mut a, ARG5);
+            a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
+            store_lits(&mut a, MJ_SCR0);
+            // Locate 256 KiB aligned `VmStackHeader` in 1 bitwise AND — ZERO C call, ZERO TLS!
+            a.mov_imm64(MJ_SCR0, !(256 * 1024 - 1) as u64);
+            a.and(MJ_SCR0, MJ_SLOTS, MJ_SCR0);
+            a.str(MJ_SCR0, SP, OFF_STACK_HDR);
+            if func.is_closure() {
+                a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_ACTIVE_CLOSURE_OFFSET);
+                a.str(MJ_SCR1, SP, OFF_SELF_CLOSURE);
+            } else {
+                a.mov_imm64(MJ_SCR1, 0);
+                a.str(MJ_SCR1, SP, OFF_SELF_CLOSURE);
+            }
+            // Zero active on-stack `JitFeIter` slots (`arr_ptr = 0, pos = 0, packed_ptr = 0, packed_len = 0`).
+            if num_fe_iters > 0 {
+                a.mov_imm64(MJ_SCR0, 0);
+                for k in 0..num_fe_iters {
+                    let off = OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE;
+                    a.str(MJ_SCR0, SP, off);
+                    a.str(MJ_SCR0, SP, off + 8);
+                    a.str(MJ_SCR0, SP, off + 16);
+                    a.str(MJ_SCR0, SP, off + 24);
+                }
+            }
+        }
+    }
+
+    // Resolve `MJ_THIS_PROPS` polymorphically across `scope_ce` AND ALL plain subclasses!
+    // Only checks `this.ce.flags & NONPLAIN_PROPS == 0` instead of pinning a single `ce.id`,
+    // so `Node::detach`, `Node::appendChild`, `Node::setParent`, `Request::isSecure`, etc.
+    // hit inline property access for EVERY subclass!
+    if scope_id.is_some() || expected_this_ce.is_some() {
+        let lbl_no_this_props = a.label();
+        let lbl_this_props_done = a.label();
+        a.mov_imm64(MJ_THIS_PROPS, 0);
+        a.cbz(MJ_THIS, lbl_no_this_props);
+        a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+        if let Some(sid) = scope_id {
+            let scope_has_internal =
+                crate::class::query_class_by_id(sid, |ce| ce.has_internal_property_handlers)
+                    .unwrap_or(true);
+            if !scope_has_internal {
+                // Exact `this.ce.id == scope_id` skips `NONPLAIN_PROPS` because
+                // `resolve_this_prop_slot` already checked per-property `!has_hooks && !is_virtual`!
+                // (Unlocks Symfony `Request` where `$headers` has a hook while `$server` is plain!)
+                let lbl_ce_ok = a.label();
+                a.ldr_w(MJ_SCR2, MJ_SCR0, abi.ce_rc_id_off);
+                a.mov_imm64(MJ_SCR1, sid as u64);
+                a.cmp_w(MJ_SCR2, MJ_SCR1);
+                a.b_cond(Cond::Eq, lbl_ce_ok);
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
+                a.mov_imm64(MJ_SCR1, cflags::NONPLAIN_PROPS as u64);
+                a.tst_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_no_this_props);
+                a.bind(lbl_ce_ok);
+            } else {
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
+                a.mov_imm64(MJ_SCR1, cflags::NONPLAIN_PROPS as u64);
+                a.tst_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_no_this_props);
+            }
+        } else if let Some(ce_id) = expected_this_ce {
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+            a.mov_imm64(MJ_SCR1, ce_id as u64);
+            a.cmp_w(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, lbl_no_this_props);
+        }
+        a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+        a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+        a.tst_w(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, lbl_no_this_props);
+        a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_props_borrow_off);
+        a.cbnz(MJ_SCR0, lbl_no_this_props);
+        a.ldrb(MJ_SCR0, MJ_THIS, abi.zobj_props_tag_off);
+        let lbl_heap_props = a.label();
+        a.cmp_w_imm(MJ_SCR0, 3);
+        a.b_cond(Cond::Eq, lbl_heap_props);
+        a.cbz_w(MJ_SCR0, lbl_no_this_props);
+        a.add_imm(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_inline_off as u16);
+        a.b(lbl_this_props_done);
+        a.bind(lbl_heap_props);
+        a.ldr(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_ptr_off);
+        a.bind(lbl_this_props_done);
+        a.bind(lbl_no_this_props);
+    } else {
+        a.mov_imm64(MJ_THIS_PROPS, 0);
+    }
+
+    // For Framed mode: if `start_ip != 0` (e.g. `prepared_entry` skipping Recv!),
+    // jump straight into `op_labels[start_ip]` via `lbl_dispatch_ip`!
+    if !mode.is_frameless() {
+        a.ldr(RET0, SP, OFF_SAVED_SP);
+        a.cbnz(RET0, lbl_dispatch_ip);
+    }
+
+    // ---- Main Bytecode Lowering Loop ---------------------------------------
+    let ops = &oa.ops;
+    let literals = &oa.literals;
+    let mut ip = 0usize;
+
+    while ip < ops.len() {
+        a.bind(op_labels[ip]);
+
+        // 1. Virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`)!
+        if let Some(vcall) = virtual_builtins.get(&ip) {
+            emit_virtual_builtin_call(
+                &mut a,
+                abi,
+                ops,
+                literals,
+                vcall,
+                mode,
+                &mut slow_sites,
+                &mut pinned_consts,
+                &mut pinned_masks,
+                lbl_stub_clone,
+                lbl_stub_drop,
+            );
+            let next_ip = vcall.do_ip + 1;
+            if next_ip < ops.len() {
+                a.b(op_labels[next_ip]);
+            }
+            for skipped in (ip + 1)..=vcall.do_ip {
+                a.bind(op_labels[skipped]);
+                if !mode.is_frameless() {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        skipped,
+                        skipped + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+            }
+            ip = next_ip;
+            continue;
+        }
+
+        // 1a. Fast `\end($this->prop)` (`Init[Ns]FcallByName("end") + PathBegin($this) + PathObj + SendVarEx(Path) + DoFcall`)!
+        if ip + 4 < ops.len()
+            && matches!(
+                ops[ip].code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            )
+            && ops[ip + 1].code == Opcode::PathBegin
+            && ops[ip + 1].ext == path_base::THIS
+            && ops[ip + 1].op1.is_unused()
+            && ops[ip + 2].code == Opcode::PathObj
+            && ops[ip + 3].code == Opcode::SendVarEx
+            && ops[ip + 3].op1 == Operand::Path
+            && ops[ip + 3].op2.is_unused()
+            && ops[ip + 4].code == Opcode::DoFcall
+            && matches!(ops[ip + 4].result, Operand::Tmp(_) | Operand::Unused)
+            && !jump_targets[ip + 1]
+            && !jump_targets[ip + 2]
+            && !jump_targets[ip + 3]
+            && !jump_targets[ip + 4]
+            && let Some(func) = oa.cached_function(ip)
+            && func.name.as_bytes().eq_ignore_ascii_case(b"end")
+            && vm.bundled_function_semantics(&func)
+            && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
+                vm,
+                oa,
+                abi,
+                scope_id,
+                expected_this_ce,
+                ops[ip + 2].jmp,
+                ops[ip + 2].op2,
+                literals,
+            )
+            && (rhs_tag_mask & (1u32 << abi.tag_arr)) != 0
+        {
+            let do_op = &ops[ip + 4];
+            let result_unused =
+                do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 5);
+            a.cbz(MJ_THIS_PROPS, slow);
+            emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
+            if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
+                a.slot_addr(ARG1, MJ_SLOTS, dst);
+                a.call_abs(CALL_TMP, jit_end_this_prop as *const () as usize);
+                a.cbz(RET0, slow);
+            } else {
+                emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
+                a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_end_this_prop as *const () as usize);
+                a.cbz(RET0, slow);
+                a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
+                a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+                let lbl_done = a.label();
+                a.mov_imm64(MJ_SCR0, 0xFF);
+                a.and(MJ_SCR0, ARG0, MJ_SCR0);
+                a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+                a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+                a.bl(lbl_stub_drop);
+                a.bind(lbl_done);
+            }
+            let next_ip = ip + 5;
+            if next_ip < ops.len() {
+                a.b(op_labels[next_ip]);
+            }
+            for skipped in (ip + 1)..next_ip {
+                a.bind(op_labels[skipped]);
+                if !mode.is_frameless() {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        skipped,
+                        skipped + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+            }
+            ip = next_ip;
+            continue;
+        }
+
+        // 1b. Inlined pure 0-arg leaf getters & constant returns (Framed + Frameless)!
+        if let Some(leaf) = inlined_leaf_calls.get(&ip) {
+            emit_inlined_leaf_call(
+                &mut a,
+                abi,
+                ops,
+                leaf,
+                mode,
+                &mut slow_sites,
+                &mut pinned_consts,
+                lbl_stub_clone,
+                lbl_stub_drop,
+            );
+            let next_ip = leaf.do_ip + 1;
+            if next_ip < ops.len() {
+                a.b(op_labels[next_ip]);
+            }
+            for skipped in (ip + 1)..=leaf.do_ip {
+                a.bind(op_labels[skipped]);
+                if !mode.is_frameless() {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        skipped,
+                        skipped + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+            }
+            ip = next_ip;
+            continue;
+        }
+
+        // 2. Direct Frameless JIT-to-JIT User Call (`InitMethodCall` / `InitStaticMethodCall` / `Init[Ns]FcallByName` ... `DoFcall`)!
+        if let Some(ucall) = virtual_user_calls.get(&ip) {
+            emit_virtual_user_call(
+                &mut a,
+                abi,
+                ops,
+                literals,
+                ucall,
+                expected_this_ce,
+                mode,
+                &mut slow_sites,
+                &mut pinned_consts,
+                &mut pinned_names,
+                lbl_stub_clone,
+                lbl_stub_drop,
+                lbl_exit_interp,
+                lbl_exit_frame_done,
+                lbl_exit_return_no_cleanup,
+                lbl_exit_frame_done_no_cleanup,
+            );
+            let next_ip = ucall.do_ip + 1;
+            if next_ip < ops.len() {
+                a.b(op_labels[next_ip]);
+            }
+            for skipped in (ip + 1)..=ucall.do_ip {
+                a.bind(op_labels[skipped]);
+                if !mode.is_frameless() {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        skipped,
+                        skipped + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+            }
+            ip = next_ip;
+            continue;
+        }
+
+        let op = &ops[ip];
+
+        match op.code {
+            Opcode::Nop | Opcode::OpData => {
+                ip += 1;
+            }
+
+            Opcode::Free => {
+                if let Operand::Tmp(t) = op.op1 {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    emit_check_and_drop_slot_safe(&mut a, abi, MJ_SLOTS, t, slow, lbl_stub_drop);
+                    emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Recv => {
+                if let Operand::Cv(cv) = op.result
+                    && let Some(param) = func.params.get(cv as usize)
+                    && !param.by_ref
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let cached_ce = oa
+                        .param_ce_cache
+                        .get(cv as usize)
+                        .map_or(0, std::cell::Cell::get);
+                    let decl_ce = param
+                        .ty
+                        .as_ref()
+                        .and_then(|ty| resolve_single_type_class_id(vm, scope_id, ty));
+                    emit_guard_param_present_and_typed(
+                        &mut a,
+                        abi,
+                        cv,
+                        param.ty.as_ref(),
+                        cached_ce,
+                        decl_ce,
+                        slow,
+                    );
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::RecvInit => {
+                if let Operand::Cv(cv) = op.result
+                    && let Some(param) = func.params.get(cv as usize)
+                    && !param.by_ref
+                    && let Operand::Const(ci) = op.op2
+                    && let Some(lit) = literals.get(ci as usize)
+                    && (is_inline_literal_copyable(lit) || matches!(lit, Zval::Arr(_)))
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let lbl_present = a.label();
+                    let lbl_done = a.label();
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Ne, lbl_present);
+                    if is_inline_literal_copyable(lit) {
+                        emit_load_const_cloned(&mut a, abi, lit, RET0, RET1, lbl_stub_clone);
+                    } else {
+                        load_lits(&mut a, MJ_SCR3);
+                        a.ldp_slot(RET0, RET1, MJ_SCR3, ci, MJ_SCR4);
+                        a.bl(lbl_stub_clone);
+                    }
+                    a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
+                    a.b(lbl_done);
+                    a.bind(lbl_present);
+                    if let Some(ty) = param.ty.as_ref() {
+                        let cached_ce = oa
+                            .param_ce_cache
+                            .get(cv as usize)
+                            .map_or(0, std::cell::Cell::get);
+                        let decl_ce = resolve_single_type_class_id(vm, scope_id, ty);
+                        emit_guard_typed_slot(
+                            &mut a, abi, MJ_SLOTS, cv, ty, cached_ce, decl_ce, slow,
+                        );
+                    }
+                    a.bind(lbl_done);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::AssertCheck => {
+                let target = op.jmp as usize;
+                if target < ops.len() {
+                    a.mov(ARG0, MJ_VM);
+                    a.call_abs(CALL_TMP, jit_assertions_enabled as *const () as usize);
+                    a.cbz(RET0, op_labels[target]);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Jmp => {
+                let target = op.jmp as usize;
+                if target < ops.len() {
+                    if target <= ip {
+                        let slow_target = make_slow(&mut a, &mut slow_sites, target, target + 1);
+                        a.subs_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
+                        if mode.is_frameless() {
+                            a.b_cond(Cond::Eq, slow_target);
+                            a.b(op_labels[target]);
+                        } else {
+                            let lbl_timeout = a.label();
+                            a.b_cond(Cond::Eq, lbl_timeout);
+                            a.b(op_labels[target]);
+                            a.bind(lbl_timeout);
+                            a.mov_imm64(RET0, target as u64);
+                            a.b(lbl_exit_interp);
+                        }
+                    } else {
+                        a.b(op_labels[target]);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::JmpZ | Opcode::JmpNz => {
+                let target = op.jmp as usize;
+                if target < ops.len() && is_readable_op(op.op1) {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let lbl_taken = a.label();
+                    let lbl_not_taken = a.label();
+                    let jump_if_true = op.code == Opcode::JmpNz;
+                    emit_truth_branch(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op1,
+                        if jump_if_true {
+                            lbl_taken
+                        } else {
+                            lbl_not_taken
+                        },
+                        if jump_if_true {
+                            lbl_not_taken
+                        } else {
+                            lbl_taken
+                        },
+                        slow,
+                        lbl_stub_drop,
+                    );
+                    a.bind(lbl_taken);
+                    if target <= ip {
+                        a.subs_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
+                        if mode.is_frameless() {
+                            let slow_target =
+                                make_slow(&mut a, &mut slow_sites, target, target + 1);
+                            a.b_cond(Cond::Eq, slow_target);
+                            a.b(op_labels[target]);
+                        } else {
+                            let lbl_timeout = a.label();
+                            a.b_cond(Cond::Eq, lbl_timeout);
+                            a.b(op_labels[target]);
+                            a.bind(lbl_timeout);
+                            a.mov_imm64(RET0, target as u64);
+                            a.b(lbl_exit_interp);
+                        }
+                    } else {
+                        a.b(op_labels[target]);
+                    }
+                    a.bind(lbl_not_taken);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::JmpZEx | Opcode::JmpNzEx => {
+                let target = op.jmp as usize;
+                if target < ops.len()
+                    && target > ip
+                    && let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    let lbl_true = a.label();
+                    let lbl_false = a.label();
+                    emit_truth_branch(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op1,
+                        lbl_true,
+                        lbl_false,
+                        slow,
+                        lbl_stub_drop,
+                    );
+                    let jump_if_true = op.code == Opcode::JmpNzEx;
+                    let lbl_fall = a.label();
+                    a.bind(lbl_true);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                    if jump_if_true {
+                        a.b(op_labels[target]);
+                    } else {
+                        a.b(lbl_fall);
+                    }
+                    a.bind(lbl_false);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                    if !jump_if_true {
+                        a.b(op_labels[target]);
+                    }
+                    a.bind(lbl_fall);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Bool | Opcode::BoolNot => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    let lbl_true = a.label();
+                    let lbl_false = a.label();
+                    let lbl_done = a.label();
+                    emit_truth_branch(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op1,
+                        lbl_true,
+                        lbl_false,
+                        slow,
+                        lbl_stub_drop,
+                    );
+                    let invert = op.code == Opcode::BoolNot;
+                    a.bind(lbl_true);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, !invert);
+                    a.b(lbl_done);
+                    a.bind(lbl_false);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, invert);
+                    a.bind(lbl_done);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Assign => {
+                if matches!(op.result, Operand::Unused | Operand::Tmp(_))
+                    && let Operand::Cv(dst) = op.op1
+                    && is_readable_op(op.op2)
+                    && (op.result.is_unused() || op.op2 != op.op1)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                    emit_guard_plain_value(&mut a, abi, literals, op.op2, slow);
+                    if let Operand::Tmp(res) = op.result
+                        && op.op2 != Operand::Tmp(res)
+                    {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, res, slow);
+                    }
+                    if op.op2 != op.op1 {
+                        let lbl_not_safe = if op.result.is_unused() {
+                            a.label()
+                        } else {
+                            slow
+                        };
+                        let lbl_assign_done = a.label();
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, dst, lbl_not_safe);
+                        emit_read_owned_value(
+                            &mut a,
+                            abi,
+                            literals,
+                            op.op2,
+                            RET0,
+                            RET1,
+                            lbl_stub_clone,
+                        );
+                        if let Operand::Tmp(res) = op.result {
+                            // Write result Tmp first, then clone `(RET0, RET1)` if non-scalar for `dst`.
+                            a.stp_slot(RET0, RET1, MJ_SLOTS, res, MJ_SCR3);
+                            let lbl_skip_clone = a.label();
+                            // Use MJ_SCR3 (never aliases RET0 on ARM64 or x86_64).
+                            a.mov_imm64(MJ_SCR3, 0xFF);
+                            a.and(MJ_SCR3, RET0, MJ_SCR3);
+                            a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+                            a.test_bit_nonzero(MJ_SCR1, MJ_SCR3, lbl_skip_clone);
+                            a.bl(lbl_stub_clone);
+                            a.bind(lbl_skip_clone);
+                        }
+                        emit_overwrite_slot_and_drop(
+                            &mut a,
+                            abi,
+                            MJ_SLOTS,
+                            dst,
+                            lbl_stub_drop,
+                            dtor_exit,
+                        );
+                        if op.result.is_unused() {
+                            a.b(lbl_assign_done);
+
+                            // Fast untyped `Zval::Ref` write (e.g., closure `use (&$x)` captures!)
+                            a.bind(lbl_not_safe);
+                            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+                            a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                            a.b_cond(Cond::Ne, slow);
+                            a.mov(ARG0, MJ_VM);
+                            a.slot_addr(ARG1, MJ_SLOTS, dst);
+                            emit_operand_ptr(&mut a, op.op2, ARG2);
+                            a.mov_imm64(ARG3, u64::from(matches!(op.op2, Operand::Tmp(_))));
+                            a.mov_imm64(ARG4, u64::from(mode.is_frameless()));
+                            a.call_abs(CALL_TMP, jit_assign_ref_slot as *const () as usize);
+                            a.cbz(RET0, slow);
+                            a.cmp_imm(RET0, 2);
+                            a.b_cond(Cond::Eq, dtor_exit);
+                            a.bind(lbl_assign_done);
+                        }
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Cast => {
+                if let Operand::Tmp(dst) | Operand::Cv(dst) = op.result
+                    && is_readable_op(op.op1)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let src_is_tmp = matches!(op.op1, Operand::Tmp(_));
+                    let same_tmp = matches!(op.op1, Operand::Tmp(t) if t == dst);
+                    if !same_tmp {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    emit_operand_ptr(&mut a, op.op1, ARG0);
+                    a.mov_imm64(ARG1, op.ext as u64);
+                    a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                    a.call_abs(CALL_TMP, jit_cast_plain as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if src_is_tmp && let Operand::Tmp(t) = op.op1 {
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        if !same_tmp {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                    }
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::QmAssign => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                    emit_guard_plain_value(&mut a, abi, literals, op.op1, slow);
+                    if op.op1 != op.result {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, dst, slow);
+                        emit_read_owned_value(
+                            &mut a,
+                            abi,
+                            literals,
+                            op.op1,
+                            RET0,
+                            RET1,
+                            lbl_stub_clone,
+                        );
+                        emit_overwrite_slot_and_drop(
+                            &mut a,
+                            abi,
+                            MJ_SLOTS,
+                            dst,
+                            lbl_stub_drop,
+                            dtor_exit,
+                        );
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FetchThis => {
+                if let Operand::Tmp(dst) = op.result {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.cbz(MJ_THIS, slow);
+                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    emit_fetch_this_to_slot(&mut a, abi, dst);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::TypeCheck => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && let Some(tag_mask) = typecheck_fast_tag_mask(abi, op.ext)
+                {
+                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
+                        matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
+                            && b.op1 == op.result
+                            && (b.jmp as usize) < ops.len()
+                            && (b.jmp as usize) > ip + 1
+                    });
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !fuse_branch && op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(src) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, src, slow);
+                    }
+                    emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
+
+                    let lbl_true = a.label();
+                    let lbl_false = a.label();
+                    let lbl_done = a.label();
+                    if op.ext & mask::RESOURCE != 0 {
+                        let non_res_mask = abi.scalar_tag_mask
+                            | 0xFFFFu32
+                            | (1u32 << abi.tag_arr)
+                            | (1u32 << abi.tag_obj);
+                        let lbl_check_res = a.label();
+                        a.mov_imm64(MJ_SCR1, non_res_mask as u64);
+                        a.test_bit_zero(MJ_SCR1, MJ_SCR0, lbl_check_res);
+                        a.mov_imm64(MJ_SCR1, tag_mask as u64);
+                        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_true);
+                        a.b(lbl_false);
+                        a.bind(lbl_check_res);
+                        emit_operand_ptr(&mut a, op.op1, ARG0);
+                        a.mov_imm64(ARG1, op.ext as u64);
+                        a.call_abs(CALL_TMP, jit_type_check_slow as *const () as usize);
+                        a.cmp_imm(RET0, 1);
+                        a.b_cond(Cond::Eq, lbl_true);
+                        a.cbz(RET0, lbl_false);
+                        a.b(slow);
+                    } else {
+                        a.mov_imm64(MJ_SCR1, tag_mask as u64);
+                        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_true);
+                        a.b(lbl_false);
+                    }
+
+                    if fuse_branch {
+                        let branch = &ops[ip + 1];
+                        let target = branch.jmp as usize;
+                        let jump_on_true = branch.code == Opcode::JmpNz;
+                        a.bind(lbl_true);
+                        if let Operand::Tmp(src) = op.op1 {
+                            emit_drop_slot_already_guarded(
+                                &mut a,
+                                abi,
+                                MJ_SLOTS,
+                                src,
+                                lbl_stub_drop,
+                            );
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
+                        }
+                        if jump_on_true {
+                            a.b(op_labels[target]);
+                        } else {
+                            a.b(lbl_done);
+                        }
+                        a.bind(lbl_false);
+                        if let Operand::Tmp(src) = op.op1 {
+                            emit_drop_slot_already_guarded(
+                                &mut a,
+                                abi,
+                                MJ_SLOTS,
+                                src,
+                                lbl_stub_drop,
+                            );
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
+                        }
+                        if !jump_on_true {
+                            a.b(op_labels[target]);
+                        }
+                        a.bind(lbl_done);
+                        ip += 2;
+                        if ip < ops.len() {
+                            a.b(op_labels[ip]);
+                        }
+                        a.bind(op_labels[ip - 1]);
+                        emit_op_slow(
+                            &mut a,
+                            mode,
+                            ip - 1,
+                            ip,
+                            &op_labels,
+                            lbl_dispatch_ip,
+                            lbl_exit_interp,
+                            lbl_exit_frame_done,
+                            lbl_exit_return_no_cleanup,
+                            lbl_exit_frame_done_no_cleanup,
+                        );
+                        continue;
+                    } else {
+                        a.bind(lbl_true);
+                        if let Operand::Tmp(src) = op.op1 {
+                            emit_drop_slot_already_guarded(
+                                &mut a,
+                                abi,
+                                MJ_SLOTS,
+                                src,
+                                lbl_stub_drop,
+                            );
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                        a.b(lbl_done);
+                        a.bind(lbl_false);
+                        if let Operand::Tmp(src) = op.op1 {
+                            emit_drop_slot_already_guarded(
+                                &mut a,
+                                abi,
+                                MJ_SLOTS,
+                                src,
+                                lbl_stub_drop,
+                            );
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, src);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                        a.bind(lbl_done);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FetchClassConstant if op.jmp != 0 => {
+                let folded = resolve_folded_class_const(oa, scope_id, op);
+                if let Operand::Tmp(dst) = op.result
+                    && let Some(val) = folded
+                    && is_inline_literal_copyable(&val)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    emit_load_const_cloned(&mut a, abi, &val, RET0, RET1, lbl_stub_clone);
+                    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                    if !matches!(
+                        val,
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                    ) {
+                        pinned_consts.push(val);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
+                if let Operand::Tmp(dst) = op.result
+                    && op.op1.is_unused()
+                    && let Some(prop_slot) = resolve_this_prop_slot(
+                        oa,
+                        scope_id,
+                        expected_this_ce,
+                        op.ext,
+                        op.op2,
+                        literals,
+                    )
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                    a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                    a.tst_w(MJ_SCR0, MJ_SCR1);
+                    a.b_cond(Cond::Ne, slow);
+                    a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone);
+                } else if let Operand::Tmp(dst) = op.result
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                    && let Some((cached_ce, prop_slot)) =
+                        oa.property_cache.recent_for_scope(op.ext, scope_id)
+                {
+                    let (obj_idx, is_tmp) = match op.op1 {
+                        Operand::Cv(i) => (i, false),
+                        Operand::Tmp(i) => (i, true),
+                        _ => unreachable!(),
+                    };
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !is_tmp || obj_idx != dst {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if is_tmp {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, obj_idx, slow);
+                    }
+                    let poly_name_ptr = if op.code == Opcode::FetchObjR
+                        && let Operand::Const(ci) = op.op2
+                        && let Some(Zval::Str(name)) = literals.get(ci as usize)
+                    {
+                        pinned_names.push(Box::new(name.clone()));
+                        Some((&**pinned_names.last().unwrap() as *const crate::zval::ZStr) as usize)
+                    } else {
+                        None
+                    };
+                    let lbl_miss = if poly_name_ptr.is_some() {
+                        a.label()
+                    } else {
+                        slow
+                    };
+                    let lbl_fetch_done = a.label();
+                    emit_resolve_cv_obj_props(&mut a, abi, obj_idx, cached_ce, lbl_miss);
+                    a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                    a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
+                    emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone);
+                    if is_tmp && obj_idx != dst {
+                        emit_drop_slot_already_guarded(
+                            &mut a,
+                            abi,
+                            MJ_SLOTS,
+                            obj_idx,
+                            lbl_stub_drop,
+                        );
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, obj_idx);
+                    }
+                    if let Some(name_ptr) = poly_name_ptr {
+                        a.b(lbl_fetch_done);
+                        a.bind(lbl_miss);
+                        a.mov(ARG0, MJ_VM);
+                        a.slot_addr(ARG1, MJ_SLOTS, obj_idx);
+                        a.mov_imm64(ARG2, name_ptr as u64);
+                        a.mov_imm64(ARG3, scope_id.map_or(0, |id| id as u64 + 1));
+                        a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+                        a.call_abs(CALL_TMP, jit_fetch_obj_r_poly as *const () as usize);
+                        a.cbz(RET0, slow);
+                        if is_tmp {
+                            emit_drop_slot_already_guarded(
+                                &mut a,
+                                abi,
+                                MJ_SLOTS,
+                                obj_idx,
+                                lbl_stub_drop,
+                            );
+                            if obj_idx != dst {
+                                emit_store_undef(&mut a, abi, MJ_SLOTS, obj_idx);
+                            }
+                        }
+                        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                        a.bind(lbl_fetch_done);
+                    }
+                } else {
+                    has_cold_sites = true;
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FetchStaticPropR => {
+                if let Operand::Tmp(dst) = op.result
+                    && let Some(cell_ptr) = resolve_static_prop_cell(vm, scope_id, op, literals)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    a.mov_imm64(ARG0, cell_ptr as u64);
+                    a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
+                    a.call_abs(CALL_TMP, jit_fetch_static_prop_r as *const () as usize);
+                    a.cbz(RET0, slow);
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::AssignStaticProp
+                if op.result.is_unused()
+                    && ip + 1 < ops.len()
+                    && ops[ip + 1].code == Opcode::OpData
+                    && !jump_targets[ip + 1]
+                    && is_readable_op(ops[ip + 1].op1) =>
+            {
+                if let Some((cell_ptr, rhs_tag_mask, target_ce)) =
+                    resolve_static_prop_write(vm, scope_id, abi, op, literals)
+                {
+                    let rhs_op = ops[ip + 1].op1;
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    emit_guard_prop_write_type(
+                        &mut a,
+                        abi,
+                        literals,
+                        rhs_op,
+                        rhs_tag_mask,
+                        target_ce,
+                        slow,
+                    );
+                    a.mov_imm64(ARG0, cell_ptr as u64);
+                    emit_operand_ptr(&mut a, rhs_op, ARG1);
+                    a.mov_imm64(ARG2, u64::from(matches!(rhs_op, Operand::Tmp(_))));
+                    a.call_abs(CALL_TMP, jit_assign_static_prop as *const () as usize);
+                    a.cbz(RET0, slow);
+                    let next_ip = ip + 2;
+                    if next_ip < ops.len() {
+                        a.b(op_labels[next_ip]);
+                    }
+                    a.bind(op_labels[ip + 1]);
+                    if !mode.is_frameless() {
+                        emit_op_slow(
+                            &mut a,
+                            mode,
+                            ip + 1,
+                            next_ip,
+                            &op_labels,
+                            lbl_dispatch_ip,
+                            lbl_exit_interp,
+                            lbl_exit_frame_done,
+                            lbl_exit_return_no_cleanup,
+                            lbl_exit_frame_done_no_cleanup,
+                        );
+                    }
+                    ip = next_ip;
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                    ip += 1;
+                }
+            }
+
+            Opcode::AssignObj if op.jmp != 0 && ip + 1 < ops.len() => {
+                let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
+                let rhs_op = ops[ip + 1].op1;
+                if op.op1.is_unused()
+                    && is_readable_op(rhs_op)
+                    && let Some((prop_slot, rhs_tag_mask, target_class)) = resolve_this_prop_write(
+                        vm,
+                        oa,
+                        abi,
+                        scope_id,
+                        expected_this_ce,
+                        site,
+                        op.op2,
+                        literals,
+                    )
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 2);
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
+                    emit_guard_prop_write_type(
+                        &mut a,
+                        abi,
+                        literals,
+                        rhs_op,
+                        rhs_tag_mask,
+                        target_class,
+                        slow,
+                    );
+                    emit_guard_safe_overwrite_or_str(
+                        &mut a,
+                        abi,
+                        MJ_THIS_PROPS,
+                        prop_slot as u32,
+                        slow,
+                    );
+                    emit_read_owned_value(
+                        &mut a,
+                        abi,
+                        literals,
+                        rhs_op,
+                        RET0,
+                        RET1,
+                        lbl_stub_clone,
+                    );
+                    emit_overwrite_slot_and_drop(
+                        &mut a,
+                        abi,
+                        MJ_THIS_PROPS,
+                        prop_slot as u32,
+                        lbl_stub_drop,
+                        dtor_exit,
+                    );
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                } else if let Operand::Cv(obj_cv) = op.op1
+                    && let Some((cached_ce, prop_slot, accepted)) =
+                        oa.property_cache.recent_write_for_scope(site, scope_id)
+                    && is_readable_op(rhs_op)
+                    && let Some((rhs_tag_mask, target_class)) =
+                        property_write_type_guard(abi, accepted, None)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 2);
+                    let poly_fallback = if op.result.is_unused()
+                        && let Operand::Const(name_ci) = op.op2
+                        && let Some(Zval::Str(_)) = literals.get(name_ci as usize)
+                    {
+                        Some(a.label())
+                    } else {
+                        None
+                    };
+                    let lbl_miss = poly_fallback.unwrap_or(slow);
+                    emit_resolve_cv_obj_props(&mut a, abi, obj_cv, cached_ce, lbl_miss);
+                    a.ldr(MJ_SCR5, SP, OFF_CV_OBJ);
+                    emit_guard_obj_slot_writable(&mut a, abi, MJ_SCR5, prop_slot, slow);
+                    emit_guard_prop_write_type(
+                        &mut a,
+                        abi,
+                        literals,
+                        rhs_op,
+                        rhs_tag_mask,
+                        target_class,
+                        slow,
+                    );
+                    a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                    emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SCR5, prop_slot as u32, slow);
+                    emit_read_owned_value(
+                        &mut a,
+                        abi,
+                        literals,
+                        rhs_op,
+                        RET0,
+                        RET1,
+                        lbl_stub_clone,
+                    );
+                    a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                    emit_overwrite_slot_and_drop(
+                        &mut a,
+                        abi,
+                        MJ_SCR5,
+                        prop_slot as u32,
+                        lbl_stub_drop,
+                        dtor_exit,
+                    );
+                    if let Some(lbl_poly) = poly_fallback {
+                        let lbl_done = a.label();
+                        a.b(lbl_done);
+                        a.bind(lbl_poly);
+                        let Operand::Const(name_ci) = op.op2 else {
+                            unreachable!()
+                        };
+                        let Zval::Str(prop_name) = &literals[name_ci as usize] else {
+                            unreachable!()
+                        };
+                        let name_ptr = prop_name as *const crate::zval::ZStr as usize;
+                        let flags = u64::from(matches!(rhs_op, Operand::Tmp(_)))
+                            | (u64::from(mode.is_frameless()) << 1);
+                        let scope_plus_1 = scope_id.map_or(0u64, |id| id as u64 + 1);
+                        a.mov(ARG0, MJ_VM);
+                        emit_operand_ptr(&mut a, op.op1, ARG1);
+                        a.mov_imm64(ARG2, name_ptr as u64);
+                        a.mov_imm64(ARG3, scope_plus_1);
+                        emit_operand_ptr(&mut a, rhs_op, ARG4);
+                        a.mov_imm64(ARG5, flags);
+                        a.call_abs(CALL_TMP, jit_assign_obj_poly as *const () as usize);
+                        a.cbz(RET0, slow);
+                        a.cmp_imm(RET0, 2);
+                        a.b_cond(Cond::Eq, dtor_exit);
+                        a.bind(lbl_done);
+                    }
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                } else if matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                    && op.result.is_unused()
+                    && is_readable_op(rhs_op)
+                    && let Operand::Const(name_ci) = op.op2
+                    && let Some(Zval::Str(prop_name)) = literals.get(name_ci as usize)
+                {
+                    // Polymorphic `$obj->prop = $rhs` (handles 15+ subclasses like CommonMark `Node::insertAfter`,
+                    // plus chained `$a->b->c = $v` where `op.op1` is `Tmp`!).
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 2);
+                    // `oa.literals` is an immutable `Box<[Zval]>`, so `prop_name as *const ZStr` is permanently pinned!
+                    let name_ptr = prop_name as *const crate::zval::ZStr as usize;
+                    let flags = u64::from(matches!(rhs_op, Operand::Tmp(_)))
+                        | (u64::from(mode.is_frameless()) << 1);
+                    let scope_plus_1 = scope_id.map_or(0u64, |id| id as u64 + 1);
+                    a.mov(ARG0, MJ_VM);
+                    emit_operand_ptr(&mut a, op.op1, ARG1);
+                    a.mov_imm64(ARG2, name_ptr as u64);
+                    a.mov_imm64(ARG3, scope_plus_1);
+                    emit_operand_ptr(&mut a, rhs_op, ARG4);
+                    a.mov_imm64(ARG5, flags);
+                    a.call_abs(CALL_TMP, jit_assign_obj_poly as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(obj_t) = op.op1 {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, obj_t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, obj_t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Eq, dtor_exit);
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                } else {
+                    has_cold_sites = true;
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 2,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                }
+            }
+
+            Opcode::AssignObjOp if op.jmp != 0 && ip + 1 < ops.len() => {
+                let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
+                let rhs_op = ops[ip + 1].op1;
+                let arith_ok = op.ext == Opcode::Add as u32
+                    || op.ext == Opcode::Sub as u32
+                    || op.ext == Opcode::Mul as u32
+                    || op.ext == Opcode::BwAnd as u32
+                    || op.ext == Opcode::BwOr as u32
+                    || op.ext == Opcode::BwXor as u32;
+                if arith_ok
+                    && op.op1.is_unused()
+                    && is_readable_op(rhs_op)
+                    && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
+                        vm,
+                        oa,
+                        abi,
+                        scope_id,
+                        expected_this_ce,
+                        site,
+                        op.op2,
+                        literals,
+                    )
+                    && (rhs_tag_mask & (1u32 << abi.tag_long)) != 0
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    if let Operand::Tmp(dst) = op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
+                    a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
+                    a.b_cond(Cond::Ne, slow);
+                    emit_load_long_or_slow(&mut a, abi, literals, rhs_op, MJ_SCR1, MJ_SCR3, slow);
+                    a.ldr_slot_payload(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    if op.ext == Opcode::Add as u32 {
+                        a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                        a.b_cond(Cond::Vs, slow);
+                    } else if op.ext == Opcode::Sub as u32 {
+                        a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                        a.b_cond(Cond::Vs, slow);
+                    } else if op.ext == Opcode::Mul as u32 {
+                        a.mul_checked(MJ_SCR2, MJ_SCR0, MJ_SCR1, MJ_SCR3, MJ_SCR4, MJ_SCR5, slow);
+                    } else if op.ext == Opcode::BwAnd as u32 {
+                        a.and(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                    } else if op.ext == Opcode::BwOr as u32 {
+                        a.orr(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                    } else {
+                        a.eor(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                    }
+                    if let Operand::Tmp(t) = rhs_op {
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                    a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    if let Operand::Tmp(dst) = op.result {
+                        a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 2,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                }
+            }
+
+            Opcode::PreIncObj | Opcode::PostIncObj | Opcode::PreDecObj | Opcode::PostDecObj
+                if op.jmp != 0 =>
+            {
+                let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
+                if op.op1.is_unused()
+                    && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
+                        vm,
+                        oa,
+                        abi,
+                        scope_id,
+                        expected_this_ce,
+                        site,
+                        op.op2,
+                        literals,
+                    )
+                    && (rhs_tag_mask & (1u32 << abi.tag_long)) != 0
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    if let Operand::Tmp(dst) = op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
+                    a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
+                    a.b_cond(Cond::Ne, slow);
+                    a.ldr_slot_payload(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    let is_inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
+                    if is_inc {
+                        a.adds_imm(MJ_SCR1, MJ_SCR0, 1);
+                    } else {
+                        a.subs_imm(MJ_SCR1, MJ_SCR0, 1);
+                    }
+                    a.b_cond(Cond::Vs, slow);
+                    a.mov_imm64(MJ_SCR2, abi.raw_long_tag_word);
+                    a.stp_slot(MJ_SCR2, MJ_SCR1, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    if let Operand::Tmp(dst) = op.result {
+                        let res_reg = if matches!(op.code, Opcode::PostIncObj | Opcode::PostDecObj)
+                        {
+                            MJ_SCR0
+                        } else {
+                            MJ_SCR1
+                        };
+                        a.stp_slot(MJ_SCR2, res_reg, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            // Direct `$this->prop[$k] = $v`, `$this->prop[] = $v`, `unset($this->prop[$k])`!
+            Opcode::PathBegin
+                if op.ext == path_base::THIS
+                    && op.op1.is_unused()
+                    && ip + 2 < ops.len()
+                    && ops[ip + 1].code == Opcode::PathObj
+                    && matches!(ops[ip + 2].code, Opcode::AssignDim | Opcode::UnsetDim)
+                    && ops[ip + 2].op1 == Operand::Path
+                    && ops[ip + 2].result.is_unused() =>
+            {
+                let prop_op = &ops[ip + 1];
+                let dim_op = &ops[ip + 2];
+                let is_assign = dim_op.code == Opcode::AssignDim;
+                let span = if is_assign { 4 } else { 3 };
+                if ip + span <= ops.len()
+                    && (!is_assign || (dim_op.ext == 0 && is_readable_op(ops[ip + 3].op1)))
+                    && (dim_op.op2.is_unused() || is_readable_op(dim_op.op2))
+                    && (is_assign || !dim_op.op2.is_unused())
+                    && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
+                        vm,
+                        oa,
+                        abi,
+                        scope_id,
+                        expected_this_ce,
+                        prop_op.jmp,
+                        prop_op.op2,
+                        literals,
+                    )
+                    && (rhs_tag_mask & (1u32 << abi.tag_arr)) != 0
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + span);
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
+                    if let Operand::Tmp(t) = dim_op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
+                    if dim_op.op2.is_unused() {
+                        a.mov_imm64(ARG1, 0);
+                    } else {
+                        emit_operand_ptr(&mut a, dim_op.op2, ARG1);
+                    }
+                    if is_assign {
+                        let rhs_op = ops[ip + 3].op1;
+                        emit_operand_ptr(&mut a, rhs_op, ARG2);
+                        a.mov_imm64(ARG3, u64::from(matches!(rhs_op, Operand::Tmp(_))));
+                        a.call_abs(CALL_TMP, jit_assign_dim as *const () as usize);
+                    } else {
+                        a.call_abs(CALL_TMP, jit_unset_dim as *const () as usize);
+                    }
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(t) = dim_op.op2 {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next =
+                            make_slow(&mut a, &mut slow_sites, ip + span, ip + span + 1);
+                        a.b(slow_next);
+                    } else {
+                        a.mov_imm64(RET0, (ip + span) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                    let next_ip = ip + span;
+                    if next_ip < ops.len() {
+                        a.b(op_labels[next_ip]);
+                    }
+                    for skipped in (ip + 1)..next_ip {
+                        a.bind(op_labels[skipped]);
+                        if !mode.is_frameless() {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                skipped,
+                                skipped + 1,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                    }
+                    ip = next_ip;
+                    continue;
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                    ip += 1;
+                    continue;
+                }
+            }
+
+            Opcode::IssetIsEmptyPropObj if op.op1.is_unused() => {
+                if let Operand::Tmp(dst) = op.result
+                    && let Some(prop_slot) = resolve_this_prop_slot(
+                        oa,
+                        scope_id,
+                        expected_this_ce,
+                        op.jmp,
+                        op.op2,
+                        literals,
+                    )
+                {
+                    let is_empty = op.ext != 0;
+                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
+                        matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
+                            && b.op1 == op.result
+                            && (b.jmp as usize) < ops.len()
+                            && (b.jmp as usize) > ip + 1
+                    });
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.cbz(MJ_THIS_PROPS, slow);
+                    if !fuse_branch {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                    a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                    a.tst_w(MJ_SCR0, MJ_SCR1);
+                    a.b_cond(Cond::Ne, slow);
+                    a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    let lbl_res_true = a.label();
+                    let lbl_res_false = a.label();
+                    if !is_empty {
+                        // `isset($this->prop)`: true iff `tag != Undef && tag != Null`.
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Eq, lbl_res_false);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+                        a.b_cond(Cond::Eq, lbl_res_false);
+                        a.b(lbl_res_true);
+                    } else {
+                        // `empty($this->prop)`: true for Undef/Null, else slow for complex truthiness.
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Eq, lbl_res_true);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+                        a.b_cond(Cond::Eq, lbl_res_true);
+                        a.b(slow);
+                    }
+                    if fuse_branch {
+                        let branch = &ops[ip + 1];
+                        let target = branch.jmp as usize;
+                        let lbl_done = a.label();
+                        a.bind(lbl_res_true);
+                        if branch.code == Opcode::JmpNz {
+                            a.b(op_labels[target]);
+                        } else {
+                            a.b(lbl_done);
+                        }
+                        a.bind(lbl_res_false);
+                        if branch.code == Opcode::JmpZ {
+                            a.b(op_labels[target]);
+                        }
+                        a.bind(lbl_done);
+                        ip += 2;
+                        if ip < ops.len() {
+                            a.b(op_labels[ip]);
+                        }
+                        a.bind(op_labels[ip - 1]);
+                        if !mode.is_frameless() {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip - 1,
+                                ip,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                        continue;
+                    } else {
+                        let lbl_done = a.label();
+                        a.bind(lbl_res_true);
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                        a.b(lbl_done);
+                        a.bind(lbl_res_false);
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                        a.bind(lbl_done);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::IssetIsEmptyDimObj => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    emit_operand_ptr(&mut a, op.op1, ARG0);
+                    emit_operand_ptr(&mut a, op.op2, ARG1);
+                    a.mov_imm64(ARG2, u64::from(op.ext != 0));
+                    a.call_abs(CALL_TMP, jit_isset_dim as *const () as usize);
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Eq, slow);
+                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                    emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    let lbl_true = a.label();
+                    let lbl_done = a.label();
+                    a.cbnz(MJ_SCR0, lbl_true);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                    a.b(lbl_done);
+                    a.bind(lbl_true);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                    a.bind(lbl_done);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::UnsetDim => {
+                if let Operand::Cv(arr_cv) = op.op1
+                    && is_readable_op(op.op2)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    a.slot_addr(ARG0, MJ_SLOTS, arr_cv);
+                    emit_operand_ptr(&mut a, op.op2, ARG1);
+                    a.call_abs(CALL_TMP, jit_unset_dim as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(t) = op.op2 {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next = make_slow(&mut a, &mut slow_sites, ip + 1, ip + 2);
+                        a.b(slow_next);
+                    } else {
+                        a.mov_imm64(RET0, (ip + 1) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Count => {
+                if let Operand::Tmp(dst) = op.result
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    let src_idx = match op.op1 {
+                        Operand::Cv(i) | Operand::Tmp(i) => i,
+                        _ => unreachable!(),
+                    };
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src_idx, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+                    a.b_cond(Cond::Ne, slow);
+                    a.slot_addr(ARG0, MJ_SLOTS, src_idx);
+                    a.call_abs(CALL_TMP, jit_array_count as *const () as usize);
+                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL);
+                    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::InitArray if op.ext == 0 => {
+                if let Operand::Tmp(dst) = op.result
+                    && (op.op1.is_unused() || is_readable_op(op.op1))
+                    && (op.op2.is_unused() || is_readable_op(op.op2))
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    if op.op2.is_unused() {
+                        a.mov_imm64(ARG0, 0);
+                    } else {
+                        emit_operand_ptr(&mut a, op.op2, ARG0);
+                    }
+                    if op.op1.is_unused() {
+                        a.mov_imm64(ARG1, 0);
+                        a.mov_imm64(ARG2, 0);
+                    } else {
+                        emit_operand_ptr(&mut a, op.op1, ARG1);
+                        a.mov_imm64(ARG2, u64::from(matches!(op.op1, Operand::Tmp(_))));
+                    }
+                    a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                    a.call_abs(CALL_TMP, jit_init_array as *const () as usize);
+                    a.cbz(RET0, slow);
+                    a.str(RET0, SP, OFF_ARGV);
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                    a.ldr(RET0, SP, OFF_ARGV);
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next = make_slow(&mut a, &mut slow_sites, ip + 1, ip + 2);
+                        a.b(slow_next);
+                    } else {
+                        a.mov_imm64(RET0, (ip + 1) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::AddArrayElement if op.ext == 0 => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && (op.op2.is_unused() || is_readable_op(op.op2))
+                    && op.op1 != op.result
+                    && op.op2 != op.result
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    a.slot_addr(ARG0, MJ_SLOTS, dst);
+                    if op.op2.is_unused() {
+                        a.mov_imm64(ARG1, 0);
+                    } else {
+                        emit_operand_ptr(&mut a, op.op2, ARG1);
+                    }
+                    emit_operand_ptr(&mut a, op.op1, ARG2);
+                    a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
+                    a.call_abs(CALL_TMP, jit_add_array_elem as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(t) = op.op2 {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next = make_slow(&mut a, &mut slow_sites, ip + 1, ip + 2);
+                        a.b(slow_next);
+                    } else {
+                        a.mov_imm64(RET0, (ip + 1) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::RopeInit | Opcode::RopeAdd => {
+                let is_init = op.code == Opcode::RopeInit;
+                let part = if is_init { op.op1 } else { op.op2 };
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(part)
+                    && (is_init || op.op1 == op.result)
+                    && part != op.result
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if let Operand::Tmp(t) = part {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    a.slot_addr(ARG0, MJ_SLOTS, dst);
+                    emit_operand_ptr(&mut a, part, ARG1);
+                    a.mov_imm64(ARG2, u64::from(is_init));
+                    a.call_abs(CALL_TMP, jit_rope_op as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(t) = part {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next = make_slow(&mut a, &mut slow_sites, ip + 1, ip + 2);
+                        a.b(slow_next);
+                    } else {
+                        a.mov_imm64(RET0, (ip + 1) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::FetchListR => {
+                let is_list = op.code == Opcode::FetchListR;
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                    && (!is_list || (op.ext & 1 == 0 && op.op1 != op.result))
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if !is_list && let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    emit_operand_ptr(&mut a, op.op1, ARG0);
+                    emit_operand_ptr(&mut a, op.op2, ARG1);
+                    a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                    let flags =
+                        u64::from(op.code == Opcode::FetchDimIs) | (u64::from(is_list) << 1);
+                    a.mov_imm64(ARG3, flags);
+                    a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if is_list {
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                    } else {
+                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                    }
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::AssignDim if op.ext == 0 && op.result.is_unused() && ip + 1 < ops.len() => {
+                let rhs_op = ops[ip + 1].op1;
+                if let Operand::Cv(arr_cv) = op.op1
+                    && (op.op2.is_unused() || is_readable_op(op.op2))
+                    && is_readable_op(rhs_op)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    a.slot_addr(ARG0, MJ_SLOTS, arr_cv);
+                    if op.op2.is_unused() {
+                        a.mov_imm64(ARG1, 0);
+                    } else {
+                        emit_operand_ptr(&mut a, op.op2, ARG1);
+                    }
+                    emit_operand_ptr(&mut a, rhs_op, ARG2);
+                    let move_rhs = matches!(rhs_op, Operand::Tmp(_));
+                    a.mov_imm64(ARG3, u64::from(move_rhs));
+                    a.call_abs(CALL_TMP, jit_assign_dim as *const () as usize);
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(t) = op.op2 {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next = make_slow(&mut a, &mut slow_sites, ip + 2, ip + 3);
+                        a.b(slow_next);
+                    } else {
+                        a.mov_imm64(RET0, (ip + 2) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 2,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                    ip += 2;
+                    a.bind(op_labels[ip - 1]);
+                    continue;
+                }
+            }
+
+            Opcode::ArrayKeyExists => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    emit_operand_ptr(&mut a, op.op1, ARG0);
+                    emit_operand_ptr(&mut a, op.op2, ARG1);
+                    a.call_abs(CALL_TMP, jit_array_key_exists as *const () as usize);
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Eq, slow);
+                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    if let Operand::Tmp(t) = op.op1
+                        && op.op1 != op.op2
+                    {
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    let lbl_true = a.label();
+                    let lbl_done = a.label();
+                    a.cbnz(MJ_SCR0, lbl_true);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                    a.b(lbl_done);
+                    a.bind(lbl_true);
+                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                    a.bind(lbl_done);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FeResetR => {
+                if let Operand::Tmp(iter) = op.result
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                    && (op.jmp as usize) < ops.len()
+                {
+                    if mode.is_frameless() {
+                        if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
+                            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, iter, slow);
+                            let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
+                            // If this iterator slot is somehow already occupied, bail to slow.
+                            a.ldr(MJ_SCR0, SP, fe_off);
+                            a.cbnz(MJ_SCR0, slow);
+                            emit_operand_ptr(&mut a, op.op1, ARG0);
+                            a.mov_imm64(ARG1, u64::from(matches!(op.op1, Operand::Tmp(_))));
+                            a.add_imm(ARG2, SP, fe_off as u16);
+                            a.call_abs(CALL_TMP, jit_fe_reset_r_inline as *const () as usize);
+                            a.cmp_imm(RET0, 2);
+                            a.b_cond(Cond::Eq, slow);
+                            a.cmp_imm(RET0, 1);
+                            a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
+                            a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                            a.mov_imm64(MJ_SCR1, 0);
+                            a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, iter, MJ_SCR3);
+                        } else {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip,
+                                ip + 1,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                    } else {
+                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, iter, slow);
+                        a.mov(ARG0, MJ_VM);
+                        load_fi_or_depth(&mut a, ARG1);
+                        emit_operand_ptr(&mut a, op.op1, ARG2);
+                        a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
+                        a.mov_imm64(ARG4, iter as u64);
+                        a.call_abs(CALL_TMP, jit_fe_reset_r_framed as *const () as usize);
+                        a.cmp_imm(RET0, 2);
+                        a.b_cond(Cond::Eq, slow);
+                        a.cmp_imm(RET0, 1);
+                        a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FeFetchR => {
+                if let (Operand::Tmp(iter), Operand::Cv(dst_cv)) = (op.op1, op.op2)
+                    && (op.result.is_unused() || matches!(op.result, Operand::Tmp(_)))
+                    && (op.jmp as usize) < ops.len()
+                {
+                    if mode.is_frameless() {
+                        if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
+                            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                            let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                            let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
+                            if abi.slot_inline_matches_zval {
+                                // Inline native Packed + Hash fast path: ZERO C call, ZERO `drop_glue<Zval>`!
+                                // `fe_off + 24` packs `len | (is_hash << 63)`.
+                                // Packed: stride 16 (`<< 4`); Hash: stride 32 (`<< 5`, when key unused).
+                                let lbl_c_fallback = a.label();
+                                let lbl_fe_done = a.label();
+                                a.ldr(MJ_SCR3, SP, fe_off + 16); // data_ptr
+                                a.cbz(MJ_SCR3, lbl_c_fallback);
+                                a.ldr(MJ_SCR4, SP, fe_off + 24); // len | (is_hash << 63)
+                                let inline_keyed_hash = matches!(op.result, Operand::Tmp(_))
+                                    && abi.slot_key_matches_zval;
+                                if matches!(op.result, Operand::Tmp(_)) && !inline_keyed_hash {
+                                    // Keyed Hash foreach falls back to `jit_fe_fetch_r_inline`
+                                    a.lsr_imm(MJ_SCR0, MJ_SCR4, 63);
+                                    a.cbnz(MJ_SCR0, lbl_c_fallback);
+                                }
+                                emit_guard_safe_overwrite_or_str(
+                                    &mut a,
+                                    abi,
+                                    MJ_SLOTS,
+                                    dst_cv,
+                                    lbl_c_fallback,
+                                );
+                                if let Operand::Tmp(k) = op.result {
+                                    emit_guard_scalar_slot(
+                                        &mut a,
+                                        abi,
+                                        MJ_SLOTS,
+                                        k,
+                                        lbl_c_fallback,
+                                    );
+                                }
+                                a.ldr(MJ_SCR3, SP, fe_off + 16); // reload data_ptr (preserved across RET0/RET1!)
+                                a.ldr(MJ_SCR1, SP, fe_off + 8); // pos
+                                a.ldr(MJ_SCR4, SP, fe_off + 24); // len | (is_hash << 63)
+                                let lbl_scan_packed = a.label();
+                                let lbl_scan_hash = a.label();
+                                let lbl_check_elem = a.label();
+                                let lbl_store_val = a.label();
+                                let lbl_exhausted = a.label();
+                                let plain_mask = (abi.scalar_tag_mask & !(1u32 << abi.tag_undef))
+                                    | 0xFFFFu32
+                                    | (1u32 << abi.tag_arr)
+                                    | (1u32 << abi.tag_obj);
+                                if op.result.is_unused() {
+                                    // Extract `len` (mask off bit 63) and branch to Packed vs Hash loop!
+                                    a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
+                                    a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
+                                    a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
+                                    a.cbnz(MJ_SCR5, lbl_scan_hash);
+
+                                    // Packed scan loop (stride 16 = << 4)
+                                    a.bind(lbl_scan_packed);
+                                    a.cmp(MJ_SCR1, MJ_SCR4);
+                                    a.b_cond(Cond::Hs, lbl_exhausted);
+                                    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 4);
+                                    a.ldr(RET0, MJ_SCR5, 0);
+                                    a.ldr(RET1, MJ_SCR5, 8);
+                                    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+                                    a.mov_imm64(MJ_SCR5, 0xFF);
+                                    a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
+                                    a.b_cond(Cond::Eq, lbl_scan_packed);
+                                    a.b(lbl_check_elem);
+
+                                    // Hash scan loop (stride 32 = << 5, data_ptr = &buckets[0].val)
+                                    a.bind(lbl_scan_hash);
+                                    a.cmp(MJ_SCR1, MJ_SCR4);
+                                    a.b_cond(Cond::Hs, lbl_exhausted);
+                                    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 5);
+                                    a.ldr(RET0, MJ_SCR5, 0);
+                                    a.ldr(RET1, MJ_SCR5, 8);
+                                    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+                                    a.mov_imm64(MJ_SCR5, 0xFF);
+                                    a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
+                                    a.b_cond(Cond::Eq, lbl_scan_hash);
+
+                                    a.bind(lbl_check_elem);
+                                    a.cmp_w_imm(MJ_SCR5, 32);
+                                    a.b_cond(Cond::Hs, lbl_c_fallback);
+                                    a.mov_imm64(MJ_SCR4, plain_mask as u64);
+                                    a.test_bit_zero(MJ_SCR4, MJ_SCR5, lbl_c_fallback);
+                                    a.str(MJ_SCR1, SP, fe_off + 8);
+                                } else if let Operand::Tmp(k) = op.result {
+                                    if inline_keyed_hash {
+                                        // Branch Packed vs Keyed Hash (both 100% inline, ZERO C call!).
+                                        a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
+                                        a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
+                                        a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
+                                        a.cbnz(MJ_SCR5, lbl_scan_hash);
+                                    }
+                                    // Packed keyed scan loop (stride 16 = << 4)
+                                    a.bind(lbl_scan_packed);
+                                    a.cmp(MJ_SCR1, MJ_SCR4);
+                                    a.b_cond(Cond::Hs, lbl_exhausted);
+                                    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 4);
+                                    a.ldr(RET0, MJ_SCR5, 0);
+                                    a.ldr(RET1, MJ_SCR5, 8);
+                                    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+                                    a.mov_imm64(MJ_SCR5, 0xFF);
+                                    a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
+                                    a.b_cond(Cond::Eq, lbl_scan_packed);
+                                    a.cmp_w_imm(MJ_SCR5, 32);
+                                    a.b_cond(Cond::Hs, lbl_c_fallback);
+                                    a.mov_imm64(MJ_SCR4, plain_mask as u64);
+                                    a.test_bit_zero(MJ_SCR4, MJ_SCR5, lbl_c_fallback);
+                                    a.str(MJ_SCR1, SP, fe_off + 8);
+                                    a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
+                                    a.mov_imm64(MJ_SCR4, abi.raw_long_tag_word);
+                                    a.stp_slot(MJ_SCR4, MJ_SCR1, MJ_SLOTS, k, MJ_SCR3);
+                                    a.b(lbl_store_val);
+
+                                    if inline_keyed_hash {
+                                        // Keyed Hash scan loop (stride 32 = << 5, data_ptr = &buckets[0].val)
+                                        a.bind(lbl_scan_hash);
+                                        a.cmp(MJ_SCR1, MJ_SCR4);
+                                        a.b_cond(Cond::Hs, lbl_exhausted);
+                                        a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 5);
+                                        a.ldr(RET0, MJ_SCR5, 0);
+                                        a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+                                        // Use MJ_SCR2 (never aliases RET0 on ARM64 or x86_64).
+                                        a.mov_imm64(MJ_SCR2, 0xFF);
+                                        a.and(MJ_SCR2, RET0, MJ_SCR2);
+                                        a.cmp_w_imm(MJ_SCR2, abi.slot_tag_hole as u16);
+                                        a.b_cond(Cond::Eq, lbl_scan_hash);
+                                        a.cmp_w_imm(MJ_SCR2, 32);
+                                        a.b_cond(Cond::Hs, lbl_c_fallback);
+                                        a.mov_imm64(MJ_SCR4, plain_mask as u64);
+                                        a.test_bit_zero(MJ_SCR4, MJ_SCR2, lbl_c_fallback);
+                                        // Commit updated `pos` and save `&buckets[pos - 1].val` in `OFF_ARGV`.
+                                        a.str(MJ_SCR1, SP, fe_off + 8);
+                                        a.str(MJ_SCR5, SP, OFF_ARGV);
+                                        if abi.bucket_key_minus_val > 0 {
+                                            a.add_imm(
+                                                MJ_SCR5,
+                                                MJ_SCR5,
+                                                abi.bucket_key_minus_val as u16,
+                                            );
+                                        } else {
+                                            a.sub_imm(
+                                                MJ_SCR5,
+                                                MJ_SCR5,
+                                                (-abi.bucket_key_minus_val) as u16,
+                                            );
+                                        }
+                                        // Load `ArraySlot<Key>` into `(RET0, RET1)`
+                                        a.ldr(RET0, MJ_SCR5, 0);
+                                        a.ldr(RET1, MJ_SCR5, 8);
+                                        // Use MJ_SCR3 (never aliases RET0 or RET1 on ARM64 or x86_64).
+                                        a.mov_imm64(MJ_SCR3, 0xFF);
+                                        a.and(MJ_SCR3, RET0, MJ_SCR3);
+                                        let lbl_key_str = a.label();
+                                        let lbl_key_ready = a.label();
+                                        a.cmp_w_imm(MJ_SCR3, abi.key_tag_int as u16);
+                                        a.b_cond(Cond::Ne, lbl_key_str);
+                                        a.mov_imm64(RET0, abi.raw_long_tag_word);
+                                        a.b(lbl_key_ready);
+                                        a.bind(lbl_key_str);
+                                        // `Key::Str(ZStr)` is bit-for-bit identical to `Zval::Str(ZStr)`.
+                                        a.bl(lbl_stub_clone);
+                                        a.bind(lbl_key_ready);
+                                        a.stp_slot(RET0, RET1, MJ_SLOTS, k, MJ_SCR3);
+                                        // Reload `val` from `&buckets[pos - 1].val`
+                                        a.ldr(MJ_SCR3, SP, OFF_ARGV);
+                                        a.ldr(RET0, MJ_SCR3, 0);
+                                        a.ldr(RET1, MJ_SCR3, 8);
+                                        a.mov_imm64(MJ_SCR5, 0xFF);
+                                        a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    }
+                                }
+                                a.bind(lbl_store_val);
+                                // Clone non-scalar value inline via `lbl_stub_clone`
+                                let lbl_skip_clone = a.label();
+                                a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
+                                a.test_bit_nonzero(MJ_SCR4, MJ_SCR5, lbl_skip_clone);
+                                a.bl(lbl_stub_clone);
+                                a.bind(lbl_skip_clone);
+                                emit_overwrite_slot_and_drop(
+                                    &mut a,
+                                    abi,
+                                    MJ_SLOTS,
+                                    dst_cv,
+                                    lbl_stub_drop,
+                                    dtor_exit,
+                                );
+                                a.b(lbl_fe_done);
+
+                                a.bind(lbl_exhausted);
+                                a.str(MJ_SCR1, SP, fe_off + 8);
+                                a.b(op_labels[op.jmp as usize]);
+
+                                a.bind(lbl_c_fallback);
+                                a.add_imm(ARG0, SP, fe_off as u16);
+                                a.slot_addr(ARG1, MJ_SLOTS, dst_cv);
+                                if let Operand::Tmp(k) = op.result {
+                                    a.slot_addr(ARG2, MJ_SLOTS, k);
+                                } else {
+                                    a.mov_imm64(ARG2, 0);
+                                }
+                                a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
+                                a.cmp_imm(RET0, 2);
+                                a.b_cond(Cond::Eq, slow);
+                                a.cmp_imm(RET0, 1);
+                                a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
+                                a.bind(lbl_fe_done);
+                            } else {
+                                a.add_imm(ARG0, SP, fe_off as u16);
+                                a.slot_addr(ARG1, MJ_SLOTS, dst_cv);
+                                if let Operand::Tmp(k) = op.result {
+                                    a.slot_addr(ARG2, MJ_SLOTS, k);
+                                } else {
+                                    a.mov_imm64(ARG2, 0);
+                                }
+                                a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
+                                a.cmp_imm(RET0, 2);
+                                a.b_cond(Cond::Eq, slow);
+                                a.cmp_imm(RET0, 1);
+                                a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
+                            }
+                        } else {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip,
+                                ip + 1,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                    } else {
+                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                        let key_tmp = match op.result {
+                            Operand::Tmp(k) => k,
+                            _ => u32::MAX,
+                        };
+                        a.mov(ARG0, MJ_VM);
+                        load_fi_or_depth(&mut a, ARG1);
+                        a.mov_imm64(ARG2, iter as u64);
+                        a.mov_imm64(ARG3, dst_cv as u64);
+                        a.mov_imm64(ARG4, key_tmp as u64);
+                        a.call_abs(CALL_TMP, jit_fe_fetch_r as *const () as usize);
+                        a.cmp_imm(RET0, 2);
+                        a.b_cond(Cond::Eq, slow);
+                        a.cmp_imm(RET0, 1);
+                        a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FeFree => {
+                if let Operand::Tmp(iter) = op.op1 {
+                    if mode.is_frameless() {
+                        if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
+                            let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
+                            a.add_imm(ARG0, SP, fe_off as u16);
+                            a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, iter);
+                        } else {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip,
+                                ip + 1,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                    } else {
+                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                        a.mov(ARG0, MJ_VM);
+                        load_fi_or_depth(&mut a, ARG1);
+                        a.mov_imm64(ARG2, iter as u64);
+                        a.call_abs(CALL_TMP, jit_fe_free_framed as *const () as usize);
+                        a.cbz(RET0, slow);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::BindStatic
+                if op.ext
+                    & (crate::compile::stmt::STATIC_INIT_OR_JMP
+                        | crate::compile::stmt::STATIC_ASSIGN_INIT)
+                    == 0
+                    && let Operand::Cv(cv) = op.op1 =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, cv, slow);
+                let idx = (op.ext & crate::compile::stmt::STATIC_IDX_MASK) as u64;
+                let bind_ref = u64::from(op.ext & crate::compile::stmt::STATIC_BIND_REF != 0);
+                if mode.is_frameless() {
+                    a.mov(ARG0, MJ_VM);
+                    a.mov_imm64(ARG1, idx);
+                    a.slot_addr(ARG2, MJ_SLOTS, cv);
+                    a.mov_imm64(ARG3, bind_ref);
+                    a.call_abs(CALL_TMP, jit_bind_static_frameless as *const () as usize);
+                } else {
+                    a.mov(ARG0, MJ_VM);
+                    load_fi_or_depth(&mut a, ARG1);
+                    a.mov_imm64(ARG2, idx);
+                    a.slot_addr(ARG3, MJ_SLOTS, cv);
+                    a.mov_imm64(ARG4, bind_ref);
+                    a.call_abs(CALL_TMP, jit_bind_static_closure as *const () as usize);
+                }
+                a.cbz(RET0, slow);
+                ip += 1;
+            }
+
+            Opcode::New
+                if matches!(op.op1, Operand::Const(_))
+                    && let Operand::Tmp(dst) = op.result
+                    && let Some(ce) = oa.cached_class(ip)
+                    && ce.plain_instantiation
+                    && ce.defaults_ready.get()
+                    && ce.statics_ready.get()
+                    && ce.magic.ctor.is_none()
+                    && ops.get(ip + 1).is_some_and(|n| n.code == Opcode::DoFcall)
+                    && (op.jmp as usize) < ops.len() =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, op.jmp as usize);
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                a.mov_imm64(ARG0, Rc::as_ptr(&ce) as u64);
+                a.slot_addr(ARG1, MJ_SLOTS, dst);
+                a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+                a.cbz(RET0, slow);
+                a.b(op_labels[op.jmp as usize]);
+                ip += 1;
+            }
+
+            Opcode::IsIdentical | Opcode::IsNotIdentical => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    let fuse_branch = op.ext == FUSE_NEXT_BRANCH
+                        && ops.get(ip + 1).is_some_and(|b| {
+                            matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
+                                && b.op1 == op.result
+                                && (b.jmp as usize) < ops.len()
+                                && (b.jmp as usize) > ip + 1
+                        });
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(s1) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, s1, slow);
+                    }
+                    if let Operand::Tmp(s2) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, s2, slow);
+                    }
+
+                    let lbl_eq = a.label();
+                    let lbl_ne = a.label();
+                    emit_strict_identity(
+                        &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
+                    );
+
+                    let invert = op.code == Opcode::IsNotIdentical;
+                    if fuse_branch {
+                        let branch = &ops[ip + 1];
+                        let target = branch.jmp as usize;
+                        let jump_on_eq = (branch.code == Opcode::JmpNz) ^ invert;
+                        let lbl_done = a.label();
+                        a.bind(lbl_eq);
+                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                        if jump_on_eq {
+                            a.b(op_labels[target]);
+                        } else {
+                            a.b(lbl_done);
+                        }
+                        a.bind(lbl_ne);
+                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                        if !jump_on_eq {
+                            a.b(op_labels[target]);
+                        }
+                        a.bind(lbl_done);
+                        ip += 2;
+                        if ip < ops.len() {
+                            a.b(op_labels[ip]);
+                        }
+                        a.bind(op_labels[ip - 1]);
+                        emit_op_slow(
+                            &mut a,
+                            mode,
+                            ip - 1,
+                            ip,
+                            &op_labels,
+                            lbl_dispatch_ip,
+                            lbl_exit_interp,
+                            lbl_exit_frame_done,
+                            lbl_exit_return_no_cleanup,
+                            lbl_exit_frame_done_no_cleanup,
+                        );
+                        continue;
+                    } else {
+                        let lbl_done = a.label();
+                        a.bind(lbl_eq);
+                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, !invert);
+                        a.b(lbl_done);
+                        a.bind(lbl_ne);
+                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, invert);
+                        a.bind(lbl_done);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::IsSmaller | Opcode::IsSmallerOrEqual | Opcode::IsEqual | Opcode::IsNotEqual => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    let fuse_branch = op.ext == FUSE_NEXT_BRANCH
+                        && ops.get(ip + 1).is_some_and(|b| {
+                            matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
+                                && b.op1 == op.result
+                                && (b.jmp as usize) < ops.len()
+                                && (b.jmp as usize) > ip + 1
+                        });
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    let cmp_kind: u64 = match op.code {
+                        Opcode::IsSmaller => 0,
+                        Opcode::IsSmallerOrEqual => 1,
+                        Opcode::IsEqual => 2,
+                        _ => 3,
+                    };
+                    let lbl_num_fallback = a.label();
+                    let lbl_res_true = a.label();
+                    let lbl_res_false = a.label();
+                    emit_load_long_or_slow(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op1,
+                        MJ_SCR0,
+                        MJ_SCR3,
+                        lbl_num_fallback,
+                    );
+                    emit_load_long_or_slow(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op2,
+                        MJ_SCR1,
+                        MJ_SCR3,
+                        lbl_num_fallback,
+                    );
+                    a.cmp(MJ_SCR0, MJ_SCR1);
+                    let cond = match op.code {
+                        Opcode::IsSmaller => Cond::Lt,
+                        Opcode::IsSmallerOrEqual => Cond::Le,
+                        Opcode::IsEqual => Cond::Eq,
+                        _ => Cond::Ne,
+                    };
+                    a.b_cond(cond, lbl_res_true);
+                    a.b(lbl_res_false);
+
+                    a.bind(lbl_num_fallback);
+                    emit_operand_ptr(&mut a, op.op1, ARG0);
+                    emit_operand_ptr(&mut a, op.op2, ARG1);
+                    a.mov_imm64(ARG2, cmp_kind);
+                    a.call_abs(CALL_TMP, jit_num_cmp as *const () as usize);
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Eq, slow);
+                    a.cbnz(RET0, lbl_res_true);
+
+                    if fuse_branch {
+                        let branch = &ops[ip + 1];
+                        let target = branch.jmp as usize;
+                        let lbl_done = a.label();
+                        a.bind(lbl_res_false);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if branch.code == Opcode::JmpZ {
+                            a.b(op_labels[target]);
+                        } else {
+                            a.b(lbl_done);
+                        }
+                        a.bind(lbl_res_true);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if branch.code == Opcode::JmpNz {
+                            a.b(op_labels[target]);
+                        }
+                        a.bind(lbl_done);
+                        ip += 2;
+                        if ip < ops.len() {
+                            a.b(op_labels[ip]);
+                        }
+                        a.bind(op_labels[ip - 1]);
+                        if !mode.is_frameless() {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip - 1,
+                                ip,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                        continue;
+                    } else {
+                        let lbl_done = a.label();
+                        a.bind(lbl_res_false);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                        a.b(lbl_done);
+                        a.bind(lbl_res_true);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                        a.bind(lbl_done);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::BwAnd
+            | Opcode::BwOr
+            | Opcode::BwXor => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    let float_kind = match op.code {
+                        Opcode::Add => Some(0u64),
+                        Opcode::Sub => Some(1u64),
+                        Opcode::Mul => Some(2u64),
+                        _ => None,
+                    };
+                    let lbl_num_fallback = if float_kind.is_some() {
+                        a.label()
+                    } else {
+                        slow
+                    };
+                    let lbl_arith_done = a.label();
+                    emit_load_long_or_slow(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op1,
+                        MJ_SCR0,
+                        MJ_SCR3,
+                        lbl_num_fallback,
+                    );
+                    emit_load_long_or_slow(
+                        &mut a,
+                        abi,
+                        literals,
+                        op.op2,
+                        MJ_SCR1,
+                        MJ_SCR3,
+                        lbl_num_fallback,
+                    );
+                    match op.code {
+                        Opcode::Add => {
+                            a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                            a.b_cond(Cond::Vs, lbl_num_fallback);
+                        }
+                        Opcode::Sub => {
+                            a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                            a.b_cond(Cond::Vs, lbl_num_fallback);
+                        }
+                        Opcode::Mul => {
+                            a.mul_checked(
+                                MJ_SCR2,
+                                MJ_SCR0,
+                                MJ_SCR1,
+                                MJ_SCR3,
+                                MJ_SCR4,
+                                MJ_SCR5,
+                                lbl_num_fallback,
+                            );
+                        }
+                        Opcode::BwAnd => a.and(MJ_SCR2, MJ_SCR0, MJ_SCR1),
+                        Opcode::BwOr => a.orr(MJ_SCR2, MJ_SCR0, MJ_SCR1),
+                        _ => a.eor(MJ_SCR2, MJ_SCR0, MJ_SCR1),
+                    }
+                    if let Operand::Tmp(t) = op.op1
+                        && t != dst
+                    {
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    if let Operand::Tmp(t) = op.op2
+                        && t != dst
+                    {
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                    a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
+                    if let Some(fk) = float_kind {
+                        a.b(lbl_arith_done);
+                        a.bind(lbl_num_fallback);
+                        emit_operand_ptr(&mut a, op.op1, ARG0);
+                        emit_operand_ptr(&mut a, op.op2, ARG1);
+                        a.mov_imm64(ARG2, fk);
+                        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                        a.call_abs(CALL_TMP, jit_num_arith as *const () as usize);
+                        a.cbz(RET0, slow);
+                        if let Operand::Tmp(t) = op.op1
+                            && t != dst
+                        {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if let Operand::Tmp(t) = op.op2
+                            && t != dst
+                        {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                        a.bind(lbl_arith_done);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
+                if let Operand::Cv(cv) = op.op1 {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if let Operand::Tmp(dst) = op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
+                    a.b_cond(Cond::Ne, slow);
+                    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                    let is_inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
+                    if is_inc {
+                        a.adds_imm(MJ_SCR1, MJ_SCR0, 1);
+                    } else {
+                        a.subs_imm(MJ_SCR1, MJ_SCR0, 1);
+                    }
+                    a.b_cond(Cond::Vs, slow);
+                    a.mov_imm64(MJ_SCR2, abi.raw_long_tag_word);
+                    a.stp_slot(MJ_SCR2, MJ_SCR1, MJ_SLOTS, cv, MJ_SCR3);
+                    if let Operand::Tmp(dst) = op.result {
+                        let res = if matches!(op.code, Opcode::PostInc | Opcode::PostDec) {
+                            MJ_SCR0
+                        } else {
+                            MJ_SCR1
+                        };
+                        a.stp_slot(MJ_SCR2, res, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::AssignOp
+                if op.result.is_unused()
+                    && (op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32)
+                    && let Operand::Cv(cv) = op.op1
+                    && is_readable_op(op.op2) =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
+                a.b_cond(Cond::Ne, slow);
+                emit_load_long_or_slow(&mut a, abi, literals, op.op2, MJ_SCR1, MJ_SCR3, slow);
+                a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                if op.ext == Opcode::Add as u32 {
+                    a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                } else {
+                    a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                }
+                a.b_cond(Cond::Vs, slow);
+                if let Operand::Tmp(t) = op.op2 {
+                    emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                }
+                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, cv, MJ_SCR3);
+                ip += 1;
+            }
+
+            Opcode::Strlen => {
+                if let Operand::Tmp(dst) = op.result
+                    && let Operand::Cv(src) | Operand::Tmp(src) = op.op1
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if src != dst {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                    a.b_cond(Cond::Hs, slow);
+                    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
+                    a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
+                    if let Operand::Tmp(t) = op.op1 {
+                        a.str(MJ_SCR2, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        if t != dst {
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        a.ldr(MJ_SCR2, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                    a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Concat => {
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    emit_operand_ptr(&mut a, op.op1, ARG0);
+                    emit_operand_ptr(&mut a, op.op2, ARG1);
+                    a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                    a.call_abs(CALL_TMP, jit_concat_zvals as *const () as usize);
+                    a.cbz(RET0, slow);
+                    emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::InstanceOf => {
+                // Resolve RHS class from either `oa.cached_class(ip)` OR already-loaded `vm.classes`!
+                // Even when RHS is unresolved, emit the 2-instruction non-object fast path FIRST
+                // (`$arr instanceof ArrayAccess` -> false in 2 insns, ZERO materialization!).
+                let cached_ce_id = oa.cached_class(ip).map(|ce| ce.id).or_else(|| {
+                    if let Operand::Const(ci) = op.op2
+                        && let Some(Zval::Str(cname)) = literals.get(ci as usize)
+                    {
+                        let b = cname.as_bytes();
+                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                        vm.classes
+                            .get(trimmed.to_ascii_lowercase().as_slice())
+                            .map(|c| c.id)
+                    } else {
+                        None
+                    }
+                });
+                if let Operand::Tmp(dst) = op.result
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                {
+                    let src = match op.op1 {
+                        Operand::Cv(i) | Operand::Tmp(i) => i,
+                        _ => unreachable!(),
+                    };
+                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
+                        matches!(b.code, Opcode::JmpZ | Opcode::JmpNz)
+                            && b.op1 == op.result
+                            && (b.jmp as usize) < ops.len()
+                            && (b.jmp as usize) > ip + 1
+                    });
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !fuse_branch && op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    let lbl_true = a.label();
+                    let lbl_false = a.label();
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+                    a.b_cond(Cond::Ne, lbl_false);
+                    if let Some(target_ce) = cached_ce_id {
+                        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
+                        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+                        a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
+                        a.mov_imm64(MJ_SCR3, target_ce as u64);
+                        a.cmp_w(MJ_SCR2, MJ_SCR3);
+                        a.b_cond(Cond::Eq, lbl_true);
+                        a.mov(ARG0, MJ_SCR1);
+                        a.mov_imm64(ARG1, target_ce as u64);
+                        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                        a.cbnz(RET0, lbl_true);
+                    } else {
+                        a.b(slow);
+                    }
+                    if fuse_branch {
+                        let branch = &ops[ip + 1];
+                        let target = branch.jmp as usize;
+                        let lbl_done = a.label();
+                        a.bind(lbl_false);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if branch.code == Opcode::JmpZ {
+                            a.b(op_labels[target]);
+                        } else {
+                            a.b(lbl_done);
+                        }
+                        a.bind(lbl_true);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        if branch.code == Opcode::JmpNz {
+                            a.b(op_labels[target]);
+                        }
+                        a.bind(lbl_done);
+                        ip += 2;
+                        if ip < ops.len() {
+                            a.b(op_labels[ip]);
+                        }
+                        a.bind(op_labels[ip - 1]);
+                        if !mode.is_frameless() {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip - 1,
+                                ip,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                        continue;
+                    } else {
+                        let lbl_done = a.label();
+                        a.bind(lbl_false);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                        a.b(lbl_done);
+                        a.bind(lbl_true);
+                        if let Operand::Tmp(t) = op.op1 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                        a.bind(lbl_done);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::CaseStrict | Opcode::Case => {
+                // 1. Multi-arm jump table (`CaseDispatch`) in Framed mode
+                if op.code == Opcode::CaseStrict
+                    && !mode.is_frameless()
+                    && oa.case_dispatch.has_site(ip)
+                    && ip + 1 < ops.len()
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    a.mov_imm64(ARG0, (oa as *const OpArray) as u64);
+                    a.mov_imm64(ARG1, ip as u64);
+                    emit_operand_ptr(&mut a, op.op1, ARG2);
+                    a.call_abs(CALL_TMP, jit_case_dispatch as *const () as usize);
+                    a.mov_imm64(MJ_SCR3, usize::MAX as u64);
+                    a.cmp(RET0, MJ_SCR3);
+                    a.b_cond(Cond::Eq, slow);
+                    a.b(lbl_dispatch_ip);
+                    ip += 1;
+                } else if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && is_readable_op(op.op2)
+                {
+                    // 2. Single-arm `CaseStrict` (strict `===`, e.g. `match (true)` in Laravel!)
+                    //    or `Case` (loose `==` when both operands share scalar/string type, e.g. WordPress `switch`!).
+                    //    Note: `Case` / `CaseStrict` RETAINS `op.op1` (subject) and ONLY consumes `op.op2` if Tmp!
+                    let fuse_branch = ops.get(ip + 1).is_some_and(|b| {
+                        b.code == Opcode::JmpNz
+                            && b.op1 == op.result
+                            && (b.jmp as usize) < ops.len()
+                            && (b.jmp as usize) > ip + 1
+                    });
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    if let Operand::Tmp(s2) = op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, s2, slow);
+                    }
+                    let lbl_eq = a.label();
+                    let lbl_ne = a.label();
+                    if op.code == Opcode::CaseStrict {
+                        emit_strict_identity(
+                            &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
+                        );
+                    } else {
+                        // Loose `Case`: handle exact same-tag `Long == Long` or `Str == Str` (non-numeric) inline!
+                        // If both are strings, note PHP 8 loose string == string checks numeric strings too;
+                        // if byte-identical (`jit_str_eq_raw == 1`), ALWAYS equal! Otherwise slow ONLY if numeric,
+                        // or even simpler: for `Case` with literal non-numeric string `op2` (like `'href'`, `'A'`),
+                        // if `op1` is a `Str`, loose `==` is IDENTICAL to byte equality!!
+                        let const_bool_op1 = match op.op1 {
+                            Operand::Const(ci) => match literals.get(ci as usize) {
+                                Some(Zval::Bool(b)) => Some(*b),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let non_numeric_str_const = matches!(
+                            op.op2,
+                            Operand::Const(ci) if matches!(
+                                &literals[ci as usize],
+                                Zval::Str(s) if !s.as_bytes().iter().any(|b| b.is_ascii_digit())
+                            )
+                        );
+                        if let Some(expected_bool) = const_bool_op1 {
+                            // `switch (true) { case <bool_expr>: ... }` (e.g. Symfony YAML `Inline::dump`)!
+                            emit_load_operand_tag(&mut a, literals, op.op2, MJ_SCR0, MJ_SCR3);
+                            a.cmp_w_imm(MJ_SCR0, abi.tag_bool as u16);
+                            a.b_cond(Cond::Ne, slow);
+                            emit_operand_ptr(&mut a, op.op2, MJ_SCR1);
+                            a.ldrb(MJ_SCR0, MJ_SCR1, abi.bool_byte_offset);
+                            a.cmp_w_imm(MJ_SCR0, u16::from(expected_bool));
+                            a.b_cond(Cond::Eq, lbl_eq);
+                            a.b(lbl_ne);
+                        } else if non_numeric_str_const {
+                            emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
+                            a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                            a.b_cond(Cond::Hs, slow);
+                            emit_strict_identity(
+                                &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
+                            );
+                        } else {
+                            // Integer-to-integer loose equality fast path.
+                            emit_load_long_or_slow(
+                                &mut a, abi, literals, op.op1, MJ_SCR0, MJ_SCR3, slow,
+                            );
+                            emit_load_long_or_slow(
+                                &mut a, abi, literals, op.op2, MJ_SCR1, MJ_SCR3, slow,
+                            );
+                            a.cmp(MJ_SCR0, MJ_SCR1);
+                            a.b_cond(Cond::Eq, lbl_eq);
+                            a.b(lbl_ne);
+                        }
+                    }
+                    if fuse_branch {
+                        let target = ops[ip + 1].jmp as usize;
+                        let lbl_done = a.label();
+                        a.bind(lbl_eq);
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        a.b(op_labels[target]);
+                        a.bind(lbl_ne);
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        a.bind(lbl_done);
+                        ip += 2;
+                        if ip < ops.len() {
+                            a.b(op_labels[ip]);
+                        }
+                        a.bind(op_labels[ip - 1]);
+                        if !mode.is_frameless() {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip - 1,
+                                ip,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                        continue;
+                    } else {
+                        let lbl_done = a.label();
+                        a.bind(lbl_eq);
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+                        a.b(lbl_done);
+                        a.bind(lbl_ne);
+                        if let Operand::Tmp(t) = op.op2 {
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        }
+                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
+                        a.bind(lbl_done);
+                        ip += 1;
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                    ip += 1;
+                }
+            }
+
+            Opcode::Coalesce if (op.jmp as usize) > ip && (op.jmp as usize) < ops.len() => {
+                if let Operand::Tmp(dst) = op.result
+                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    let src = match op.op1 {
+                        Operand::Cv(i) | Operand::Tmp(i) => i,
+                        _ => unreachable!(),
+                    };
+                    let lbl_nullish = a.label();
+                    let lbl_done = a.label();
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Eq, lbl_nullish);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+                    a.b_cond(Cond::Eq, lbl_nullish);
+                    if op.op1 != op.result {
+                        emit_read_owned_value(
+                            &mut a,
+                            abi,
+                            literals,
+                            op.op1,
+                            RET0,
+                            RET1,
+                            lbl_stub_clone,
+                        );
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                    a.b(op_labels[op.jmp as usize]);
+                    a.bind(lbl_nullish);
+                    if let Operand::Tmp(t) = op.op1 {
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    }
+                    a.bind(lbl_done);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::VerifyReturnType => {
+                let fuse_ret = can_inline_return
+                    && ops
+                        .get(ip + 1)
+                        .is_some_and(|r| r.code == Opcode::Return && r.op1 == op.result);
+                if let Operand::Tmp(dst) = op.result
+                    && is_readable_op(op.op1)
+                    && let Some(ret_ty) = func.ret_type.as_ref()
+                {
+                    let cached_ce = oa.ret_ce_cache.get();
+                    let decl_ce = resolve_single_type_class_id(vm, scope_id, ret_ty);
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    if !fuse_ret && op.op1 != op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    }
+                    emit_guard_typed_operand(
+                        &mut a, abi, literals, op.op1, ret_ty, cached_ce, decl_ce, slow,
+                    );
+                    if fuse_ret {
+                        emit_inline_return_operand(
+                            &mut a,
+                            abi,
+                            literals,
+                            op.op1,
+                            slow,
+                            lbl_stub_clone,
+                            lbl_exit_return,
+                        );
+                        ip += 2;
+                        a.bind(op_labels[ip - 1]);
+                        emit_op_slow(
+                            &mut a,
+                            mode,
+                            ip - 1,
+                            ip,
+                            &op_labels,
+                            lbl_dispatch_ip,
+                            lbl_exit_interp,
+                            lbl_exit_frame_done,
+                            lbl_exit_return_no_cleanup,
+                            lbl_exit_frame_done_no_cleanup,
+                        );
+                        continue;
+                    } else if op.op1 != op.result {
+                        emit_read_owned_value(
+                            &mut a,
+                            abi,
+                            literals,
+                            op.op1,
+                            RET0,
+                            RET1,
+                            lbl_stub_clone,
+                        );
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::Return if can_inline_return => {
+                let ctor_null_ret = op.op1.is_unused()
+                    || matches!(op.op1, Operand::Const(i) if matches!(literals[i as usize], Zval::Null));
+                if func.flags & acc::CTOR != 0 && ctor_null_ret {
+                    load_out_ret(&mut a, MJ_SCR3);
+                    a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
+                    a.mov_imm64(MJ_SCR1, abi.raw_null[1]);
+                    a.str(MJ_SCR0, MJ_SCR3, 0);
+                    a.str(MJ_SCR1, MJ_SCR3, 8);
+                    a.b(lbl_exit_return);
+                } else if func.flags & acc::CTOR != 0 {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                } else {
+                    match op.op1 {
+                        Operand::Unused => {
+                            load_out_ret(&mut a, MJ_SCR3);
+                            a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
+                            a.mov_imm64(MJ_SCR1, abi.raw_null[1]);
+                            a.str(MJ_SCR0, MJ_SCR3, 0);
+                            a.str(MJ_SCR1, MJ_SCR3, 8);
+                            a.b(lbl_exit_return);
+                        }
+                        op1 if is_readable_op(op1) => {
+                            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                            emit_inline_return_operand(
+                                &mut a,
+                                abi,
+                                literals,
+                                op1,
+                                slow,
+                                lbl_stub_clone,
+                                lbl_exit_return,
+                            );
+                        }
+                        _ => {
+                            emit_op_slow(
+                                &mut a,
+                                mode,
+                                ip,
+                                ip + 1,
+                                &op_labels,
+                                lbl_dispatch_ip,
+                                lbl_exit_interp,
+                                lbl_exit_frame_done,
+                                lbl_exit_return_no_cleanup,
+                                lbl_exit_frame_done_no_cleanup,
+                            );
+                        }
+                    }
+                }
+                ip += 1;
+            }
+
+            _ => {
+                let expected = if matches!(
+                    op.code,
+                    Opcode::AssignObj | Opcode::AssignObjOp | Opcode::AssignDim
+                ) && ip + 1 < ops.len()
+                {
+                    ip + 2
+                } else {
+                    ip + 1
+                };
+                emit_op_slow(
+                    &mut a,
+                    mode,
+                    ip,
+                    expected,
+                    &op_labels,
+                    lbl_dispatch_ip,
+                    lbl_exit_interp,
+                    lbl_exit_frame_done,
+                    lbl_exit_return_no_cleanup,
+                    lbl_exit_frame_done_no_cleanup,
+                );
+                ip += 1;
+            }
+        }
+    }
+
+    // Fallthrough past end of ops
+    if mode.is_frameless() {
+        load_out_ret(&mut a, MJ_SCR3);
+        a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
+        a.mov_imm64(MJ_SCR1, abi.raw_null[1]);
+        a.str(MJ_SCR0, MJ_SCR3, 0);
+        a.str(MJ_SCR1, MJ_SCR3, 8);
+        a.b(lbl_exit_return);
+    } else {
+        a.mov_imm64(RET0, ops.len() as u64);
+        a.b(lbl_exit_interp);
+    }
+
+    // ---- Out-of-line Slow-Path Stubs ---------------------------------------
+    for site in &slow_sites {
+        a.bind(site.label);
+        if site.exit_only && !mode.is_frameless() {
+            a.mov_imm64(RET0, site.ip as u64);
+            a.b(lbl_exit_interp);
+        } else {
+            emit_op_slow(
+                &mut a,
+                mode,
+                site.ip,
+                site.expected_next,
+                &op_labels,
+                lbl_dispatch_ip,
+                lbl_exit_interp,
+                lbl_exit_frame_done,
+                lbl_exit_return_no_cleanup,
+                lbl_exit_frame_done_no_cleanup,
+            );
+        }
+    }
+
+    // ---- O(1) Native IP Dispatch Table Jump (Framed mode) ------------------
+    a.bind(lbl_dispatch_ip);
+    if !mode.is_frameless() {
+        a.mov_imm64(MJ_SCR3, framed_meta_ptr as u64);
+        a.ldr(MJ_SCR1, MJ_SCR3, 16);
+        a.cmp(RET0, MJ_SCR1);
+        a.b_cond(Cond::Hs, lbl_exit_interp);
+        a.ldr(MJ_SCR4, MJ_SCR3, 8);
+        a.ldr_w_indexed(MJ_SCR4, MJ_SCR4, RET0);
+        a.ldr(MJ_SCR1, MJ_SCR3, 0);
+        a.add(MJ_SCR1, MJ_SCR1, MJ_SCR4);
+        a.br(MJ_SCR1);
+    }
+
+    // ---- Shared Inline Refcount Helpers ------------------------------------
+    a.bind(lbl_stub_clone);
+    {
+        let lbl_inc_rc = a.label();
+        let lbl_c_clone = a.label();
+        let lbl_ret = a.label();
+        a.mov_imm64(MJ_SCR3, 0xFF);
+        a.and(MJ_SCR3, RET0, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+        let lbl_not_str = a.label();
+        a.b_cond(Cond::Hs, lbl_not_str);
+        a.mov_imm64(MJ_SCR4, 4);
+        a.tst_w(MJ_SCR3, MJ_SCR4);
+        a.b_cond(Cond::Ne, lbl_ret);
+        a.b(lbl_inc_rc);
+        a.bind(lbl_not_str);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_arr as u16);
+        a.b_cond(Cond::Eq, lbl_inc_rc);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, lbl_c_clone);
+        a.bind(lbl_inc_rc);
+        a.ldr(MJ_SCR4, RET1, 0);
+        a.add_imm(MJ_SCR4, MJ_SCR4, 1);
+        a.str(MJ_SCR4, RET1, 0);
+        a.bind(lbl_ret);
+        a.ret();
+        a.bind(lbl_c_clone);
+        emit_stub_call_c_two_ret(&mut a, jit_zval_clone_raw as *const () as usize);
+        a.ret();
+    }
+
+    a.bind(lbl_stub_drop);
+    {
+        let lbl_dec_rc = a.label();
+        let lbl_c_drop = a.label();
+        let lbl_ret = a.label();
+        a.mov_imm64(MJ_SCR0, 0xFF);
+        a.and(MJ_SCR0, ARG0, MJ_SCR0);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        let lbl_not_str = a.label();
+        a.b_cond(Cond::Hs, lbl_not_str);
+        a.mov_imm64(MJ_SCR1, 4);
+        a.tst_w(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, lbl_ret);
+        a.b(lbl_dec_rc);
+        a.bind(lbl_not_str);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+        a.b_cond(Cond::Eq, lbl_dec_rc);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, lbl_c_drop);
+        a.ldr_w(MJ_SCR1, ARG1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+        a.cbz_w(MJ_SCR1, lbl_c_drop);
+        a.bind(lbl_dec_rc);
+        a.ldr(MJ_SCR1, ARG1, 0);
+        a.cmp_imm(MJ_SCR1, 1);
+        a.b_cond(Cond::Eq, lbl_c_drop);
+        a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
+        a.str(MJ_SCR1, ARG1, 0);
+        a.bind(lbl_ret);
+        a.mov_imm64(RET0, 0);
+        a.ret();
+        a.bind(lbl_c_drop);
+        a.mov(ARG2, MJ_VM);
+        let drop_fn = if mode.is_frameless() {
+            jit_zval_drop_raw_frameless as *const () as usize
+        } else {
+            jit_zval_drop_raw_framed as *const () as usize
+        };
+        emit_stub_call_c_void(&mut a, drop_fn);
+        a.ret();
+    }
+
+    // ---- Exit Epilogues ----------------------------------------------------
+    a.bind(lbl_exit_return);
+    if let EmitMode::Frameless {
+        meta_ptr,
+        num_slots,
+        num_fe_iters,
+    } = mode
+    {
+        for k in 0..num_fe_iters {
+            let fe_off = OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE;
+            let lbl_fe_skip = a.label();
+            a.ldr(MJ_SCR0, SP, fe_off);
+            a.cbz(MJ_SCR0, lbl_fe_skip);
+            a.add_imm(ARG0, SP, fe_off as u16);
+            a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
+            a.bind(lbl_fe_skip);
+        }
+        // Inline ultra-fast slot reset loop (skips Undef, resets scalars, inline-drops Str;
+        // falls back to `jit_reset_frameless_slots` ONLY if an Obj/Arr/Ref remains!).
+        emit_frameless_slot_cleanup(
+            &mut a,
+            abi,
+            num_slots,
+            lbl_stub_drop,
+            lbl_exit_frame_done_no_cleanup,
+        );
+        // Only returns that stayed native reset the side-exit streak.
+        let offset = std::mem::offset_of!(FramelessMeta, consecutive_exits) as u32;
+        a.mov_imm64(MJ_SCR3, meta_ptr as u64);
+        a.mov_imm64(MJ_SCR0, 0);
+        a.str_w(MJ_SCR0, MJ_SCR3, offset);
+    }
+    a.bind(lbl_exit_return_no_cleanup);
+    a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
+    a.mov(RET1, MJ_TIMEOUT);
+    a.emit_func_epilogue(frame_size);
+
+    a.bind(lbl_exit_frame_done);
+    if let EmitMode::Frameless {
+        num_slots,
+        num_fe_iters,
+        ..
+    } = mode
+    {
+        for k in 0..num_fe_iters {
+            let fe_off = OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE;
+            let lbl_fe_skip = a.label();
+            a.ldr(MJ_SCR0, SP, fe_off);
+            a.cbz(MJ_SCR0, lbl_fe_skip);
+            a.add_imm(ARG0, SP, fe_off as u16);
+            a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
+            a.bind(lbl_fe_skip);
+        }
+        a.mov(ARG0, MJ_VM);
+        a.mov(ARG1, MJ_SLOTS);
+        a.mov_imm64(ARG2, num_slots as u64);
+        a.call_abs(CALL_TMP, jit_reset_frameless_slots as *const () as usize);
+    }
+    a.bind(lbl_exit_frame_done_no_cleanup);
+    a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
+    a.mov(RET1, MJ_TIMEOUT);
+    a.emit_func_epilogue(frame_size);
+
+    a.bind(lbl_exit_interp);
+    a.mov(RET1, MJ_TIMEOUT);
+    a.emit_func_epilogue(frame_size);
+
+    let (code, offsets) = a.finish_with_labels(&op_labels)?;
+    Some((
+        code,
+        offsets,
+        pinned_consts,
+        pinned_masks,
+        pinned_names,
+        has_cold_sites,
+    ))
+}
+
+/// Emit tight inline cleanup loop resetting `MJ_SLOTS[0..num_slots]` to `Zval::Undef`
+/// on frameless return. Handles `Undef`, scalars, `Str`, `Arr (rc > 1)`, and
+/// `Obj (rc > 1 && gc_idx != 0)` completely inline without calling C!
+/// Falls back to `jit_reset_frameless_slots` ONLY when an `rc == 1` Arr/Obj or Ref remains.
+fn emit_frameless_slot_cleanup(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    num_slots: u32,
+    lbl_stub_drop: Label,
+    lbl_dtor_exc: Label,
+) {
+    if num_slots == 0 {
+        return;
+    }
+    a.mov(MJ_THIS, MJ_SLOTS);
+    a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
+    let lbl_loop = a.label();
+    let lbl_next = a.label();
+    let lbl_write_undef = a.label();
+    let lbl_done = a.label();
+    let lbl_c_cleanup = a.label();
+
+    a.bind(lbl_loop);
+    a.cbz(MJ_THIS_PROPS, lbl_done);
+    a.ldrb(MJ_SCR0, MJ_THIS, 0);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, lbl_next);
+    // Scalar (`Null | Bool | Long | Double`): overwrite with Undef directly!
+    let lbl_not_scalar = a.label();
+    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+    a.test_bit_zero(MJ_SCR1, MJ_SCR0, lbl_not_scalar);
+    a.b(lbl_write_undef);
+
+    a.bind(lbl_not_scalar);
+    // Str (`tag < 16`): drop via `lbl_stub_drop` (NEVER runs PHP destructors!)
+    let lbl_check_arr = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, lbl_check_arr);
+    a.ldr(ARG0, MJ_THIS, 0);
+    a.ldr(ARG1, MJ_THIS, 8);
+    a.bl(lbl_stub_drop);
+    a.b(lbl_write_undef);
+
+    a.bind(lbl_check_arr);
+    // Arr (`tag == tag_arr`) with `rc > 1`: inline decrement, ZERO C call!
+    let lbl_check_obj = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+    a.b_cond(Cond::Ne, lbl_check_obj);
+    a.ldr(MJ_SCR1, MJ_THIS, 8);
+    a.ldr(MJ_SCR2, MJ_SCR1, 0);
+    a.cmp_imm(MJ_SCR2, 1);
+    a.b_cond(Cond::Eq, lbl_c_cleanup);
+    a.sub_imm(MJ_SCR2, MJ_SCR2, 1);
+    a.str(MJ_SCR2, MJ_SCR1, 0);
+    a.b(lbl_write_undef);
+
+    a.bind(lbl_check_obj);
+    // Obj (`tag == tag_obj`) with `rc > 1 && gc_idx != 0`: inline decrement, ZERO C call!
+    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+    a.b_cond(Cond::Ne, lbl_c_cleanup);
+    a.ldr(MJ_SCR1, MJ_THIS, 8);
+    a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+    a.cbz_w(MJ_SCR2, lbl_c_cleanup);
+    a.ldr(MJ_SCR2, MJ_SCR1, 0);
+    a.cmp_imm(MJ_SCR2, 1);
+    a.b_cond(Cond::Eq, lbl_c_cleanup);
+    a.sub_imm(MJ_SCR2, MJ_SCR2, 1);
+    a.str(MJ_SCR2, MJ_SCR1, 0);
+
+    a.bind(lbl_write_undef);
+    a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
+    a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
+    a.str(MJ_SCR3, MJ_THIS, 0);
+    a.str(MJ_SCR4, MJ_THIS, 8);
+
+    a.bind(lbl_next);
+    a.add_imm(MJ_THIS, MJ_THIS, 16);
+    a.sub_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, 1);
+    a.b(lbl_loop);
+
+    // Remaining `rc == 1` Obj/Arr or `Ref` slots: hand off to `jit_reset_frameless_slots`
+    // which drops them cleanly and drains `safepoint::DTORS`!
+    a.bind(lbl_c_cleanup);
+    a.mov(ARG0, MJ_VM);
+    a.mov(ARG1, MJ_THIS);
+    a.mov(ARG2, MJ_THIS_PROPS);
+    a.call_abs(CALL_TMP, jit_reset_frameless_slots as *const () as usize);
+    a.cbnz(RET0, lbl_dtor_exc);
+
+    a.bind(lbl_done);
+}
+
+// ============================================================================
+// Jump Target & Virtualized Builtin + User Call Analysis
+// ============================================================================
+
+fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
+    let ops = &oa.ops;
+    let mut jump_targets = vec![false; ops.len()];
+    for op in ops {
+        match op.code {
+            Opcode::Jmp
+            | Opcode::JmpZ
+            | Opcode::JmpNz
+            | Opcode::JmpZEx
+            | Opcode::JmpNzEx
+            | Opcode::FeResetR
+            | Opcode::FeResetRw
+            | Opcode::FeFetchR
+            | Opcode::FeFetchRw
+            | Opcode::New
+            | Opcode::FastCall
+                if (op.jmp as usize) < ops.len() =>
+            {
+                jump_targets[op.jmp as usize] = true;
+            }
+            _ => {}
+        }
+    }
+    for tc in &oa.try_catch {
+        for &t in &[tc.catch_op, tc.finally_op, tc.finally_end] {
+            if (t as usize) < ops.len() {
+                jump_targets[t as usize] = true;
+            }
+        }
+    }
+    jump_targets
+}
+
+fn analyze_virtual_builtin_calls(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
+    has_cold_sites: &mut bool,
+) -> HashMap<usize, VirtualBuiltinCall> {
+    let ops = &oa.ops;
+    let literals = &oa.literals;
+    let jump_targets = collect_jump_targets(oa);
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+
+    while i < ops.len() {
+        let op = &ops[i];
+        if !matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName) {
+            i += 1;
+            continue;
+        }
+        let Some(func) = oa.cached_function(i) else {
+            *has_cold_sites = true;
+            i += 1;
+            continue;
+        };
+        if func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
+            || !vm.bundled_function_semantics(&func)
+        {
+            i += 1;
+            continue;
+        }
+        let Some(builtin) = func.fast_builtin() else {
+            i += 1;
+            continue;
+        };
+
+        let mut sends: Vec<(Opcode, VirtualArg)> = Vec::new();
+        let mut produced_tmps: Vec<u32> = Vec::new();
+        let mut inter_ops: Vec<VirtualInterOp> = Vec::new();
+        let mut do_ip = None;
+        let mut ok = true;
+        let max_end = (i + 24).min(ops.len());
+        let mut p = i + 1;
+
+        while p < max_end {
+            if jump_targets[p] {
+                ok = false;
+                break;
+            }
+            let cur = &ops[p];
+            match cur.code {
+                Opcode::DoFcall => {
+                    do_ip = Some(p);
+                    break;
+                }
+                // Recognize `PathBegin($this) + PathObj("prop", jmp=site) + SendVarEx(Path)`!
+                Opcode::PathBegin
+                    if cur.ext == path_base::THIS
+                        && cur.op1.is_unused()
+                        && p + 2 < max_end
+                        && !jump_targets[p + 1]
+                        && !jump_targets[p + 2]
+                        && ops[p + 1].code == Opcode::PathObj
+                        && ops[p + 1].jmp != 0
+                        && ops[p + 2].code == Opcode::SendVarEx
+                        && ops[p + 2].op1 == Operand::Path
+                        && ops[p + 2].op2.is_unused() =>
+                {
+                    if let Some(prop_slot) = resolve_this_prop_slot(
+                        oa,
+                        scope_id,
+                        expected_this_ce,
+                        ops[p + 1].jmp,
+                        ops[p + 1].op2,
+                        literals,
+                    ) {
+                        sends.push((Opcode::SendVarEx, VirtualArg::ThisProp(prop_slot)));
+                        p += 3;
+                        continue;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                // 1-level monomorphic 0-arg leaf property getter (e.g. `rtrim($compiledRoute->getStaticPrefix(), '/')`)!
+                Opcode::InitMethodCall
+                    if cur.ext != 0
+                        && p + 1 < max_end
+                        && !jump_targets[p + 1]
+                        && ops[p + 1].code == Opcode::DoFcall
+                        && let Operand::Tmp(dst) = ops[p + 1].result
+                        && !produced_tmps.contains(&dst) =>
+                {
+                    let obj_cv = match cur.op1 {
+                        Operand::Unused => Some(None),
+                        Operand::Cv(cv) => Some(Some(cv)),
+                        _ => None,
+                    };
+                    let site = cur.ext & !METHOD_NAME_LOWERCASE;
+                    let entries = oa.method_cache.entries_at(site);
+                    if entries.is_empty() {
+                        *has_cold_sites = true;
+                    }
+                    if let Some(obj_cv) = obj_cv
+                        && entries.len() == 1
+                        && let (ce_id, method_idx) = entries[0]
+                        && let Some((prop_slot, required_tag_mask)) =
+                            crate::class::query_class_by_id(ce_id, |ce| {
+                                let (_, m) = ce.methods.get_index(method_idx)?;
+                                if m.flags & acc::STATIC != 0 {
+                                    return None;
+                                }
+                                let FuncBody::User(callee_oa) = &m.body else {
+                                    return None;
+                                };
+                                match classify_inlined_leaf(ZvalAbi::get(), Some(ce), m, callee_oa)?
+                                {
+                                    InlinedLeafBody::ThisPropRead {
+                                        prop_slot,
+                                        required_tag_mask,
+                                    } => Some((prop_slot, required_tag_mask)),
+                                    _ => None,
+                                }
+                            })
+                            .flatten()
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::InlinedPropGetter {
+                            obj_cv,
+                            ce_id,
+                            prop_slot,
+                            required_tag_mask,
+                            dst_tmp: dst,
+                        });
+                        p += 2;
+                        continue;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                // 1-level nested `FastBuiltin` call (e.g. `str_replace("\0", "\u{FFFD}", substr($this->html, ...))`)!
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+                    if let Some(inner_func) = oa.cached_function(p)
+                        && let Some(inner_builtin) = inner_func.fast_builtin()
+                        && inner_builtin != FastBuiltin::PregMatch
+                        && inner_func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT)
+                            == 0
+                        && vm.bundled_function_semantics(&inner_func)
+                    {
+                        let mut inner_args: Vec<VirtualArg> = Vec::new();
+                        let mut q = p + 1;
+                        let mut inner_do = None;
+                        while q < max_end {
+                            if jump_targets[q] {
+                                break;
+                            }
+                            let ic = &ops[q];
+                            if ic.code == Opcode::DoFcall {
+                                inner_do = Some(q);
+                                break;
+                            } else if ic.code == Opcode::PathBegin
+                                && ic.ext == path_base::THIS
+                                && ic.op1.is_unused()
+                                && q + 2 < max_end
+                                && !jump_targets[q + 1]
+                                && !jump_targets[q + 2]
+                                && ops[q + 1].code == Opcode::PathObj
+                                && ops[q + 1].jmp != 0
+                                && ops[q + 2].code == Opcode::SendVarEx
+                                && ops[q + 2].op1 == Operand::Path
+                                && ops[q + 2].op2.is_unused()
+                                && let Some(prop_slot) = resolve_this_prop_slot(
+                                    oa,
+                                    scope_id,
+                                    expected_this_ce,
+                                    ops[q + 1].jmp,
+                                    ops[q + 1].op2,
+                                    literals,
+                                )
+                            {
+                                inner_args.push(VirtualArg::ThisProp(prop_slot));
+                                q += 3;
+                                continue;
+                            } else if matches!(
+                                ic.code,
+                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                            ) && ic.op2.is_unused()
+                                && is_readable_op(ic.op1)
+                                && !matches!(ic.op1, Operand::Tmp(_))
+                            {
+                                inner_args.push(VirtualArg::Op(ic.op1));
+                                q += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(id_ip) = inner_do
+                            && (1..=5).contains(&inner_args.len())
+                            && inner_func.accepts_positional_values(inner_args.len())
+                            && let Operand::Tmp(dst) = ops[id_ip].result
+                            && !produced_tmps.contains(&dst)
+                        {
+                            produced_tmps.push(dst);
+                            inter_ops.push(VirtualInterOp::NestedBuiltin {
+                                builtin: inner_builtin,
+                                args: inner_args,
+                                dst_tmp: dst,
+                            });
+                            p = id_ip + 1;
+                            continue;
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
+                    if !cur.op2.is_unused() || !is_readable_op(cur.op1) {
+                        ok = false;
+                        break;
+                    }
+                    sends.push((cur.code, VirtualArg::Op(cur.op1)));
+                }
+                Opcode::FetchObjR if cur.ext != 0 && cur.op1.is_unused() => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(prop_slot) = resolve_this_prop_slot(
+                            oa,
+                            scope_id,
+                            expected_this_ce,
+                            cur.ext,
+                            cur.op2,
+                            literals,
+                        )
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FetchThisProp {
+                            dst_tmp: dst,
+                            prop_slot,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::FetchClassConstant
+                    if cur.jmp != 0 || (cur.ext & 0xff) == fetch_class::SELF =>
+                {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(val) = resolve_folded_class_const(oa, scope_id, cur)
+                        && is_inline_literal_copyable(&val)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst { dst_tmp: dst, val });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Concat => {
+                    // Fold constant string concatenations (e.g. `'/^' . self::FIELD_VALUE_PATTERN . '$/D'`).
+                    let resolve_const_str =
+                        |op: Operand, inter_ops: &[VirtualInterOp]| -> Option<Vec<u8>> {
+                            match op {
+                                Operand::Const(ci) => match literals.get(ci as usize)? {
+                                    Zval::Str(s) => Some(s.as_bytes().to_vec()),
+                                    _ => None,
+                                },
+                                Operand::Tmp(t) => inter_ops.iter().rev().find_map(|io| match io {
+                                    VirtualInterOp::FoldedConst {
+                                        dst_tmp,
+                                        val: Zval::Str(s),
+                                    } if *dst_tmp == t => Some(s.as_bytes().to_vec()),
+                                    _ => None,
+                                }),
+                                _ => None,
+                            }
+                        };
+                    if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && let Some(mut left) = resolve_const_str(cur.op1, &inter_ops)
+                        && let Some(right) = resolve_const_str(cur.op2, &inter_ops)
+                    {
+                        left.extend_from_slice(&right);
+                        let folded = Zval::Str(crate::zval::ZStr::new(left));
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst {
+                            dst_tmp: dst,
+                            val: folded,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Add | Opcode::Sub => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && is_readable_op(cur.op1)
+                        && is_readable_op(cur.op2)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::IntBinOp {
+                            code: cur.code,
+                            op1: cur.op1,
+                            op2: cur.op2,
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            p += 1;
+        }
+        let Some(end) = do_ip else {
+            i += 1;
+            continue;
+        };
+        if !ok || sends.is_empty() || sends.len() > 5 {
+            i += 1;
+            continue;
+        }
+        // Reject duplicate Tmp arguments
+        let mut valid_order = true;
+        for (idx, &(_, arg)) in sends.iter().enumerate() {
+            if let VirtualArg::Op(Operand::Tmp(_)) = arg
+                && sends[idx + 1..].iter().any(|&(_, other)| other == arg)
+            {
+                valid_order = false;
+                break;
+            }
+        }
+        if !valid_order {
+            i += 1;
+            continue;
+        }
+
+        let preg_matches_cv = if builtin == FastBuiltin::PregMatch
+            && (3..=5).contains(&sends.len())
+            && sends[2].0 == Opcode::SendVarEx
+            && let VirtualArg::Op(Operand::Cv(mcv)) = sends[2].1
+        {
+            Some(mcv)
+        } else {
+            None
+        };
+
+        if preg_matches_cv.is_none() && !func.accepts_positional_values(sends.len()) {
+            i += 1;
+            continue;
+        }
+        if !matches!(ops[end].result, Operand::Tmp(_) | Operand::Unused) {
+            i += 1;
+            continue;
+        }
+
+        let args = sends.into_iter().map(|(_, a)| a).collect();
+        out.insert(
+            i,
+            VirtualBuiltinCall {
+                init_ip: i,
+                do_ip: end,
+                builtin,
+                args,
+                preg_matches_cv,
+                produced_tmps,
+                inter_ops,
+            },
+        );
+        i = end + 1;
+    }
+    out
+}
+
+/// Pre-analyze direct frameless JIT-to-JIT user calls (`InitMethodCall`,
+/// `InitStaticMethodCall`, `Init[Ns]FcallByName`, `InitDynamicCall` -> `0..=4` positional args -> `DoFcall`).
+type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
+
+/// Classify a 0-arg user method/function into an inlineable pure leaf body.
+fn classify_inlined_leaf(
+    abi: &ZvalAbi,
+    ce: Option<&crate::class::ClassEntry>,
+    func: &FuncRef,
+    oa: &OpArray,
+) -> Option<InlinedLeafBody> {
+    if oa.is_generator
+        || !oa.auto_globals.is_empty()
+        || !oa.try_catch.is_empty()
+        || func.hook.is_some()
+        || func.num_params() != 0
+        || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::RETURN_REFERENCE)
+            != 0
+    {
+        return None;
+    }
+    // Pattern 1: pure constant return (`Return(Const)` or `Return(Unused)`).
+    if let [op0] = &*oa.ops
+        && op0.code == Opcode::Return
+        && func.ret_type.is_none()
+    {
+        let val = match op0.op1 {
+            Operand::Unused => Zval::Null,
+            Operand::Const(ci) => oa.literals.get(ci as usize)?.clone(),
+            _ => return None,
+        };
+        if is_inline_literal_copyable(&val) {
+            return Some(InlinedLeafBody::ConstReturn(val));
+        }
+        return None;
+    }
+    // Pattern 2: `return $this->prop;` with optional `VerifyReturnType`.
+    let ce = ce?;
+    let (fetch_op, has_verify) = match &*oa.ops {
+        [f, r] if f.code == Opcode::FetchObjR && r.code == Opcode::Return && f.result == r.op1 => {
+            (f, false)
+        }
+        [f, v, r]
+            if f.code == Opcode::FetchObjR
+                && v.code == Opcode::VerifyReturnType
+                && r.code == Opcode::Return
+                && f.result == v.op1
+                && f.result == r.op1 =>
+        {
+            (f, true)
+        }
+        _ => return None,
+    };
+    if !fetch_op.op1.is_unused() {
+        return None;
+    }
+    let Operand::Const(ci) = fetch_op.op2 else {
+        return None;
+    };
+    let Some(Zval::Str(prop_name)) = oa.literals.get(ci as usize) else {
+        return None;
+    };
+    let info = ce.props.get(prop_name)?;
+    if info.is_static() || info.hooks[0].is_some() || info.is_virtual() {
+        return None;
+    }
+    // Respect private property visibility when inherited by a subclass.
+    if info.flags & acc::PRIVATE != 0 && func.scope != Some(info.ce) {
+        return None;
+    }
+    let required_tag_mask = if !has_verify {
+        None
+    } else if let Some(rt) = &func.ret_type {
+        if rt.mask & mask::MIXED != 0 {
+            None
+        } else if rt.mask & mask::STATIC == 0
+            && info.ty.as_ref() == Some(rt)
+            && func.scope == Some(info.ce)
+        {
+            // Typed property enforces the exact same declared type on every write.
+            None
+        } else if rt.classes.is_empty() {
+            let m = type_decl_fast_tag_mask(abi, rt);
+            if m == 0 {
+                return None;
+            }
+            Some(m)
+        } else {
+            return None;
+        }
+    } else {
+        None
+    };
+    Some(InlinedLeafBody::ThisPropRead {
+        prop_slot: info.slot as usize,
+        required_tag_mask,
+    })
+}
+
+/// Pre-analyze 0-arg pure leaf calls (`InitMethodCall` / `InitStaticMethodCall` / `Init[Ns]FcallByName` + `DoFcall`)
+/// that can be inlined directly into BOTH Framed and Frameless JIT callers.
+fn analyze_inlined_leaf_calls(
+    abi: &ZvalAbi,
+    oa: &OpArray,
+    mode: EmitMode,
+    virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
+    has_cold_sites: &mut bool,
+) -> HashMap<usize, InlinedLeafCall> {
+    let ops = &oa.ops;
+    let jump_targets = collect_jump_targets(oa);
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+    while i + 1 < ops.len() {
+        if let Some(vb) = virtual_builtins.get(&i) {
+            i = vb.do_ip + 1;
+            continue;
+        }
+        if ops[i + 1].code != Opcode::DoFcall || jump_targets[i + 1] {
+            i += 1;
+            continue;
+        }
+        let do_op = &ops[i + 1];
+        if !matches!(do_op.result, Operand::Tmp(_) | Operand::Unused) {
+            i += 1;
+            continue;
+        }
+        let op = &ops[i];
+        let (receiver, arms): (UserCallReceiver, Vec<InlinedLeafArm>) = match op.code {
+            Opcode::InitMethodCall if op.ext != 0 => {
+                let site = op.ext & !METHOD_NAME_LOWERCASE;
+                let recv = match op.op1 {
+                    Operand::Unused => UserCallReceiver::This,
+                    Operand::Cv(cv) => UserCallReceiver::Cv(cv),
+                    Operand::Tmp(t) if !mode.is_frameless() => UserCallReceiver::Tmp(t),
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                let entries = oa.method_cache.entries_at(site);
+                if entries.is_empty() {
+                    *has_cold_sites = true;
+                    i += 1;
+                    continue;
+                }
+                let mut resolved = Vec::new();
+                for (ce_id, method_idx) in &entries {
+                    let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
+                        let (_, m) = ce.methods.get_index(*method_idx)?;
+                        if m.flags & acc::STATIC != 0 {
+                            return None;
+                        }
+                        if let FuncBody::User(callee_oa) = &m.body {
+                            let body = classify_inlined_leaf(abi, Some(ce), m, callee_oa)?;
+                            Some(InlinedLeafArm {
+                                ce_id: Some(*ce_id),
+                                body,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                    if let Some(arm) = maybe {
+                        resolved.push(arm);
+                    }
+                }
+                if resolved.is_empty() || resolved.len() != entries.len() {
+                    // Only inline when every observed class at this site is a pure leaf;
+                    // otherwise leave mixed/polymorphic sites to `virtual_user_calls`.
+                    i += 1;
+                    continue;
+                }
+                (recv, resolved)
+            }
+            Opcode::InitStaticMethodCall if op.jmp != 0 => {
+                let entries = oa.static_method_cache.entries_at(op.jmp);
+                if entries.is_empty() {
+                    *has_cold_sites = true;
+                    i += 1;
+                    continue;
+                }
+                if entries.len() != 1 {
+                    i += 1;
+                    continue;
+                }
+                let (ce_id, method_idx) = entries[0];
+                let Some(arm) = crate::class::query_class_by_id(ce_id, |ce| {
+                    let (_, m) = ce.methods.get_index(method_idx)?;
+                    if m.flags & acc::STATIC != 0
+                        && m.scope == Some(ce.id)
+                        && let FuncBody::User(callee_oa) = &m.body
+                        && let Some(body @ InlinedLeafBody::ConstReturn(_)) =
+                            classify_inlined_leaf(abi, None, m, callee_oa)
+                    {
+                        Some(InlinedLeafArm { ce_id: None, body })
+                    } else {
+                        None
+                    }
+                })
+                .flatten() else {
+                    i += 1;
+                    continue;
+                };
+                (UserCallReceiver::None, vec![arm])
+            }
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+                let Some(func) = oa.cached_function(i) else {
+                    *has_cold_sites = true;
+                    i += 1;
+                    continue;
+                };
+                let FuncBody::User(callee_oa) = &func.body else {
+                    i += 1;
+                    continue;
+                };
+                let Some(body @ InlinedLeafBody::ConstReturn(_)) =
+                    classify_inlined_leaf(abi, None, &func, callee_oa)
+                else {
+                    i += 1;
+                    continue;
+                };
+                (
+                    UserCallReceiver::None,
+                    vec![InlinedLeafArm { ce_id: None, body }],
+                )
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.insert(
+            i,
+            InlinedLeafCall {
+                init_ip: i,
+                do_ip: i + 1,
+                receiver,
+                arms,
+            },
+        );
+        i += 2;
+    }
+    out
+}
+
+/// Emit an inlined 0-arg pure leaf call directly into the caller (Framed or Frameless).
+#[allow(clippy::too_many_arguments)]
+fn emit_inlined_leaf_call(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    leaf: &InlinedLeafCall,
+    _mode: EmitMode,
+    slow_sites: &mut Vec<SlowSite>,
+    pinned_consts: &mut Vec<Zval>,
+    lbl_stub_clone: Label,
+    lbl_stub_drop: Label,
+) {
+    let slow_init = make_slow(a, slow_sites, leaf.init_ip, leaf.do_ip + 1);
+    let do_op = &ops[leaf.do_ip];
+    let result_unused =
+        do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+
+    if !result_unused
+        && let Operand::Tmp(dst) = do_op.result
+        && leaf.receiver != UserCallReceiver::Tmp(dst)
+    {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
+    }
+
+    // Load receiver pointer into `SP + OFF_CV_OBJ` (if method call).
+    match leaf.receiver {
+        UserCallReceiver::None => {}
+        UserCallReceiver::This => {
+            a.cbz(MJ_THIS, slow_init);
+            a.str(MJ_THIS, SP, OFF_CV_OBJ);
+        }
+        UserCallReceiver::Cv(obj_cv) | UserCallReceiver::Tmp(obj_cv) => {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+            a.b_cond(Cond::Ne, slow_init);
+            a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+            a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+            a.str(MJ_SCR0, SP, OFF_CV_OBJ);
+        }
+        UserCallReceiver::DynamicClosureCv(_)
+        | UserCallReceiver::DynamicClosureTmp(_)
+        | UserCallReceiver::NewObject { .. } => {
+            unreachable!()
+        }
+    }
+
+    let lbl_done = a.label();
+    if leaf.receiver != UserCallReceiver::None {
+        a.ldr(MJ_SCR0, SP, OFF_CV_OBJ);
+        a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
+        a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+    }
+
+    for (idx, arm) in leaf.arms.iter().enumerate() {
+        let lbl_next = if idx + 1 < leaf.arms.len() {
+            a.label()
+        } else {
+            slow_init
+        };
+        if let Some(ce_id) = arm.ce_id {
+            a.mov_imm64(MJ_SCR3, ce_id as u64);
+            a.cmp_w(MJ_SCR0, MJ_SCR3);
+            a.b_cond(Cond::Ne, lbl_next);
+        }
+        match &arm.body {
+            InlinedLeafBody::ConstReturn(val) => {
+                if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                    let raw = raw_zval_words(val);
+                    if !matches!(
+                        val,
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                    ) {
+                        pinned_consts.push(val.clone());
+                    }
+                    a.mov_imm64(RET0, raw[0]);
+                    a.mov_imm64(RET1, raw[1]);
+                    if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
+                        if recv_tmp == dst {
+                            a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                            a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                            emit_drop_slot_already_guarded(
+                                a,
+                                abi,
+                                MJ_SLOTS,
+                                recv_tmp,
+                                lbl_stub_drop,
+                            );
+                            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                            a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                        } else {
+                            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                            emit_drop_slot_already_guarded(
+                                a,
+                                abi,
+                                MJ_SLOTS,
+                                recv_tmp,
+                                lbl_stub_drop,
+                            );
+                            emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+                        }
+                    }
+                    if leaf.receiver == UserCallReceiver::Tmp(dst)
+                        || !matches!(leaf.receiver, UserCallReceiver::Tmp(_))
+                    {
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                } else if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
+                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, recv_tmp, lbl_stub_drop);
+                    emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+                }
+            }
+            InlinedLeafBody::ThisPropRead {
+                prop_slot,
+                required_tag_mask,
+            } => {
+                a.ldr(MJ_SCR1, SP, OFF_CV_OBJ);
+                a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_flags_off);
+                a.mov_imm64(MJ_SCR3, BLOCKED_OBJ_FLAGS as u64);
+                a.tst_w(MJ_SCR2, MJ_SCR3);
+                a.b_cond(Cond::Ne, slow_init);
+                a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_props_borrow_off);
+                a.cbnz(MJ_SCR2, slow_init);
+                a.ldrb(MJ_SCR2, MJ_SCR1, abi.zobj_props_tag_off);
+                let lbl_heap = a.label();
+                let lbl_got_props = a.label();
+                a.cmp_w_imm(MJ_SCR2, 3);
+                a.b_cond(Cond::Eq, lbl_heap);
+                a.cbz_w(MJ_SCR2, slow_init);
+                a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_props_inline_off as u16);
+                a.b(lbl_got_props);
+                a.bind(lbl_heap);
+                a.ldr(MJ_SCR1, MJ_SCR1, abi.zobj_props_ptr_off);
+                a.bind(lbl_got_props);
+                a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
+                // Check defined, non-ref, and optional return type tag mask.
+                a.mov_imm64(MJ_SCR3, 0xFF);
+                a.and(MJ_SCR3, RET0, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+                a.b_cond(Cond::Eq, slow_init);
+                a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
+                a.b_cond(Cond::Eq, slow_init);
+                if let Some(tag_mask) = *required_tag_mask {
+                    a.mov_imm64(MJ_SCR4, tag_mask as u64);
+                    let lbl_type_ok = a.label();
+                    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_type_ok);
+                    a.b(slow_init);
+                    a.bind(lbl_type_ok);
+                }
+                if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                    let lbl_cloned = a.label();
+                    a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
+                    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_cloned);
+                    a.bl(lbl_stub_clone);
+                    a.bind(lbl_cloned);
+                    if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
+                        if recv_tmp == dst {
+                            a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                            a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                            emit_drop_slot_already_guarded(
+                                a,
+                                abi,
+                                MJ_SLOTS,
+                                recv_tmp,
+                                lbl_stub_drop,
+                            );
+                            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                            a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                        } else {
+                            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                            emit_drop_slot_already_guarded(
+                                a,
+                                abi,
+                                MJ_SLOTS,
+                                recv_tmp,
+                                lbl_stub_drop,
+                            );
+                            emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+                        }
+                    } else {
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                } else if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
+                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, recv_tmp, lbl_stub_drop);
+                    emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+                }
+            }
+        }
+        if idx + 1 < leaf.arms.len() {
+            a.b(lbl_done);
+            a.bind(lbl_next);
+        }
+    }
+    a.bind(lbl_done);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_virtual_user_calls(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
+    mode: EmitMode,
+    virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
+    inlined_leaf_calls: &HashMap<usize, InlinedLeafCall>,
+    has_cold_sites: &mut bool,
+) -> HashMap<usize, VirtualUserCall> {
+    let ops = &oa.ops;
+    let literals = &oa.literals;
+    let jump_targets = collect_jump_targets(oa);
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+
+    while i < ops.len() {
+        if let Some(vb) = virtual_builtins.get(&i) {
+            i = vb.do_ip + 1;
+            continue;
+        }
+        if let Some(leaf) = inlined_leaf_calls.get(&i) {
+            i = leaf.do_ip + 1;
+            continue;
+        }
+        let op = &ops[i];
+
+        // Determine receiver + cached callee arms (up to 4 PIC arms + megamorphic fallback for methods).
+        let mut megamorphic_method: Option<(crate::zval::ZStr, usize)> = None;
+        let (receiver, arms): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
+            Opcode::InitMethodCall if op.ext != 0 => {
+                let site = op.ext & !METHOD_NAME_LOWERCASE;
+                let recv = match op.op1 {
+                    Operand::Unused => UserCallReceiver::This,
+                    Operand::Cv(cv) => UserCallReceiver::Cv(cv),
+                    Operand::Tmp(t) if !mode.is_frameless() => UserCallReceiver::Tmp(t),
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
+                };
+                let entries = oa.method_cache.entries_at(site);
+                if entries.is_empty() {
+                    *has_cold_sites = true;
+                    i += 1;
+                    continue;
+                }
+                let mut resolved = Vec::new();
+                for (ce_id, method_idx) in &entries {
+                    let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
+                        let (_, m) = ce.methods.get_index(*method_idx)?;
+                        if let FuncBody::User(callee_oa) = &m.body
+                            && is_frameless_eligible(m, callee_oa)
+                        {
+                            Some((Some(*ce_id), m.clone(), callee_oa.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                    if let Some(item) = maybe {
+                        resolved.push(item);
+                    }
+                }
+                if let Operand::Const(name_ci) = op.op2
+                    && let Some(Zval::Str(mname)) = literals.get(name_ci as usize)
+                    && (entries.len() >= 2 || resolved.is_empty())
+                {
+                    let lc = if op.ext & METHOD_NAME_LOWERCASE != 0 {
+                        mname.clone()
+                    } else {
+                        mname.to_ascii_lowercase()
+                    };
+                    megamorphic_method = Some((lc, scope_id.map_or(0, |id| id as usize + 1)));
+                }
+                if resolved.is_empty() && megamorphic_method.is_none() {
+                    i += 1;
+                    continue;
+                }
+                (recv, resolved)
+            }
+            Opcode::InitStaticMethodCall if op.jmp != 0 => {
+                let entries = oa.static_method_cache.entries_at(op.jmp);
+                if entries.is_empty() {
+                    *has_cold_sites = true;
+                    i += 1;
+                    continue;
+                }
+                if entries.len() != 1 {
+                    i += 1;
+                    continue;
+                }
+                let (ce_id, method_idx) = entries[0];
+                let Some(item) = crate::class::query_class_by_id(ce_id, |ce| {
+                    let (_, m) = ce.methods.get_index(method_idx)?;
+                    if m.flags & acc::STATIC != 0
+                        && m.scope == Some(ce.id)
+                        && let FuncBody::User(callee_oa) = &m.body
+                        && is_frameless_eligible(m, callee_oa)
+                    {
+                        Some((None, m.clone(), callee_oa.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .flatten() else {
+                    i += 1;
+                    continue;
+                };
+                (UserCallReceiver::None, vec![item])
+            }
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+                let Some(func) = oa.cached_function(i) else {
+                    *has_cold_sites = true;
+                    i += 1;
+                    continue;
+                };
+                let FuncBody::User(callee_oa) = &func.body else {
+                    i += 1;
+                    continue;
+                };
+                if !is_frameless_eligible(&func, callee_oa) {
+                    i += 1;
+                    continue;
+                }
+                (
+                    UserCallReceiver::None,
+                    vec![(None, func.clone(), callee_oa.clone())],
+                )
+            }
+            Opcode::InitDynamicCall if matches!(op.op2, Operand::Cv(_)) => {
+                let Operand::Cv(cv) = op.op2 else {
+                    unreachable!()
+                };
+                (UserCallReceiver::DynamicClosureCv(cv), Vec::new())
+            }
+            Opcode::InitDynamicCall
+                if !mode.is_frameless() && matches!(op.op2, Operand::Tmp(_)) =>
+            {
+                let Operand::Tmp(tmp) = op.op2 else {
+                    unreachable!()
+                };
+                (UserCallReceiver::DynamicClosureTmp(tmp), Vec::new())
+            }
+            Opcode::New
+                if !mode.is_frameless()
+                    && let Operand::Tmp(dst_tmp) = op.result
+                    && let Some(ce) = oa.cached_class(i)
+                    && ce.plain_instantiation
+                    && ce.defaults_ready.get()
+                    && let Some(ctor) = &ce.magic.ctor
+                    && (ctor.flags & acc::PUBLIC != 0 || ctor.scope == scope_id)
+                    && let FuncBody::User(ctor_oa) = &ctor.body
+                    && is_frameless_eligible(ctor, ctor_oa) =>
+            {
+                (
+                    UserCallReceiver::NewObject {
+                        ce_ptr: Rc::as_ptr(&ce) as usize,
+                        dst_tmp,
+                    },
+                    vec![(Some(ce.id), ctor.clone(), ctor_oa.clone())],
+                )
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+
+        // Scan forward to matching DoFcall (0..=8 positional args, pure intermediate ops allowed).
+        let mut args: Vec<Operand> = Vec::new();
+        let mut produced_tmps: Vec<u32> = Vec::new();
+        let mut inter_ops: Vec<VirtualInterOp> = Vec::new();
+        let mut do_ip = None;
+        let mut ok = true;
+        let max_end = (i + 24).min(ops.len());
+        let mut p = i + 1;
+
+        while p < max_end {
+            // Recognize simple ternary inside arg list (e.g., `$preserveKeys ? $key : null` in Laravel `groupBy`!):
+            // `p: JmpZ(cond, p+3), p+1: QmAssign(t, a), p+2: Jmp(p+4), p+3: QmAssign(t, b)` (jumps only to p+3 and p+4).
+            if !jump_targets[p]
+                && p + 4 < max_end
+                && ops[p].code == Opcode::JmpZ
+                && ops[p].jmp as usize == p + 3
+                && is_readable_op(ops[p].op1)
+                && !matches!(ops[p].op1, Operand::Tmp(_))
+                && !jump_targets[p + 1]
+                && ops[p + 1].code == Opcode::QmAssign
+                && let Operand::Tmp(dst) = ops[p + 1].result
+                && is_readable_op(ops[p + 1].op1)
+                && !matches!(ops[p + 1].op1, Operand::Tmp(_))
+                && !jump_targets[p + 2]
+                && ops[p + 2].code == Opcode::Jmp
+                && ops[p + 2].jmp as usize == p + 4
+                && ops[p + 3].code == Opcode::QmAssign
+                && ops[p + 3].result == Operand::Tmp(dst)
+                && is_readable_op(ops[p + 3].op1)
+                && !matches!(ops[p + 3].op1, Operand::Tmp(_))
+                && !produced_tmps.contains(&dst)
+            {
+                produced_tmps.push(dst);
+                inter_ops.push(VirtualInterOp::TernarySelect {
+                    cond: ops[p].op1,
+                    true_val: ops[p + 1].op1,
+                    false_val: ops[p + 3].op1,
+                    dst_tmp: dst,
+                });
+                p += 4;
+                // Note: `p` (old `p+4`) is the merge target of `ops[p+2]` (`Jmp(p+4)`), so skip its `jump_targets[p]` check once!
+                if p < max_end {
+                    let cur = &ops[p];
+                    if matches!(
+                        cur.code,
+                        Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                    ) && cur.op2.is_unused()
+                        && is_readable_op(cur.op1)
+                    {
+                        args.push(cur.op1);
+                        p += 1;
+                        continue;
+                    }
+                }
+                ok = false;
+                break;
+            }
+            if jump_targets[p] {
+                ok = false;
+                break;
+            }
+            let cur = &ops[p];
+            match cur.code {
+                Opcode::DoFcall => {
+                    do_ip = Some(p);
+                    break;
+                }
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
+                    if !cur.op2.is_unused() || !is_readable_op(cur.op1) {
+                        ok = false;
+                        break;
+                    }
+                    args.push(cur.op1);
+                }
+                Opcode::FetchThis => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FetchThis { dst_tmp: dst });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::FetchObjR if cur.ext != 0 && cur.op1.is_unused() => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(prop_slot) = resolve_this_prop_slot(
+                            oa,
+                            scope_id,
+                            expected_this_ce,
+                            cur.ext,
+                            cur.op2,
+                            literals,
+                        )
+                    {
+                        // Recognize `FetchObjR($this, prop) -> t1; Clone(t1) -> t2` (e.g., `clone $this->cursor`!)
+                        if p + 1 < max_end
+                            && !jump_targets[p + 1]
+                            && ops[p + 1].code == Opcode::Clone
+                            && ops[p + 1].op1 == Operand::Tmp(dst)
+                            && let Operand::Tmp(clone_dst) = ops[p + 1].result
+                            && !produced_tmps.contains(&clone_dst)
+                        {
+                            produced_tmps.push(clone_dst);
+                            inter_ops.push(VirtualInterOp::CloneThisProp {
+                                prop_slot,
+                                dst_tmp: clone_dst,
+                            });
+                            p += 2;
+                            continue;
+                        }
+                        if !produced_tmps.contains(&dst) {
+                            produced_tmps.push(dst);
+                            inter_ops.push(VirtualInterOp::FetchThisProp {
+                                dst_tmp: dst,
+                                prop_slot,
+                            });
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::FetchClassConstant
+                    if cur.jmp != 0 || (cur.ext & 0xff) == fetch_class::SELF =>
+                {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(val) = resolve_folded_class_const(oa, scope_id, cur)
+                        && is_inline_literal_copyable(&val)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst { dst_tmp: dst, val });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Concat => {
+                    // Fold constant string concatenations (e.g. `'/^' . self::FIELD_VALUE_PATTERN . '$/D'`).
+                    let resolve_const_str =
+                        |op: Operand, inter_ops: &[VirtualInterOp]| -> Option<Vec<u8>> {
+                            match op {
+                                Operand::Const(ci) => match literals.get(ci as usize)? {
+                                    Zval::Str(s) => Some(s.as_bytes().to_vec()),
+                                    _ => None,
+                                },
+                                Operand::Tmp(t) => inter_ops.iter().rev().find_map(|io| match io {
+                                    VirtualInterOp::FoldedConst {
+                                        dst_tmp,
+                                        val: Zval::Str(s),
+                                    } if *dst_tmp == t => Some(s.as_bytes().to_vec()),
+                                    _ => None,
+                                }),
+                                _ => None,
+                            }
+                        };
+                    if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && let Some(mut left) = resolve_const_str(cur.op1, &inter_ops)
+                        && let Some(right) = resolve_const_str(cur.op2, &inter_ops)
+                    {
+                        left.extend_from_slice(&right);
+                        let folded = Zval::Str(crate::zval::ZStr::new(left));
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst {
+                            dst_tmp: dst,
+                            val: folded,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Add | Opcode::Sub => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && is_readable_op(cur.op1)
+                        && is_readable_op(cur.op2)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::IntBinOp {
+                            code: cur.code,
+                            op1: cur.op1,
+                            op2: cur.op2,
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::BoolNot => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && is_readable_op(cur.op1)
+                        && !matches!(cur.op1, Operand::Tmp(_))
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::BoolNot {
+                            op1: cur.op1,
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            p += 1;
+        }
+        let Some(end) = do_ip else {
+            i += 1;
+            continue;
+        };
+        if !ok || args.len() > 8 || !matches!(ops[end].result, Operand::Tmp(_) | Operand::Unused) {
+            i += 1;
+            continue;
+        }
+        if let UserCallReceiver::Tmp(rt) = receiver
+            && (args.contains(&Operand::Tmp(rt)) || produced_tmps.contains(&rt))
+        {
+            i += 1;
+            continue;
+        }
+        // Reject duplicate Tmp args
+        let mut dup_tmp = false;
+        for (idx, &a) in args.iter().enumerate() {
+            if matches!(a, Operand::Tmp(_)) && args[idx + 1..].contains(&a) {
+                dup_tmp = true;
+                break;
+            }
+        }
+        if dup_tmp {
+            i += 1;
+            continue;
+        }
+        if let UserCallReceiver::DynamicClosureTmp(t) = receiver
+            && (args.contains(&Operand::Tmp(t)) || produced_tmps.contains(&t))
+        {
+            i += 1;
+            continue;
+        }
+        let is_dynamic_closure = matches!(
+            receiver,
+            UserCallReceiver::DynamicClosureCv(_) | UserCallReceiver::DynamicClosureTmp(_)
+        );
+        let mut final_arms = Vec::new();
+        for (ce_id, callee_func, callee_oa) in arms {
+            let num_params = callee_func.num_params();
+            if num_params <= callee_oa.num_slots as usize
+                && callee_func.accepts_positional_values(args.len().min(num_params))
+            {
+                // Eagerly compile 1-hop frameless callees so leaf-intercepted helpers
+                // (like `Arr::accessible`, `Arr::exists`, `class_name_updates_to_attributes_updates`)
+                // immediately publish `frameless_entry` instead of forcing callers to materialize!
+                let callee_scope = callee_func.scope.map(crate::class::class_by_id);
+                callee_oa.jit().compile_frameless_now(
+                    vm,
+                    &callee_func,
+                    &callee_oa,
+                    callee_scope,
+                    None,
+                );
+                final_arms.push(UserCallArm {
+                    ce_id,
+                    entry_slot_ptr: callee_oa.jit().frameless_entry_ptr() as usize,
+                    callee_num_slots: callee_oa.num_slots,
+                    callee_num_params: num_params as u32,
+                });
+            }
+        }
+        if !is_dynamic_closure && final_arms.is_empty() && megamorphic_method.is_none() {
+            i += 1;
+            continue;
+        }
+        out.insert(
+            i,
+            VirtualUserCall {
+                init_ip: i,
+                do_ip: end,
+                receiver,
+                arms: final_arms,
+                megamorphic_method,
+                args,
+                produced_tmps,
+                inter_ops,
+            },
+        );
+        i = end + 1;
+    }
+    out
+}
+
+// ============================================================================
+// Virtualized Builtin & Direct Frameless User Call Emitters
+// ============================================================================
+
+fn emit_fetch_this_to_slot(a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
+    a.mov_imm64(RET0, abi.tag_obj as u64);
+    a.sub_imm(RET1, MJ_THIS, abi.zobj_rc_delta as u16);
+    a.ldr(MJ_SCR3, RET1, 0);
+    a.add_imm(MJ_SCR3, MJ_SCR3, 1);
+    a.str(MJ_SCR3, RET1, 0);
+    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR4);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_virtual_inter_ops(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    inter_ops: &[VirtualInterOp],
+    lbl_abort: Label,
+    pinned_consts: &mut Vec<Zval>,
+    lbl_stub_clone: Label,
+) {
+    for inter in inter_ops {
+        match inter {
+            VirtualInterOp::InlinedPropGetter {
+                obj_cv,
+                ce_id,
+                prop_slot,
+                required_tag_mask,
+                dst_tmp,
+            } => {
+                if let Some(cv) = *obj_cv {
+                    emit_resolve_cv_obj_props(a, abi, cv, *ce_id, lbl_abort);
+                    a.ldr(MJ_SCR1, SP, OFF_CV_PROPS);
+                } else {
+                    a.cbz(MJ_THIS_PROPS, lbl_abort);
+                    a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+                    a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+                    a.mov_imm64(MJ_SCR1, *ce_id as u64);
+                    a.cmp_w(MJ_SCR0, MJ_SCR1);
+                    a.b_cond(Cond::Ne, lbl_abort);
+                    a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                    a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                    a.tst_w(MJ_SCR0, MJ_SCR1);
+                    a.b_cond(Cond::Ne, lbl_abort);
+                    a.mov(MJ_SCR1, MJ_THIS_PROPS);
+                }
+                a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
+                a.mov_imm64(MJ_SCR3, 0xFF);
+                a.and(MJ_SCR3, RET0, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+                a.b_cond(Cond::Eq, lbl_abort);
+                a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
+                a.b_cond(Cond::Eq, lbl_abort);
+                if let Some(tag_mask) = *required_tag_mask {
+                    a.mov_imm64(MJ_SCR4, tag_mask as u64);
+                    let lbl_ok = a.label();
+                    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_ok);
+                    a.b(lbl_abort);
+                    a.bind(lbl_ok);
+                }
+                let lbl_store = a.label();
+                a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
+                a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_store);
+                a.bl(lbl_stub_clone);
+                a.bind(lbl_store);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+            }
+            VirtualInterOp::FetchThis { dst_tmp } => {
+                a.cbz(MJ_THIS, lbl_abort);
+                emit_fetch_this_to_slot(a, abi, *dst_tmp);
+            }
+            VirtualInterOp::FetchThisProp { dst_tmp, prop_slot } => {
+                a.cbz(MJ_THIS_PROPS, lbl_abort);
+                a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                a.tst_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_abort);
+                a.ldp_slot(RET0, RET1, MJ_THIS_PROPS, *prop_slot as u32, MJ_SCR3);
+                emit_clone_defined_prop_to_slot(a, abi, *dst_tmp, lbl_abort, lbl_stub_clone);
+            }
+            VirtualInterOp::FoldedConst { dst_tmp, val } => {
+                emit_load_const_cloned(a, abi, val, RET0, RET1, lbl_stub_clone);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                if !matches!(
+                    val,
+                    Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                ) {
+                    pinned_consts.push(val.clone());
+                }
+            }
+            VirtualInterOp::IntBinOp {
+                code,
+                op1,
+                op2,
+                dst_tmp,
+            } => {
+                emit_load_long_or_slow(a, abi, literals, *op1, MJ_SCR0, MJ_SCR3, lbl_abort);
+                emit_load_long_or_slow(a, abi, literals, *op2, MJ_SCR1, MJ_SCR3, lbl_abort);
+                if *code == Opcode::Add {
+                    a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                } else {
+                    a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                }
+                a.b_cond(Cond::Vs, lbl_abort);
+                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+            }
+            VirtualInterOp::BoolNot { op1, dst_tmp } => {
+                let lbl_t = a.label();
+                let lbl_f = a.label();
+                let lbl_d = a.label();
+                // `op1` is never `Operand::Tmp(_)` so `lbl_stub_drop` is never invoked here.
+                emit_truth_branch(a, abi, literals, *op1, lbl_t, lbl_f, lbl_abort, lbl_abort);
+                a.bind(lbl_t);
+                emit_store_bool_const(a, abi, MJ_SLOTS, *dst_tmp, false);
+                a.b(lbl_d);
+                a.bind(lbl_f);
+                emit_store_bool_const(a, abi, MJ_SLOTS, *dst_tmp, true);
+                a.bind(lbl_d);
+            }
+            VirtualInterOp::TernarySelect {
+                cond,
+                true_val,
+                false_val,
+                dst_tmp,
+            } => {
+                let lbl_t = a.label();
+                let lbl_f = a.label();
+                let lbl_d = a.label();
+                emit_truth_branch(a, abi, literals, *cond, lbl_t, lbl_f, lbl_abort, lbl_abort);
+                a.bind(lbl_t);
+                emit_guard_plain_value(a, abi, literals, *true_val, lbl_abort);
+                emit_read_owned_value(a, abi, literals, *true_val, RET0, RET1, lbl_stub_clone);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                a.b(lbl_d);
+                a.bind(lbl_f);
+                emit_guard_plain_value(a, abi, literals, *false_val, lbl_abort);
+                emit_read_owned_value(a, abi, literals, *false_val, RET0, RET1, lbl_stub_clone);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                a.bind(lbl_d);
+            }
+            VirtualInterOp::CloneThisProp { prop_slot, dst_tmp } => {
+                a.cbz(MJ_THIS_PROPS, lbl_abort);
+                a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                a.tst_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_abort);
+                a.slot_addr(ARG0, MJ_THIS_PROPS, *prop_slot as u32);
+                a.slot_addr(ARG1, MJ_SLOTS, *dst_tmp);
+                a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            }
+            VirtualInterOp::NestedBuiltin {
+                builtin,
+                args,
+                dst_tmp,
+            } => {
+                let uses_prop = args.iter().any(|x| matches!(x, VirtualArg::ThisProp(_)));
+                if uses_prop {
+                    a.cbz(MJ_THIS_PROPS, lbl_abort);
+                    a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                    a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                    a.tst_w(MJ_SCR0, MJ_SCR1);
+                    a.b_cond(Cond::Ne, lbl_abort);
+                }
+                for (idx, &arg) in args.iter().enumerate() {
+                    match arg {
+                        VirtualArg::Op(opnd) => emit_operand_ptr(a, opnd, MJ_SCR0),
+                        VirtualArg::ThisProp(ps) => a.slot_addr(MJ_SCR0, MJ_THIS_PROPS, ps as u32),
+                    }
+                    a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
+                }
+                emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+                a.mov(ARG0, MJ_VM);
+                a.mov_imm64(ARG1, (*builtin as u8) as u64);
+                a.mov_imm64(ARG2, args.len() as u64);
+                a.add_imm(ARG3, SP, OFF_ARGV as u16);
+                a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+                a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::vec_box,
+    reason = "Native code embeds the address of each mask."
+)]
+fn emit_virtual_builtin_call(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    literals: &[Zval],
+    vcall: &VirtualBuiltinCall,
+    _mode: EmitMode,
+    slow_sites: &mut Vec<SlowSite>,
+    pinned_consts: &mut Vec<Zval>,
+    #[allow(
+        clippy::vec_box,
+        reason = "Native code embeds the address of each mask."
+    )]
+    pinned_masks: &mut Vec<Box<[u64; 4]>>,
+    lbl_stub_clone: Label,
+    lbl_stub_drop: Label,
+) {
+    let slow_init = make_slow(a, slow_sites, vcall.init_ip, vcall.do_ip + 1);
+    let do_op = &ops[vcall.do_ip];
+    let result_unused =
+        do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+
+    let lbl_abort = if vcall.produced_tmps.is_empty() {
+        slow_init
+    } else {
+        a.label()
+    };
+
+    if !result_unused
+        && let Operand::Tmp(dst) = do_op.result
+        && !vcall.args.contains(&VirtualArg::Op(do_op.result))
+        && !vcall.produced_tmps.contains(&dst)
+    {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
+    }
+    for &arg in &vcall.args {
+        if let VirtualArg::Op(Operand::Tmp(t)) = arg
+            && !vcall.produced_tmps.contains(&t)
+        {
+            emit_guard_safe_overwrite_or_str(a, abi, MJ_SLOTS, t, slow_init);
+        }
+    }
+    for &t in &vcall.produced_tmps {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, t, slow_init);
+    }
+
+    // If any argument borrows `$this->props[slot]` directly, guard `MJ_THIS_PROPS` + flags once!
+    let uses_this_prop_arg = vcall
+        .args
+        .iter()
+        .any(|arg| matches!(arg, VirtualArg::ThisProp(_)));
+    if uses_this_prop_arg {
+        a.cbz(MJ_THIS_PROPS, slow_init);
+        a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+        a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+        a.tst_w(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, slow_init);
+    }
+
+    emit_virtual_inter_ops(
+        a,
+        abi,
+        literals,
+        &vcall.inter_ops,
+        lbl_abort,
+        pinned_consts,
+        lbl_stub_clone,
+    );
+
+    let emit_varg_ptr = |a: &mut Assembler, varg: VirtualArg, dst: Reg| match varg {
+        VirtualArg::Op(opnd) => emit_operand_ptr(a, opnd, dst),
+        VirtualArg::ThisProp(prop_slot) => a.slot_addr(dst, MJ_THIS_PROPS, prop_slot as u32),
+    };
+
+    if let Some(matches_cv) = vcall.preg_matches_cv {
+        emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_ARGV);
+        emit_varg_ptr(a, vcall.args[1], MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_ARGV + 8);
+        if vcall.args.len() >= 4 {
+            emit_varg_ptr(a, vcall.args[3], MJ_SCR0);
+        } else {
+            a.mov_imm64(MJ_SCR0, 0);
+        }
+        a.str(MJ_SCR0, SP, OFF_ARGV + 16);
+        if vcall.args.len() >= 5 {
+            emit_varg_ptr(a, vcall.args[4], MJ_SCR0);
+        } else {
+            a.mov_imm64(MJ_SCR0, 0);
+        }
+        a.str(MJ_SCR0, SP, OFF_ARGV + 24);
+
+        emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+        a.mov(ARG0, MJ_VM);
+        a.slot_addr(ARG1, MJ_SLOTS, matches_cv);
+        a.add_imm(ARG2, SP, OFF_ARGV as u16);
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_eval_preg_match_matches as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if vcall.args.len() == 1
+        && vcall.builtin == FastBuiltin::Strlen
+        && matches!(
+            vcall.args[0],
+            VirtualArg::Op(Operand::Cv(_) | Operand::Tmp(_)) | VirtualArg::ThisProp(_)
+        )
+    {
+        emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
+        a.ldrb(MJ_SCR0, MJ_SCR1, 0);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Hs, lbl_abort);
+        a.ldr(MJ_SCR1, MJ_SCR1, 8);
+        a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
+        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+        a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+        a.str(MJ_SCR2, SP, OFF_SCRATCH_ZVAL + 8);
+    } else if vcall.args.len() == 1
+        && let Some(tc_mask) = vcall.builtin.typecheck_mask()
+        && let Some(tag_mask) = typecheck_fast_tag_mask(abi, tc_mask)
+        && tc_mask & mask::RESOURCE == 0
+    {
+        emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
+        a.ldrb(MJ_SCR0, MJ_SCR1, 0);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+        a.b_cond(Cond::Eq, lbl_abort);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+        a.b_cond(Cond::Eq, lbl_abort);
+        let lbl_true = a.label();
+        let lbl_done_tc = a.label();
+        a.mov_imm64(MJ_SCR1, tag_mask as u64);
+        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_true);
+        a.mov_imm64(MJ_SCR0, abi.raw_bool_false[0]);
+        a.mov_imm64(MJ_SCR1, abi.raw_bool_false[1]);
+        a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+        a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.b(lbl_done_tc);
+        a.bind(lbl_true);
+        a.mov_imm64(MJ_SCR0, abi.raw_bool_true[0]);
+        a.mov_imm64(MJ_SCR1, abi.raw_bool_true[1]);
+        a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+        a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.bind(lbl_done_tc);
+    } else if matches!(vcall.builtin, FastBuiltin::Strspn | FastBuiltin::Strcspn)
+        && (2..=4).contains(&vcall.args.len())
+        && let VirtualArg::Op(Operand::Const(mask_ci)) = vcall.args[1]
+        && let Some(Zval::Str(mask_str)) = literals.get(mask_ci as usize)
+    {
+        let mut uniq = [0u8; 4];
+        let mut n_uniq = 0usize;
+        for &b in mask_str.as_bytes() {
+            if !uniq[..n_uniq.min(4)].contains(&b) {
+                if n_uniq < 4 {
+                    uniq[n_uniq] = b;
+                }
+                n_uniq += 1;
+            }
+        }
+        if vcall.builtin == FastBuiltin::Strcspn && (1..=3).contains(&n_uniq) {
+            let packed = (uniq[0] as u64)
+                | ((uniq[1] as u64) << 8)
+                | ((uniq[2] as u64) << 16)
+                | ((n_uniq as u64) << 24);
+            emit_varg_ptr(a, vcall.args[0], ARG0);
+            a.mov_imm64(ARG1, packed);
+            if vcall.args.len() >= 3 {
+                emit_varg_ptr(a, vcall.args[2], ARG2);
+            } else {
+                a.mov_imm64(ARG2, 0);
+            }
+            if vcall.args.len() >= 4 {
+                emit_varg_ptr(a, vcall.args[3], ARG3);
+            } else {
+                a.mov_imm64(ARG3, 0);
+            }
+            a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+            a.call_abs(CALL_TMP, jit_strcspn_memchr as *const () as usize);
+            a.cbz(RET0, lbl_abort);
+        } else {
+            // Compile-time precomputed 256-bit mask: ZERO `memset`, ZERO `eval_other_builtin`!
+            let mut bits = [0u64; 4];
+            for &b in mask_str.as_bytes() {
+                bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+            let boxed = Box::new(bits);
+            let mask_ptr = (&*boxed as *const [u64; 4]) as usize;
+            pinned_masks.push(boxed);
+            emit_varg_ptr(a, vcall.args[0], ARG0);
+            a.mov_imm64(ARG1, mask_ptr as u64);
+            if vcall.args.len() >= 3 {
+                emit_varg_ptr(a, vcall.args[2], ARG2);
+            } else {
+                a.mov_imm64(ARG2, 0);
+            }
+            if vcall.args.len() >= 4 {
+                emit_varg_ptr(a, vcall.args[3], ARG3);
+            } else {
+                a.mov_imm64(ARG3, 0);
+            }
+            a.mov_imm64(ARG4, u64::from(vcall.builtin == FastBuiltin::Strspn));
+            a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
+            a.call_abs(CALL_TMP, jit_strspn_mask256 as *const () as usize);
+            a.cbz(RET0, lbl_abort);
+        }
+    } else if vcall.builtin == FastBuiltin::SubstrCompare && (3..=5).contains(&vcall.args.len()) {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        emit_varg_ptr(a, vcall.args[1], ARG1);
+        emit_varg_ptr(a, vcall.args[2], ARG2);
+        if vcall.args.len() >= 4 {
+            emit_varg_ptr(a, vcall.args[3], ARG3);
+        } else {
+            a.mov_imm64(ARG3, 0);
+        }
+        if vcall.args.len() >= 5 {
+            emit_varg_ptr(a, vcall.args[4], ARG4);
+        } else {
+            a.mov_imm64(ARG4, 0);
+        }
+        a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_substr_compare as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if vcall.builtin == FastBuiltin::Strpos && (2..=3).contains(&vcall.args.len()) {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        emit_varg_ptr(a, vcall.args[1], ARG1);
+        if vcall.args.len() == 3 {
+            emit_varg_ptr(a, vcall.args[2], ARG2);
+        } else {
+            a.mov_imm64(ARG2, 0);
+        }
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_strpos as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if vcall.builtin == FastBuiltin::Substr && (2..=3).contains(&vcall.args.len()) {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        emit_varg_ptr(a, vcall.args[1], ARG1);
+        if vcall.args.len() == 3 {
+            emit_varg_ptr(a, vcall.args[2], ARG2);
+        } else {
+            a.mov_imm64(ARG2, 0);
+        }
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_substr as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if vcall.builtin == FastBuiltin::Strtolower && vcall.args.len() == 1 {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_strtolower as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if vcall.builtin == FastBuiltin::StrStartsWith && vcall.args.len() == 2 {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        emit_varg_ptr(a, vcall.args[1], ARG1);
+        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if vcall.builtin == FastBuiltin::Strtr && vcall.args.len() == 3 {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        emit_varg_ptr(a, vcall.args[1], ARG1);
+        emit_varg_ptr(a, vcall.args[2], ARG2);
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_strtr_3arg as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    } else {
+        for (idx, &arg) in vcall.args.iter().enumerate() {
+            emit_varg_ptr(a, arg, MJ_SCR0);
+            a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
+        }
+        emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+        a.mov(ARG0, MJ_VM);
+        a.mov_imm64(ARG1, (vcall.builtin as u8) as u64);
+        a.mov_imm64(ARG2, vcall.args.len() as u64);
+        a.add_imm(ARG3, SP, OFF_ARGV as u16);
+        a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+        a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
+        a.cbz(RET0, lbl_abort);
+    }
+
+    for &arg in &vcall.args {
+        if let VirtualArg::Op(Operand::Tmp(t)) = arg {
+            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+            emit_store_undef(a, abi, MJ_SLOTS, t);
+        }
+    }
+    for &t in &vcall.produced_tmps {
+        if !vcall.args.contains(&VirtualArg::Op(Operand::Tmp(t))) {
+            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+            emit_store_undef(a, abi, MJ_SLOTS, t);
+        }
+    }
+
+    if result_unused {
+        a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+        let lbl_done = a.label();
+        a.mov_imm64(MJ_SCR0, 0xFF);
+        a.and(MJ_SCR0, ARG0, MJ_SCR0);
+        a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+        a.bl(lbl_stub_drop);
+        a.bind(lbl_done);
+    } else if let Operand::Tmp(dst) = do_op.result {
+        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+    }
+
+    if !vcall.produced_tmps.is_empty() {
+        let lbl_after_abort = a.label();
+        a.b(lbl_after_abort);
+        a.bind(lbl_abort);
+        for &t in &vcall.produced_tmps {
+            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+            emit_store_undef(a, abi, MJ_SLOTS, t);
+        }
+        a.b(slow_init);
+        a.bind(lbl_after_abort);
+    }
+}
+
+/// Emit a direct 7-instruction `VmStack` frameless JIT-to-JIT call!
+#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::vec_box,
+    reason = "Native code embeds the address of each method name."
+)]
+fn emit_virtual_user_call(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    literals: &[Zval],
+    ucall: &VirtualUserCall,
+    _expected_this_ce: Option<ClassId>,
+    mode: EmitMode,
+    slow_sites: &mut Vec<SlowSite>,
+    pinned_consts: &mut Vec<Zval>,
+    #[allow(
+        clippy::vec_box,
+        reason = "Native code embeds the address of each method name."
+    )]
+    pinned_names: &mut Vec<Box<crate::zval::ZStr>>,
+    lbl_stub_clone: Label,
+    lbl_stub_drop: Label,
+    lbl_exit_interp: Label,
+    lbl_exit_frame_done: Label,
+    lbl_exit_return_no_cleanup: Label,
+    lbl_exit_frame_done_no_cleanup: Label,
+) {
+    let slow_init = make_slow(a, slow_sites, ucall.init_ip, ucall.do_ip + 1);
+    let do_op = &ops[ucall.do_ip];
+    let result_unused =
+        do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+
+    let lbl_abort = if ucall.produced_tmps.is_empty() {
+        slow_init
+    } else {
+        a.label()
+    };
+
+    // Guard destination slot is scalar/undef before running
+    if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst_tmp, slow_init);
+    }
+    if !result_unused
+        && let Operand::Tmp(dst) = do_op.result
+        && !ucall.args.contains(&do_op.result)
+        && !ucall.produced_tmps.contains(&dst)
+        && ucall.receiver != UserCallReceiver::Tmp(dst)
+        && ucall.receiver != UserCallReceiver::DynamicClosureTmp(dst)
+    {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
+    }
+    for &t in &ucall.produced_tmps {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, t, slow_init);
+    }
+
+    a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+    a.cbz(MJ_SCR0, slow_init);
+    // Bound nested frameless native C-stack depth to prevent native stack overflow on recursion.
+    if mode.is_frameless() {
+        a.ldr_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.cmp_w_imm(MJ_SCR1, 64);
+        a.b_cond(Cond::Hs, slow_init);
+    }
+
+    // Resolve receiver (`callee_this`) and select matching PIC arm `(entry_ptr, slots_and_params)`!
+    let is_dynamic_closure = matches!(
+        ucall.receiver,
+        UserCallReceiver::DynamicClosureCv(_) | UserCallReceiver::DynamicClosureTmp(_)
+    );
+    let may_have_extra = !ucall.args.is_empty()
+        && (is_dynamic_closure
+            || ucall.megamorphic_method.is_some()
+            || ucall
+                .arms
+                .iter()
+                .any(|arm| ucall.args.len() > arm.callee_num_params as usize));
+    let pack_arm_slots = |arm: UserCallArm| -> u64 {
+        if may_have_extra {
+            ((arm.callee_num_params as u64) << 32) | (arm.callee_num_slots as u64)
+        } else {
+            arm.callee_num_slots as u64
+        }
+    };
+    let lbl_arm_ready = a.label();
+    match ucall.receiver {
+        UserCallReceiver::None => {
+            let arm = ucall.arms[0];
+            a.mov_imm64(MJ_SCR0, 0);
+            a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
+            a.ldr(MJ_SCR1, MJ_SCR1, 0);
+            a.cbz(MJ_SCR1, slow_init);
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+            a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
+        }
+        UserCallReceiver::This => {
+            a.cbz(MJ_THIS, slow_init);
+            a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
+            let lbl_mega_or_slow = if ucall.megamorphic_method.is_some() {
+                a.label()
+            } else {
+                slow_init
+            };
+            if !ucall.arms.is_empty() {
+                a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+                for (idx, arm) in ucall.arms.iter().enumerate() {
+                    let lbl_next_arm = if idx + 1 < ucall.arms.len() {
+                        a.label()
+                    } else {
+                        lbl_mega_or_slow
+                    };
+                    a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
+                    a.cmp_w(MJ_SCR0, MJ_SCR3);
+                    a.b_cond(Cond::Ne, lbl_next_arm);
+                    a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
+                    a.ldr(MJ_SCR1, MJ_SCR1, 0);
+                    a.cbz(MJ_SCR1, slow_init);
+                    a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+                    a.mov_imm64(MJ_SCR2, pack_arm_slots(*arm));
+                    if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
+                        a.b(lbl_arm_ready);
+                    }
+                    if idx + 1 < ucall.arms.len() {
+                        a.bind(lbl_next_arm);
+                    }
+                }
+            }
+            if let Some((ref lc_name, scope_plus_1)) = ucall.megamorphic_method {
+                a.bind(lbl_mega_or_slow);
+                let boxed = Box::new(lc_name.clone());
+                let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
+                pinned_names.push(boxed);
+                a.mov(ARG0, MJ_VM);
+                a.ldr(ARG1, SP, OFF_CALLEE_THIS);
+                a.mov_imm64(ARG2, name_ptr as u64);
+                a.mov_imm64(ARG3, scope_plus_1 as u64);
+                a.mov_imm64(ARG4, ucall.args.len() as u64);
+                a.add_imm(ARG5, SP, OFF_MAT_PKT as u16);
+                a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
+                a.cbz(RET0, slow_init);
+                a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
+                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+                a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
+                if !may_have_extra {
+                    a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
+                    a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+                }
+            }
+        }
+        UserCallReceiver::Cv(obj_cv) | UserCallReceiver::Tmp(obj_cv) => {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+            a.b_cond(Cond::Ne, slow_init);
+            a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+            a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+            a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            let lbl_mega_or_slow = if ucall.megamorphic_method.is_some() {
+                a.label()
+            } else {
+                slow_init
+            };
+            if !ucall.arms.is_empty() {
+                a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+                for (idx, arm) in ucall.arms.iter().enumerate() {
+                    let lbl_next_arm = if idx + 1 < ucall.arms.len() {
+                        a.label()
+                    } else {
+                        lbl_mega_or_slow
+                    };
+                    a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
+                    a.cmp_w(MJ_SCR0, MJ_SCR3);
+                    a.b_cond(Cond::Ne, lbl_next_arm);
+                    a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
+                    a.ldr(MJ_SCR1, MJ_SCR1, 0);
+                    a.cbz(MJ_SCR1, slow_init);
+                    a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+                    a.mov_imm64(MJ_SCR2, pack_arm_slots(*arm));
+                    if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
+                        a.b(lbl_arm_ready);
+                    }
+                    if idx + 1 < ucall.arms.len() {
+                        a.bind(lbl_next_arm);
+                    }
+                }
+            }
+            if let Some((ref lc_name, scope_plus_1)) = ucall.megamorphic_method {
+                a.bind(lbl_mega_or_slow);
+                let boxed = Box::new(lc_name.clone());
+                let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
+                pinned_names.push(boxed);
+                a.mov(ARG0, MJ_VM);
+                a.ldr(ARG1, SP, OFF_CALLEE_THIS);
+                a.mov_imm64(ARG2, name_ptr as u64);
+                a.mov_imm64(ARG3, scope_plus_1 as u64);
+                a.mov_imm64(ARG4, ucall.args.len() as u64);
+                a.add_imm(ARG5, SP, OFF_MAT_PKT as u16);
+                a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
+                a.cbz(RET0, slow_init);
+                a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
+                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+                a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
+                if !may_have_extra {
+                    a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
+                    a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+                }
+            }
+        }
+        UserCallReceiver::DynamicClosureCv(cl_slot)
+        | UserCallReceiver::DynamicClosureTmp(cl_slot) => {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cl_slot, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+            a.b_cond(Cond::Ne, slow_init);
+            // Prepare closure target and write `OFF_MAT_PKT`.
+            a.mov(ARG0, MJ_VM);
+            a.ldr_slot_payload(ARG1, MJ_SLOTS, cl_slot, MJ_SCR3);
+            a.add_imm(ARG1, ARG1, abi.zobj_rc_delta as u16);
+            a.mov_imm64(ARG2, ucall.args.len() as u64);
+            a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
+            a.call_abs(CALL_TMP, jit_prepare_closure_call as *const () as usize);
+            a.cbz(RET0, slow_init);
+            a.ldr(MJ_SCR1, SP, OFF_MAT_PKT); // entry
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+            a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8); // slots_and_params
+            if !may_have_extra {
+                a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
+                a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+            }
+            a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 16); // this_obj
+            a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 24); // prev_closure_obj
+            a.str(MJ_SCR0, SP, OFF_PREV_CLOSURE);
+        }
+        UserCallReceiver::NewObject { .. } => {
+            let arm = ucall.arms[0];
+            a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
+            a.ldr(MJ_SCR1, MJ_SCR1, 0);
+            a.cbz(MJ_SCR1, slow_init);
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+            a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
+        }
+    }
+    a.bind(lbl_arm_ready);
+    // Save `alloc_slots` into `OFF_ARGV` (and `callee_num_slots` / `callee_num_params` when surplus args are possible).
+    if may_have_extra {
+        a.mov_imm64(MJ_SCR3, 0xFFFF_FFFF);
+        a.and(MJ_SCR0, MJ_SCR2, MJ_SCR3); // callee_num_slots
+        a.lsr_imm(MJ_SCR1, MJ_SCR2, 32); // callee_num_params
+        a.str(MJ_SCR0, SP, OFF_ARGV + 16);
+        a.str(MJ_SCR1, SP, OFF_ARGV + 24);
+        a.mov_imm64(MJ_SCR3, ucall.args.len() as u64);
+        a.cmp(MJ_SCR3, MJ_SCR1);
+        let lbl_no_extra = a.label();
+        a.b_cond(Cond::Ls, lbl_no_extra);
+        a.sub(MJ_SCR3, MJ_SCR3, MJ_SCR1); // extra = nargs - num_params
+        a.add(MJ_SCR0, MJ_SCR0, MJ_SCR3); // alloc_slots = callee_num_slots + extra
+        a.bind(lbl_no_extra);
+        a.str(MJ_SCR0, SP, OFF_ARGV);
+    } else {
+        a.str(MJ_SCR2, SP, OFF_ARGV);
+    }
+
+    let lbl_abort_post_closure = if is_dynamic_closure {
+        a.label()
+    } else {
+        lbl_abort
+    };
+
+    // Execute any pure intermediate ops (producing `produced_tmps`) BEFORE checking args & bumping VmStack!
+    emit_virtual_inter_ops(
+        a,
+        abi,
+        literals,
+        &ucall.inter_ops,
+        lbl_abort_post_closure,
+        pinned_consts,
+        lbl_stub_clone,
+    );
+
+    // Guard every positional argument is a plain defined non-ref value BEFORE bumping VmStack!
+    for &arg in &ucall.args {
+        emit_guard_plain_value(a, abi, literals, arg, lbl_abort_post_closure);
+    }
+
+    // 7-instruction native `VmStack` bump allocation!
+    // `hdr = [SP + OFF_STACK_HDR]`, `callee_num_slots = [SP + OFF_ARGV]`
+    a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+    a.ldr(MJ_SCR1, MJ_SCR0, 0); // old_sp
+    a.ldr(MJ_SCR2, SP, OFF_ARGV); // callee_num_slots
+    a.add(MJ_SCR3, MJ_SCR1, MJ_SCR2); // new_sp = old_sp + callee_num_slots
+    a.ldr(MJ_SCR4, MJ_SCR0, 8); // cap
+    a.cmp(MJ_SCR3, MJ_SCR4);
+    a.b_cond(Cond::Hi, lbl_abort_post_closure);
+    if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
+        // Allocate the new object BEFORE committing `hdr.sp` so OOM aborts cleanly!
+        a.mov_imm64(ARG0, ce_ptr as u64);
+        a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
+        a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+        a.cbz(RET0, lbl_abort_post_closure);
+        a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
+        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+        a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+        // Reload `hdr`, `old_sp`, `new_sp` after C call
+        a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+        a.ldr(MJ_SCR1, MJ_SCR0, 0);
+        a.ldr(MJ_SCR2, SP, OFF_ARGV);
+        a.add(MJ_SCR3, MJ_SCR1, MJ_SCR2);
+    }
+    a.str(MJ_SCR3, MJ_SCR0, 0); // commit `hdr.sp = new_sp`
+    a.str(MJ_SCR1, SP, OFF_SAVED_SP); // save `old_sp`
+    // `callee_slots = hdr + 64 + old_sp * 16`
+    a.add_imm(MJ_SCR0, MJ_SCR0, VM_STACK_SLOTS_OFFSET as u16);
+    a.add_lsl(MJ_SCR0, MJ_SCR0, MJ_SCR1, 4);
+    a.str(MJ_SCR0, SP, OFF_CALLEE_SLOTS);
+
+    // Write positional arguments. Any surplus arguments (`idx >= callee_num_params`)
+    // go into `[callee_num_slots .. alloc_slots)` so `jit_frameless_materialize`
+    // can transfer them to `Frame.args`, and direct returns drop them cleanly.
+    for (idx, &arg) in ucall.args.iter().enumerate() {
+        emit_read_owned_value(a, abi, literals, arg, RET0, RET1, lbl_stub_clone);
+        if may_have_extra {
+            // Keep RET0/RET1 live across slot address calculation on both ARM64 & x86_64.
+            a.ldr(MJ_SCR4, SP, OFF_ARGV + 24); // callee_num_params
+            a.mov_imm64(MJ_SCR1, idx as u64);
+            a.cmp(MJ_SCR1, MJ_SCR4);
+            let lbl_in_param = a.label();
+            a.b_cond(Cond::Lo, lbl_in_param);
+            a.sub(MJ_SCR1, MJ_SCR1, MJ_SCR4);
+            a.ldr(MJ_SCR4, SP, OFF_ARGV + 16); // callee_num_slots
+            a.add(MJ_SCR1, MJ_SCR1, MJ_SCR4);
+            a.bind(lbl_in_param);
+            a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
+            a.add_lsl(MJ_SCR3, MJ_SCR3, MJ_SCR1, 4);
+            a.stp(RET0, RET1, MJ_SCR3, 0);
+        } else {
+            a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
+            a.stp_slot(RET0, RET1, MJ_SCR3, idx as u32, MJ_SCR4);
+        }
+    }
+
+    // Decrement timeout poll budget once per call (guarantees bounded execution even in recursion!)
+    a.subs_imm(MJ_TIMEOUT, MJ_TIMEOUT, 1);
+    let lbl_timeout_ok = a.label();
+    a.b_cond(Cond::Ne, lbl_timeout_ok);
+    a.mov_imm64(MJ_TIMEOUT, 1);
+    a.bind(lbl_timeout_ok);
+
+    // If caller is Frameless, link our shadow `FramelessLink` onto `VmStackHeader::frameless_top`
+    // so any nested materialization reconstructs the full PHP call stack outermost-to-innermost.
+    if let EmitMode::Frameless {
+        meta_ptr,
+        num_fe_iters,
+        ..
+    } = mode
+    {
+        // Populate `OFF_PARENT_MAT_PKT` (MaterializePacket: slots, this_obj, fe_iters, out_ret, call_info)
+        a.str(MJ_SLOTS, SP, OFF_PARENT_MAT_PKT);
+        a.str(MJ_THIS, SP, OFF_PARENT_MAT_PKT + 8);
+        if num_fe_iters > 0 {
+            a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
+        } else {
+            a.mov_imm64(MJ_SCR0, 0);
+        }
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 16);
+        load_out_ret(a, MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
+        load_fi_or_depth(a, MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
+
+        // Populate `OFF_FL_LINK` (FramelessLink: prev, meta, pkt, call_ip, closure_obj, materialized)
+        a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+        a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
+        a.str(MJ_SCR1, SP, OFF_FL_LINK); // prev
+        a.mov_imm64(MJ_SCR1, meta_ptr as u64);
+        a.str(MJ_SCR1, SP, OFF_FL_LINK + 8); // meta
+        a.add_imm(MJ_SCR1, SP, OFF_PARENT_MAT_PKT as u16);
+        a.str(MJ_SCR1, SP, OFF_FL_LINK + 16); // pkt
+        a.mov_imm64(MJ_SCR1, ucall.do_ip as u64);
+        a.str(MJ_SCR1, SP, OFF_FL_LINK + 24); // call_ip
+        a.ldr(MJ_SCR1, SP, OFF_SELF_CLOSURE);
+        a.str(MJ_SCR1, SP, OFF_FL_LINK + 32); // closure_obj
+        a.mov_imm64(MJ_SCR1, 0);
+        a.str(MJ_SCR1, SP, OFF_FL_LINK + 40); // materialized = 0
+
+        // Push link & increment frameless_depth
+        a.add_imm(MJ_SCR1, SP, OFF_FL_LINK as u16);
+        a.str(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
+        a.ldr_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+        a.str_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+    }
+
+    // Pass the caller continuation so materialization can publish its call site.
+    emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+    a.mov(ARG0, MJ_VM);
+    a.ldr(ARG1, SP, OFF_CALLEE_SLOTS);
+    a.ldr(ARG2, SP, OFF_CALLEE_THIS);
+    a.mov(ARG3, MJ_TIMEOUT);
+    a.mov_imm64(
+        ARG4,
+        super::abi::pack_frameless_call(ucall.do_ip + 1, ucall.args.len()) as u64,
+    );
+    a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
+    a.ldr(CALL_TMP, SP, OFF_CALLEE_ENTRY);
+    a.blr(CALL_TMP);
+
+    // Save `RET0` (status) and update `MJ_TIMEOUT = RET1`
+    a.mov(MJ_TIMEOUT, RET1);
+    a.str(RET0, SP, OFF_ARGV + 8);
+
+    // Unlink `FramelessLink` on the fast (non-materialized) path!
+    if mode.is_frameless() {
+        a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40); // materialized
+        let lbl_was_mat = a.label();
+        a.cbnz(MJ_SCR1, lbl_was_mat);
+        a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+        a.ldr(MJ_SCR1, SP, OFF_FL_LINK); // prev
+        a.str(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
+        a.ldr_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
+        a.str_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.bind(lbl_was_mat);
+    }
+
+    // Restore `vm.active_closure_obj` if this was a dynamic closure call!
+    if is_dynamic_closure {
+        a.mov(ARG0, MJ_VM);
+        a.ldr(ARG1, SP, OFF_PREV_CLOSURE);
+        a.call_abs(CALL_TMP, jit_restore_closure_obj as *const () as usize);
+    }
+
+    // Drop any surplus arguments stored in `[callee_num_slots .. alloc_slots)` before popping VmStack.
+    // If the callee materialized, those slots are already `Undef` (scalar_tag_mask skips drop).
+    if may_have_extra {
+        a.ldr(MJ_SCR0, SP, OFF_ARGV + 16); // cur = callee_num_slots
+        a.ldr(MJ_SCR1, SP, OFF_ARGV); // end = alloc_slots
+        a.cmp(MJ_SCR0, MJ_SCR1);
+        let lbl_extra_done = a.label();
+        a.b_cond(Cond::Hs, lbl_extra_done);
+        a.str(MJ_SCR0, SP, OFF_ARGV + 32);
+        let lbl_extra_loop = a.label();
+        a.bind(lbl_extra_loop);
+        a.ldr(MJ_SCR0, SP, OFF_ARGV + 32);
+        a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
+        a.add_lsl(MJ_SCR3, MJ_SCR3, MJ_SCR0, 4);
+        a.ldr(ARG0, MJ_SCR3, 0);
+        a.ldr(ARG1, MJ_SCR3, 8);
+        // Restore slot to Undef before running any destructor.
+        a.mov_imm64(MJ_SCR1, abi.tag_undef as u64);
+        a.mov_imm64(MJ_SCR2, 0);
+        a.stp(MJ_SCR1, MJ_SCR2, MJ_SCR3, 0);
+        a.mov_imm64(MJ_SCR1, 0xFF);
+        a.and(MJ_SCR1, ARG0, MJ_SCR1);
+        a.mov_imm64(MJ_SCR2, abi.scalar_tag_mask as u64);
+        let lbl_extra_next = a.label();
+        a.test_bit_nonzero(MJ_SCR2, MJ_SCR1, lbl_extra_next);
+        a.bl(lbl_stub_drop);
+        a.cbz(RET0, lbl_extra_next);
+        if !mode.is_frameless() {
+            a.mov_imm64(MJ_SCR1, METHOD_EXIT_FRAME_DONE as u64);
+            a.str(MJ_SCR1, SP, OFF_ARGV + 8);
+        }
+        a.bind(lbl_extra_next);
+        a.ldr(MJ_SCR0, SP, OFF_ARGV + 32);
+        a.add_imm(MJ_SCR0, MJ_SCR0, 1);
+        a.str(MJ_SCR0, SP, OFF_ARGV + 32);
+        a.ldr(MJ_SCR1, SP, OFF_ARGV);
+        a.cmp(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Lo, lbl_extra_loop);
+        a.bind(lbl_extra_done);
+    }
+
+    // Pop `VmStack` in 2 instructions (checking `hdr.has_holes == 0` and not materialized!).
+    // If this frameless caller was materialized, its new `Frame.slots` sit ABOVE
+    // `callee_slots` on `VmStack`, so `callee_slots` must be freed via the hole path.
+    a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+    a.ldrb(MJ_SCR1, MJ_SCR0, VM_STACK_HAS_HOLES_OFFSET);
+    let lbl_pop_slow = a.label();
+    let lbl_pop_done = a.label();
+    a.cbnz_w(MJ_SCR1, lbl_pop_slow);
+    if mode.is_frameless() {
+        a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
+        a.cbnz(MJ_SCR1, lbl_pop_slow);
+    }
+    a.ldr(MJ_SCR2, SP, OFF_SAVED_SP);
+    a.str(MJ_SCR2, MJ_SCR0, 0);
+    a.b(lbl_pop_done);
+    a.bind(lbl_pop_slow);
+    a.ldr(ARG0, SP, OFF_CALLEE_SLOTS);
+    a.ldr(ARG1, SP, OFF_ARGV); // callee_num_slots
+    a.call_abs(CALL_TMP, jit_free_vm_stack_slots_slow as *const () as usize);
+    a.bind(lbl_pop_done);
+
+    // If this Frameless caller was lazily materialized while its child ran,
+    // resume execution of the materialized parent frame in `Vm::execute` and
+    // exit without running frameless slot cleanup (slots were already moved).
+    if let EmitMode::Frameless { meta_ptr, .. } = mode {
+        a.ldr(MJ_SCR0, SP, OFF_FL_LINK + 40);
+        let lbl_not_mat = a.label();
+        a.cbz(MJ_SCR0, lbl_not_mat);
+        let ret_dst = if result_unused {
+            usize::MAX
+        } else if let Operand::Tmp(dst) = do_op.result {
+            dst as usize
+        } else {
+            usize::MAX
+        };
+        a.mov(ARG0, MJ_VM);
+        a.ldr(ARG1, SP, OFF_ARGV + 8); // child_status
+        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16); // child_ret_ptr
+        a.mov_imm64(ARG3, ret_dst as u64);
+        load_out_ret(a, ARG4);
+        a.mov_imm64(ARG5, meta_ptr as u64);
+        a.call_abs(
+            CALL_TMP,
+            jit_resume_materialized_parent as *const () as usize,
+        );
+        a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
+        a.cmp(RET0, MJ_SCR1);
+        a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
+        a.b(lbl_exit_frame_done_no_cleanup);
+        a.bind(lbl_not_mat);
+    }
+
+    // Drop receiver Tmp (if any) and any produced Tmps that were NOT moved into args
+    if let UserCallReceiver::Tmp(recv_tmp) | UserCallReceiver::DynamicClosureTmp(recv_tmp) =
+        ucall.receiver
+    {
+        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, recv_tmp, lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+    }
+    for &t in &ucall.produced_tmps {
+        if !ucall.args.contains(&Operand::Tmp(t)) {
+            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+            emit_store_undef(a, abi, MJ_SLOTS, t);
+        }
+    }
+
+    // Check callee return status (`METHOD_EXIT_RETURN` vs exception/unwind!)
+    a.ldr(MJ_SCR0, SP, OFF_ARGV + 8);
+    a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
+    a.cmp(MJ_SCR0, MJ_SCR1);
+    let lbl_call_ok = a.label();
+    a.b_cond(Cond::Eq, lbl_call_ok);
+    // Drop any owned return value written before a destructor exception unwound!
+    a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
+    a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+    let lbl_unwind_drop_done = a.label();
+    a.mov_imm64(MJ_SCR0, 0xFF);
+    a.and(MJ_SCR0, ARG0, MJ_SCR0);
+    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_unwind_drop_done);
+    a.bl(lbl_stub_drop);
+    a.bind(lbl_unwind_drop_done);
+    // Exception/exit/bailout escaped from frameless callee!
+    if mode.is_frameless() {
+        a.b(lbl_exit_frame_done);
+    } else {
+        // Exit Framed JIT at `do_ip + 1` so `Vm::execute` handles `try/catch` at exact IP!
+        a.mov_imm64(RET0, (ucall.do_ip + 1) as u64);
+        a.b(lbl_exit_interp);
+    }
+
+    a.bind(lbl_call_ok);
+    if result_unused {
+        a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+        let lbl_done = a.label();
+        a.mov_imm64(MJ_SCR0, 0xFF);
+        a.and(MJ_SCR0, ARG0, MJ_SCR0);
+        a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+        a.bl(lbl_stub_drop);
+        a.bind(lbl_done);
+    } else if let Operand::Tmp(dst) = do_op.result {
+        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+    }
+
+    if is_dynamic_closure || !ucall.produced_tmps.is_empty() {
+        let lbl_after_abort = a.label();
+        a.b(lbl_after_abort);
+        if is_dynamic_closure {
+            a.bind(lbl_abort_post_closure);
+            a.mov(ARG0, MJ_VM);
+            a.ldr(ARG1, SP, OFF_PREV_CLOSURE);
+            a.call_abs(CALL_TMP, jit_restore_closure_obj as *const () as usize);
+        }
+        if !ucall.produced_tmps.is_empty() {
+            a.bind(lbl_abort);
+            for &t in &ucall.produced_tmps {
+                emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                emit_store_undef(a, abi, MJ_SLOTS, t);
+            }
+        }
+        a.b(slow_init);
+        a.bind(lbl_after_abort);
+    }
+}
+
+/// Resolve a static property's `RefCell<Zval>` cell pointer at compile time for
+/// `self::$prop` or `ClassName::$prop` when `ce.statics_ready` is already true.
+fn resolve_static_prop_cell(
+    vm: &Vm<'_>,
+    scope_id: Option<ClassId>,
+    op: &Op,
+    literals: &[Zval],
+) -> Option<usize> {
+    let Operand::Const(pi) = op.op2 else {
+        return None;
+    };
+    let Zval::Str(pname) = literals.get(pi as usize)? else {
+        return None;
+    };
+    let ce = if op.op1.is_unused() {
+        let mode = op.ext & 0xFF;
+        if mode == fetch_class::SELF {
+            crate::class::class_by_id(scope_id?)
+        } else {
+            return None;
+        }
+    } else if let Operand::Const(ci) = op.op1
+        && let Some(Zval::Str(cname)) = literals.get(ci as usize)
+    {
+        let b = cname.as_bytes();
+        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+        vm.classes
+            .get(trimmed.to_ascii_lowercase().as_slice())?
+            .clone()
+    } else {
+        return None;
+    };
+    if !ce.statics_ready.get() {
+        return None;
+    }
+    let info = ce.props.get(pname)?;
+    if !info.is_static() || info.has_hooks() {
+        return None;
+    }
+    let visible = if info.flags & acc::PUBLIC != 0 {
+        true
+    } else if info.flags & acc::PRIVATE != 0 {
+        scope_id == Some(info.ce)
+    } else {
+        scope_id.is_some_and(|sid| sid == ce.id || sid == info.ce)
+    };
+    if !visible {
+        return None;
+    }
+    let cell = ce.statics.get(info.slot as usize)?;
+    Some(Rc::as_ptr(cell) as usize)
+}
+
+fn resolve_static_prop_write(
+    vm: &Vm<'_>,
+    scope_id: Option<ClassId>,
+    abi: &ZvalAbi,
+    op: &Op,
+    literals: &[Zval],
+) -> Option<(usize, u32, Option<ClassId>)> {
+    let Operand::Const(pi) = op.op2 else {
+        return None;
+    };
+    let Zval::Str(pname) = literals.get(pi as usize)? else {
+        return None;
+    };
+    let ce = if op.op1.is_unused() {
+        let mode = op.ext & 0xFF;
+        if mode == fetch_class::SELF {
+            crate::class::class_by_id(scope_id?)
+        } else {
+            return None;
+        }
+    } else if let Operand::Const(ci) = op.op1
+        && let Some(Zval::Str(cname)) = literals.get(ci as usize)
+    {
+        let b = cname.as_bytes();
+        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+        vm.classes
+            .get(trimmed.to_ascii_lowercase().as_slice())?
+            .clone()
+    } else {
+        return None;
+    };
+    if !ce.statics_ready.get() {
+        return None;
+    }
+    let info = ce.props.get(pname)?;
+    if !info.is_static() || info.has_hooks() || info.is_readonly() {
+        return None;
+    }
+    let visible = if info.flags & acc::PUBLIC != 0 {
+        true
+    } else if info.flags & acc::PRIVATE != 0 {
+        scope_id == Some(info.ce)
+    } else {
+        scope_id.is_some_and(|sid| sid == ce.id || sid == info.ce)
+    };
+    if !visible {
+        return None;
+    }
+    if info.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET) != 0 && scope_id != Some(info.ce) {
+        return None;
+    }
+    let cell = ce.statics.get(info.slot as usize)?;
+    let cell_ptr = Rc::as_ptr(cell) as usize;
+    if let Some(ty) = &info.ty {
+        let tag_mask = type_decl_fast_tag_mask(abi, ty);
+        let target_ce = if ty.classes.is_empty() {
+            None
+        } else if ty.classes.len() == 1 {
+            match &ty.classes[0] {
+                crate::types::TypeClass::Name(cname) => {
+                    let b = cname.as_bytes();
+                    if b.eq_ignore_ascii_case(b"self") || b.eq_ignore_ascii_case(b"static") {
+                        Some(ce.id)
+                    } else {
+                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                        vm.classes
+                            .get(trimmed.to_ascii_lowercase().as_slice())
+                            .map(|c| c.id)
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if tag_mask != 0 || target_ce.is_some() {
+            return Some((cell_ptr, tag_mask, target_ce));
+        }
+        None
+    } else {
+        let all_plain =
+            abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
+        Some((cell_ptr, all_plain, None))
+    }
+}
+
+/// Resolve a `$this->prop` slot directly from `scope_ce.props` (invariant across
+/// `scope_ce` AND ALL plain subclasses!) with `property_cache` fallback.
+fn resolve_this_prop_slot(
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
+    cache_site: u32,
+    prop_name_op: Operand,
+    literals: &[Zval],
+) -> Option<usize> {
+    if let Some(sid) = scope_id
+        && let Operand::Const(ci) = prop_name_op
+        && let Some(Zval::Str(name)) = literals.get(ci as usize)
+        && let Some(slot) = crate::class::query_class_by_id(sid, |ce| {
+            let info = ce.props.get(name)?;
+            if !info.is_static() && info.hooks[0].is_none() && !info.is_virtual() {
+                Some(info.slot as usize)
+            } else {
+                None
+            }
+        })
+        .flatten()
+    {
+        return Some(slot);
+    }
+    if cache_site != 0
+        && let Some(ce_id) = expected_this_ce
+        && scope_id.is_none_or(|sid| sid == ce_id)
+    {
+        return oa.property_cache.get(cache_site, ce_id, scope_id);
+    }
+    None
+}
+
+/// Resolve a `$this->prop` write target `(slot, rhs_tag_mask, optional_single_class_id)`
+/// directly from `scope_ce.props` (invariant across ALL plain subclasses!) with
+/// `property_cache` fallback.
+#[allow(clippy::too_many_arguments)]
+fn resolve_this_prop_write(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    abi: &ZvalAbi,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
+    cache_site: u32,
+    prop_name_op: Operand,
+    literals: &[Zval],
+) -> Option<(usize, u32, Option<ClassId>)> {
+    if let Some(sid) = scope_id
+        && let Operand::Const(ci) = prop_name_op
+        && let Some(Zval::Str(name)) = literals.get(ci as usize)
+        && let Some(info) = crate::class::query_class_by_id(sid, |ce| {
+            let info = ce.props.get(name)?;
+            if !info.is_static()
+                && !info.has_hooks()
+                && !info.is_virtual()
+                && !info.is_readonly()
+                && (info.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET) == 0 || info.ce == sid)
+            {
+                Some((info.slot as usize, info.ty.clone()))
+            } else {
+                None
+            }
+        })
+        .flatten()
+    {
+        let (slot, ty_opt) = info;
+        if let Some(ty) = ty_opt {
+            let tag_mask = type_decl_fast_tag_mask(abi, &ty);
+            let target_ce = if ty.classes.is_empty() {
+                None
+            } else if ty.classes.len() == 1 {
+                match &ty.classes[0] {
+                    crate::types::TypeClass::Name(cname) => {
+                        let b = cname.as_bytes();
+                        if b.eq_ignore_ascii_case(b"self") || b.eq_ignore_ascii_case(b"static") {
+                            Some(sid)
+                        } else {
+                            let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                            vm.classes
+                                .get(trimmed.to_ascii_lowercase().as_slice())
+                                .map(|c| c.id)
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if tag_mask != 0 || target_ce.is_some() {
+                return Some((slot, tag_mask, target_ce));
+            }
+        } else {
+            let all_plain =
+                abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
+            return Some((slot, all_plain, None));
+        }
+    }
+    if cache_site != 0
+        && let Some(ce_id) = expected_this_ce
+        && scope_id.is_none_or(|sid| sid == ce_id)
+        && let Some((slot, accepted)) = oa.property_cache.get_write(cache_site, ce_id, scope_id)
+        && let Some((tag_mask, target_ce)) = property_write_type_guard(abi, accepted, None)
+    {
+        return Some((slot, tag_mask, target_ce));
+    }
+    None
+}
+
+fn property_write_type_guard(
+    abi: &ZvalAbi,
+    accepted: PropertyWrite,
+    target_ce: Option<ClassId>,
+) -> Option<(u32, Option<ClassId>)> {
+    let target_ce = target_ce.or_else(|| accepted.classes.map(|c| c[0]));
+    let tag_mask = type_mask_to_tag_mask(abi, accepted.mask);
+    if tag_mask != 0 || target_ce.is_some() {
+        Some((tag_mask, target_ce))
+    } else {
+        None
+    }
+}
+
+fn emit_guard_prop_write_type(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    rhs_op: Operand,
+    tag_mask: u32,
+    target_ce: Option<ClassId>,
+    slow: Label,
+) {
+    let lbl_ok = a.label();
+    emit_load_operand_tag(a, literals, rhs_op, MJ_SCR0, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+    a.b_cond(Cond::Eq, slow);
+    if tag_mask != 0 {
+        a.mov_imm64(MJ_SCR1, tag_mask as u64);
+        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_ok);
+    }
+    if let Some(ce_id) = target_ce
+        && matches!(rhs_op, Operand::Cv(_) | Operand::Tmp(_))
+    {
+        let idx = match rhs_op {
+            Operand::Cv(i) | Operand::Tmp(i) => i,
+            _ => unreachable!(),
+        };
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, slow);
+        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, idx, MJ_SCR3);
+        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+        a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
+        a.mov_imm64(MJ_SCR3, ce_id as u64);
+        a.cmp_w(MJ_SCR2, MJ_SCR3);
+        a.b_cond(Cond::Eq, lbl_ok);
+        a.mov(ARG0, MJ_SCR1);
+        a.mov_imm64(ARG1, ce_id as u64);
+        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+        a.cbnz(RET0, lbl_ok);
+    }
+    a.b(slow);
+    a.bind(lbl_ok);
+}
+
+fn resolve_folded_class_const(oa: &OpArray, scope_id: Option<ClassId>, op: &Op) -> Option<Zval> {
+    if !op.op1.is_unused() {
+        oa.class_constant_cache
+            .get_named_const_value(op.jmp, scope_id)
+    } else if (op.ext & 0xff) == fetch_class::SELF {
+        let cid = scope_id?;
+        if op.jmp != 0
+            && let Some(v) = oa
+                .class_constant_cache
+                .get_const_value(op.jmp, cid, scope_id)
+        {
+            return Some(v);
+        }
+        if let Operand::Const(ci) = op.op2
+            && let Some(Zval::Str(name)) = oa.literals.get(ci as usize)
+        {
+            return crate::class::query_class_by_id(cid, |ce| {
+                let c = ce.consts.get(name)?;
+                if c.flags & acc::DEPRECATED != 0 {
+                    return None;
+                }
+                let v = c.value.try_borrow().ok()?;
+                if v.is_undef() { None } else { Some(v.clone()) }
+            })
+            .flatten();
+        }
+        None
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Portable Frame / Operand / Property / Type Emitters
+// ============================================================================
+
+fn store_fi_or_depth(a: &mut Assembler, src: Reg) {
+    if let Some(r) = MJ_FI {
+        a.mov(r, src);
+    } else {
+        a.str(src, SP, OFF_FI_OR_DEPTH);
+    }
+}
+
+fn load_fi_or_depth(a: &mut Assembler, dst: Reg) {
+    if let Some(r) = MJ_FI {
+        a.mov(dst, r);
+    } else {
+        a.ldr(dst, SP, OFF_FI_OR_DEPTH);
+    }
+}
+
+fn store_out_ret(a: &mut Assembler, src: Reg) {
+    if let Some(r) = MJ_OUT_RET {
+        a.mov(r, src);
+    } else {
+        a.str(src, SP, OFF_OUT_RET);
+    }
+}
+
+fn load_out_ret(a: &mut Assembler, dst: Reg) {
+    if let Some(r) = MJ_OUT_RET {
+        a.mov(dst, r);
+    } else {
+        a.ldr(dst, SP, OFF_OUT_RET);
+    }
+}
+
+fn store_lits(a: &mut Assembler, src: Reg) {
+    if let Some(r) = MJ_LITS {
+        a.mov(r, src);
+    } else {
+        a.str(src, SP, OFF_LITS);
+    }
+}
+
+fn load_lits(a: &mut Assembler, dst: Reg) {
+    if let Some(r) = MJ_LITS {
+        a.mov(dst, r);
+    } else {
+        a.ldr(dst, SP, OFF_LITS);
+    }
+}
+
+fn make_slow(
+    a: &mut Assembler,
+    slow_sites: &mut Vec<SlowSite>,
+    ip: usize,
+    expected_next: usize,
+) -> Label {
+    let label = a.label();
+    slow_sites.push(SlowSite {
+        label,
+        ip,
+        expected_next,
+        exit_only: false,
+    });
+    label
+}
+
+fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: usize) -> Label {
+    let label = a.label();
+    slow_sites.push(SlowSite {
+        label,
+        ip: next_ip,
+        expected_next: next_ip,
+        exit_only: true,
+    });
+    label
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_op_slow(
+    a: &mut Assembler,
+    mode: EmitMode,
+    ip: usize,
+    expected_next: usize,
+    op_labels: &[Label],
+    lbl_dispatch_ip: Label,
+    lbl_exit_interp: Label,
+    lbl_exit_frame_done: Label,
+    lbl_exit_return_no_cleanup: Label,
+    lbl_exit_frame_done_no_cleanup: Label,
+) {
+    match mode {
+        EmitMode::Framed => {
+            a.mov(ARG0, MJ_VM);
+            load_fi_or_depth(a, ARG1);
+            a.mov_imm64(ARG2, ip as u64);
+            a.call_abs(CALL_TMP, jit_exec_op_slow as *const () as usize);
+            let lbl_ok = a.label();
+            a.cbz(RET1, lbl_ok);
+            a.cmp_imm(RET1, 2);
+            a.b_cond(Cond::Eq, lbl_exit_frame_done);
+            a.b(lbl_exit_interp);
+            a.bind(lbl_ok);
+            if expected_next < op_labels.len() {
+                a.mov_imm64(MJ_SCR3, expected_next as u64);
+                a.cmp(RET0, MJ_SCR3);
+                a.b_cond(Cond::Eq, op_labels[expected_next]);
+            }
+            a.b(lbl_dispatch_ip);
+        }
+        EmitMode::Frameless {
+            meta_ptr,
+            num_fe_iters,
+            ..
+        } => {
+            // Materialize the slow opcode with the caller positioned after its call.
+            a.str(MJ_SLOTS, SP, OFF_MAT_PKT);
+            a.str(MJ_THIS, SP, OFF_MAT_PKT + 8);
+            if num_fe_iters > 0 {
+                a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
+            } else {
+                a.mov_imm64(MJ_SCR0, 0);
+            }
+            a.str(MJ_SCR0, SP, OFF_MAT_PKT + 16);
+            load_out_ret(a, MJ_SCR0);
+            a.str(MJ_SCR0, SP, OFF_MAT_PKT + 24);
+            load_fi_or_depth(a, MJ_SCR0);
+            a.str(MJ_SCR0, SP, OFF_MAT_PKT + 32);
+            a.mov(ARG0, MJ_VM);
+            a.mov_imm64(ARG1, meta_ptr as u64);
+            a.mov_imm64(ARG2, ip as u64);
+            a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
+            a.call_abs(CALL_TMP, jit_frameless_materialize as *const () as usize);
+            a.mov_imm64(MJ_SCR3, METHOD_EXIT_RETURN as u64);
+            a.cmp(RET0, MJ_SCR3);
+            a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
+            a.b(lbl_exit_frame_done_no_cleanup);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn emit_stub_call_c_two_ret(a: &mut Assembler, addr: usize) {
+    a.stp_pre(Reg::Fp, Reg::Lr, SP, -16);
+    a.call_abs(CALL_TMP, addr);
+    a.ldp_post(Reg::Fp, Reg::Lr, SP, 16);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn emit_stub_call_c_two_ret(a: &mut Assembler, addr: usize) {
+    a.sub_imm(SP, SP, 8);
+    a.mov(ARG0, RET0);
+    a.mov(ARG1, RET1);
+    a.call_abs(CALL_TMP, addr);
+    a.add_imm(SP, SP, 8);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn emit_stub_call_c_void(a: &mut Assembler, addr: usize) {
+    a.stp_pre(Reg::Fp, Reg::Lr, SP, -16);
+    a.call_abs(CALL_TMP, addr);
+    a.ldp_post(Reg::Fp, Reg::Lr, SP, 16);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn emit_stub_call_c_void(a: &mut Assembler, addr: usize) {
+    a.sub_imm(SP, SP, 8);
+    a.call_abs(CALL_TMP, addr);
+    a.add_imm(SP, SP, 8);
+}
+
+fn is_readable_op(op: Operand) -> bool {
+    matches!(op, Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_))
+}
+
+fn is_inline_literal_copyable(val: &Zval) -> bool {
+    matches!(
+        val,
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+    )
+}
+
+fn raw_zval_words(val: &Zval) -> [u64; 2] {
+    unsafe { std::ptr::read(val as *const Zval as *const [u64; 2]) }
+}
+
+fn emit_store_undef(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32) {
+    a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
+    a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
+    a.stp_slot(MJ_SCR3, MJ_SCR4, base, slot_idx, MJ_SCR5);
+}
+
+fn emit_store_undef_at(a: &mut Assembler, abi: &ZvalAbi, base: Reg, off: u32) {
+    a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
+    a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
+    a.str(MJ_SCR3, base, off);
+    a.str(MJ_SCR4, base, off + 8);
+}
+
+fn emit_store_bool_const(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, val: bool) {
+    let raw = if val {
+        abi.raw_bool_true
+    } else {
+        abi.raw_bool_false
+    };
+    a.mov_imm64(MJ_SCR3, raw[0]);
+    a.mov_imm64(MJ_SCR4, raw[1]);
+    a.stp_slot(MJ_SCR3, MJ_SCR4, base, slot_idx, MJ_SCR5);
+}
+
+fn emit_operand_ptr(a: &mut Assembler, op: Operand, dst: Reg) {
+    match op {
+        Operand::Cv(i) | Operand::Tmp(i) => a.slot_addr(dst, MJ_SLOTS, i),
+        Operand::Const(i) => {
+            load_lits(a, dst);
+            a.slot_addr(dst, dst, i);
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn emit_load_operand_tag(a: &mut Assembler, literals: &[Zval], op: Operand, dst: Reg, tmp: Reg) {
+    match op {
+        Operand::Cv(i) | Operand::Tmp(i) => a.ldrb_slot(dst, MJ_SLOTS, i, tmp),
+        Operand::Const(i) => {
+            let tag = raw_zval_words(&literals[i as usize])[0] & 0xFF;
+            a.mov_imm64(dst, tag);
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn emit_resolve_cv_obj_props(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    obj_cv: u32,
+    cached_ce: ClassId,
+    slow: Label,
+) {
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+    a.b_cond(Cond::Ne, slow);
+    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
+    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
+    a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
+    a.mov_imm64(MJ_SCR2, cached_ce as u64);
+    a.cmp_w(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Ne, slow);
+    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
+    a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
+    a.tst_w(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Ne, slow);
+    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
+    a.cbnz(MJ_SCR1, slow);
+    a.str(MJ_SCR0, SP, OFF_CV_OBJ);
+    a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
+    let lbl_heap = a.label();
+    let lbl_done = a.label();
+    a.cmp_w_imm(MJ_SCR1, 3);
+    a.b_cond(Cond::Eq, lbl_heap);
+    a.cbz_w(MJ_SCR1, slow);
+    a.add_imm(MJ_SCR2, MJ_SCR0, abi.zobj_props_inline_off as u16);
+    a.b(lbl_done);
+    a.bind(lbl_heap);
+    a.ldr(MJ_SCR2, MJ_SCR0, abi.zobj_props_ptr_off);
+    a.bind(lbl_done);
+    a.str(MJ_SCR2, SP, OFF_CV_PROPS);
+}
+
+fn emit_guard_obj_slot_writable(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    obj_reg: Reg,
+    prop_slot: usize,
+    slow: Label,
+) {
+    a.ldr_w(MJ_SCR0, obj_reg, abi.zobj_flags_off);
+    let flag_mask = if prop_slot < 8 {
+        BLOCKED_OBJ_FLAGS
+    } else {
+        BLOCKED_OBJ_FLAGS | oflags::HAS_OVERFLOW_SLOT_FLAGS
+    };
+    a.mov_imm64(MJ_SCR1, flag_mask as u64);
+    a.tst_w(MJ_SCR0, MJ_SCR1);
+    a.b_cond(Cond::Ne, slow);
+    if prop_slot < 8 {
+        a.ldr_w(MJ_SCR0, obj_reg, abi.zobj_slot_flags_off);
+        a.mov_imm64(MJ_SCR1, 0xFu64 << (prop_slot * 4));
+        a.tst_w(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, slow);
+    }
+}
+
+fn emit_clone_defined_prop_to_slot(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    dst: u32,
+    slow: Label,
+    lbl_stub_clone: Label,
+) {
+    a.mov_imm64(MJ_SCR3, 0xFF);
+    a.and(MJ_SCR3, RET0, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
+    a.b_cond(Cond::Eq, slow);
+    let lbl_store = a.label();
+    a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
+    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_store);
+    a.bl(lbl_stub_clone);
+    a.bind(lbl_store);
+    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+}
+
+fn type_decl_fast_tag_mask(abi: &ZvalAbi, ty: &TypeDecl) -> u32 {
+    let mut m = 0u32;
+    if ty.mask & mask::NULL != 0 {
+        m |= 1u32 << abi.tag_null;
+    }
+    if ty.mask & (mask::FALSE | mask::TRUE) == (mask::FALSE | mask::TRUE) {
+        m |= 1u32 << abi.tag_bool;
+    }
+    if ty.mask & mask::LONG != 0 {
+        m |= 1u32 << abi.tag_long;
+    }
+    if ty.mask & mask::DOUBLE != 0 {
+        m |= 1u32 << abi.tag_double;
+    }
+    if ty.mask & mask::STRING != 0 {
+        m |= 0xFFFFu32;
+    }
+    if ty.mask & mask::ARRAY != 0 {
+        m |= 1u32 << abi.tag_arr;
+    }
+    if ty.mask & mask::OBJECT != 0 {
+        m |= 1u32 << abi.tag_obj;
+    }
+    m
+}
+
+fn resolve_single_type_class_id(
+    vm: &Vm<'_>,
+    scope_id: Option<ClassId>,
+    ty: &TypeDecl,
+) -> Option<ClassId> {
+    if ty.classes.len() != 1 {
+        return None;
+    }
+    match &ty.classes[0] {
+        crate::types::TypeClass::Name(cname) => {
+            let b = cname.as_bytes();
+            if b.eq_ignore_ascii_case(b"self") {
+                scope_id
+            } else if b.eq_ignore_ascii_case(b"static") {
+                None
+            } else {
+                let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                vm.classes
+                    .get(trimmed.to_ascii_lowercase().as_slice())
+                    .map(|c| c.id)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn emit_guard_param_present_and_typed(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    cv: u32,
+    ty: Option<&TypeDecl>,
+    cached_ce: u32,
+    decl_ce: Option<ClassId>,
+    slow: Label,
+) {
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, slow);
+    if let Some(ty) = ty {
+        emit_guard_typed_slot(a, abi, MJ_SLOTS, cv, ty, cached_ce, decl_ce, slow);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_guard_typed_slot(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    base: Reg,
+    slot_idx: u32,
+    ty: &TypeDecl,
+    cached_ce: u32,
+    decl_ce: Option<ClassId>,
+    slow: Label,
+) {
+    let tag_mask = type_decl_fast_tag_mask(abi, ty);
+    let lbl_ok = a.label();
+    a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+    a.b_cond(Cond::Eq, slow);
+    if tag_mask != 0 {
+        a.mov_imm64(MJ_SCR1, tag_mask as u64);
+        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_ok);
+    }
+    let check_callable = ty.mask & mask::CALLABLE != 0;
+    if cached_ce != 0 || decl_ce.is_some() || check_callable {
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, slow);
+        a.ldr_slot_payload(MJ_SCR1, base, slot_idx, MJ_SCR3);
+        if cached_ce != 0 || decl_ce.is_some() {
+            a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
+            if cached_ce != 0 {
+                a.mov_imm64(MJ_SCR3, cached_ce as u64);
+                a.cmp_w(MJ_SCR2, MJ_SCR3);
+                a.b_cond(Cond::Eq, lbl_ok);
+            }
+            if let Some(dce) = decl_ce {
+                if dce != cached_ce {
+                    a.mov_imm64(MJ_SCR3, dce as u64);
+                    a.cmp_w(MJ_SCR2, MJ_SCR3);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                }
+                a.mov(ARG0, MJ_SCR1);
+                a.mov_imm64(ARG1, dce as u64);
+                a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                a.cbnz(RET0, lbl_ok);
+            }
+        }
+        if check_callable {
+            a.ldr_slot_payload(ARG0, base, slot_idx, MJ_SCR3);
+            a.add_imm(ARG0, ARG0, abi.zobj_rc_delta as u16);
+            a.call_abs(CALL_TMP, jit_is_callable_obj as *const () as usize);
+            a.cbnz(RET0, lbl_ok);
+        }
+    }
+    a.b(slow);
+    a.bind(lbl_ok);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_guard_typed_operand(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: Operand,
+    ty: &TypeDecl,
+    cached_ce: u32,
+    decl_ce: Option<ClassId>,
+    slow: Label,
+) {
+    match op {
+        Operand::Cv(i) | Operand::Tmp(i) => {
+            emit_guard_typed_slot(a, abi, MJ_SLOTS, i, ty, cached_ce, decl_ce, slow);
+        }
+        Operand::Const(ci) => {
+            let v = &literals[ci as usize];
+            let ok = match v {
+                Zval::Null => ty.mask & mask::NULL != 0,
+                Zval::Bool(false) => ty.mask & mask::FALSE != 0,
+                Zval::Bool(true) => ty.mask & mask::TRUE != 0,
+                Zval::Long(_) => ty.mask & mask::LONG != 0,
+                Zval::Double(_) => ty.mask & mask::DOUBLE != 0,
+                Zval::Str(_) => ty.mask & mask::STRING != 0,
+                Zval::Arr(_) => ty.mask & mask::ARRAY != 0,
+                _ => false,
+            };
+            if !ok {
+                a.b(slow);
+            }
+        }
+        _ => a.b(slow),
+    }
+}
+
+fn emit_inline_return_operand(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: Operand,
+    slow: Label,
+    lbl_stub_clone: Label,
+    lbl_exit_return: Label,
+) {
+    match op {
+        Operand::Const(ci) if is_inline_literal_copyable(&literals[ci as usize]) => {
+            emit_load_const_cloned(a, abi, &literals[ci as usize], RET0, RET1, lbl_stub_clone);
+            load_out_ret(a, MJ_SCR3);
+            a.str(RET0, MJ_SCR3, 0);
+            a.str(RET1, MJ_SCR3, 8);
+            a.b(lbl_exit_return);
+        }
+        Operand::Tmp(i) => {
+            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
+            a.mov_imm64(MJ_SCR3, 0xFF);
+            a.and(MJ_SCR3, RET0, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+            a.b_cond(Cond::Eq, slow);
+            a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
+            a.b_cond(Cond::Eq, slow);
+            load_out_ret(a, MJ_SCR3);
+            a.str(RET0, MJ_SCR3, 0);
+            a.str(RET1, MJ_SCR3, 8);
+            emit_store_undef(a, abi, MJ_SLOTS, i);
+            a.b(lbl_exit_return);
+        }
+        Operand::Cv(i) => {
+            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
+            a.mov_imm64(MJ_SCR3, 0xFF);
+            a.and(MJ_SCR3, RET0, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+            a.b_cond(Cond::Eq, slow);
+            a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
+            a.b_cond(Cond::Eq, slow);
+            let lbl_clone_cv = a.label();
+            let move_mask = abi.scalar_tag_mask | 0xFFFFu32;
+            a.mov_imm64(MJ_SCR4, move_mask as u64);
+            a.test_bit_zero(MJ_SCR4, MJ_SCR3, lbl_clone_cv);
+            load_out_ret(a, MJ_SCR3);
+            a.str(RET0, MJ_SCR3, 0);
+            a.str(RET1, MJ_SCR3, 8);
+            emit_store_undef(a, abi, MJ_SLOTS, i);
+            a.b(lbl_exit_return);
+            a.bind(lbl_clone_cv);
+            a.bl(lbl_stub_clone);
+            load_out_ret(a, MJ_SCR3);
+            a.str(RET0, MJ_SCR3, 0);
+            a.str(RET1, MJ_SCR3, 8);
+            a.b(lbl_exit_return);
+        }
+        _ => a.b(slow),
+    }
+}
+
+fn emit_load_const_cloned(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    val: &Zval,
+    dst0: Reg,
+    dst1: Reg,
+    lbl_stub_clone: Label,
+) {
+    let [w0, w1] = raw_zval_words(val);
+    a.mov_imm64(dst0, w0);
+    a.mov_imm64(dst1, w1);
+    if !matches!(
+        val,
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+    ) {
+        let tag = (w0 & 0xFF) as u8;
+        if tag < abi.str_tag_limit && (tag & 4) != 0 {
+            // Immortal/static string: zero rc traffic!
+        } else if tag < abi.str_tag_limit {
+            a.ldr(MJ_SCR3, dst1, 0);
+            a.add_imm(MJ_SCR3, MJ_SCR3, 1);
+            a.str(MJ_SCR3, dst1, 0);
+        } else {
+            debug_assert!(dst0 == RET0 && dst1 == RET1);
+            a.bl(lbl_stub_clone);
+        }
+    }
+}
+
+fn emit_guard_scalar_slot(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, slow: Label) {
+    a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
+    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+    a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+}
+
+fn emit_guard_safe_overwrite_or_str(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    base: Reg,
+    slot_idx: u32,
+    slow: Label,
+) {
+    // Allow Undef/Null/Bool/Long/Double/Str/Arr/Obj (all < 32); reject Ref/Indirect/Res/Enum/Lazy.
+    a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
+    let safe_mask = abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
+    a.mov_imm64(MJ_SCR1, safe_mask as u64);
+    a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+}
+
+/// Overwrite `base[slot_idx]` with the owned new `Zval` in `(RET0, RET1)`, then
+/// drop the previous value via `lbl_stub_drop`. If a destructor was queued/threw,
+/// branches to `dtor_exit` (at `next_ip`, with the new value already installed).
+fn emit_overwrite_slot_and_drop(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    base: Reg,
+    slot_idx: u32,
+    lbl_stub_drop: Label,
+    dtor_exit: Label,
+) {
+    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+    a.ldp_slot(ARG0, ARG1, base, slot_idx, MJ_SCR3);
+    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+    a.stp_slot(MJ_SCR0, MJ_SCR1, base, slot_idx, MJ_SCR3);
+    let lbl_done = a.label();
+    a.mov_imm64(MJ_SCR0, 0xFF);
+    a.and(MJ_SCR0, ARG0, MJ_SCR0);
+    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+    a.bl(lbl_stub_drop);
+    a.cbnz(RET0, dtor_exit);
+    a.bind(lbl_done);
+}
+
+fn emit_drop_slot_already_guarded(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    base: Reg,
+    slot_idx: u32,
+    lbl_stub_drop: Label,
+) {
+    let lbl_done = a.label();
+    a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
+    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
+    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+    a.ldp_slot(ARG0, ARG1, base, slot_idx, MJ_SCR3);
+    a.bl(lbl_stub_drop);
+    a.bind(lbl_done);
+}
+
+fn emit_check_and_drop_slot_safe(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    base: Reg,
+    slot_idx: u32,
+    slow: Label,
+    lbl_stub_drop: Label,
+) {
+    emit_guard_safe_overwrite_or_str(a, abi, base, slot_idx, slow);
+    emit_drop_slot_already_guarded(a, abi, base, slot_idx, lbl_stub_drop);
+}
+
+fn emit_consume_two_tmps(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    op1: Operand,
+    op2: Operand,
+    lbl_stub_drop: Label,
+) {
+    if let Operand::Tmp(t) = op1 {
+        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, t);
+    }
+    if let Operand::Tmp(t) = op2
+        && op2 != op1
+    {
+        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, t);
+    }
+}
+
+fn emit_guard_plain_value(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: Operand,
+    slow: Label,
+) {
+    match op {
+        Operand::Const(ci) => {
+            let v = &literals[ci as usize];
+            if matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+                a.b(slow);
+            }
+        }
+        Operand::Cv(i) | Operand::Tmp(i) => {
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+            a.b_cond(Cond::Eq, slow);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+            a.b_cond(Cond::Eq, slow);
+            let plain_mask = (abi.scalar_tag_mask & !(1u32 << abi.tag_undef))
+                | 0xFFFFu32
+                | (1u32 << abi.tag_arr)
+                | (1u32 << abi.tag_obj);
+            a.mov_imm64(MJ_SCR1, plain_mask as u64);
+            a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+        }
+        _ => a.b(slow),
+    }
+}
+
+fn emit_read_owned_value(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: Operand,
+    dst0: Reg,
+    dst1: Reg,
+    lbl_stub_clone: Label,
+) {
+    debug_assert!(dst0 == RET0 && dst1 == RET1);
+    match op {
+        Operand::Tmp(i) => {
+            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
+            emit_store_undef(a, abi, MJ_SLOTS, i);
+        }
+        Operand::Cv(i) => {
+            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
+            let lbl_done = a.label();
+            a.mov_imm64(MJ_SCR3, 0xFF);
+            a.and(MJ_SCR3, RET0, MJ_SCR3);
+            a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
+            a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_done);
+            a.bl(lbl_stub_clone);
+            a.bind(lbl_done);
+        }
+        Operand::Const(i) => {
+            let lit = &literals[i as usize];
+            if is_inline_literal_copyable(lit) {
+                emit_load_const_cloned(a, abi, lit, RET0, RET1, lbl_stub_clone);
+            } else {
+                load_lits(a, MJ_SCR3);
+                a.ldp_slot(RET0, RET1, MJ_SCR3, i, MJ_SCR4);
+                a.bl(lbl_stub_clone);
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn emit_load_long_or_slow(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: Operand,
+    dst: Reg,
+    tmp: Reg,
+    slow: Label,
+) {
+    match op {
+        Operand::Const(i) => {
+            if let Zval::Long(n) = literals[i as usize] {
+                a.mov_imm64(dst, n as u64);
+            } else {
+                a.b(slow);
+            }
+        }
+        Operand::Cv(i) | Operand::Tmp(i) => {
+            a.ldrb_slot(tmp, MJ_SLOTS, i, MJ_SCR4);
+            a.cmp_w_imm(tmp, abi.tag_long as u16);
+            a.b_cond(Cond::Ne, slow);
+            a.ldr_slot_payload(dst, MJ_SLOTS, i, MJ_SCR4);
+        }
+        _ => a.b(slow),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_truth_branch(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: Operand,
+    lbl_true: Label,
+    lbl_false: Label,
+    slow: Label,
+    lbl_stub_drop: Label,
+) {
+    if let Operand::Const(ci) = op {
+        let truth = match &literals[ci as usize] {
+            Zval::Null => Some(false),
+            Zval::Bool(b) => Some(*b),
+            Zval::Long(n) => Some(*n != 0),
+            Zval::Str(s) => Some(!s.is_empty() && s.as_bytes() != b"0"),
+            _ => None,
+        };
+        match truth {
+            Some(true) => a.b(lbl_true),
+            Some(false) => a.b(lbl_false),
+            None => a.b(slow),
+        }
+        return;
+    }
+
+    let (slot_idx, is_tmp) = match op {
+        Operand::Cv(i) => (i, false),
+        Operand::Tmp(i) => (i, true),
+        _ => {
+            a.b(slow);
+            return;
+        }
+    };
+
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot_idx, MJ_SCR3);
+
+    let lbl_not_bool = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.tag_bool as u16);
+    a.b_cond(Cond::Ne, lbl_not_bool);
+    a.slot_addr(MJ_SCR1, MJ_SLOTS, slot_idx);
+    a.ldrb(MJ_SCR2, MJ_SCR1, abi.bool_byte_offset);
+    if is_tmp {
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.cbnz_w(MJ_SCR2, lbl_true);
+    a.b(lbl_false);
+
+    a.bind(lbl_not_bool);
+    let lbl_not_null = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+    a.b_cond(Cond::Ne, lbl_not_null);
+    if is_tmp {
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.b(lbl_false);
+
+    a.bind(lbl_not_null);
+    let lbl_not_long = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
+    a.b_cond(Cond::Ne, lbl_not_long);
+    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
+    if is_tmp {
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.cbnz(MJ_SCR1, lbl_true);
+    a.b(lbl_false);
+
+    a.bind(lbl_not_long);
+    let lbl_not_str = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, lbl_not_str);
+    a.ldp_slot(MJ_SCR1, MJ_SCR2, MJ_SLOTS, slot_idx, MJ_SCR3);
+    a.ldr_w(MJ_SCR0, MJ_SCR2, 16);
+    let lbl_str_nonzero = a.label();
+    a.cbnz_w(MJ_SCR0, lbl_str_nonzero);
+    if is_tmp {
+        a.mov(ARG0, MJ_SCR1);
+        a.mov(ARG1, MJ_SCR2);
+        a.bl(lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.b(lbl_false);
+
+    a.bind(lbl_str_nonzero);
+    let lbl_str_len1 = a.label();
+    a.cmp_w_imm(MJ_SCR0, 1);
+    a.b_cond(Cond::Eq, lbl_str_len1);
+    if is_tmp {
+        a.mov(ARG0, MJ_SCR1);
+        a.mov(ARG1, MJ_SCR2);
+        a.bl(lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.b(lbl_true);
+
+    a.bind(lbl_str_len1);
+    a.mov(ARG0, MJ_SCR1);
+    a.mov(ARG1, MJ_SCR2);
+    a.call_abs(CALL_TMP, jit_str_len1_truthy as *const () as usize);
+    if is_tmp {
+        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
+        a.bl(lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+    }
+    a.cbnz(RET0, lbl_true);
+    a.b(lbl_false);
+
+    a.bind(lbl_not_str);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
+    a.b_cond(Cond::Ne, slow);
+    a.ldr_slot_payload(ARG0, MJ_SLOTS, slot_idx, MJ_SCR3);
+    a.call_abs(CALL_TMP, jit_arr_is_nonempty as *const () as usize);
+    if is_tmp {
+        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
+        a.bl(lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+    }
+    a.cbnz(RET0, lbl_true);
+    a.b(lbl_false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_strict_identity(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op1: Operand,
+    op2: Operand,
+    lbl_eq: Label,
+    lbl_ne: Label,
+    slow: Label,
+) {
+    match op1 {
+        Operand::Cv(i) | Operand::Tmp(i) => a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, i, MJ_SCR4),
+        Operand::Const(i) => {
+            let [w0, w1] = raw_zval_words(&literals[i as usize]);
+            a.mov_imm64(MJ_SCR0, w0);
+            a.mov_imm64(MJ_SCR1, w1);
+        }
+        _ => {
+            a.b(slow);
+            return;
+        }
+    }
+    match op2 {
+        Operand::Cv(i) | Operand::Tmp(i) => a.ldp_slot(MJ_SCR2, MJ_SCR3, MJ_SLOTS, i, MJ_SCR4),
+        Operand::Const(i) => {
+            let [w0, w1] = raw_zval_words(&literals[i as usize]);
+            a.mov_imm64(MJ_SCR2, w0);
+            a.mov_imm64(MJ_SCR3, w1);
+        }
+        _ => {
+            a.b(slow);
+            return;
+        }
+    }
+
+    a.mov_imm64(MJ_SCR4, 0xFF);
+    a.and(MJ_SCR5, MJ_SCR2, MJ_SCR4);
+    a.and(MJ_SCR4, MJ_SCR0, MJ_SCR4);
+
+    a.cmp_w_imm(MJ_SCR4, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_w_imm(MJ_SCR4, abi.tag_ref as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_w_imm(MJ_SCR5, abi.tag_undef as u16);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_w_imm(MJ_SCR5, abi.tag_ref as u16);
+    a.b_cond(Cond::Eq, slow);
+
+    let lbl_op1_not_str = a.label();
+    a.cmp_w_imm(MJ_SCR4, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, lbl_op1_not_str);
+    a.cmp_w_imm(MJ_SCR5, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, lbl_ne);
+    a.cmp(MJ_SCR1, MJ_SCR3);
+    a.b_cond(Cond::Eq, lbl_eq);
+    a.ldr_w(MJ_SCR4, MJ_SCR1, 16);
+    a.ldr_w(MJ_SCR5, MJ_SCR3, 16);
+    a.cmp_w(MJ_SCR4, MJ_SCR5);
+    a.b_cond(Cond::Ne, lbl_ne);
+    a.mov(ARG0, MJ_SCR0);
+    a.mov(ARG1, MJ_SCR1);
+    a.mov(ARG2, MJ_SCR2);
+    a.mov(ARG3, MJ_SCR3);
+    a.call_abs(CALL_TMP, jit_str_eq_raw as *const () as usize);
+    a.cbnz(RET0, lbl_eq);
+    a.b(lbl_ne);
+
+    a.bind(lbl_op1_not_str);
+    a.cmp_w_imm(MJ_SCR5, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Lo, lbl_ne);
+    a.cmp_w(MJ_SCR4, MJ_SCR5);
+    a.b_cond(Cond::Ne, lbl_ne);
+
+    a.cmp_w_imm(MJ_SCR4, abi.tag_null as u16);
+    a.b_cond(Cond::Eq, lbl_eq);
+    let lbl_not_long = a.label();
+    a.cmp_w_imm(MJ_SCR4, abi.tag_long as u16);
+    a.b_cond(Cond::Ne, lbl_not_long);
+    a.cmp(MJ_SCR1, MJ_SCR3);
+    a.b_cond(Cond::Eq, lbl_eq);
+    a.b(lbl_ne);
+
+    a.bind(lbl_not_long);
+    let lbl_not_bool = a.label();
+    a.cmp_w_imm(MJ_SCR4, abi.tag_bool as u16);
+    a.b_cond(Cond::Ne, lbl_not_bool);
+    let shift = ((abi.bool_byte_offset % 8) * 8) as u8;
+    let (r_a, r_b) = if abi.bool_byte_offset < 8 {
+        (MJ_SCR0, MJ_SCR2)
+    } else {
+        (MJ_SCR1, MJ_SCR3)
+    };
+    if shift > 0 {
+        a.lsr_imm(MJ_SCR4, r_a, shift);
+        a.lsr_imm(MJ_SCR5, r_b, shift);
+    } else {
+        a.mov(MJ_SCR4, r_a);
+        a.mov(MJ_SCR5, r_b);
+    }
+    a.mov_imm64(MJ_SCR0, 1);
+    a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
+    a.and(MJ_SCR5, MJ_SCR5, MJ_SCR0);
+    a.cmp_w(MJ_SCR4, MJ_SCR5);
+    a.b_cond(Cond::Eq, lbl_eq);
+    a.b(lbl_ne);
+
+    a.bind(lbl_not_bool);
+    a.cmp_w_imm(MJ_SCR4, abi.tag_obj as u16);
+    a.b_cond(Cond::Ne, slow);
+    a.cmp(MJ_SCR1, MJ_SCR3);
+    a.b_cond(Cond::Eq, lbl_eq);
+    a.b(lbl_ne);
+}
+
+fn typecheck_fast_tag_mask(abi: &ZvalAbi, ext: u32) -> Option<u32> {
+    let bool_bits = ext & (mask::FALSE | mask::TRUE);
+    if bool_bits != 0 && bool_bits != (mask::FALSE | mask::TRUE) {
+        return None;
+    }
+    let mut m = 0u32;
+    if ext & mask::NULL != 0 {
+        m |= 1u32 << abi.tag_null;
+    }
+    if bool_bits != 0 {
+        m |= 1u32 << abi.tag_bool;
+    }
+    if ext & mask::LONG != 0 {
+        m |= 1u32 << abi.tag_long;
+    }
+    if ext & mask::DOUBLE != 0 {
+        m |= 1u32 << abi.tag_double;
+    }
+    if ext & mask::STRING != 0 {
+        m |= 0xFFFFu32;
+    }
+    if ext & mask::ARRAY != 0 {
+        m |= 1u32 << abi.tag_arr;
+    }
+    if ext & mask::OBJECT != 0 {
+        m |= 1u32 << abi.tag_obj;
+    }
+    Some(m)
+}
+
+fn type_mask_to_tag_mask(abi: &ZvalAbi, ty_mask: u32) -> u32 {
+    if ty_mask == 0 {
+        return 0;
+    }
+    let mut m = 0u32;
+    if ty_mask & mask::NULL != 0 {
+        m |= 1u32 << abi.tag_null;
+    }
+    if ty_mask & (mask::FALSE | mask::TRUE) == (mask::FALSE | mask::TRUE) {
+        m |= 1u32 << abi.tag_bool;
+    }
+    if ty_mask & mask::LONG != 0 {
+        m |= 1u32 << abi.tag_long;
+    }
+    if ty_mask & mask::DOUBLE != 0 {
+        m |= 1u32 << abi.tag_double;
+    }
+    if ty_mask & mask::STRING != 0 {
+        m |= 0xFFFFu32;
+    }
+    if ty_mask & mask::ARRAY != 0 {
+        m |= 1u32 << abi.tag_arr;
+    }
+    if ty_mask & mask::OBJECT != 0 {
+        m |= 1u32 << abi.tag_obj;
+    }
+    m
+}

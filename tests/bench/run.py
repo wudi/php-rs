@@ -20,7 +20,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIN = os.environ.get("PHP_RS", os.path.join(ROOT, "target/release/php-rs"))
-REF = os.environ.get("REF_PHP", "/opt/homebrew/bin/php")
+REF = os.environ.get("REF_PHP", os.path.join(ROOT, "target/php-reference-8.5.14-dev/sapi/cli/php"))
 REPS = 5
 REF_ON = True
 PLAIN = False

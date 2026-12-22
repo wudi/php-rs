@@ -16,9 +16,11 @@ laravel/src and wordpress/wp-includes. Missing corpora fail --matrix and
 --interpreter-only runs. PHP_RS and REF_PHP override the executables.
 """
 import argparse
+import hashlib
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -39,8 +41,9 @@ NEEDS = {
 
 def parse_result(cmd, status, stdout, stderr):
     lines = stdout.strip().splitlines()
-    if status != 0 or not lines:
-        raise RuntimeError(f"{' '.join(cmd)} exited {status}\n{stdout[-2000:]}{stderr[-2000:]}")
+    if status != 0 or len(lines) != 1 or stderr:
+        raise RuntimeError(f"{' '.join(cmd)} exited {status}, expected one JSON line and no stderr\n"
+                           f"{stdout[-2000:]}{stderr[-2000:]}")
     data = json.loads(lines[-1])
     if not isinstance(data, dict) or "ms" not in data or "check" not in data:
         raise RuntimeError(f"incomplete result from {cmd[0]}: {data!r}")
@@ -108,10 +111,12 @@ def run_detailed(cmd):
         out.seek(0)
         err.seek(0)
         stdout = out.read()
-        ms, check = parse_result(cmd, child.returncode, stdout, err.read())
+        stderr = err.read()
+        ms, check = parse_result(cmd, child.returncode, stdout, stderr)
         passes = json.loads(stdout.strip().splitlines()[-1]).get("passes_ms", [ms])
     rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    return ms, check, {"ms": ms, "passes_ms": passes, "wall_ms": wall_ms, "peak_rss_bytes": rss}
+    return ms, check, {"ms": ms, "passes_ms": passes, "wall_ms": wall_ms, "peak_rss_bytes": rss,
+                       "exit_status": child.returncode, "stderr": stderr}
 
 
 def profile(name, commands, directory):
@@ -152,13 +157,18 @@ def profile(name, commands, directory):
 def measure(commands, reps, details=None):
     samples = {name: [] for name in commands}
     expected = None
+    order = list(commands)
     for iteration in range(reps + 1):
-        for name in reversed(commands) if iteration % 2 else commands:
+        # Reversing three arms always leaves the baseline in the middle.
+        # Keep PHP first for the warmup, then rotate each measured group.
+        offset = iteration % len(order)
+        for position, name in enumerate(order[offset:] + order[:offset]):
             if details is None:
                 ms, check = run_once(commands[name])
             else:
                 ms, check, trial = run_detailed(commands[name])
-                details.setdefault(name, []).append(dict(trial, warmup=iteration == 0, check=check))
+                details.setdefault(name, []).append(
+                    dict(trial, warmup=iteration == 0, position=position, check=check))
             encoded = json.dumps(check)
             if iteration == 0 and name == "php":
                 expected = encoded
@@ -167,6 +177,17 @@ def measure(commands, reps, details=None):
             if iteration:
                 samples[name].append(ms)
     return {name: statistics.median(times) for name, times in samples.items()}
+
+
+def fingerprints(prefixes):
+    result = {}
+    for name, command in prefixes.items():
+        digest = hashlib.sha256()
+        with open(shutil.which(command[0]) or command[0], "rb") as binary:
+            for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(chunk)
+        result[name] = digest.hexdigest()
+    return result
 
 
 def main(argv):
@@ -217,6 +238,7 @@ def main(argv):
         if args.baseline:
             prefixes["baseline"] = [args.baseline, "-n"]
         prefixes["php-rs"] = [PHP_RS, "-n"]
+    binaries = fingerprints(prefixes) if args.trials else None
     head = f"{'workload (ms)':30}{'php':>9}"
     head += "".join(f"{ref:>10}" for ref in list(refs)[1:])
     if args.baseline:
@@ -273,6 +295,8 @@ def main(argv):
     if args.profile_dir and not profiled and not failed:
         print("No workloads available to profile", file=sys.stderr)
         return 1
+    if args.trials and binaries != fingerprints(prefixes):
+        raise RuntimeError("interpreter binary changed during measurement")
     if results and not failed:
         def ratio_to(key):
             return statistics.geometric_mean(row["php-rs"] / row[key] for row in results.values())
@@ -285,7 +309,8 @@ def main(argv):
         print(summary)
     if args.trials:
         with open(args.trials, "w") as f:
-            json.dump({"corpora": CORPORA, "warm": args.warm, "workloads": trials}, f, indent=2)
+            json.dump({"corpora": CORPORA, "warm": args.warm, "binaries_sha256": binaries,
+                       "workloads": trials}, f, indent=2)
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=2, sort_keys=True)

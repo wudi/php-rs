@@ -39,3 +39,30 @@ namespace Shadow {
     function is_array($value) { return 'shadow'; }
     var_dump(is_array([]), \is_array([]), native_array([]));
 }
+namespace CachedPredicate {
+    function check($value) {
+        return [is_null($value), is_bool($value), is_int($value), is_integer($value),
+            is_long($value), is_float($value), is_double($value), is_string($value),
+            is_array($value), is_object($value), is_scalar($value)];
+    }
+    function checkRef(&$value) {
+        return [is_null($value), is_string($value), is_array($value)];
+    }
+    $stream = fopen('php://memory', 'r+');
+    foreach ([null, true, 7, 1.25, 's', [], new \stdClass, $stream] as $value) {
+        echo json_encode([check($value), checkRef($value)]), "\n";
+    }
+    fclose($stream);
+    echo json_encode(check($stream)), "\n";
+
+    function firstSite($value) { return is_array($value); }
+    var_dump(firstSite([]));
+    if (true) {
+        function is_array($value) { return 'late'; }
+    }
+    var_dump(firstSite([]), is_array([]), check([]));
+    for ($i = 0; $i < 3; ++$i) {
+        var_dump(is_array($i), is_int(value: $i), is_string(...['s']));
+        is_null($i);
+    }
+}

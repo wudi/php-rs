@@ -2277,10 +2277,15 @@ fn parse_document(xml: &[u8], reject_dtd: bool, recover: bool) -> Result<Documen
     let mut tokens = xmlparser::Tokenizer::from(text.as_ref());
     while let Some(token) = tokens.next() {
         match token.map_err(|_| XmlError::Invalid)? {
-            xmlparser::Token::DtdStart { .. } | xmlparser::Token::EmptyDtd { .. } => {
+            xmlparser::Token::DtdStart { name, .. } | xmlparser::Token::EmptyDtd { name, .. } => {
                 if reject_dtd {
-                    // Inspect the root Envelope element's namespace declaration without loading the DTD.
-                    let version = rejected_envelope_version(tokens);
+                    // libxml's DTD node also participates in PHP's search for an Envelope.
+                    // Inspect the root's namespace declaration without loading the DTD.
+                    let version = if name.as_str() == "Envelope" {
+                        None
+                    } else {
+                        rejected_envelope_version(tokens)
+                    };
                     return Err(XmlError::Dtd(version));
                 }
                 break;

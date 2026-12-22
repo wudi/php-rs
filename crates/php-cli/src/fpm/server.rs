@@ -1015,10 +1015,10 @@ fn handle(
     }
     // Heap counters are thread-local (mem.rs), so this resets only this
     // worker's request. Must run before build_vm applies the ini, since
-    // lowering memory_limit compares it against the live figure.
+    // lowering memory_limit compares it against the live figure. Even an
+    // unlimited request can inspect live allocations and their peak.
     let _request = php_engine::RequestGuard::begin();
     php_engine::mem::reset_request();
-    php_engine::mem::set_fast_fpm_accounting(true);
     // A php-fpm child serves one request with one executor, then the next
     // request starts from a fresh one: reset_thread_state cleared the class
     // table, so a reused Vm would resolve stale ClassIds into an empty vec.
@@ -1095,9 +1095,6 @@ fn handle(
     // `init_request_info` applies PHP_VALUE before request startup, while the
     // previous request's shutdown flag is still set.
     apply_fastcgi_ini(vm, &req);
-    if php_engine::mem::limit() < 64 * 1024 * 1024 {
-        php_engine::mem::set_fast_fpm_accounting(false);
-    }
     vm.capture_output();
     php_engine::Vm::capture_stderr();
     // `php_request_startup`: this worker leaves the idle set (the reference's

@@ -41,9 +41,19 @@ pub struct BoxArray(KernelBox<ArrayData<BOX_REQUEST>>);
 impl ArrayHandle {
     #[inline]
     pub fn new(table: ZArray) -> Self {
-        let allocation = FixedHeader::new();
-        let _physical = allocation.physical_scope();
-        Self(KernelRc::new(ArrayData { table, allocation }))
+        Self::new_with(|| table)
+    }
+
+    #[inline]
+    pub(super) fn new_with(build: impl FnOnce() -> ZArray) -> Self {
+        #[cfg(test)]
+        let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
+        let allocation = FixedHeader::new_slab();
+        let table = build();
+        let owner = KernelRc::new(ArrayData { table, allocation });
+        #[cfg(test)]
+        observation.attach(KernelRc::as_ptr(&owner) as usize);
+        Self(owner)
     }
     #[inline]
     pub fn make_mut(owner: &mut Self) -> &mut ZArray {
@@ -52,9 +62,12 @@ impl ArrayHandle {
         }
         // Allocates before cloning buckets, or moves the descriptor when
         // disassociating Weak owners. Both allocate a fresh physical header.
-        let allocation = FixedHeader::new();
-        let _physical = allocation.physical_scope();
+        #[cfg(test)]
+        let observation = crate::mem::SlabObservation::new(SHARED_REQUEST, true);
+        let allocation = FixedHeader::new_slab();
         let data = KernelRc::make_mut(&mut owner.0);
+        #[cfg(test)]
+        observation.attach(std::ptr::from_ref(data) as usize);
         data.allocation = allocation;
         &mut data.table
     }
@@ -113,9 +126,13 @@ impl WeakArray {
 impl BoxArray {
     #[inline]
     pub fn new(table: ZArray) -> Self {
-        let allocation = FixedHeader::new();
-        let _physical = allocation.physical_scope();
-        Self(KernelBox::new(ArrayData { table, allocation }))
+        #[cfg(test)]
+        let observation = crate::mem::SlabObservation::new(BOX_REQUEST, true);
+        let allocation = FixedHeader::new_slab();
+        let owner = KernelBox::new(ArrayData { table, allocation });
+        #[cfg(test)]
+        observation.attach(std::ptr::from_ref(&*owner) as usize);
+        Self(owner)
     }
     #[inline]
     pub fn into_inner(owner: Self) -> ZArray {
@@ -127,11 +144,15 @@ impl BoxArray {
 
 impl Clone for BoxArray {
     fn clone(&self) -> Self {
-        let allocation = FixedHeader::new();
-        let _physical = allocation.physical_scope();
+        #[cfg(test)]
+        let observation = crate::mem::SlabObservation::new(BOX_REQUEST, true);
+        let allocation = FixedHeader::new_slab();
         let mut data = (*self.0).clone();
         data.allocation = allocation;
-        Self(KernelBox::new(data))
+        let owner = KernelBox::new(data);
+        #[cfg(test)]
+        observation.attach(std::ptr::from_ref(&*owner) as usize);
+        Self(owner)
     }
 }
 

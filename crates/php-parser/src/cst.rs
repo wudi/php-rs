@@ -26,14 +26,14 @@ pub(crate) struct PackedPositions {
 #[derive(Clone, Copy)]
 struct Positions {
     start: usize,
-    // One-based indices of the first and last terminal nodes, or zero for
+    // One-based indices of the first and last tokens, or zero for
     // subtrees that contain only empty productions.
     first: usize,
     last: usize,
 }
 
 impl PackedPositions {
-    // This only occurs after the tree has grown beyond 32-bit node indices.
+    // This only occurs after a node or token index exceeds the packed range.
     // The other two words then store an index into the wide positions table.
     const WIDE: u32 = u32::MAX;
 
@@ -110,10 +110,7 @@ impl Cst<'_> {
     }
 
     fn edge(&self, index: usize) -> Option<&Token> {
-        let Node::Term { token } = self.nodes[index.checked_sub(1)?] else {
-            unreachable!("cached boundary points to a terminal");
-        };
-        Some(self.token(token))
+        Some(self.token(index.checked_sub(1)?))
     }
 }
 
@@ -121,6 +118,7 @@ impl Cst<'_> {
 pub(super) struct Builder {
     nodes: Vec<Node>,
     stack: Vec<Node>,
+    last_shifted: usize,
     wide: Vec<Positions>,
 }
 
@@ -128,45 +126,41 @@ impl<'a> BuildTree<'a> for Builder {
     type Output = Cst<'a>;
 
     fn shift(&mut self, token: usize) {
+        self.last_shifted = token + 1;
         self.stack.push(Node::Term { token });
     }
 
+    #[inline]
     fn reduce(&mut self, ridx: u8, count: u8) {
-        let pop = self.stack.len() - usize::from(count);
-        let start = self.nodes.len();
-        let children = &self.stack[pop..];
-
-        // A terminal child gets its index as it is copied to the buffer.
-        // A nonterminal child already records the terminals in its subtree.
-        let edge = |(i, node): (usize, &Node), last| {
-            let index = match *node {
-                Node::Term { .. } => start + i + 1,
-                Node::Nonterm { positions, .. } => {
-                    let pos = positions.get(&self.wide);
-                    if last { pos.last } else { pos.first }
-                }
-            };
-            (index != 0).then_some(index)
-        };
-        let first = children
-            .iter()
-            .enumerate()
-            .find_map(|v| edge(v, false))
-            .unwrap_or(0);
-        let last = children
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|v| edge(v, true))
-            .unwrap_or(0);
-        let positions = PackedPositions::pack(Positions { start, first, last }, &mut self.wide);
-        self.nodes.extend_from_slice(children);
-        self.stack.truncate(pop);
-        self.stack.push(Node::Nonterm {
-            ridx,
-            count,
-            positions,
-        });
+        // Fixed arities let the optimizer inline the child copy and unroll
+        // the boundary search for the common short productions.
+        match count {
+            0 => self.reduce_nodes(ridx, 0),
+            1 => {
+                // The parent's edges are identical, including empty subtrees.
+                // Replace the top in place and save its old value as the child.
+                let child = self.stack.last_mut().unwrap();
+                let start = self.nodes.len();
+                let (first, last) = match *child {
+                    Node::Term { token } => (token + 1, token + 1),
+                    Node::Nonterm { positions, .. } => {
+                        let pos = positions.get(&self.wide);
+                        (pos.first, pos.last)
+                    }
+                };
+                let positions =
+                    PackedPositions::pack(Positions { start, first, last }, &mut self.wide);
+                self.nodes.push(*child);
+                *child = Node::Nonterm {
+                    ridx,
+                    count,
+                    positions,
+                };
+            }
+            2 => self.reduce_nodes(ridx, 2),
+            3 => self.reduce_nodes(ridx, 3),
+            _ => self.reduce_nodes(ridx, count),
+        }
     }
 
     fn finish(mut self, tokens: &'a [Token]) -> Cst<'a> {
@@ -180,9 +174,97 @@ impl<'a> BuildTree<'a> for Builder {
     }
 }
 
+impl Builder {
+    #[inline(always)]
+    fn reduce_nodes(&mut self, ridx: u8, count: u8) {
+        let pop = self.stack.len() - usize::from(count);
+        let start = self.nodes.len();
+        let children = &self.stack[pop..];
+
+        // A reduction consumes a suffix of the stack. If it contains a
+        // terminal, its right edge is always the last token shifted, even
+        // when the production ends in nullable rules.
+        let first = children
+            .iter()
+            .find_map(|node| match *node {
+                Node::Term { token } => Some(token + 1),
+                Node::Nonterm { positions, .. } => {
+                    let first = positions.get(&self.wide).first;
+                    (first != 0).then_some(first)
+                }
+            })
+            .unwrap_or(0);
+        let last = if first == 0 { 0 } else { self.last_shifted };
+        let positions = PackedPositions::pack(Positions { start, first, last }, &mut self.wide);
+        self.nodes.extend_from_slice(children);
+        self.stack.truncate(pop);
+        self.stack.push(Node::Nonterm {
+            ridx,
+            count,
+            positions,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_boundaries_match_descendant_tokens() {
+        fn verify<'a>(tree: &'a Cst<'_>, node: &Node) -> Option<(&'a Token, &'a Token)> {
+            if let Node::Term { token } = *node {
+                let t = tree.token(token);
+                return Some((t, t));
+            }
+            let mut edges = None;
+            for child in tree.children(node) {
+                if let Some((first, last)) = verify(tree, child) {
+                    edges.get_or_insert((first, last)).1 = last;
+                }
+            }
+            assert_eq!(tree.first(node), edges.map(|(first, _)| first));
+            assert_eq!(tree.last(node), edges.map(|(_, last)| last));
+            edges
+        }
+
+        for src in [
+            &b"<?php /* empty */"[..],
+            b"<?php $a = []; $b = [42, /* gap */];",
+            b"<?php function f() {} /* gap */ if ($x) { f(); } // trailing",
+            b"<?php #[A] class C { function m($x) { return $x{0}; } }",
+        ] {
+            let (tokens, errors) = php_lexer::tokenize_and_errors(src, true);
+            let tree = crate::parse_tree_with_offsets(src, &tokens, errors, true).unwrap();
+            verify(&tree, tree.root());
+        }
+    }
+
+    #[test]
+    fn unit_reductions_keep_both_rules_and_their_token() {
+        use crate::rules::{R_EXPR, R_SCALAR};
+
+        for src in [&b"<?php echo /* gap */ 42;"[..], b"<?php $x{42};"] {
+            let (tokens, errors) = php_lexer::tokenize_and_errors(src, true);
+            let tree = crate::parse_tree_with_offsets(src, &tokens, errors, true).unwrap();
+            let expr = tree
+                .nodes
+                .iter()
+                .find(|n| {
+                    matches!(n, Node::Nonterm { ridx, .. } if u32::from(*ridx) == R_EXPR)
+                        && tree.first(n).is_some_and(|t| t.text(src) == b"42")
+                })
+                .unwrap();
+            let [scalar @ Node::Nonterm { ridx, .. }] = tree.children(expr) else {
+                panic!("expected a single scalar in the expression");
+            };
+            assert_eq!(u32::from(*ridx), R_SCALAR);
+            let [Node::Term { token }] = tree.children(scalar) else {
+                panic!("expected a single token in the scalar");
+            };
+            assert_eq!(tree.token(*token).text(src), b"42");
+        }
+    }
 
     #[test]
     fn wide_positions_round_trip() {

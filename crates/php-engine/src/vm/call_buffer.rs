@@ -26,6 +26,20 @@ impl<T> FrameControlBuffer<T> {
         Self::new()
     }
 
+    #[inline(always)]
+    pub(crate) fn install_payload(&mut self, values: OwnedVec<T>) {
+        self.values = Some(values);
+    }
+
+    #[inline(always)]
+    pub(crate) fn take_nonempty_payload(&mut self) -> Option<OwnedVec<T>> {
+        if self.values.as_ref().is_some_and(|v| v.capacity() > 0) {
+            self.values.take()
+        } else {
+            None
+        }
+    }
+
     // Native fiber switches park and restore frame buffers.
     #[cfg(not(target_os = "wasi"))]
     #[inline(always)]

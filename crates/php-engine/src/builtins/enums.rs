@@ -63,9 +63,7 @@ fn make_case(vm: &mut Vm, ce: &Rc<ClassEntry>, name: &ZStr) -> Option<Zval> {
     props.resize(n.max(props.len()), Zval::Undef);
     let o = ZObj::new(ce.clone(), props, Extra::None);
     o.set_flag(oflags::ENUM_CASE);
-    for f in o.slot_flags.borrow_mut().iter_mut() {
-        *f |= crate::object::SLOT_RO_INIT;
-    }
+    o.set_all_slot_flags(o.props.borrow().len(), crate::object::SLOT_RO_INIT);
     let z = Zval::Obj(o);
     if let Some(v) = ce.enum_cases.borrow().get(name) {
         return Some(v.clone());

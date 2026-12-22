@@ -2,6 +2,11 @@
 $corpora = getenv('PHPRS_CORPORA') ?: dirname(__DIR__, 3) . '/target/lsp-corpora';
 function is_utf8_charset($blog_charset = null) { return true; }
 function get_option($option, $default = false) { return $option === 'blog_charset' ? 'UTF-8' : $default; }
+// Recent HTML processors call wp_has_noncharacters() when editing attributes.
+$utf8 = $corpora . '/wordpress/wp-includes/utf8.php';
+if (is_file($utf8)) {
+    require $utf8;
+}
 require $corpora . '/wordpress/wp-includes' . '/plugin.php';
 require $corpora . '/wordpress/wp-includes' . '/formatting.php';
 require $corpora . '/wordpress/wp-includes' . '/kses.php';

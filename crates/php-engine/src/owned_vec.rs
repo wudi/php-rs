@@ -1,8 +1,7 @@
 //! Typed allocation ownership backed by [`crate::kernel::vec::KernelVec`].
 //!
 //! Small buffers (`<= 3072` bytes) are served from the thread-local
-//! `RequestHeap` slab allocator with zero OS `malloc`/`free` and zero TLS
-//! heap-model simulation.
+//! `RequestHeap` slab allocator. The vector owns its logical capacity charge.
 
 #![forbid(unsafe_code)]
 
@@ -139,10 +138,9 @@ impl<T> OwnedVec<T> {
 impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
     #[inline]
     pub(crate) fn with_packed_capacity(capacity: usize) -> Self {
-        let mut slots = Self::with_capacity(capacity);
-        if capacity != 0 {
-            slots.values.set_packed_flag(true);
-        }
+        let mut slots = Self::new();
+        slots.values.set_packed_flag(true);
+        slots.reserve_exact(capacity);
         slots
     }
 
@@ -154,6 +152,18 @@ impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         debug_assert!(capacity >= iter.len());
         let mut slots = Self::with_packed_capacity(capacity);
         slots.values.extend_from_iter(iter);
+        slots
+    }
+
+    #[inline]
+    pub(crate) fn from_packed_fill_with(
+        capacity: usize,
+        count: usize,
+        mut f: impl FnMut() -> crate::array_storage::ArraySlot<crate::zval::Zval>,
+    ) -> Self {
+        debug_assert!(capacity >= count);
+        let mut slots = Self::with_packed_capacity(capacity);
+        slots.values.resize_with(count, &mut f);
         slots
     }
 }

@@ -72,3 +72,31 @@ class ItemCleanup {
 $box->items = [new ItemCleanup];
 storeItem($box, 0, 60);
 var_dump($box->items);
+
+// A packed append can reuse a bucket only after separating shared arrays.
+// A failed guard must leave a temporary available to the ordinary write.
+function appendItem($box, $value) { $box->items[] = $value; }
+function appendPair($box, $key) { $box->items[] = [$key, $key + 1]; }
+$box = new DirectItems;
+$before = $box->items;
+for ($i = 0; $i < 10; ++$i) {
+    appendItem($box, [$i]);
+    appendPair($box, $i);
+}
+var_dump($before, count($box->items), $box->items[7], $box->items[8], $box->items[16]);
+$box->items = [1];
+$box->items[] = $box->items;
+$box->items[] = new ItemCleanup;
+var_dump($box->items[1]);
+unset($box->items[2]);
+appendPair($box, 4);
+var_dump(array_keys($box->items), $box->items[3]);
+$alias =& $box->items;
+appendItem($box, ['shared']);
+var_dump($alias[4]);
+foreach ([new GuardedItems, new FrozenItems] as $obj) {
+    try {
+        appendItem($obj, [5]);
+    } catch (Error $e) { echo $e->getMessage(), "\n"; }
+    var_dump($obj->items);
+}

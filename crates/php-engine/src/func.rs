@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::args::Arguments as CallArgs;
@@ -182,11 +183,20 @@ macro_rules! fast_builtins {
         pub(crate) enum FastBuiltin { $($variant),+ }
 
         impl FastBuiltin {
-            fn from_name(name: &[u8]) -> Option<Self> {
+            pub(crate) fn from_name(name: &[u8]) -> Option<Self> {
                 match name {
                     $($name => Some(Self::$variant),)+
                     _ => None,
                 }
+            }
+
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            pub(crate) fn from_u8(v: u8) -> Option<Self> {
+                const ALL: &[FastBuiltin] = &[$(FastBuiltin::$variant),+];
+                ALL.get(v as usize).copied()
             }
         }
     };
@@ -229,6 +239,7 @@ fast_builtins! {
     IsCallable => b"is_callable",
     GetClass => b"get_class",
     ClassExists => b"class_exists",
+    Microtime => b"microtime",
     InterfaceExists => b"interface_exists",
     MethodExists => b"method_exists",
     Rawurlencode => b"rawurlencode",
@@ -239,6 +250,7 @@ fast_builtins! {
     IsA => b"is_a",
     IsSubclassOf => b"is_subclass_of",
     Strtr => b"strtr",
+    Intdiv => b"intdiv",
     MbStrlen => b"mb_strlen",
     MbCheckEncoding => b"mb_check_encoding",
     MbStrtolower => b"mb_strtolower",
@@ -258,6 +270,24 @@ fast_builtins! {
     IsDouble => b"is_double",
 }
 
+impl FastBuiltin {
+    /// Shared by direct compile-time predicates and resolved namespace fallbacks.
+    pub(crate) fn typecheck_mask(self) -> Option<u32> {
+        use crate::types::mask;
+        Some(match self {
+            Self::IsNull => mask::NULL,
+            Self::IsBool => mask::BOOL,
+            Self::IsInt | Self::IsInteger | Self::IsLong => mask::LONG,
+            Self::IsFloat | Self::IsDouble => mask::DOUBLE,
+            Self::IsString => mask::STRING,
+            Self::IsArray => mask::ARRAY,
+            Self::IsObject => mask::OBJECT,
+            Self::IsScalar => mask::BOOL | mask::LONG | mask::DOUBLE | mask::STRING,
+            _ => return None,
+        })
+    }
+}
+
 struct PositionalParams {
     by_value: u32,
     untyped_receives: u32,
@@ -266,6 +296,7 @@ struct PositionalParams {
 struct SharedFunc {
     positional_values: std::cell::OnceCell<PositionalParams>,
     fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
+    plain_binary_leaf: Cell<u8>,
     func: Func,
     _allocation: FixedHeader<FUNC_REQUEST>,
 }
@@ -282,6 +313,7 @@ impl FuncRef {
         Self(Rc::new(SharedFunc {
             positional_values: std::cell::OnceCell::new(),
             fast_builtin: std::cell::OnceCell::new(),
+            plain_binary_leaf: Cell::new(0),
             func,
             _allocation: allocation,
         }))
@@ -294,6 +326,7 @@ impl FuncRef {
         let shared = Rc::get_mut(&mut this.0).expect("unique function after copying");
         shared.fast_builtin.take();
         shared.positional_values.take();
+        shared.plain_binary_leaf.set(0);
         &mut shared.func
     }
 
@@ -364,6 +397,26 @@ impl FuncRef {
         })
     }
 
+    #[inline]
+    pub(crate) fn accepts_plain_binary_leaf(&self) -> bool {
+        match self.0.plain_binary_leaf.get() {
+            1 => true,
+            2 => false,
+            _ => {
+                let eligible = self.params.len() == 2
+                    && self.params.iter().all(|param| {
+                        !param.by_ref
+                            && param.ty.is_none()
+                            && param.default.is_none()
+                            && !param.variadic
+                    })
+                    && self.ret_type.is_none();
+                self.0.plain_binary_leaf.set(if eligible { 1 } else { 2 });
+                eligible
+            }
+        }
+    }
+
     pub(crate) fn as_ptr(&self) -> *const Func {
         std::ptr::from_ref(&self.0.func)
     }
@@ -372,7 +425,6 @@ impl FuncRef {
         Rc::ptr_eq(&left.0, &right.0)
     }
 
-    #[cfg(test)]
     pub(crate) fn downgrade(&self) -> WeakFuncRef {
         WeakFuncRef(Rc::downgrade(&self.0))
     }
@@ -398,10 +450,10 @@ impl std::fmt::Debug for FuncRef {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct WeakFuncRef(std::rc::Weak<SharedFunc>);
+/// Non-owning resolution of a function held by the request's function table.
+#[derive(Clone, Debug)]
+pub struct WeakFuncRef(std::rc::Weak<SharedFunc>);
 
-#[cfg(test)]
 impl WeakFuncRef {
     pub(crate) fn upgrade(&self) -> Option<FuncRef> {
         self.0.upgrade().map(FuncRef)

@@ -2,15 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
+use crate::case_dispatch::CaseDispatch;
 use crate::class::ClassId;
 use crate::constexpr::CExpr;
-use crate::func::FuncRef;
+use crate::func::{FuncRef, WeakFuncRef};
 use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
+use std::sync::OnceLock;
 
 /// Return emitted when control reaches the end of a function body.
 pub(crate) const IMPLICIT_RETURN: u32 = 1;
@@ -52,6 +54,12 @@ pub enum Opcode {
     Concat,
     BwOr,
     BwAnd,
+    /// Internal superinstruction for integer bitwise-and followed by FetchDimR.
+    FusedBitAndFetchDim,
+    /// Internal superinstruction for integer bitwise-and, FetchDimR, Add and Assign.
+    FusedBitAndFetchDimAdd,
+    /// Internal superinstruction for array FeFetchR, Add, Assign and backedge.
+    FusedFeFetchAdd,
     BwXor,
     Pow,
     BwNot,
@@ -121,12 +129,14 @@ pub enum Opcode {
     JmpNull,
     /// `switch` comparison: result = (op1 == op2), op1 kept
     Case,
-    /// `match` strict comparison
+    /// `match` strict comparison. A nonzero jmp is the miss edge for a
+    /// CV subject at the start of a folded integer/string chain.
     CaseStrict,
     MatchError,
 
     // arrays
-    /// op1 = first value (or Unused), op2 = key; ext bit0 = by-ref
+    /// op1 = first value (or Unused), op2 = key; ext bit0 = by-ref,
+    /// remaining bits = initial table size hint (zero for the minimum).
     InitArray,
     AddArrayElement,
     AddArrayUnpack,
@@ -296,7 +306,7 @@ pub enum Opcode {
 }
 
 // Keep the dispatch byte at the start of each instruction.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(C)]
 pub struct Op {
     pub code: Opcode,
@@ -314,6 +324,15 @@ pub struct Op {
 pub(crate) const FUSE_NEXT_BRANCH: u32 = 1 << 31;
 /// Compound writes handled by the integer result-producing path.
 pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
+/// Mark a literal property read followed by an integer reduction.
+pub(crate) const FUSE_PROPERTY_REDUCTION: u32 = 1 << 30;
+/// Mark a count followed by an integer accumulator update.
+pub(crate) const FUSE_COUNT_ADD: u32 = 1 << 29;
+/// Mark an integer accumulator update fused with its loop increment and test.
+pub(crate) const FUSE_INTEGER_LOOP: u32 = 1 << 28;
+pub(crate) const FUSE_INTEGER_ACCUM_LOOP: u32 = 1 << 27;
+/// Mark a pure scalar expression feeding a unary numeric user call.
+pub(crate) const FUSE_PURE_NUMERIC_CALL: u32 = 1 << 26;
 
 /// Resolve both successors of a boolean used by a forward conditional.
 /// A short-circuit jump reaches that conditional only on its taken arm.
@@ -403,9 +422,199 @@ fn mark_adjacent_branches(ops: &mut [Op]) {
     }
 }
 
+fn mark_fused_integer_loops(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(4) {
+        let add = &ops[ip];
+        let assign = &ops[ip + 1];
+        let increment = &ops[ip + 2];
+        let compare = &ops[ip + 3];
+        let branch = &ops[ip + 4];
+        if add.code == Opcode::Add
+            && add.ext == 0
+            && matches!(add.op1, Operand::Cv(_))
+            && matches!(add.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+            && increment.code == Opcode::PostInc
+            && increment.result.is_unused()
+            && increment.ext == FUSE_NEXT_BRANCH
+            && matches!(increment.op1, Operand::Cv(_))
+            && increment.op1 != add.op1
+            && compare.code == Opcode::IsSmaller
+            && compare.op1 == increment.op1
+            && matches!(compare.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(compare.result, Operand::Tmp(_))
+            && compare.result != add.result
+            && branch.code == Opcode::JmpNz
+            && branch.op1 == compare.result
+            && branch.jmp as usize == ip
+        {
+            ops[ip].ext = FUSE_INTEGER_LOOP;
+        } else if add.code == Opcode::Add
+            && add.ext == 0
+            && let Operand::Cv(counter) = increment.op1
+            && add.op1 == Operand::Cv(counter)
+            && matches!(add.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::AssignOp
+            && assign.op1 != Operand::Cv(counter)
+            && matches!(assign.op1, Operand::Cv(_))
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+            && assign.ext == Opcode::Add as u32
+            && increment.code == Opcode::PostInc
+            && increment.result.is_unused()
+            && increment.ext == FUSE_NEXT_BRANCH
+            && compare.code == Opcode::IsSmaller
+            && compare.op1 == increment.op1
+            && matches!(compare.op2, Operand::Cv(_) | Operand::Const(_))
+            && matches!(compare.result, Operand::Tmp(_))
+            && compare.result != add.result
+            && branch.code == Opcode::JmpNz
+            && branch.op1 == compare.result
+            && branch.jmp as usize == ip
+        {
+            ops[ip].ext = FUSE_INTEGER_ACCUM_LOOP;
+        }
+    }
+}
+
+fn mark_fused_bitand_dimensions(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(1) {
+        if ip + 3 < ops.len() {
+            let fetch = ops[ip + 1].clone();
+            let add = ops[ip + 2].clone();
+            let assign = ops[ip + 3].clone();
+            let previous = &mut ops[ip];
+            if previous.code == Opcode::BwAnd
+                && fetch.code == Opcode::FetchDimR
+                && matches!(fetch.ext, 0 | 1)
+                && fetch.op2 == previous.result
+                && matches!(previous.result, Operand::Tmp(_))
+                && matches!(fetch.result, Operand::Tmp(_))
+                && matches!(fetch.op1, Operand::Cv(_) | Operand::Const(_))
+                && add.code == Opcode::Add
+                && add.op2 == fetch.result
+                && matches!(add.op1, Operand::Cv(_))
+                && matches!(add.result, Operand::Tmp(_))
+                && assign.code == Opcode::Assign
+                && assign.op1 == add.op1
+                && assign.op2 == add.result
+                && assign.result.is_unused()
+            {
+                previous.code = Opcode::FusedBitAndFetchDimAdd;
+                continue;
+            }
+        }
+        let fetch = ops[ip + 1].clone();
+        let previous = &mut ops[ip];
+        if previous.code == Opcode::BwAnd
+            && fetch.code == Opcode::FetchDimR
+            && matches!(fetch.ext, 0 | 1)
+            && fetch.op2 == previous.result
+            && matches!(previous.result, Operand::Tmp(_))
+            && matches!(fetch.result, Operand::Tmp(_))
+            && matches!(fetch.op1, Operand::Cv(_) | Operand::Const(_))
+        {
+            previous.code = Opcode::FusedBitAndFetchDim;
+        }
+    }
+}
+
+fn mark_fused_foreach_reductions(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(3) {
+        let fetch = ops[ip].clone();
+        let add = ops[ip + 1].clone();
+        let assign = ops[ip + 2].clone();
+        let jump = ops[ip + 3].clone();
+        let Operand::Cv(value) = fetch.op2 else {
+            continue;
+        };
+        if fetch.code == Opcode::FeFetchR
+            && fetch.result.is_unused()
+            && matches!(fetch.op1, Operand::Tmp(_))
+            && add.code == Opcode::Add
+            && add.op1 != fetch.op2
+            && add.op2 == fetch.op2
+            && matches!(add.op1, Operand::Cv(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+            && jump.code == Opcode::Jmp
+            && jump.jmp as usize == ip
+            && let Operand::Cv(acc) = add.op1
+            && acc != value
+        {
+            ops[ip].code = Opcode::FusedFeFetchAdd;
+        }
+    }
+}
+
+fn mark_fused_property_reductions(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(2) {
+        let fetch = ops[ip].clone();
+        let add = ops[ip + 1].clone();
+        let assign = ops[ip + 2].clone();
+        if fetch.code == Opcode::FetchObjR
+            && fetch.ext != 0
+            && matches!(fetch.result, Operand::Tmp(_))
+            && add.code == Opcode::Add
+            && add.op2 == fetch.result
+            && matches!(add.op1, Operand::Cv(_))
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+        {
+            ops[ip].jmp = FUSE_PROPERTY_REDUCTION;
+        }
+    }
+}
+
+fn mark_fused_count_add(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(2) {
+        let count = &ops[ip];
+        let add = &ops[ip + 1];
+        let assign = &ops[ip + 2];
+        if count.code == Opcode::Count
+            && matches!(count.op1, Operand::Cv(_))
+            && matches!(count.result, Operand::Tmp(_))
+            && add.code == Opcode::Add
+            && matches!(add.op1, Operand::Cv(_))
+            && add.op2 == count.result
+            && matches!(add.result, Operand::Tmp(_))
+            && assign.code == Opcode::Assign
+            && assign.op1 == add.op1
+            && assign.op2 == add.result
+            && assign.result.is_unused()
+        {
+            ops[ip].jmp = FUSE_COUNT_ADD;
+        }
+    }
+}
+
 fn mark_adjacent_property_consumers(ops: &mut [Op]) {
     for ip in 0..ops.len().saturating_sub(1) {
         let read = &ops[ip];
+        if read.code == Opcode::AssignObj && read.jmp != 0 {
+            // OP_DATA has no jump target. Mark a following cacheable write
+            // to the same receiver without changing either site's cache index.
+            let adjacent = matches!(&ops[ip + 1..], [data, next, rhs, ..]
+                if data.code == Opcode::OpData
+                    && next.code == Opcode::AssignObj
+                    && next.jmp != 0
+                    && next.op1 == read.op1
+                    && rhs.code == Opcode::OpData
+                    && matches!(rhs.op1, Operand::Cv(_) | Operand::Const(_)));
+            ops[ip + 1].jmp = u32::from(adjacent);
+            continue;
+        }
         if !matches!(read.code, Opcode::FetchObjR | Opcode::FetchObjIs) || read.ext == 0 {
             continue;
         }
@@ -433,21 +642,41 @@ fn mark_adjacent_property_consumers(ops: &mut [Op]) {
 /// Bound per-site scanning and generated argument copies. The call opcode
 /// follows the last send. Stop before any operand that may require evaluation.
 pub(crate) fn adjacent_call_end(ops: &[Op], ip: usize) -> Option<usize> {
-    const MAX_POSITIONAL: usize = 8;
-    for (index, op) in ops[ip + 1..].iter().take(MAX_POSITIONAL + 1).enumerate() {
+    positional_call_end::<false>(ops, ip)
+}
+
+// A dynamic callback can receive the calling object as an argument. Keep
+// FETCH_THIS out of the direct frame path, which only accepts CVs and literals.
+fn positional_call_end<const ALLOW_THIS: bool>(ops: &[Op], ip: usize) -> Option<usize> {
+    let mut pos = ip + 1;
+    for arg in 1..=8 {
+        let mut op = ops.get(pos)?;
         if op.code == Opcode::DoFcall {
-            return Some(ip + index + 1);
+            return Some(pos);
         }
-        if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
+        if ALLOW_THIS && op.code == Opcode::FetchThis && matches!(op.result, Operand::Tmp(_)) {
+            let tmp = op.result;
+            pos += 1;
+            op = ops.get(pos)?;
+            if op.code != Opcode::SendVarEx
+                || op.op1 != tmp
+                || op.ext != (crate::compile::expr::SEND_THIS | arg)
+            {
+                return None;
+            }
+        } else if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
             || !matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-            || op.op2 != Operand::Unused
             || op.ext & crate::compile::expr::SEND_FROM_CALL != 0
-            || (op.ext & crate::compile::expr::SEND_ARGS) as usize != index + 1
+            || op.ext & crate::compile::expr::SEND_ARGS != arg
         {
-            break;
+            return None;
         }
+        if !op.op2.is_unused() {
+            return None;
+        }
+        pos += 1;
     }
-    None
+    (ops.get(pos)?.code == Opcode::DoFcall).then_some(pos)
 }
 
 /// A positional builtin call can also read a literal property of a local
@@ -492,6 +721,32 @@ fn property_call_span(ops: &[Op]) -> Option<u32> {
     None
 }
 
+/// A single scalar arithmetic expression can feed a unary numeric leaf call.
+/// Runtime guards keep non-integer conversions on the original opcode path.
+fn pure_numeric_call(ops: &[Op]) -> bool {
+    let [init, expr, send, call, ..] = ops else {
+        return false;
+    };
+    matches!(
+        init.code,
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName
+    ) && matches!(init.op2, Operand::Const(_))
+        && matches!(
+            expr.code,
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::BwAnd
+        )
+        && matches!(expr.op1, Operand::Cv(_) | Operand::Const(_))
+        && matches!(expr.op2, Operand::Cv(_) | Operand::Const(_))
+        && matches!(expr.result, Operand::Tmp(_))
+        && send.code == Opcode::SendVal
+        && send.op1 == expr.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_FROM_CALL == 0
+        && (send.ext & crate::compile::expr::SEND_ARGS) == 1
+        && call.code == Opcode::DoFcall
+        && call.result != expr.result
+}
+
 /// Keep the original instructions so the VM can resume at any send/call
 /// boundary.
 fn mark_adjacent_calls(ops: &mut [Op]) {
@@ -512,12 +767,22 @@ fn mark_adjacent_calls(ops: &mut [Op]) {
                 | Opcode::InitDynamicCall
         ) {
             ops[ip].jmp = adjacent_call_end(ops, ip).map_or(0, |end| (end - ip) as u32);
+            if ops[ip].code == Opcode::InitDynamicCall && ops[ip].jmp == 0 {
+                ops[ip].ext =
+                    positional_call_end::<true>(ops, ip).map_or(0, |end| (end - ip) as u32);
+            }
             if matches!(
                 ops[ip].code,
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName
             ) {
                 ops[ip].ext = if ops[ip].jmp == 0 {
-                    property_call_span(&ops[ip..]).unwrap_or(0)
+                    property_call_span(&ops[ip..]).unwrap_or_else(|| {
+                        if pure_numeric_call(&ops[ip..]) {
+                            FUSE_PURE_NUMERIC_CALL
+                        } else {
+                            0
+                        }
+                    })
                 } else {
                     0
                 };
@@ -664,8 +929,17 @@ struct ClassMemberCacheSite {
 }
 
 #[derive(Debug, Default)]
+struct ClassConstValueSite {
+    entry: std::cell::RefCell<Option<(ClassId, Option<ClassId>, Zval)>>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct ClassMemberCache {
-    slots: Box<[ClassMemberCacheSite]>,
+    slots: OnceCell<Box<[ClassMemberCacheSite]>>,
+    /// Direct resolved value cache for `FetchClassConstant` sites. Lazily
+    /// allocated only on constant caches; zero overhead for method caches.
+    const_values: OnceCell<Box<[ClassConstValueSite]>>,
+    count: u32,
     dirty: Cell<bool>,
 }
 
@@ -737,16 +1011,21 @@ impl ClassMemberCache {
     }
 
     fn with_slots(count: u32) -> Self {
-        if count == 0 {
-            return Self::default();
-        }
-        let _metadata = crate::mem::pause();
         Self {
-            slots: (0..count)
-                .map(|_| ClassMemberCacheSite::default())
-                .collect(),
-            dirty: Cell::new(false),
+            count,
+            ..Self::default()
         }
+    }
+
+    /// A method can have many call and constant sites without ever being run.
+    /// Keep the site count for prepared opcodes and allocate only on insertion.
+    fn sites(&self) -> &[ClassMemberCacheSite] {
+        self.slots.get_or_init(|| {
+            let _metadata = crate::mem::pause();
+            (0..self.count)
+                .map(|_| ClassMemberCacheSite::default())
+                .collect()
+        })
     }
 
     #[inline]
@@ -761,7 +1040,7 @@ impl ClassMemberCache {
         class: ClassId,
         scope: Option<ClassId>,
     ) -> Option<usize> {
-        let site = &self.slots[slot as usize - 1];
+        let site = &self.slots.get()?[slot as usize - 1];
         if let Some(entry) = site.e0.get() {
             if entry.class == class && (entry.scope.is_none() || entry.scope == scope) {
                 return Some(entry.index);
@@ -788,8 +1067,30 @@ impl ClassMemberCache {
 
     #[inline]
     pub(crate) fn get_named(&self, slot: u32) -> Option<(ClassId, usize)> {
-        let entry = self.slots[slot as usize - 1].e0.get()?;
+        let entry = self.slots.get()?[slot as usize - 1].e0.get()?;
         Some((entry.class, entry.index))
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn entries_at(&self, slot: u32) -> Vec<(ClassId, usize)> {
+        let mut out = Vec::new();
+        let Some(slots) = self.slots.get() else {
+            return out;
+        };
+        let Some(site) = slots.get(slot as usize - 1) else {
+            return out;
+        };
+        for cell in [&site.e0, &site.e1, &site.e2, &site.e3] {
+            if let Some(entry) = cell.get()
+                && !out.iter().any(|&(c, _)| c == entry.class)
+            {
+                out.push((entry.class, entry.index));
+            }
+        }
+        out
     }
 
     pub(crate) fn insert(&self, slot: u32, class: ClassId, index: usize) {
@@ -803,7 +1104,7 @@ impl ClassMemberCache {
         scope: Option<ClassId>,
         index: usize,
     ) {
-        let site = &self.slots[slot as usize - 1];
+        let site = &self.sites()[slot as usize - 1];
         let entry = ClassMemberCacheEntry {
             class,
             scope,
@@ -832,17 +1133,76 @@ impl ClassMemberCache {
         self.dirty.set(true);
     }
 
+    fn const_value_sites(&self) -> &[ClassConstValueSite] {
+        self.const_values.get_or_init(|| {
+            let _metadata = crate::mem::pause();
+            (0..self.count)
+                .map(|_| ClassConstValueSite::default())
+                .collect()
+        })
+    }
+
+    /// Fast direct constant value hit for `self::`/`parent::`/`static::` sites.
+    #[inline]
+    pub(crate) fn get_const_value(
+        &self,
+        slot: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+    ) -> Option<Zval> {
+        let site = &self.const_values.get()?[slot as usize - 1];
+        let guard = site.entry.borrow();
+        let (cached_class, cached_scope, ref val) = *guard.as_ref()?;
+        if cached_class == class && (cached_scope.is_none() || cached_scope == scope) {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Fast direct constant value hit for named `Foo::BAR` sites.
+    #[inline]
+    pub(crate) fn get_named_const_value(&self, slot: u32, scope: Option<ClassId>) -> Option<Zval> {
+        let site = &self.const_values.get()?[slot as usize - 1];
+        let guard = site.entry.borrow();
+        let (_, cached_scope, ref val) = *guard.as_ref()?;
+        if cached_scope.is_none() || cached_scope == scope {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert_const_value(
+        &self,
+        slot: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+        value: Zval,
+    ) {
+        let site = &self.const_value_sites()[slot as usize - 1];
+        *site.entry.borrow_mut() = Some((class, scope, value));
+        self.dirty.set(true);
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.get()
     }
 
     fn clear_if_dirty(&self) {
         if self.dirty.replace(false) {
-            for site in &self.slots {
-                site.e0.set(None);
-                site.e1.set(None);
-                site.e2.set(None);
-                site.e3.set(None);
+            if let Some(slots) = self.slots.get() {
+                for site in slots {
+                    site.e0.set(None);
+                    site.e1.set(None);
+                    site.e2.set(None);
+                    site.e3.set(None);
+                }
+            }
+            if let Some(vals) = self.const_values.get() {
+                for site in vals {
+                    *site.entry.borrow_mut() = None;
+                }
             }
         }
     }
@@ -997,6 +1357,42 @@ impl PropertyCache {
     pub(crate) fn get(&self, site: u32, class: ClassId, scope: Option<ClassId>) -> Option<usize> {
         self.entry(site, class, scope)
             .map(|entry| entry.offset as usize)
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn recent_for_scope(
+        &self,
+        site: u32,
+        scope: Option<ClassId>,
+    ) -> Option<(ClassId, usize)> {
+        let entry = self
+            .slots
+            .get(site.checked_sub(1)? as usize)?
+            .recent
+            .get()?;
+        (entry.scope == scope).then_some((entry.class, entry.offset as usize))
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn recent_write_for_scope(
+        &self,
+        site: u32,
+        scope: Option<ClassId>,
+    ) -> Option<(ClassId, usize, PropertyWrite)> {
+        let entry = self
+            .slots
+            .get(site.checked_sub(1)? as usize)?
+            .recent
+            .get()?;
+        (entry.scope == scope).then_some((entry.class, entry.offset as usize, entry.write))
     }
 
     /// A literal class name has one binding per request. A rebound closure
@@ -1185,13 +1581,14 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
-    /// `INIT_FCALL` runtime cache, lazily allocated per op index on first write.
-    pub fn_cache: std::cell::RefCell<Vec<Option<FuncRef>>>,
+    /// Resolved targets belong to the request tables. Owning them here would
+    /// keep recursive functions and classes referenced by their own methods alive.
+    pub fn_cache: std::cell::RefCell<Vec<Option<WeakFuncRef>>>,
     /// Second global target per dynamic site. Allocate only when a site
     /// resolves a different user function in the same request.
-    pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<FuncRef>>>,
-    /// Lazily allocated per-op cache for `Opcode::Instanceof` literal class targets.
-    pub instanceof_cache: std::cell::RefCell<Vec<Option<Rc<crate::class::ClassEntry>>>>,
+    pub(crate) dynamic_call_fallback: std::cell::RefCell<Vec<Option<WeakFuncRef>>>,
+    /// Literal class targets for `new` and `instanceof`.
+    pub instanceof_cache: std::cell::RefCell<Vec<Option<std::rc::Weak<crate::class::ClassEntry>>>>,
     /// Monomorphic `ClassId` cache for typed parameters `0..4` and return type (`0` = empty).
     pub param_ce_cache: [std::cell::Cell<u32>; 4],
     pub ret_ce_cache: std::cell::Cell<u32>,
@@ -1209,6 +1606,8 @@ pub struct OpArray {
     /// half-constructed object. `start` is the op after the `NEW`, `call` the
     /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
     pub new_live: Vec<NewLive>,
+    /// Precomputed dispatch targets for match/case opcodes.
+    pub(crate) case_dispatch: std::sync::Arc<CaseDispatch>,
 }
 
 // Rc allocates its counters before the payload. Charge its original request
@@ -1217,6 +1616,7 @@ const OP_ARRAY_REQUEST: usize = {
     let metadata_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
         + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>())
         + 2 * size_of::<ClassMemberCache>()
+        + size_of::<OnceCell<Box<[ClassConstValueSite]>>>()
         + size_of::<PropertyCache>();
     legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), metadata_bytes)
 };
@@ -1226,6 +1626,108 @@ const OP_ARRAY_REQUEST: usize = {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LeafPlan {
     None,
+    /// A no-argument function returns a one-element scalar array literal.
+    ScalarArrayReturn {
+        literal: u32,
+    },
+    /// A required positional parameter reaches RETURN without a write.
+    ReturnArgument,
+    /// A string parameter reaches the dedicated Strlen opcode and RETURN.
+    StringLength,
+    /// An array parameter reaches the dedicated Count opcode and RETURN.
+    CountReturn {
+        sizeof: bool,
+    },
+    /// A scalar parameter reaches a statically resolved TypeCheck and RETURN.
+    TypePredicate {
+        mask: u32,
+    },
+    /// Two string parameters feed a resolved binary string query and RETURN.
+    StringBinaryQuery {
+        call_ip: u32,
+        builtin: crate::func::FastBuiltin,
+    },
+    /// One string parameter feeds a resolved allocating string transform.
+    StringUnaryTransform {
+        call_ip: u32,
+        builtin: crate::func::FastBuiltin,
+    },
+    /// Two or three values feed a resolved substring operation.
+    StringSubstring {
+        call_ip: u32,
+        args: u8,
+    },
+    /// A single-byte string parameter feeds a resolved ord operation.
+    StringOrd {
+        call_ip: u32,
+    },
+    /// Two untyped scalar parameters feed one arithmetic return.
+    BinaryNumeric {
+        code: Opcode,
+    },
+    /// One scalar parameter feeds both operands of an arithmetic return.
+    UnaryNumeric {
+        code: Opcode,
+    },
+    /// A scalar parameter selects one of two arithmetic returns by an integer
+    /// comparison against a literal.
+    ConditionalNumeric {
+        compare: Opcode,
+        compare_literal: u32,
+        then_code: Opcode,
+        then_literal: u32,
+        else_code: Opcode,
+        else_literal: u32,
+    },
+    /// A unary numeric leaf call feeds one arithmetic operation with a
+    /// literal before the outer function returns.
+    ComposedUnaryNumeric {
+        call_ip: u32,
+        code: Opcode,
+        literal: u32,
+    },
+    /// A local accumulator applies two positional numeric arguments in order
+    /// and returns the accumulator.
+    LocalChainNumeric {
+        first: Opcode,
+        second: Opcode,
+    },
+    /// A linear arithmetic chain consumes all positional scalar parameters.
+    NumericChain {
+        code: Opcode,
+        args: u8,
+    },
+    /// A fixed three-argument numeric chain call feeds one outer arithmetic
+    /// operation with a literal.
+    ComposedChainNumeric {
+        call_ip: u32,
+        inner_literal: u32,
+        code: Opcode,
+        literal: u32,
+    },
+    /// A local is initialized from the first parameter and updated by the
+    /// second parameter before it reaches RETURN.
+    LocalBinaryNumeric {
+        code: Opcode,
+    },
+    /// On an array, the type test returns true without executing the OR tail.
+    ArrayPredicate {
+        namespace_fallback: bool,
+    },
+    /// Return the existence of the second parameter as a key of the first.
+    ArrayKeyPredicate,
+    /// `if (is_array($a) && array_key_exists($k, $a)) return $a[$k];`
+    ArrayKeyLookup {
+        missing: Option<u32>,
+    },
+    /// A false property or a strict zero count returns a literal on an empty array.
+    EmptyPropertyReturn {
+        cache_slot: u32,
+        literal: u32,
+        /// A borrowed Count can also resume on the nonempty edge. A plain
+        /// boolean read keeps its normal value lifetime and starts at zero.
+        nonempty_entry: u8,
+    },
     /// `return $this->prop;` (with optional `VerifyReturnType`).
     GetThisProp {
         cache_slot: u32,
@@ -1240,6 +1742,11 @@ pub(crate) enum LeafPlan {
         write_slot: u32,
         return_this: bool,
         verify_ret: bool,
+    },
+    /// `$this->p0 = $arg0; $this->p1 = $arg1; return null;` (two-arg constructor/setter).
+    InitTwoThisProps {
+        write_slot0: u32,
+        write_slot1: u32,
     },
     /// `return isset($this->prop[$arg0]);` (1-arg key existence check).
     IssetThisPropDim {
@@ -1261,11 +1768,682 @@ pub(crate) enum LeafPlan {
     },
 }
 
+impl LeafPlan {
+    /// Only these plans can return from borrowed positional values alone.
+    pub(crate) fn accepts_value_args(self, count: usize) -> bool {
+        match self {
+            Self::ReturnArgument
+            | Self::StringLength
+            | Self::CountReturn { .. }
+            | Self::TypePredicate { .. }
+            | Self::ArrayPredicate { .. }
+            | Self::UnaryNumeric { .. }
+            | Self::ConditionalNumeric { .. } => count == 1,
+            Self::StringUnaryTransform { .. } => count == 1,
+            Self::StringBinaryQuery { .. } => count == 2,
+            Self::StringSubstring { args, .. } => count == args as usize,
+            Self::StringOrd { .. } => count == 1,
+            Self::LocalChainNumeric { .. } => count == 3,
+            Self::NumericChain { args, .. } => count == args as usize,
+            Self::ComposedChainNumeric { .. } => count == 2,
+            Self::ArrayKeyPredicate
+            | Self::BinaryNumeric { .. }
+            | Self::LocalBinaryNumeric { .. } => count == 2,
+            _ => false,
+        }
+    }
+}
+
+/// Both guards succeed on an empty array. Only the dedicated Count opcode
+/// proves that the compiler resolved the builtin, including its cache dependency.
+fn empty_property_return(payload: &OpArray) -> Option<LeafPlan> {
+    let [read, test, rest @ ..] = &payload.ops[..] else {
+        return None;
+    };
+    if read.code != Opcode::FetchObjR
+        || !read.op1.is_unused()
+        || read.ext == 0
+        || !matches!(read.result, Operand::Tmp(_))
+        || test.op1 != read.result
+        || !matches!(test.result, Operand::Tmp(_))
+    {
+        return None;
+    }
+    let (condition, tail, exit) = match (test.code, rest) {
+        (Opcode::BoolNot, _) => (test.result, rest, 4),
+        (Opcode::Count, [cmp, tail @ ..]) if cmp.code == Opcode::IsIdentical => {
+            let zero = if cmp.op1 == test.result {
+                cmp.op2
+            } else if cmp.op2 == test.result {
+                cmp.op1
+            } else {
+                return None;
+            };
+            let Operand::Const(i) = zero else {
+                return None;
+            };
+            if !matches!(payload.literals[i as usize], Zval::Long(0))
+                || !matches!(cmp.result, Operand::Tmp(_))
+            {
+                return None;
+            }
+            (cmp.result, tail, 5)
+        }
+        _ => return None,
+    };
+    let [branch, ret, ..] = tail else {
+        return None;
+    };
+    if branch.code == Opcode::JmpZ
+        && branch.op1 == condition
+        && branch.jmp == u32::from(exit)
+        && ret.code == Opcode::Return
+        && let Operand::Const(literal) = ret.op1
+        && matches!(
+            payload.literals[literal as usize],
+            Zval::Null | Zval::Bool(_) | Zval::Long(_)
+        )
+    {
+        return Some(LeafPlan::EmptyPropertyReturn {
+            cache_slot: read.ext,
+            literal,
+            nonempty_entry: if test.code == Opcode::Count { exit } else { 0 },
+        });
+    }
+    None
+}
+
 fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
     if payload.is_generator || !payload.auto_globals.is_empty() {
         return LeafPlan::None;
     }
     let ops = &payload.ops;
+    if payload.num_slots == 0
+        && let Some(Op {
+            code: Opcode::Return,
+            op1: Operand::Const(index),
+            ..
+        }) = ops.first()
+        && let Some(Zval::Arr(array)) = payload.literals.get(*index as usize)
+        && array.len() == 1
+        && array.get_int(0).is_some_and(|value| {
+            matches!(
+                &*value,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            )
+        })
+    {
+        return LeafPlan::ScalarArrayReturn { literal: *index };
+    }
+    // Follow only the successful edge. A type verifier must feed the
+    // immediate return, and its declared type is checked again at the call.
+    let returns = |at: usize, mut value: Operand| {
+        let Some(tail) = ops.get(at..) else {
+            return false;
+        };
+        let tail = if let [verify, rest @ ..] = tail
+            && verify.code == Opcode::VerifyReturnType
+            && verify.op1 == value
+            && matches!(verify.result, Operand::Tmp(_))
+        {
+            value = verify.result;
+            rest
+        } else {
+            tail
+        };
+        matches!(tail, [ret, ..] if ret.code == Opcode::Return && ret.op1 == value)
+    };
+    if let Some(recv) = ops.first()
+        && recv.code == Opcode::Recv
+        && recv.result == Operand::Cv(0)
+        && returns(1, recv.result)
+    {
+        return LeafPlan::ReturnArgument;
+    }
+    if let [first, length, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && length.code == Opcode::Strlen
+        && length.op1 == first.result
+        && matches!(length.result, Operand::Tmp(_))
+        && returns(2, length.result)
+    {
+        return LeafPlan::StringLength;
+    }
+    if let [first, count, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && count.code == Opcode::Count
+        && count.op1 == first.result
+        && count.ext <= 1
+        && matches!(count.result, Operand::Tmp(_))
+        && returns(2, count.result)
+    {
+        return LeafPlan::CountReturn {
+            sizeof: count.ext == 1,
+        };
+    }
+    if let [first, check, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && check.code == Opcode::TypeCheck
+        && check.op1 == first.result
+        && check.ext != crate::types::mask::RESOURCE
+        && matches!(check.result, Operand::Tmp(_))
+        && returns(2, check.result)
+    {
+        return LeafPlan::TypePredicate { mask: check.ext };
+    }
+    if let [first, second, init, send_a, send_b, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && let Some(
+            builtin @ (crate::func::FastBuiltin::StrContains
+            | crate::func::FastBuiltin::StrStartsWith
+            | crate::func::FastBuiltin::StrEndsWith
+            | crate::func::FastBuiltin::Strpos
+            | crate::func::FastBuiltin::Strrpos),
+        ) = crate::func::FastBuiltin::from_name(name.as_bytes())
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(6, call.result)
+    {
+        return LeafPlan::StringBinaryQuery {
+            call_ip: 2,
+            builtin,
+        };
+    }
+    if let [first, init, send, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && let Some(
+            builtin @ (crate::func::FastBuiltin::Strtolower | crate::func::FastBuiltin::Strtoupper),
+        ) = crate::func::FastBuiltin::from_name(name.as_bytes())
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op1 == first.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_ARGS == 1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(4, call.result)
+    {
+        return LeafPlan::StringUnaryTransform {
+            call_ip: 1,
+            builtin,
+        };
+    }
+    if let [first, second, third, init, send_a, send_b, send_c, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && third.code == Opcode::Recv
+        && third.result == Operand::Cv(2)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && name.eq_ignore_ascii_case(b"substr")
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && matches!(
+            send_c.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_c.op1 == third.result
+        && send_c.op2.is_unused()
+        && send_c.ext & crate::compile::expr::SEND_ARGS == 3
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(8, call.result)
+    {
+        return LeafPlan::StringSubstring {
+            call_ip: 3,
+            args: 3,
+        };
+    }
+    if let [first, second, init, send_a, send_b, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && name.eq_ignore_ascii_case(b"substr")
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(6, call.result)
+    {
+        return LeafPlan::StringSubstring {
+            call_ip: 2,
+            args: 2,
+        };
+    }
+    if let [first, init, send, call, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && init.code == Opcode::InitFcallByName
+        && let Operand::Const(name) = init.op2
+        && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+        && name.eq_ignore_ascii_case(b"ord")
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op1 == first.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_ARGS == 1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && returns(4, call.result)
+    {
+        return LeafPlan::StringOrd { call_ip: 1 };
+    }
+    if let [first, second, binary, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && matches!(binary.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && binary.op1 == first.result
+        && binary.op2 == second.result
+        && matches!(binary.result, Operand::Tmp(_))
+        && returns(3, binary.result)
+    {
+        return LeafPlan::BinaryNumeric { code: binary.code };
+    }
+    if let [first, binary, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && matches!(binary.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && binary.op1 == first.result
+        && binary.op2 == first.result
+        && matches!(binary.result, Operand::Tmp(_))
+        && returns(2, binary.result)
+    {
+        return LeafPlan::UnaryNumeric { code: binary.code };
+    }
+    if let [first, compare, branch, then_op, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && matches!(compare.code, Opcode::IsSmaller | Opcode::IsSmallerOrEqual)
+        && compare.op1 == first.result
+        && let Operand::Const(compare_literal) = compare.op2
+        && let Operand::Tmp(compare_result) = compare.result
+        && branch.code == Opcode::JmpZ
+        && branch.op1 == Operand::Tmp(compare_result)
+        && (branch.jmp as usize) > 4
+        && (branch.jmp as usize) < ops.len()
+        && matches!(then_op.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && then_op.op1 == first.result
+        && let Operand::Const(then_literal) = then_op.op2
+        && matches!(then_op.result, Operand::Tmp(_))
+        && returns(4, then_op.result)
+        && let Some(else_op) = ops.get(branch.jmp as usize)
+        && matches!(else_op.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && else_op.op1 == first.result
+        && let Operand::Const(else_literal) = else_op.op2
+        && matches!(else_op.result, Operand::Tmp(_))
+        && returns(branch.jmp as usize + 1, else_op.result)
+        && matches!(
+            payload.literals.get(compare_literal as usize),
+            Some(Zval::Long(_))
+        )
+        && matches!(
+            payload.literals.get(then_literal as usize),
+            Some(Zval::Long(_))
+        )
+        && matches!(
+            payload.literals.get(else_literal as usize),
+            Some(Zval::Long(_))
+        )
+    {
+        return LeafPlan::ConditionalNumeric {
+            compare: compare.code,
+            compare_literal,
+            then_code: then_op.code,
+            then_literal,
+            else_code: else_op.code,
+            else_literal,
+        };
+    }
+    if let [first, init, send, call, outer, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && matches!(
+            init.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        )
+        && matches!(init.op2, Operand::Const(_))
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op1 == first.result
+        && send.op2.is_unused()
+        && send.ext & crate::compile::expr::SEND_ARGS == 1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && call.result == outer.op1
+        && matches!(outer.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && let Operand::Const(literal) = outer.op2
+        && matches!(outer.result, Operand::Tmp(_))
+        && returns(5, outer.result)
+        && matches!(payload.literals.get(literal as usize), Some(Zval::Long(_)))
+    {
+        return LeafPlan::ComposedUnaryNumeric {
+            call_ip: 1,
+            code: outer.code,
+            literal,
+        };
+    }
+    if let [first, second, init, send_a, send_b, send_c, call, outer, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && matches!(
+            init.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        )
+        && matches!(init.op2, Operand::Const(_))
+        && matches!(
+            send_a.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_a.op1 == first.result
+        && send_a.op2.is_unused()
+        && send_a.ext & crate::compile::expr::SEND_ARGS == 1
+        && matches!(
+            send_b.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send_b.op1 == second.result
+        && send_b.op2.is_unused()
+        && send_b.ext & crate::compile::expr::SEND_ARGS == 2
+        && send_c.code == Opcode::SendVal
+        && send_c.op2.is_unused()
+        && send_c.ext & crate::compile::expr::SEND_ARGS == 3
+        && let Operand::Const(inner_literal) = send_c.op1
+        && call.code == Opcode::DoFcall
+        && matches!(call.result, Operand::Tmp(_))
+        && call.result == outer.op1
+        && matches!(outer.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && let Operand::Const(literal) = outer.op2
+        && matches!(outer.result, Operand::Tmp(_))
+        && returns(8, outer.result)
+        && matches!(
+            payload.literals.get(literal as usize),
+            Some(Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+        )
+        && matches!(
+            payload.literals.get(inner_literal as usize),
+            Some(Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+        )
+    {
+        return LeafPlan::ComposedChainNumeric {
+            call_ip: 2,
+            inner_literal,
+            code: outer.code,
+            literal,
+        };
+    }
+    if let [first, second, third, first_update, second_update, ret, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && third.code == Opcode::Recv
+        && third.result == Operand::Cv(2)
+        && matches!(first_update.code, Opcode::AssignOp)
+        && first_update.op1 == first.result
+        && first_update.op2 == second.result
+        && first_update.result.is_unused()
+        && matches!(
+            first_update.ext,
+            x if x == Opcode::Add as u32 || x == Opcode::Sub as u32 || x == Opcode::Mul as u32
+        )
+        && matches!(second_update.code, Opcode::AssignOp)
+        && second_update.op1 == first.result
+        && second_update.op2 == third.result
+        && second_update.result.is_unused()
+        && matches!(
+            second_update.ext,
+            x if x == Opcode::Add as u32 || x == Opcode::Sub as u32 || x == Opcode::Mul as u32
+        )
+        && ret.code == Opcode::Return
+        && ret.op1 == first.result
+    {
+        return LeafPlan::LocalChainNumeric {
+            first: match first_update.ext {
+                x if x == Opcode::Add as u32 => Opcode::Add,
+                x if x == Opcode::Sub as u32 => Opcode::Sub,
+                x if x == Opcode::Mul as u32 => Opcode::Mul,
+                _ => unreachable!(),
+            },
+            second: match second_update.ext {
+                x if x == Opcode::Add as u32 => Opcode::Add,
+                x if x == Opcode::Sub as u32 => Opcode::Sub,
+                x if x == Opcode::Mul as u32 => Opcode::Mul,
+                _ => unreachable!(),
+            },
+        };
+    }
+    if let [first, second, init, update, ret, ..] = &ops[..]
+        && first.code == Opcode::Recv
+        && first.result == Operand::Cv(0)
+        && second.code == Opcode::Recv
+        && second.result == Operand::Cv(1)
+        && init.code == Opcode::Assign
+        && let Operand::Cv(local) = init.op1
+        && local != 1
+        && init.op2 == first.result
+        && init.result.is_unused()
+        && update.code == Opcode::AssignOp
+        && update.op1 == Operand::Cv(local)
+        && update.op2 == second.result
+        && update.result.is_unused()
+        && matches!(update.ext, x if x == Opcode::Add as u32 || x == Opcode::Sub as u32 || x == Opcode::Mul as u32)
+        && ret.code == Opcode::Return
+        && ret.op1 == Operand::Cv(local)
+    {
+        return LeafPlan::LocalBinaryNumeric {
+            code: match update.ext {
+                x if x == Opcode::Add as u32 => Opcode::Add,
+                x if x == Opcode::Sub as u32 => Opcode::Sub,
+                x if x == Opcode::Mul as u32 => Opcode::Mul,
+                _ => unreachable!(),
+            },
+        };
+    }
+    let mut recv_count = 0usize;
+    while let Some(recv) = ops.get(recv_count)
+        && recv.code == Opcode::Recv
+        && recv.result == Operand::Cv(recv_count as u32)
+    {
+        recv_count += 1;
+    }
+    if recv_count >= 3
+        && let Some(first) = ops.get(recv_count)
+        && matches!(first.code, Opcode::Add | Opcode::Sub | Opcode::Mul)
+        && first.op1 == Operand::Cv(0)
+        && first.op2 == Operand::Cv(1)
+        && matches!(first.result, Operand::Tmp(_))
+    {
+        let code = first.code;
+        let mut result = first.result;
+        let mut at = recv_count + 1;
+        let mut arg = 2u32;
+        while let Some(op) = ops.get(at)
+            && op.code == code
+            && op.op1 == result
+            && op.op2 == Operand::Cv(arg)
+            && matches!(op.result, Operand::Tmp(_))
+        {
+            result = op.result;
+            at += 1;
+            arg += 1;
+        }
+        if arg as usize == recv_count && returns(at, result) {
+            return LeafPlan::NumericChain {
+                code,
+                args: recv_count as u8,
+            };
+        }
+    }
+    // Both forms test the unmodified parameter. A namespace call only
+    // describes a candidate here. Its binding belongs to the request.
+    if let [a, test, ..] = &ops[..]
+        && a.code == Opcode::Recv
+        && a.result == Operand::Cv(0)
+    {
+        let predicate = match test.code {
+            Opcode::TypeCheck if test.ext == crate::types::mask::ARRAY && test.op1 == a.result => {
+                Some((2, test.result, false))
+            }
+            Opcode::InitNsFcallByName
+                if test.jmp == 2
+                    && let [_, _, send, call, ..] = &ops[..]
+                    && send.op1 == a.result
+                    && let Operand::Const(name) = test.op1
+                    && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
+                    && name.eq_ignore_ascii_case(b"is_array") =>
+            {
+                // mark_adjacent_calls proved a single positional send.
+                Some((4, call.result, true))
+            }
+            _ => None,
+        };
+        if let Some((at, result, namespace_fallback)) = predicate
+            && matches!(result, Operand::Tmp(_))
+            && (returns(at, result)
+                || ops.get(at).is_some_and(|next| {
+                    next.code == Opcode::JmpNzEx
+                        && next.op1 == result
+                        && matches!(next.result, Operand::Tmp(_))
+                        && next.jmp as usize > at
+                        && returns(next.jmp as usize, next.result)
+                }))
+        {
+            return LeafPlan::ArrayPredicate { namespace_fallback };
+        }
+    }
+    if let [a, k, test, ..] = &ops[..]
+        && a.code == Opcode::Recv
+        && a.result == Operand::Cv(0)
+        && k.code == Opcode::Recv
+        && k.result == Operand::Cv(1)
+        && test.code == Opcode::ArrayKeyExists
+        && test.op1 == k.result
+        && test.op2 == a.result
+        && matches!(test.result, Operand::Tmp(_))
+        && returns(3, test.result)
+    {
+        return LeafPlan::ArrayKeyPredicate;
+    }
+    // Only a successful prefix can skip the frame. Validate the actual
+    // data flow and both branch destinations, not just the opcode names.
+    if let [a, k, test, short, exists, boolean, branch, fetch, ret, ..] = &ops[..]
+        && a.code == Opcode::Recv
+        && a.result == Operand::Cv(0)
+        && k.code == Opcode::Recv
+        && k.result == Operand::Cv(1)
+        && test.code == Opcode::TypeCheck
+        && test.ext == crate::types::mask::ARRAY
+        && test.op1 == a.result
+        && matches!(test.result, Operand::Tmp(_))
+        && short.code == Opcode::JmpZEx
+        && short.op1 == test.result
+        && short.jmp == 6
+        && exists.code == Opcode::ArrayKeyExists
+        && exists.op1 == k.result
+        && exists.op2 == a.result
+        && matches!(exists.result, Operand::Tmp(_))
+        && boolean.code == Opcode::Bool
+        && boolean.op1 == exists.result
+        && matches!(boolean.result, Operand::Tmp(_))
+        && boolean.result == short.result
+        && branch.code == Opcode::JmpZ
+        && branch.op1 == boolean.result
+        && branch.jmp == 9
+        && fetch.code == Opcode::FetchDimR
+        && fetch.op1 == a.result
+        && fetch.op2 == k.result
+        && matches!(fetch.result, Operand::Tmp(_))
+        && ret.code == Opcode::Return
+        && ret.op1 == fetch.result
+    {
+        // Only an immediate scalar return on the false edge is safe.
+        // A later literal after a call, diagnostic or write is not a default.
+        let missing = ops.get(branch.jmp as usize).and_then(|op| {
+            if op.code == Opcode::Return
+                && let Operand::Const(i) = op.op1
+                && matches!(
+                    payload.literals[i as usize],
+                    Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+                )
+            {
+                Some(i)
+            } else {
+                None
+            }
+        });
+        return LeafPlan::ArrayKeyLookup { missing };
+    }
+    if let Some(plan) = empty_property_return(payload) {
+        return plan;
+    }
     // Pattern 1: `return $this->prop;`
     if let Some(Op {
         code: Opcode::FetchObjR,
@@ -1654,6 +2832,78 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             _ => {}
         }
     }
+    // Two-arg property-initializing constructor/setter:
+    //   Recv(1) -> Cv(0); Recv(2) -> Cv(1);
+    //   AssignObj($this->p0) + OpData(Cv(0));
+    //   AssignObj($this->p1) + OpData(Cv(1));
+    //   Return(Unused | Const(Null))
+    if let (
+        Some(Op {
+            code: Opcode::Recv | Opcode::RecvInit,
+            op1: Operand::Const(l1),
+            result: Operand::Cv(0),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::Recv | Opcode::RecvInit,
+            op1: Operand::Const(l2),
+            result: Operand::Cv(1),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::AssignObj,
+            op1: Operand::Unused,
+            jmp: ws0,
+            ext: 0,
+            result: Operand::Unused,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::OpData,
+            op1: Operand::Cv(0),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::AssignObj,
+            op1: Operand::Unused,
+            jmp: ws1,
+            ext: 0,
+            result: Operand::Unused,
+            ..
+        }),
+        Some(Op {
+            code: Opcode::OpData,
+            op1: Operand::Cv(1),
+            ..
+        }),
+        Some(Op {
+            code: Opcode::Return,
+            op1: ret_op,
+            ..
+        }),
+    ) = (
+        ops.first(),
+        ops.get(1),
+        ops.get(2),
+        ops.get(3),
+        ops.get(4),
+        ops.get(5),
+        ops.get(6),
+    ) && *ws0 != 0
+        && *ws1 != 0
+        && matches!(payload.literals.get(*l1 as usize), Some(Zval::Long(1)))
+        && matches!(payload.literals.get(*l2 as usize), Some(Zval::Long(2)))
+        && (ret_op.is_unused()
+            || matches!(
+                ret_op,
+                Operand::Const(ci) if matches!(payload.literals.get(*ci as usize), Some(Zval::Null))
+            ))
+    {
+        return LeafPlan::InitTwoThisProps {
+            write_slot0: *ws0,
+            write_slot1: *ws1,
+        };
+    }
     LeafPlan::None
 }
 
@@ -1670,6 +2920,7 @@ struct SharedOpArray {
     payload: OpArray,
     constant_return: Option<std::num::NonZeroU32>,
     leaf_plan: LeafPlan,
+    jit: crate::jit::OpArrayJit,
     _allocation: FixedHeader<OP_ARRAY_REQUEST>,
 }
 
@@ -1677,6 +2928,11 @@ struct SharedOpArray {
 #[derive(Clone)]
 #[repr(transparent)]
 pub struct OpArrayRef(Rc<SharedOpArray>);
+
+pub(crate) fn empty_case_dispatch() -> std::sync::Arc<CaseDispatch> {
+    static EMPTY: OnceLock<std::sync::Arc<CaseDispatch>> = OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(std::sync::Arc::default))
+}
 
 impl OpArrayRef {
     pub fn new(mut payload: OpArray) -> Self {
@@ -1687,17 +2943,28 @@ impl OpArrayRef {
         payload.class_constant_cache =
             ClassMemberCache::for_class_constants(ops, &payload.literals, &payload.cexprs);
         payload.property_cache = PropertyCache::for_ops(ops, &payload.literals);
+        let dispatch = CaseDispatch::build(ops, &payload.literals);
+        payload.case_dispatch = if dispatch.is_empty() {
+            empty_case_dispatch()
+        } else {
+            std::sync::Arc::new(dispatch)
+        };
         mark_adjacent_branches(ops);
+        mark_fused_integer_loops(ops);
+        mark_fused_bitand_dimensions(ops);
+        mark_fused_foreach_reductions(ops);
         mark_adjacent_property_consumers(ops);
+        mark_fused_property_reductions(ops);
+        mark_fused_count_add(ops);
         mark_adjacent_calls(ops);
         Self::allocate(payload)
     }
 
     pub(crate) fn metadata(&self) -> OpArrayMetadata {
         OpArrayMetadata {
-            method_sites: self.method_cache.slots.len() as u32,
-            static_method_sites: self.static_method_cache.slots.len() as u32,
-            class_constant_sites: self.class_constant_cache.slots.len() as u32,
+            method_sites: self.method_cache.count,
+            static_method_sites: self.static_method_cache.count,
+            class_constant_sites: self.class_constant_cache.count,
             property_sites: self.property_cache.slots.len() as u32,
         }
     }
@@ -1712,14 +2979,34 @@ impl OpArrayRef {
     }
 
     fn allocate(payload: OpArray) -> Self {
-        // A zero-slot body that returns immediately creates no local values.
-        // Keep only a literal index, including when thawing a compiled file.
+        // A typed function can have a single temporary for the implicit
+        // missing-return check. A leading literal RETURN bypasses that tail.
+        // Keep the check and all signature metadata for ordinary entries.
+        let missing_return_tail = payload.vars.is_empty()
+            && payload.num_slots == 1
+            && matches!(
+                &payload.ops[..],
+                [
+                    _,
+                    Op {
+                        code: Opcode::VerifyReturnType,
+                        op1: Operand::Unused,
+                        result: Operand::Tmp(0),
+                        ..
+                    },
+                    Op {
+                        code: Opcode::Return,
+                        ext: 1,
+                        ..
+                    }
+                ]
+            );
         let constant_return = match payload.ops.first() {
             Some(Op {
                 code: Opcode::Return,
                 op1: Operand::Const(index),
                 ..
-            }) if payload.num_slots == 0
+            }) if (payload.num_slots == 0 || missing_return_tail)
                 && !payload.is_generator
                 && matches!(
                     payload.literals.get(*index as usize),
@@ -1737,12 +3024,14 @@ impl OpArrayRef {
         } else {
             detect_leaf_plan(&payload)
         };
+        let jit = crate::jit::OpArrayJit::for_ops(&payload.ops);
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedOpArray {
             payload,
             constant_return,
             leaf_plan,
+            jit,
             _allocation: allocation,
         }))
     }
@@ -1756,6 +3045,21 @@ impl OpArrayRef {
     #[inline(always)]
     pub(crate) fn leaf_plan(&self) -> LeafPlan {
         self.0.leaf_plan
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_runtime_caches(&self) {
+        self.0.jit.clear();
+        self.0.payload.clear_runtime_caches();
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline(always)]
+    pub(crate) fn jit(&self) -> &crate::jit::OpArrayJit {
+        &self.0.jit
     }
 
     pub fn as_ptr(&self) -> *const OpArray {
@@ -1806,8 +3110,7 @@ impl OpArray {
     /// `RUN_TIME_CACHE`).
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<FuncRef> {
-        let cache = self.fn_cache.borrow();
-        cache.get(i).and_then(Clone::clone)
+        self.fn_cache.borrow().get(i)?.as_ref()?.upgrade()
     }
 
     /// Store a resolved function in `fn_cache[ip]`, lazily sizing the cache.
@@ -1819,9 +3122,22 @@ impl OpArray {
             let _persistent = crate::mem::pause();
             cache.resize(self.ops.len(), None);
         }
-        let prev = cache[ip].replace(func);
+        let prev = cache[ip].replace(func.downgrade());
         self.fn_cache_dirty.set(true);
-        prev
+        prev.and_then(|f| f.upgrade())
+    }
+
+    #[inline]
+    pub(crate) fn cached_class(&self, ip: usize) -> Option<Rc<crate::class::ClassEntry>> {
+        self.instanceof_cache.borrow().get(ip)?.as_ref()?.upgrade()
+    }
+
+    pub(crate) fn set_cached_class(&self, ip: usize, class: &Rc<crate::class::ClassEntry>) {
+        let mut cache = self.instanceof_cache.borrow_mut();
+        if cache.len() <= ip {
+            cache.resize(self.ops.len(), None);
+        }
+        cache[ip] = Some(Rc::downgrade(class));
     }
 
     /// A successful global user-function lookup is stable for the request.
@@ -1829,15 +3145,18 @@ impl OpArray {
     /// and is cleared with the other per-op function resolutions.
     #[inline]
     pub(crate) fn cached_dynamic_function(&self, ip: usize, name: &ZStr) -> Option<FuncRef> {
-        let cache = self.fn_cache.borrow();
-        let func = cache.get(ip)?.as_ref()?;
+        let func = self.cached_function(ip)?;
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         if func.name.as_bytes() == name || func.name.eq_ignore_ascii_case(name) {
-            return Some(func.clone());
+            return Some(func);
         }
-        let fallback = self.dynamic_call_fallback.borrow();
-        let other = fallback.get(ip)?.as_ref()?;
-        other.name.eq_ignore_ascii_case(name).then(|| other.clone())
+        let other = self
+            .dynamic_call_fallback
+            .borrow()
+            .get(ip)?
+            .as_ref()?
+            .upgrade()?;
+        other.name.eq_ignore_ascii_case(name).then_some(other)
     }
 
     /// Clear request-local resolutions from shared preload code.
@@ -1977,6 +3296,44 @@ mod parameter_default_tests {
         assert_eq!(code.class_constant_cache.get(2, 7), None);
         code.clear_runtime_caches();
         assert_eq!(code.class_constant_cache.get(1, 7), None);
+    }
+}
+
+#[cfg(test)]
+mod class_member_cache_tests {
+    use super::*;
+
+    #[test]
+    fn misses_leave_prepared_cache_sites_unallocated() {
+        let members = ClassMemberCache::with_slots(3);
+        assert_eq!(members.get_named(3), None);
+        assert_eq!(members.get_scoped(1, 7, Some(8)), None);
+        assert!(members.slots.get().is_none());
+
+        members.insert_scoped(3, 7, Some(8), 2);
+        assert_eq!(members.get_scoped(3, 7, Some(8)), Some(2));
+        assert_eq!(members.get_scoped(3, 7, Some(9)), None);
+        assert_eq!(members.slots.get().unwrap().len(), 3);
+        members.clear_if_dirty();
+        assert_eq!(members.get_named(3), None);
+        members.insert(1, 9, 0);
+        assert_eq!(members.get(1, 9), Some(0));
+    }
+
+    #[test]
+    fn clear_runtime_caches_resets_each_class_member_cache_independently() {
+        let code = OpArray {
+            class_constant_cache: ClassMemberCache::with_slots(1),
+            static_method_cache: ClassMemberCache::with_slots(1),
+            ..OpArray::default()
+        };
+        for cache in [&code.class_constant_cache, &code.static_method_cache] {
+            cache.insert(1, 7, 4);
+            assert_eq!(cache.get(1, 7), Some(4));
+            code.clear_runtime_caches();
+            assert_eq!(cache.get(1, 7), None);
+            assert!(!cache.is_dirty());
+        }
     }
 }
 

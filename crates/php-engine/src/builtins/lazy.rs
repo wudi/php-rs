@@ -185,16 +185,16 @@ pub fn make_lazy(
             lazy_props = 0;
             {
                 let mut props = o.props.borrow_mut();
-                let mut sflags = o.slot_flags.borrow_mut();
                 for (i, info) in ce.slots.iter().enumerate() {
                     if i >= props.len() {
                         break;
                     }
                     props[i] = Zval::Undef;
-                    sflags[i] = 0;
                     if !info.is_static() {
-                        sflags[i] |= SLOT_LAZY;
+                        o.write_slot_flag(i, SLOT_LAZY);
                         lazy_props += 1;
+                    } else {
+                        o.write_slot_flag(i, 0);
                     }
                 }
             }
@@ -257,7 +257,6 @@ pub fn make_lazy(
             lazy_props = 0;
             {
                 let mut props = o.props.borrow_mut();
-                let mut sflags = o.slot_flags.borrow_mut();
                 for i in 0..ce.slots.len().min(props.len()) {
                     let info = &ce.slots[i];
                     if info.is_static() {
@@ -271,7 +270,7 @@ pub fn make_lazy(
                         && (ce.flags & cflags::FINAL != 0
                             || info.flags & crate::func::acc::FINAL != 0);
                     if frozen {
-                        sflags[i] = 0;
+                        o.write_slot_flag(i, 0);
                         continue;
                     }
                     // a reference keeps its type sources: PHP resets the
@@ -282,7 +281,7 @@ pub fn make_lazy(
                     if !props[i].is_undef() {
                         let _ = std::mem::take(&mut props[i]);
                     }
-                    sflags[i] = SLOT_LAZY;
+                    o.write_slot_flag(i, SLOT_LAZY);
                     lazy_props += 1;
                 }
             }
@@ -347,13 +346,12 @@ pub fn mark_as_initialized(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     let defaults = ce.defaults.borrow().clone();
     {
         let mut props = o.props.borrow_mut();
-        let mut sflags = o.slot_flags.borrow_mut();
-        for (i, sf) in sflags.iter_mut().enumerate() {
-            if *sf & SLOT_LAZY != 0 {
+        for i in 0..props.len() {
+            if o.slot_flag(i) & SLOT_LAZY != 0 {
                 if let Some(d) = defaults.get(i) {
                     props[i] = d.clone();
                 }
-                *sf &= !SLOT_LAZY;
+                o.clear_slot_flag(i, SLOT_LAZY);
             }
         }
     }
@@ -461,7 +459,6 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     o.clear_flag(oflags::PROPS_REBUILT | oflags::PROPS_EMPTY_IND);
     {
         let mut props = o.props.borrow_mut();
-        let mut sflags = o.slot_flags.borrow_mut();
         let ce = o.ce().clone();
         for i in 0..ce.slots.len().min(props.len()) {
             // `object_dtor_property`: an outside reference to the proxy's
@@ -472,7 +469,7 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
                     .retain(|s| !crate::class::PropInfoRef::ptr_eq(s, &ce.slots[i]));
             }
             props[i] = Zval::Undef;
-            sflags[i] = SLOT_LAZY;
+            o.write_slot_flag(i, SLOT_LAZY);
         }
     }
     if released_during_init(vm, o) {
@@ -517,25 +514,27 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     o.clear_flag(oflags::LAZY_UNINIT);
     // snapshot declared properties; initialize lazy ones to their defaults
     let snapshot = o.props.borrow().copy_values();
-    let sflags_snapshot = o.slot_flags.borrow().clone();
+    let sflags_snapshot = o.snapshot_slot_flags();
     let dyn_snapshot = o.dyn_props.borrow().clone();
     let defaults = ce.defaults.borrow().clone();
     {
         let mut props = o.props.borrow_mut();
-        let mut sflags = o.slot_flags.borrow_mut();
-        for (i, sf) in sflags.iter_mut().enumerate() {
-            if *sf & SLOT_LAZY != 0 {
+        for i in 0..props.len() {
+            if o.slot_flag(i) & SLOT_LAZY != 0 {
                 if let Some(d) = defaults.get(i) {
                     props[i] = d.clone();
                 }
                 // ZVAL_COPY_PROP: the default carries no IS_PROP_LAZY
-                *sf &= !SLOT_LAZY;
+                o.clear_slot_flag(i, SLOT_LAZY);
             }
         }
     }
     let revert = |o: &ZObj| {
-        *o.props.borrow_mut() = snapshot.copy_values();
-        *o.slot_flags.borrow_mut() = sflags_snapshot.clone();
+        // Release displaced values after ending the property borrow.
+        let mut restored = snapshot.copy_values();
+        o.props.borrow_mut().swap_with_slice(&mut restored);
+        drop(restored);
+        o.restore_slot_flags(&sflags_snapshot);
         *o.dyn_props.borrow_mut() = dyn_snapshot.clone();
         o.set_flag(oflags::LAZY_UNINIT);
         // `lazy_object_revert_init`: a restored reference gets the
@@ -704,10 +703,9 @@ pub fn clone_object(vm: &mut Vm, old: &ZObj) -> Option<ZObj> {
         // (the flags table is indexed by the static order), which reflection
         // never consults for instance slots
         let mut props = new_proxy.props.borrow_mut();
-        let mut sflags = new_proxy.slot_flags.borrow_mut();
         for i in 0..ce.slots.len().min(props.len()) {
             props[i] = Zval::Undef;
-            sflags[i] = SLOT_LAZY;
+            new_proxy.write_slot_flag(i, SLOT_LAZY);
         }
     }
     let real = {

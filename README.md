@@ -24,6 +24,21 @@ cargo build --release --locked -p php-cli
 See the [build guide](docs/build.md) for CLI options and PHP-FPM. To run PHP with
 Wasmtime or in a browser, follow the [WASI guide](docs/wasi.md).
 
+### Optional profile-guided CLI build
+
+On Unix, install `llvm-tools-preview` for the active Rust toolchain, build the
+[reference CLI](docs/php-8.5.14-upgrade.md) and set `PHPRS_CORPORA` to the
+[benchmark corpus](tests/bench/README.md#framework-corpus). The following
+commands train on four Composer workloads and test the separate CLI build.
+The regular release binary stays in place.
+
+```sh
+python3 -I scripts/build_pgo.py
+PHP_RS="$PWD/target/pgo/php-rs" tests/run.sh
+PHP_RS="$PWD/target/pgo/php-rs" python3 -I tests/bench/frameworks.py \
+    --interpreter-only --warm -r 9 --baseline "$PWD/target/release/php-rs"
+```
+
 ## Architecture
 
 The pipeline runs from lexer to parser and AST, then compiles to bytecode
@@ -32,8 +47,7 @@ adjacent instructions and reuse request-local lookup results. Coverage and
 diagnostics can require individual opcode boundaries. Both paths share
 opcode handlers and the same checks for exceptions, interrupts and timeouts.
 
-See the [interpreter benchmarks](docs/performance-roadmap.md) for measurement
-commands and the [kernel guide](docs/safe-rust-kernel.md) for ownership rules.
+See the [kernel guide](docs/safe-rust-kernel.md) for ownership rules.
 
 | crate | role |
 |---|---|
@@ -69,6 +83,8 @@ python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
 
 Exact output differences help diagnose behavior differences. See
 [the development workflow](AGENTS.md) for test verdicts and known limits.
+The [benchmark guide](tests/bench/README.md) covers interpreter comparisons,
+parser timings and VM profiling.
 
 ## Examples
 

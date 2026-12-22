@@ -63,4 +63,11 @@ if ($mode === 'packed') {
     throw new InvalidArgumentException($mode);
 }
 if ($sum !== $expected) throw new LogicException("Unexpected sum $sum");
-echo $elapsed / $n, "\n";
+// The default remains the historical timing-only output.  The sweep requests
+// the structured result so it can validate the workload, without putting
+// formatting or validation in the timed region above.
+if (getenv('PHPRS_BENCH_RESULT') === '1') {
+    echo json_encode(['ns_per_iteration' => $elapsed / $n, 'sum' => $sum], JSON_THROW_ON_ERROR), "\n";
+} else {
+    echo $elapsed / $n, "\n";
+}

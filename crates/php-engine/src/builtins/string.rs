@@ -783,6 +783,101 @@ fn rtrim(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     trim_impl(vm, args, false, true)
 }
 
+/// Three plain arguments can run without a builtin frame. Preflight
+/// expansions before allocating so the caller reports OOM at the call site.
+pub(crate) fn fast_str_replace(search: &ZStr, replace: &ZStr, subject: &ZStr) -> Option<Zval> {
+    const LIMIT: usize = 65536;
+    if subject.len() > LIMIT || replace.len() > LIMIT {
+        return None;
+    }
+    if subject.is_empty() {
+        return Some(Zval::Str(ZStr::interned_empty()));
+    }
+    if search.is_empty() || search.len() > subject.len() {
+        return Some(Zval::Str(subject.clone()));
+    }
+    let mut capacity = subject.len();
+    let growth = replace.len().saturating_sub(search.len());
+    if growth != 0 && subject.len() / search.len() > (LIMIT - subject.len()) / growth {
+        let hits = memchr::memmem::find_iter(subject.as_bytes(), search.as_bytes()).count();
+        if hits == 0 {
+            return Some(Zval::Str(subject.clone()));
+        }
+        let request = string_request(hits as u64, growth as u64, subject.len() as u64)?;
+        if crate::mem::demand_string(request) {
+            // guard_builtin_oom discards this result and reports the pending error.
+            return Some(Zval::Str(ZStr::interned_empty()));
+        }
+        capacity = subject.len().checked_add(hits.checked_mul(growth)?)?;
+        if capacity > isize::MAX as usize || capacity > u32::MAX as usize {
+            return None;
+        }
+    }
+    let result = replace_bounded(subject, search, replace, capacity, &mut 0);
+    Some(Zval::Str(result.unwrap_or_else(|| subject.clone())))
+}
+
+// For bounded literal substitutions the output can be built in one pass.
+// A None result means there was no match and the caller can reuse the input.
+fn replace_bounded(
+    subject: &[u8],
+    search: &[u8],
+    replace: &[u8],
+    capacity: usize,
+    count: &mut i64,
+) -> Option<ZStr> {
+    // php_str_to_str_ex uses string_init_fast for a whole-string
+    // match. The one-byte and case-insensitive paths allocate normally.
+    if search.len() > 1 && search.len() == subject.len() {
+        if search != subject {
+            return None;
+        }
+        *count += 1;
+        return Some(ZStr::from_slice_fast(replace));
+    }
+    if let ([from], [to]) = (search, replace) {
+        let first = memchr::memchr(*from, subject)?;
+        let mut out = subject.to_vec();
+        let mut hits = 0;
+        for byte in &mut out[first..] {
+            if *byte == *from {
+                *byte = *to;
+                hits += 1;
+            }
+        }
+        *count += hits;
+        return Some(ZStr::new(out));
+    }
+    let finder = (search.len() > 1).then(|| memchr::memmem::Finder::new(search));
+    let find = |bytes: &[u8]| match &finder {
+        Some(finder) => finder.find(bytes),
+        None => memchr::memchr(search[0], bytes),
+    };
+    let first = find(subject)?;
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(&subject[..first]);
+    let mut rest = &subject[first..];
+    loop {
+        out.extend_from_slice(replace);
+        *count += 1;
+        rest = &rest[search.len()..];
+        if rest.len() < search.len() {
+            break;
+        }
+        // Adjacent matches need only a prefix comparison. Resume the
+        // substring search when there is an unchanged span to copy.
+        if !rest.starts_with(search) {
+            let Some(next) = find(rest) else {
+                break;
+            };
+            out.extend_from_slice(&rest[..next]);
+            rest = &rest[next..];
+        }
+    }
+    out.extend_from_slice(rest);
+    Some(ZStr::new(out))
+}
+
 fn str_replace_one(
     vm: &mut Vm,
     subject: &[u8],
@@ -790,9 +885,12 @@ fn str_replace_one(
     replace: &[u8],
     ci: bool,
     count: &mut i64,
-) -> Option<Vec<u8>> {
+) -> Option<ZStr> {
     if search.is_empty() || search.len() > subject.len() {
         return None;
+    }
+    if !ci && (replace.len() == search.len() || search.len() == subject.len() && search.len() > 1) {
+        return replace_bounded(subject, search, replace, subject.len(), count);
     }
     fn normalized(value: &[u8], ci: bool) -> Cow<'_, [u8]> {
         if ci {
@@ -806,17 +904,23 @@ fn str_replace_one(
     // php_str_to_str_ex counts the matches first, then asks for the whole
     // result at once: `string_safe_falloc` (fallible) when it grows,
     // `string_alloc` (the length can only shrink) otherwise.
-    let n = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()).count();
+    let mut hits = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref());
+    if replace.len() == search.len() {
+        let first = hits.next()?;
+        let mut out = subject.to_vec();
+        for start in std::iter::once(first).chain(hits) {
+            out[start..start + replace.len()].copy_from_slice(replace);
+            *count += 1;
+        }
+        return Some(ZStr::new(out));
+    }
+    let n = hits.count();
     if n == 0 {
         return None;
     }
-    *count += n as i64;
-    if replace.len() == search.len() {
-        let mut out = subject.to_vec();
-        for start in memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()) {
-            out[start..start + replace.len()].copy_from_slice(replace);
-        }
-        return Some(out);
+    // php_char_to_str_ex records single-byte hits before requesting memory.
+    if search.len() == 1 {
+        *count += n as i64;
     }
     let newlen = if replace.len() > search.len() {
         let extra = (replace.len() - search.len()) as u64;
@@ -831,6 +935,9 @@ fn str_replace_one(
     } else {
         subject.len() - n * (search.len() - replace.len())
     };
+    if search.len() > 1 {
+        *count += n as i64;
+    }
     let mut out = Vec::with_capacity(newlen);
     let mut end = 0;
     for start in memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()) {
@@ -839,7 +946,46 @@ fn str_replace_one(
         end = start + needle.len();
     }
     out.extend_from_slice(&subject[end..]);
-    Some(out)
+    Some(ZStr::new(out))
+}
+
+// If no term can start in this subject, even cascading replacements
+// leave it untouched. Only skip direct strings: conversions of either
+// array can invoke PHP, mutate later entries or issue diagnostics.
+fn disjoint_replacements(terms: &ZArray, replace: &Zval, subject: &[u8]) -> bool {
+    // Avoid an extra pass over a large input for a short list, or a
+    // walk over unused replacements beyond the last search term.
+    if subject.len() / 256 > terms.len() {
+        return false;
+    }
+    let mut present = [false; 256];
+    for &byte in subject {
+        present[byte as usize] = true;
+    }
+    let absent = terms.try_for_each_entry(|_, value| match value {
+        Zval::Str(s) if s.is_empty() || s.len() > subject.len() || !present[s[0] as usize] => {
+            Ok(())
+        }
+        _ => Err(()),
+    });
+    absent.is_ok()
+        && match replace {
+            Zval::Str(_) => true,
+            Zval::Arr(values) if values.len() <= terms.len() => values
+                .try_for_each_entry(|_, value| match value {
+                    Zval::Str(_) => Ok(()),
+                    _ => Err(()),
+                })
+                .is_ok(),
+            _ => false,
+        }
+}
+
+fn replacement_text<'a>(vm: &mut Vm, value: &'a Zval) -> Cow<'a, ZStr> {
+    match value {
+        Zval::Str(s) => Cow::Borrowed(s),
+        _ => Cow::Owned(vm.to_zstr(value).unwrap_or_default()),
+    }
 }
 
 fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
@@ -847,46 +993,50 @@ fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
     let replace = arg(args, 1);
     let subject = arg(args, 2);
     let mut count = 0i64;
-    let do_subject = |vm: &mut Vm, subj: Vec<u8>, count: &mut i64| -> Vec<u8> {
-        match &search {
-            Zval::Arr(sa) => {
-                let mut cur = subj;
-                let reps: Option<Vec<Zval>> = match &replace {
-                    Zval::Arr(ra) => Some(ra.map_entries(|_, value| value.clone())),
-                    _ => None,
-                };
-                for (i, sv) in sa.values().enumerate() {
-                    let sb = vm
-                        .to_zstr(&sv.deref())
-                        .map(|s| s.to_vec())
-                        .unwrap_or_default();
-                    let rb = match &reps {
-                        Some(r) => r
-                            .get(i)
-                            .and_then(|v| vm.to_zstr(&v.deref()))
-                            .map(|s| s.to_vec())
-                            .unwrap_or_default(),
-                        None => vm
-                            .to_zstr(&replace.deref())
-                            .map(|s| s.to_vec())
-                            .unwrap_or_default(),
-                    };
-                    if let Some(next) = str_replace_one(vm, &cur, &sb, &rb, ci, count) {
-                        cur = next;
-                    }
-                }
-                cur
+    let do_subject = |vm: &mut Vm, mut subject: ZStr, count: &mut i64| -> ZStr {
+        if subject.is_empty() {
+            return ZStr::interned_empty();
+        }
+        if let Zval::Arr(terms) = &search {
+            if !ci && terms.len() >= 8 && disjoint_replacements(terms, &replace, &subject) {
+                return subject;
             }
-            sv => {
-                let sb = vm
-                    .to_zstr(&sv.deref())
-                    .map(|s| s.to_vec())
-                    .unwrap_or_default();
-                let rb = vm
-                    .to_zstr(&replace.deref())
-                    .map(|s| s.to_vec())
-                    .unwrap_or_default();
-                str_replace_one(vm, &subj, &sb, &rb, ci, count).unwrap_or(subj)
+            // string.c: php_str_replace_in_subject. Convert the search term
+            // before fetching the next live replacement. Either conversion
+            // can invoke PHP and change a reference in a later bucket.
+            let mut replacements = match &replace {
+                Zval::Arr(values) => Some(values.entry_cursors()),
+                _ => None,
+            };
+            for term in terms.values() {
+                let needle = replacement_text(vm, &term);
+                let replacement = match &mut replacements {
+                    Some(entries) => Cow::Owned(
+                        entries
+                            .next()
+                            .and_then(|entry| vm.array_entry_to_zstr(&entry))
+                            .unwrap_or_else(ZStr::empty),
+                    ),
+                    None => replacement_text(vm, &replace),
+                };
+                if let Some(next) = str_replace_one(vm, &subject, &needle, &replacement, ci, count)
+                {
+                    if next.is_empty() {
+                        return ZStr::interned_empty();
+                    }
+                    subject = next;
+                } else if vm.bailout || crate::mem::overflow_pending() {
+                    return ZStr::interned_empty();
+                }
+            }
+            subject
+        } else {
+            let needle = replacement_text(vm, &search);
+            let replacement = replacement_text(vm, &replace);
+            match str_replace_one(vm, &subject, &needle, &replacement, ci, count) {
+                Some(next) => next,
+                None if vm.bailout || crate::mem::overflow_pending() => ZStr::interned_empty(),
+                None => subject,
             }
         }
     };
@@ -897,26 +1047,21 @@ fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
         ));
         return Zval::Null;
     }
-    let r = match &subject {
+    let r = match subject {
         Zval::Arr(a) => {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {
                 // every subject element is stringified, arrays included
-                let sb = match vm.to_zstr(&v.deref()) {
-                    Some(s) => s.to_vec(),
-                    None => Vec::new(),
-                };
+                let sb = vm.to_zstr(&v).unwrap_or_default();
                 let r = do_subject(vm, sb, &mut count);
-                out.set(k.clone(), zs(r));
+                out.set(k.clone(), Zval::Str(r));
             }
             Zval::arr(out)
         }
+        Zval::Str(sb) => Zval::Str(do_subject(vm, sb, &mut count)),
         v => {
-            let sb = vm
-                .to_zstr(&v.deref())
-                .map(|s| s.to_vec())
-                .unwrap_or_default();
-            zs(do_subject(vm, sb, &mut count))
+            let sb = vm.to_zstr(&v).unwrap_or_default();
+            Zval::Str(do_subject(vm, sb, &mut count))
         }
     };
     if args.len() > 3
@@ -2381,6 +2526,81 @@ fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
     Zval::Str(ZStr::from_buffer(out))
 }
 
+// string.c: php_strtr_array_ex. Match longest keys against the original
+// input. Convert only the selected replacement, once per occurrence.
+fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
+    // Keep slot versions until a match needs conversion. Index by the
+    // first byte so that misses never hash a long prefix of the input.
+    let mut rules = Vec::with_capacity(map.len());
+    for (key, value) in map.iter() {
+        let bytes = match &*key {
+            Key::Str(s) if s.is_empty() => {
+                vm.warn("strtr(): Ignoring replacement of empty string");
+                continue;
+            }
+            Key::Str(s) if s.len() > input.len() => continue,
+            Key::Str(s) => s.to_vec(),
+            Key::Int(i) => i.to_string().into_bytes(),
+        };
+        rules.push((bytes, value));
+    }
+    if rules.is_empty() {
+        return Zval::Str(input);
+    }
+    rules.sort_by_key(|(key, _)| (key[0], std::cmp::Reverse(key.len())));
+    // The number of live array buckets fits in u32.
+    let mut first = [u32::MAX; 256];
+    for (i, (key, _)) in rules.iter().enumerate().rev() {
+        first[key[0] as usize] = i as u32;
+    }
+    let mut out = ByteBuffer::new();
+    let mut pos = 0;
+    let mut copied = 0;
+    while pos < input.len() {
+        let byte = input[pos];
+        let found = rules
+            .get(first[byte as usize] as usize..)
+            .and_then(|group| {
+                group
+                    .iter()
+                    .take_while(|(key, _)| key[0] == byte)
+                    .find(|(key, _)| key.len() == 1 || input[pos..].starts_with(key))
+            });
+        let Some((key, value)) = found else {
+            pos += 1;
+            continue;
+        };
+        if crate::mem::overflow_pending() {
+            return Zval::Null;
+        }
+        let converted;
+        let replacement = match &**value {
+            Zval::Str(s) => s,
+            v => {
+                let Some(s) = vm.to_zstr(v) else {
+                    return Zval::Null;
+                };
+                converted = s;
+                &converted
+            }
+        };
+        if pos > copied {
+            out.extend_from_slice(&input[copied..pos]);
+        }
+        out.extend_from_slice(replacement);
+        if crate::mem::overflow_pending() {
+            return Zval::Null;
+        }
+        pos += key.len();
+        copied = pos;
+    }
+    if copied == 0 {
+        return Zval::Str(input);
+    }
+    out.extend_from_slice(&input[copied..]);
+    Zval::Str(ZStr::from_buffer(out))
+}
+
 fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     // shortcut for empty string, before any warning
@@ -2421,51 +2641,12 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
             let mut count = 0i64;
             return match str_replace_one(vm, &st, &kb, replace.as_bytes(), false, &mut count) {
-                Some(out) => zs(out),
+                Some(out) => Zval::Str(out),
                 None if crate::mem::overflow_pending() || vm.bailout => Zval::Null,
                 None => Zval::Str(st),
             };
         }
-        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for (k, v) in map.iter() {
-            let kb = match &*k {
-                Key::Int(i) => i.to_string().into_bytes(),
-                Key::Str(s) => s.to_vec(),
-            };
-            if kb.is_empty() {
-                vm.warn("strtr(): Ignoring replacement of empty string");
-                continue;
-            }
-            match vm.to_zstr(&v.deref()) {
-                Some(s) => pairs.push((kb, s.to_vec())),
-                None => return Zval::Null,
-            }
-        }
-        if pairs.is_empty() {
-            return Zval::Str(st);
-        }
-        pairs.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-        // php_strtr_array_ex: smart_str growth checks HAS_OOM() per match.
-        let mut out = ByteBuffer::new();
-        let mut i = 0;
-        'outer: while i < st.len() {
-            if crate::mem::overflow_pending() {
-                return Zval::Null;
-            }
-            for (k, v) in &pairs {
-                if st[i..].starts_with(k) {
-                    out.extend_from_slice(v);
-                    if crate::mem::overflow_pending() {
-                        return Zval::Null;
-                    }
-                    i += k.len();
-                    continue 'outer;
-                }
-            }
-            out.push(st[i]);
-            i += 1;
-        }
-        return Zval::Str(ZStr::from_buffer(out));
+        return strtr_map(vm, st, &map);
     }
     if matches!(arg(args, 1), Zval::Arr(_)) {
         vm.type_error("strtr(): Argument #2 ($from) must be of type string, array given");

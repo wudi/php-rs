@@ -12,7 +12,7 @@ use crate::builtins::string::{explode_value, substr_value};
 use crate::class::ClassEntry;
 use crate::func::{FastBuiltin, FuncBody, FuncRef, acc};
 use crate::object::ZObj;
-use crate::opcode::{METHOD_NAME_LOWERCASE, Op, Opcode, Operand};
+use crate::opcode::{METHOD_NAME_LOWERCASE, Op, OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 impl super::execute::DispatchCursor<'_> {
@@ -38,9 +38,61 @@ impl super::execute::DispatchCursor<'_> {
     }
 }
 
+/// The adjacent-send pass proved that these are positional CVs or
+/// literals. The request-local call cache, including a previously resolved
+/// namespace fallback, remains the sole authority for the callee.
+#[inline]
+pub(super) fn resolved_query(
+    func: &FuncRef,
+    sends: &[Op],
+    slots: &[Zval],
+    literals: &[Zval],
+) -> Option<Zval> {
+    let builtin = func.fast_builtin()?;
+    if func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) != 0
+        || !func.accepts_positional_values(sends.len())
+    {
+        return None;
+    }
+    let read = |send: &Op| match send.op1 {
+        Operand::Cv(i) => match &slots[i as usize] {
+            Zval::Undef | Zval::Ref(_) => None,
+            value => Some(value),
+        },
+        Operand::Const(i) => Some(&literals[i as usize]),
+        _ => None,
+    };
+    match sends {
+        [one] => pure_query(builtin, &[read(one)?]),
+        [one, two] => pure_query(builtin, &[read(one)?, read(two)?]),
+        _ => None,
+    }
+}
+
+/// Pure queries return scalars and never consume a borrowed argument.
+#[inline(always)]
+fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
+    match (builtin, args) {
+        (FastBuiltin::Strlen, [Zval::Str(s)]) => Some(Zval::Long(s.len() as i64)),
+        (FastBuiltin::Count | FastBuiltin::Sizeof, [Zval::Arr(a)]) => {
+            Some(Zval::Long(a.len() as i64))
+        }
+        (FastBuiltin::ArrayKeyExists | FastBuiltin::KeyExists, [key, subject]) => {
+            if !matches!(key, Zval::Long(_) | Zval::Str(_)) {
+                return None;
+            }
+            super::execute::array_key_exists_fast(subject, key).map(Zval::Bool)
+        }
+        (_, [value]) => builtin
+            .typecheck_mask()
+            .map(|mask| Zval::Bool(super::typecheck::plain_type_mask(value) & mask != 0)),
+        _ => None,
+    }
+}
+
 /// Flat captures and offset pairs can be released without entering PHP.
 /// Stop at the first non-scalar child of a pair, including references.
-fn can_replace_matches(value: &Zval) -> bool {
+pub(crate) fn can_replace_matches(value: &Zval) -> bool {
     use super::execute::{can_release_slot, slot_is_safe_overwrite};
 
     let Zval::Arr(array) = value else {
@@ -86,6 +138,42 @@ pub(super) fn plain_arguments(frame: &Frame, func: &FuncRef, sends: &[Op]) -> bo
     true
 }
 
+/// Whether the call has one surplus positional scalar that belongs in the
+/// frame tail rather than a CV/local slot.
+#[inline(always)]
+pub(crate) fn has_extra_scalar(frame: &Frame, sends: &[Op]) -> bool {
+    match sends.last().map(|s| s.op1) {
+        Some(Operand::Const(i)) => matches!(
+            &frame.oa.as_ref().unwrap().literals[i as usize],
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ),
+        Some(Operand::Cv(i)) => matches!(
+            &frame.slots[i as usize],
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Validate the arguments that can be copied directly into a fused frame.
+/// Returns whether the final send is the one scalar kept in the frame tail.
+#[inline(always)]
+fn fused_arguments(frame: &Frame, func: &FuncRef, sends: &[Op], num_slots: usize) -> Option<bool> {
+    let nargs = sends.len();
+    let num_params = func.num_params();
+    if nargs <= num_params {
+        (nargs <= num_slots && plain_arguments(frame, func, sends)).then_some(false)
+    } else if nargs == num_params + 1 {
+        if !has_extra_scalar(frame, sends) {
+            return None;
+        }
+        let prefix = &sends[..num_params];
+        (num_params <= num_slots && plain_arguments(frame, func, prefix)).then_some(true)
+    } else {
+        None
+    }
+}
+
 /// A frame is fresh and each destination is visited exactly once. Discard
 /// only the initial Undef, never a previously installed PHP value.
 #[inline(always)]
@@ -112,7 +200,7 @@ pub(super) fn positional_slots(
 }
 
 #[inline]
-fn fast_substr_compare(
+pub(crate) fn fast_substr_compare(
     main: &[u8],
     str2: &[u8],
     offset: i64,
@@ -179,6 +267,27 @@ fn fast_substr_compare(
 impl Vm<'_> {
     #[inline]
     fn finish_direct_result(&mut self, fi: usize, end: usize, call: &Op, value: Zval) {
+        if call.ext & crate::compile::stmt::RESULT_UNUSED == 0
+            && matches!(
+                value,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            )
+            && let Operand::Tmp(temp) = call.result
+            && let Some(next) = self.frames[fi]
+                .oa
+                .as_ref()
+                .and_then(|oa| oa.ops.get(end + 1))
+            && next.code == Opcode::Assign
+            && next.op2 == Operand::Tmp(temp)
+            && next.result.is_unused()
+            && let Operand::Cv(destination) = next.op1
+            && !matches!(self.frames[fi].slots[destination as usize], Zval::Ref(_))
+        {
+            self.frames[fi].slots[temp as usize] = Zval::Undef;
+            self.frames[fi].slots[destination as usize] = value;
+            self.frames[fi].ip = (end + 2) as u32;
+            return;
+        }
         self.frames[fi].ip = end as u32 + 1;
         if call.ext & crate::compile::stmt::RESULT_UNUSED == 0 {
             self.set(fi, call.result, value);
@@ -194,6 +303,961 @@ impl Vm<'_> {
             && self.safepoint.get() == 0
             && !crate::builtins::pcntl::interrupt_requested()
             && self.frames.len() < MAX_FRAMES
+    }
+
+    /// Observers, timeouts and stack-limit diagnostics need a real entry.
+    fn can_omit_prefix_frame(&self) -> bool {
+        #[cfg(feature = "ext-parallel")]
+        if self.parallel_interrupt.is_some() {
+            return false;
+        }
+        self.sandbox.is_none()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && !self.timer.armed()
+            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
+    }
+
+    /// The caller has checked target flags, ownership and direct-call guards.
+    fn can_omit_literal_result(&self, fi: usize, func: &FuncRef, result: Operand) -> bool {
+        func.scope.is_none()
+            && func.params.is_empty()
+            && func.flags & (acc::CTOR | acc::FAKE_CLOSURE | acc::RETURN_REFERENCE) == 0
+            && func.hook.is_none()
+            && self.frames.len() < self.frames.capacity()
+            && self.can_omit_prefix_frame()
+            && match result {
+                Operand::Unused => true,
+                Operand::Cv(i) | Operand::Tmp(i) => {
+                    super::execute::slot_is_safe_overwrite(&self.frames[fi].slots[i as usize])
+                }
+                _ => false,
+            }
+    }
+
+    /// Preserve the frame and heap limits even on an omitted call.
+    #[inline]
+    fn check_leaf_frame(&self, fi: usize, func: &FuncRef, result: Operand) -> Option<()> {
+        let frame = &self.frames[fi];
+        if func.returns_ref()
+            || func.hook.is_some()
+            || self.frames.len() == self.frames.capacity()
+            || !self.can_omit_prefix_frame()
+        {
+            return None;
+        }
+        match result {
+            Operand::Unused => {}
+            Operand::Tmp(i) if super::execute::slot_is_safe_overwrite(&frame.slots[i as usize]) => {
+            }
+            _ => return None,
+        }
+        // Even an untaken OR tail can reserve enough locals to require
+        // the request heap. Never elide an allocation or its limit check.
+        // The leaf only reads plain values and cannot reenter the VM.
+        // It never uses the slots, so checking the contiguous tail suffices.
+        crate::kernel::stack::frame_slots_available(func.op_array()?.num_slots as usize)
+            .then_some(())
+    }
+
+    #[inline(always)]
+    fn unary_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        code: Opcode,
+        value: &Zval,
+        result: Operand,
+    ) -> Option<Zval> {
+        let param = func.params.first()?;
+        if func.params.len() != 1
+            || param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || !matches!(value, Zval::Long(_))
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let value = super::ops::plain_numeric_result(code, value, value)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
+    #[inline(always)]
+    fn conditional_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        plan: crate::opcode::LeafPlan,
+        literals: &[Zval],
+        value: &Zval,
+        result: Operand,
+    ) -> Option<Zval> {
+        let crate::opcode::LeafPlan::ConditionalNumeric {
+            compare,
+            compare_literal,
+            then_code,
+            then_literal,
+            else_code,
+            else_literal,
+        } = plan
+        else {
+            return None;
+        };
+        let param = func.params.first()?;
+        if func.params.len() != 1
+            || param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || !matches!(value, Zval::Long(_))
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let Zval::Long(input) = value else {
+            return None;
+        };
+        let Zval::Long(bound) = literals.get(compare_literal as usize)? else {
+            return None;
+        };
+        let take_then = match compare {
+            Opcode::IsSmaller => input < bound,
+            Opcode::IsSmallerOrEqual => input <= bound,
+            _ => return None,
+        };
+        let (code, literal) = if take_then {
+            (then_code, then_literal)
+        } else {
+            (else_code, else_literal)
+        };
+        let rhs = literals.get(literal as usize)?;
+        let value = super::ops::plain_numeric_result(code, value, rhs)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
+    #[inline(always)]
+    fn composed_unary_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        outer_oa: &crate::opcode::OpArrayRef,
+        plan: crate::opcode::LeafPlan,
+        value: &Zval,
+        result: Operand,
+    ) -> Option<Zval> {
+        let crate::opcode::LeafPlan::ComposedUnaryNumeric {
+            call_ip,
+            code,
+            literal,
+        } = plan
+        else {
+            return None;
+        };
+        let param = func.params.first()?;
+        if func.params.len() != 1
+            || param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || !matches!(value, Zval::Long(_))
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let inner = outer_oa.cached_function(call_ip as usize)?;
+        if inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
+            return None;
+        }
+        let FuncBody::User(inner_oa) = &inner.body else {
+            return None;
+        };
+        if !inner_oa.auto_globals.is_empty() || inner.is_variadic() {
+            return None;
+        }
+        let crate::opcode::LeafPlan::UnaryNumeric { code: inner_code } = inner_oa.leaf_plan()
+        else {
+            return None;
+        };
+        let value =
+            self.unary_numeric_leaf_value(fi, &inner, inner_code, value, Operand::Unused)?;
+        let rhs = outer_oa.literals.get(literal as usize)?;
+        let value = super::ops::plain_numeric_result(code, &value, rhs)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
+    #[inline(always)]
+    fn composed_chain_numeric_leaf_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        outer_oa: &crate::opcode::OpArrayRef,
+        plan: crate::opcode::LeafPlan,
+        sends: &[Op],
+        result: Operand,
+    ) -> Option<Zval> {
+        let crate::opcode::LeafPlan::ComposedChainNumeric {
+            call_ip,
+            inner_literal,
+            code,
+            literal,
+        } = plan
+        else {
+            return None;
+        };
+        if sends.len() != 2
+            || func.params.len() != 2
+            || func.params.iter().any(|param| {
+                param.by_ref || param.default.is_some() || param.variadic || param.ty.is_some()
+            })
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let frame = &self.frames[fi];
+        let value = |send: &Op| -> Option<&Zval> {
+            match send.op1 {
+                Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                _ => None,
+            }
+        };
+        let left = value(&sends[0])?;
+        let right = value(&sends[1])?;
+        if !matches!(left, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+            || !matches!(right, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_))
+        {
+            return None;
+        }
+        let inner = outer_oa.cached_function(call_ip as usize)?;
+        if inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
+            return None;
+        }
+        let FuncBody::User(inner_oa) = &inner.body else {
+            return None;
+        };
+        if !inner_oa.auto_globals.is_empty() || inner.is_variadic() {
+            return None;
+        }
+        let crate::opcode::LeafPlan::LocalChainNumeric { first, second } = inner_oa.leaf_plan()
+        else {
+            return None;
+        };
+        if inner.params.len() != 3
+            || inner.params.iter().any(|param| {
+                param.by_ref || param.default.is_some() || param.variadic || param.ty.is_some()
+            })
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, &inner, Operand::Unused)?;
+        let third = outer_oa.literals.get(inner_literal as usize)?;
+        if !matches!(third, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+            return None;
+        }
+        let mut value = super::ops::plain_numeric_result(first, left, right)?;
+        value = super::ops::plain_numeric_result(second, &value, third)?;
+        if inner
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        let rhs = outer_oa.literals.get(literal as usize)?;
+        let value = super::ops::plain_numeric_result(code, &value, rhs)?;
+        if func
+            .ret_type
+            .as_ref()
+            .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.binary_numeric_returns);
+        Some(value)
+    }
+
+    /// Both callers validated the positional sends and the plan's arity.
+    #[inline(always)]
+    fn try_value_leaf(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        sends: &[Op],
+        result: Operand,
+    ) -> Option<Zval> {
+        use crate::types::mask;
+
+        if func.params.len() != sends.len() {
+            return None;
+        }
+        let plan = func.op_array()?.leaf_plan();
+        if matches!(plan, crate::opcode::LeafPlan::ComposedChainNumeric { .. }) {
+            return self.composed_chain_numeric_leaf_value(
+                fi,
+                func,
+                func.op_array()?,
+                plan,
+                sends,
+                result,
+            );
+        }
+        if plan == crate::opcode::LeafPlan::StringLength {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            let Zval::Str(string) = value else {
+                return None;
+            };
+            if func.params[0]
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+                || func
+                    .ret_type
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::Long))
+            {
+                return None;
+            }
+            return Some(Zval::Long(string.len() as i64));
+        }
+        if let crate::opcode::LeafPlan::StringOrd { call_ip } = plan {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(crate::func::FastBuiltin::Ord)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(1)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            let Zval::Str(string) = value else {
+                return None;
+            };
+            if string.len() != 1
+                || func.params[0]
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            let value = Zval::Long(string.as_bytes()[0] as i64);
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
+        if let crate::opcode::LeafPlan::StringUnaryTransform { call_ip, builtin } = plan {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(builtin)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(1)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            if !matches!(value, Zval::Str(_))
+                || func.params[0]
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            let value = self.eval_fast_fused_builtin(builtin, &[value])?;
+            let value = self.guard_builtin_oom(value)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
+        if let crate::opcode::LeafPlan::StringSubstring { call_ip, args } = plan {
+            let count = args as usize;
+            if sends.len() != count
+                || func.params.len() != count
+                || func
+                    .params
+                    .iter()
+                    .any(|param| param.by_ref || param.default.is_some() || param.variadic)
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(crate::func::FastBuiltin::Substr)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(count)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let first = value(&sends[0])?;
+            let second = value(&sends[1])?;
+            let third = (count == 3).then(|| value(&sends[2])).flatten();
+            if !matches!(first, Zval::Str(_))
+                || !matches!(second, Zval::Long(_))
+                || (count == 3 && !matches!(third, Some(Zval::Long(_) | Zval::Null)))
+            {
+                return None;
+            }
+            let null = Zval::Null;
+            let values = [first, second, third.unwrap_or(&null)];
+            if func
+                .params
+                .iter()
+                .zip(&values[..count])
+                .any(|(param, value)| {
+                    param
+                        .ty
+                        .as_ref()
+                        .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+                })
+            {
+                return None;
+            }
+            let value =
+                self.eval_fast_fused_builtin(crate::func::FastBuiltin::Substr, &values[..count])?;
+            let value = self.guard_builtin_oom(value)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
+        if let crate::opcode::LeafPlan::StringBinaryQuery { call_ip, builtin } = plan {
+            if sends.len() != 2
+                || func.params.len() != 2
+                || func
+                    .params
+                    .iter()
+                    .any(|param| param.by_ref || param.default.is_some() || param.variadic)
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let oa = func.op_array()?;
+            let inner = oa.cached_function(call_ip as usize)?;
+            if inner.fast_builtin() != Some(builtin)
+                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !self.bundled_function_semantics(&inner)
+                || !inner.accepts_positional_values(2)
+            {
+                return None;
+            }
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let left = value(&sends[0])?;
+            let right = value(&sends[1])?;
+            if !matches!(left, Zval::Str(_)) || !matches!(right, Zval::Str(_)) {
+                return None;
+            }
+            if func.params.iter().zip([left, right]).any(|(param, value)| {
+                param
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            }) {
+                return None;
+            }
+            let value = self.eval_fast_fused_builtin(builtin, &[left, right])?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            return Some(value);
+        }
+        if matches!(plan, crate::opcode::LeafPlan::CountReturn { .. }) {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            let Zval::Arr(array) = value else {
+                return None;
+            };
+            if func.params[0]
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+                || func
+                    .ret_type
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::Long))
+            {
+                return None;
+            }
+            return Some(Zval::Long(array.len() as i64));
+        }
+        if let crate::opcode::LeafPlan::TypePredicate { mask } = plan {
+            if sends.len() != 1
+                || func.params.len() != 1
+                || func.params[0].by_ref
+                || func.params[0].default.is_some()
+                || func.params[0].variadic
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            if value.is_undef()
+                || value.is_ref()
+                || func.params[0]
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            let accepted = super::typecheck::plain_type_mask(value) & mask != 0;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::True))
+            {
+                return None;
+            }
+            return Some(Zval::Bool(accepted));
+        }
+        if let crate::opcode::LeafPlan::NumericChain { code, args } = plan {
+            if sends.len() != args as usize
+                || func.params.iter().any(|param| {
+                    param.by_ref || param.default.is_some() || param.variadic || param.ty.is_some()
+                })
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let first = value(&sends[0])?;
+            if !matches!(first, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+                return None;
+            }
+            let mut accumulated = first.clone();
+            for send in &sends[1..] {
+                let rhs = value(send)?;
+                if !matches!(rhs, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+                    return None;
+                }
+                accumulated = super::ops::plain_numeric_result(code, &accumulated, rhs)?;
+            }
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(accumulated.ty()))
+            {
+                return None;
+            }
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(accumulated);
+        }
+        if let crate::opcode::LeafPlan::LocalChainNumeric { first, second } = plan {
+            if sends.len() != 3
+                || func
+                    .params
+                    .iter()
+                    .any(|param| param.by_ref || param.default.is_some() || param.variadic)
+            {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let (left, middle, right) = (value(&sends[0])?, value(&sends[1])?, value(&sends[2])?);
+            if !matches!(
+                (left, middle, right),
+                (
+                    Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+                    Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+                    Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)
+                )
+            ) {
+                return None;
+            }
+            let value = super::ops::plain_numeric_result(first, left, middle)?;
+            let value = super::ops::plain_numeric_result(second, &value, right)?;
+            if func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            {
+                return None;
+            }
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(value);
+        }
+        if let crate::opcode::LeafPlan::BinaryNumeric { code }
+        | crate::opcode::LeafPlan::LocalBinaryNumeric { code } = plan
+        {
+            if sends.len() != 2 || !func.accepts_plain_binary_leaf() {
+                return None;
+            }
+            self.check_leaf_frame(fi, func, result)?;
+            let frame = &self.frames[fi];
+            let value = |send: &Op| -> Option<&Zval> {
+                match send.op1 {
+                    Operand::Cv(i) => Some(&frame.slots[i as usize]),
+                    Operand::Const(i) => Some(&frame.oa.as_ref()?.literals[i as usize]),
+                    _ => None,
+                }
+            };
+            let (left, right) = (value(&sends[0])?, value(&sends[1])?);
+            let (
+                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_),
+            ) = (left, right)
+            else {
+                return None;
+            };
+            let value = super::ops::plain_numeric_result(code, left, right)?;
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.binary_numeric_returns);
+            return Some(value);
+        }
+        if let crate::opcode::LeafPlan::UnaryNumeric { code } = plan {
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            return self.unary_numeric_leaf_value(fi, func, code, value, result);
+        }
+        if matches!(plan, crate::opcode::LeafPlan::ConditionalNumeric { .. }) {
+            let frame = &self.frames[fi];
+            let value = match sends[0].op1 {
+                Operand::Cv(i) => &frame.slots[i as usize],
+                Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
+                _ => return None,
+            };
+            return self.conditional_numeric_leaf_value(
+                fi,
+                func,
+                plan,
+                &frame.oa.as_ref()?.literals,
+                value,
+                result,
+            );
+        }
+        if plan != crate::opcode::LeafPlan::ReturnArgument {
+            return self.array_predicate(fi, func, sends, result);
+        }
+
+        let frame = &self.frames[fi];
+        let value = match sends[0].op1 {
+            Operand::Cv(n) => &frame.slots[n as usize],
+            Operand::Const(n) => &frame.oa.as_ref()?.literals[n as usize],
+            _ => return None,
+        };
+        let kind = super::typecheck::plain_type_mask(value);
+        let plain =
+            mask::NULL | mask::BOOL | mask::LONG | mask::DOUBLE | mask::STRING | mask::ARRAY;
+        if value.is_undef() || kind & plain == 0 {
+            return None;
+        }
+        let input = func.params[0].ty.as_ref().map_or(plain, |ty| ty.mask);
+        let output = func.ret_type.as_ref().map_or(plain, |ty| ty.mask);
+        if input & output & kind == 0 {
+            match value {
+                // RECV and VERIFY_RETURN_TYPE can each widen an integer,
+                // even in strict mode. A widened argument stays a float.
+                Zval::Long(n)
+                    if input & (mask::LONG | mask::DOUBLE) != 0 && output & mask::DOUBLE != 0 =>
+                {
+                    self.check_leaf_frame(fi, func, result)?;
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.widened_returns);
+                    return Some(Zval::Double(*n as f64));
+                }
+                Zval::Str(s) => {
+                    // The caller controls RECV strictness. The callee controls
+                    // RETURN strictness. Never speculate on a callable check
+                    // or on a floating conversion that could issue a warning.
+                    let accepts = if input & mask::STRING == 0 {
+                        input & !mask::NULL == mask::LONG
+                            && output & mask::LONG != 0
+                            && !frame.oa.as_ref()?.strict_types
+                    } else {
+                        output & !mask::NULL == mask::LONG && !func.op_array()?.strict_types
+                    };
+                    if !accepts {
+                        return None;
+                    }
+                    // Match parse_arg_long_weak's integer range and precision
+                    // tests. In particular i64::MAX rounds up when cast to f64.
+                    use super::ops::{Num, fits_long, is_numeric_str};
+                    let n = match is_numeric_str(s, false)?.num {
+                        Num::Long(n) => n,
+                        Num::Double(d) if fits_long(d) && (d as i64) as f64 == d => d as i64,
+                        Num::Double(_) => return None,
+                    };
+                    self.check_leaf_frame(fi, func, result)?;
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.integer_string_returns);
+                    return Some(Zval::Long(n));
+                }
+                _ => return None,
+            }
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.argument_returns);
+        Some(value.clone())
+    }
+
+    fn array_predicate(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        sends: &[Op],
+        result: Operand,
+    ) -> Option<Zval> {
+        self.check_leaf_frame(fi, func, result)?;
+        let oa = func.op_array()?;
+        if let crate::opcode::LeafPlan::ArrayPredicate {
+            namespace_fallback: true,
+        } = oa.leaf_plan()
+        {
+            // The first invocation must resolve the call normally. A shadow,
+            // expired binding or custom implementation needs the real frame.
+            let predicate = oa.cached_function(1)?;
+            if self.frames.len() + 1 >= MAX_FRAMES
+                || predicate.fast_builtin() != Some(FastBuiltin::IsArray)
+                || !self.bundled_function_semantics(&predicate)
+                || predicate.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+                || !predicate.accepts_positional_values(1)
+            {
+                return None;
+            }
+        }
+        let frame = &self.frames[fi];
+        let arg = |i: usize| {
+            let value = match sends[i].op1 {
+                Operand::Cv(n) => &frame.slots[n as usize],
+                Operand::Const(n) => &frame.oa.as_ref()?.literals[n as usize],
+                _ => return None,
+            };
+            if !matches!(
+                value,
+                Zval::Arr(_) | Zval::Long(_) | Zval::Str(_) | Zval::Bool(_)
+            ) {
+                return None;
+            }
+            func.params[i]
+                .ty
+                .as_ref()
+                .is_none_or(|ty| accepts_plain_value_cached(ty, value, None))
+                .then_some(value)
+        };
+        let array @ Zval::Arr(_) = arg(0)? else {
+            return None;
+        };
+        let found = match sends.len() {
+            1 => true,
+            2 => super::execute::array_key_exists_fast(array, arg(1)?)?,
+            _ => return None,
+        };
+        let value = Zval::Bool(found);
+        if let Some(ty) = &func.ret_type
+            && !accepts_plain_value_cached(ty, &value, None)
+        {
+            return None;
+        }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count_select(
+            sends.len() == 1,
+            |c| &c.array_predicates,
+            |c| &c.array_key_predicates,
+        );
+        Some(value)
+    }
+
+    /// As for try_value_leaf, both callers have validated the sends.
+    fn array_key_prefix(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        sends: &[Op],
+        missing: Option<&Zval>,
+    ) -> Option<Zval> {
+        let [array, key] = sends else { return None };
+        let frame = &self.frames[fi];
+        if func.params.len() != 2
+            || func.returns_ref()
+            || func.ret_type.is_some()
+            || func.params.iter().any(|p| p.ty.is_some())
+            || !self.can_omit_prefix_frame()
+        {
+            return None;
+        }
+        let value = |send: &Op| match send.op1 {
+            Operand::Cv(i) => &frame.slots[i as usize],
+            Operand::Const(i) => &frame.oa.as_ref().unwrap().literals[i as usize],
+            _ => unreachable!(),
+        };
+        let Zval::Arr(container) = value(array) else {
+            return None;
+        };
+        // Keep conversion, reference reads and complex owners on the
+        // original path. A present null is a hit, unlike isset().
+        match super::execute::query_plain_dimension(container, value(key), |v| {
+            super::execute::slot_is_safe_overwrite(v).then(|| v.clone())
+        })? {
+            Some(hit) => {
+                #[cfg(feature = "vm-profile")]
+                if hit.is_some() {
+                    crate::vm_profile::count(|c| &c.array_prefix_hits);
+                }
+                hit
+            }
+            None => {
+                #[cfg(feature = "vm-profile")]
+                if missing.is_some() {
+                    crate::vm_profile::count(|c| &c.array_prefix_defaults);
+                }
+                missing.cloned()
+            }
+        }
     }
 
     #[inline(always)]
@@ -320,10 +1384,18 @@ impl Vm<'_> {
         {
             return false;
         }
+        let mut nonempty_ip = 0;
         let result = 'leaf: {
             if let Some(const_val) = callee_oa.constant_return() {
-                if nargs != 0 || matches!(op.op1, Operand::Tmp(_)) {
-                    return false;
+                if nargs != 0
+                    || matches!(op.op1, Operand::Tmp(_))
+                    || !self.can_omit_prefix_frame()
+                    || func.returns_ref()
+                    || func.hook.is_some()
+                    || func.flags & acc::CTOR != 0
+                {
+                    // A temporary receiver must retire at a real RETURN.
+                    break 'leaf None;
                 }
                 break 'leaf Some(const_val.clone());
             }
@@ -337,6 +1409,12 @@ impl Vm<'_> {
             };
             if !recv_is_safe_tmp || func.returns_ref() {
                 break 'leaf None;
+            }
+            if callee_oa.leaf_plan().accepts_value_args(nargs)
+                && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+                && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
+            {
+                break 'leaf Some(value);
             }
             // Use the same type checks as RECV and VERIFY_RETURN_TYPE.
             // A failed check leaves every operand available for normal dispatch.
@@ -386,6 +1464,36 @@ impl Vm<'_> {
                 })
             };
             match callee_oa.leaf_plan() {
+                crate::opcode::LeafPlan::EmptyPropertyReturn {
+                    cache_slot,
+                    literal,
+                    nonempty_entry,
+                } if nargs == 0
+                    && !matches!(op.op1, Operand::Tmp(_))
+                    && recv_ref.flags() & super::objects::PROPERTY_CACHE_BLOCKED_FLAGS == 0 =>
+                {
+                    if let Some(slot) = callee_oa.property_cache.get(cache_slot, ce.id, func.scope)
+                        && let Zval::Arr(array) = &recv_ref.props.borrow()[slot]
+                        && func.params.is_empty()
+                        && !func.is_static()
+                        && func.flags & acc::CTOR == 0
+                        && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+                        && func.ret_type.as_ref().is_none_or(|ty| {
+                            ty.is_void()
+                                && matches!(callee_oa.literals[literal as usize], Zval::Null)
+                        })
+                        && self.check_leaf_frame(fi, func, call.result).is_some()
+                    {
+                        if array.is_empty() {
+                            #[cfg(feature = "vm-profile")]
+                            crate::vm_profile::count(|c| &c.empty_property_returns);
+                            break 'leaf Some(callee_oa.literals[literal as usize].clone());
+                        }
+                        // The count and comparison have no live result past
+                        // the branch. Preserve the real frame for the tail.
+                        nonempty_ip = u32::from(nonempty_entry);
+                    }
+                }
                 crate::opcode::LeafPlan::GetThisProp {
                     cache_slot: prop_slot,
                     verify_ret,
@@ -483,7 +1591,7 @@ impl Vm<'_> {
                         && let Some((slot, accepted)) = callee_oa
                             .property_cache
                             .get_write(write_slot, ce.id, func.scope)
-                        && recv_ref.slot_flags.borrow()[slot] == 0
+                        && recv_ref.slot_flag(slot) == 0
                         && accepted.accepts(rhs)
                         && (!return_this || !verify_ret || returns_receiver())
                     {
@@ -530,7 +1638,26 @@ impl Vm<'_> {
             return false;
         }
 
-        // Everything validated: execute zero-Call direct user frame push.
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if nonempty_ip == 0
+            && let Some(ret) =
+                callee_oa
+                    .jit()
+                    .try_call_sends(self, fi, func, callee_oa, Some(recv_ref), sends)
+        {
+            match op.op1 {
+                Operand::Cv(_) if recv_ref.gc_idx.get() == 0 => recv_ref.note_possible_root(),
+                Operand::Tmp(i) => self.frames[fi].slots[i as usize] = Zval::Undef,
+                _ => {}
+            }
+            self.finish_direct_result(fi, end, call, ret);
+            return true;
+        }
+
+        // Everything validated: try frameless JIT, else execute zero-Call direct user frame push.
         let func = func.clone();
         let callee_oa = callee_oa.clone();
         let ce_rc = ce.clone();
@@ -546,7 +1673,40 @@ impl Vm<'_> {
         } else {
             recv_ref.clone()
         });
-        self.push_fused_frame(
+
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if nonempty_ip == 0 {
+            let this_ref = this.as_ref().unwrap();
+            let this_ptr = this_ref.as_ptr();
+            match callee_oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                ip + site.len(),
+                &func,
+                &callee_oa,
+                scope.clone(),
+                this_ptr,
+                Some(this_ref),
+                0,
+                sends,
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(ret) => {
+                    drop(this);
+                    self.finish_direct_result(fi, end, call, ret);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => {
+                    drop(this);
+                    self.frames[fi].ip = (end + 1) as u32;
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
+        self.push_fused_frame::<false>(
             fi,
             ip,
             site,
@@ -559,6 +1719,11 @@ impl Vm<'_> {
                 closure: None,
             },
         );
+        if nonempty_ip != 0 {
+            self.frames[fi + 1].ip = nonempty_ip;
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.nonempty_property_resumes);
+        }
         true
     }
 
@@ -594,20 +1759,22 @@ impl Vm<'_> {
         {
             return false;
         }
+        let nargs = sends.len();
         let FuncBody::User(callee_oa) = &func.body else {
             return false;
         };
         if !callee_oa.auto_globals.is_empty() {
             return false;
         }
-        let nargs = sends.len();
         if nargs > func.params.len() {
             return false;
         }
-        if let Some(const_val) = callee_oa.constant_return() {
-            if nargs != 0 {
-                return false;
-            }
+        if let Some(const_val) = callee_oa.constant_return()
+            && nargs == 0
+            && self.can_omit_prefix_frame()
+            && !func.returns_ref()
+            && func.hook.is_none()
+        {
             self.finish_direct_result(fi, ip + site.len() - 1, call, const_val.clone());
             return true;
         }
@@ -619,13 +1786,69 @@ impl Vm<'_> {
             return false;
         }
 
+        // The named static cache selected this exact method. Its successful
+        // array test neither consults late static binding nor calls the OR tail.
+        let plan = callee_oa.leaf_plan();
+        if plan.accepts_value_args(sends.len())
+            && (ce.is_final()
+                || func.flags & (acc::FINAL | acc::PRIVATE) != 0
+                || (func.scope == Some(ce.id)
+                    && matches!(plan, crate::opcode::LeafPlan::ArrayPredicate { .. })))
+            && let Some(value) = self.try_value_leaf(fi, func, sends, call.result)
+        {
+            self.finish_direct_result(fi, ip + site.len() - 1, call, value);
+            return true;
+        }
+        if let crate::opcode::LeafPlan::ArrayKeyLookup { missing } = callee_oa.leaf_plan()
+            && (ce.is_final() || func.flags & (acc::FINAL | acc::PRIVATE) != 0)
+            && let Some(value) = self.array_key_prefix(
+                fi,
+                func,
+                sends,
+                missing.map(|i| &callee_oa.literals[i as usize]),
+            )
+        {
+            self.finish_direct_result(fi, ip + site.len() - 1, call, value);
+            return true;
+        }
+
         let func = func.clone();
         let callee_oa = callee_oa.clone();
         let ce_rc = ce.clone();
         let scope = func
             .scope
             .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce_rc)));
-        self.push_fused_frame(
+
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if func.scope == Some(ce_rc.id) {
+            match callee_oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                ip + site.len(),
+                &func,
+                &callee_oa,
+                scope.clone(),
+                std::ptr::null(),
+                None,
+                0,
+                sends,
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(ret) => {
+                    self.finish_direct_result(fi, ip + site.len() - 1, call, ret);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => {
+                    self.frames[fi].ip = (ip + site.len()) as u32;
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
+
+        self.push_fused_frame::<false>(
             fi,
             ip,
             site,
@@ -647,9 +1870,101 @@ impl Vm<'_> {
         fi: usize,
         cursor: &mut super::execute::DispatchCursor<'_>,
     ) -> bool {
+        if cursor.op.jmp == 0 {
+            return cursor.try_adjacent_call(cursor.op.ext, |ip, site| {
+                self.try_closure_with_receiver(fi, ip, site)
+            });
+        }
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| {
             self.try_dynamic_call_at(fi, ip, site)
         })
+    }
+
+    /// The compiler proved each FETCH_THIS is immediately consumed by a
+    /// positional SEND. For a trailing receiver we can copy it directly to
+    /// the callee, keeping owning surplus arguments in normal frame storage.
+    fn try_closure_with_receiver(&mut self, fi: usize, ip: usize, site: &[Op]) -> bool {
+        let [init, prefix @ .., fetch, send, call] = site else {
+            return false;
+        };
+        let (Operand::Cv(index), Opcode::FetchThis, Operand::Tmp(tmp)) =
+            (init.op2, fetch.code, fetch.result)
+        else {
+            return false;
+        };
+        let caller = &self.frames[fi];
+        let (Zval::Obj(obj), Some(receiver)) = (&caller.slots[index as usize], &caller.this) else {
+            return false;
+        };
+        if send.op1 != fetch.result
+            || !caller.slots[tmp as usize].is_undef()
+            || !self.can_enter_direct_call()
+            || !self.can_omit_prefix_frame()
+        {
+            return false;
+        }
+        let data = obj.extra.borrow();
+        let crate::object::Extra::Closure(c) = &*data else {
+            return false;
+        };
+        let func = &c.func;
+        let FuncBody::User(oa) = &func.body else {
+            return false;
+        };
+        let nargs = prefix.len() + 1;
+        let fixed = func.num_params().min(nargs);
+        if c.fake
+            || c.extra_named
+            || c.magic_name.is_some()
+            || !func.is_closure()
+            || func.is_variadic()
+            || oa.is_generator
+            || !oa.auto_globals.is_empty()
+            || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || fixed > oa.num_slots as usize
+            || !func.accepts_positional_values(nargs)
+            || !plain_arguments(caller, func, prefix)
+        {
+            return false;
+        }
+        let mut frame = Frame::with_slots_and_scope(
+            func.clone(),
+            Some(oa.clone()),
+            positional_slots(
+                caller,
+                &prefix[..fixed.min(prefix.len())],
+                oa.num_slots as usize,
+            ),
+            c.scope.clone(),
+        );
+        frame.called_scope = c.called_scope.clone().or_else(|| c.scope.clone());
+        frame.this = c.this.clone();
+        frame.closure = Some(obj.clone());
+        frame.ip = func.positional_entry(nargs as u32);
+        drop(data);
+        if fixed == nargs {
+            frame.slots[fixed - 1] = Zval::Obj(receiver.clone());
+        } else {
+            for arg in &prefix[fixed..] {
+                let value = match arg.op1 {
+                    Operand::Cv(i) => &caller.slots[i as usize],
+                    Operand::Const(i) => &caller.oa.as_ref().unwrap().literals[i as usize],
+                    _ => unreachable!(),
+                };
+                frame.args.push(value.clone());
+            }
+            frame.args.push(Zval::Obj(receiver.clone()));
+        }
+        frame.num_args = nargs as u32;
+        frame.flags |= fflags::DYNAMIC;
+        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+            frame.flags |= fflags::RESULT_UNUSED;
+        }
+        frame.ret_op = call.result;
+        frame.call_line = call.line;
+        self.frames[fi].ip = (ip + site.len()) as u32;
+        self.frames.push(frame);
+        true
     }
 
     fn try_dynamic_call_at(&mut self, fi: usize, ip: usize, site: &[Op]) -> bool {
@@ -660,7 +1975,6 @@ impl Vm<'_> {
         if !self.can_enter_direct_call() {
             return false;
         }
-        let nargs = sends.len();
         let (Operand::Cv(i) | Operand::Tmp(i)) = op.op2 else {
             return false;
         };
@@ -680,6 +1994,33 @@ impl Vm<'_> {
                 if c.magic_name.is_some() {
                     return false;
                 }
+                // A real frame retains the closure and releases it on return.
+                // Keep that first release after each collection, since it can
+                // register a GC root. A temporary may also be the last owner.
+                if let [_, call] = site
+                    && matches!(op.op2, Operand::Cv(_))
+                    && obj.gc_idx.get() != 0
+                    && !c.fake
+                    && !c.extra_named
+                    && c.this.is_none()
+                    && c.scope.is_none()
+                    && c.called_scope.is_none()
+                    && c.func.is_closure()
+                    && !c.func.is_variadic()
+                    && c.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
+                    && let Some(oa) = c.func.op_array()
+                    && oa.num_slots == 0
+                    && oa.auto_globals.is_empty()
+                    && let Some(value) = oa.constant_return()
+                    && self.can_omit_literal_result(fi, &c.func, call.result)
+                {
+                    let value = value.clone();
+                    drop(extra);
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.literal_closure_hits);
+                    self.finish_direct_result(fi, ip + 1, call, value);
+                    return true;
+                }
                 (
                     c.func.clone(),
                     c.scope.clone(),
@@ -698,15 +2039,19 @@ impl Vm<'_> {
         {
             return false;
         }
-        if nargs > func.num_params() {
-            return false;
+        if let [_, call] = site
+            && matches!(frame.slots[i as usize], Zval::Str(_))
+            && let Some(value) = callee_oa.constant_return()
+            && !func.is_closure()
+            && self.can_omit_literal_result(fi, &func, call.result)
+        {
+            self.finish_direct_result(fi, ip + 1, call, value.clone());
+            return true;
         }
-        if callee_oa.constant_return().is_some() {
+        let Some(extra_scalar) = fused_arguments(frame, &func, sends, callee_oa.num_slots as usize)
+        else {
             return false;
-        }
-        if !plain_arguments(frame, &func, sends) {
-            return false;
-        }
+        };
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
             return false;
         }
@@ -725,19 +2070,62 @@ impl Vm<'_> {
             }
             _ => unreachable!(),
         };
-        self.push_fused_frame(
-            fi,
-            ip,
-            site,
-            FusedCallee {
-                func,
-                oa: callee_oa,
-                scope,
-                called_scope,
-                this,
-                closure,
-            },
-        );
+
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if this.is_some()
+            || called_scope.is_none()
+            || called_scope.as_ref().map(|c| c.id) == scope.as_ref().map(|s| s.id)
+        {
+            let this_ptr = this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr);
+            let closure_ptr = closure.as_ref().map_or(0, |c| c.as_ptr() as usize);
+            match callee_oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                ip + site.len(),
+                &func,
+                &callee_oa,
+                scope.clone(),
+                this_ptr,
+                this.as_ref(),
+                closure_ptr,
+                sends,
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(ret) => {
+                    drop(closure);
+                    drop(this);
+                    let end = ip + site.len() - 1;
+                    self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => {
+                    drop(closure);
+                    drop(this);
+                    self.frames[fi].ip = (ip + site.len()) as u32;
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
+        let callee = FusedCallee {
+            func,
+            oa: callee_oa,
+            scope,
+            called_scope,
+            this,
+            closure,
+        };
+        if extra_scalar {
+            self.push_fused_frame::<true>(fi, ip, site, callee);
+        } else {
+            self.push_fused_frame::<false>(fi, ip, site, callee);
+        }
+        if extra_scalar {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.fused_extra_arg_calls);
+        }
         true
     }
 
@@ -748,6 +2136,80 @@ impl Vm<'_> {
         cursor: &mut super::execute::DispatchCursor<'_>,
     ) -> bool {
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| self.try_function_at(fi, ip, site))
+    }
+
+    /// A pure scalar expression has already filled a pending positional
+    /// argument. Omit only the user frame, keeping the ordinary expression
+    /// and SEND side effects intact.
+    pub(super) fn try_pending_pure_numeric_leaf(&mut self, fi: usize, op: &Op) -> bool {
+        let Some(call_ip) = self.frames[fi].ip.checked_sub(1).map(|ip| ip as usize) else {
+            return false;
+        };
+        let Some(oa) = self.frames[fi].oa.as_ref() else {
+            return false;
+        };
+        if call_ip < 3 || oa.ops[call_ip - 3].ext != crate::opcode::FUSE_PURE_NUMERIC_CALL {
+            return false;
+        }
+        let Some(call) = self.frames[fi].calls.last() else {
+            return false;
+        };
+        if call.has_named
+            || call.named.is_some()
+            || call.magic_name.is_some()
+            || call.this.is_some()
+            || call.closure.is_some()
+            || call.is_ctor
+            || call.dynamic
+            || call.extra_named
+            || call.args.len() != 1
+            || call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+        {
+            return false;
+        }
+        let FuncBody::User(callee_oa) = &call.func.body else {
+            return false;
+        };
+        if !callee_oa.auto_globals.is_empty() || call.func.is_variadic() {
+            return false;
+        }
+        let plan = callee_oa.leaf_plan();
+        if !matches!(
+            plan,
+            crate::opcode::LeafPlan::UnaryNumeric { .. }
+                | crate::opcode::LeafPlan::ConditionalNumeric { .. }
+                | crate::opcode::LeafPlan::ComposedUnaryNumeric { .. }
+        ) {
+            return false;
+        }
+        let Some(argument) = call.args.first() else {
+            return false;
+        };
+        let value = match plan {
+            crate::opcode::LeafPlan::UnaryNumeric { code } => {
+                self.unary_numeric_leaf_value(fi, &call.func, code, argument, op.result)
+            }
+            crate::opcode::LeafPlan::ConditionalNumeric { .. } => self
+                .conditional_numeric_leaf_value(
+                    fi,
+                    &call.func,
+                    plan,
+                    &callee_oa.literals,
+                    argument,
+                    op.result,
+                ),
+            crate::opcode::LeafPlan::ComposedUnaryNumeric { .. } => self
+                .composed_unary_numeric_leaf_value(
+                    fi, &call.func, callee_oa, plan, argument, op.result,
+                ),
+            _ => None,
+        };
+        let Some(value) = value else {
+            return false;
+        };
+        self.frames[fi].calls.pop();
+        self.finish_direct_result(fi, call_ip, op, value);
+        true
     }
 
     /// A property path may be passed by reference or trigger user code.
@@ -831,13 +2293,12 @@ impl Vm<'_> {
     }
 
     fn try_function_at(&mut self, fi: usize, ip: usize, site: &[Op]) -> bool {
-        let [_, sends @ .., _] = site else {
+        let [_, sends @ .., call] = site else {
             unreachable!()
         };
         if !self.can_enter_direct_call() {
             return false;
         }
-        let nargs = sends.len();
         let Some(func) = self.frames[fi]
             .oa
             .as_ref()
@@ -848,41 +2309,234 @@ impl Vm<'_> {
         if func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0 {
             return false;
         }
-        let frame = &self.frames[fi];
         match &func.body {
             FuncBody::User(callee_oa) => {
-                if !callee_oa.auto_globals.is_empty()
-                    || func.is_variadic()
-                    || nargs > func.params.len()
-                    || !plain_arguments(frame, &func, sends)
-                    || callee_oa.constant_return().is_some()
-                {
+                if !callee_oa.auto_globals.is_empty() || func.is_variadic() {
                     return false;
+                }
+                if sends.is_empty()
+                    && func.ret_type.is_none()
+                    && !func.returns_ref()
+                    && matches!(
+                        callee_oa.leaf_plan(),
+                        crate::opcode::LeafPlan::ScalarArrayReturn { .. }
+                    )
+                    && let [_, call] = site
+                    && self.can_omit_literal_result(fi, &func, call.result)
+                    && self.elide_scalar_array_dimension_write(fi, ip, call)
+                {
+                    return true;
+                }
+                if sends.is_empty()
+                    && let Some(value) =
+                        self.scalar_array_return_value(fi, &func, callee_oa, call.result)
+                {
+                    self.finish_direct_result(fi, ip + 1, call, value);
+                    return true;
+                }
+                if let [_, call] = site
+                    && let Some(value) = callee_oa.constant_return()
+                    && !func.is_closure()
+                    && self.can_omit_literal_result(fi, &func, call.result)
+                {
+                    self.finish_direct_result(fi, ip + 1, call, value.clone());
+                    return true;
+                }
+                let leaf_plan = callee_oa.leaf_plan();
+                let numeric_leaf = matches!(
+                    leaf_plan,
+                    crate::opcode::LeafPlan::BinaryNumeric { .. }
+                        | crate::opcode::LeafPlan::LocalBinaryNumeric { .. }
+                        | crate::opcode::LeafPlan::LocalChainNumeric { .. }
+                        | crate::opcode::LeafPlan::NumericChain { .. }
+                        | crate::opcode::LeafPlan::ComposedChainNumeric { .. }
+                );
+                if numeric_leaf
+                    && leaf_plan.accepts_value_args(sends.len())
+                    && let Some(value) = self.try_value_leaf(fi, &func, sends, call.result)
+                {
+                    self.finish_direct_result(fi, ip + site.len() - 1, call, value);
+                    return true;
+                }
+                // Validate sends once for both the leaf and frame paths.
+                // An ineligible reference must go back to ordinary SEND.
+                // A single surplus scalar is kept in the frame tail. It is
+                // an actual argument (and must remain visible to
+                // func_get_args/backtrace), but must not occupy a CV/local.
+                let frame = &self.frames[fi];
+                let Some(extra_scalar) =
+                    fused_arguments(frame, &func, sends, callee_oa.num_slots as usize)
+                else {
+                    return false;
+                };
+                if !numeric_leaf
+                    && leaf_plan.accepts_value_args(sends.len())
+                    && let Some(value) = self.try_value_leaf(fi, &func, sends, call.result)
+                {
+                    self.finish_direct_result(fi, ip + site.len() - 1, call, value);
+                    return true;
+                }
+                if let crate::opcode::LeafPlan::ArrayKeyLookup { missing } = callee_oa.leaf_plan()
+                    && let Some(value) = self.array_key_prefix(
+                        fi,
+                        &func,
+                        sends,
+                        missing.map(|i| &callee_oa.literals[i as usize]),
+                    )
+                {
+                    let end = ip + site.len() - 1;
+                    self.finish_direct_result(fi, end, &site[site.len() - 1], value);
+                    return true;
                 }
                 if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
                     return false;
                 }
+                #[cfg(all(
+                    not(target_os = "wasi"),
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                ))]
+                if !extra_scalar {
+                    if let Some(ret) = callee_oa
+                        .jit()
+                        .try_call_sends(self, fi, &func, callee_oa, None, sends)
+                    {
+                        let end = ip + site.len() - 1;
+                        self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                        return true;
+                    }
+                    let callee_oa_rc = callee_oa.clone();
+                    let scope = func.scope.map(crate::class::class_by_id);
+                    match callee_oa_rc.jit().try_call_frameless_sends(
+                        self,
+                        fi,
+                        ip + site.len(),
+                        &func,
+                        &callee_oa_rc,
+                        scope,
+                        std::ptr::null(),
+                        None,
+                        0,
+                        sends,
+                    ) {
+                        crate::jit::FramelessCallOutcome::Returned(ret) => {
+                            let end = ip + site.len() - 1;
+                            self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                            return true;
+                        }
+                        crate::jit::FramelessCallOutcome::Unwound => {
+                            self.frames[fi].ip = (ip + site.len()) as u32;
+                            return true;
+                        }
+                        crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                    }
+                }
                 let callee_oa = callee_oa.clone();
                 let scope = func.scope.map(crate::class::class_by_id);
                 let called_scope = scope.clone();
-                self.push_fused_frame(
-                    fi,
-                    ip,
-                    site,
-                    FusedCallee {
-                        func,
-                        oa: callee_oa,
-                        scope,
-                        called_scope,
-                        this: None,
-                        closure: None,
-                    },
-                );
+                let callee = FusedCallee {
+                    func,
+                    oa: callee_oa,
+                    scope,
+                    called_scope,
+                    this: None,
+                    closure: None,
+                };
+                if extra_scalar {
+                    self.push_fused_frame::<true>(fi, ip, site, callee);
+                } else {
+                    self.push_fused_frame::<false>(fi, ip, site, callee);
+                }
+                if extra_scalar {
+                    #[cfg(feature = "vm-profile")]
+                    crate::vm_profile::count(|c| &c.fused_extra_arg_calls);
+                }
                 true
             }
             FuncBody::Builtin(_) => self.try_direct_fused_builtin(fi, ip, site, &func),
             FuncBody::Native(_) | FuncBody::None => false,
         }
+    }
+
+    #[inline]
+    fn scalar_array_return_value(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        callee_oa: &OpArray,
+        result: Operand,
+    ) -> Option<Zval> {
+        if func.is_closure()
+            || func.returns_ref()
+            || !func.params.is_empty()
+            || func.ret_type.is_some()
+            || callee_oa.num_slots != 0
+            || callee_oa.is_generator
+            || !self.can_omit_literal_result(fi, func, result)
+        {
+            return None;
+        }
+        let Op {
+            code: Opcode::Return,
+            op1: Operand::Const(index),
+            ..
+        } = callee_oa.ops.first()?
+        else {
+            return None;
+        };
+        let Zval::Arr(array) = callee_oa.literals.get(*index as usize)? else {
+            return None;
+        };
+        if array.len() != 1 {
+            return None;
+        }
+        let value = array.get_int(0)?;
+        if !matches!(
+            &*value,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+        ) {
+            return None;
+        }
+        Some(Zval::arr(ZArray::from_list(vec![value.to_value()])))
+    }
+
+    #[inline]
+    fn elide_scalar_array_dimension_write(&mut self, fi: usize, ip: usize, call: &Op) -> bool {
+        let caller = self.frames[fi].oa.as_ref().unwrap();
+        let Some(dim) = caller.ops.get(ip + 2) else {
+            return false;
+        };
+        let Some(data) = caller.ops.get(ip + 3) else {
+            return false;
+        };
+        let key_zero = matches!(
+            dim.op2,
+            Operand::Const(index)
+                if matches!(caller.literals.get(index as usize), Some(Zval::Long(0)))
+        );
+        if dim.code != Opcode::AssignDim
+            || dim.op1 != call.result
+            || !key_zero
+            || !dim.result.is_unused()
+            || data.code != Opcode::OpData
+        {
+            return false;
+        }
+        let value = match data.op1 {
+            Operand::Cv(i) => self.frames[fi].slots.get(i as usize),
+            Operand::Const(i) => caller.literals.get(i as usize),
+            _ => None,
+        };
+        if !value
+            .is_some_and(|value| !value.is_undef() && super::execute::slot_is_safe_overwrite(value))
+        {
+            return false;
+        }
+        let Operand::Tmp(result) = call.result else {
+            return false;
+        };
+        self.frames[fi].slots[result as usize] = Zval::Undef;
+        self.frames[fi].ip = (ip + 4) as u32;
+        true
     }
 
     // Keep builtin argument scratch space off the user function call path.
@@ -980,20 +2634,34 @@ impl Vm<'_> {
             return false;
         }
         let literals = &frame.oa.as_ref().unwrap().literals;
-        let mut arg_refs: [&Zval; 5] = [&Zval::Undef; 5];
-        for (dst, send) in arg_refs.iter_mut().zip(sends) {
-            *dst = match send.op1 {
-                Operand::Cv(i) => match &frame.slots[i as usize] {
-                    Zval::Undef | Zval::Ref(_) => return false,
-                    value => value,
-                },
-                Operand::Const(i) => &literals[i as usize],
-                _ => return false,
-            };
-        }
-        let Some(val) = self.eval_fast_fused_builtin(builtin, &arg_refs[..nargs]) else {
-            return false;
+        let argument = |send: &Op| match send.op1 {
+            Operand::Cv(i) => match &frame.slots[i as usize] {
+                Zval::Undef | Zval::Ref(_) => None,
+                value => Some(value),
+            },
+            Operand::Const(i) => Some(&literals[i as usize]),
+            _ => None,
         };
+        // Most resolved calls have one or two positional arguments. Pass
+        // their exact slices so short queries need no general scratch array.
+        let value = match sends {
+            [send] => argument(send).and_then(|v| self.eval_fast_fused_builtin(builtin, &[v])),
+            [first, second] => match (argument(first), argument(second)) {
+                (Some(a), Some(b)) => self.eval_fast_fused_builtin(builtin, &[a, b]),
+                _ => None,
+            },
+            _ => {
+                let mut args = [&Zval::Undef; 5];
+                for (dst, send) in args.iter_mut().zip(sends) {
+                    let Some(value) = argument(send) else {
+                        return false;
+                    };
+                    *dst = value;
+                }
+                self.eval_other_builtin(builtin, &args[..nargs])
+            }
+        };
+        let Some(val) = value else { return false };
         if let Some(val) = self.guard_builtin_oom(val) {
             self.finish_direct_result(fi, end, call, val);
         } else {
@@ -1008,6 +2676,12 @@ impl Vm<'_> {
     /// builtin return paths so an allocation overflow is never committed.
     #[inline]
     pub(super) fn guard_builtin_oom(&self, val: Zval) -> Option<Zval> {
+        if matches!(
+            val,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) {
+            return Some(val);
+        }
         if crate::mem::overflow_pending() {
             drop(val);
             None
@@ -1016,17 +2690,31 @@ impl Vm<'_> {
         }
     }
 
-    #[inline(never)]
+    /// Resolve short queries without entering the larger builtin evaluator.
+    /// All callers have already checked the target and rejected references
+    /// and undefined arguments. Keep key conversions that can warn on the
+    /// ordinary call path.
+    #[inline(always)]
     pub(crate) fn eval_fast_fused_builtin(
         &self,
         builtin: FastBuiltin,
         args: &[&Zval],
     ) -> Option<Zval> {
+        pure_query(builtin, args).or_else(|| self.eval_other_builtin(builtin, args))
+    }
+
+    #[inline(never)]
+    fn eval_other_builtin(&self, builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
         match (builtin, args) {
             (FastBuiltin::PregMatch, [Zval::Str(pat), Zval::Str(subj)]) => {
                 crate::builtins::pcre::fast_preg_match_2(self, pat, subj.as_bytes())
             }
-            (FastBuiltin::Strlen, [Zval::Str(s)]) => Some(Zval::Long(s.len() as i64)),
+            (FastBuiltin::Microtime, [Zval::Bool(true)]) => {
+                let d = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                Some(Zval::Double(d.as_secs_f64()))
+            }
             (FastBuiltin::StrContains, [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
                 let found = match nb {
@@ -1198,17 +2886,6 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[..end])))
                 }
             }
-            (FastBuiltin::Count, [Zval::Arr(a)]) | (FastBuiltin::Sizeof, [Zval::Arr(a)]) => {
-                Some(Zval::Long(a.len() as i64))
-            }
-            (FastBuiltin::ArrayKeyExists, [Zval::Long(i), Zval::Arr(a)])
-            | (FastBuiltin::KeyExists, [Zval::Long(i), Zval::Arr(a)]) => {
-                Some(Zval::Bool(a.contains_key(&Key::Int(*i))))
-            }
-            (FastBuiltin::ArrayKeyExists, [Zval::Str(s), Zval::Arr(a)])
-            | (FastBuiltin::KeyExists, [Zval::Str(s), Zval::Arr(a)]) => {
-                Some(Zval::Bool(a.contains_key(&Key::from_zstr(s))))
-            }
             (FastBuiltin::ArrayValues, [Zval::Arr(a)]) => {
                 Some(crate::builtins::array::array_values_from(a.clone()))
             }
@@ -1352,51 +3029,14 @@ impl Vm<'_> {
             (
                 FastBuiltin::StrReplace,
                 [Zval::Str(search), Zval::Str(replace), Zval::Str(subject)],
-            ) if subject.len() <= 65536 && replace.len() <= 65536 => {
-                let sb = search.as_bytes();
-                let hb = subject.as_bytes();
-                if sb.is_empty() || sb.len() > hb.len() {
-                    return Some(Zval::Str(subject.clone()));
-                }
-                let rb = replace.as_bytes();
-                if sb.len() == 1 {
-                    let needle = sb[0];
-                    if !hb.contains(&needle) {
-                        return Some(Zval::Str(subject.clone()));
-                    }
-                    let mut out = Vec::with_capacity(hb.len());
-                    for &b in hb {
-                        if b == needle {
-                            out.extend_from_slice(rb);
-                        } else {
-                            out.push(b);
-                        }
-                    }
-                    Some(Zval::Str(ZStr::from(out)))
-                } else {
-                    let Some(first) = hb.windows(sb.len()).position(|w| w == sb) else {
-                        return Some(Zval::Str(subject.clone()));
-                    };
-                    let mut out = Vec::with_capacity(hb.len());
-                    out.extend_from_slice(&hb[..first]);
-                    out.extend_from_slice(rb);
-                    let mut pos = first + sb.len();
-                    while let Some(rel) = hb[pos..].windows(sb.len()).position(|w| w == sb) {
-                        out.extend_from_slice(&hb[pos..pos + rel]);
-                        out.extend_from_slice(rb);
-                        pos += rel + sb.len();
-                    }
-                    out.extend_from_slice(&hb[pos..]);
-                    Some(Zval::Str(ZStr::from(out)))
-                }
-            }
+            ) => crate::builtins::string::fast_str_replace(search, replace, subject),
             (FastBuiltin::FunctionExists, [Zval::Str(s)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let lc = raw.to_ascii_lowercase();
-                Some(Zval::Bool(
-                    self.functions.contains_key(lc.as_slice())
-                        || self.builtin_fns.contains_key(lc.as_slice()),
-                ))
+                // A miss can still resolve a host function or load indexed code.
+                (self.functions.contains_key(lc.as_slice())
+                    || self.builtin_fns.contains_key(lc.as_slice()))
+                .then_some(Zval::Bool(true))
             }
             (FastBuiltin::IsCallable, [Zval::Obj(o)]) if o.ce().magic.invoke.is_some() => {
                 Some(Zval::Bool(true))
@@ -1578,6 +3218,11 @@ impl Vm<'_> {
                     Some(Zval::Str(ZStr::from_slice(&b[..end])))
                 }
             }
+            (FastBuiltin::Intdiv, [Zval::Long(a), Zval::Long(b)])
+                if *b != 0 && !(*a == i64::MIN && *b == -1) =>
+            {
+                Some(Zval::Long(a / b))
+            }
             (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
                 let fb = from.as_bytes();
                 let tb = to.as_bytes();
@@ -1688,26 +3333,12 @@ impl Vm<'_> {
                 }
                 Some(Zval::arr(out))
             }
-            (FastBuiltin::IsScalar, [v]) => Some(Zval::Bool(matches!(
-                v,
-                Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
-            ))),
             (FastBuiltin::IsNumeric, [v]) => match v {
                 Zval::Long(_) | Zval::Double(_) => Some(Zval::Bool(true)),
+                Zval::Str(s) => Some(Zval::Bool(super::ops::is_numeric_string(s))),
                 Zval::Null | Zval::Bool(_) | Zval::Arr(_) | Zval::Obj(_) => Some(Zval::Bool(false)),
                 _ => None,
             },
-            (FastBuiltin::IsString, [v]) => Some(Zval::Bool(matches!(v, Zval::Str(_)))),
-            (FastBuiltin::IsArray, [v]) => Some(Zval::Bool(matches!(v, Zval::Arr(_)))),
-            (FastBuiltin::IsNull, [v]) => Some(Zval::Bool(matches!(v, Zval::Null))),
-            (FastBuiltin::IsInt, [v])
-            | (FastBuiltin::IsInteger, [v])
-            | (FastBuiltin::IsLong, [v]) => Some(Zval::Bool(matches!(v, Zval::Long(_)))),
-            (FastBuiltin::IsBool, [v]) => Some(Zval::Bool(matches!(v, Zval::Bool(_)))),
-            (FastBuiltin::IsObject, [v]) => Some(Zval::Bool(matches!(v, Zval::Obj(_)))),
-            (FastBuiltin::IsFloat, [v]) | (FastBuiltin::IsDouble, [v]) => {
-                Some(Zval::Bool(matches!(v, Zval::Double(_))))
-            }
             _ => None,
         }
     }
@@ -1715,14 +3346,30 @@ impl Vm<'_> {
     /// All fallback checks precede this point. Fill the final slot buffer
     /// before reserving the frame so no borrow of the caller spans growth.
     #[inline(always)]
-    fn push_fused_frame(&mut self, fi: usize, ip: usize, site: &[Op], callee: FusedCallee) {
+    fn push_fused_frame<const EXTRA: bool>(
+        &mut self,
+        fi: usize,
+        ip: usize,
+        site: &[Op],
+        callee: FusedCallee,
+    ) {
         let [init, sends @ .., call] = site else {
             unreachable!()
         };
         let dynamic = init.code == Opcode::InitDynamicCall;
         let implicit_this =
             init.code == Opcode::InitMethodCall && init.op1.is_unused() && !callee.oa.is_generator;
-        let slots = positional_slots(&self.frames[fi], sends, callee.oa.num_slots as usize);
+        let num_slots = callee.oa.num_slots as usize;
+        let mut slots = positional_slots(
+            &self.frames[fi],
+            sends,
+            num_slots + if EXTRA { 1 } else { 0 },
+        );
+        if EXTRA {
+            // Keep the surplus value out of CV/local slots; EXTRA_SCALAR makes
+            // func_get_args read this tail slot without allocating Arguments.
+            slots.swap(callee.func.num_params(), num_slots);
+        }
         self.frames[fi].ip = (ip + site.len()) as u32;
 
         let entry = callee.func.positional_entry(sends.len() as u32);
@@ -1736,6 +3383,9 @@ impl Vm<'_> {
                 f.flags |= fflags::BORROWED_THIS;
             }
             f.num_args = sends.len() as u32;
+            if EXTRA {
+                f.flags |= fflags::EXTRA_SCALAR;
+            }
             f.ret_op = call.result;
             f.call_line = call.line;
             if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {

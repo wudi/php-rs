@@ -1,9 +1,10 @@
-//! Single-allocation, reference-counted copy-on-write PHP byte strings backed
-//! by [`crate::kernel::heap`].
+//! Reference-counted copy-on-write PHP byte strings.
 //!
-//! Layout:
-//! - `PhpStringHeader` (32 bytes, `#[repr(C)]`) followed immediately by `[u8; cap]`.
-//! - `StringHandle` is 16 bytes (`#[repr(C)]`): a 4-variant `StringViewFlags`
+//! Inline strings store their bytes immediately after the 32-byte header.
+//! Transferred buffers retain their capacity and original request ownership.
+//! Both layouts start with the same header. Only shared bytes detach on write.
+//!
+//! `StringHandle` is 16 bytes (`#[repr(C)]`): a 16-variant `StringViewFlags`
 //!   niche byte at offset 0 and `NonNull<PhpStringHeader>` at offset 8, keeping
 //!   `size_of::<Zval>() == 16`.
 
@@ -13,7 +14,19 @@ use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::slice;
 
-use super::heap::{alloc_bytes_deferred, free_bytes};
+use super::heap::{alloc_bytes, free_bytes};
+use crate::byte_buffer::ByteBuffer;
+use crate::heap_allocation::{FixedHeader, STRING_HEADER_REQUEST};
+
+const BUFFER_BIN: u8 = super::heap::LARGE_BIN - 1;
+
+/// Only BUFFER_BIN headers have this layout. The header must stay first.
+#[repr(C)]
+struct BufferedString {
+    header: PhpStringHeader,
+    bytes: ByteBuffer,
+    _allocation: FixedHeader<STRING_HEADER_REQUEST>,
+}
 
 pub(crate) const HEADER_SIZE: usize = size_of::<PhpStringHeader>();
 
@@ -27,7 +40,7 @@ pub(crate) struct PhpStringHeader {
     pub(crate) len: u32,
     /// Usable inline byte capacity following this header.
     pub(crate) cap: u32,
-    /// RequestHeap bin (`0..NUM_BINS`) or `LARGE_BIN`.
+    /// RequestHeap bin, `LARGE_BIN`, or `BUFFER_BIN` for transferred bytes.
     pub(crate) bin: u8,
     /// Shared result of successful UTF-8 validation of these exact bytes.
     checked_utf8: Cell<bool>,
@@ -47,6 +60,9 @@ const _: () = {
     assert!(align_of::<PhpStringHeader>() == 8);
 };
 
+/// Bit 2 of `StringViewFlags`: immortal/static string whose refcount is never modified.
+const NO_RC_BIT: u8 = 4;
+
 /// 16-variant niche byte (`0x00..=0x0F`) keeping `Zval::Str` tags in `0..=0x0F`
 /// and all other `Zval` variants at `>= 0x10`, preserving `size_of::<Zval>() == 16`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,10 +73,10 @@ pub(crate) enum StringViewFlags {
     ValidUtf8 = 1,
     Interned = 2,
     InternedUtf8 = 3,
-    R4 = 4,
-    R5 = 5,
-    R6 = 6,
-    R7 = 7,
+    Immortal = 4,
+    ImmortalUtf8 = 5,
+    ImmortalInterned = 6,
+    ImmortalInternedUtf8 = 7,
     R8 = 8,
     R9 = 9,
     R10 = 10,
@@ -73,22 +89,74 @@ pub(crate) enum StringViewFlags {
 
 impl StringViewFlags {
     #[inline(always)]
-    pub(crate) fn from_bits(bits: u8) -> Self {
-        match bits & 3 {
+    pub(crate) const fn from_bits(bits: u8) -> Self {
+        match bits & 7 {
             0 => Self::Plain,
             1 => Self::ValidUtf8,
             2 => Self::Interned,
-            _ => Self::InternedUtf8,
+            3 => Self::InternedUtf8,
+            4 => Self::Immortal,
+            5 => Self::ImmortalUtf8,
+            6 => Self::ImmortalInterned,
+            _ => Self::ImmortalInternedUtf8,
         }
     }
 
     #[inline(always)]
-    pub(crate) fn bits(self) -> u8 {
+    pub(crate) const fn bits(self) -> u8 {
         self as u8
     }
 }
 
-/// An opaque strong owner of shared, single-allocation PHP string bytes.
+#[repr(C)]
+struct StaticString<const N: usize> {
+    header: PhpStringHeader,
+    bytes: [u8; N],
+}
+
+// SAFETY: `StaticString` instances carry `NO_RC_BIT`, have compile-time
+// precomputed non-zero hashes, and are never mutated through any `StringHandle`.
+unsafe impl<const N: usize> Sync for StaticString<N> {}
+
+const fn make_static_header(len: u32, hash: u64, valid_utf8: bool) -> PhpStringHeader {
+    PhpStringHeader {
+        rc: Cell::new(usize::MAX / 2),
+        hash: Cell::new(hash),
+        len,
+        cap: len,
+        bin: super::heap::LARGE_BIN,
+        checked_utf8: Cell::new(valid_utf8),
+        _pad: [0; 6],
+    }
+}
+
+static STATIC_EMPTY: StaticString<0> = StaticString {
+    header: make_static_header(0, crate::array::hash_bytes(&[]), true),
+    bytes: [],
+};
+
+const fn make_static_bytes() -> [StaticString<1>; 256] {
+    let mut table = [const {
+        StaticString {
+            header: make_static_header(1, 1, true),
+            bytes: [0],
+        }
+    }; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = StaticString {
+            header: make_static_header(1, crate::array::hash_bytes(&[b]), b < 128),
+            bytes: [b],
+        };
+        i += 1;
+    }
+    table
+}
+
+static STATIC_BYTES: [StaticString<1>; 256] = make_static_bytes();
+
+/// An opaque strong owner of shared PHP string bytes.
 #[repr(C)]
 pub struct StringHandle {
     flags: StringViewFlags,
@@ -105,10 +173,12 @@ const _: () = {
 impl Clone for StringHandle {
     #[inline(always)]
     fn clone(&self) -> Self {
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::count(|c| &c.string_clones);
-        let header = self.header();
-        header.rc.set(header.rc.get().wrapping_add(1));
+        if !self.is_immortal() {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.string_clones);
+            let header = self.header();
+            header.rc.set(header.rc.get().wrapping_add(1));
+        }
         Self {
             flags: self.flags,
             ptr: self.ptr,
@@ -124,6 +194,12 @@ impl Drop for StringHandle {
         #[inline(never)]
         fn free_last(string: &StringHandle) {
             let header = string.header();
+            if header.bin == BUFFER_BIN {
+                // SAFETY: from_buffer stored the Box pointer with the header
+                // at offset zero. This is its last strong owner.
+                unsafe { drop(Box::from_raw(string.ptr.cast::<BufferedString>().as_ptr())) };
+                return;
+            }
             let total_cap = HEADER_SIZE + header.cap as usize;
             let bin = header.bin;
             // SAFETY: the last owner releases the original header and payload
@@ -131,34 +207,63 @@ impl Drop for StringHandle {
             unsafe { free_bytes(string.ptr.cast::<u8>(), bin, total_cap) };
         }
 
-        #[cfg(feature = "vm-profile")]
-        crate::vm_profile::count(|c| &c.string_drops);
-        let header = self.header();
-        let rc = header.rc.get();
-        if rc == 1 {
-            free_last(self);
-        } else {
-            header.rc.set(rc - 1);
+        if !self.is_immortal() {
+            #[cfg(feature = "vm-profile")]
+            crate::vm_profile::count(|c| &c.string_drops);
+            let header = self.header();
+            let rc = header.rc.get();
+            if rc == 1 {
+                free_last(self);
+            } else {
+                header.rc.set(rc - 1);
+            }
         }
     }
 }
 
 impl StringHandle {
-    /// Allocate a new `PhpString` holding `len` bytes with at least `min_cap`
-    /// byte capacity, copying `src` into the inline payload. Returns `(handle, charge)`
-    /// so owning callers can drop a temporary source buffer before reporting `charge`.
+    #[inline(always)]
+    pub(crate) fn is_immortal(&self) -> bool {
+        (self.flags as u8) & NO_RC_BIT != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn static_empty(interned: bool) -> Self {
+        let ptr = NonNull::from(&STATIC_EMPTY.header);
+        Self {
+            flags: if interned {
+                StringViewFlags::ImmortalInternedUtf8
+            } else {
+                StringViewFlags::ImmortalUtf8
+            },
+            ptr,
+            _not_send: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn static_byte(byte: u8) -> Self {
+        let ptr = NonNull::from(&STATIC_BYTES[usize::from(byte)].header);
+        Self {
+            flags: if byte < 128 {
+                StringViewFlags::ImmortalInternedUtf8
+            } else {
+                StringViewFlags::ImmortalInterned
+            },
+            ptr,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Copy the initial bytes into a new inline string.
     #[inline]
-    fn alloc_with_bytes_deferred(
-        src: &[u8],
-        min_cap: usize,
-        flags: StringViewFlags,
-    ) -> (Self, usize) {
+    fn alloc_with_bytes(src: &[u8], min_cap: usize, flags: StringViewFlags) -> Self {
         let len = src.len();
         let need_cap = min_cap.max(len);
         let total = HEADER_SIZE
             .checked_add(need_cap)
             .expect("string allocation overflow");
-        let (raw, bin, actual_total, charge) = unsafe { alloc_bytes_deferred(total) };
+        let (raw, bin, actual_total) = unsafe { alloc_bytes(total) };
         let actual_cap = actual_total - HEADER_SIZE;
         debug_assert!(actual_cap >= need_cap);
         let cap_u32 = u32::try_from(actual_cap).expect("string capacity exceeds u32::MAX");
@@ -181,34 +286,16 @@ impl StringHandle {
                 ptr::copy_nonoverlapping(src.as_ptr(), raw.as_ptr().add(HEADER_SIZE), len);
             }
         }
-        (
-            Self {
-                flags,
-                ptr: header_ptr,
-                _not_send: PhantomData,
-            },
-            charge,
-        )
-    }
-
-    #[inline]
-    fn alloc_with_bytes(src: &[u8], min_cap: usize, flags: StringViewFlags) -> Self {
-        let (handle, charge) = Self::alloc_with_bytes_deferred(src, min_cap, flags);
-        if charge != 0 && !crate::mem::accounting_paused() {
-            crate::mem::note_alloc(charge);
+        Self {
+            flags,
+            ptr: header_ptr,
+            _not_send: PhantomData,
         }
-        handle
     }
 
     #[inline]
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
-        let (handle, charge) =
-            Self::alloc_with_bytes_deferred(&bytes, bytes.len(), StringViewFlags::Plain);
-        drop(bytes);
-        if charge != 0 && !crate::mem::accounting_paused() {
-            crate::mem::note_alloc(charge);
-        }
-        handle
+        Self::from_buffer(bytes.into())
     }
 
     #[inline]
@@ -236,20 +323,74 @@ impl StringHandle {
         out
     }
 
+    /// Overwrite a uniquely owned, non-interned slab string in place with `left ++ right`
+    /// when it already has enough capacity (zero slab alloc/free!).
+    #[inline]
+    pub(crate) fn try_overwrite_concat(
+        &mut self,
+        left: &[u8],
+        right: &[u8],
+        valid_utf8: bool,
+    ) -> bool {
+        if !matches!(
+            self.flags,
+            StringViewFlags::Plain | StringViewFlags::ValidUtf8
+        ) {
+            return false;
+        }
+        let Some(total) = left.len().checked_add(right.len()) else {
+            return false;
+        };
+        let header = self.header();
+        if header.bin == BUFFER_BIN || header.rc.get() != 1 || (header.cap as usize) < total {
+            return false;
+        }
+        // SAFETY: `self` is uniquely owned (`rc == 1`), slab-backed with `cap >= total`,
+        // and neither `left` nor `right` borrows `self` (enforced by caller).
+        unsafe {
+            let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            ptr::copy_nonoverlapping(left.as_ptr(), data, left.len());
+            ptr::copy_nonoverlapping(right.as_ptr(), data.add(left.len()), right.len());
+            (*self.ptr.as_ptr()).len = total as u32;
+        }
+        header.hash.set(0);
+        header.checked_utf8.set(valid_utf8);
+        self.flags = if valid_utf8 {
+            StringViewFlags::ValidUtf8
+        } else {
+            StringViewFlags::Plain
+        };
+        true
+    }
+
     #[inline]
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self::alloc_with_bytes(&[], capacity, StringViewFlags::Plain)
     }
 
     #[inline]
-    pub(crate) fn from_buffer(bytes: crate::byte_buffer::ByteBuffer) -> Self {
-        let (handle, charge) =
-            Self::alloc_with_bytes_deferred(&bytes, bytes.len(), StringViewFlags::Plain);
-        drop(bytes);
-        if charge != 0 && !crate::mem::accounting_paused() {
-            crate::mem::note_alloc(charge);
+    pub(crate) fn from_buffer(bytes: ByteBuffer) -> Self {
+        let len = u32::try_from(bytes.len()).expect("string length exceeds u32::MAX");
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        let owner = Box::new(BufferedString {
+            header: PhpStringHeader {
+                rc: Cell::new(1),
+                hash: Cell::new(0),
+                len,
+                cap: 0,
+                bin: BUFFER_BIN,
+                checked_utf8: Cell::new(false),
+                _pad: [0; 6],
+            },
+            bytes,
+            _allocation: allocation,
+        });
+        Self {
+            flags: StringViewFlags::Plain,
+            ptr: NonNull::from(Box::leak(owner)).cast(),
+            _not_send: PhantomData,
         }
-        handle
     }
 
     #[inline(always)]
@@ -260,12 +401,12 @@ impl StringHandle {
 
     #[inline(always)]
     pub(crate) fn metadata(&self) -> u8 {
-        self.flags.bits()
+        self.flags.bits() & 3
     }
 
     #[inline(always)]
     pub(crate) fn set_metadata(&mut self, bits: u8) {
-        self.flags = StringViewFlags::from_bits(bits);
+        self.flags = StringViewFlags::from_bits((self.flags.bits() & NO_RC_BIT) | (bits & 3));
     }
 
     #[inline(always)]
@@ -286,6 +427,10 @@ impl StringHandle {
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         let h = self.header();
+        if h.bin == BUFFER_BIN {
+            // SAFETY: this handle keeps the tagged BufferedString alive.
+            return &unsafe { self.ptr.cast::<BufferedString>().as_ref() }.bytes;
+        }
         // SAFETY: `h.len` bytes were initialized at `self.ptr + HEADER_SIZE`.
         unsafe {
             slice::from_raw_parts(
@@ -302,7 +447,9 @@ impl StringHandle {
 
     #[inline]
     pub(crate) fn mark_checked_utf8(&self) {
-        self.header().checked_utf8.set(true);
+        if !self.is_immortal() {
+            self.header().checked_utf8.set(true);
+        }
     }
 
     #[inline(always)]
@@ -312,51 +459,55 @@ impl StringHandle {
 
     #[inline(always)]
     pub(crate) fn set_cached_hash(&self, hash: u64) {
-        self.header().hash.set(hash);
+        if !self.is_immortal() {
+            self.header().hash.set(hash);
+        }
     }
 
-    /// Ensure exclusive ownership (`rc == 1`) and at least `min_cap` bytes of
-    /// inline capacity, resetting cached hash and view flags.
+    /// Detach shared bytes before mutation. A unique transferred buffer
+    /// handles its own growth and retains its original request ownership.
     #[inline]
-    fn ensure_unique_cap(&mut self, min_cap: usize) {
-        self.flags = StringViewFlags::Plain;
+    fn prepare_write(&mut self, min_cap: usize, exact: bool) {
         let h = self.header();
-        if h.rc.get() == 1 && (h.cap as usize) >= min_cap {
+        if !self.is_immortal()
+            && h.rc.get() == 1
+            && (h.bin == BUFFER_BIN || (h.cap as usize) >= min_cap)
+        {
             h.invalidate_content();
+            self.flags = StringViewFlags::Plain;
             return;
         }
-        // Grow geometrically when extending to avoid quadratic reallocations.
-        let grown = if min_cap > h.cap as usize {
+        let grown = if !exact && min_cap > h.cap as usize {
             min_cap.max((h.cap as usize).saturating_mul(2))
         } else {
             min_cap
         };
-        let replacement = Self::alloc_with_bytes(self.as_bytes(), grown, StringViewFlags::Plain);
-        *self = replacement;
+        *self = Self::alloc_with_bytes(self.as_bytes(), grown, StringViewFlags::Plain);
     }
 
-    /// Append `suffix` bytes in place when unique and within slab capacity.
+    #[inline]
+    fn exclusive_buffer(&mut self) -> Option<&mut BufferedString> {
+        if self.header().bin != BUFFER_BIN || self.rc_count() != 1 {
+            return None;
+        }
+        // SAFETY: from_buffer stores the header at offset zero. Only this
+        // handle can access its bytes during the mutable borrow.
+        Some(unsafe { self.ptr.cast::<BufferedString>().as_mut() })
+    }
+
     #[inline]
     pub(crate) fn extend_from_slice(&mut self, suffix: &[u8]) {
-        if suffix.is_empty() {
-            return;
-        }
-        let old_len = self.header().len as usize;
-        let new_len = old_len
-            .checked_add(suffix.len())
-            .expect("string length overflow");
-        self.ensure_unique_cap(new_len);
-        unsafe {
-            let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            ptr::copy_nonoverlapping(suffix.as_ptr(), data.add(old_len), suffix.len());
-            (*self.ptr.as_ptr()).len = new_len as u32;
-        }
+        self.append(suffix, false);
     }
 
-    /// Append `suffix` requesting exact capacity (matching `string_extend`
-    /// behavior for `Concat` OOM accounting).
+    /// Concat requests exact growth for memory-limit accounting.
     #[inline]
     pub(crate) fn extend_exact(&mut self, suffix: &[u8]) {
+        self.append(suffix, true);
+    }
+
+    #[inline]
+    fn append(&mut self, suffix: &[u8], exact: bool) {
         if suffix.is_empty() {
             return;
         }
@@ -364,45 +515,61 @@ impl StringHandle {
         let new_len = old_len
             .checked_add(suffix.len())
             .expect("string length overflow");
-        self.flags = StringViewFlags::Plain;
-        let h = self.header();
-        if h.rc.get() == 1 && (h.cap as usize) >= new_len {
-            h.invalidate_content();
-        } else {
-            let replacement =
-                Self::alloc_with_bytes(self.as_bytes(), new_len, StringViewFlags::Plain);
-            *self = replacement;
+        let len = u32::try_from(new_len).expect("string length exceeds u32::MAX");
+        self.prepare_write(new_len, exact);
+        if let Some(owner) = self.exclusive_buffer() {
+            if exact {
+                owner.bytes.reserve_exact(suffix.len());
+            }
+            owner.bytes.extend_from_slice(suffix);
+            owner.header.len = len;
+            return;
         }
+        // SAFETY: prepare_write made this inline allocation unique and
+        // reserved space for the suffix. Publish the length after the copy.
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
             ptr::copy_nonoverlapping(suffix.as_ptr(), data.add(old_len), suffix.len());
-            (*self.ptr.as_ptr()).len = new_len as u32;
+            (*self.ptr.as_ptr()).len = len;
         }
     }
 
-    /// Set byte at `index`, padding with `pad` spaces if `index >= len`.
+    /// Set byte at `index`, padding any gap with `pad`.
     #[inline]
     pub(crate) fn set_byte_padded(&mut self, index: usize, byte: u8, pad: u8) {
         let old_len = self.header().len as usize;
-        let new_len = old_len.max(index + 1);
-        self.ensure_unique_cap(new_len);
+        let new_len = old_len.max(index.checked_add(1).expect("string length overflow"));
+        let len = u32::try_from(new_len).expect("string length exceeds u32::MAX");
+        self.prepare_write(new_len, false);
+        if let Some(owner) = self.exclusive_buffer() {
+            if new_len > old_len {
+                owner.bytes.resize(new_len, pad);
+                owner.header.len = len;
+            }
+            owner.bytes[index] = byte;
+            return;
+        }
+        // SAFETY: the inline allocation has room for the gap and final byte.
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
             if index > old_len {
                 ptr::write_bytes(data.add(old_len), pad, index - old_len);
             }
             *data.add(index) = byte;
-            (*self.ptr.as_ptr()).len = new_len as u32;
+            (*self.ptr.as_ptr()).len = len;
         }
     }
 
     #[inline]
     pub(crate) fn unique_bytes_mut(&mut self) -> &mut [u8] {
         let len = self.header().len as usize;
-        self.ensure_unique_cap(len);
-        // SAFETY: the initialized payload is now exclusively owned, with
-        // hash and view flags reset before its bytes can change.
-        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE), len) }
+        self.prepare_write(len, false);
+        let ptr = self.ptr;
+        if let Some(owner) = self.exclusive_buffer() {
+            return &mut owner.bytes;
+        }
+        // SAFETY: prepare_write made the initialized inline bytes exclusive.
+        unsafe { slice::from_raw_parts_mut(ptr.as_ptr().cast::<u8>().add(HEADER_SIZE), len) }
     }
 
     #[inline]
@@ -416,14 +583,50 @@ impl StringHandle {
     }
 
     #[inline]
-    pub(crate) fn into_buffer(self) -> crate::byte_buffer::ByteBuffer {
-        crate::byte_buffer::ByteBuffer::from_slice(self.as_bytes())
+    pub(crate) fn into_buffer(mut self) -> ByteBuffer {
+        if let Some(owner) = self.exclusive_buffer() {
+            return std::mem::take(&mut owner.bytes);
+        }
+        ByteBuffer::from_slice(self.as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusive_writes_reuse_transferred_capacity() {
+        let mut bytes = ByteBuffer::with_capacity(64);
+        bytes.extend_from_slice(b"abc");
+        let ptr = bytes.as_ptr();
+        let mut value = StringHandle::from_buffer(bytes);
+        value.set_byte_padded(1, b'B', b' ');
+        value.set_byte_padded(4, b'!', b' ');
+        value.extend_exact(b"d");
+        value.extend_from_slice(b"e");
+        value.unique_bytes_mut()[0] = b'A';
+        assert_eq!(value.as_bytes(), b"ABc !de");
+        let bytes = value.into_buffer();
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes.capacity(), 64);
+    }
+
+    #[test]
+    fn shared_transferred_buffers_detach_before_writes() {
+        let mut value = StringHandle::new(b"abc".to_vec());
+        let mut alias = value.clone();
+        value.set_byte_padded(4, b'!', b' ');
+        assert_eq!(value.as_bytes(), b"abc !");
+        assert_eq!(alias.as_bytes(), b"abc");
+        alias.unique_bytes_mut()[0] = b'A';
+        assert_eq!(alias.as_bytes(), b"Abc");
+        let mut empty = StringHandle::new(Vec::new());
+        assert!(empty.unique_bytes_mut().is_empty());
+        let mut exact = StringHandle::new(b"abc".to_vec());
+        exact.extend_exact(b"d");
+        assert_eq!(exact.as_bytes(), b"abcd");
+    }
 
     #[test]
     fn php_string_cow_and_inline_growth() {
@@ -459,13 +662,14 @@ mod tests {
 
     #[test]
     fn php_string_large_allocation() {
-        let big = vec![b'x'; 8192];
+        let n = super::super::heap::MAX_SMALL_SIZE + 1024;
+        let big = vec![b'x'; n];
         let mut s = StringHandle::from_slice(&big);
         assert_eq!(s.header().bin, super::super::heap::LARGE_BIN);
-        assert_eq!(s.as_bytes().len(), 8192);
-        s.set_byte_padded(8195, b'!', b' ');
-        assert_eq!(s.as_bytes().len(), 8196);
-        assert_eq!(s.as_bytes()[8192], b' ');
-        assert_eq!(s.as_bytes()[8195], b'!');
+        assert_eq!(s.as_bytes().len(), n);
+        s.set_byte_padded(n + 3, b'!', b' ');
+        assert_eq!(s.as_bytes().len(), n + 4);
+        assert_eq!(s.as_bytes()[n], b' ');
+        assert_eq!(s.as_bytes()[n + 3], b'!');
     }
 }

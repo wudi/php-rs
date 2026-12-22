@@ -177,9 +177,10 @@
 %token T_PIPE
 %token T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG
 %token T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG
+%token T_BAD_CHARACTER
 %token T_NOELSE
 %token PREC_ARROW_FUNCTION
-%expect-unused "T_NOELSE" "PREC_ARROW_FUNCTION"
+%expect-unused "T_BAD_CHARACTER" "T_NOELSE" "PREC_ARROW_FUNCTION"
 %%
  
 start:
@@ -345,12 +346,17 @@ top_statement:
   | attributes attributed_top_statement
   | T_HALT_COMPILER '(' ')' ';'
   | T_NAMESPACE namespace_declaration_name ';'
-  | T_NAMESPACE namespace_declaration_name '{' top_statement_list '}'
-  | T_NAMESPACE '{' top_statement_list '}'
+  | T_NAMESPACE namespace_declaration_name namespace_block_start '{' top_statement_list '}'
+  | T_NAMESPACE namespace_block_start '{' top_statement_list '}'
   | T_USE mixed_group_use_declaration ';'
   | T_USE use_type group_use_declaration ';'
   | T_USE use_declarations ';'
   | T_USE use_type use_declarations ';' 
+;
+
+/* Preserve the mid-rule RESET_DOC_COMMENT reduction from language_parser.y.
+   On an invalid lookahead after the name, Bison reduces before expecting '{'. */
+namespace_block_start:
 ;
 
 use_type:

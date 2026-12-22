@@ -2801,15 +2801,9 @@ fn rprop_has_default(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     if p.is_static() {
-        let ce = crate::class::class_by_id(p.ce);
-        if !vm.init_statics(&ce) {
-            return Zval::Null;
-        }
-        return Zval::Bool(
-            ce.statics
-                .get(p.slot as usize)
-                .is_some_and(|c| !c.borrow().is_undef()),
-        );
+        // property_get_default inspects the declaration without evaluating it.
+        // A later assignment to a typed static does not supply a default.
+        return Zval::Bool(p.has_default);
     }
     let ce = crate::class::class_by_id(p.ce);
     vm.init_class_defaults(&ce);
@@ -3005,7 +2999,7 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None => v,
     };
     if i < o.props.borrow().len() {
-        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+        o.clear_slot_flag(i, crate::object::SLOT_UNSET);
         vm.assign_to_declared_slot(&o, i, v);
     }
     Zval::Null
@@ -3085,11 +3079,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let Some(p) = eff else { return Zval::Null };
     let i = p.slot as usize;
-    let was_lazy = o
-        .slot_flags
-        .borrow()
-        .get(i)
-        .is_some_and(|f| f & crate::object::SLOT_LAZY != 0);
+    let was_lazy = o.slot_flag(i) & crate::object::SLOT_LAZY != 0;
     // reflection_property_set_raw_value -> std_write_property: a readonly
     // slot that already holds a value refuses the second write
     if p.is_readonly() && !o.props.borrow()[i].is_undef() {
@@ -3101,7 +3091,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // do not trigger initialization, but do skip hooks: write the slot itself
-    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
+    o.clear_slot_flag(i, crate::object::SLOT_LAZY);
     let v = arg(args, 1).unref();
     let v = match &p.ty {
         Some(t) => match vm.coerce_prop_value_strict(&p, t, v, false) {
@@ -3109,17 +3099,17 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             None => {
                 // the failed coercion leaves the property uninitialized again
                 if was_lazy && o.props.borrow()[i].is_undef() && lazy::must_init(&o) {
-                    o.slot_flags.borrow_mut()[i] |= crate::object::SLOT_LAZY;
+                    o.set_slot_flag(i, crate::object::SLOT_LAZY);
                 }
                 return Zval::Null;
             }
         },
         None => v,
     };
-    o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
+    o.clear_slot_flag(i, crate::object::SLOT_UNSET);
     vm.assign_to_declared_slot(&o, i, v);
     if was_lazy
-        && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
+        && o.slot_flag(i) & crate::object::SLOT_LAZY == 0
         && lazy::must_init(&o)
         && lazy::decr_lazy_props(&o)
     {
@@ -3141,12 +3131,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let Some(p) = eff else { return Zval::Null };
     let i = p.slot as usize;
-    if !o
-        .slot_flags
-        .borrow()
-        .get(i)
-        .is_some_and(|f| f & crate::object::SLOT_LAZY != 0)
-    {
+    if o.slot_flag(i) & crate::object::SLOT_LAZY == 0 {
         // no effect on non-lazy properties
         return Zval::Null;
     }
@@ -3157,7 +3142,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let default = ce.defaults.borrow().get(i).cloned().unwrap_or(Zval::Undef);
     o.props.borrow_mut()[i] = default;
-    o.slot_flags.borrow_mut()[i] &= !(crate::object::SLOT_LAZY | crate::object::SLOT_UNSET);
+    o.clear_slot_flag(i, crate::object::SLOT_LAZY | crate::object::SLOT_UNSET);
     if lazy::must_init(&o) && lazy::decr_lazy_props(&o) {
         lazy::realize(&o);
     }
@@ -3175,12 +3160,7 @@ fn rprop_is_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if p.is_static() || p.is_virtual() {
         return Zval::Bool(false);
     }
-    Zval::Bool(
-        o.slot_flags
-            .borrow()
-            .get(p.slot as usize)
-            .is_some_and(|f| f & crate::object::SLOT_LAZY != 0),
-    )
+    Zval::Bool(o.slot_flag(p.slot as usize) & crate::object::SLOT_LAZY != 0)
 }
 fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let p = get_prop(&this(vm));
@@ -3236,10 +3216,7 @@ fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 if o.props.borrow().get(slot).is_some_and(|v| !v.is_undef()) {
                     return Zval::Bool(true);
                 }
-                o.slot_flags
-                    .borrow()
-                    .get(slot)
-                    .is_some_and(|flags| flags & crate::object::SLOT_LAZY != 0)
+                o.slot_flag(slot) & crate::object::SLOT_LAZY != 0
             }
             _ => {
                 if o.dyn_props
@@ -5382,7 +5359,9 @@ fn rc_get_default_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
-    vm.init_class_defaults(&ce);
+    if !vm.ensure_class_constants(&ce) || !vm.init_statics(&ce) {
+        return Zval::Null;
+    }
     let mut out = ZArray::new();
     // `add_class_vars(ce, 1)` then `(ce, 0)`: statics first
     for (name, p) in ce
@@ -5394,19 +5373,30 @@ fn rc_get_default_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         if p.flags & acc::PRIVATE != 0 && p.ce != ce.id {
             continue;
         }
+        if !p.has_default || p.is_virtual() {
+            continue;
+        }
         let v = if p.is_static() {
-            if !vm.init_statics(&ce) {
-                continue;
+            // add_class_vars resolves a copy of the declared expression in
+            // the reflected class, independent of the writable static cell.
+            let default = p.default.borrow().clone();
+            match default {
+                Some(crate::constexpr::CExpr::Lit(v)) => Some(v),
+                Some(e) => {
+                    let Some(v) = vm.eval_const_expr(&e, Some(&ce), None) else {
+                        return Zval::Null;
+                    };
+                    Some(v)
+                }
+                None => Some(Zval::Null),
             }
-            ce.statics.get(p.slot as usize).map(|c| c.borrow().clone())
         } else {
             ce.defaults.borrow().get(p.slot as usize).cloned()
         };
-        match v {
-            Some(v) if !v.is_undef() && p.has_default => {
-                out.set(Key::Str(name.clone()), v.deref());
-            }
-            _ => {}
+        if let Some(v) = v
+            && !v.is_undef()
+        {
+            out.set(Key::Str(name.clone()), v.deref());
         }
     }
     Zval::arr(out)

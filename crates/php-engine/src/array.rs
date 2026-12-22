@@ -94,7 +94,7 @@ fn numeric_digits(digits: &[u8], neg: bool) -> Option<i64> {
 }
 
 #[inline]
-fn fold_mul(a: u64, b: u64) -> u64 {
+const fn fold_mul(a: u64, b: u64) -> u64 {
     let r = (a as u128).wrapping_mul(b as u128);
     (r as u64) ^ ((r >> 64) as u64)
 }
@@ -105,15 +105,30 @@ fn hash_int(i: i64) -> u64 {
 }
 
 #[inline]
-pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
+pub(crate) const fn hash_bytes(b: &[u8]) -> u64 {
     let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
-    let (chunks, rest) = b.as_chunks::<8>();
-    for &chunk in chunks {
-        h = fold_mul(h ^ u64::from_le_bytes(chunk), 0x9e37_79b9_7f4a_7c15);
+    let mut i = 0;
+    while i + 8 <= b.len() {
+        let chunk = u64::from_le_bytes([
+            b[i],
+            b[i + 1],
+            b[i + 2],
+            b[i + 3],
+            b[i + 4],
+            b[i + 5],
+            b[i + 6],
+            b[i + 7],
+        ]);
+        h = fold_mul(h ^ chunk, 0x9e37_79b9_7f4a_7c15);
+        i += 8;
     }
-    if !rest.is_empty() {
+    if i < b.len() {
         let mut buf = [0u8; 8];
-        buf[..rest.len()].copy_from_slice(rest);
+        let mut j = 0;
+        while i + j < b.len() {
+            buf[j] = b[i + j];
+            j += 1;
+        }
         h = fold_mul(h ^ u64::from_le_bytes(buf), 0xa076_1d64_78bd_642f);
     }
     fold_mul(h, 0xe703_7ed1_a0b4_28db)
@@ -235,8 +250,8 @@ impl BucketToken {
 }
 
 pub struct Bucket {
-    key: ArraySlot<Key>,
-    val: ArraySlot<Zval>,
+    pub(crate) key: ArraySlot<Key>,
+    pub(crate) val: ArraySlot<Zval>,
 }
 
 enum ArrayData {
@@ -317,6 +332,8 @@ struct ArrayBody {
     next_free_present: bool,
     /// PHP's add-new property walks can append buckets with the same name.
     has_duplicate_keys: bool,
+    /// Table properties that can be recorded through a shared borrow.
+    flags: Cell<u8>,
     /// `nInternalPointer` (position into `data`).
     ip: u32,
     /// Bumped whenever positions move (compaction / rebuild).
@@ -354,6 +371,24 @@ struct ArrayBody {
 }
 
 impl ArrayBody {
+    /// Compile-time immutable literal array (`IS_ARRAY_IMMUTABLE`).
+    const IMMUTABLE: u8 = 1;
+    /// A full scan found no direct reference slots. Only valid for inline
+    /// storage until a write could introduce a reference or a bucket escapes.
+    const NO_DIRECT_REFS: u8 = 2;
+
+    fn has_flag(&self, flag: u8) -> bool {
+        self.flags.get() & flag != 0
+    }
+
+    fn set_flag(&self, flag: u8) {
+        self.flags.set(self.flags.get() | flag);
+    }
+
+    fn clear_flag(&self, flag: u8) {
+        self.flags.set(self.flags.get() & !flag);
+    }
+
     /// `array_dup`: a reference held only by the table being copied is
     /// unwrapped, unless it points at this table (`$a[] = &$a`). That
     /// self-reference is shared so a later write through it is visible in
@@ -377,25 +412,40 @@ impl ArrayBody {
                         }
                     }),
                 )),
-                ArrayData::Hash(buckets, ix) => ArrayData::Hash(
-                    OwnedVec::from_exact_iter(buckets.iter().map(|b| Bucket {
-                        key: ArraySlot::new(b.key.clone()),
-                        val: if b.val.is_hole() {
+                ArrayData::Hash(buckets, ix) => {
+                    // Deleting a non-tail key leaves a hole. Reserve room for
+                    // reinsertion without growing the copy on its first push.
+                    let used = buckets.len();
+                    let spare =
+                        usize::from(used > self.n_live as usize && used < self.bucket_capacity());
+                    let mut copy = OwnedVec::with_capacity(used + spare);
+                    for bucket in buckets.iter() {
+                        let val = if bucket.val.is_hole() {
                             ArraySlot::hole()
                         } else {
-                            ArraySlot::new(dup_bucket_val(source, &b.val))
-                        },
-                    })),
-                    ix.clone(),
-                ),
+                            ArraySlot::new(dup_bucket_val(source, &bucket.val))
+                        };
+                        copy.push(Bucket {
+                            key: ArraySlot::new(bucket.key.clone()),
+                            val,
+                        });
+                    }
+                    ArrayData::Hash(copy, ix.clone())
+                }
             }
         };
+        self.copy_with_data(source, data)
+    }
+
+    fn copy_with_data(&self, source: *const ZArray, data: ArrayData) -> ArrayBody {
+        let empty = self.n_live == 0;
         ArrayBody {
             data,
             n_live: self.n_live,
             next_free: self.next_free,
             next_free_present: self.next_free_present,
             has_duplicate_keys: self.has_duplicate_keys && !empty,
+            flags: Cell::new(0),
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
             foreach_offset: self.foreach_offset,
@@ -422,6 +472,7 @@ fn unshare_ref(v: &Zval) -> Zval {
 
 /// `array_dup_value`: unwrap a reference only this table holds, but keep
 /// one whose value is the table being copied.
+#[inline]
 fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
     if let Zval::Ref(r) = v
         && r.refcount() == 1
@@ -492,8 +543,9 @@ impl Drop for ArrayBody {
         if !has_nested {
             return;
         }
-        let mut stack: OwnedVec<DropIter> = OwnedVec::with_capacity(1);
-        stack.push(DropIter::from_data(std::mem::take(&mut self.data)));
+        // A worker's TLS cache can release literals after the PHP heap has
+        // retired. Keep the traversal stack independent of that heap.
+        let mut stack = vec![DropIter::from_data(std::mem::take(&mut self.data))];
         while let Some(top) = stack.last_mut() {
             match top.next_val() {
                 Some(val) => match val.try_into_inner() {
@@ -636,6 +688,7 @@ impl ArrayBody {
             next_free: 0,
             next_free_present: false,
             has_duplicate_keys: false,
+            flags: Cell::new(0),
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -669,6 +722,50 @@ impl ArrayBody {
         Self::from_packed_values(0, vals)
     }
 
+    fn from_packed_filled(start: usize, count: usize, value: Zval) -> ArrayBody {
+        if start == 0 {
+            let used = count;
+            let capacity_shift = Self::capacity_shift(used);
+            let capacity = if used == 0 { 0 } else { 1 << capacity_shift };
+            let data = match value {
+                Zval::Bool(b) => OwnedVec::from_packed_fill_with(capacity, used, || {
+                    ArraySlot::new(Zval::Bool(b))
+                }),
+                Zval::Long(n) => OwnedVec::from_packed_fill_with(capacity, used, || {
+                    ArraySlot::new(Zval::Long(n))
+                }),
+                Zval::Double(d) => OwnedVec::from_packed_fill_with(capacity, used, || {
+                    ArraySlot::new(Zval::Double(d))
+                }),
+                Zval::Null => {
+                    OwnedVec::from_packed_fill_with(capacity, used, || ArraySlot::new(Zval::Null))
+                }
+                other => return Self::from_packed_values(0, std::iter::repeat_n(other, count)),
+            };
+            return ArrayBody {
+                data: ArrayData::Packed(data),
+                n_live: count as u32,
+                next_free: used as i64,
+                next_free_present: count > 0,
+                has_duplicate_keys: false,
+                flags: Cell::new(0),
+                ip: 0,
+                generation: 0,
+                foreach_offset: 0,
+                foreach_epoch: 0,
+                iter_id: next_table_id(),
+                shrink_gen: 0,
+                shrink_to: 0,
+                splice_gen: 0,
+                splice_map: CursorMap::default(),
+                copy_src: None,
+                bucket_storage: None,
+                storage_flags: Cell::new((capacity_shift << 1) | if count > 0 { 0x80 } else { 0 }),
+            };
+        }
+        Self::from_packed_values(start, std::iter::repeat_n(value, count))
+    }
+
     fn from_packed_values(
         start: usize,
         mut vals: impl ExactSizeIterator<Item = Zval>,
@@ -693,6 +790,7 @@ impl ArrayBody {
             next_free: used as i64,
             next_free_present: n > 0,
             has_duplicate_keys: false,
+            flags: Cell::new(0),
             ip: 0,
             generation: 0,
             foreach_offset: 0,
@@ -1168,23 +1266,20 @@ impl ArrayBody {
                 self.generation = self.generation.wrapping_add(1);
             }
             ArrayData::Hash(buckets, ix) => {
-                let mut new_ip = None;
-                let mut out = OwnedVec::with_capacity(self.n_live as usize);
-                for (p, b) in std::mem::take(buckets).into_iter().enumerate() {
-                    if p >= ip && new_ip.is_none() && !b.val.is_undef() {
-                        new_ip = Some(out.len());
-                    }
-                    if !b.val.is_undef() {
-                        out.push(b);
-                    }
+                self.ip = buckets[..ip.min(buckets.len())]
+                    .iter()
+                    .filter(|b| !b.val.is_undef())
+                    .count() as u32;
+                buckets.retain(|b| !b.val.is_undef());
+                let target = buckets.len().max(8);
+                if ix.slot_count() > target.saturating_mul(8) {
+                    *ix = HashIndex::with_capacity(target);
+                } else {
+                    ix.clear();
                 }
-                self.ip = new_ip.unwrap_or(out.len()) as u32;
-                let mut new_ix = HashIndex::with_capacity(out.len().max(8));
-                for (p, b) in out.iter().enumerate() {
-                    new_ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
+                for (p, b) in buckets.iter().enumerate() {
+                    ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
                 }
-                *buckets = out;
-                *ix = new_ix;
                 self.generation = self.generation.wrapping_add(1);
             }
         }
@@ -1246,6 +1341,13 @@ impl ArrayBody {
         Some(pos)
     }
 
+    // hash.c: index_add_or_update. A packed table grows at most once
+    // for an insertion and only while more than half its buckets are live.
+    #[inline]
+    fn fits_packed(key: u64, capacity: usize, live: usize) -> bool {
+        key < capacity as u64 || (key >> 1 < capacity as u64 && live > capacity / 2)
+    }
+
     /// The caller has checked that the key is absent under this same borrow.
     fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
@@ -1254,8 +1356,9 @@ impl ArrayBody {
             if let ArrayData::Packed(slots) = &self.data
                 && i >= 0
             {
-                let len = slots.len() as i64;
-                if i == len || (i > len && i - len <= 8 && i <= 2 * len + 8) {
+                if i >= slots.len() as i64
+                    && Self::fits_packed(i as u64, self.bucket_capacity(), self.len())
+                {
                     self.grow_bucket_capacity((i as usize).saturating_add(1));
                     let ArrayData::Packed(slots) = &mut self.data else {
                         unreachable!();
@@ -1266,6 +1369,11 @@ impl ArrayBody {
                     slots.push(ArraySlot::new(value));
                     self.n_live += 1;
                     return slots.len() - 1;
+                }
+                // Conversion compacts holes, but a full packed allocation
+                // still doubles its logical capacity before conversion.
+                if i >= slots.len() as i64 && slots.len() == self.bucket_capacity() {
+                    self.set_bucket_capacity(slots.len() + 1);
                 }
             }
         }
@@ -1386,16 +1494,17 @@ impl ArrayBody {
                     }
                 }
             }
-            let new_len = self.data.len();
-            if self.ip as usize > new_len {
-                self.ip = new_len as u32;
-            }
-            // `hash_iterators_clamp_max`: a cursor one past the old end
-            // follows nNumUsed down, so the element appended next is visited
-            self.shrink_to = new_len as u32;
-            self.shrink_gen = self.shrink_gen.wrapping_add(1);
+            self.record_shrink();
         }
         old
+    }
+
+    fn record_shrink(&mut self) {
+        // `hash_iterators_clamp_max`: a cursor one past the old end
+        // follows nNumUsed down, so the element appended next is visited.
+        self.shrink_to = self.data.len() as u32;
+        self.ip = self.ip.min(self.shrink_to);
+        self.shrink_gen = self.shrink_gen.wrapping_add(1);
     }
 
     // ---- iteration --------------------------------------------------------
@@ -2161,6 +2270,74 @@ mod escaping_bucket_tests {
             matches!(&*dest.get_int(7).unwrap(), Zval::Ref(r) if crate::zval::ZRef::ptr_eq(r, &shared))
         );
         assert!(matches!(&*dest.get_int(8).unwrap(), Zval::Long(13)));
+    }
+
+    #[test]
+    fn scalar_overwrites_preserve_only_proven_negative_root_scans() {
+        let cached = |a: &ZArray| a.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS);
+        let prime = |a: &ZArray| a.for_each_direct_ref(|_| panic!("unexpected reference"));
+        let mut table = ZArray::from_list(vec![Zval::Long(1), Zval::Null]);
+        assert!(table.overwrite_int_scalar(0, Zval::Long(2)));
+        assert!(!cached(&table));
+        {
+            let old = table.get_int(0).unwrap();
+            prime(&table);
+            assert!(table.overwrite_packed_scalar(0, Zval::Bool(true)));
+            assert!(matches!(&*old, Zval::Long(2)));
+            assert!(cached(&table));
+        }
+        let key = ZStr::from_slice(b"key");
+        table.set(Key::Str(key.clone()), Zval::Long(3));
+        assert!(!cached(&table));
+        prime(&table);
+        assert!(table.overwrite_int_scalar(1, Zval::Double(2.5)));
+        assert!(table.overwrite_string_scalar(&key, Zval::Null));
+        assert!(!table.overwrite_int_scalar(99, Zval::Long(4)));
+        let reference = crate::zval::ZRef::new(Zval::Long(5));
+        assert!(!table.overwrite_string_scalar(&key, Zval::Ref(reference.clone())));
+        assert!(cached(&table));
+        let mut copy = table.clone();
+        assert!(!cached(&copy));
+        prime(&copy);
+        copy.set(Key::Int(1), Zval::Ref(reference.clone()));
+        assert!(!copy.overwrite_int_scalar(1, Zval::Long(6)));
+        assert!(!cached(&copy));
+        assert!(cached(&table));
+        let token = table.escaping_bucket_token(1);
+        assert!(table.overwrite_int_scalar(0, Zval::Null));
+        prime(&table);
+        assert!(!cached(&table));
+        drop(token.replace(Zval::Ref(reference)).unwrap());
+        for array in [&table, &copy] {
+            let mut count = 0;
+            array.for_each_direct_ref(|_| count += 1);
+            assert_eq!(count, 1);
+            assert!(!cached(array));
+        }
+    }
+
+    #[test]
+    fn direct_reference_scan_invalidates_on_writes_and_escaping_slots() {
+        let mut table = ZArray::from_list(vec![Zval::Long(1), Zval::Long(2)]);
+        let count = |a: &ZArray| {
+            let mut n = 0;
+            a.for_each_direct_ref(|_| n += 1);
+            n
+        };
+        assert_eq!(count(&table), 0);
+        assert!(table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+        let reference = crate::zval::ZRef::new(Zval::Long(3));
+        table.set(Key::Int(1), Zval::Ref(reference.clone()));
+        assert_eq!(count(&table), 1);
+        assert_eq!(count(&table), 1);
+        assert_eq!(count(&table.clone()), 1);
+        table.remove(&Key::Int(1));
+        assert_eq!(count(&table), 0);
+        let token = table.escaping_bucket_token(0);
+        assert_eq!(count(&table), 0);
+        assert!(!table.body.borrow().has_flag(ArrayBody::NO_DIRECT_REFS));
+        drop(token.replace(Zval::Ref(reference)).unwrap());
+        assert_eq!(count(&table), 1);
     }
 
     #[test]

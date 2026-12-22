@@ -154,27 +154,13 @@ fn tokenize_parse(vm: &mut Vm, src: &[u8]) -> Option<Vec<Token>> {
     let (tokens, lex_errors) = php_lexer::tokenize_and_errors(src, short_tags(vm));
     let issues = scan_issues(src, &tokens, &lex_errors);
     let parsed = php_parser::feedback(src, short_tags(vm));
-    // the parser stops at the first token it cannot shift; a scanner fatal at
-    // or before that token is the error PHP reports
-    let parse_at = match &parsed {
-        Err(e) => Some((e.offset, e.line, e.message.clone(), e.scanner)),
-        Ok(_) => None,
-    };
-    let fatal_first = match (&issues.fatal, &parse_at) {
-        (Some((off, _, _)), Some((pat, _, _, _))) => off <= pat,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    if let Some((_, line, msg)) = issues.fatal.as_ref().filter(|_| fatal_first) {
+    // PHP stops fetching tokens at the first parser error. A scanner
+    // diagnostic at the failing lookahead itself still takes precedence.
+    let stop = parsed.as_ref().err().map_or(usize::MAX, |e| e.offset);
+    if let Some((_, line, msg)) = issues.fatal.as_ref().filter(|(off, _, _)| *off <= stop) {
         throw_parse_error(vm, msg, *line);
         return None;
     }
-    // the parser succeeded: only the deprecations can still fail (through an
-    // error handler that throws)
-    let stop = match &parse_at {
-        Some((off, _, _, true)) => *off,
-        _ => usize::MAX,
-    };
     for (off, line, msg) in &issues.deprecated {
         if *off > stop {
             break;
@@ -353,11 +339,8 @@ fn write_slot(o: &ZObj, i: usize, v: Zval) {
     let mut props = o.props.borrow_mut();
     if i < props.len() {
         props[i] = v;
-    }
-    drop(props);
-    let mut flags = o.slot_flags.borrow_mut();
-    if i < flags.len() {
-        flags[i] = 0;
+        drop(props);
+        o.write_slot_flag(i, 0);
     }
 }
 

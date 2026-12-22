@@ -25,6 +25,19 @@ function measureBooleanDispatch($mode, $n) {
             }
             $expected = $n;
             break;
+        case 'predicates':
+            for ($i = 0; $i < $n; ++$i) {
+                if (($i !== $left && is_string($right)) || $i === 1) ++$sum;
+            }
+            $expected = $n;
+            break;
+        case 'negated':
+            for ($i = 0; $i < $n; ++$i) {
+                $test = !is_string($i) && $absent === '0';
+                if ($test) ++$sum;
+            }
+            $expected = $n;
+            break;
         case 'mixed':
             for ($i = 0; $i < $n; ++$i) {
                 if (($i & 1) && !($i & 2)) ++$sum;

@@ -12,6 +12,11 @@ The runner compares merged stdout and stderr plus exit status with the
 differences to diagnose behavior differences. Tests that declare
 `// requires: extension` are skipped if the reference lacks that extension.
 
+The pinned reference aborts on the inline UTF byte-matching case. Run
+`cargo test --locked -p php-cli --test pcre` to check that php-rs rejects
+the pattern at compilation and continues executing the script. The ordinary
+`/u` modifier stays in the differential suite.
+
 To compare upstream PHPTs, pass files or directories to the PHPT runner:
 
 ```sh
