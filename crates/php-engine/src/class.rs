@@ -37,6 +37,8 @@ pub mod cflags {
     /// declared with `enum Foo: int|string`
     pub const BACKED_ENUM: u32 = 1 << 13;
     pub const NO_DYNAMIC_PROPERTIES: u32 = 1 << 14;
+    /// Set when the class has internal property handlers, property hooks, or virtual properties.
+    pub const NONPLAIN_PROPS: u32 = 1 << 15;
     pub(crate) const NOT_INSTANTIABLE: u32 =
         INTERFACE | TRAIT | ENUM | ABSTRACT | IMPLICIT_ABSTRACT;
 }
@@ -243,7 +245,7 @@ impl std::fmt::Debug for ClassEntry {
 }
 
 impl ClassEntry {
-    pub(crate) fn shared(data: ClassEntryData) -> Rc<Self> {
+    pub(crate) fn shared(mut data: ClassEntryData) -> Rc<Self> {
         // PhpToken and its subclasses use ordinary declared properties.
         let uses_token_properties = match data.builtin {
             Some(builtin) => std::ptr::eq(builtin, &crate::builtins::tokenizer::PHP_TOKEN),
@@ -256,6 +258,11 @@ impl ClassEntry {
             }
         };
         let has_internal_property_handlers = data.has_internal_handlers && !uses_token_properties;
+        if has_internal_property_handlers
+            || data.slots.iter().any(|p| p.has_hooks() || p.is_virtual())
+        {
+            data.flags |= cflags::NONPLAIN_PROPS;
+        }
         // FFI dispatches by name even before the internal handler check.
         let plain_dynamic_properties = if data.has_internal_handlers {
             data.lcname.as_bytes() == b"stdclass"

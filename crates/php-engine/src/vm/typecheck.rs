@@ -16,6 +16,11 @@ use crate::zval::{ZRef, ZStr, Zval};
 /// that distinguishes missing arguments from null must exclude Undef first.
 #[inline]
 pub(super) fn plain_type_mask(value: &Zval) -> u32 {
+    plain_type_mask_pub(value)
+}
+
+#[inline]
+pub(crate) fn plain_type_mask_pub(value: &Zval) -> u32 {
     match value {
         Zval::Undef | Zval::Null => mask::NULL,
         Zval::Bool(false) => mask::FALSE,

@@ -29,8 +29,19 @@ It defaults to `target/lsp-corpora`.
 One tested combination uses `doctrine/dbal` 4, `league/commonmark` 2,
 `nikic/php-parser` 5, `twig/twig` 3 and Symfony 7.4 packages for
 `expression-language`, `http-foundation`, `routing`, `string` and `yaml`.
-The Doctrine workload uses PDO SQLite. Keep the Composer lockfile and
-source revisions fixed across runs.
+The Doctrine workload uses PDO SQLite. The `symfony_events` workload also
+requires `symfony/event-dispatcher` and `symfony/event-dispatcher-contracts`
+(tested with 8.2.0 and 3.8.1). It checks separate totals for accepted and
+rejected orders after priority-ordered callbacks and early propagation stops.
+The `symfony_cache` workload uses `symfony/cache` 8.2.0 and
+`symfony/cache-contracts` 3.8.1. It mixes popular products with a rotating
+catalog in a 128-entry `ArrayAdapter` and checks both the total price and
+loader call count. Each pass starts with an empty cache. Prices are integers,
+so the adapter runs with deep cloning disabled.
+The `guzzle_requests` workload uses `guzzlehttp/psr7` 3.6.0. It prepares
+paginated requests in memory, checks the request targets and header values,
+and verifies that the original request remains unchanged across passes.
+Keep the Composer lockfile and source revisions fixed across runs.
 
 [PGO training](../../README.md#optional-profile-guided-cli-build) uses only
 the Composer directory. The full comparison also needs Laravel and WordPress.

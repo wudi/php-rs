@@ -139,6 +139,8 @@ CORPUS = (
     'reflection/declared_materialized.php', 'oop/request_class_lifetime.php',
     'functions/strlen_opcode.php', 'functions/borrowed_string_queries.php',
     'functions/adjacent_call_sends.php', 'functions/constant_return_calls.php',
+    'functions/hot_method_arguments_and_foreach.php',
+    'oop/hot_clone_property_references.php', 'arrays/hash_snapshot_reinsert.php',
     'functions/nested_match_sends.php', 'functions/recycled_call_slots.php',
     'functions/fused_frame_transfer.php', 'functions/frame_local_reuse.php',
     'functions/positional_sources.php',

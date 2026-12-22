@@ -138,12 +138,10 @@ impl BufferAllocation {
     pub(crate) fn is_packed_buckets(&self) -> bool {
         self.state & 255 == 4
     }
+    #[inline(always)]
     fn new_kind(kind: u64) -> Self {
-        let state = if crate::mem::accounting_paused() {
-            1
-        } else {
-            (epoch() << 8) | kind
-        };
+        let ep = crate::mem::epoch_if_active();
+        let state = if ep == 0 { 1 } else { (ep << 8) | kind };
         Self {
             state,
             _thread: PhantomData,
@@ -183,11 +181,9 @@ impl BufferAllocation {
         Self::record_change(self.state, old, old_size, new, new_size);
     }
 
-    #[inline(never)]
+    #[inline]
     fn record_change(state: u64, old: usize, old_size: usize, new: usize, new_size: usize) {
-        if state >> 8 != epoch() {
-            return;
-        }
+        let state_epoch = state >> 8;
         let kind = state & 7;
         let raw = kind == 3 || kind == 4;
         let (old_size, new_size) = if kind == 4 {
@@ -199,16 +195,10 @@ impl BufferAllocation {
             (old_size, new_size)
         };
         #[cfg(all(test, feature = "heap-accounting-shadow"))]
-        if state & 8 != 0 {
+        if state & 8 != 0 && state_epoch == epoch() {
             crate::mem::observe_reused_buffer(old, old_size, new, new_size, raw);
         }
-        if old_size == 0 {
-            crate::mem::note_alloc_kind(new_size, raw, new);
-        } else if new_size == 0 {
-            crate::mem::note_free_kind(old_size, raw, old);
-        } else {
-            crate::mem::note_reallocation(old, old_size, new, new_size, raw);
-        }
+        crate::mem::note_buffer_change(state_epoch, old, old_size, new, new_size, raw);
     }
 }
 
@@ -222,28 +212,119 @@ impl SlabAllocation {
         Self([0; 6])
     }
 
-    pub(crate) fn new(packed: bool) -> Self {
-        if crate::mem::accounting_paused() {
+    /// Construct a slab provenance ticket from a pre-charged epoch (zero extra TLS).
+    #[inline(always)]
+    pub(crate) fn from_charged_epoch(
+        ep: u64,
+        packed: bool,
+        raw: bool,
+        #[allow(unused_variables)] new: usize,
+        #[allow(unused_variables)] new_size: usize,
+    ) -> Self {
+        if ep == 0 {
             return Self::empty();
         }
-        let raw = crate::mem::take_slab_raw();
         let kind = if packed { 2 } else { u64::from(raw) };
-        let state = epoch() << 2 | kind;
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        {
+            let charged_size = if packed && new_size != 0 {
+                new_size + 8
+            } else {
+                new_size
+            };
+            if charged_size != 0 {
+                crate::mem::observe_reused_buffer(0, 0, new, charged_size, kind != 0);
+            }
+        }
+        let state = (ep << 2) | kind;
         let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
         Self([a, b, c, d, e, f])
     }
 
+    /// Unpack `(state_epoch, charged_old_size, raw)` for freeing an owned slab buffer.
+    /// Returns `None` when untracked or `old_size == 0`.
+    #[inline(always)]
+    pub(crate) fn unpack_free(
+        &self,
+        #[allow(unused_variables)] old: usize,
+        old_size: usize,
+    ) -> Option<(u64, usize, bool)> {
+        let [a, b, c, d, e, f] = self.0;
+        let state = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
+        if state == 0 || old_size == 0 {
+            return None;
+        }
+        let state_epoch = state >> 2;
+        let kind = state & 3;
+        let raw = kind != 0;
+        let charged_old_size = if kind == 2 { old_size + 8 } else { old_size };
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if state_epoch == epoch() {
+            crate::mem::observe_reused_buffer(old, charged_old_size, 0, 0, raw);
+        }
+        Some((state_epoch, charged_old_size, raw))
+    }
+
+    /// Allocate a new slab provenance ticket and charge its initial size in a single TLS lookup.
+    #[inline(always)]
+    pub(crate) fn alloc_and_charge(packed: bool, new: usize, new_size: usize) -> Self {
+        let raw = crate::mem::take_slab_raw();
+        let kind = if packed { 2 } else { u64::from(raw) };
+        let charged_size = if packed && new_size != 0 {
+            new_size + 8
+        } else {
+            new_size
+        };
+        let is_raw = kind != 0;
+        let ep = crate::mem::epoch_and_note_buffer_alloc(new, charged_size, is_raw);
+        if ep == 0 {
+            return Self::empty();
+        }
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if charged_size != 0 {
+            crate::mem::observe_reused_buffer(0, 0, new, charged_size, is_raw);
+        }
+        let state = (ep << 2) | kind;
+        let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+
+    #[inline(always)]
+    pub(crate) fn new(packed: bool) -> Self {
+        let ep = crate::mem::epoch_if_active();
+        if ep == 0 {
+            return Self::empty();
+        }
+        let raw = crate::mem::take_slab_raw();
+        let kind = if packed { 2 } else { u64::from(raw) };
+        let state = ep << 2 | kind;
+        let [a, b, c, d, e, f, _, _] = state.to_le_bytes();
+        Self([a, b, c, d, e, f])
+    }
+
+    #[inline(always)]
     pub(crate) fn changed(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
         let [a, b, c, d, e, f] = self.0;
         let state = u64::from_le_bytes([a, b, c, d, e, f, 0, 0]);
-        if state != 0 {
-            // A slab slot has the same ownership semantics as a reused buffer.
-            let allocation = BufferAllocation {
-                state: ((state >> 2) << 8) | 8 | (2 + (state & 3)),
-                _thread: PhantomData,
-            };
-            allocation.changed(old, old_size, new, new_size);
+        if state == 0 || old_size == new_size {
+            return;
         }
+        let state_epoch = state >> 2;
+        let kind = state & 3;
+        let raw = kind != 0;
+        let (old_size, new_size) = if kind == 2 {
+            (
+                if old_size == 0 { 0 } else { old_size + 8 },
+                if new_size == 0 { 0 } else { new_size + 8 },
+            )
+        } else {
+            (old_size, new_size)
+        };
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if state_epoch == epoch() {
+            crate::mem::observe_reused_buffer(old, old_size, new, new_size, raw);
+        }
+        crate::mem::note_buffer_change(state_epoch, old, old_size, new, new_size, raw);
     }
 }
 
@@ -334,16 +415,22 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
     pub(crate) const fn unowned() -> Self {
         Self(BufferAllocation::legacy())
     }
+    #[inline(always)]
     pub(crate) fn new() -> Self {
-        let allocation = BufferAllocation::new();
-        // A tracked owner just captured the current epoch. Only later uses
-        // such as drop need to check whether the request has changed.
-        if !allocation.is_untracked() {
-            crate::mem::charge_header(REQUEST, allocation.state & 255 == 3);
-        }
-        Self(allocation)
+        let raw = crate::mem::next_is_raw();
+        let ep = crate::mem::epoch_and_charge_header(REQUEST, raw);
+        let state = if ep == 0 {
+            1
+        } else {
+            (ep << 8) | if raw { 3 } else { 2 }
+        };
+        Self(BufferAllocation {
+            state,
+            _thread: PhantomData,
+        })
     }
     /// Slab storage bypasses the global allocator's one-shot raw marker.
+    #[inline(always)]
     pub(crate) fn new_slab() -> Self {
         let header = Self::new();
         if !header.0.is_untracked() {
@@ -357,9 +444,14 @@ impl<const REQUEST: usize> FixedHeader<REQUEST> {
 }
 
 impl<const REQUEST: usize> Drop for FixedHeader<REQUEST> {
+    #[inline(always)]
     fn drop(&mut self) {
-        if self.0.active() {
-            crate::mem::release_header(REQUEST, self.0.state & 255 == 3);
+        if self.0.state > 1 {
+            crate::mem::release_header_if_epoch(
+                self.0.state >> 8,
+                REQUEST,
+                self.0.state & 255 == 3,
+            );
         }
     }
 }

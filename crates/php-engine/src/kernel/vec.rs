@@ -14,7 +14,10 @@ use std::slice;
 use crate::heap_allocation::SlabAllocation;
 use crate::zval::Zval;
 
-use super::heap::{LARGE_BIN, alloc_bytes, alloc_bytes_deferred, free_bytes};
+use super::heap::{
+    LARGE_BIN, alloc_bytes, alloc_bytes_and_charge_slab, alloc_bytes_deferred, free_bytes,
+    free_storage_and_unaccount_slab,
+};
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
 const FLAG_PACKED: u8 = 1 << 0;
@@ -188,9 +191,22 @@ impl<T> KernelVec<T> {
             self.cap = target_cap;
             return;
         }
-        let (new_ptr, new_bin, new_overaligned) = if align_of::<T>() <= 8 {
+        let initial_slab_alloc = (self.cap == 0 || self.bin == STACK_BIN) && align_of::<T>() <= 8;
+        let (new_ptr, new_bin, new_overaligned, initial_alloc_ticket) = if initial_slab_alloc {
+            let packed = self.flags & FLAG_PACKED != 0;
+            let raw_flag = crate::mem::take_slab_raw();
+            let (raw, bin, _, ep) = unsafe { alloc_bytes_and_charge_slab(bytes, packed, raw_flag) };
+            let ticket = SlabAllocation::from_charged_epoch(
+                ep,
+                packed,
+                raw_flag,
+                raw.as_ptr() as usize,
+                bytes,
+            );
+            (raw.cast::<T>(), bin, false, Some(ticket))
+        } else if align_of::<T>() <= 8 {
             let (raw, bin, _, _) = unsafe { alloc_bytes_deferred(bytes) };
-            (raw.cast::<T>(), bin, false)
+            (raw.cast::<T>(), bin, false, None)
         } else {
             let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
             let _metadata = crate::mem::pause();
@@ -198,7 +214,7 @@ impl<T> KernelVec<T> {
             let Some(ptr) = NonNull::new(raw) else {
                 handle_alloc_error(layout);
             };
-            (ptr.cast::<T>(), LARGE_BIN, true)
+            (ptr.cast::<T>(), LARGE_BIN, true, None)
         };
 
         let old_ptr = self.ptr;
@@ -239,18 +255,22 @@ impl<T> KernelVec<T> {
                 }
             }
         }
-        let old_bytes = if old_cap == 0 || old_bin == STACK_BIN {
-            self.allocation = SlabAllocation::new(self.flags & FLAG_PACKED != 0);
-            0
+        if let Some(ticket) = initial_alloc_ticket {
+            self.allocation = ticket;
+        } else if old_cap == 0 || old_bin == STACK_BIN {
+            self.allocation = SlabAllocation::alloc_and_charge(
+                self.flags & FLAG_PACKED != 0,
+                new_ptr.as_ptr() as usize,
+                bytes,
+            );
         } else {
-            old_cap * size_of::<T>()
-        };
-        self.allocation.changed(
-            old_ptr.as_ptr() as usize,
-            old_bytes,
-            new_ptr.as_ptr() as usize,
-            bytes,
-        );
+            self.allocation.changed(
+                old_ptr.as_ptr() as usize,
+                old_cap * size_of::<T>(),
+                new_ptr.as_ptr() as usize,
+                bytes,
+            );
+        }
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> T {
@@ -552,16 +572,29 @@ fn scalar_slot(slot: &Zval) -> bool {
 /// No owner is moved until the guarded loop takes over at the first one.
 #[inline(always)]
 fn reset_stack_values(slots: &mut [Zval]) {
-    if slots.len() < 32 {
-        for (i, slot) in slots.iter_mut().enumerate() {
-            if !scalar_slot(slot) {
-                return reset_slot_owners(&mut slots[i..], true);
+    let mut used = slots.len();
+    while used > 0 && slots[used - 1].is_undef() {
+        used -= 1;
+    }
+    if used == 0 {
+        return;
+    }
+    let live = &mut slots[..used];
+    if live.len() < 32 {
+        for (i, slot) in live.iter_mut().enumerate() {
+            match slot {
+                Zval::Undef => continue,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                    // SAFETY: scalars have no destructor; writing Undef directly
+                    // avoids generating drop_glue<Zval> or dirtying Undef slots.
+                    unsafe { ptr::write(slot, Zval::Undef) };
+                }
+                _ => return reset_slot_owners(&mut live[i..], true),
             }
-            std::mem::forget(std::mem::take(slot));
         }
         return;
     }
-    reset_slot_owners(slots, true);
+    reset_slot_owners(live, true);
 }
 
 /// Clear in slot order, taking ownership before running any destructor.
@@ -578,19 +611,21 @@ fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
         }
     }
 
-    // An early return can leave most of a large frame untouched. Test a
-    // group at a time without a separate branch for each empty slot.
+    // An early return can leave most of a frame untouched. Trim trailing Undef
+    // slots before entering the guarded drop loop.
     let mut used = slots.len();
-    if used >= 32 {
-        for group in slots.rchunks_exact(8) {
-            if !group
-                .iter()
-                .fold(true, |empty, slot| empty & slot.is_undef())
-            {
-                break;
-            }
-            used -= group.len();
+    while used >= 4 {
+        let tail = &slots[used - 4..used];
+        if !(tail[0].is_undef() & tail[1].is_undef() & tail[2].is_undef() & tail[3].is_undef()) {
+            break;
         }
+        used -= 4;
+    }
+    while used > 0 && slots[used - 1].is_undef() {
+        used -= 1;
+    }
+    if used == 0 {
+        return;
     }
     let live = &mut slots[..used];
     let start = if on_stack {
@@ -721,9 +756,25 @@ struct HeapBacking<T> {
 impl<T> Drop for HeapBacking<T> {
     fn drop(&mut self) {
         let address = self.ptr.as_ptr() as usize;
-        unsafe { free_backing(self.ptr, self.bin, self.cap, self.overaligned) };
-        self.allocation
-            .changed(address, self.cap * size_of::<T>(), 0, 0);
+        let bytes = self.cap * size_of::<T>();
+        if size_of::<T>() == 0 || self.cap == 0 || self.bin == UNALLOCATED_BIN {
+            self.allocation.changed(address, bytes, 0, 0);
+            return;
+        }
+        if self.overaligned {
+            unsafe { free_backing(self.ptr, self.bin, self.cap, true) };
+            self.allocation.changed(address, bytes, 0, 0);
+        } else {
+            let free_info = self.allocation.unpack_free(address, bytes);
+            unsafe {
+                free_storage_and_unaccount_slab(
+                    self.ptr.cast(),
+                    self.bin,
+                    bytes.next_multiple_of(8),
+                    free_info,
+                );
+            }
+        }
     }
 }
 

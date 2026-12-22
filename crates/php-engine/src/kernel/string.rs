@@ -662,13 +662,14 @@ mod tests {
 
     #[test]
     fn php_string_large_allocation() {
-        let big = vec![b'x'; 8192];
+        let n = super::super::heap::MAX_SMALL_SIZE + 1024;
+        let big = vec![b'x'; n];
         let mut s = StringHandle::from_slice(&big);
         assert_eq!(s.header().bin, super::super::heap::LARGE_BIN);
-        assert_eq!(s.as_bytes().len(), 8192);
-        s.set_byte_padded(8195, b'!', b' ');
-        assert_eq!(s.as_bytes().len(), 8196);
-        assert_eq!(s.as_bytes()[8192], b' ');
-        assert_eq!(s.as_bytes()[8195], b'!');
+        assert_eq!(s.as_bytes().len(), n);
+        s.set_byte_padded(n + 3, b'!', b' ');
+        assert_eq!(s.as_bytes().len(), n + 4);
+        assert_eq!(s.as_bytes()[n], b' ');
+        assert_eq!(s.as_bytes()[n + 3], b'!');
     }
 }

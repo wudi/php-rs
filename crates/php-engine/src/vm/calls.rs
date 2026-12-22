@@ -30,7 +30,7 @@ impl Call {
     }
 
     #[inline]
-    fn extra_scalar(args: &[Zval], nparams: usize) -> bool {
+    pub(crate) fn extra_scalar(args: &[Zval], nparams: usize) -> bool {
         args.len() == nparams + 1
             && matches!(
                 args[nparams],
@@ -399,7 +399,7 @@ impl Vm<'_> {
         }
         let Some(mut call) = call else { return };
         call.dynamic = true;
-        self.frames[fi].calls.push(call);
+        self.push_call(fi, call);
     }
 
     pub(crate) fn op_init_dynamic_call(&mut self, fi: usize, op: &Op) {
@@ -1250,6 +1250,10 @@ impl Vm<'_> {
 
     #[inline(always)]
     pub(crate) fn push_call(&mut self, fi: usize, call: Call) {
+        let frame_needs_buf = self.frames[fi].calls.capacity() == 0;
+        if frame_needs_buf && let Some(buf) = self.call_buf_pool.pop() {
+            self.frames[fi].calls.install_payload(buf);
+        }
         self.frames[fi].calls.push(call);
     }
 
@@ -1274,6 +1278,13 @@ impl Vm<'_> {
         };
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
+        if self.call_buf_pool.len() < 32
+            && let Some(mut buf) = self.frames[fi].calls.take_nonempty_payload()
+        {
+            buf.clear();
+            self.call_buf_pool.push(buf);
+        }
+        let frame = &mut self.frames[fi];
         if frame.cold.is_none() && frame.slots.is_on_stack() {
             frame.slots.clamp_stack_len(used);
             self.frames.truncate(fi);
@@ -1344,7 +1355,7 @@ impl Vm<'_> {
                         .as_ref()
                         .zip(self.frames[fi].this.as_ref())
                         .is_some_and(|(target, caller)| ZObj::ptr_eq(target, caller));
-                self.frames[fi].calls.push(c);
+                self.push_call(fi, c);
             }
             return;
         }
@@ -1357,7 +1368,7 @@ impl Vm<'_> {
                 && c.this
                     .as_ref()
                     .is_some_and(|target| ZObj::ptr_eq(target, &o));
-            self.frames[fi].calls.push(c);
+            self.push_call(fi, c);
         }
         // INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
         // frame (a plain `GC_DELREF` on the failure paths), so it never marks a
@@ -1394,7 +1405,7 @@ impl Vm<'_> {
             if let Some((_, func)) = ce.methods.get_index(midx) {
                 let mut c = Call::new(func.clone());
                 c.called_scope = Some(ce);
-                self.frames[fi].calls.push(c);
+                self.push_call(fi, c);
                 return;
             }
         }
@@ -1447,7 +1458,7 @@ impl Vm<'_> {
                     } else {
                         c.called_scope = Some(ce.clone());
                     }
-                    self.frames[fi].calls.push(c);
+                    self.push_call(fi, c);
                 }
             }
             return;
@@ -1489,7 +1500,7 @@ impl Vm<'_> {
         {
             c.called_scope = Some(ce.clone());
         }
-        self.frames[fi].calls.push(c);
+        self.push_call(fi, c);
     }
 
     /// `INIT_PARENT_PROPERTY_HOOK_CALL`: `parent::$prop::get()/set()` in a
@@ -1531,7 +1542,7 @@ impl Vm<'_> {
         };
         c.this = self.frames[fi].this.clone();
         c.called_scope = Some(parent);
-        self.frames[fi].calls.push(c);
+        self.push_call(fi, c);
     }
 
     /// Check the argument slots after allocation and class initialization.
@@ -1616,7 +1627,7 @@ impl Vm<'_> {
                 if next_is_call {
                     self.frames[fi].ip = op.jmp;
                 } else {
-                    self.frames[fi].calls.push(Call::new(pass_func()));
+                    self.push_call(fi, Call::new(pass_func()));
                 }
             }
             Some(ctor) => {
@@ -1678,7 +1689,7 @@ impl Vm<'_> {
                 c.this = Some(o);
                 c.called_scope = Some(ce);
                 c.is_ctor = true;
-                self.frames[fi].calls.push(c);
+                self.push_call(fi, c);
             }
         }
     }
@@ -3391,16 +3402,22 @@ impl Vm<'_> {
             #[cfg(not(all(unix, feature = "ext-ev")))]
             let ev_path = false;
             // already the declared type: skip the coercion/error scaffolding
+            let val_ty = self.frames[idx].args.value_type(i).unwrap();
             if !ev_path
                 && over.is_none()
-                && t.accepts_scalar(self.frames[idx].args.value_type(i).unwrap())
+                && (t.accepts_scalar(val_ty)
+                    || (val_ty == crate::zval::Ty::Array
+                        && t.mask & crate::types::mask::ARRAY != 0))
             {
                 continue;
             }
             // the declared arginfo type, for the null deprecation message
-            // ("ReflectionClass|string"); only reached for args that need
-            // coercion
-            let declared = p.ty.as_ref().map(|d| d.to_string_plain());
+            // ("ReflectionClass|string"); only needed when passing null.
+            let declared = if matches!(val_ty, crate::zval::Ty::Null | crate::zval::Ty::Undef) {
+                p.ty.as_ref().map(|d| d.to_string_plain())
+            } else {
+                None
+            };
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
             let v = self.frames[idx].args.at(i).to_value();
@@ -4145,6 +4162,31 @@ impl Vm<'_> {
             let scope = func
                 .scope
                 .map(|sid| self.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            let args = if call.this.is_some()
+                || call.called_scope.is_none()
+                || call.called_scope.as_ref().map(|c| c.id) == scope.as_ref().map(|s| s.id)
+            {
+                let closure_ptr = call.closure.as_ref().map_or(0, |c| c.as_ptr() as usize);
+                match oa.jit().try_call_frameless_args(
+                    self,
+                    func,
+                    oa,
+                    scope.clone(),
+                    call.this.as_ref(),
+                    closure_ptr,
+                    args,
+                ) {
+                    crate::jit::FramelessCallOutcome::Returned(v) => return Some(v),
+                    crate::jit::FramelessCallOutcome::Unwound => return None,
+                    crate::jit::FramelessCallOutcome::Skipped(args) => args,
+                }
+            } else {
+                args
+            };
             let extra = N > func.num_params();
             let count = oa.num_slots as usize;
             let capacity = count + usize::from(extra);

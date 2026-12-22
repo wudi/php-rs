@@ -203,6 +203,12 @@ impl super::ArrayHandle {
         {
             return false;
         }
+        if body.next_free == 1 && body.next_free_present && body.ip == 0 && !body.has_duplicate_keys
+        {
+            drop(body);
+            *self = Self::empty_next_free_1();
+            return true;
+        }
         let copy = Self::new_with(|| {
             let buckets = crate::owned_vec::OwnedVec::with_packed_capacity(body.bucket_capacity());
             let mut copy = body.copy_with_data(Self::as_ptr(self), ArrayData::Packed(buckets));
@@ -213,6 +219,27 @@ impl super::ArrayHandle {
         drop(body);
         *self = copy;
         true
+    }
+
+    #[inline]
+    fn empty_next_free_1() -> Self {
+        thread_local! {
+            static EMPTY_NEXT1: std::cell::OnceCell<super::owner::ArrayHandle> =
+                const { std::cell::OnceCell::new() };
+        }
+        EMPTY_NEXT1.with(|cell| {
+            cell.get_or_init(|| {
+                let _pause = crate::mem::pause();
+                let arr = ZArray::new();
+                {
+                    let mut b = arr.body.borrow_mut();
+                    b.next_free = 1;
+                    b.next_free_present = true;
+                }
+                Self::new(arr)
+            })
+            .clone()
+        })
     }
 }
 
@@ -530,6 +557,39 @@ impl ZArray {
             return None;
         }
         Some((slots.as_mut_ptr(), len))
+    }
+
+    /// Expose a read-only raw `ArraySlot<Zval>` slice pointer for a JIT
+    /// `foreach` (by-value) loop whose iterator owns an `ArrayHandle` clone.
+    /// Returns `(data_ptr, len, is_hash)`:
+    /// - `is_hash == false`: `Packed`, stride = 16 bytes (`<< 4`), `data_ptr = &slots[0]`
+    /// - `is_hash == true`: `Hash`, stride = 32 bytes (`<< 5`), `data_ptr = &buckets[0].val`
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn jit_fe_read_slice_ptr(&self) -> Option<(*const u8, usize, bool)> {
+        if self.body.shared.get().is_some() {
+            return None;
+        }
+        let body = self.body.inline.try_borrow().ok()?;
+        match &body.data {
+            ArrayData::Packed(slots) => {
+                let len = slots.len();
+                if len == 0 {
+                    return None;
+                }
+                Some((slots.as_ptr() as *const u8, len, false))
+            }
+            ArrayData::Hash(buckets, _) => {
+                let len = buckets.len();
+                if len == 0 || std::mem::size_of::<super::Bucket>() != 32 {
+                    return None;
+                }
+                Some((std::ptr::addr_of!(buckets[0].val).cast(), len, true))
+            }
+        }
     }
 
     /// Expose the raw `ArraySlot<Zval>` pointer for an existing string-keyed

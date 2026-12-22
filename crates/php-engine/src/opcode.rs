@@ -642,21 +642,41 @@ fn mark_adjacent_property_consumers(ops: &mut [Op]) {
 /// Bound per-site scanning and generated argument copies. The call opcode
 /// follows the last send. Stop before any operand that may require evaluation.
 pub(crate) fn adjacent_call_end(ops: &[Op], ip: usize) -> Option<usize> {
-    const MAX_POSITIONAL: usize = 8;
-    for (index, op) in ops[ip + 1..].iter().take(MAX_POSITIONAL + 1).enumerate() {
+    positional_call_end::<false>(ops, ip)
+}
+
+// A dynamic callback can receive the calling object as an argument. Keep
+// FETCH_THIS out of the direct frame path, which only accepts CVs and literals.
+fn positional_call_end<const ALLOW_THIS: bool>(ops: &[Op], ip: usize) -> Option<usize> {
+    let mut pos = ip + 1;
+    for arg in 1..=8 {
+        let mut op = ops.get(pos)?;
         if op.code == Opcode::DoFcall {
-            return Some(ip + index + 1);
+            return Some(pos);
         }
-        if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
+        if ALLOW_THIS && op.code == Opcode::FetchThis && matches!(op.result, Operand::Tmp(_)) {
+            let tmp = op.result;
+            pos += 1;
+            op = ops.get(pos)?;
+            if op.code != Opcode::SendVarEx
+                || op.op1 != tmp
+                || op.ext != (crate::compile::expr::SEND_THIS | arg)
+            {
+                return None;
+            }
+        } else if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
             || !matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
-            || op.op2 != Operand::Unused
             || op.ext & crate::compile::expr::SEND_FROM_CALL != 0
-            || (op.ext & crate::compile::expr::SEND_ARGS) as usize != index + 1
+            || op.ext & crate::compile::expr::SEND_ARGS != arg
         {
-            break;
+            return None;
         }
+        if !op.op2.is_unused() {
+            return None;
+        }
+        pos += 1;
     }
-    None
+    (ops.get(pos)?.code == Opcode::DoFcall).then_some(pos)
 }
 
 /// A positional builtin call can also read a literal property of a local
@@ -747,6 +767,10 @@ fn mark_adjacent_calls(ops: &mut [Op]) {
                 | Opcode::InitDynamicCall
         ) {
             ops[ip].jmp = adjacent_call_end(ops, ip).map_or(0, |end| (end - ip) as u32);
+            if ops[ip].code == Opcode::InitDynamicCall && ops[ip].jmp == 0 {
+                ops[ip].ext =
+                    positional_call_end::<true>(ops, ip).map_or(0, |end| (end - ip) as u32);
+            }
             if matches!(
                 ops[ip].code,
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName
@@ -905,8 +929,16 @@ struct ClassMemberCacheSite {
 }
 
 #[derive(Debug, Default)]
+struct ClassConstValueSite {
+    entry: std::cell::RefCell<Option<(ClassId, Option<ClassId>, Zval)>>,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct ClassMemberCache {
     slots: OnceCell<Box<[ClassMemberCacheSite]>>,
+    /// Direct resolved value cache for `FetchClassConstant` sites. Lazily
+    /// allocated only on constant caches; zero overhead for method caches.
+    const_values: OnceCell<Box<[ClassConstValueSite]>>,
     count: u32,
     dirty: Cell<bool>,
 }
@@ -1101,19 +1133,76 @@ impl ClassMemberCache {
         self.dirty.set(true);
     }
 
+    fn const_value_sites(&self) -> &[ClassConstValueSite] {
+        self.const_values.get_or_init(|| {
+            let _metadata = crate::mem::pause();
+            (0..self.count)
+                .map(|_| ClassConstValueSite::default())
+                .collect()
+        })
+    }
+
+    /// Fast direct constant value hit for `self::`/`parent::`/`static::` sites.
+    #[inline]
+    pub(crate) fn get_const_value(
+        &self,
+        slot: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+    ) -> Option<Zval> {
+        let site = &self.const_values.get()?[slot as usize - 1];
+        let guard = site.entry.borrow();
+        let (cached_class, cached_scope, ref val) = *guard.as_ref()?;
+        if cached_class == class && (cached_scope.is_none() || cached_scope == scope) {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Fast direct constant value hit for named `Foo::BAR` sites.
+    #[inline]
+    pub(crate) fn get_named_const_value(&self, slot: u32, scope: Option<ClassId>) -> Option<Zval> {
+        let site = &self.const_values.get()?[slot as usize - 1];
+        let guard = site.entry.borrow();
+        let (_, cached_scope, ref val) = *guard.as_ref()?;
+        if cached_scope.is_none() || cached_scope == scope {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert_const_value(
+        &self,
+        slot: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+        value: Zval,
+    ) {
+        let site = &self.const_value_sites()[slot as usize - 1];
+        *site.entry.borrow_mut() = Some((class, scope, value));
+        self.dirty.set(true);
+    }
+
     pub(crate) fn is_dirty(&self) -> bool {
         self.dirty.get()
     }
 
     fn clear_if_dirty(&self) {
-        if self.dirty.replace(false)
-            && let Some(slots) = self.slots.get()
-        {
-            for site in slots {
-                site.e0.set(None);
-                site.e1.set(None);
-                site.e2.set(None);
-                site.e3.set(None);
+        if self.dirty.replace(false) {
+            if let Some(slots) = self.slots.get() {
+                for site in slots {
+                    site.e0.set(None);
+                    site.e1.set(None);
+                    site.e2.set(None);
+                    site.e3.set(None);
+                }
+            }
+            if let Some(vals) = self.const_values.get() {
+                for site in vals {
+                    *site.entry.borrow_mut() = None;
+                }
             }
         }
     }
@@ -1286,6 +1375,24 @@ impl PropertyCache {
             .recent
             .get()?;
         (entry.scope == scope).then_some((entry.class, entry.offset as usize))
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn recent_write_for_scope(
+        &self,
+        site: u32,
+        scope: Option<ClassId>,
+    ) -> Option<(ClassId, usize, PropertyWrite)> {
+        let entry = self
+            .slots
+            .get(site.checked_sub(1)? as usize)?
+            .recent
+            .get()?;
+        (entry.scope == scope).then_some((entry.class, entry.offset as usize, entry.write))
     }
 
     /// A literal class name has one binding per request. A rebound closure
@@ -1509,6 +1616,7 @@ const OP_ARRAY_REQUEST: usize = {
     let metadata_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
         + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>())
         + 2 * size_of::<ClassMemberCache>()
+        + size_of::<OnceCell<Box<[ClassConstValueSite]>>>()
         + size_of::<PropertyCache>();
     legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), metadata_bytes)
 };

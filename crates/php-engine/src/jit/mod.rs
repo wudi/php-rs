@@ -7,6 +7,7 @@
 //! - `abi`: runtime-verified `Zval`/`ArraySlot` layout constants and safe C-ABI bridges.
 //! - `loop_jit`: OSR hot-loop compiler with unboxed register promotion, LICM, and inlining.
 //! - `func_jit`: standalone native function/method compiler with direct native calls & PICs.
+//! - `method_jit`: mixed-value bytecode compiler with framed and frameless entries.
 //!
 //! On WASI and other targets, `OpArrayJit` compiles to a zero-overhead stub.
 
@@ -39,6 +40,11 @@ pub(crate) mod loop_jit;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub(crate) mod memory;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) mod method_jit;
 
 #[cfg(all(
     not(target_os = "wasi"),
@@ -77,10 +83,33 @@ use crate::vm::Vm;
 ))]
 use crate::zval::Zval;
 
-#[cfg(test)]
-static TEST_COMPILED_LOOPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static TEST_COMPILED_FUNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// Compilation counters report only activity on the test's VM thread.
+#[cfg(all(
+    test,
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+thread_local! {
+    static TEST_COMPILED_LOOPS: Cell<usize> = const { Cell::new(0) };
+    static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
+    static TEST_SCALAR_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+    static TEST_COMPILED_METHODS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Calls before General Method JIT compiles a hot mixed-Zval function/method.
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+const METHOD_HOT_THRESHOLD: u16 = 6;
+
+/// Bound nested `Vm::execute` calls made by frameless side exits. Deeper
+/// user calls can run in the VM's dispatch loop on the existing native frame.
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+const MAX_MATERIALIZATION_DEPTH: usize = 4;
 
 /// Iterations before OSR compiles a hot loop.
 #[cfg(all(
@@ -166,6 +195,46 @@ enum FuncState {
     Unsupported,
 }
 
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) enum MethodRunOutcome {
+    Returned(Zval),
+    FrameDone,
+    ResumeAt(usize),
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) enum FramelessCallOutcome<T = ()> {
+    Skipped(T),
+    Returned(Zval),
+    Unwound,
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+enum MethodState {
+    Cold,
+    Compiled(method_jit::CompiledMethod),
+    Unsupported,
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+enum FramelessState {
+    Cold,
+    Compiled(method_jit::CompiledFrameless),
+    Unsupported,
+}
+
 /// Request-local JIT compilation cache attached to `SharedOpArray`.
 #[cfg(all(
     not(target_os = "wasi"),
@@ -178,6 +247,25 @@ pub(crate) struct OpArrayJit {
     func_hits: Cell<u16>,
     func_state: Cell<FuncState>,
     pic_recompiles: Cell<u8>,
+    method_hits: Cell<u16>,
+    method_recompiles: Cell<u8>,
+    method_state: RefCell<MethodState>,
+    /// Retired compiled methods kept alive until request end so recursive
+    /// activations still executing old code/metadata never see freed memory.
+    retired_methods: RefCell<Vec<method_jit::CompiledMethod>>,
+    /// Published native `FramelessEntryFn` pointer (`0` when not yet compiled).
+    /// Callers read this slot dynamically so newly-compiled frameless callees
+    /// become hot immediately without recompiling their callers!
+    frameless_entry: Cell<usize>,
+    frameless_hits: Cell<u16>,
+    frameless_recompiles: Cell<u8>,
+    frameless_state: RefCell<FramelessState>,
+    /// Retired frameless artifacts kept alive until request end.
+    retired_frameless: RefCell<Vec<method_jit::CompiledFrameless>>,
+    /// Encoded `scope_id` this `OpArrayJit` was compiled for (`0` = unset,
+    /// `u32::MAX` = multi-scope trait `OpArray` that must not alias class layouts,
+    /// otherwise `scope_id.map_or(1, |id| id + 2)`).
+    compiled_scope: Cell<u32>,
 }
 
 #[cfg(all(
@@ -196,6 +284,16 @@ impl OpArrayJit {
                 func_hits: Cell::new(0),
                 func_state: Cell::new(FuncState::Unsupported),
                 pic_recompiles: Cell::new(0),
+                method_hits: Cell::new(0),
+                method_recompiles: Cell::new(0),
+                method_state: RefCell::new(MethodState::Unsupported),
+                retired_methods: RefCell::new(Vec::new()),
+                frameless_entry: Cell::new(0),
+                frameless_hits: Cell::new(0),
+                frameless_recompiles: Cell::new(0),
+                frameless_state: RefCell::new(FramelessState::Unsupported),
+                retired_frameless: RefCell::new(Vec::new()),
+                compiled_scope: Cell::new(0),
             };
         }
         let mut found: Vec<LoopSlot> = Vec::new();
@@ -233,12 +331,173 @@ impl OpArrayJit {
             func_hits: Cell::new(0),
             func_state: Cell::new(FuncState::Cold),
             pic_recompiles: Cell::new(0),
+            method_hits: Cell::new(0),
+            method_recompiles: Cell::new(0),
+            method_state: RefCell::new(MethodState::Cold),
+            retired_methods: RefCell::new(Vec::new()),
+            frameless_entry: Cell::new(0),
+            frameless_hits: Cell::new(0),
+            frameless_recompiles: Cell::new(0),
+            frameless_state: RefCell::new(FramelessState::Cold),
+            retired_frameless: RefCell::new(Vec::new()),
+            compiled_scope: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn encode_scope(scope_id: Option<crate::class::ClassId>) -> u32 {
+        match scope_id {
+            None => 1,
+            Some(id) => id.saturating_add(2).min(u32::MAX - 1),
+        }
+    }
+
+    /// Ensure this `OpArrayJit` is only used for a single class `scope_id`.
+    /// Trait methods share one `OpArray` across multiple classes with different
+    /// property layouts; if a second `scope_id` arrives, disable compiled code
+    /// so property slot offsets are never aliased across classes!
+    #[inline(always)]
+    fn check_or_bind_scope(&self, scope_id: Option<crate::class::ClassId>) -> bool {
+        let want = Self::encode_scope(scope_id);
+        let cur = self.compiled_scope.get();
+        if cur == want {
+            return true;
+        }
+        if cur == 0 {
+            self.dirty.set(true);
+            self.compiled_scope.set(want);
+            return true;
+        }
+        if cur != u32::MAX {
+            self.dirty.set(true);
+            self.compiled_scope.set(u32::MAX);
+            self.frameless_entry.set(0);
+            let old_m = std::mem::replace(
+                &mut *self.method_state.borrow_mut(),
+                MethodState::Unsupported,
+            );
+            if let MethodState::Compiled(m) = old_m {
+                self.retired_methods.borrow_mut().push(m);
+            }
+            let old_f = std::mem::replace(
+                &mut *self.frameless_state.borrow_mut(),
+                FramelessState::Unsupported,
+            );
+            if let FramelessState::Compiled(f) = old_f {
+                self.retired_frameless.borrow_mut().push(f);
+            }
+        }
+        false
+    }
+
+    /// Eagerly compile and publish `frameless_entry` for a known callee (1-hop
+    /// from a hot caller or on-demand closure call) without waiting for 6 interpreter hits!
+    pub(crate) fn compile_frameless_now(
+        &self,
+        vm: &Vm<'_>,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        this_obj: Option<&ZObj>,
+    ) -> usize {
+        if !enabled() || !self.check_or_bind_scope(scope.as_ref().map(|s| s.id)) {
+            return 0;
+        }
+        let existing = self.frameless_entry.get();
+        if existing != 0 {
+            return existing;
+        }
+        if self.has_loops
+            && self
+                .loops
+                .borrow()
+                .iter()
+                .any(|slot| matches!(slot.state, LoopState::Compiled(_)))
+        {
+            return 0;
+        }
+        if !matches!(*self.frameless_state.borrow(), FramelessState::Cold) {
+            return 0;
+        }
+        thread_local! {
+            static EAGER_DEPTH: Cell<u8> = const { Cell::new(0) };
+        }
+        let depth = EAGER_DEPTH.with(Cell::get);
+        if depth >= 2 {
+            return 0;
+        }
+        EAGER_DEPTH.with(|d| d.set(depth + 1));
+        self.dirty.set(true);
+        let compiled = method_jit::compile_frameless_method(vm, func, oa_ref, scope, this_obj);
+        EAGER_DEPTH.with(|d| d.set(depth));
+        match compiled {
+            Some(f) => {
+                #[cfg(test)]
+                TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
+                let ptr = f.entry as usize;
+                self.frameless_entry.set(ptr);
+                *self.frameless_state.borrow_mut() = FramelessState::Compiled(f);
+                ptr
+            }
+            None => {
+                self.frameless_entry.set(0);
+                *self.frameless_state.borrow_mut() = FramelessState::Unsupported;
+                0
+            }
         }
     }
 
     #[inline(always)]
     pub(crate) fn has_loops(&self) -> bool {
         self.has_loops
+    }
+
+    /// Stable pointer to the `frameless_entry` slot (`usize`) so compiled
+    /// callers can load the callee's `FramelessEntryFn` dynamically at runtime.
+    #[inline(always)]
+    pub(crate) fn frameless_entry_ptr(&self) -> *const usize {
+        self.frameless_entry.as_ptr() as *const usize
+    }
+
+    /// Retain the frameless entry for functions that regularly finish in native
+    /// code. Recompile cold sites first, then stop offering an entry that
+    /// repeatedly pays both the native and interpreter setup costs.
+    pub(crate) fn note_frameless_materialize(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
+        const EXIT_THRESHOLD: u32 = 16;
+        let has_cold_sites = match &*self.frameless_state.borrow() {
+            FramelessState::Compiled(f) if std::ptr::eq(f.meta.as_ref(), meta) => f.has_cold_sites,
+            _ => return,
+        };
+        let exits = meta.consecutive_exits.get() + 1;
+        meta.consecutive_exits.set(exits);
+        if exits < EXIT_THRESHOLD {
+            return;
+        }
+        if has_cold_sites && self.frameless_recompiles.get() < 2 {
+            self.frameless_recompiles
+                .set(self.frameless_recompiles.get() + 1);
+            self.frameless_hits.set(0);
+            if let Some(f) = method_jit::compile_frameless_method(
+                vm,
+                &meta.func,
+                &meta.oa,
+                meta.scope.clone(),
+                None,
+            ) {
+                self.frameless_entry.set(f.entry as usize);
+                self.replace_frameless_state(FramelessState::Compiled(f));
+                return;
+            }
+        }
+        self.frameless_entry.set(0);
+        self.replace_frameless_state(FramelessState::Unsupported);
+    }
+
+    fn replace_frameless_state(&self, state: FramelessState) {
+        let old = self.frameless_state.replace(state);
+        if let FramelessState::Compiled(prev) = old {
+            self.retired_frameless.borrow_mut().push(prev);
+        }
     }
 
     /// Return the native entry point if this `OpArray` is already compiled as a
@@ -277,6 +536,618 @@ impl OpArrayJit {
             } else {
                 FuncState::Unsupported
             });
+            self.method_hits.set(0);
+            self.method_recompiles.set(0);
+            *self.method_state.borrow_mut() = if enabled() {
+                MethodState::Cold
+            } else {
+                MethodState::Unsupported
+            };
+            self.retired_methods.borrow_mut().clear();
+            self.frameless_entry.set(0);
+            self.frameless_hits.set(0);
+            self.frameless_recompiles.set(0);
+            self.compiled_scope.set(0);
+            *self.frameless_state.borrow_mut() = if enabled() {
+                FramelessState::Cold
+            } else {
+                FramelessState::Unsupported
+            };
+            self.retired_frameless.borrow_mut().clear();
+        }
+    }
+
+    /// Ensure the frameless direct entry for this `OpArray` is compiled & published
+    /// into `self.frameless_entry` once hot.
+    #[inline]
+    fn get_or_compile_frameless(
+        &self,
+        vm: &Vm<'_>,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        this_obj: Option<&ZObj>,
+    ) -> Option<(method_jit::FramelessEntryFn, u32, u32)> {
+        if !self.check_or_bind_scope(scope.as_ref().map(|s| s.id)) {
+            return None;
+        }
+        if self.has_loops
+            && self
+                .loops
+                .borrow()
+                .iter()
+                .any(|slot| matches!(slot.state, LoopState::Compiled(_)))
+        {
+            return None;
+        }
+        let recompile_cold = {
+            let state = self.frameless_state.borrow();
+            match &*state {
+                FramelessState::Compiled(f) => {
+                    if f.has_cold_sites && self.frameless_recompiles.get() < 2 {
+                        let hits = self.frameless_hits.get().saturating_add(1);
+                        self.frameless_hits.set(hits);
+                        if hits < 36 {
+                            return Some((f.entry, f.num_slots, f.num_params));
+                        }
+                        true
+                    } else {
+                        return Some((f.entry, f.num_slots, f.num_params));
+                    }
+                }
+                FramelessState::Unsupported => return None,
+                FramelessState::Cold => false,
+            }
+        };
+        self.dirty.set(true);
+        if recompile_cold {
+            self.frameless_recompiles
+                .set(self.frameless_recompiles.get() + 1);
+            self.frameless_hits.set(0);
+        } else {
+            let hits = self.frameless_hits.get().saturating_add(1);
+            self.frameless_hits.set(hits);
+            if hits < METHOD_HOT_THRESHOLD {
+                return None;
+            }
+            self.frameless_hits.set(0);
+        }
+        match method_jit::compile_frameless_method(vm, func, oa_ref, scope, this_obj) {
+            Some(f) => {
+                #[cfg(test)]
+                TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
+                let res = (f.entry, f.num_slots, f.num_params);
+                self.frameless_entry.set(f.entry as usize);
+                let old = std::mem::replace(
+                    &mut *self.frameless_state.borrow_mut(),
+                    FramelessState::Compiled(f),
+                );
+                if let FramelessState::Compiled(prev) = old {
+                    self.retired_frameless.borrow_mut().push(prev);
+                }
+                Some(res)
+            }
+            None => {
+                self.frameless_entry.set(0);
+                *self.frameless_state.borrow_mut() = FramelessState::Unsupported;
+                None
+            }
+        }
+    }
+
+    /// Execute a hot PHP function/method/closure from ANY `start_ip` via the
+    /// General-Purpose Native Method JIT.
+    ///
+    /// Returns:
+    /// - `None` if not yet hot or unsupported
+    /// - `Some(MethodRunOutcome::Returned(val))` when inline `Return` finished
+    /// - `Some(MethodRunOutcome::FrameDone)` when slow-path popped/unwound the frame
+    /// - `Some(MethodRunOutcome::ResumeAt(ip))` to resume interpreter at `ip`
+    #[inline]
+    pub(crate) fn try_method_jit(
+        &self,
+        vm: &mut Vm<'_>,
+        fi: usize,
+        oa_ref: &crate::opcode::OpArrayRef,
+        start_ip: usize,
+        can_inline_return_caller: bool,
+        timeout_countdown: &mut u32,
+    ) -> Option<MethodRunOutcome> {
+        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH {
+            return None;
+        }
+        let oa: &OpArray = oa_ref;
+        if !self.check_or_bind_scope(vm.frames[fi].scope.as_ref().map(|s| s.id)) {
+            return None;
+        }
+        // Never shadow an unboxed register-promoted OSR `loop_jit` loop!
+        if self.has_loops
+            && self
+                .loops
+                .borrow()
+                .iter()
+                .any(|slot| matches!(slot.state, LoopState::Compiled(_)))
+        {
+            return None;
+        }
+        let mut need_recompile = false;
+        let entry = {
+            let state = self.method_state.borrow();
+            match &*state {
+                MethodState::Compiled(m) => {
+                    if m.can_inline_return && !can_inline_return_caller {
+                        return None;
+                    }
+                    if m.has_cold_sites
+                        && self.method_recompiles.get() < 2
+                        && start_ip <= vm.frames[fi].func.num_params()
+                    {
+                        let hits = self.method_hits.get().saturating_add(1);
+                        self.method_hits.set(hits);
+                        if hits >= 36 {
+                            need_recompile = true;
+                            None
+                        } else {
+                            Some(m.entry)
+                        }
+                    } else {
+                        Some(m.entry)
+                    }
+                }
+                MethodState::Unsupported => return None,
+                MethodState::Cold => None,
+            }
+        };
+        let entry = match entry {
+            Some(e) => e,
+            None => {
+                // Only count actual function entries (at `ip == 0` or `prepared_entry`
+                // right after `Recv`/`RecvInit`), NOT mid-loop resumes after child calls,
+                // so hot unboxed OSR `loop_jit` loops always get first crack on call 1!
+                let frame = &vm.frames[fi];
+                if !need_recompile
+                    && start_ip > frame.func.num_params()
+                    && self.has_loops
+                    && self.frameless_entry.get() == 0
+                {
+                    return None;
+                }
+                self.dirty.set(true);
+                if need_recompile {
+                    self.method_recompiles.set(self.method_recompiles.get() + 1);
+                    self.method_hits.set(0);
+                } else {
+                    let hits = self.method_hits.get().saturating_add(1);
+                    self.method_hits.set(hits);
+                    if hits < METHOD_HOT_THRESHOLD {
+                        return None;
+                    }
+                    self.method_hits.set(0);
+                }
+                let compiled = method_jit::compile_method(
+                    vm,
+                    &frame.func,
+                    oa,
+                    frame.scope.as_ref().map(|s| s.id),
+                    frame.this.as_ref(),
+                    can_inline_return_caller,
+                );
+                // Also publish/refresh a Frameless Direct entry if eligible so JIT callers
+                // can invoke this method directly on `VmStack` with ZERO `Frame`!
+                let refresh_frameless = match &*self.frameless_state.borrow() {
+                    FramelessState::Cold => true,
+                    FramelessState::Compiled(_) => need_recompile,
+                    FramelessState::Unsupported => false,
+                };
+                if refresh_frameless && method_jit::is_frameless_eligible(&frame.func, oa) {
+                    if let Some(f) = method_jit::compile_frameless_method(
+                        vm,
+                        &frame.func,
+                        oa_ref,
+                        frame.scope.clone(),
+                        frame.this.as_ref(),
+                    ) {
+                        self.frameless_entry.set(f.entry as usize);
+                        let old = std::mem::replace(
+                            &mut *self.frameless_state.borrow_mut(),
+                            FramelessState::Compiled(f),
+                        );
+                        if let FramelessState::Compiled(prev) = old {
+                            self.retired_frameless.borrow_mut().push(prev);
+                        }
+                    } else if !need_recompile {
+                        *self.frameless_state.borrow_mut() = FramelessState::Unsupported;
+                    }
+                }
+                match compiled {
+                    Some(m) => {
+                        #[cfg(test)]
+                        TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
+                        let entry = m.entry;
+                        let inline_ok = !m.can_inline_return || can_inline_return_caller;
+                        let old = std::mem::replace(
+                            &mut *self.method_state.borrow_mut(),
+                            MethodState::Compiled(m),
+                        );
+                        if let MethodState::Compiled(prev) = old {
+                            self.retired_methods.borrow_mut().push(prev);
+                        }
+                        if !inline_ok {
+                            return None;
+                        }
+                        entry
+                    }
+                    None => {
+                        *self.method_state.borrow_mut() = MethodState::Unsupported;
+                        return None;
+                    }
+                }
+            }
+        };
+
+        let slots_ptr = vm.frames[fi].slots.as_mut_ptr();
+        let this_ptr = vm.frames[fi]
+            .this
+            .as_ref()
+            .map_or(std::ptr::null(), ZObj::as_ptr);
+        let budget = if vm.timer.armed() {
+            *timeout_countdown as u64
+        } else {
+            UNARMED_JIT_BUDGET
+        };
+        let fi_and_start_ip = (start_ip << 32) | (fi & 0xFFFF_FFFF);
+        let mut out_ret = Zval::Undef;
+        let exit = unsafe {
+            entry(
+                vm as *mut Vm<'_>,
+                fi_and_start_ip,
+                slots_ptr,
+                this_ptr,
+                budget,
+                &mut out_ret as *mut Zval,
+            )
+        };
+        if vm.timer.armed() {
+            *timeout_countdown = exit.timeout_remaining as u32;
+        }
+        if exit.next_ip_or_status == abi::METHOD_EXIT_RETURN {
+            Some(MethodRunOutcome::Returned(out_ret))
+        } else if exit.next_ip_or_status == abi::METHOD_EXIT_FRAME_DONE {
+            Some(MethodRunOutcome::FrameDone)
+        } else {
+            Some(MethodRunOutcome::ResumeAt(exit.next_ip_or_status))
+        }
+    }
+
+    /// Execute a hot user method/function directly on `VmStack` from adjacent
+    /// `SEND_*` ops (`try_method_at`, `try_function_at`, `try_static_method_at`)
+    /// with ZERO `Frame` struct allocation!
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_call_frameless_sends(
+        &self,
+        vm: &mut Vm<'_>,
+        fi: usize,
+        caller_resume_ip: usize,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        this_ptr: *const crate::object::ZObject,
+        this_obj_for_compile: Option<&ZObj>,
+        closure_ptr: usize,
+        sends: &[Op],
+    ) -> FramelessCallOutcome {
+        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH
+            || vm.timer.armed()
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            || vm.exception.is_some()
+            || vm.exiting
+            || vm.bailout
+            || vm.abandoning
+            || vm.delayed_oom.is_some()
+            || vm.safepoint.get() != 0
+        {
+            return FramelessCallOutcome::Skipped(());
+        }
+        let Some((entry, num_slots, num_params)) =
+            self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj_for_compile)
+        else {
+            return FramelessCallOutcome::Skipped(());
+        };
+        let nargs = sends.len();
+        let params = num_params as usize;
+        let extra = nargs > params;
+        if nargs.min(params) > num_slots as usize
+            || (extra
+                && (nargs != params + 1
+                    || !crate::vm::calls_fast::has_extra_scalar(&vm.frames[fi], sends)))
+        {
+            return FramelessCallOutcome::Skipped(());
+        }
+        let count = num_slots as usize + usize::from(extra);
+        let Some(nn_slots) = crate::kernel::stack::alloc_frame_slots(count) else {
+            return FramelessCallOutcome::Skipped(());
+        };
+        let slots_ptr = nn_slots.as_ptr();
+        {
+            let frame = &mut vm.frames[fi];
+            let caller_oa = frame.oa.as_ref().unwrap();
+            let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
+            for (i, send) in sends.iter().enumerate() {
+                let idx = if i == params { num_slots as usize } else { i };
+                dst[idx] = match send.op1 {
+                    Operand::Cv(i) => frame.slots[i as usize].clone(),
+                    Operand::Tmp(i) => std::mem::take(&mut frame.slots[i as usize]),
+                    Operand::Const(i) => caller_oa.literals[i as usize].clone(),
+                    _ => unreachable!(),
+                };
+            }
+        }
+        // SAFETY: all slots are initialized and the tail matches the extra flag.
+        unsafe {
+            Self::enter_frameless(
+                vm,
+                entry,
+                nn_slots,
+                num_slots as usize,
+                extra,
+                this_ptr,
+                closure_ptr,
+                caller_resume_ip,
+                nargs,
+            )
+        }
+    }
+
+    /// Enter Framed Method JIT mid-loop via OSR when `loop_jit` has rejected a
+    /// hot loop (e.g. top-level `{main}` loops containing method calls, `new`,
+    /// or closures). Always compiles with `allow_inline_return = false` so
+    /// `Return` exits cleanly back to the interpreter.
+    #[inline]
+    pub(crate) fn try_method_jit_osr(
+        &self,
+        vm: &mut Vm<'_>,
+        fi: usize,
+        oa_ref: &crate::opcode::OpArrayRef,
+        start_ip: usize,
+        timeout_countdown: &mut u32,
+    ) -> Option<MethodRunOutcome> {
+        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH {
+            return None;
+        }
+        // Only engage after `loop_jit` has explicitly marked this loop header Unsupported,
+        // so pure numeric loops always get unboxed register-promoted `loop_jit` first.
+        let loop_unsupported =
+            self.loops.borrow().iter().any(|s| {
+                s.header_ip as usize == start_ip && matches!(s.state, LoopState::Unsupported)
+            });
+        if !loop_unsupported {
+            return None;
+        }
+        let oa: &OpArray = oa_ref;
+        if !self.check_or_bind_scope(vm.frames[fi].scope.as_ref().map(|s| s.id)) {
+            return None;
+        }
+        let mut need_recompile = false;
+        let entry = {
+            let state = self.method_state.borrow();
+            match &*state {
+                MethodState::Compiled(m) => {
+                    if m.can_inline_return {
+                        return None;
+                    }
+                    if m.has_cold_sites && self.method_recompiles.get() < 2 {
+                        let hits = self.method_hits.get().saturating_add(1);
+                        self.method_hits.set(hits);
+                        if hits >= 36 {
+                            need_recompile = true;
+                            None
+                        } else {
+                            Some(m.entry)
+                        }
+                    } else {
+                        Some(m.entry)
+                    }
+                }
+                MethodState::Unsupported => return None,
+                MethodState::Cold => None,
+            }
+        };
+        let entry = match entry {
+            Some(e) => e,
+            None => {
+                self.dirty.set(true);
+                if need_recompile {
+                    self.method_recompiles.set(self.method_recompiles.get() + 1);
+                    self.method_hits.set(0);
+                } else {
+                    let hits = self.method_hits.get().saturating_add(1);
+                    self.method_hits.set(hits);
+                    if hits < METHOD_HOT_THRESHOLD {
+                        return None;
+                    }
+                    self.method_hits.set(0);
+                }
+                let frame = &vm.frames[fi];
+                let compiled = method_jit::compile_method(
+                    vm,
+                    &frame.func,
+                    oa,
+                    frame.scope.as_ref().map(|s| s.id),
+                    frame.this.as_ref(),
+                    false,
+                );
+                match compiled {
+                    Some(m) => {
+                        let e = m.entry;
+                        let old = std::mem::replace(
+                            &mut *self.method_state.borrow_mut(),
+                            MethodState::Compiled(m),
+                        );
+                        if let MethodState::Compiled(prev) = old {
+                            self.retired_methods.borrow_mut().push(prev);
+                        }
+                        e
+                    }
+                    None => {
+                        if !need_recompile {
+                            *self.method_state.borrow_mut() = MethodState::Unsupported;
+                        }
+                        return None;
+                    }
+                }
+            }
+        };
+        let slots_ptr = vm.frames[fi].slots.as_mut_ptr();
+        let this_ptr = vm.frames[fi]
+            .this
+            .as_ref()
+            .map_or(std::ptr::null(), ZObj::as_ptr);
+        let fi_and_start_ip = (fi & 0xFFFF_FFFF) | (start_ip << 32);
+        let mut out_ret = Zval::Undef;
+        let budget = if vm.timer.armed() {
+            (*timeout_countdown).max(1) as u64
+        } else {
+            UNARMED_JIT_BUDGET
+        };
+        let exit = unsafe {
+            entry(
+                vm as *mut Vm<'_>,
+                fi_and_start_ip,
+                slots_ptr,
+                this_ptr,
+                budget,
+                &mut out_ret as *mut Zval,
+            )
+        };
+        if vm.timer.armed() {
+            *timeout_countdown = exit.timeout_remaining.min(u32::MAX as u64) as u32;
+        }
+        match exit.next_ip_or_status {
+            abi::METHOD_EXIT_RETURN => Some(MethodRunOutcome::Returned(out_ret)),
+            abi::METHOD_EXIT_FRAME_DONE => Some(MethodRunOutcome::FrameDone),
+            next_ip => Some(MethodRunOutcome::ResumeAt(next_ip)),
+        }
+    }
+
+    /// Execute a hot user function/method/closure directly on `VmStack` from
+    /// owned positional arguments (e.g. `Vm::invoke_call_fixed` in `array_filter`,
+    /// `array_map`, `array_reduce`) with ZERO `Frame` struct allocation!
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_call_frameless_args<const N: usize>(
+        &self,
+        vm: &mut Vm<'_>,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+        this_obj: Option<&ZObj>,
+        closure_ptr: usize,
+        args: [Zval; N],
+    ) -> FramelessCallOutcome<[Zval; N]> {
+        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH
+            || vm.timer.armed()
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            || vm.exception.is_some()
+            || vm.exiting
+            || vm.bailout
+            || vm.abandoning
+            || vm.delayed_oom.is_some()
+            || vm.safepoint.get() != 0
+        {
+            return FramelessCallOutcome::Skipped(args);
+        }
+        let Some((entry, num_slots, num_params)) =
+            self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj)
+        else {
+            return FramelessCallOutcome::Skipped(args);
+        };
+        let params = num_params as usize;
+        let extra = N > params;
+        if N.min(params) > num_slots as usize
+            || (extra && !crate::vm::Call::extra_scalar(&args, params))
+        {
+            return FramelessCallOutcome::Skipped(args);
+        }
+        // Keep the extra key passed by array_filter outside the compiled
+        // locals. A side exit transfers this tail slot to the regular frame.
+        let count = num_slots as usize + usize::from(extra);
+        let Some(nn_slots) = crate::kernel::stack::alloc_frame_slots(count) else {
+            return FramelessCallOutcome::Skipped(args);
+        };
+        let slots_ptr = nn_slots.as_ptr();
+        let this_ptr = this_obj.map_or(std::ptr::null(), ZObj::as_ptr);
+        {
+            let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
+            for (i, value) in args.into_iter().enumerate() {
+                let slot = if i == params { num_slots as usize } else { i };
+                dst[slot] = value.unref();
+            }
+        }
+        // SAFETY: all slots are initialized and the tail matches the extra flag.
+        unsafe {
+            Self::enter_frameless(
+                vm,
+                entry,
+                nn_slots,
+                num_slots as usize,
+                extra,
+                this_ptr,
+                closure_ptr,
+                0,
+                N,
+            )
+        }
+    }
+
+    /// Run the entry compiled for `num_slots` locals and release its allocation.
+    /// The caller owns an initialized stack frame with one additional scalar
+    /// slot iff `extra` is set. Receiver and closure owners outlive the call.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn enter_frameless<T>(
+        vm: &mut Vm<'_>,
+        entry: method_jit::FramelessEntryFn,
+        nn_slots: std::ptr::NonNull<Zval>,
+        num_slots: usize,
+        extra: bool,
+        this_ptr: *const crate::object::ZObject,
+        closure_ptr: usize,
+        caller_resume_ip: usize,
+        nargs: usize,
+    ) -> FramelessCallOutcome<T> {
+        let count = num_slots + usize::from(extra);
+        let slots_ptr = nn_slots.as_ptr();
+        let prev_closure = std::mem::replace(&mut vm.active_closure_obj, closure_ptr);
+        crate::kernel::stack::set_active_closure(closure_ptr);
+        let mut out_ret = Zval::Undef;
+        let exit = unsafe {
+            entry(
+                vm as *mut Vm<'_>,
+                slots_ptr,
+                this_ptr,
+                UNARMED_JIT_BUDGET,
+                abi::pack_frameless_call(caller_resume_ip, nargs)
+                    | if extra { abi::EXTRA_SCALAR_SLOT } else { 0 },
+                &mut out_ret as *mut Zval,
+            )
+        };
+        vm.active_closure_obj = prev_closure;
+        crate::kernel::stack::set_active_closure(prev_closure);
+        #[cfg(test)]
+        if extra {
+            TEST_SCALAR_CALLBACKS.set(TEST_SCALAR_CALLBACKS.get() + 1);
+        }
+        // Generated cleanup covers only the declared frame. The tail is
+        // scalar on direct return and already empty after materialization.
+        if extra {
+            unsafe { *slots_ptr.add(num_slots) = Zval::Undef };
+        }
+        unsafe { crate::kernel::stack::free_frame_slots(nn_slots, count) };
+        if exit.next_ip_or_status == abi::METHOD_EXIT_RETURN {
+            FramelessCallOutcome::Returned(out_ret)
+        } else {
+            FramelessCallOutcome::Unwound
         }
     }
 
@@ -466,7 +1337,7 @@ impl OpArrayJit {
                 match func_jit::compile_func(func, oa, this_obj) {
                     Some(c) => {
                         #[cfg(test)]
-                        TEST_COMPILED_FUNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        TEST_COMPILED_FUNCS.set(TEST_COMPILED_FUNCS.get() + 1);
                         self.func_state.set(FuncState::Compiled(c));
                         Some(c)
                     }
@@ -671,7 +1542,7 @@ impl OpArrayJit {
                 match loop_jit::compile_loop(vm, fi, oa, ip, backedge_ip) {
                     Some(f) => {
                         #[cfg(test)]
-                        TEST_COMPILED_LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        TEST_COMPILED_LOOPS.set(TEST_COMPILED_LOOPS.get() + 1);
                         self.dirty.set(true);
                         let mut loops = self.loops.borrow_mut();
                         loops[slot_idx].fails = 0;
@@ -869,9 +1740,9 @@ mod tests {
     }
 
     fn eval_php_assert_jit(src: &str, name: &str) -> String {
-        let before = super::TEST_COMPILED_LOOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = super::TEST_COMPILED_LOOPS.get();
         let out = eval_php(src);
-        let after = super::TEST_COMPILED_LOOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let after = super::TEST_COMPILED_LOOPS.get();
         assert!(
             after > before,
             "JIT did NOT compile loop for case `{name}` (before={before}, after={after})"
@@ -1069,9 +1940,9 @@ mod tests {
     }
 
     fn eval_php_assert_func_jit(src: &str, name: &str) -> String {
-        let before = super::TEST_COMPILED_FUNCS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = super::TEST_COMPILED_FUNCS.get();
         let out = eval_php(src);
-        let after = super::TEST_COMPILED_FUNCS.load(std::sync::atomic::Ordering::Relaxed);
+        let after = super::TEST_COMPILED_FUNCS.get();
         assert!(
             after > before,
             "Func JIT did NOT compile for case `{name}` (before={before}, after={after})"
@@ -1144,7 +2015,7 @@ mod tests {
             "2560"
         );
         // 4. Recursive OOP binarytrees (`make()` factory + `Node::check()`)
-        let before_bt = super::TEST_COMPILED_FUNCS.load(std::sync::atomic::Ordering::Relaxed);
+        let before_bt = super::TEST_COMPILED_FUNCS.get();
         assert_eq!(
             eval_php(
                 "<?php
@@ -1163,7 +2034,7 @@ mod tests {
             ),
             "511"
         );
-        let after_bt = super::TEST_COMPILED_FUNCS.load(std::sync::atomic::Ordering::Relaxed);
+        let after_bt = super::TEST_COMPILED_FUNCS.get();
         assert!(
             after_bt - before_bt >= 2,
             "Expected BOTH make() and Node::check() to compile (compiled {})",
@@ -1264,7 +2135,7 @@ mod tests {
             "14009"
         );
         // Assert `Runner::run` only compiled ONCE across 40 calls (no spurious recompiles!).
-        let before_fe = super::TEST_COMPILED_LOOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let before_fe = super::TEST_COMPILED_LOOPS.get();
         assert_eq!(
             eval_php(
                 "<?php
@@ -1289,7 +2160,7 @@ mod tests {
             ),
             "5600"
         );
-        let after_fe = super::TEST_COMPILED_LOOPS.load(std::sync::atomic::Ordering::Relaxed);
+        let after_fe = super::TEST_COMPILED_LOOPS.get();
         assert!(
             after_fe - before_fe <= 3,
             "Runner2::run spuriously recompiled! compiled={} loops",
@@ -1369,6 +2240,152 @@ mod tests {
                 "obj_method_array_int"
             ),
             "8400"
+        );
+    }
+
+    #[test]
+    fn method_jit_mixed_zval_oop_string_correctness() {
+        let before = super::TEST_COMPILED_METHODS.get();
+        let out = eval_php(
+            "<?php
+            class Scanner {
+                public const STATE_READY = 'READY';
+                public const STATE_DONE = 'DONE';
+                public string $state = self::STATE_READY;
+                public int $pos = 0;
+                public int $hits = 0;
+                public function __construct(public string $input) {}
+                public function step(string $needle): bool {
+                    if ($this->state === self::STATE_DONE) {
+                        return false;
+                    }
+                    $len = strlen($this->input);
+                    if ($this->pos >= $len) {
+                        $this->state = self::STATE_DONE;
+                        return false;
+                    }
+                    $tag = match ($needle) {
+                        'alpha' => 'A',
+                        'beta' => 'B',
+                        'gamma' => 'C',
+                        'delta' => 'D',
+                        default => 'X',
+                    };
+                    if (is_string($tag) && $tag !== 'Z') {
+                        $this->hits++;
+                    }
+                    $this->pos += 1;
+                    return $this instanceof Scanner;
+                }
+            }
+            $s = new Scanner('abcdefghij');
+            $n = 0;
+            for ($i = 0; $i < 20; $i++) {
+                if ($s->step($i % 2 === 0 ? 'alpha' : 'other')) {
+                    $n++;
+                }
+            }
+            echo $n, ':', $s->hits, ':', $s->state;",
+        );
+        assert_eq!(out, "10:10:DONE");
+        let after = super::TEST_COMPILED_METHODS.get();
+        assert!(
+            after > before,
+            "Method JIT did NOT compile Scanner::step (before={before}, after={after})"
+        );
+    }
+
+    #[test]
+    fn frameless_scalar_callback_preserves_extra_key() {
+        let before = super::TEST_SCALAR_CALLBACKS.get();
+        let out = eval_php(
+            r#"<?php
+            function observe_filter() { return debug_backtrace(0, 2)[1]['args']; }
+            $filtered = array_filter(range(1000, 1199), static function ($price) {
+                if ($price === 1197) echo json_encode(observe_filter());
+                return $price > 1100;
+            }, ARRAY_FILTER_USE_BOTH);
+            echo ':', count($filtered);
+            "#,
+        );
+        assert_eq!(out, "[1197,197]:99");
+        assert!(super::TEST_SCALAR_CALLBACKS.get() > before);
+    }
+
+    #[test]
+    fn frameless_metadata_released_after_request() {
+        let request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function hot_string($s) { return strlen($s) . ':' . $s; }
+            for ($i = 0; $i < 64; ++$i) { hot_string('value'); }
+        "#
+            ),
+            0
+        );
+        let func = &vm.functions[b"hot_string".as_slice()];
+        let jit = func.op_array().unwrap().jit();
+        assert_ne!(jit.frameless_entry.get(), 0);
+        let weak = func.downgrade();
+        drop(vm);
+        drop(request);
+        assert!(
+            weak.upgrade().is_none(),
+            "JIT retained the request function"
+        );
+    }
+
+    #[test]
+    fn frameless_jit_direct_calls_and_materialize_correctness() {
+        let before = super::TEST_COMPILED_METHODS.get();
+        let out = eval_php(
+            "<?php
+            class Parser {
+                public int $pos = 0;
+                public function __construct(public string $html) {}
+                public function skipWs(): int {
+                    $n = strspn($this->html, \" \\t\\n\", $this->pos);
+                    $this->pos += $n;
+                    return $n;
+                }
+                public function nextWord(bool $fail = false): string {
+                    $this->skipWs();
+                    if ($fail) {
+                        throw new RuntimeException('boom:' . $this->pos);
+                    }
+                    $len = strcspn($this->html, \" \\t\\n\", $this->pos);
+                    $w = substr($this->html, $this->pos, $len);
+                    $this->pos += $len;
+                    return $w;
+                }
+                public function readPair(): string {
+                    $a = $this->nextWord();
+                    $b = $this->nextWord();
+                    return $a . '+' . $b;
+                }
+            }
+            $p = new Parser(str_repeat('  foo bar baz qux ', 10));
+            $pairs = [];
+            for ($i = 0; $i < 12; $i++) {
+                $pairs[] = $p->readPair();
+            }
+            $caught = '';
+            try {
+                $p->nextWord(true);
+            } catch (RuntimeException $e) {
+                $caught = $e->getMessage();
+            }
+            $mapped = array_map(fn($x) => strlen($x) . ':' . $x, $pairs);
+            echo count($mapped), '|', $mapped[0], '|', $mapped[11], '|', $caught;",
+        );
+        assert_eq!(out, "12|7:foo+bar|7:baz+qux|boom:110");
+        let after = super::TEST_COMPILED_METHODS.get();
+        assert!(
+            after - before >= 3,
+            "Expected Parser methods & closure to compile frameless (compiled {})",
+            after - before
         );
     }
 }

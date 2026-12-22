@@ -189,6 +189,15 @@ macro_rules! fast_builtins {
                     _ => None,
                 }
             }
+
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            pub(crate) fn from_u8(v: u8) -> Option<Self> {
+                const ALL: &[FastBuiltin] = &[$(FastBuiltin::$variant),+];
+                ALL.get(v as usize).copied()
+            }
         }
     };
 }
@@ -230,6 +239,7 @@ fast_builtins! {
     IsCallable => b"is_callable",
     GetClass => b"get_class",
     ClassExists => b"class_exists",
+    Microtime => b"microtime",
     InterfaceExists => b"interface_exists",
     MethodExists => b"method_exists",
     Rawurlencode => b"rawurlencode",
@@ -240,6 +250,7 @@ fast_builtins! {
     IsA => b"is_a",
     IsSubclassOf => b"is_subclass_of",
     Strtr => b"strtr",
+    Intdiv => b"intdiv",
     MbStrlen => b"mb_strlen",
     MbCheckEncoding => b"mb_check_encoding",
     MbStrtolower => b"mb_strtolower",

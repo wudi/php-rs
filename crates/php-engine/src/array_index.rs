@@ -54,6 +54,16 @@ impl HashIndex {
         }
     }
 
+    pub(super) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.as_mut_slice().fill(EMPTY_ENTRY);
+        self.live = 0;
+        self.used = 0;
+    }
+
     #[inline]
     pub(super) fn find(&self, hash: u64, mut eq: impl FnMut(&u32) -> bool) -> Option<u32> {
         let slice = self.slots.as_slice();

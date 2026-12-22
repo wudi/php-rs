@@ -250,8 +250,8 @@ impl BucketToken {
 }
 
 pub struct Bucket {
-    key: ArraySlot<Key>,
-    val: ArraySlot<Zval>,
+    pub(crate) key: ArraySlot<Key>,
+    pub(crate) val: ArraySlot<Zval>,
 }
 
 enum ArrayData {
@@ -412,17 +412,26 @@ impl ArrayBody {
                         }
                     }),
                 )),
-                ArrayData::Hash(buckets, ix) => ArrayData::Hash(
-                    OwnedVec::from_exact_iter(buckets.iter().map(|b| Bucket {
-                        key: ArraySlot::new(b.key.clone()),
-                        val: if b.val.is_hole() {
+                ArrayData::Hash(buckets, ix) => {
+                    // Deleting a non-tail key leaves a hole. Reserve room for
+                    // reinsertion without growing the copy on its first push.
+                    let used = buckets.len();
+                    let spare =
+                        usize::from(used > self.n_live as usize && used < self.bucket_capacity());
+                    let mut copy = OwnedVec::with_capacity(used + spare);
+                    for bucket in buckets.iter() {
+                        let val = if bucket.val.is_hole() {
                             ArraySlot::hole()
                         } else {
-                            ArraySlot::new(dup_bucket_val(source, &b.val))
-                        },
-                    })),
-                    ix.clone(),
-                ),
+                            ArraySlot::new(dup_bucket_val(source, &bucket.val))
+                        };
+                        copy.push(Bucket {
+                            key: ArraySlot::new(bucket.key.clone()),
+                            val,
+                        });
+                    }
+                    ArrayData::Hash(copy, ix.clone())
+                }
             }
         };
         self.copy_with_data(source, data)
@@ -463,6 +472,7 @@ fn unshare_ref(v: &Zval) -> Zval {
 
 /// `array_dup_value`: unwrap a reference only this table holds, but keep
 /// one whose value is the table being copied.
+#[inline]
 fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
     if let Zval::Ref(r) = v
         && r.refcount() == 1
@@ -1256,23 +1266,20 @@ impl ArrayBody {
                 self.generation = self.generation.wrapping_add(1);
             }
             ArrayData::Hash(buckets, ix) => {
-                let mut new_ip = None;
-                let mut out = OwnedVec::with_capacity(self.n_live as usize);
-                for (p, b) in std::mem::take(buckets).into_iter().enumerate() {
-                    if p >= ip && new_ip.is_none() && !b.val.is_undef() {
-                        new_ip = Some(out.len());
-                    }
-                    if !b.val.is_undef() {
-                        out.push(b);
-                    }
+                self.ip = buckets[..ip.min(buckets.len())]
+                    .iter()
+                    .filter(|b| !b.val.is_undef())
+                    .count() as u32;
+                buckets.retain(|b| !b.val.is_undef());
+                let target = buckets.len().max(8);
+                if ix.slot_count() > target.saturating_mul(8) {
+                    *ix = HashIndex::with_capacity(target);
+                } else {
+                    ix.clear();
                 }
-                self.ip = new_ip.unwrap_or(out.len()) as u32;
-                let mut new_ix = HashIndex::with_capacity(out.len().max(8));
-                for (p, b) in out.iter().enumerate() {
-                    new_ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
+                for (p, b) in buckets.iter().enumerate() {
+                    ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
                 }
-                *buckets = out;
-                *ix = new_ix;
                 self.generation = self.generation.wrapping_add(1);
             }
         }

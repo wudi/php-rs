@@ -98,6 +98,23 @@ mod target {
     pub(crate) const FACTORY_D: Reg = Reg::X21;
     pub(crate) const FACTORY_LEFT: Reg = Reg::X22;
 
+    // General Method JIT callee-saved register allocation (reuses `emit_func_prologue`).
+    pub(crate) const MJ_VM: Reg = Reg::X19;
+    pub(crate) const MJ_SLOTS: Reg = Reg::X20;
+    pub(crate) const MJ_THIS: Reg = Reg::X21;
+    pub(crate) const MJ_TIMEOUT: Reg = Reg::X22;
+    pub(crate) const MJ_THIS_PROPS: Reg = Reg::X23;
+    pub(crate) const MJ_FI: Option<Reg> = Some(Reg::X24);
+    pub(crate) const MJ_OUT_RET: Option<Reg> = Some(Reg::X25);
+    pub(crate) const MJ_LITS: Option<Reg> = Some(Reg::X26);
+    pub(crate) const MJ_SCR0: Reg = Reg::X9;
+    pub(crate) const MJ_SCR1: Reg = Reg::X10;
+    pub(crate) const MJ_SCR2: Reg = Reg::X11;
+    pub(crate) const MJ_SCR3: Reg = Reg::X12;
+    pub(crate) const MJ_SCR4: Reg = Reg::X13;
+    pub(crate) const MJ_SCR5: Reg = Reg::X14;
+    pub(crate) const MJ_SAVE_BYTES: u32 = FUNC_SAVE_BYTES;
+
     #[inline]
     pub(crate) const fn align_frame_size(raw_end: u32) -> u32 {
         raw_end.next_multiple_of(16)
@@ -167,6 +184,23 @@ mod target {
 
     pub(crate) const FACTORY_D: Reg = Reg::R13;
     pub(crate) const FACTORY_LEFT: Reg = Reg::R14;
+
+    // General Method JIT callee-saved register allocation (reuses `emit_func_prologue`).
+    pub(crate) const MJ_VM: Reg = Reg::Rbx;
+    pub(crate) const MJ_SLOTS: Reg = Reg::R12;
+    pub(crate) const MJ_THIS: Reg = Reg::R13;
+    pub(crate) const MJ_TIMEOUT: Reg = Reg::R14;
+    pub(crate) const MJ_THIS_PROPS: Reg = Reg::R15;
+    pub(crate) const MJ_FI: Option<Reg> = None;
+    pub(crate) const MJ_OUT_RET: Option<Reg> = None;
+    pub(crate) const MJ_LITS: Option<Reg> = None;
+    pub(crate) const MJ_SCR0: Reg = Reg::Rax;
+    pub(crate) const MJ_SCR1: Reg = Reg::Rcx;
+    pub(crate) const MJ_SCR2: Reg = Reg::Rdx;
+    pub(crate) const MJ_SCR3: Reg = Reg::R10;
+    pub(crate) const MJ_SCR4: Reg = Reg::R11;
+    pub(crate) const MJ_SCR5: Reg = Reg::R8;
+    pub(crate) const MJ_SAVE_BYTES: u32 = FUNC_SAVE_BYTES;
 
     /// After `call` (-8) + 6 pushes (`rbp, rbx, r12..r15` = -48), `rsp % 16 == 8`.
     /// Subtracting `frame_size` with `frame_size % 16 == 8` guarantees 16-byte

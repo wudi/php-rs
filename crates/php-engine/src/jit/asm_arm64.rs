@@ -187,9 +187,19 @@ impl Assembler {
     }
 
     /// Resolve all branch fixups and return the final little-endian machine code bytes.
-    pub(crate) fn finish(mut self) -> Option<Vec<u8>> {
+    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+        self.finish_with_labels(&[]).map(|(code, _)| code)
+    }
+
+    /// Resolve all branch fixups and also return the byte offset of each requested `Label`.
+    pub(crate) fn finish_with_labels(mut self, labels: &[Label]) -> Option<(Vec<u8>, Vec<u32>)> {
         if self.failed {
             return None;
+        }
+        let mut offsets = Vec::with_capacity(labels.len());
+        for l in labels {
+            let pos = self.labels[l.0]?;
+            offsets.push((pos * 4) as u32);
         }
         for fix in &self.fixups {
             let target = self.labels[fix.label]?;
@@ -242,7 +252,7 @@ impl Assembler {
         for w in self.code {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
-        Some(bytes)
+        Some((bytes, offsets))
     }
 
     // ---- Branches & Calls --------------------------------------------------
@@ -763,10 +773,24 @@ impl Assembler {
     }
 
     /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 0.
-    /// May clobber `mask_reg`.
+    /// Uses `ANDS WZR, mask_reg, #1` + `b_cond` (+/- 1 MiB range); may clobber `mask_reg`.
     pub(crate) fn test_bit_zero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
         self.lsrv_w(mask_reg, mask_reg, bit_reg);
-        self.tbz(mask_reg, 0, target);
+        self.emit(0x7200_001F | (mask_reg.code() << 5));
+        self.b_cond(Cond::Eq, target);
+    }
+
+    /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 1.
+    /// May clobber `mask_reg`.
+    pub(crate) fn test_bit_nonzero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
+        self.lsrv_w(mask_reg, mask_reg, bit_reg);
+        self.emit(0x7200_001F | (mask_reg.code() << 5));
+        self.b_cond(Cond::Ne, target);
+    }
+
+    /// `LDR Wrt, [base, idx, LSL #2]` (zero-extending 32-bit indexed load).
+    pub(crate) fn ldr_w_indexed(&mut self, rt: Reg, base: Reg, idx: Reg) {
+        self.emit(0xB860_7800 | (idx.code() << 16) | (base.code() << 5) | rt.code());
     }
 
     // ---- Compound Helpers for Large Offsets --------------------------------
@@ -812,6 +836,17 @@ impl Assembler {
         } else {
             self.slot_addr(tmp, base, slot_idx);
             self.ldr_d(dt, tmp, 8);
+        }
+    }
+
+    /// Load 16-byte pair `(lo, hi)` from `[base, slot_idx * 16]`.
+    pub(crate) fn ldp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, tmp: Reg) {
+        let off = (slot_idx * 16) as i32;
+        if off <= 504 {
+            self.ldp(lo, hi, base, off);
+        } else {
+            self.slot_addr(tmp, base, slot_idx);
+            self.ldp(lo, hi, tmp, 0);
         }
     }
 

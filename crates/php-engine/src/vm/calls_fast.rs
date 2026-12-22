@@ -92,7 +92,7 @@ fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
 
 /// Flat captures and offset pairs can be released without entering PHP.
 /// Stop at the first non-scalar child of a pair, including references.
-fn can_replace_matches(value: &Zval) -> bool {
+pub(crate) fn can_replace_matches(value: &Zval) -> bool {
     use super::execute::{can_release_slot, slot_is_safe_overwrite};
 
     let Zval::Arr(array) = value else {
@@ -141,7 +141,7 @@ pub(super) fn plain_arguments(frame: &Frame, func: &FuncRef, sends: &[Op]) -> bo
 /// Whether the call has one surplus positional scalar that belongs in the
 /// frame tail rather than a CV/local slot.
 #[inline(always)]
-fn has_extra_scalar(frame: &Frame, sends: &[Op]) -> bool {
+pub(crate) fn has_extra_scalar(frame: &Frame, sends: &[Op]) -> bool {
     match sends.last().map(|s| s.op1) {
         Some(Operand::Const(i)) => matches!(
             &frame.oa.as_ref().unwrap().literals[i as usize],
@@ -200,7 +200,7 @@ pub(super) fn positional_slots(
 }
 
 #[inline]
-fn fast_substr_compare(
+pub(crate) fn fast_substr_compare(
     main: &[u8],
     str2: &[u8],
     offset: i64,
@@ -1657,7 +1657,7 @@ impl Vm<'_> {
             return true;
         }
 
-        // Everything validated: execute zero-Call direct user frame push.
+        // Everything validated: try frameless JIT, else execute zero-Call direct user frame push.
         let func = func.clone();
         let callee_oa = callee_oa.clone();
         let ce_rc = ce.clone();
@@ -1673,6 +1673,39 @@ impl Vm<'_> {
         } else {
             recv_ref.clone()
         });
+
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if nonempty_ip == 0 {
+            let this_ref = this.as_ref().unwrap();
+            let this_ptr = this_ref.as_ptr();
+            match callee_oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                ip + site.len(),
+                &func,
+                &callee_oa,
+                scope.clone(),
+                this_ptr,
+                Some(this_ref),
+                0,
+                sends,
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(ret) => {
+                    drop(this);
+                    self.finish_direct_result(fi, end, call, ret);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => {
+                    drop(this);
+                    self.frames[fi].ip = (end + 1) as u32;
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
         self.push_fused_frame::<false>(
             fi,
             ip,
@@ -1785,6 +1818,36 @@ impl Vm<'_> {
         let scope = func
             .scope
             .map(|sid| self.resolve_scope_ce(fi, sid, Some(&ce_rc)));
+
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if func.scope == Some(ce_rc.id) {
+            match callee_oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                ip + site.len(),
+                &func,
+                &callee_oa,
+                scope.clone(),
+                std::ptr::null(),
+                None,
+                0,
+                sends,
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(ret) => {
+                    self.finish_direct_result(fi, ip + site.len() - 1, call, ret);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => {
+                    self.frames[fi].ip = (ip + site.len()) as u32;
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
+
         self.push_fused_frame::<false>(
             fi,
             ip,
@@ -1807,9 +1870,101 @@ impl Vm<'_> {
         fi: usize,
         cursor: &mut super::execute::DispatchCursor<'_>,
     ) -> bool {
+        if cursor.op.jmp == 0 {
+            return cursor.try_adjacent_call(cursor.op.ext, |ip, site| {
+                self.try_closure_with_receiver(fi, ip, site)
+            });
+        }
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| {
             self.try_dynamic_call_at(fi, ip, site)
         })
+    }
+
+    /// The compiler proved each FETCH_THIS is immediately consumed by a
+    /// positional SEND. For a trailing receiver we can copy it directly to
+    /// the callee, keeping owning surplus arguments in normal frame storage.
+    fn try_closure_with_receiver(&mut self, fi: usize, ip: usize, site: &[Op]) -> bool {
+        let [init, prefix @ .., fetch, send, call] = site else {
+            return false;
+        };
+        let (Operand::Cv(index), Opcode::FetchThis, Operand::Tmp(tmp)) =
+            (init.op2, fetch.code, fetch.result)
+        else {
+            return false;
+        };
+        let caller = &self.frames[fi];
+        let (Zval::Obj(obj), Some(receiver)) = (&caller.slots[index as usize], &caller.this) else {
+            return false;
+        };
+        if send.op1 != fetch.result
+            || !caller.slots[tmp as usize].is_undef()
+            || !self.can_enter_direct_call()
+            || !self.can_omit_prefix_frame()
+        {
+            return false;
+        }
+        let data = obj.extra.borrow();
+        let crate::object::Extra::Closure(c) = &*data else {
+            return false;
+        };
+        let func = &c.func;
+        let FuncBody::User(oa) = &func.body else {
+            return false;
+        };
+        let nargs = prefix.len() + 1;
+        let fixed = func.num_params().min(nargs);
+        if c.fake
+            || c.extra_named
+            || c.magic_name.is_some()
+            || !func.is_closure()
+            || func.is_variadic()
+            || oa.is_generator
+            || !oa.auto_globals.is_empty()
+            || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || fixed > oa.num_slots as usize
+            || !func.accepts_positional_values(nargs)
+            || !plain_arguments(caller, func, prefix)
+        {
+            return false;
+        }
+        let mut frame = Frame::with_slots_and_scope(
+            func.clone(),
+            Some(oa.clone()),
+            positional_slots(
+                caller,
+                &prefix[..fixed.min(prefix.len())],
+                oa.num_slots as usize,
+            ),
+            c.scope.clone(),
+        );
+        frame.called_scope = c.called_scope.clone().or_else(|| c.scope.clone());
+        frame.this = c.this.clone();
+        frame.closure = Some(obj.clone());
+        frame.ip = func.positional_entry(nargs as u32);
+        drop(data);
+        if fixed == nargs {
+            frame.slots[fixed - 1] = Zval::Obj(receiver.clone());
+        } else {
+            for arg in &prefix[fixed..] {
+                let value = match arg.op1 {
+                    Operand::Cv(i) => &caller.slots[i as usize],
+                    Operand::Const(i) => &caller.oa.as_ref().unwrap().literals[i as usize],
+                    _ => unreachable!(),
+                };
+                frame.args.push(value.clone());
+            }
+            frame.args.push(Zval::Obj(receiver.clone()));
+        }
+        frame.num_args = nargs as u32;
+        frame.flags |= fflags::DYNAMIC;
+        if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+            frame.flags |= fflags::RESULT_UNUSED;
+        }
+        frame.ret_op = call.result;
+        frame.call_line = call.line;
+        self.frames[fi].ip = (ip + site.len()) as u32;
+        self.frames.push(frame);
+        true
     }
 
     fn try_dynamic_call_at(&mut self, fi: usize, ip: usize, site: &[Op]) -> bool {
@@ -1915,6 +2070,45 @@ impl Vm<'_> {
             }
             _ => unreachable!(),
         };
+
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if this.is_some()
+            || called_scope.is_none()
+            || called_scope.as_ref().map(|c| c.id) == scope.as_ref().map(|s| s.id)
+        {
+            let this_ptr = this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr);
+            let closure_ptr = closure.as_ref().map_or(0, |c| c.as_ptr() as usize);
+            match callee_oa.jit().try_call_frameless_sends(
+                self,
+                fi,
+                ip + site.len(),
+                &func,
+                &callee_oa,
+                scope.clone(),
+                this_ptr,
+                this.as_ref(),
+                closure_ptr,
+                sends,
+            ) {
+                crate::jit::FramelessCallOutcome::Returned(ret) => {
+                    drop(closure);
+                    drop(this);
+                    let end = ip + site.len() - 1;
+                    self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => {
+                    drop(closure);
+                    drop(this);
+                    self.frames[fi].ip = (ip + site.len()) as u32;
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
         let callee = FusedCallee {
             func,
             oa: callee_oa,
@@ -2201,14 +2395,40 @@ impl Vm<'_> {
                     not(target_os = "wasi"),
                     any(target_arch = "aarch64", target_arch = "x86_64")
                 ))]
-                if !extra_scalar
-                    && let Some(ret) = callee_oa
+                if !extra_scalar {
+                    if let Some(ret) = callee_oa
                         .jit()
                         .try_call_sends(self, fi, &func, callee_oa, None, sends)
-                {
-                    let end = ip + site.len() - 1;
-                    self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
-                    return true;
+                    {
+                        let end = ip + site.len() - 1;
+                        self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                        return true;
+                    }
+                    let callee_oa_rc = callee_oa.clone();
+                    let scope = func.scope.map(crate::class::class_by_id);
+                    match callee_oa_rc.jit().try_call_frameless_sends(
+                        self,
+                        fi,
+                        ip + site.len(),
+                        &func,
+                        &callee_oa_rc,
+                        scope,
+                        std::ptr::null(),
+                        None,
+                        0,
+                        sends,
+                    ) {
+                        crate::jit::FramelessCallOutcome::Returned(ret) => {
+                            let end = ip + site.len() - 1;
+                            self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
+                            return true;
+                        }
+                        crate::jit::FramelessCallOutcome::Unwound => {
+                            self.frames[fi].ip = (ip + site.len()) as u32;
+                            return true;
+                        }
+                        crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                    }
                 }
                 let callee_oa = callee_oa.clone();
                 let scope = func.scope.map(crate::class::class_by_id);
@@ -2475,7 +2695,11 @@ impl Vm<'_> {
     /// and undefined arguments. Keep key conversions that can warn on the
     /// ordinary call path.
     #[inline(always)]
-    fn eval_fast_fused_builtin(&self, builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
+    pub(crate) fn eval_fast_fused_builtin(
+        &self,
+        builtin: FastBuiltin,
+        args: &[&Zval],
+    ) -> Option<Zval> {
         pure_query(builtin, args).or_else(|| self.eval_other_builtin(builtin, args))
     }
 
@@ -2484,6 +2708,12 @@ impl Vm<'_> {
         match (builtin, args) {
             (FastBuiltin::PregMatch, [Zval::Str(pat), Zval::Str(subj)]) => {
                 crate::builtins::pcre::fast_preg_match_2(self, pat, subj.as_bytes())
+            }
+            (FastBuiltin::Microtime, [Zval::Bool(true)]) => {
+                let d = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                Some(Zval::Double(d.as_secs_f64()))
             }
             (FastBuiltin::StrContains, [Zval::Str(h), Zval::Str(n)]) => {
                 let nb = n.as_bytes();
@@ -2803,10 +3033,10 @@ impl Vm<'_> {
             (FastBuiltin::FunctionExists, [Zval::Str(s)]) => {
                 let raw = s.as_bytes().strip_prefix(b"\\").unwrap_or(s.as_bytes());
                 let lc = raw.to_ascii_lowercase();
-                Some(Zval::Bool(
-                    self.functions.contains_key(lc.as_slice())
-                        || self.builtin_fns.contains_key(lc.as_slice()),
-                ))
+                // A miss can still resolve a host function or load indexed code.
+                (self.functions.contains_key(lc.as_slice())
+                    || self.builtin_fns.contains_key(lc.as_slice()))
+                .then_some(Zval::Bool(true))
             }
             (FastBuiltin::IsCallable, [Zval::Obj(o)]) if o.ce().magic.invoke.is_some() => {
                 Some(Zval::Bool(true))
@@ -2987,6 +3217,11 @@ impl Vm<'_> {
                 } else {
                     Some(Zval::Str(ZStr::from_slice(&b[..end])))
                 }
+            }
+            (FastBuiltin::Intdiv, [Zval::Long(a), Zval::Long(b)])
+                if *b != 0 && !(*a == i64::MIN && *b == -1) =>
+            {
+                Some(Zval::Long(a / b))
             }
             (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
                 let fb = from.as_bytes();

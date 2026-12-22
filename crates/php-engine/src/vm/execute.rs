@@ -624,6 +624,10 @@ pub(crate) fn scalar_case_matches(a: &Zval, b: &Zval, strict: bool) -> Option<bo
 fn borrowed_key_test(slots: &[Zval], literals: &[Zval], op: &Op) -> Option<bool> {
     let read = |operand| match operand {
         Operand::Cv(i) => Some(&slots[i as usize]),
+        Operand::Tmp(i) => {
+            let v = &slots[i as usize];
+            can_release_slot(v).then_some(v)
+        }
         Operand::Const(i) => Some(&literals[i as usize]),
         _ => None,
     };
@@ -1607,7 +1611,7 @@ fn fused_integer_accum_loop(
 }
 
 #[inline(always)]
-pub(super) fn slot_is_safe_overwrite(slot: &Zval) -> bool {
+pub(crate) fn slot_is_safe_overwrite(slot: &Zval) -> bool {
     matches!(
         slot,
         Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
@@ -1617,7 +1621,7 @@ pub(super) fn slot_is_safe_overwrite(slot: &Zval) -> bool {
 /// Shared arrays retain their elements. A shared object already in the GC
 /// buffer cannot enqueue a destructor or trigger a new root collection.
 #[inline(always)]
-pub(super) fn can_release_slot(slot: &Zval) -> bool {
+pub(crate) fn can_release_slot(slot: &Zval) -> bool {
     match slot {
         Zval::Arr(a) => ArrayHandle::strong_count(a) > 1,
         Zval::Obj(o) => o.gc_idx.get() != 0 && o.refcount() > 1,
@@ -2209,7 +2213,8 @@ impl Vm<'_> {
             let caller = &mut state.frames[fi - 1];
             // An empty temporary can stay empty if the next instruction
             // consumes this value without callbacks.
-            if let Operand::Tmp(i) = ret
+            if fi > base
+                && let Operand::Tmp(i) = ret
                 && state.safepoint.get() == 0
                 && !matches!(value, Zval::Undef | Zval::Ref(_))
                 && let Some(code) = caller.oa.as_ref()
@@ -2261,7 +2266,8 @@ impl Vm<'_> {
         if self.safepoint.get() & crate::safepoint::DTORS != 0 {
             self.run_dtors_safe();
         }
-        if self.exception.is_none()
+        if fi > base
+            && self.exception.is_none()
             && !self.exiting
             && !self.bailout
             && !self.abandoning
@@ -2287,6 +2293,125 @@ impl Vm<'_> {
             let literals: &[Zval] = &oa.literals;
             let depth = fi + 1;
             let mut ip = self.frames[fi].ip as usize;
+
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            if !PARKED
+                && !oa.is_generator
+                && self.exception.is_none()
+                && !self.exiting
+                && !self.bailout
+                && !self.abandoning
+                && self.delayed_oom.is_none()
+                && self.safepoint.get() == 0
+                && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+                && self.frames[fi].flags
+                    & (fflags::SHARED_SYMBOLS
+                        | fflags::ATTACHED
+                        | fflags::MAIN
+                        | fflags::EVAL
+                        | fflags::INCLUDE)
+                    == 0
+                && self.frames[fi].calls.is_empty()
+            {
+                let can_inline_ret = (fi > 0 || self.frames[fi].flags & fflags::NESTED != 0)
+                    && !self.frames[fi].func.returns_ref();
+                if let Some(outcome) = oa.jit().try_method_jit(
+                    self,
+                    fi,
+                    &oa,
+                    ip,
+                    can_inline_ret,
+                    &mut timeout_countdown,
+                ) {
+                    match outcome {
+                        crate::jit::MethodRunOutcome::Returned(val) => {
+                            let flags = self.frames[fi].flags;
+                            if flags & fflags::NESTED != 0 {
+                                let result = if flags & fflags::CTOR != 0 {
+                                    drop(val);
+                                    Zval::Null
+                                } else {
+                                    val
+                                };
+                                self.leave_frame(fi, result);
+                                return;
+                            }
+                            if flags & fflags::CTOR != 0 {
+                                let used = oa.num_slots as usize;
+                                drop(val);
+                                self.pop_or_recycle_frame_used(fi, used);
+                                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                                    self.run_dtors_safe();
+                                }
+                                if fi > base
+                                    && self.exception.is_none()
+                                    && !self.exiting
+                                    && !self.bailout
+                                    && !self.abandoning
+                                    && self.frames.len() == fi
+                                    && let Some(next_oa) = self.frames[fi - 1].oa.clone()
+                                {
+                                    fi -= 1;
+                                    oa = next_oa;
+                                    continue 'frame;
+                                }
+                                return;
+                            }
+                            if let Some((next_fi, next_oa)) = self.deliver_return(base, fi, oa, val)
+                            {
+                                fi = next_fi;
+                                oa = next_oa;
+                                continue 'frame;
+                            }
+                            return;
+                        }
+                        crate::jit::MethodRunOutcome::FrameDone => {
+                            if self.frames.len() > base
+                                && self.exception.is_none()
+                                && !self.exiting
+                                && !self.bailout
+                                && !self.abandoning
+                            {
+                                let top = self.frames.len() - 1;
+                                if let Some(next_oa) = self.frames[top].oa.clone() {
+                                    fi = top;
+                                    oa = next_oa;
+                                    continue 'frame;
+                                }
+                            }
+                            return;
+                        }
+                        crate::jit::MethodRunOutcome::ResumeAt(next_ip) => {
+                            ip = next_ip;
+                            if timeout_countdown == 0 {
+                                timeout_countdown = crate::timer::POLL_INTERVAL;
+                                self.frames[fi].ip = ip as u32;
+                                if !self.timer_tick_at(true) {
+                                    return;
+                                }
+                            }
+                            if self.exception.is_some()
+                                || self.exiting
+                                || self.bailout
+                                || self.abandoning
+                                || self.delayed_oom.is_some()
+                                || self.safepoint.get() != 0
+                            {
+                                self.frames[fi].ip = ip as u32;
+                                return;
+                            }
+                            if ip >= ops.len() {
+                                self.frames[fi].ip = ip as u32;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
             loop {
                 #[cfg(all(
                     not(target_os = "wasi"),
@@ -2302,18 +2427,65 @@ impl Vm<'_> {
                     && self.safepoint.get() == 0
                     && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
                     && self.frames[fi].flags & (fflags::SHARED_SYMBOLS | fflags::ATTACHED) == 0
-                    && let Some(next_ip) =
-                        oa.jit().try_osr(self, fi, &oa, ip, &mut timeout_countdown)
                 {
-                    ip = next_ip;
-                    if timeout_countdown == 0 {
-                        timeout_countdown = crate::timer::POLL_INTERVAL;
-                        self.frames[fi].ip = ip as u32;
-                        if !self.timer_tick_at(true) {
-                            return;
+                    if let Some(next_ip) =
+                        oa.jit().try_osr(self, fi, &oa, ip, &mut timeout_countdown)
+                    {
+                        ip = next_ip;
+                        if timeout_countdown == 0 {
+                            timeout_countdown = crate::timer::POLL_INTERVAL;
+                            self.frames[fi].ip = ip as u32;
+                            if !self.timer_tick_at(true) {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    if !oa.is_generator
+                        && !self.main_finished
+                        && self.frames[fi].calls.is_empty()
+                        && self.frames[fi].flags
+                            & (fflags::SHARED_SYMBOLS
+                                | fflags::ATTACHED
+                                | fflags::EVAL
+                                | fflags::INCLUDE)
+                            == 0
+                        && let Some(outcome) =
+                            oa.jit()
+                                .try_method_jit_osr(self, fi, &oa, ip, &mut timeout_countdown)
+                    {
+                        match outcome {
+                            crate::jit::MethodRunOutcome::Returned(_)
+                            | crate::jit::MethodRunOutcome::FrameDone => {
+                                return;
+                            }
+                            crate::jit::MethodRunOutcome::ResumeAt(next_ip) => {
+                                ip = next_ip;
+                                if timeout_countdown == 0 {
+                                    timeout_countdown = crate::timer::POLL_INTERVAL;
+                                    self.frames[fi].ip = ip as u32;
+                                    if !self.timer_tick_at(true) {
+                                        return;
+                                    }
+                                }
+                                if self.main_finished
+                                    || self.frames.len() != depth
+                                    || self.exception.is_some()
+                                    || self.exiting
+                                    || self.bailout
+                                    || self.abandoning
+                                    || self.delayed_oom.is_some()
+                                    || self.safepoint.get() != 0
+                                    || crate::builtins::pcntl::interrupt_requested()
+                                    || ip >= ops.len()
+                                {
+                                    self.frames[fi].ip = ip as u32;
+                                    return;
+                                }
+                                continue;
+                            }
                         }
                     }
-                    continue;
                 }
                 let mut verified_source = None;
                 #[cfg(all(
@@ -3835,9 +4007,36 @@ impl Vm<'_> {
                                     }
                                 }
                             }
+                            Opcode::BindStatic
+                                if op.ext
+                                    & (crate::compile::stmt::STATIC_INIT_OR_JMP
+                                        | crate::compile::stmt::STATIC_ASSIGN_INIT
+                                        | crate::compile::stmt::STATIC_BIND_REF)
+                                    == 0
+                                    && let Operand::Cv(cv) = op.op1
+                                    && slot_is_safe_overwrite(&slots[cv as usize])
+                                    && let Some(c) = frame.closure.as_ref()
+                                    && let crate::object::Extra::Closure(d) =
+                                        &*c.extra.borrow()
+                                    && let Some(v) = d
+                                        .statics
+                                        .borrow()
+                                        .get(
+                                            (op.ext & crate::compile::stmt::STATIC_IDX_MASK)
+                                                as usize,
+                                        )
+                                        .filter(|v| !v.is_undef())
+                                        .cloned() =>
+                            {
+                                write_slot_fast(&mut slots[cv as usize], v);
+                                ip += 1;
+                                continue;
+                            }
                             Opcode::ArrayKeyExists
                                 if let Operand::Tmp(dst) = op.result
-                                    && slot_is_safe_overwrite(&slots[dst as usize])
+                                    && (slot_is_safe_overwrite(&slots[dst as usize])
+                                        || op.op1 == op.result
+                                        || op.op2 == op.result)
                                     && can_batch_event_check!()
                                     && !crate::builtins::pcntl::interrupt_requested()
                                     && let Some(found) = borrowed_key_test(slots, literals, op) =>
@@ -3845,6 +4044,17 @@ impl Vm<'_> {
                                 #[cfg(feature = "vm-profile")]
                                 crate::vm_profile::count(|c| &c.borrowed_key_tests);
                                 timeout_countdown -= 1;
+                                // Free temporary operands in PHP order (op2 before op1).
+                                if let Operand::Tmp(i) = op.op2
+                                    && i != dst
+                                {
+                                    write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                }
+                                if let Operand::Tmp(i) = op.op1
+                                    && i != dst
+                                {
+                                    write_slot_fast(&mut slots[i as usize], Zval::Undef);
+                                }
                                 write_slot_fast(&mut slots[dst as usize], Zval::Bool(found));
                                 ip += 1;
                                 continue;
@@ -3977,6 +4187,7 @@ impl Vm<'_> {
                                         Operand::Tmp(t0),
                                     ) = (op.op1, op.op2, op.result)
                                     && arr_cv != key_cv
+                                    && timeout_countdown > 5
                                     && ip + 5 < ops.len()
                                     && ops[ip + 1].code == Opcode::Coalesce
                                     && ops[ip + 1].op1 == Operand::Tmp(t0)
@@ -4036,7 +4247,7 @@ impl Vm<'_> {
                                     arr.update_or_insert_str_int(key_str, default_val, delta_val)
                                 });
                                 if updated {
-                                    timeout_countdown = timeout_countdown.saturating_sub(5);
+                                    timeout_countdown -= 5;
                                     if state.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
                                         frame.ip = (ip + 6) as u32;
                                         self.service_opcode_events(depth, &oa, ip + 4, &mut None);
@@ -4637,7 +4848,7 @@ impl Vm<'_> {
                             }
                         }
                     }
-                    Opcode::InitDynamicCall if op.jmp != 0 => {
+                    Opcode::InitDynamicCall if op.jmp != 0 || op.ext != 0 => {
                         self.frames[fi].ip = ip as u32 + 1;
                         direct_call = self.try_direct_fused_dynamic_call(fi, &mut cursor);
                     }
@@ -4749,7 +4960,15 @@ impl Vm<'_> {
                         }
                         return;
                     }
-                    if self.safepoint.get() == 0 {
+                    // A materialized callee can unwind without setting a safepoint.
+                    // Preserve the DO_FCALL location for the caller's catch block.
+                    if self.safepoint.get() == 0
+                        && self.exception.is_none()
+                        && !self.exiting
+                        && !self.bailout
+                        && !self.abandoning
+                        && self.delayed_oom.is_none()
+                    {
                         ip = self.frames[fi].ip as usize;
                         continue;
                     }
@@ -4800,6 +5019,131 @@ impl Vm<'_> {
                 ip = next;
             }
         }
+    }
+
+    /// Execute a single opcode (or fused call sequence) on behalf of the General
+    /// Method JIT, running any pushed child PHP frame immediately when C-stack
+    /// depth permits. Returns `(next_ip, status)` where `status` is:
+    /// `0` = continue JIT at `next_ip`, `1` = exit JIT to interpreter at `next_ip`,
+    /// `2` = frame returned/unwound or child left on stack for outer `execute()`.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn exec_single_op_for_jit(&mut self, fi: usize, ip: usize) -> (usize, usize) {
+        let Some(oa) = self.frames[fi].oa.clone() else {
+            return (0, 2);
+        };
+        let ops = &oa.ops;
+        let depth = fi + 1;
+        let op = &ops[ip];
+        self.frames[fi].ip = ip as u32 + 1;
+        let mut cursor = DispatchCursor {
+            ops,
+            op,
+            ip,
+            timeout_countdown: crate::timer::POLL_INTERVAL,
+            can_fuse: true,
+            fast_pure: false,
+            direct_fuse_tried: false,
+        };
+        // The native single-op bridge bypasses the outer interpreter match.
+        // Reuse the validated call spans here before creating a pending call.
+        let direct = match op.code {
+            Opcode::InitStaticMethodCall
+                if op.jmp != 0
+                    && op.class_call_span() != 0
+                    && op.ext & crate::opcode::PARENT_HOOK == 0 =>
+            {
+                oa.static_method_cache
+                    .get_named(op.jmp)
+                    .is_some_and(|(cid, midx)| {
+                        let ce = crate::class::class_by_id(cid);
+                        ce.methods.get_index(midx).is_some_and(|(_, func)| {
+                            func.is_static()
+                                && self.try_direct_fused_static_method_call(
+                                    fi,
+                                    &mut cursor,
+                                    &ce,
+                                    func,
+                                )
+                        })
+                    })
+            }
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                if op.ext != 0 && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
+            {
+                self.try_property_builtin(fi, &mut cursor)
+            }
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
+                if self.try_send_value(fi, op) {
+                    return (ip + 1, 0);
+                }
+                false
+            }
+            Opcode::DoFcall => self.try_fast_do_fcall_user(fi, op),
+            _ => false,
+        };
+        if !direct {
+            self.dispatch(fi, &mut cursor);
+        }
+        if cursor.fast_pure {
+            return (self.frames[fi].ip as usize, 0);
+        }
+        if self.frames.len() > depth {
+            // Avoid deep C-stack recursion through `Vm::execute` (especially in debug builds).
+            if self.depth < 8 {
+                self.execute(depth);
+            } else {
+                return (0, 2);
+            }
+            if self.frames.len() != depth {
+                return (0, 2);
+            }
+            if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                self.run_dtors_safe();
+            }
+            if self.frames.len() != depth {
+                return (0, 2);
+            }
+            let next_ip = self.frames[fi].ip as usize;
+            if self.exception.is_some()
+                || self.exiting
+                || self.bailout
+                || self.abandoning
+                || self.delayed_oom.is_some()
+                || self.safepoint.get() != 0
+                || crate::builtins::pcntl::interrupt_requested()
+            {
+                return (next_ip, 1);
+            }
+            return (next_ip, 0);
+        }
+        if self.frames.len() < depth {
+            return (0, 2);
+        }
+        let mut timeout_countdown = cursor.timeout_countdown;
+        let Some(next_ip) = self.finish_opcode(fi, &oa, &cursor, false, &mut timeout_countdown)
+        else {
+            if self.frames.len() != depth {
+                return (0, 2);
+            }
+            return (self.frames[fi].ip as usize, 1);
+        };
+        if self.frames.len() != depth {
+            return (0, 2);
+        }
+        if self.exception.is_some()
+            || self.exiting
+            || self.bailout
+            || self.abandoning
+            || self.delayed_oom.is_some()
+            || self.safepoint.get() != 0
+            || crate::builtins::pcntl::interrupt_requested()
+        {
+            return (next_ip, 1);
+        }
+        (next_ip, 0)
     }
 
     fn run_observed_ops(&mut self, fi: usize, oa: &OpArrayRef, can_optimize: bool) {
@@ -5350,7 +5694,11 @@ impl Vm<'_> {
 
     #[inline(never)]
     fn fuse_call_tail(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
-        let len = cursor.op.jmp;
+        let len = if cursor.op.code == Opcode::InitDynamicCall && cursor.op.jmp == 0 {
+            cursor.op.ext
+        } else {
+            cursor.op.jmp
+        };
         if cursor.timeout_countdown <= len
             || self.delayed_oom.is_some()
             || !self.can_fuse_next_op(fi, cursor)
@@ -5361,7 +5709,19 @@ impl Vm<'_> {
         for ip in cursor.ip + 1..end {
             let send = &cursor.ops[ip];
             self.frames[fi].ip = ip as u32 + 1;
-            if !self.try_send_value(fi, send) {
+            if send.code == Opcode::FetchThis {
+                // Leave missing receivers and any live temporary to dispatch.
+                let frame = &mut self.frames[fi];
+                if let Operand::Tmp(dst) = send.result
+                    && let Some(this) = &frame.this
+                    && frame.slots[dst as usize].is_undef()
+                {
+                    frame.slots[dst as usize] = Zval::Obj(this.clone());
+                } else {
+                    frame.ip = ip as u32;
+                    return;
+                }
+            } else if !self.try_send_value(fi, send) {
                 // The slow SEND can diagnose, reenter PHP, or create a
                 // reference. Resume at it with the earlier sends committed.
                 self.frames[fi].ip = ip as u32;
@@ -6347,14 +6707,16 @@ impl Vm<'_> {
             }
             InitUserCall => self.op_init_user_call(fi, op),
             InitDynamicCall => {
-                if op.jmp != 0
+                if (op.jmp != 0 || op.ext != 0)
                     && !cursor.direct_fuse_tried
-                    && matches!(op.op2, Operand::Cv(i) if matches!(self.frames[fi].slots[i as usize], Zval::Str(_)))
                     && self.try_direct_fused_dynamic_call(fi, cursor)
                 {
                     return;
                 }
                 self.op_init_dynamic_call(fi, op);
+                if op.jmp != 0 || op.ext != 0 {
+                    self.fuse_call_tail(fi, cursor);
+                }
             }
             InitMethodCall => {
                 if !cursor.direct_fuse_tried
@@ -7246,7 +7608,11 @@ impl Vm<'_> {
         op: &Op,
     ) -> Option<Zval> {
         let cache = &oa.class_constant_cache;
+        let scope_id = scope.map(|s| s.id);
         if !op.op1.is_unused() {
+            if let Some(value) = cache.get_named_const_value(op.jmp, scope_id) {
+                return Some(value);
+            }
             let (id, index) = cache.get_named(op.jmp)?;
             return crate::class::query_class_by_id(id, |class| {
                 Self::cached_class_constant_value(scope, class, index)
@@ -7257,6 +7623,9 @@ impl Vm<'_> {
             fetch_class::PARENT => scope?.parent.as_deref()?,
             _ => called_scope?,
         };
+        if let Some(value) = cache.get_const_value(op.jmp, class.id, scope_id) {
+            return Some(value);
+        }
         if let Some(index) = cache.get(op.jmp, class.id) {
             return Self::cached_class_constant_value(scope, class, index);
         }
@@ -7291,8 +7660,25 @@ impl Vm<'_> {
         constant: &crate::class::ClassConst,
     ) -> bool {
         use crate::func::acc;
-        constant.flags & (acc::PRIVATE | acc::PROTECTED) == 0
-            || scope.is_some_and(|scope| scope.id == constant.ce)
+        if constant.flags & (acc::PRIVATE | acc::PROTECTED) == 0 {
+            return true;
+        }
+        let Some(scope) = scope else {
+            return false;
+        };
+        if scope.id == constant.ce {
+            return true;
+        }
+        if constant.flags & acc::PROTECTED != 0 {
+            if scope.instance_of_id(constant.ce) {
+                return true;
+            }
+            return crate::class::query_class_by_id(constant.ce, |decl| {
+                decl.instance_of_id(scope.id)
+            })
+            .unwrap_or(false);
+        }
+        false
     }
 
     fn cache_class_constant(
@@ -7323,9 +7709,15 @@ impl Vm<'_> {
             }
             (index, value.clone())
         };
+        let is_public =
+            constant.flags & (crate::func::acc::PRIVATE | crate::func::acc::PROTECTED) == 0;
+        let cached_scope = if is_public { None } else { scope.map(|s| s.id) };
         // A literal class name binds once after a successful linked lookup.
-        // Preload clears this index before carrying bytecode into another request.
+        // Preload clears this index and cached value before carrying bytecode
+        // into another request.
         oa.class_constant_cache.insert(site, class.id, index);
+        oa.class_constant_cache
+            .insert_const_value(site, class.id, cached_scope, value.clone());
         Some(value)
     }
 
@@ -7974,7 +8366,7 @@ pub(super) fn query_plain_dimension<T>(
 }
 
 #[inline]
-pub(super) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> {
+pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> {
     match subject {
         Zval::Arr(array) => match key {
             Zval::Long(index) => Some(array.query_int(*index, |_| ()).is_some()),

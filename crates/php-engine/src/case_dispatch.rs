@@ -1,6 +1,7 @@
 //! Immutable dispatch tables for linear case chains.
+use crate::array::{FastBuildHasher, hash_bytes};
 use crate::opcode::{Op, Opcode, Operand};
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 use php_ast::retained::{Footprint, Measure};
 use std::collections::HashMap;
 
@@ -61,11 +62,60 @@ impl IntTargets {
     }
 }
 
+type StringTarget = (u64, Box<[u8]>, u32);
+
+#[derive(Clone, Debug)]
+enum StringTargets {
+    Empty,
+    /// Small tables (<= 16 arms) compare precomputed 64-bit string hashes
+    /// (`ZStr::array_hash()`, cached in `PhpStringHeader`) before checking bytes.
+    Linear(Box<[StringTarget]>),
+    Map(HashMap<Box<[u8]>, u32, FastBuildHasher>),
+}
+
+impl StringTargets {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn get(&self, s: &ZStr) -> Option<u32> {
+        match self {
+            Self::Empty => None,
+            Self::Linear(entries) => {
+                let h = s.array_hash();
+                let bytes = s.as_bytes();
+                for (eh, eb, target) in entries.iter() {
+                    if *eh == h && eb.as_ref() == bytes {
+                        return Some(*target);
+                    }
+                }
+                None
+            }
+            Self::Map(map) => map.get(s.as_bytes()).copied(),
+        }
+    }
+
+    fn heap_size(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Linear(entries) => {
+                std::mem::size_of_val(&**entries)
+                    + entries.iter().map(|(_, k, _)| k.len()).sum::<usize>()
+            }
+            Self::Map(map) => {
+                map.capacity() * std::mem::size_of::<(Box<[u8]>, u32)>()
+                    + map.keys().map(|k| k.len()).sum::<usize>()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Chain {
     strict: bool,
     ints: IntTargets,
-    strings: HashMap<Box<[u8]>, usize>,
+    strings: StringTargets,
     miss: usize,
 }
 #[derive(Clone, Debug, Default)]
@@ -143,19 +193,29 @@ impl CaseDispatch {
                 }
             }
             let same_type = ints == 0 || strings == 0;
-            // Strict chains need a larger win to amortize their slower table
-            // lookup; measurements show six-label strict chains regress.
-            let minimum = if strict { 8 } else { 6 };
+            // Strict string chains use cached 64-bit ZStr hashes, so even 4-arm
+            // match/switch chains (e.g. framework token/segment matches) beat
+            // linear CaseStrict+JmpNz opcode dispatch by 3-5x.
+            let minimum = if strict {
+                if ints == 0 && strings >= 4 { 4 } else { 8 }
+            } else {
+                6
+            };
             if ok
                 && count >= minimum
                 && (strict || same_type)
                 && let Ok(miss_ip) = u32::try_from(miss)
             {
-                let mut c = Chain {
-                    strict,
-                    miss,
-                    ints: IntTargets::new(ints, first, last, miss_ip),
-                    strings: HashMap::with_capacity(strings),
+                let mut int_targets = IntTargets::new(ints, first, last, miss_ip);
+                let mut str_map: HashMap<Box<[u8]>, u32, FastBuildHasher> = if strings > 16 {
+                    HashMap::with_capacity_and_hasher(strings, FastBuildHasher)
+                } else {
+                    HashMap::with_hasher(FastBuildHasher)
+                };
+                let mut str_linear: Vec<(u64, Box<[u8]>, u32)> = if strings > 0 && strings <= 16 {
+                    Vec::with_capacity(strings)
+                } else {
+                    Vec::new()
                 };
                 // Fill in reverse so the first duplicate wins even when its
                 // target equals the miss edge. No sentinel IP is reserved.
@@ -165,13 +225,40 @@ impl CaseDispatch {
                         unreachable!()
                     };
                     match &literals[n as usize] {
-                        Zval::Long(v) => c.ints.insert(*v, target),
+                        Zval::Long(v) => int_targets.insert(*v, target),
                         Zval::Str(v) => {
-                            c.strings.insert(Box::from(v.as_bytes()), target as usize);
+                            if strings <= 16 {
+                                let bytes = v.as_bytes();
+                                let h = hash_bytes(bytes);
+                                if let Some(existing) = str_linear
+                                    .iter_mut()
+                                    .find(|(eh, eb, _)| *eh == h && eb.as_ref() == bytes)
+                                {
+                                    existing.2 = target;
+                                } else {
+                                    str_linear.push((h, Box::from(bytes), target));
+                                }
+                            } else {
+                                str_map.insert(Box::from(v.as_bytes()), target);
+                            }
                         }
                         _ => unreachable!(),
                     }
                 }
+                let string_targets = if strings == 0 {
+                    StringTargets::Empty
+                } else if strings <= 16 {
+                    str_linear.reverse();
+                    StringTargets::Linear(str_linear.into_boxed_slice())
+                } else {
+                    StringTargets::Map(str_map)
+                };
+                let c = Chain {
+                    strict,
+                    miss,
+                    ints: int_targets,
+                    strings: string_targets,
+                };
                 if out.tables.is_empty() {
                     out.tables.reserve_exact(1);
                 }
@@ -208,7 +295,7 @@ impl CaseDispatch {
                 Some(c.ints.get(*v).map_or(c.miss, |target| target as usize))
             }
             Zval::Str(v) if c.ints.is_empty() || c.strict => {
-                Some(c.strings.get(v.as_bytes()).copied().unwrap_or(c.miss))
+                Some(c.strings.get(v).map_or(c.miss, |target| target as usize))
             }
             _ => None,
         }
@@ -218,11 +305,7 @@ impl CaseDispatch {
             + self
                 .tables
                 .iter()
-                .map(|(_, c)| {
-                    c.ints.heap_size()
-                        + c.strings.capacity() * std::mem::size_of::<(Box<[u8]>, usize)>()
-                        + c.strings.keys().map(|k| k.len()).sum::<usize>()
-                })
+                .map(|(_, c)| c.ints.heap_size() + c.strings.heap_size())
                 .sum::<usize>()
     }
 

@@ -10,8 +10,8 @@ use std::cell::{Cell, UnsafeCell};
 use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
 
-pub(crate) const NUM_BINS: usize = 29;
-pub(crate) const MAX_SMALL_SIZE: usize = 3072;
+pub(crate) const NUM_BINS: usize = 34;
+pub(crate) const MAX_SMALL_SIZE: usize = 16384;
 pub(crate) const LARGE_BIN: u8 = 0xFF;
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -36,14 +36,16 @@ const _: () = {
 /// and intrusive free-list pointer storage).
 pub(crate) const BIN_SIZES: [usize; NUM_BINS] = [
     16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768,
-    896, 1024, 1280, 1536, 1792, 2048, 2560, 3072,
+    896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 4096, 6144, 8192, 12288, 16384,
 ];
 
-/// Compile-time lookup table mapping `size.div_ceil(8)` -> bin index (`0..NUM_BINS`).
-const SIZE_TO_BIN: [u8; (MAX_SMALL_SIZE / 8) + 1] = {
-    let mut table = [0u8; (MAX_SMALL_SIZE / 8) + 1];
+const TABLE_MAX_SIZE: usize = 3072;
+
+/// Compile-time lookup table mapping `size.div_ceil(8)` -> bin index (`0..29`).
+const SIZE_TO_BIN: [u8; (TABLE_MAX_SIZE / 8) + 1] = {
+    let mut table = [0u8; (TABLE_MAX_SIZE / 8) + 1];
     let mut q = 0usize;
-    while q <= MAX_SMALL_SIZE / 8 {
+    while q <= TABLE_MAX_SIZE / 8 {
         let bytes = q * 8;
         let mut b = 0usize;
         while b < NUM_BINS {
@@ -60,9 +62,19 @@ const SIZE_TO_BIN: [u8; (MAX_SMALL_SIZE / 8) + 1] = {
 
 #[inline(always)]
 pub(crate) fn size_to_bin(size: usize) -> Option<u8> {
-    if size <= MAX_SMALL_SIZE {
+    if size <= TABLE_MAX_SIZE {
         let q = size.div_ceil(8);
         Some(SIZE_TO_BIN[q])
+    } else if size <= 4096 {
+        Some(29)
+    } else if size <= 6144 {
+        Some(30)
+    } else if size <= 8192 {
+        Some(31)
+    } else if size <= 12288 {
+        Some(32)
+    } else if size <= MAX_SMALL_SIZE {
+        Some(33)
     } else {
         None
     }
@@ -90,6 +102,8 @@ struct RequestHeap {
     chunks: Vec<Chunk>,
     /// Bytes still checked out of small bins, including values held by TLS owners.
     small_live_bytes: usize,
+    /// Cached pointer to this thread's destructor-less `HeapAccounting` TLS slot.
+    accounting: *const crate::mem::HeapAccounting,
 }
 
 impl RequestHeap {
@@ -98,6 +112,7 @@ impl RequestHeap {
             free_slots: [ptr::null_mut(); NUM_BINS],
             chunks: Vec::new(),
             small_live_bytes: 0,
+            accounting: ptr::null(),
         }
     }
 
@@ -223,9 +238,90 @@ thread_local! {
 fn init_heap_ptr() -> *mut RequestHeap {
     HEAP.with(|cell| {
         let ptr = cell.get();
+        unsafe {
+            (*ptr).accounting = crate::mem::heap_accounting_ptr();
+        }
         HEAP_PTR.set(ptr);
         ptr
     })
+}
+
+/// Allocate `size` bytes AND charge a `SlabAllocation` in a SINGLE TLS lookup!
+/// Returns `(ptr, bin, actual_cap, epoch)`.
+#[inline(always)]
+pub(crate) unsafe fn alloc_bytes_and_charge_slab(
+    size: usize,
+    packed: bool,
+    raw: bool,
+) -> (NonNull<u8>, u8, usize, u64) {
+    let charged_size = if packed && size != 0 { size + 8 } else { size };
+    let is_raw = packed || raw;
+    if let Some(bin) = size_to_bin(size) {
+        let b = bin as usize;
+        let mut heap = HEAP_PTR.get();
+        if heap.is_null() {
+            heap = init_heap_ptr();
+        }
+        let (raw_ptr, _new_chunk) = unsafe { (*heap).alloc_bin(b) };
+        let ptr = unsafe { NonNull::new_unchecked(raw_ptr) };
+        let ep = unsafe {
+            (*(*heap).accounting).epoch_and_note_buffer_alloc_on(
+                raw_ptr as usize,
+                charged_size,
+                is_raw,
+            )
+        };
+        return (ptr, bin, BIN_SIZES[b], ep);
+    }
+    let (ptr, bin, cap, _charge) = unsafe { alloc_large_deferred(size) };
+    let ep = crate::mem::epoch_and_note_buffer_alloc(ptr.as_ptr() as usize, charged_size, is_raw);
+    (ptr, bin, cap, ep)
+}
+
+/// Release slab backing storage AND credit `HeapAccounting` with ZERO TLS lookups
+/// by reading `RequestHeap::accounting` from the 2 MiB `ChunkHeader`!
+#[inline(always)]
+pub(crate) unsafe fn free_storage_and_unaccount_slab(
+    ptr: NonNull<u8>,
+    bin: u8,
+    cap: usize,
+    free_info: Option<(u64, usize, bool)>,
+) {
+    if bin != LARGE_BIN {
+        let b = bin as usize;
+        let chunk_base = ptr.as_ptr().map_addr(|a| a & !(CHUNK_SIZE - 1));
+        let heap = unsafe { (*(chunk_base as *const ChunkHeader)).heap };
+        if !heap.is_null() {
+            unsafe { (*heap).free_bin(ptr.as_ptr(), b) };
+            if let Some((state_epoch, old_size, raw)) = free_info {
+                unsafe {
+                    (*(*heap).accounting).note_buffer_free_on(
+                        state_epoch,
+                        ptr.as_ptr() as usize,
+                        old_size,
+                        raw,
+                    );
+                }
+            }
+        } else {
+            free_retired_bin(b);
+            if let Some((state_epoch, old_size, raw)) = free_info {
+                crate::mem::note_buffer_change(
+                    state_epoch,
+                    ptr.as_ptr() as usize,
+                    old_size,
+                    0,
+                    0,
+                    raw,
+                );
+            }
+        }
+        return;
+    }
+    unsafe { free_large(ptr, cap) };
+    if let Some((state_epoch, old_size, raw)) = free_info {
+        crate::mem::note_buffer_change(state_epoch, ptr.as_ptr() as usize, old_size, 0, 0, raw);
+    }
 }
 
 /// Allocate `size` bytes (8-byte aligned). Returns `(ptr, bin, actual_cap, charge)`
@@ -359,11 +455,12 @@ mod tests {
 
     #[test]
     fn large_alloc_and_free() {
+        let size = MAX_SMALL_SIZE + 4096;
         unsafe {
-            let (p, b, c) = alloc_bytes(8192);
+            let (p, b, c) = alloc_bytes(size);
             assert_eq!(b, LARGE_BIN);
-            assert_eq!(c, 8192);
-            ptr::write_bytes(p.as_ptr(), 0xCD, 8192);
+            assert_eq!(c, size);
+            ptr::write_bytes(p.as_ptr(), 0xCD, size);
             free_bytes(p, b, c);
         }
     }

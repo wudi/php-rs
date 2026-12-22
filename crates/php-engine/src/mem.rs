@@ -23,14 +23,20 @@ mod heap_shadow;
 #[cfg(all(test, feature = "heap-accounting-shadow"))]
 pub use heap_shadow::{AccountingState, accounting_comparison};
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 // Allocation owners consult these fields together. Keep them in one TLS
 // object with no destructor, including during teardown of other thread locals.
-// Pausing and checking provenance never borrow the model.
-struct HeapAccounting {
-    model: RefCell<Model>,
+// Pausing and checking provenance never touch the model.
+// Using per-field `Cell` storage removes RefCell borrow checks and enables a
+// single-TLS, zero-borrow fast path for small allocations and frees.
+pub(crate) struct HeapAccounting {
+    values: [Cell<usize>; N],
+    tail: Cell<AllocationIdentity>,
+    /// Maximum `SMALL_BYTES_I` value for which `usage() <= PEAK_I` is guaranteed
+    /// (and `REAL_PEAK_I >= CHUNK`). Zero forces the slow peak-update check.
+    fast_peak_small: Cell<usize>,
     epoch: Cell<u64>,
     /// Nested pause depth and the optional FAST_FPM_BIT.
     paused: Cell<u32>,
@@ -38,17 +44,243 @@ struct HeapAccounting {
 
 const _: () = assert!(!std::mem::needs_drop::<HeapAccounting>());
 
-thread_local! {
-    static HEAP: HeapAccounting = const { HeapAccounting {
-        model: RefCell::new(Model::new()),
+const fn init_heap_accounting() -> HeapAccounting {
+    let model = Model::new();
+    let mut values = [const { Cell::new(0) }; N];
+    let mut i = 0;
+    while i < N {
+        values[i] = Cell::new(model.values[i]);
+        i += 1;
+    }
+    HeapAccounting {
+        values,
+        tail: Cell::new(AllocationIdentity::None),
+        fast_peak_small: Cell::new(0),
         epoch: Cell::new(0),
         paused: Cell::new(0),
-    } };
+    }
 }
 
-#[inline]
+impl HeapAccounting {
+    #[inline(always)]
+    fn snapshot(&self) -> Model {
+        let mut values = [0usize; N];
+        let mut i = 0;
+        while i < N {
+            values[i] = self.values[i].get();
+            i += 1;
+        }
+        Model::from_parts(values, self.tail.get())
+    }
+
+    #[inline(always)]
+    fn store(&self, model: &Model) {
+        let mut i = 0;
+        while i < N {
+            self.values[i].set(model.values[i]);
+            i += 1;
+        }
+        self.tail.set(model.tail());
+        self.recompute_fast_peak_small();
+    }
+
+    #[inline(always)]
+    fn recompute_fast_peak_small(&self) {
+        let peak = self.values[PEAK_I].get();
+        let real_peak = self.values[REAL_PEAK_I].get();
+        if peak < REF_BASE || real_peak < CHUNK {
+            self.fast_peak_small.set(0);
+            return;
+        }
+        let other = self.values[LARGE_PAGES_I]
+            .get()
+            .saturating_mul(PAGE)
+            .saturating_add(self.values[HUGE_BYTES_I].get());
+        let thresh = match self.values[BASE_I].get().checked_add(peak - REF_BASE) {
+            Some(total) => total.saturating_sub(other),
+            None => 0,
+        };
+        self.fast_peak_small.set(thresh);
+    }
+
+    #[inline(always)]
+    fn note_alloc_fast(&self, n: usize, raw: bool, ptr: usize) {
+        let req = allocation_size(n, raw);
+        if req <= MAX_SMALL && use_request_heap() {
+            let ch = req.div_ceil(SMALL_SCALE);
+            let before = self.values[SMALL_BYTES_I].get();
+            let after = before.wrapping_add(ch);
+            self.values[SMALL_BYTES_I].set(after);
+            let same_page = pages_for(after) == pages_for(before);
+            let peak_ok = ch != 0 && after <= self.fast_peak_small.get();
+            if same_page && peak_ok {
+                return;
+            }
+            self.note_small_alloc_slow(before, after);
+            return;
+        }
+        self.note_alloc_general(n, raw, ptr.into());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_small_alloc_slow(&self, before: usize, after: usize) {
+        let pages = pages_for(after).saturating_sub(pages_for(before));
+        if pages > 0 {
+            let free = self.values[FREE_PAGES_I].get();
+            if pages <= free {
+                self.values[FREE_PAGES_I].set(free - pages);
+            } else {
+                let mut model = self.snapshot();
+                let prev_overflow = model.values[OVERFLOW_I];
+                model.take_pages(pages);
+                model.raise_peaks();
+                let next_overflow = model.values[OVERFLOW_I];
+                self.store(&model);
+                if (prev_overflow == 0) != (next_overflow == 0) {
+                    let _metadata = pause();
+                    crate::safepoint::assign(crate::safepoint::OVERFLOW, next_overflow != 0);
+                }
+                return;
+            }
+        }
+        let mut model = self.snapshot();
+        model.raise_peaks();
+        self.values[PEAK_I].set(model.values[PEAK_I]);
+        self.values[REAL_PEAK_I].set(model.values[REAL_PEAK_I]);
+        self.recompute_fast_peak_small();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_alloc_general(&self, n: usize, raw: bool, ptr: AllocationIdentity) {
+        let mut model = self.snapshot();
+        let before = model.values[OVERFLOW_I];
+        model.note_alloc_kind(n, raw, ptr);
+        let after = model.values[OVERFLOW_I];
+        self.store(&model);
+        if (before == 0) != (after == 0) {
+            let _metadata = pause();
+            crate::safepoint::assign(crate::safepoint::OVERFLOW, after != 0);
+        }
+    }
+
+    #[inline(always)]
+    fn note_free_fast(&self, n: usize, raw: bool, ptr: usize) {
+        let req = allocation_size(n, raw);
+        if req <= MAX_SMALL {
+            let ch = req.div_ceil(SMALL_SCALE);
+            let before = self.values[SMALL_BYTES_I].get();
+            if ch <= before {
+                let after = before - ch;
+                self.values[SMALL_BYTES_I].set(after);
+                let pb = pages_for(before);
+                let pa = pages_for(after);
+                if pb != pa {
+                    let free = self.values[FREE_PAGES_I].get();
+                    self.values[FREE_PAGES_I].set(free.wrapping_add(pb - pa));
+                }
+            } else {
+                self.values[SMALL_BYTES_I].set(0);
+            }
+            if ptr != 0 && self.tail.get() != AllocationIdentity::None {
+                let id: AllocationIdentity = ptr.into();
+                if self.tail.get() == id {
+                    self.tail.set(AllocationIdentity::None);
+                }
+            }
+            return;
+        }
+        self.note_free_general(n, raw, ptr.into());
+    }
+
+    #[inline(always)]
+    pub(crate) fn epoch_and_note_buffer_alloc_on(
+        &self,
+        new: usize,
+        new_size: usize,
+        raw: bool,
+    ) -> u64 {
+        if self.paused.get() != 0 {
+            return 0;
+        }
+        let current = self.epoch.get();
+        let ep = if current != 0 {
+            current
+        } else {
+            let next = crate::heap_allocation::next_epoch();
+            self.epoch.set(next);
+            next
+        };
+        if new_size != 0 {
+            self.note_alloc_fast(new_size, raw, new);
+        }
+        ep
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_buffer_free_on(
+        &self,
+        state_epoch: u64,
+        old: usize,
+        old_size: usize,
+        raw: bool,
+    ) {
+        let current = self.epoch.get();
+        if current == 0 || state_epoch != current {
+            return;
+        }
+        self.note_free_fast(old_size, raw, old);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_free_general(&self, n: usize, raw: bool, ptr: AllocationIdentity) {
+        let mut model = self.snapshot();
+        model.note_free_kind(n, raw, ptr);
+        self.store(&model);
+    }
+
+    #[inline]
+    fn note_reallocation_fast(
+        &self,
+        old: usize,
+        old_size: usize,
+        new: usize,
+        new_size: usize,
+        raw: bool,
+    ) {
+        let mut model = self.snapshot();
+        let before = model.values[OVERFLOW_I];
+        model.note_reallocation(old.into(), old_size, new.into(), new_size, raw);
+        let after = model.values[OVERFLOW_I];
+        self.store(&model);
+        if (before == 0) != (after == 0) {
+            let _metadata = pause();
+            crate::safepoint::assign(crate::safepoint::OVERFLOW, after != 0);
+        }
+    }
+}
+
+thread_local! {
+    static HEAP: HeapAccounting = const { init_heap_accounting() };
+}
+
+#[inline(always)]
+fn with_heap<R>(f: impl FnOnce(&HeapAccounting) -> R) -> R {
+    HEAP.with(f)
+}
+
+/// Return a pointer to the current thread's `HeapAccounting` TLS slot.
+/// Safe to cache on `RequestHeap` because `HeapAccounting` has no TLS destructor.
+#[inline(always)]
+pub(crate) fn heap_accounting_ptr() -> *const HeapAccounting {
+    HEAP.with(|heap| heap as *const HeapAccounting)
+}
+
+#[inline(always)]
 pub(crate) fn request_epoch() -> u64 {
-    HEAP.with(|heap| {
+    with_heap(|heap| {
         let current = heap.epoch.get();
         if current != 0 {
             current
@@ -60,22 +292,33 @@ pub(crate) fn request_epoch() -> u64 {
     })
 }
 
-// Model arithmetic neither allocates nor calls PHP, and never reenters the
-// bank, so the exclusive borrow cannot conflict. Work on one explicit bank in
-// place: copying the whole model in and out of a Cell on every accounting
-// call and every interpreter safepoint read was measurable per opcode.
-// The overflow slot is mirrored into the VM's safepoint word whenever an
-// operation changes it, so the dispatch loop polls one plain load.
+/// Return the current request epoch if accounting is active, or `0` if paused.
+/// Combines the pause check and epoch load into one TLS lookup.
+#[inline(always)]
+pub(crate) fn epoch_if_active() -> u64 {
+    with_heap(|heap| {
+        if heap.paused.get() != 0 {
+            return 0;
+        }
+        let current = heap.epoch.get();
+        if current != 0 {
+            current
+        } else {
+            let current = crate::heap_allocation::next_epoch();
+            heap.epoch.set(current);
+            current
+        }
+    })
+}
+
 fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
-    HEAP.with(|heap| {
-        let mut model = heap.model.borrow_mut();
+    with_heap(|heap| {
+        let mut model = heap.snapshot();
         let before = model.values[OVERFLOW_I];
         let result = operation(&mut model);
         let after = model.values[OVERFLOW_I];
+        heap.store(&model);
         if (before == 0) != (after == 0) {
-            // A thread's first safepoint initializes an Rc. Do not hold the
-            // heap borrow across that allocation or charge VM bookkeeping.
-            drop(model);
             let _metadata = pause();
             crate::safepoint::assign(crate::safepoint::OVERFLOW, after != 0);
         }
@@ -83,7 +326,10 @@ fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
     })
 }
 fn read_model<R>(operation: impl FnOnce(&Model) -> R) -> R {
-    HEAP.with(|heap| operation(&heap.model.borrow()))
+    with_heap(|heap| {
+        let model = heap.snapshot();
+        operation(&model)
+    })
 }
 
 // The OS page-size query is a genuine external ABI operation; the model itself
@@ -164,22 +410,27 @@ pub fn charge_huge_request_body(n: usize) -> bool {
     note_alloc(n);
     overflow_pending()
 }
+#[inline]
 pub fn note_alloc(n: usize) {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.note_alloc_kind(n, false, 0.into()));
-    with_model(|model| model.note_alloc_kind(n, false, 0.into()));
+    with_heap(|heap| heap.note_alloc_fast(n, false, 0));
 }
+#[inline]
 pub fn note_free(n: usize) {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.note_free_kind(n, false, 0.into()));
-    with_model(|model| model.note_free_kind(n, false, 0.into()));
+    with_heap(|heap| heap.note_free_fast(n, false, 0));
 }
+#[inline]
 pub(crate) fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
-    with_model(|model| model.note_alloc_kind(n, raw, ptr.into()));
+    with_heap(|heap| heap.note_alloc_fast(n, raw, ptr));
 }
+#[inline]
 pub(crate) fn note_free_kind(n: usize, raw: bool, ptr: usize) {
-    with_model(|model| model.note_free_kind(n, raw, ptr.into()));
+    with_heap(|heap| heap.note_free_fast(n, raw, ptr));
 }
+#[inline]
 pub(crate) fn note_reallocation(
     old: usize,
     old_size: usize,
@@ -187,7 +438,53 @@ pub(crate) fn note_reallocation(
     new_size: usize,
     raw: bool,
 ) {
-    with_model(|model| model.note_reallocation(old.into(), old_size, new.into(), new_size, raw));
+    with_heap(|heap| heap.note_reallocation_fast(old, old_size, new, new_size, raw));
+}
+/// Combined pause check, epoch fetch, and initial buffer allocation charge in one TLS lookup.
+#[inline(always)]
+pub(crate) fn epoch_and_note_buffer_alloc(new: usize, new_size: usize, raw: bool) -> u64 {
+    with_heap(|heap| {
+        if heap.paused.get() != 0 {
+            return 0;
+        }
+        let current = heap.epoch.get();
+        let ep = if current != 0 {
+            current
+        } else {
+            let next = crate::heap_allocation::next_epoch();
+            heap.epoch.set(next);
+            next
+        };
+        if new_size != 0 {
+            heap.note_alloc_fast(new_size, raw, new);
+        }
+        ep
+    })
+}
+
+/// Combined epoch check + alloc/free/realloc update in one lookup.
+#[inline(always)]
+pub(crate) fn note_buffer_change(
+    state_epoch: u64,
+    old: usize,
+    old_size: usize,
+    new: usize,
+    new_size: usize,
+    raw: bool,
+) {
+    with_heap(|heap| {
+        let current = heap.epoch.get();
+        if current == 0 || state_epoch != current {
+            return;
+        }
+        if old_size == 0 {
+            heap.note_alloc_fast(new_size, raw, new);
+        } else if new_size == 0 {
+            heap.note_free_fast(old_size, raw, old);
+        } else {
+            heap.note_reallocation_fast(old, old_size, new, new_size, raw);
+        }
+    });
 }
 
 #[cfg(all(test, feature = "heap-accounting-shadow"))]
@@ -291,13 +588,49 @@ pub fn take_overflow() -> Option<usize> {
     heap_shadow::run(Model::take_overflow);
     with_model(Model::take_overflow)
 }
+/// Combined epoch capture + header charge in a single lookup.
+/// Returns `0` when paused, else the active request epoch.
+#[inline(always)]
+pub(crate) fn epoch_and_charge_header(size: usize, raw: bool) -> u64 {
+    debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
+    with_heap(|heap| {
+        if heap.paused.get() != 0 {
+            return 0;
+        }
+        let current = heap.epoch.get();
+        let ep = if current != 0 {
+            current
+        } else {
+            let next = crate::heap_allocation::next_epoch();
+            heap.epoch.set(next);
+            next
+        };
+        heap.note_alloc_fast(size, raw, 0);
+        ep
+    })
+}
+
+/// Combined epoch check + header release in a single lookup.
+#[inline(always)]
+pub(crate) fn release_header_if_epoch(state_epoch: u64, size: usize, raw: bool) {
+    debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
+    with_heap(|heap| {
+        let current = heap.epoch.get();
+        if current != 0 && state_epoch == current {
+            heap.note_free_fast(size, raw, 0);
+        }
+    });
+}
+
 /// Both migrated Rc header kinds fit in a small bin. They cannot be a large
 /// run's tail, so no pointer/logical allocation identity is needed.
+#[allow(dead_code)]
 pub(crate) fn charge_header(size: usize, raw: bool) {
     debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
     note_alloc_kind(size, raw, 0);
 }
 
+#[allow(dead_code)]
 pub(crate) fn release_header(size: usize, raw: bool) {
     debug_assert!(allocation_size(size, raw) <= MAX_SMALL);
     note_free_kind(size, raw, 0);
@@ -529,7 +862,7 @@ impl Drop for Infallible {
 /// goes, so a file's parse tree never reaches `memory_limit`; this engine
 /// keeps the whole tree alive at once, so its bytes are left out of the model.
 pub fn pause() -> Pause {
-    HEAP.with(|heap| heap.paused.set(heap.paused.get() + 1));
+    with_heap(|heap| heap.paused.set(heap.paused.get() + 1));
     Pause
 }
 
@@ -537,13 +870,13 @@ pub struct Pause;
 
 impl Drop for Pause {
     fn drop(&mut self) {
-        HEAP.with(|heap| heap.paused.set(heap.paused.get() - 1));
+        with_heap(|heap| heap.paused.set(heap.paused.get() - 1));
     }
 }
 
 #[inline(always)]
 fn paused() -> bool {
-    HEAP.with(|heap| heap.paused.get() != 0)
+    with_heap(|heap| heap.paused.get() != 0)
 }
 
 #[cfg(test)]

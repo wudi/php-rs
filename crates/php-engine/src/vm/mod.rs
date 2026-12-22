@@ -4,7 +4,7 @@
 
 pub mod call_buffer;
 pub mod calls;
-mod calls_fast;
+pub(crate) mod calls_fast;
 pub mod classes;
 pub mod classes_consts;
 pub mod classes_variance;
@@ -636,6 +636,9 @@ pub struct VmState {
     /// heap `Box` allocation across frames so `Frame.cold` avoids re-boxing).
     #[allow(clippy::vec_box)]
     pub(crate) cold_frame_pool: Vec<Box<FrameCold>>,
+    pub(crate) call_buf_pool: Vec<crate::owned_vec::OwnedVec<Call>>,
+    pub(crate) scoped_closure_cache:
+        std::collections::HashMap<(usize, crate::class::ClassId), FuncRef>,
     /// Recycled `Arguments` storages for zero-alloc builtin calls in FPM fast mode.
     pub(crate) args_pool: Vec<crate::args::Arguments>,
     /// Cached `Closure` class entry to avoid HashMap lookup on every closure creation.
@@ -732,6 +735,22 @@ pub struct VmState {
     pub(crate) index_eager_done: bool,
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    /// Active frameless closure `*const ZObject` as `usize` (`0` when not in a frameless closure).
+    pub(crate) active_closure_obj: usize,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) jit_materialization_depth: usize,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) frameless_code: RefCell<Vec<OpArrayRef>>,
     /// last byte the SAPI wrote (`php_last_char` in the `-a` shell)
     pub sapi_last_char: u8,
     /// `CLIR_G(prompt_str)`: the SAPI write is appended here as well as to
@@ -1053,6 +1072,15 @@ impl Drop for Vm<'_> {
         #[cfg(not(target_os = "wasi"))]
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
+        // Suspended fibers can still hold native continuations until abandoned.
+        // Now break the cycle from code to its frameless metadata and back.
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        for oa in self.frameless_code.get_mut().drain(..) {
+            oa.jit().clear();
+        }
         drop(self.preload_request.take());
     }
 }
@@ -1184,6 +1212,8 @@ impl Vm<'_> {
             fpm_fast_cache: false,
             slot_pool: Default::default(),
             cold_frame_pool: Vec::new(),
+            call_buf_pool: Vec::new(),
+            scoped_closure_cache: std::collections::HashMap::new(),
             args_pool: Vec::new(),
             closure_ce_cache: None,
             sapi_header_keep: false,
@@ -1233,6 +1263,21 @@ impl Vm<'_> {
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            active_closure_obj: 0,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            jit_materialization_depth: 0,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            frameless_code: RefCell::new(Vec::new()),
             sapi_last_char: 0,
             sapi_capture: None,
             sapi_shell: false,

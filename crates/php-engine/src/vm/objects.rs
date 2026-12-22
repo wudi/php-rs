@@ -3603,12 +3603,11 @@ impl Vm<'_> {
 
     /// A property reference only the source object holds is copied as its
     /// value, so a later write does not alias the original (bug #68262). A
-    /// reference something else still aliases is shared. Typed references
-    /// stay references so their type source is not dropped.
-    fn separate_clone_prop(v: &Zval) -> Zval {
+    /// reference something else still aliases is shared. This also applies
+    /// to typed properties (variables.c, zval_add_ref).
+    pub(crate) fn separate_clone_prop(v: &Zval) -> Zval {
         if let Zval::Ref(r) = v
             && r.refcount() == 1
-            && !r.has_sources()
         {
             return r.get();
         }

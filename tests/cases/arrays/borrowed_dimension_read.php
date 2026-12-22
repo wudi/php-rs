@@ -42,3 +42,27 @@ var_dump($mixed['missing']);
 var_dump($mixed[$undefinedKey] ?? 'missing');
 var_dump(isset($mixed[$undefinedKey]));
 restore_error_handler();
+
+function hot_coalesce($container, $key) {
+    return $container[$key] ?? 'missing';
+}
+
+function hot_list($container) {
+    [$first] = $container;
+    return $first;
+}
+
+$mixed = [7 => 'integer', -3 => 'negative', '07' => 'leading'];
+for ($i = 0; $i < 100; ++$i) {
+    $read = hot_coalesce($mixed, '7');
+    $listed = hot_list(['array']);
+}
+var_dump($read, $listed);
+var_dump(hot_coalesce($mixed, '-3'), hot_coalesce($mixed, '07'));
+var_dump(hot_coalesce('abc', -1), hot_coalesce('abc', 50));
+set_error_handler(function ($level, $message) {
+    echo $level, ':', $message, "\n";
+    return true;
+});
+var_dump(hot_list('abc'));
+restore_error_handler();

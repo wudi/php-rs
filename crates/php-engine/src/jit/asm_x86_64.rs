@@ -235,9 +235,19 @@ impl Assembler {
     }
 
     /// Resolve all `rel32` branch fixups and return the final machine code bytes.
-    pub(crate) fn finish(mut self) -> Option<Vec<u8>> {
+    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+        self.finish_with_labels(&[]).map(|(code, _)| code)
+    }
+
+    /// Resolve all `rel32` branch fixups and return the byte offset of each requested `Label`.
+    pub(crate) fn finish_with_labels(mut self, labels: &[Label]) -> Option<(Vec<u8>, Vec<u32>)> {
         if self.failed {
             return None;
+        }
+        let mut offsets = Vec::with_capacity(labels.len());
+        for l in labels {
+            let pos = self.labels[l.0]?;
+            offsets.push(pos as u32);
         }
         for fix in &self.fixups {
             let target = self.labels[fix.label]?;
@@ -249,7 +259,7 @@ impl Assembler {
             let bytes = (diff as i32).to_le_bytes();
             self.code[fix.pos..fix.pos + 4].copy_from_slice(&bytes);
         }
-        Some(self.code)
+        Some((self.code, offsets))
     }
 
     fn push_rel32(&mut self, label: Label) {
@@ -463,7 +473,7 @@ impl Assembler {
         self.emit_alu_rr(0x29, rd, rn, rm, false);
     }
 
-    /// `rd = rn + (rm << shift)` without clobbering `rm` (supports `shift` in 0..=4).
+    /// `rd = rn + (rm << shift)` without clobbering the index register.
     pub(crate) fn add_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, shift: u8) {
         debug_assert!(rm != Reg::Rsp);
         match shift {
@@ -483,6 +493,11 @@ impl Assembler {
                 self.rex(true, rd.ext(), rm.ext(), rd.ext(), false);
                 self.b1(0x8D);
                 self.emit_sib_mem(rd.low(), rd, rm, 3);
+            }
+            5 if rd != rn && rd != rm => {
+                // The 32-byte hash bucket stride exceeds the native SIB scale.
+                self.lsl_imm(rd, rm, 5);
+                self.add(rd, rd, rn);
             }
             _ => {
                 self.failed = true;
@@ -861,6 +876,12 @@ impl Assembler {
         self.ldr_d(dt, base, slot_idx * 16 + 8);
     }
 
+    pub(crate) fn ldp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
+        let off = slot_idx * 16;
+        self.ldr(lo, base, off);
+        self.ldr(hi, base, off + 8);
+    }
+
     pub(crate) fn stp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
         let off = slot_idx * 16;
         self.str(lo, base, off);
@@ -1064,6 +1085,14 @@ impl Assembler {
         self.b_cond(Cond::Eq, deopt);
     }
 
+    /// `mov r32, dword ptr [base + idx * 4]` (zero-extending 32-bit indexed load).
+    pub(crate) fn ldr_w_indexed(&mut self, rt: Reg, base: Reg, idx: Reg) {
+        debug_assert!(idx != Reg::Rsp, "RSP cannot be SIB index");
+        self.rex(false, rt.ext(), idx.ext(), base.ext(), false);
+        self.b1(0x8B);
+        self.emit_sib_mem(rt.low(), base, idx, 2);
+    }
+
     /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 0.
     /// Uses native `BT r32, r32` (1 cycle, zero register swaps or clobbers!).
     pub(crate) fn test_bit_zero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
@@ -1073,6 +1102,16 @@ impl Assembler {
         self.b1(0xA3);
         self.modrm(3, bit_reg.low(), mask_reg.low());
         self.b_cond(Cond::Hs, target);
+    }
+
+    /// Branch to `target` if bit `bit_reg` (0..31) of 32-bit `mask_reg` is 1.
+    pub(crate) fn test_bit_nonzero(&mut self, mask_reg: Reg, bit_reg: Reg, target: Label) {
+        // `bt mask_reg_32, bit_reg_32` sets CF = bit; `jc` (Cond::Lo) branches if 1.
+        self.rex(false, bit_reg.ext(), 0, mask_reg.ext(), false);
+        self.b1(0x0F);
+        self.b1(0xA3);
+        self.modrm(3, bit_reg.low(), mask_reg.low());
+        self.b_cond(Cond::Lo, target);
     }
 
     /// Set flags so `Cond::Eq` is unconditionally true and `Cond::Ne` is false.

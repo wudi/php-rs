@@ -32,12 +32,63 @@ struct VmStackHeader {
     cap: usize,
     has_holes: bool,
     stack: *mut VmStack,
+    frameless_top: usize,
+    active_closure: usize,
+    frameless_depth: u32,
 }
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) const VM_STACK_SLOTS_OFFSET: u32 = HEADER_BYTES as u32;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) const VM_STACK_HAS_HOLES_OFFSET: u32 = 16;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) const VM_STACK_FRAMELESS_TOP_OFFSET: u32 = 32;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) const VM_STACK_ACTIVE_CLOSURE_OFFSET: u32 = 40;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) const VM_STACK_FRAMELESS_DEPTH_OFFSET: u32 = 48;
 
 const _: () = {
     assert!(size_of::<VmStackHeader>() <= HEADER_BYTES);
     assert!(SEGMENT_SIZE.is_power_of_two());
     assert!(HEADER_BYTES.is_multiple_of(align_of::<Zval>()));
+};
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+const _: () = {
+    assert!(std::mem::offset_of!(VmStackHeader, sp) == 0);
+    assert!(std::mem::offset_of!(VmStackHeader, cap) == 8);
+    assert!(std::mem::offset_of!(VmStackHeader, has_holes) == VM_STACK_HAS_HOLES_OFFSET as usize);
+    assert!(
+        std::mem::offset_of!(VmStackHeader, frameless_top)
+            == VM_STACK_FRAMELESS_TOP_OFFSET as usize
+    );
+    assert!(
+        std::mem::offset_of!(VmStackHeader, active_closure)
+            == VM_STACK_ACTIVE_CLOSURE_OFFSET as usize
+    );
+    assert!(
+        std::mem::offset_of!(VmStackHeader, frameless_depth)
+            == VM_STACK_FRAMELESS_DEPTH_OFFSET as usize
+    );
 };
 
 impl VmStackHeader {
@@ -131,6 +182,9 @@ impl VmStack {
                 cap: STACK_SLOTS,
                 has_holes: false,
                 stack: self as *mut VmStack,
+                frameless_top: 0,
+                active_closure: 0,
+                frameless_depth: 0,
             });
             let slots = VmStackHeader::slots_base(header);
             // Pre-initialize all slots to `Zval::Undef` once per thread.
@@ -218,6 +272,54 @@ pub(crate) fn frame_slots_available(count: usize) -> bool {
     // header after initialization and clears it before detaching the stack.
     // No call or stack mutation occurs while reading its bounds.
     unsafe { !hdr.is_null() && (*hdr).sp + count <= (*hdr).cap }
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+/// Return the thread-local `VmStackHeader` pointer, initializing the segment if needed.
+/// Layout: `sp: usize` at +0, `cap: usize` at +8, `has_holes: bool` at +16, slots at +64.
+#[inline(always)]
+pub(crate) fn ensure_vm_stack_hdr() -> *mut u8 {
+    let mut hdr = VM_STACK_HDR.get();
+    if hdr.is_null() {
+        hdr = init_vm_stack();
+    }
+    hdr.cast::<u8>()
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+/// Mirror the active frameless closure pointer into `VmStackHeader` so
+/// Frameless JIT prologues can read it without a C call or TLS lookup.
+#[inline(always)]
+pub(crate) fn set_active_closure(ptr: usize) {
+    let hdr = VM_STACK_HDR.get();
+    if !hdr.is_null() {
+        unsafe { (*hdr).active_closure = ptr };
+    }
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+/// Atomically drain `VmStackHeader::frameless_top` and reset `frameless_depth`.
+#[inline(always)]
+pub(crate) fn take_frameless_top() -> usize {
+    let hdr = VM_STACK_HDR.get();
+    if hdr.is_null() {
+        return 0;
+    }
+    unsafe {
+        let top = (*hdr).frameless_top;
+        (*hdr).frameless_top = 0;
+        (*hdr).frameless_depth = 0;
+        top
+    }
 }
 
 /// Bump-allocate `count` pre-`Undef`-initialized `Zval` slots on the thread-local

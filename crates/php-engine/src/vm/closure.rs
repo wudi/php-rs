@@ -239,14 +239,24 @@ impl Vm<'_> {
             && (scope.is_none() || f.flags & acc::PUBLIC != 0)
         {
             f
+        } else if let Some(sid) = target_scope {
+            let key = (std::ptr::from_ref(&*f) as usize, sid);
+            if let Some(cached) = self.scoped_closure_cache.get(&key) {
+                cached.clone()
+            } else {
+                let mut nf = (*f).clone();
+                nf.scope = Some(sid);
+                nf.flags |= acc::CLOSURE | acc::PUBLIC;
+                let created = FuncRef::new(nf);
+                if self.scoped_closure_cache.len() < 4096 {
+                    self.scoped_closure_cache.insert(key, created.clone());
+                }
+                created
+            }
         } else {
             let mut nf = (*f).clone();
-            nf.scope = target_scope;
+            nf.scope = None;
             nf.flags |= acc::CLOSURE;
-            if scope.is_some() {
-                // create_closure_ex: a scoped closure is public
-                nf.flags |= acc::PUBLIC;
-            }
             FuncRef::new(nf)
         };
         let statics = self.initial_statics(&func, false);

@@ -326,7 +326,7 @@ pub fn long_to_buffer(l: i64) -> ByteBuffer {
 }
 
 /// Concatenations that require neither PHP callbacks nor diagnostics.
-pub(super) fn plain_concat(a: &Zval, b: &Zval) -> Option<ZStr> {
+pub(crate) fn plain_concat(a: &Zval, b: &Zval) -> Option<ZStr> {
     use Zval::{Long, Str};
     let mut left = itoa::Buffer::new();
     let mut right = itoa::Buffer::new();
