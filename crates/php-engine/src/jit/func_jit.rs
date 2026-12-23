@@ -752,6 +752,8 @@ fn compile_int_or_array_body(
     let mut ip = 0usize;
     while ip < ops.len() {
         a.bind(ip_labels[ip]);
+        #[cfg(feature = "jit-profile")]
+        a.region("body", Some(ip));
         if let Some(range) = &exit
             && ip == range.start
         {
@@ -1075,11 +1077,15 @@ fn compile_int_or_array_body(
 
     // Deopt exit: status = 1.
     a.bind(deopt_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", None);
     a.movz(RET0, 1, 0);
     a.movz(RET1, 0, 0);
 
     // Epilogue.
     a.bind(epilogue_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     a.emit_func_epilogue(frame_size);
 
     let returns_bool = seen_ret_bool.unwrap_or(false);
@@ -1088,8 +1094,13 @@ fn compile_int_or_array_body(
         return None;
     }
 
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
-    Some((emit_code(&words)?, returns_bool))
+    let ptr = emit_code(&words)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(ptr, words.len(), "function", func, oa);
+    Some((ptr, returns_bool))
 }
 
 // ============================================================================
@@ -1440,6 +1451,8 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
     let mut ip = 0usize;
     while ip < ops.len() {
         a.bind(ip_labels[ip]);
+        #[cfg(feature = "jit-profile")]
+        a.region("body", Some(ip));
         let op = &ops[ip];
         match op.code {
             Opcode::Recv | Opcode::Nop | Opcode::Free | Opcode::Ticks | Opcode::InitMethodCall => {
@@ -1862,14 +1875,22 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
     }
 
     a.bind(deopt_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", None);
     a.movz(RET0, 1, 0);
     a.movz(RET1, 0, 0);
 
     a.bind(epilogue_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     a.emit_func_epilogue(frame_size);
 
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
     let ptr = emit_code(&words)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(ptr, words.len(), "object_method", func, oa);
     Some(CompiledFunc::ObjMethodInt {
         entry: unsafe { std::mem::transmute::<*const u8, ObjMethodEntry>(ptr) },
         expected_ce_id,
@@ -2206,6 +2227,8 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
 
     a.bind(entry_lbl);
     a.emit_factory_prologue();
+    #[cfg(feature = "jit-profile")]
+    a.region("body", None);
 
     a.subs_imm(REG_DEPTH, ARG0, 1);
     a.b_cond(Cond::Le, deopt_lbl);
@@ -2270,14 +2293,22 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
     a.b(epilogue_lbl);
 
     a.bind(deopt_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", None);
     a.movz(RET0, 1, 0);
     a.movz(RET1, 0, 0);
 
     a.bind(epilogue_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     a.emit_factory_epilogue();
 
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
     let ptr = emit_code(&words)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(ptr, words.len(), "factory", func, oa);
     Some(CompiledFunc::ObjFactoryInt {
         entry: unsafe { std::mem::transmute::<*const u8, ObjFactoryEntry>(ptr) },
     })
@@ -2786,6 +2817,8 @@ fn compile_obj_method_array_int(
     let mut ip = 0usize;
     while ip < ops.len() {
         a.bind(ip_labels[ip]);
+        #[cfg(feature = "jit-profile")]
+        a.region("body", Some(ip));
         let op = &ops[ip];
         match op.code {
             Opcode::Recv | Opcode::Nop | Opcode::Free | Opcode::Ticks | Opcode::FeFree => {
@@ -2991,14 +3024,22 @@ fn compile_obj_method_array_int(
     }
 
     a.bind(deopt_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", None);
     a.movz(RET0, 1, 0);
     a.movz(RET1, 0, 0);
 
     a.bind(epilogue_lbl);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     a.emit_func_epilogue(frame_size);
 
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
     let ptr = emit_code(&words)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(ptr, words.len(), "array_method", func, oa);
     Some(CompiledFunc::ObjMethodArrayInt {
         entry: unsafe { std::mem::transmute::<*const u8, ObjMethodArrayEntry>(ptr) },
         expected_ce_id,

@@ -134,6 +134,8 @@ struct Fixup {
 
 /// Single-pass x86_64 byte-buffer assembler with `rel32` branch patching.
 pub(crate) struct Assembler {
+    #[cfg(feature = "jit-profile")]
+    pub(super) profile: super::profile::Map,
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
@@ -141,8 +143,15 @@ pub(crate) struct Assembler {
 }
 
 impl Assembler {
+    #[cfg(feature = "jit-profile")]
+    pub(super) fn byte_offset(&self) -> usize {
+        std::mem::size_of_val(self.code.as_slice())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "jit-profile")]
+            profile: super::profile::Map::default(),
             code: Vec::with_capacity(512),
             labels: Vec::with_capacity(32),
             fixups: Vec::with_capacity(32),
@@ -865,27 +874,47 @@ impl Assembler {
     }
 
     pub(crate) fn ldrb_slot(&mut self, rt: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         self.ldrb(rt, base, slot_idx * 16);
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "tag");
     }
 
     pub(crate) fn ldr_slot_payload(&mut self, rt: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         self.ldr(rt, base, slot_idx * 16 + 8);
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "load");
     }
 
     pub(crate) fn ldr_slot_f64(&mut self, dt: FReg, base: Reg, slot_idx: u32, _tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         self.ldr_d(dt, base, slot_idx * 16 + 8);
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "load");
     }
 
     pub(crate) fn ldp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = slot_idx * 16;
         self.ldr(lo, base, off);
         self.ldr(hi, base, off + 8);
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "load");
     }
 
     pub(crate) fn stp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, _tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = slot_idx * 16;
         self.str(lo, base, off);
         self.str(hi, base, off + 8);
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "store");
     }
 
     // ---- Portable Macro-Ops Shared with `asm_arm64` -----------------------

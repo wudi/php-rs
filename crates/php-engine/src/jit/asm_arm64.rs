@@ -149,6 +149,8 @@ struct Fixup {
 }
 
 pub(crate) struct Assembler {
+    #[cfg(feature = "jit-profile")]
+    pub(super) profile: super::profile::Map,
     code: Vec<u32>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
@@ -156,8 +158,15 @@ pub(crate) struct Assembler {
 }
 
 impl Assembler {
+    #[cfg(feature = "jit-profile")]
+    pub(super) fn byte_offset(&self) -> usize {
+        std::mem::size_of_val(self.code.as_slice())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(feature = "jit-profile")]
+            profile: super::profile::Map::default(),
             code: Vec::with_capacity(256),
             labels: Vec::with_capacity(32),
             fixups: Vec::with_capacity(32),
@@ -815,6 +824,8 @@ impl Assembler {
 
     /// `LDRB rt, [base, slot_idx * 16]` using `tmp` if offset >= 4096.
     pub(crate) fn ldrb_slot(&mut self, rt: Reg, base: Reg, slot_idx: u32, tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = slot_idx * 16;
         if off < 4096 {
             self.ldrb(rt, base, off);
@@ -822,10 +833,14 @@ impl Assembler {
             self.slot_addr(tmp, base, slot_idx);
             self.ldrb(rt, tmp, 0);
         }
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "tag");
     }
 
     /// `LDR rt, [base, slot_idx * 16 + 8]` using `tmp` if offset >= 32768.
     pub(crate) fn ldr_slot_payload(&mut self, rt: Reg, base: Reg, slot_idx: u32, tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = slot_idx * 16 + 8;
         if off < 32768 {
             self.ldr(rt, base, off);
@@ -833,10 +848,14 @@ impl Assembler {
             self.slot_addr(tmp, base, slot_idx);
             self.ldr(rt, tmp, 8);
         }
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "load");
     }
 
     /// `LDR dt, [base, slot_idx * 16 + 8]`.
     pub(crate) fn ldr_slot_f64(&mut self, dt: FReg, base: Reg, slot_idx: u32, tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = slot_idx * 16 + 8;
         if off < 32768 {
             self.ldr_d(dt, base, off);
@@ -844,10 +863,14 @@ impl Assembler {
             self.slot_addr(tmp, base, slot_idx);
             self.ldr_d(dt, tmp, 8);
         }
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "load");
     }
 
     /// Load 16-byte pair `(lo, hi)` from `[base, slot_idx * 16]`.
     pub(crate) fn ldp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = (slot_idx * 16) as i32;
         if off <= 504 {
             self.ldp(lo, hi, base, off);
@@ -855,10 +878,14 @@ impl Assembler {
             self.slot_addr(tmp, base, slot_idx);
             self.ldp(lo, hi, tmp, 0);
         }
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "load");
     }
 
     /// Store 16-byte pair `(lo, hi)` into `[base, slot_idx * 16]`.
     pub(crate) fn stp_slot(&mut self, lo: Reg, hi: Reg, base: Reg, slot_idx: u32, tmp: Reg) {
+        #[cfg(feature = "jit-profile")]
+        let start = self.byte_offset();
         let off = (slot_idx * 16) as i32;
         if off <= 504 {
             self.stp(lo, hi, base, off);
@@ -866,6 +893,8 @@ impl Assembler {
             self.slot_addr(tmp, base, slot_idx);
             self.stp(lo, hi, tmp, 0);
         }
+        #[cfg(feature = "jit-profile")]
+        self.span(start, "store");
     }
 
     // ---- Portable Macro-Ops Shared with `asm_x86_64` -----------------------

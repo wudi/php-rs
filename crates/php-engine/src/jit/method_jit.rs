@@ -463,7 +463,11 @@ pub(crate) fn compile_method(
     });
     let meta_ptr = (&*meta as *const MethodMeta) as usize;
 
+    #[cfg(feature = "jit-profile")]
+    let mut map = super::profile::Map::default();
     let (code, offsets, pinned_consts, pinned_masks, pinned_names, cold_sites) = emit_method_code(
+        #[cfg(feature = "jit-profile")]
+        &mut map,
         vm,
         func,
         oa,
@@ -476,6 +480,8 @@ pub(crate) fn compile_method(
     )?;
 
     let entry_ptr = emit_code(&code)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(entry_ptr, code.len(), "framed", func, oa);
     oa.jit().published(vm, oa);
     let ip_offsets = offsets.into_boxed_slice();
     meta.code_base = entry_ptr as usize;
@@ -519,7 +525,11 @@ pub(crate) fn compile_frameless_method(
     });
     let meta_ptr = (&*meta as *const FramelessMeta) as usize;
 
+    #[cfg(feature = "jit-profile")]
+    let mut map = super::profile::Map::default();
     let (code, _offsets, pinned_consts, pinned_masks, pinned_names, cold_sites) = emit_method_code(
+        #[cfg(feature = "jit-profile")]
+        &mut map,
         vm,
         func,
         oa_ref,
@@ -536,6 +546,8 @@ pub(crate) fn compile_frameless_method(
     )?;
 
     let entry_ptr = emit_code(&code)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(entry_ptr, code.len(), "frameless", func, oa_ref);
     oa_ref.jit().published(vm, oa_ref);
     Some(CompiledFrameless {
         entry: unsafe { std::mem::transmute::<*const u8, FramelessEntryFn>(entry_ptr) },
@@ -555,6 +567,7 @@ pub(crate) fn compile_frameless_method(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn emit_method_code(
+    #[cfg(feature = "jit-profile")] map: &mut super::profile::Map,
     vm: &Vm<'_>,
     func: &FuncRef,
     oa: &OpArray,
@@ -764,6 +777,8 @@ fn emit_method_code(
 
     while ip < ops.len() {
         a.bind(op_labels[ip]);
+        #[cfg(feature = "jit-profile")]
+        a.region("body", Some(ip));
 
         // 1. Virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`)!
         if let Some(vcall) = virtual_builtins.get(&ip) {
@@ -4442,6 +4457,8 @@ fn emit_method_code(
     }
 
     // Fallthrough past end of ops
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     if mode.is_frameless() {
         load_out_ret(&mut a, MJ_SCR3);
         a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
@@ -4457,6 +4474,8 @@ fn emit_method_code(
     // ---- Out-of-line Slow-Path Stubs ---------------------------------------
     for site in &slow_sites {
         a.bind(site.label);
+        #[cfg(feature = "jit-profile")]
+        a.region("slow", Some(site.ip));
         if site.exit_only && !mode.is_frameless() {
             a.mov_imm64(RET0, site.ip as u64);
             a.b(lbl_exit_interp);
@@ -4478,6 +4497,8 @@ fn emit_method_code(
 
     // ---- O(1) Native IP Dispatch Table Jump (Framed mode) ------------------
     a.bind(lbl_dispatch_ip);
+    #[cfg(feature = "jit-profile")]
+    a.region("dispatch", None);
     if !mode.is_frameless() {
         a.mov_imm64(MJ_SCR3, framed_meta_ptr as u64);
         a.ldr(MJ_SCR1, MJ_SCR3, 16);
@@ -4492,6 +4513,8 @@ fn emit_method_code(
 
     // ---- Shared Inline Refcount Helpers ------------------------------------
     a.bind(lbl_stub_clone);
+    #[cfg(feature = "jit-profile")]
+    a.region("retain", None);
     {
         let lbl_inc_rc = a.label();
         let lbl_c_clone = a.label();
@@ -4522,6 +4545,8 @@ fn emit_method_code(
     }
 
     a.bind(lbl_stub_drop);
+    #[cfg(feature = "jit-profile")]
+    a.region("release", None);
     {
         let lbl_dec_rc = a.label();
         let lbl_c_drop = a.label();
@@ -4564,6 +4589,8 @@ fn emit_method_code(
 
     // ---- Exit Epilogues ----------------------------------------------------
     a.bind(lbl_exit_return);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     if let EmitMode::Frameless {
         meta_ptr,
         num_slots,
@@ -4589,17 +4616,23 @@ fn emit_method_code(
             lbl_exit_frame_done_no_cleanup,
         );
         // Only returns that stayed native reset the side-exit streak.
+        #[cfg(feature = "jit-profile")]
+        a.region("return", None);
         let offset = std::mem::offset_of!(FramelessMeta, consecutive_exits) as u32;
         a.mov_imm64(MJ_SCR3, meta_ptr as u64);
         a.mov_imm64(MJ_SCR0, 0);
         a.str_w(MJ_SCR0, MJ_SCR3, offset);
     }
     a.bind(lbl_exit_return_no_cleanup);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     a.mov_imm64(RET0, METHOD_EXIT_RETURN as u64);
     a.mov(RET1, MJ_TIMEOUT);
     a.emit_func_epilogue(frame_size);
 
     a.bind(lbl_exit_frame_done);
+    #[cfg(feature = "jit-profile")]
+    a.region("unwind", None);
     if let EmitMode::Frameless {
         num_slots,
         num_fe_iters,
@@ -4626,9 +4659,15 @@ fn emit_method_code(
     a.emit_func_epilogue(frame_size);
 
     a.bind(lbl_exit_interp);
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", None);
     a.mov(RET1, MJ_TIMEOUT);
     a.emit_func_epilogue(frame_size);
 
+    #[cfg(feature = "jit-profile")]
+    {
+        *map = std::mem::take(&mut a.profile);
+    }
     let (code, offsets) = a.finish_with_labels(&op_labels)?;
     // The builtin, leaf and direct-call passes can observe the same site.
     cold_sites.sort_unstable();
@@ -4661,6 +4700,8 @@ fn emit_frameless_slot_cleanup(
     if num_slots == 0 {
         return;
     }
+    #[cfg(feature = "jit-profile")]
+    a.region("cleanup", None);
     a.mov(MJ_THIS, MJ_SLOTS);
     a.mov_imm64(MJ_THIS_PROPS, num_slots as u64);
     let lbl_loop = a.label();
@@ -4670,6 +4711,8 @@ fn emit_frameless_slot_cleanup(
     let lbl_c_cleanup = a.label();
 
     a.bind(lbl_loop);
+    #[cfg(feature = "jit-profile")]
+    let tag = a.byte_offset();
     a.ldrb(MJ_SCR0, MJ_THIS, 0);
     a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
     a.b_cond(Cond::Eq, lbl_next);
@@ -4681,6 +4724,8 @@ fn emit_frameless_slot_cleanup(
     let lbl_check_arr = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
     a.b_cond(Cond::Hs, lbl_check_arr);
+    #[cfg(feature = "jit-profile")]
+    a.span(tag, "guard");
     a.ldr(ARG0, MJ_THIS, 0);
     a.ldr(ARG1, MJ_THIS, 8);
     a.bl(lbl_stub_drop);
@@ -4691,18 +4736,24 @@ fn emit_frameless_slot_cleanup(
     let lbl_check_obj = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
     a.b_cond(Cond::Ne, lbl_check_obj);
+    #[cfg(feature = "jit-profile")]
+    let arr = a.byte_offset();
     a.ldr(MJ_SCR1, MJ_THIS, 8);
     a.ldr(MJ_SCR2, MJ_SCR1, 0);
     a.cmp_imm(MJ_SCR2, 1);
     a.b_cond(Cond::Eq, lbl_c_cleanup);
     a.sub_imm(MJ_SCR2, MJ_SCR2, 1);
     a.str(MJ_SCR2, MJ_SCR1, 0);
+    #[cfg(feature = "jit-profile")]
+    a.span(arr, "release");
     a.b(lbl_write_undef);
 
     a.bind(lbl_check_obj);
     // Obj (`tag == tag_obj`) with `rc > 1 && gc_idx != 0`: inline decrement, ZERO C call!
     a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
     a.b_cond(Cond::Ne, lbl_c_cleanup);
+    #[cfg(feature = "jit-profile")]
+    let obj = a.byte_offset();
     a.ldr(MJ_SCR1, MJ_THIS, 8);
     a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
     a.cbz_w(MJ_SCR2, lbl_c_cleanup);
@@ -4711,11 +4762,17 @@ fn emit_frameless_slot_cleanup(
     a.b_cond(Cond::Eq, lbl_c_cleanup);
     a.sub_imm(MJ_SCR2, MJ_SCR2, 1);
     a.str(MJ_SCR2, MJ_SCR1, 0);
+    #[cfg(feature = "jit-profile")]
+    a.span(obj, "release");
 
     a.bind(lbl_write_undef);
+    #[cfg(feature = "jit-profile")]
+    let store = a.byte_offset();
     a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
     a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
     a.stp(MJ_SCR3, MJ_SCR4, MJ_THIS, 0);
+    #[cfg(feature = "jit-profile")]
+    a.span(store, "store");
 
     a.bind(lbl_next);
     a.add_imm(MJ_THIS, MJ_THIS, 16);
@@ -7901,6 +7958,8 @@ fn emit_op_slow(
     lbl_exit_return_no_cleanup: Label,
     lbl_exit_frame_done_no_cleanup: Label,
 ) {
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", Some(ip));
     match mode {
         EmitMode::Framed => {
             a.mov(ARG0, MJ_VM);
@@ -8205,6 +8264,8 @@ fn emit_guard_typed_slot(
     decl_ce: Option<ClassId>,
     slow: Label,
 ) {
+    #[cfg(feature = "jit-profile")]
+    let start = a.byte_offset();
     let tag_mask = type_decl_fast_tag_mask(abi, ty);
     let lbl_ok = a.label();
     a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
@@ -8250,6 +8311,8 @@ fn emit_guard_typed_slot(
     }
     a.b(slow);
     a.bind(lbl_ok);
+    #[cfg(feature = "jit-profile")]
+    a.span(start, "guard");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8376,9 +8439,13 @@ fn emit_load_const_cloned(
 }
 
 fn emit_guard_scalar_slot(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, slow: Label) {
+    #[cfg(feature = "jit-profile")]
+    let start = a.byte_offset();
     a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
     a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
     a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+    #[cfg(feature = "jit-profile")]
+    a.span(start, "guard");
 }
 
 fn emit_guard_safe_overwrite_or_str(
@@ -8388,11 +8455,15 @@ fn emit_guard_safe_overwrite_or_str(
     slot_idx: u32,
     slow: Label,
 ) {
+    #[cfg(feature = "jit-profile")]
+    let start = a.byte_offset();
     // Allow Undef/Null/Bool/Long/Double/Str/Arr/Obj (all < 32); reject Ref/Indirect/Res/Enum/Lazy.
     a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
     let safe_mask = abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
     a.mov_imm64(MJ_SCR1, safe_mask as u64);
     a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+    #[cfg(feature = "jit-profile")]
+    a.span(start, "guard");
 }
 
 /// Overwrite `base[slot_idx]` with the owned new `Zval` in `(RET0, RET1)`, then

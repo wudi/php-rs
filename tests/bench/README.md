@@ -86,6 +86,10 @@ and full parsing (`parse`) separately. Several measurements include scanning.
 
 ## VM profiling
 
+The [engine CPU profiler](engine_profile/README.md) records native PCs and
+JIT byte ranges. Regroup one capture by work, PHP function, opcode, native
+symbol or source location. It uses a dedicated optimized build.
+
 Use a separate build to collect dispatch and call counts. The self-test runs
 without a corpus. The `--calls` report uses the full framework corpus.
 

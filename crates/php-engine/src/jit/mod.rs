@@ -12,6 +12,13 @@
 //! On WASI and other targets, `OpArrayJit` compiles to a zero-overhead stub.
 
 #[cfg(all(
+    feature = "jit-profile",
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod profile;
+
+#[cfg(all(
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]

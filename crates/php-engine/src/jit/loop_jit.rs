@@ -1662,6 +1662,8 @@ pub(crate) fn compile_loop(
     let mut ip = header_ip;
     while ip <= backedge_ip {
         a.bind(ip_labels[ip - header_ip]);
+        #[cfg(feature = "jit-profile")]
+        a.region("body", Some(ip));
         let op = &ops[ip];
 
         match op.code {
@@ -2523,6 +2525,8 @@ pub(crate) fn compile_loop(
     a.b(fallthrough_lbl);
 
     // ---- Emit Normal External Exits ----
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     let mut sorted_exits: Vec<(usize, Label)> = external_exits.into_iter().collect();
     sorted_exits.sort_unstable_by_key(|(target, _)| *target);
     for (target_ip, lbl) in sorted_exits {
@@ -2549,6 +2553,8 @@ pub(crate) fn compile_loop(
     // ---- Emit Deoptimization Side-Exits ----
     for site in deopt_sites {
         a.bind(site.label);
+        #[cfg(feature = "jit-profile")]
+        a.region("slow", Some(site.exit_ip));
         emit_sync_written_cvs(&mut a, abi, &sorted_cvs);
         for &(tmp_slot, loc, ty) in &site.live_tmps {
             emit_store_zval_to_slot(&mut a, abi, tmp_slot, loc, ty);
@@ -2581,18 +2587,26 @@ pub(crate) fn compile_loop(
 
     // ---- Pre-header Deopt (zero slots modified!) ----
     a.bind(preheader_deopt);
+    #[cfg(feature = "jit-profile")]
+    a.region("slow", Some(header_ip));
     a.mov_imm64(RET0, header_ip as u64);
     a.mov(RET1, REG_TIMEOUT);
 
     // ---- Shared Epilogue ----
     a.bind(epilogue);
+    #[cfg(feature = "jit-profile")]
+    a.region("return", None);
     a.emit_loop_epilogue(frame_size);
 
     if tmps.stack_next > tmps.stack_limit {
         return None;
     }
+    #[cfg(feature = "jit-profile")]
+    let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
     let ptr = emit_code(&words)?;
+    #[cfg(feature = "jit-profile")]
+    map.publish(ptr, words.len(), "loop", &frame.func, oa);
     Some(unsafe { std::mem::transmute::<*const u8, LoopEntryFn>(ptr) })
 }
 
