@@ -4710,6 +4710,35 @@ fn emit_frameless_slot_cleanup(
     let lbl_done = a.label();
     let lbl_c_cleanup = a.label();
 
+    // Early returns can leave most of the frame untouched. Trim complete
+    // groups of Undef from the end, reading only the initialized tag bytes.
+    // Keep the entire first mixed group in the forward pass so owners and
+    // the destructor fallback still see slots in their original order.
+    const GROUP: u32 = 8;
+    if num_slots >= GROUP {
+        let trim = a.label();
+        a.slot_addr(MJ_SCR1, MJ_SLOTS, num_slots);
+        a.bind(trim);
+        a.sub_imm(MJ_SCR1, MJ_SCR1, (GROUP * 16) as u16);
+        #[cfg(feature = "jit-profile")]
+        let start = a.byte_offset();
+        for i in (0..GROUP).rev() {
+            a.ldrb(MJ_SCR0, MJ_SCR1, i * 16);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+            a.b_cond(Cond::Ne, lbl_loop);
+        }
+        #[cfg(feature = "jit-profile")]
+        a.span(start, "guard");
+        a.sub_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, GROUP as u16);
+        if num_slots >= 2 * GROUP {
+            a.cmp_imm(MJ_THIS_PROPS, GROUP as u16);
+            a.b_cond(Cond::Hs, trim);
+        }
+        if num_slots.is_multiple_of(GROUP) {
+            a.b(lbl_done);
+        }
+    }
+
     a.bind(lbl_loop);
     #[cfg(feature = "jit-profile")]
     let tag = a.byte_offset();
