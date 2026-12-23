@@ -2463,7 +2463,9 @@ pub(crate) unsafe extern "C" fn jit_new_plain_obj(
 }
 
 /// On-stack native `foreach` iterator state (32 bytes per active loop in JIT frame).
-/// `arr_ptr == 0` means inactive; otherwise `arr_ptr` is an owned `ArrayHandle` raw payload.
+/// A nonzero `arr_ptr` owns a raw `ArrayHandle`. With no array, position zero
+/// means inactive and position one denotes an exhausted single-string snapshot.
+/// In that case the iterator TMP owns the string until FE_FREE or materialization.
 /// When the iterated array is packed & inline, `packed_ptr`/`packed_len` expose its
 /// immutable `ArraySlot<Zval>` buffer for zero-C-call inline native `FeFetchR`!
 #[repr(C)]
@@ -2473,6 +2475,54 @@ pub(crate) struct JitFeIter {
     pub(crate) pos: usize,
     pub(crate) packed_ptr: usize,
     pub(crate) packed_len: usize,
+}
+
+/// Scalar-replace a one-piece split consumed by a by-value loop. Keep
+/// the snapshot's extra string owner even across callbacks.
+/// A miss leaves every slot untouched.
+///
+/// # Safety
+/// The emitter passes live slots with distinct outputs and a scalar snapshot
+/// slot. A null remaining pointer means the loop consumes a temporary.
+/// The input can alias an output, so finish reading it before writing.
+pub(crate) unsafe extern "C" fn jit_explode_singleton(
+    vm: *const Vm<'_>,
+    delimiter: u8,
+    input: *const Zval,
+    remaining: *mut Zval,
+    value: *mut Zval,
+    snapshot: *mut Zval,
+) -> usize {
+    let vm = unsafe { &*vm };
+    let Zval::Str(s) = (unsafe { &*input }) else {
+        return 0;
+    };
+    // Bound the duplicate scan on misses, especially for long final fields.
+    if s.len() > 128
+        || memchr::memchr(delimiter, s).is_some()
+        || !vm.can_enter_direct_call()
+        || !vm.can_omit_prefix_frame()
+        || vm.abandoning
+        || (!remaining.is_null()
+            && !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*remaining }))
+        || !crate::vm::execute::slot_is_safe_overwrite(unsafe { &*value })
+    {
+        return 0;
+    }
+    // Match explode_parts, including its interned empty result.
+    let piece = if s.is_empty() {
+        ZStr::interned_empty()
+    } else {
+        s.clone()
+    };
+    unsafe {
+        if !remaining.is_null() {
+            *remaining = Zval::Arr(ArrayHandle::empty_next_free_1());
+        }
+        *value = Zval::Str(piece.clone());
+        *snapshot = Zval::Str(piece);
+    }
+    1
 }
 
 /// Start a by-value `foreach` on `*arr_slot` directly into an on-stack `JitFeIter`
@@ -2528,7 +2578,7 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
 ) -> usize {
     let fe = unsafe { &mut *fe };
     if fe.arr_ptr == 0 {
-        return 2;
+        return if fe.pos == 1 { 1 } else { 2 };
     }
     let dst = unsafe { &mut *dst_val };
     if !crate::vm::execute::can_release_slot(dst) {
@@ -2551,13 +2601,22 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
     0
 }
 
+/// Explicit FE_FREE also releases the iterator TMP. On early native exits
+/// the common slot cleanup already owns this job.
+pub(crate) unsafe extern "C" fn jit_fe_finish_inline(fe: *mut JitFeIter, slot: *mut Zval) {
+    unsafe {
+        jit_fe_free_inline(fe);
+        *slot = Zval::Undef;
+    }
+}
+
 /// Release an on-stack `JitFeIter` (no-op if already inactive).
 pub(crate) unsafe extern "C" fn jit_fe_free_inline(fe: *mut JitFeIter) {
     let fe = unsafe { &mut *fe };
     let ptr = fe.arr_ptr;
+    fe.pos = 0;
     if ptr != 0 {
         fe.arr_ptr = 0;
-        fe.pos = 0;
         fe.packed_ptr = 0;
         fe.packed_len = 0;
         let handle = unsafe { std::mem::transmute::<usize, ArrayHandle>(ptr) };
@@ -3056,18 +3115,26 @@ unsafe fn push_materialized_frameless_frame(
         let fe_slice =
             unsafe { std::slice::from_raw_parts_mut(pkt.fe_iters, meta.fe_iter_tmps.len()) };
         for (fe, &iter_tmp) in fe_slice.iter_mut().zip(meta.fe_iter_tmps.iter()) {
-            if fe.arr_ptr != 0 {
-                let arr = unsafe { std::mem::transmute::<usize, ArrayHandle>(fe.arr_ptr) };
-                let pos = fe.pos;
-                fe.arr_ptr = 0;
-                fe.pos = 0;
-                fe.packed_ptr = 0;
-                fe.packed_len = 0;
-                frame
-                    .cold_mut()
-                    .iters
-                    .push((iter_tmp, crate::vm::iter::FeIter::Arr { arr, pos }));
-            }
+            let pos = fe.pos;
+            let arr = if fe.arr_ptr != 0 {
+                unsafe { std::mem::transmute::<usize, ArrayHandle>(fe.arr_ptr) }
+            } else if pos == 1 {
+                // Restore the normal VM iterator for exception cleanup and
+                // nested resumes. The first (and only) element was consumed.
+                let slot = &mut frame.slots[iter_tmp as usize];
+                let piece = std::mem::replace(slot, Zval::Long(0));
+                ArrayHandle::new(ZArray::from_exact_values(std::iter::once(piece)))
+            } else {
+                continue;
+            };
+            fe.arr_ptr = 0;
+            fe.pos = 0;
+            fe.packed_ptr = 0;
+            fe.packed_len = 0;
+            frame
+                .cold_mut()
+                .iters
+                .push((iter_tmp, crate::vm::iter::FeIter::Arr { arr, pos }));
         }
     }
     if let Some(caller) = vm.frames.last_mut() {

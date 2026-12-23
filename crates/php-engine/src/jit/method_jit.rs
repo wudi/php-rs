@@ -30,16 +30,16 @@ use super::abi::{
     jit_assign_static_prop, jit_bind_static_closure, jit_bind_static_frameless, jit_case_dispatch,
     jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop,
     jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
-    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_free_framed, jit_fe_free_inline,
-    jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_dim_r, jit_fetch_obj_r_poly,
-    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
-    jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_num_arith, jit_num_cmp, jit_prepare_closure_call,
-    jit_prepare_method_call, jit_reset_frameless_slots, jit_restore_closure_obj,
-    jit_resume_materialized_parent, jit_rope_op, jit_str_eq_raw, jit_str_len1_truthy,
-    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
-    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
-    jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
+    jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
+    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
+    jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce, jit_is_callable_obj,
+    jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith, jit_num_cmp,
+    jit_prepare_closure_call, jit_prepare_method_call, jit_reset_frameless_slots,
+    jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op, jit_str_eq_raw,
+    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
+    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
+    jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -767,6 +767,9 @@ fn emit_method_code(
 
         // 1. Virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`)!
         if let Some(vcall) = virtual_builtins.get(&ip) {
+            if mode.is_frameless() && vcall.builtin == FastBuiltin::Explode {
+                emit_split_loop(&mut a, oa, vcall, fe_iter_tmps, &op_labels);
+            }
             emit_virtual_builtin_call(
                 &mut a,
                 abi,
@@ -3308,8 +3311,8 @@ fn emit_method_code(
                         if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
                             let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
                             a.add_imm(ARG0, SP, fe_off as u16);
-                            a.call_abs(CALL_TMP, jit_fe_free_inline as *const () as usize);
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, iter);
+                            a.slot_addr(ARG1, MJ_SLOTS, iter);
+                            a.call_abs(CALL_TMP, jit_fe_finish_inline as *const () as usize);
                         } else {
                             emit_op_slow(
                                 &mut a,
@@ -6386,6 +6389,135 @@ fn emit_virtual_inter_ops(
             }
         }
     }
+}
+
+/// For a one-piece split, the first iteration consumes the entire array.
+/// Keep the original code at every label: the ternary's other arm, loop
+/// backedges, and splits with actual delimiters still use those instructions.
+fn emit_split_loop(
+    a: &mut Assembler,
+    oa: &OpArray,
+    call: &VirtualBuiltinCall,
+    fe_tmps: &[u32],
+    labels: &[Label],
+) {
+    let [
+        VirtualArg::Op(Operand::Const(sep)),
+        VirtualArg::Op(Operand::Cv(src)),
+    ] = call.args.as_slice()
+    else {
+        return;
+    };
+    let Some(Zval::Str(sep)) = oa.literals.get(*sep as usize) else {
+        return;
+    };
+    let [delimiter] = sep.as_bytes() else { return };
+    let ops = &oa.ops;
+    let invoke = &ops[call.do_ip];
+    if call.do_ip != call.init_ip + 3
+        || !matches!(invoke.result, Operand::Tmp(_))
+        || invoke.ext & crate::compile::stmt::RESULT_UNUSED != 0
+    {
+        return;
+    }
+    let mut ip = call.do_ip + 1;
+    let mut result = invoke.result;
+    if let Some(copy) = ops.get(ip)
+        && copy.code == Opcode::QmAssign
+        && copy.op1 == result
+        && matches!(copy.result, Operand::Tmp(_))
+    {
+        ip += 1;
+        result = copy.result;
+    }
+    // Either FE_RESET_R consumes the split directly, or a local holds it
+    // until unset($local[$key]) removes the only bucket. No PHP code can
+    // observe the intermediate array in either sequence.
+    let remaining = match ops.get(ip) {
+        Some(op) if op.code == Opcode::Assign && op.op2 == result && op.result.is_unused() => {
+            let Operand::Cv(array) = op.op1 else { return };
+            ip += 1;
+            Some(array)
+        }
+        _ => None,
+    };
+    let Some([reset, fetch, ..]) = ops.get(ip..) else {
+        return;
+    };
+    let (Operand::Tmp(iter), Operand::Cv(value)) = (reset.result, fetch.op2) else {
+        return;
+    };
+    if reset.code != Opcode::FeResetR
+        || reset.op1 != remaining.map_or(result, Operand::Cv)
+        || fetch.code != Opcode::FeFetchR
+        || fetch.op1 != reset.result
+        || !matches!(fetch.result, Operand::Tmp(_) | Operand::Unused)
+    {
+        return;
+    }
+    ip += 2;
+    let key_dst = if let Some(array) = remaining {
+        let Some([key, unset, ..]) = ops.get(ip..) else {
+            return;
+        };
+        let Operand::Cv(index) = key.op1 else { return };
+        if fetch.result.is_unused()
+            || key.code != Opcode::Assign
+            || key.op2 != fetch.result
+            || !key.result.is_unused()
+            || unset.code != Opcode::UnsetDim
+            || unset.op1 != reset.op1
+            || unset.op2 != key.op1
+            || array == index
+            || array == value
+            || value == index
+        {
+            return;
+        }
+        ip += 2;
+        key.op1
+    } else {
+        fetch.result
+    };
+    let Some(&body) = labels.get(ip) else { return };
+    let Some(fe_idx) = fe_tmps.iter().position(|&t| t == iter) else {
+        return;
+    };
+    let fe_off = OFF_FE_ITERS + fe_idx as u32 * FE_ITER_STRIDE;
+    let abi = ZvalAbi::get();
+    let miss = a.label();
+    // No hidden releases or references in the bypassed temporaries.
+    for operand in [invoke.result, result, reset.result, fetch.result] {
+        if let Operand::Tmp(slot) = operand {
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, slot, miss);
+        }
+    }
+    if let Operand::Cv(index) = key_dst {
+        emit_guard_scalar_slot(a, abi, MJ_SLOTS, index, miss);
+    }
+    a.ldr(MJ_SCR0, SP, fe_off);
+    a.cbnz(MJ_SCR0, miss);
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, u64::from(*delimiter));
+    a.slot_addr(ARG2, MJ_SLOTS, *src);
+    if let Some(array) = remaining {
+        a.slot_addr(ARG3, MJ_SLOTS, array);
+    } else {
+        a.mov_imm64(ARG3, 0);
+    }
+    a.slot_addr(ARG4, MJ_SLOTS, value);
+    a.slot_addr(ARG5, MJ_SLOTS, iter);
+    a.call_abs(CALL_TMP, jit_explode_singleton as *const () as usize);
+    a.cbz(RET0, miss);
+    a.mov_imm64(MJ_SCR0, 1);
+    a.str(MJ_SCR0, SP, fe_off + 8);
+    if let Operand::Cv(index) | Operand::Tmp(index) = key_dst {
+        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+        a.mov_imm64(MJ_SCR1, 0);
+        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, index, MJ_SCR3);
+    }
+    a.b(body);
+    a.bind(miss);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -228,7 +228,7 @@ impl super::ArrayHandle {
     }
 
     #[inline]
-    fn empty_next_free_1() -> Self {
+    pub(crate) fn empty_next_free_1() -> Self {
         thread_local! {
             static EMPTY_NEXT1: std::cell::OnceCell<super::owner::ArrayHandle> =
                 const { std::cell::OnceCell::new() };
