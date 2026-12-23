@@ -2036,14 +2036,18 @@ pub(crate) unsafe extern "C" fn jit_type_check_slow(slot: *const Zval, mask_bits
     usize::from(ok)
 }
 
-/// Direct fast-builtin evaluation for 1..=5 positional arguments (passed as a
-/// pointer array `*const *const Zval`). Works for `Cv`, `Const`, and `Tmp` args!
-/// Returns `1` on hit (`*out` written), `0` on miss (caller falls back cleanly).
+/// Evaluate a positional builtin without taking ownership of its arguments.
+/// Returns 1 after initializing `out`, or 0 without touching it.
+///
+/// # Safety
+/// The emitter fills `argc` consecutive, aligned pointer slots with shared
+/// borrows of live values. The slots and their referents must remain valid
+/// until return. The output scratch space must be disjoint from both.
 pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
     vm: *const Vm<'_>,
     builtin_u8: usize,
     argc: usize,
-    arg_ptrs: *const *const Zval,
+    arg_ptrs: *const &Zval,
     out: *mut Zval,
 ) -> usize {
     let Some(builtin) = crate::func::FastBuiltin::from_u8(builtin_u8 as u8) else {
@@ -2056,15 +2060,12 @@ pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
-    let mut vals = [&Zval::Undef; 5];
-    for (i, dst) in vals.iter_mut().take(argc).enumerate() {
-        let v = unsafe { &**arg_ptrs.add(i) };
-        if matches!(v, Zval::Undef | Zval::Ref(_)) {
-            return 0;
-        }
-        *dst = v;
+    // OFF_ARGV already holds exactly the slice the evaluator consumes.
+    let args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
+    if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
+        return 0;
     }
-    let Some(val) = vm.eval_fast_fused_builtin(builtin, &vals[..argc]) else {
+    let Some(val) = vm.eval_fast_fused_builtin(builtin, args) else {
         return 0;
     };
     if !matches!(

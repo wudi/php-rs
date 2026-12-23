@@ -6071,6 +6071,31 @@ fn emit_fetch_this_to_slot(a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
     a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR4);
 }
 
+fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
+    match arg {
+        VirtualArg::Op(opnd) => emit_operand_ptr(a, opnd, dst),
+        VirtualArg::ThisProp(slot) => a.slot_addr(dst, MJ_THIS_PROPS, slot as u32),
+    }
+}
+
+/// Top-level and nested calls share the same borrowed argument layout.
+/// Callers guard property access and keep all inputs live through the call.
+fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg], abort: Label) {
+    debug_assert!((1..=5).contains(&args.len()));
+    for (idx, &arg) in args.iter().enumerate() {
+        emit_varg_ptr(a, arg, MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
+    }
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, (builtin as u8) as u64);
+    a.mov_imm64(ARG2, args.len() as u64);
+    a.add_imm(ARG3, SP, OFF_ARGV as u16);
+    // The helper writes the result only on success. Abort never reads it.
+    a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+    a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
+    a.cbz(RET0, abort);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_virtual_inter_ops(
     a: &mut Assembler,
@@ -6225,21 +6250,7 @@ fn emit_virtual_inter_ops(
                     a.tst_w(MJ_SCR0, MJ_SCR1);
                     a.b_cond(Cond::Ne, lbl_abort);
                 }
-                for (idx, &arg) in args.iter().enumerate() {
-                    match arg {
-                        VirtualArg::Op(opnd) => emit_operand_ptr(a, opnd, MJ_SCR0),
-                        VirtualArg::ThisProp(ps) => a.slot_addr(MJ_SCR0, MJ_THIS_PROPS, ps as u32),
-                    }
-                    a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
-                }
-                emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
-                a.mov(ARG0, MJ_VM);
-                a.mov_imm64(ARG1, (*builtin as u8) as u64);
-                a.mov_imm64(ARG2, args.len() as u64);
-                a.add_imm(ARG3, SP, OFF_ARGV as u16);
-                a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
-                a.cbz(RET0, lbl_abort);
+                emit_fast_builtin(a, *builtin, args, lbl_abort);
                 a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
                 a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
                 a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
@@ -6321,11 +6332,6 @@ fn emit_virtual_builtin_call(
         pinned_consts,
         lbl_stub_clone,
     );
-
-    let emit_varg_ptr = |a: &mut Assembler, varg: VirtualArg, dst: Reg| match varg {
-        VirtualArg::Op(opnd) => emit_operand_ptr(a, opnd, dst),
-        VirtualArg::ThisProp(prop_slot) => a.slot_addr(dst, MJ_THIS_PROPS, prop_slot as u32),
-    };
 
     if let Some(matches_cv) = vcall.preg_matches_cv {
         emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
@@ -6513,18 +6519,7 @@ fn emit_virtual_builtin_call(
         a.call_abs(CALL_TMP, jit_strtr_3arg as *const () as usize);
         a.cbz(RET0, lbl_abort);
     } else {
-        for (idx, &arg) in vcall.args.iter().enumerate() {
-            emit_varg_ptr(a, arg, MJ_SCR0);
-            a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
-        }
-        emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
-        a.mov(ARG0, MJ_VM);
-        a.mov_imm64(ARG1, (vcall.builtin as u8) as u64);
-        a.mov_imm64(ARG2, vcall.args.len() as u64);
-        a.add_imm(ARG3, SP, OFF_ARGV as u16);
-        a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
-        a.cbz(RET0, lbl_abort);
+        emit_fast_builtin(a, vcall.builtin, &vcall.args, lbl_abort);
     }
 
     for &arg in &vcall.args {
