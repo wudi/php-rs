@@ -544,6 +544,11 @@ impl Assembler {
         );
     }
 
+    /// UXTB Wd, Wn (UBFM Wd, Wn, #0, #7).
+    pub(crate) fn uxtb(&mut self, rd: Reg, rn: Reg) {
+        self.emit(0x5300_1c00 | (rn.code() << 5) | rd.code());
+    }
+
     pub(crate) fn and(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.emit(0x8a00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }

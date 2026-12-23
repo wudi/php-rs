@@ -878,10 +878,8 @@ fn emit_method_code(
                 a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
                 a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
                 let lbl_done = a.label();
-                a.mov_imm64(MJ_SCR0, 0xFF);
-                a.and(MJ_SCR0, ARG0, MJ_SCR0);
-                a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-                a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+                a.uxtb(MJ_SCR0, ARG0);
+                a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
                 a.bl(lbl_stub_drop);
                 a.bind(lbl_done);
             }
@@ -1092,9 +1090,7 @@ fn emit_method_code(
                             .get(cv as usize)
                             .map_or(0, std::cell::Cell::get);
                         let decl_ce = resolve_single_type_class_id(vm, scope_id, ty);
-                        emit_guard_typed_slot(
-                            &mut a, abi, MJ_SLOTS, cv, ty, cached_ce, decl_ce, slow,
-                        );
+                        emit_guard_loaded_type(&mut a, abi, cv, ty, cached_ce, decl_ce, slow);
                     }
                     a.bind(lbl_done);
                 } else {
@@ -1372,10 +1368,13 @@ fn emit_method_code(
                             a.stp_slot(RET0, RET1, MJ_SLOTS, res, MJ_SCR3);
                             let lbl_skip_clone = a.label();
                             // Use MJ_SCR3 (never aliases RET0 on ARM64 or x86_64).
-                            a.mov_imm64(MJ_SCR3, 0xFF);
-                            a.and(MJ_SCR3, RET0, MJ_SCR3);
-                            a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-                            a.test_bit_nonzero(MJ_SCR1, MJ_SCR3, lbl_skip_clone);
+                            a.uxtb(MJ_SCR3, RET0);
+                            a.branch_tag(
+                                MJ_SCR3,
+                                abi.scalar_tag_mask,
+                                MJ_SCR1,
+                                InMask(lbl_skip_clone),
+                            );
                             a.bl(lbl_stub_clone);
                             a.bind(lbl_skip_clone);
                         }
@@ -1550,14 +1549,16 @@ fn emit_method_code(
                     if !fuse_branch && op.op1 != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    if let Operand::Tmp(src) = op.op1 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, src, slow);
-                    }
                     emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                    a.b_cond(Cond::Eq, slow);
+                    if matches!(op.op1, Operand::Tmp(_)) {
+                        // The same tag must be defined and safe to consume.
+                        a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
+                    } else {
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Eq, slow);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                        a.b_cond(Cond::Eq, slow);
+                    }
 
                     let lbl_true = a.label();
                     let lbl_false = a.label();
@@ -1568,10 +1569,8 @@ fn emit_method_code(
                             | (1u32 << abi.tag_arr)
                             | (1u32 << abi.tag_obj);
                         let lbl_check_res = a.label();
-                        a.mov_imm64(MJ_SCR1, non_res_mask as u64);
-                        a.test_bit_zero(MJ_SCR1, MJ_SCR0, lbl_check_res);
-                        a.mov_imm64(MJ_SCR1, tag_mask as u64);
-                        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_true);
+                        a.branch_tag(MJ_SCR0, non_res_mask, MJ_SCR1, OutsideMask(lbl_check_res));
+                        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
                         a.b(lbl_false);
                         a.bind(lbl_check_res);
                         emit_operand_ptr(&mut a, op.op1, ARG0);
@@ -1582,8 +1581,7 @@ fn emit_method_code(
                         a.cbz(RET0, lbl_false);
                         a.b(slow);
                     } else {
-                        a.mov_imm64(MJ_SCR1, tag_mask as u64);
-                        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_true);
+                        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
                         a.b(lbl_false);
                     }
 
@@ -3086,10 +3084,7 @@ fn emit_method_code(
                                 let lbl_check_elem = a.label();
                                 let lbl_store_val = a.label();
                                 let lbl_exhausted = a.label();
-                                let plain_mask = (abi.scalar_tag_mask & !(1u32 << abi.tag_undef))
-                                    | 0xFFFFu32
-                                    | (1u32 << abi.tag_arr)
-                                    | (1u32 << abi.tag_obj);
+                                let plain_mask = plain_tag_mask(abi);
                                 if op.result.is_unused() {
                                     // Extract `len` (mask off bit 63) and branch to Packed vs Hash loop!
                                     a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
@@ -3105,8 +3100,7 @@ fn emit_method_code(
                                     a.ldr(RET0, MJ_SCR5, 0);
                                     a.ldr(RET1, MJ_SCR5, 8);
                                     a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.mov_imm64(MJ_SCR5, 0xFF);
-                                    a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    a.uxtb(MJ_SCR5, RET0);
                                     a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
                                     a.b_cond(Cond::Eq, lbl_scan_packed);
                                     a.b(lbl_check_elem);
@@ -3119,8 +3113,7 @@ fn emit_method_code(
                                     a.ldr(RET0, MJ_SCR5, 0);
                                     a.ldr(RET1, MJ_SCR5, 8);
                                     a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.mov_imm64(MJ_SCR5, 0xFF);
-                                    a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    a.uxtb(MJ_SCR5, RET0);
                                     a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
                                     a.b_cond(Cond::Eq, lbl_scan_hash);
 
@@ -3146,8 +3139,7 @@ fn emit_method_code(
                                     a.ldr(RET0, MJ_SCR5, 0);
                                     a.ldr(RET1, MJ_SCR5, 8);
                                     a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.mov_imm64(MJ_SCR5, 0xFF);
-                                    a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                    a.uxtb(MJ_SCR5, RET0);
                                     a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
                                     a.b_cond(Cond::Eq, lbl_scan_packed);
                                     a.cmp_w_imm(MJ_SCR5, 32);
@@ -3169,8 +3161,7 @@ fn emit_method_code(
                                         a.ldr(RET0, MJ_SCR5, 0);
                                         a.add_imm(MJ_SCR1, MJ_SCR1, 1);
                                         // Use MJ_SCR2 (never aliases RET0 on ARM64 or x86_64).
-                                        a.mov_imm64(MJ_SCR2, 0xFF);
-                                        a.and(MJ_SCR2, RET0, MJ_SCR2);
+                                        a.uxtb(MJ_SCR2, RET0);
                                         a.cmp_w_imm(MJ_SCR2, abi.slot_tag_hole as u16);
                                         a.b_cond(Cond::Eq, lbl_scan_hash);
                                         a.cmp_w_imm(MJ_SCR2, 32);
@@ -3219,15 +3210,18 @@ fn emit_method_code(
                                         a.ldr(MJ_SCR3, SP, OFF_ARGV);
                                         a.ldr(RET0, MJ_SCR3, 0);
                                         a.ldr(RET1, MJ_SCR3, 8);
-                                        a.mov_imm64(MJ_SCR5, 0xFF);
-                                        a.and(MJ_SCR5, RET0, MJ_SCR5);
+                                        a.uxtb(MJ_SCR5, RET0);
                                     }
                                 }
                                 a.bind(lbl_store_val);
                                 // Clone non-scalar value inline via `lbl_stub_clone`
                                 let lbl_skip_clone = a.label();
-                                a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
-                                a.test_bit_nonzero(MJ_SCR4, MJ_SCR5, lbl_skip_clone);
+                                a.branch_tag(
+                                    MJ_SCR5,
+                                    abi.scalar_tag_mask,
+                                    MJ_SCR4,
+                                    InMask(lbl_skip_clone),
+                                );
                                 a.bl(lbl_stub_clone);
                                 a.bind(lbl_skip_clone);
                                 emit_overwrite_slot_and_drop(
@@ -4316,7 +4310,7 @@ fn emit_method_code(
                             &mut a,
                             abi,
                             literals,
-                            op.op1,
+                            ReturnOperand::Verified(op.op1),
                             slow,
                             lbl_stub_clone,
                             lbl_exit_return,
@@ -4404,7 +4398,7 @@ fn emit_method_code(
                                 &mut a,
                                 abi,
                                 literals,
-                                op1,
+                                ReturnOperand::Plain(op1),
                                 slow,
                                 lbl_stub_clone,
                                 lbl_exit_return,
@@ -4519,8 +4513,7 @@ fn emit_method_code(
         let lbl_inc_rc = a.label();
         let lbl_c_clone = a.label();
         let lbl_ret = a.label();
-        a.mov_imm64(MJ_SCR3, 0xFF);
-        a.and(MJ_SCR3, RET0, MJ_SCR3);
+        a.uxtb(MJ_SCR3, RET0);
         a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
         let lbl_not_str = a.label();
         a.b_cond(Cond::Hs, lbl_not_str);
@@ -4551,8 +4544,7 @@ fn emit_method_code(
         let lbl_dec_rc = a.label();
         let lbl_c_drop = a.label();
         let lbl_ret = a.label();
-        a.mov_imm64(MJ_SCR0, 0xFF);
-        a.and(MJ_SCR0, ARG0, MJ_SCR0);
+        a.uxtb(MJ_SCR0, ARG0);
         a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
         let lbl_not_str = a.label();
         a.b_cond(Cond::Hs, lbl_not_str);
@@ -4746,8 +4738,12 @@ fn emit_frameless_slot_cleanup(
     a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
     a.b_cond(Cond::Eq, lbl_next);
     // Scalar (`Null | Bool | Long | Double`): overwrite with Undef directly!
-    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_write_undef);
+    a.branch_tag(
+        MJ_SCR0,
+        abi.scalar_tag_mask,
+        MJ_SCR1,
+        InMask(lbl_write_undef),
+    );
 
     // Str (`tag < 16`): drop via `lbl_stub_drop` (NEVER runs PHP destructors!)
     let lbl_check_arr = a.label();
@@ -5621,23 +5617,11 @@ fn emit_inlined_leaf_call(
                 a.bind(lbl_got_props);
                 a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
                 // Check defined, non-ref, and optional return type tag mask.
-                a.mov_imm64(MJ_SCR3, 0xFF);
-                a.and(MJ_SCR3, RET0, MJ_SCR3);
-                a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
-                a.b_cond(Cond::Eq, slow_init);
-                a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-                a.b_cond(Cond::Eq, slow_init);
-                if let Some(tag_mask) = *required_tag_mask {
-                    a.mov_imm64(MJ_SCR4, tag_mask as u64);
-                    let lbl_type_ok = a.label();
-                    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_type_ok);
-                    a.b(slow_init);
-                    a.bind(lbl_type_ok);
-                }
+                a.uxtb(MJ_SCR3, RET0);
+                emit_guard_return_tag(a, abi, *required_tag_mask, slow_init);
                 if !result_unused && let Operand::Tmp(dst) = do_op.result {
                     let lbl_cloned = a.label();
-                    a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
-                    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_cloned);
+                    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_cloned));
                     a.bl(lbl_stub_clone);
                     a.bind(lbl_cloned);
                     if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
@@ -6350,22 +6334,10 @@ fn emit_virtual_inter_ops(
                     a.mov(MJ_SCR1, MJ_THIS_PROPS);
                 }
                 a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
-                a.mov_imm64(MJ_SCR3, 0xFF);
-                a.and(MJ_SCR3, RET0, MJ_SCR3);
-                a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
-                a.b_cond(Cond::Eq, lbl_abort);
-                a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-                a.b_cond(Cond::Eq, lbl_abort);
-                if let Some(tag_mask) = *required_tag_mask {
-                    a.mov_imm64(MJ_SCR4, tag_mask as u64);
-                    let lbl_ok = a.label();
-                    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_ok);
-                    a.b(lbl_abort);
-                    a.bind(lbl_ok);
-                }
+                a.uxtb(MJ_SCR3, RET0);
+                emit_guard_return_tag(a, abi, *required_tag_mask, lbl_abort);
                 let lbl_store = a.label();
-                a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
-                a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_store);
+                a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_store));
                 a.bl(lbl_stub_clone);
                 a.bind(lbl_store);
                 a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
@@ -6734,8 +6706,7 @@ fn emit_virtual_builtin_call(
         a.b_cond(Cond::Eq, lbl_abort);
         let lbl_true = a.label();
         let lbl_done_tc = a.label();
-        a.mov_imm64(MJ_SCR1, tag_mask as u64);
-        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_true);
+        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
         a.mov_imm64(MJ_SCR0, abi.raw_bool_false[0]);
         a.mov_imm64(MJ_SCR1, abi.raw_bool_false[1]);
         a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
@@ -6886,10 +6857,8 @@ fn emit_virtual_builtin_call(
         a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
         a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
         let lbl_done = a.label();
-        a.mov_imm64(MJ_SCR0, 0xFF);
-        a.and(MJ_SCR0, ARG0, MJ_SCR0);
-        a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+        a.uxtb(MJ_SCR0, ARG0);
+        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
         a.bl(lbl_stub_drop);
         a.bind(lbl_done);
     } else if let Operand::Tmp(dst) = do_op.result {
@@ -7408,11 +7377,14 @@ fn emit_virtual_user_call(
         a.mov_imm64(MJ_SCR1, abi.tag_undef as u64);
         a.mov_imm64(MJ_SCR2, 0);
         a.stp(MJ_SCR1, MJ_SCR2, MJ_SCR3, 0);
-        a.mov_imm64(MJ_SCR1, 0xFF);
-        a.and(MJ_SCR1, ARG0, MJ_SCR1);
-        a.mov_imm64(MJ_SCR2, abi.scalar_tag_mask as u64);
+        a.uxtb(MJ_SCR1, ARG0);
         let lbl_extra_next = a.label();
-        a.test_bit_nonzero(MJ_SCR2, MJ_SCR1, lbl_extra_next);
+        a.branch_tag(
+            MJ_SCR1,
+            abi.scalar_tag_mask,
+            MJ_SCR2,
+            InMask(lbl_extra_next),
+        );
         a.bl(lbl_stub_drop);
         a.cbz(RET0, lbl_extra_next);
         if !mode.is_frameless() {
@@ -7505,10 +7477,13 @@ fn emit_virtual_user_call(
     a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
     a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
     let lbl_unwind_drop_done = a.label();
-    a.mov_imm64(MJ_SCR0, 0xFF);
-    a.and(MJ_SCR0, ARG0, MJ_SCR0);
-    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_unwind_drop_done);
+    a.uxtb(MJ_SCR0, ARG0);
+    a.branch_tag(
+        MJ_SCR0,
+        abi.scalar_tag_mask,
+        MJ_SCR1,
+        InMask(lbl_unwind_drop_done),
+    );
     a.bl(lbl_stub_drop);
     a.bind(lbl_unwind_drop_done);
     // Exception/exit/bailout escaped from frameless callee!
@@ -7525,10 +7500,8 @@ fn emit_virtual_user_call(
         a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
         a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
         let lbl_done = a.label();
-        a.mov_imm64(MJ_SCR0, 0xFF);
-        a.and(MJ_SCR0, ARG0, MJ_SCR0);
-        a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+        a.uxtb(MJ_SCR0, ARG0);
+        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
         a.bl(lbl_stub_drop);
         a.bind(lbl_done);
     } else if let Operand::Tmp(dst) = do_op.result {
@@ -7836,8 +7809,7 @@ fn emit_guard_prop_write_type(
     a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
     a.b_cond(Cond::Eq, slow);
     if tag_mask != 0 {
-        a.mov_imm64(MJ_SCR1, tag_mask as u64);
-        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_ok);
+        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_ok));
     }
     if let Some(ce_id) = target_ce
         && matches!(rhs_op, Operand::Cv(_) | Operand::Tmp(_))
@@ -8199,15 +8171,13 @@ fn emit_clone_defined_prop_to_slot(
     slow: Label,
     lbl_stub_clone: Label,
 ) {
-    a.mov_imm64(MJ_SCR3, 0xFF);
-    a.and(MJ_SCR3, RET0, MJ_SCR3);
+    a.uxtb(MJ_SCR3, RET0);
     a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
     a.b_cond(Cond::Eq, slow);
     a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
     a.b_cond(Cond::Eq, slow);
     let lbl_store = a.label();
-    a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
-    a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_store);
+    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_store));
     a.bl(lbl_stub_clone);
     a.bind(lbl_store);
     a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
@@ -8275,18 +8245,19 @@ fn emit_guard_param_present_and_typed(
     slow: Label,
 ) {
     a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, slow);
     if let Some(ty) = ty {
-        emit_guard_typed_slot(a, abi, MJ_SLOTS, cv, ty, cached_ce, decl_ce, slow);
+        emit_guard_loaded_type(a, abi, cv, ty, cached_ce, decl_ce, slow);
+    } else {
+        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+        a.b_cond(Cond::Eq, slow);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_guard_typed_slot(
+/// MJ_SCR0 holds the tag of MJ_SLOTS[slot_idx]. Both the fast mask
+/// and the object path reject Undef and Ref, including missing arguments.
+fn emit_guard_loaded_type(
     a: &mut Assembler,
     abi: &ZvalAbi,
-    base: Reg,
     slot_idx: u32,
     ty: &TypeDecl,
     cached_ce: u32,
@@ -8296,21 +8267,17 @@ fn emit_guard_typed_slot(
     #[cfg(feature = "jit-profile")]
     let start = a.byte_offset();
     let tag_mask = type_decl_fast_tag_mask(abi, ty);
-    let lbl_ok = a.label();
-    a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, slow);
-    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-    a.b_cond(Cond::Eq, slow);
-    if tag_mask != 0 {
-        a.mov_imm64(MJ_SCR1, tag_mask as u64);
-        a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_ok);
-    }
     let check_callable = ty.mask & mask::CALLABLE != 0;
-    if cached_ce != 0 || decl_ce.is_some() || check_callable {
+    if cached_ce == 0 && decl_ce.is_none() && !check_callable {
+        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, OutsideMask(slow));
+    } else {
+        let lbl_ok = a.label();
+        if tag_mask != 0 {
+            a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_ok));
+        }
         a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
         a.b_cond(Cond::Ne, slow);
-        a.ldr_slot_payload(MJ_SCR1, base, slot_idx, MJ_SCR3);
+        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
         if cached_ce != 0 || decl_ce.is_some() {
             a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
             a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
@@ -8332,14 +8299,14 @@ fn emit_guard_typed_slot(
             }
         }
         if check_callable {
-            a.ldr_slot_payload(ARG0, base, slot_idx, MJ_SCR3);
+            a.ldr_slot_payload(ARG0, MJ_SLOTS, slot_idx, MJ_SCR3);
             a.add_imm(ARG0, ARG0, abi.zobj_rc_delta as u16);
             a.call_abs(CALL_TMP, jit_is_callable_obj as *const () as usize);
             a.cbnz(RET0, lbl_ok);
         }
+        a.b(slow);
+        a.bind(lbl_ok);
     }
-    a.b(slow);
-    a.bind(lbl_ok);
     #[cfg(feature = "jit-profile")]
     a.span(start, "guard");
 }
@@ -8357,7 +8324,8 @@ fn emit_guard_typed_operand(
 ) {
     match op {
         Operand::Cv(i) | Operand::Tmp(i) => {
-            emit_guard_typed_slot(a, abi, MJ_SLOTS, i, ty, cached_ce, decl_ce, slow);
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
+            emit_guard_loaded_type(a, abi, i, ty, cached_ce, decl_ce, slow);
         }
         Operand::Const(ci) => {
             let v = &literals[ci as usize];
@@ -8379,15 +8347,24 @@ fn emit_guard_typed_operand(
     }
 }
 
+enum ReturnOperand {
+    Plain(Operand),
+    Verified(Operand),
+}
+
 fn emit_inline_return_operand(
     a: &mut Assembler,
     abi: &ZvalAbi,
     literals: &[Zval],
-    op: Operand,
+    source: ReturnOperand,
     slow: Label,
     lbl_stub_clone: Label,
     lbl_exit_return: Label,
 ) {
+    let (op, verified) = match source {
+        ReturnOperand::Plain(op) => (op, false),
+        ReturnOperand::Verified(op) => (op, true),
+    };
     match op {
         Operand::Const(ci) if is_inline_literal_copyable(&literals[ci as usize]) => {
             emit_load_const_cloned(a, abi, &literals[ci as usize], RET0, RET1, lbl_stub_clone);
@@ -8396,39 +8373,30 @@ fn emit_inline_return_operand(
             a.str(RET1, MJ_SCR3, 8);
             a.b(lbl_exit_return);
         }
-        Operand::Tmp(i) => {
+        Operand::Tmp(i) | Operand::Cv(i) => {
             a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
-            a.mov_imm64(MJ_SCR3, 0xFF);
-            a.and(MJ_SCR3, RET0, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
-            a.b_cond(Cond::Eq, slow);
-            a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-            a.b_cond(Cond::Eq, slow);
-            load_out_ret(a, MJ_SCR3);
-            a.str(RET0, MJ_SCR3, 0);
-            a.str(RET1, MJ_SCR3, 8);
-            emit_store_undef(a, abi, MJ_SLOTS, i);
-            a.b(lbl_exit_return);
-        }
-        Operand::Cv(i) => {
-            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
-            a.mov_imm64(MJ_SCR3, 0xFF);
-            a.and(MJ_SCR3, RET0, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
-            a.b_cond(Cond::Eq, slow);
-            a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
-            a.b_cond(Cond::Eq, slow);
-            let lbl_clone_cv = a.label();
-            let move_mask = abi.scalar_tag_mask | 0xFFFFu32;
-            a.mov_imm64(MJ_SCR4, move_mask as u64);
-            a.test_bit_zero(MJ_SCR4, MJ_SCR3, lbl_clone_cv);
-            load_out_ret(a, MJ_SCR3);
-            a.str(RET0, MJ_SCR3, 0);
-            a.str(RET1, MJ_SCR3, 8);
-            emit_store_undef(a, abi, MJ_SLOTS, i);
-            a.b(lbl_exit_return);
-            a.bind(lbl_clone_cv);
-            a.bl(lbl_stub_clone);
+            let cv = matches!(op, Operand::Cv(_));
+            if cv || !verified {
+                a.uxtb(MJ_SCR3, RET0);
+                if !verified {
+                    emit_guard_return_tag(a, abi, None, slow);
+                }
+            }
+            // A fused VerifyReturnType has already rejected Undef and Ref.
+            // CV ownership still depends on the runtime tag.
+            if cv {
+                let clone = a.label();
+                let store = a.label();
+                let move_mask = abi.scalar_tag_mask | 0xFFFFu32;
+                a.branch_tag(MJ_SCR3, move_mask, MJ_SCR4, OutsideMask(clone));
+                emit_store_undef(a, abi, MJ_SLOTS, i);
+                a.b(store);
+                a.bind(clone);
+                a.bl(lbl_stub_clone);
+                a.bind(store);
+            } else {
+                emit_store_undef(a, abi, MJ_SLOTS, i);
+            }
             load_out_ret(a, MJ_SCR3);
             a.str(RET0, MJ_SCR3, 0);
             a.str(RET1, MJ_SCR3, 8);
@@ -8467,12 +8435,66 @@ fn emit_load_const_cloned(
     }
 }
 
+enum TagBranch {
+    InMask(Label),
+    OutsideMask(Label),
+}
+use TagBranch::{InMask, OutsideMask};
+
+impl Assembler {
+    /// Test a Zval tag against a compile-time mask. Preserve the tag for
+    /// subsequent class and ownership checks. Only scratch may be overwritten.
+    fn branch_tag(&mut self, tag: Reg, mask: u32, scratch: Reg, branch: TagBranch) {
+        debug_assert!(tag != scratch);
+        let first = mask.trailing_zeros();
+        let width = mask.count_ones();
+        let cond = if width == 1 {
+            self.cmp_w_imm(tag, first as u16);
+            Cond::Eq
+        } else if width > 0 && first + width == 32 - mask.leading_zeros() {
+            // For a contiguous run, unsigned (tag - first) < width also
+            // rejects tags below first by underflow. Derive bounds from
+            // the probed ABI rather than assuming any particular tag order.
+            let offset = if first == 0 {
+                tag
+            } else {
+                self.sub_imm(scratch, tag, first as u16);
+                scratch
+            };
+            self.cmp_w_imm(offset, width as u16);
+            Cond::Lo
+        } else {
+            self.mov_imm64(scratch, mask as u64);
+            match branch {
+                InMask(target) => self.test_bit_nonzero(scratch, tag, target),
+                OutsideMask(target) => self.test_bit_zero(scratch, tag, target),
+            }
+            return;
+        };
+        match branch {
+            InMask(target) => self.b_cond(cond, target),
+            OutsideMask(target) => self.b_cond(cond.invert(), target),
+        }
+    }
+}
+
+// A declared return mask only contains defined, non-reference tags.
+fn emit_guard_return_tag(a: &mut Assembler, abi: &ZvalAbi, required: Option<u32>, slow: Label) {
+    if let Some(mask) = required {
+        a.branch_tag(MJ_SCR3, mask, MJ_SCR4, OutsideMask(slow));
+    } else {
+        a.cmp_w_imm(MJ_SCR3, abi.tag_undef as u16);
+        a.b_cond(Cond::Eq, slow);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
+        a.b_cond(Cond::Eq, slow);
+    }
+}
+
 fn emit_guard_scalar_slot(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, slow: Label) {
     #[cfg(feature = "jit-profile")]
     let start = a.byte_offset();
     a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
-    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-    a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+    a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, OutsideMask(slow));
     #[cfg(feature = "jit-profile")]
     a.span(start, "guard");
 }
@@ -8489,8 +8511,7 @@ fn emit_guard_safe_overwrite_or_str(
     // Allow Undef/Null/Bool/Long/Double/Str/Arr/Obj (all < 32); reject Ref/Indirect/Res/Enum/Lazy.
     a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
     let safe_mask = abi.scalar_tag_mask | 0xFFFFu32 | (1u32 << abi.tag_arr) | (1u32 << abi.tag_obj);
-    a.mov_imm64(MJ_SCR1, safe_mask as u64);
-    a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+    a.branch_tag(MJ_SCR0, safe_mask, MJ_SCR1, OutsideMask(slow));
     #[cfg(feature = "jit-profile")]
     a.span(start, "guard");
 }
@@ -8506,17 +8527,17 @@ fn emit_overwrite_slot_and_drop(
     lbl_stub_drop: Label,
     dtor_exit: Label,
 ) {
-    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-    a.ldp_slot(ARG0, ARG1, base, slot_idx, MJ_SCR3);
-    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
-    a.stp_slot(MJ_SCR0, MJ_SCR1, base, slot_idx, MJ_SCR3);
+    // Keep the incoming pair in RET0/RET1 until the store. On AArch64
+    // they alias ARG0/ARG1, so stage the old owner in separate registers
+    // and prepare drop arguments only on the non-scalar path.
+    debug_assert!(matches!(base, MJ_SLOTS | MJ_THIS_PROPS | MJ_SCR5));
+    a.ldp_slot(MJ_SCR3, MJ_SCR4, base, slot_idx, MJ_SCR1);
+    a.stp_slot(RET0, RET1, base, slot_idx, MJ_SCR1);
     let lbl_done = a.label();
-    a.mov_imm64(MJ_SCR0, 0xFF);
-    a.and(MJ_SCR0, ARG0, MJ_SCR0);
-    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+    a.uxtb(MJ_SCR0, MJ_SCR3);
+    a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
+    a.mov(ARG0, MJ_SCR3);
+    a.mov(ARG1, MJ_SCR4);
     a.bl(lbl_stub_drop);
     a.cbnz(RET0, dtor_exit);
     a.bind(lbl_done);
@@ -8531,8 +8552,7 @@ fn emit_drop_slot_already_guarded(
 ) {
     let lbl_done = a.label();
     a.ldrb_slot(MJ_SCR0, base, slot_idx, MJ_SCR3);
-    a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_done);
+    a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
     a.ldp_slot(ARG0, ARG1, base, slot_idx, MJ_SCR3);
     a.bl(lbl_stub_drop);
     a.bind(lbl_done);
@@ -8569,6 +8589,13 @@ fn emit_consume_two_tmps(
     }
 }
 
+fn plain_tag_mask(abi: &ZvalAbi) -> u32 {
+    (abi.scalar_tag_mask & !(1u32 << abi.tag_undef))
+        | 0xFFFFu32
+        | (1u32 << abi.tag_arr)
+        | (1u32 << abi.tag_obj)
+}
+
 fn emit_guard_plain_value(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -8585,16 +8612,7 @@ fn emit_guard_plain_value(
         }
         Operand::Cv(i) | Operand::Tmp(i) => {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-            a.b_cond(Cond::Eq, slow);
-            a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-            a.b_cond(Cond::Eq, slow);
-            let plain_mask = (abi.scalar_tag_mask & !(1u32 << abi.tag_undef))
-                | 0xFFFFu32
-                | (1u32 << abi.tag_arr)
-                | (1u32 << abi.tag_obj);
-            a.mov_imm64(MJ_SCR1, plain_mask as u64);
-            a.test_bit_zero(MJ_SCR1, MJ_SCR0, slow);
+            a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
         }
         _ => a.b(slow),
     }
@@ -8618,10 +8636,8 @@ fn emit_read_owned_value(
         Operand::Cv(i) => {
             a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
             let lbl_done = a.label();
-            a.mov_imm64(MJ_SCR3, 0xFF);
-            a.and(MJ_SCR3, RET0, MJ_SCR3);
-            a.mov_imm64(MJ_SCR4, abi.scalar_tag_mask as u64);
-            a.test_bit_nonzero(MJ_SCR4, MJ_SCR3, lbl_done);
+            a.uxtb(MJ_SCR3, RET0);
+            a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_done));
             a.bl(lbl_stub_clone);
             a.bind(lbl_done);
         }
@@ -8829,9 +8845,8 @@ fn emit_strict_identity(
         }
     }
 
-    a.mov_imm64(MJ_SCR4, 0xFF);
-    a.and(MJ_SCR5, MJ_SCR2, MJ_SCR4);
-    a.and(MJ_SCR4, MJ_SCR0, MJ_SCR4);
+    a.uxtb(MJ_SCR5, MJ_SCR2);
+    a.uxtb(MJ_SCR4, MJ_SCR0);
 
     a.cmp_w_imm(MJ_SCR4, abi.tag_undef as u16);
     a.b_cond(Cond::Eq, slow);

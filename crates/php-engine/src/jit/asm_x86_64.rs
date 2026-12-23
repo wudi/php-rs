@@ -595,7 +595,8 @@ impl Assembler {
         self.modrm(3, 0, rd.low());
     }
 
-    fn movzx_r32_r8(&mut self, rd: Reg, rm: Reg) {
+    /// Zero-extend the low byte with MOVZX r32, r/m8.
+    pub(crate) fn uxtb(&mut self, rd: Reg, rm: Reg) {
         self.rex(false, rd.ext(), 0, rm.ext(), rm.code() >= 4);
         self.b1(0x0F);
         self.b1(0xB6);
@@ -604,7 +605,7 @@ impl Assembler {
 
     pub(crate) fn cset(&mut self, rd: Reg, cond: Cond) {
         self.setcc_byte(rd, cond as u8);
-        self.movzx_r32_r8(rd, rd);
+        self.uxtb(rd, rd);
     }
 
     pub(crate) fn and(&mut self, rd: Reg, rn: Reg, rm: Reg) {
