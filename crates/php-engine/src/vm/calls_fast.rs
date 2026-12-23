@@ -295,7 +295,7 @@ impl Vm<'_> {
     }
 
     #[inline(always)]
-    pub(super) fn can_enter_direct_call(&self) -> bool {
+    pub(crate) fn can_enter_direct_call(&self) -> bool {
         self.delayed_oom.is_none()
             && self.exception.is_none()
             && !self.exc_handler_call
@@ -306,7 +306,7 @@ impl Vm<'_> {
     }
 
     /// Observers, timeouts and stack-limit diagnostics need a real entry.
-    fn can_omit_prefix_frame(&self) -> bool {
+    pub(crate) fn can_omit_prefix_frame(&self) -> bool {
         #[cfg(feature = "ext-parallel")]
         if self.parallel_interrupt.is_some() {
             return false;

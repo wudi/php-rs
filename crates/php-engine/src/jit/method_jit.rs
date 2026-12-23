@@ -33,13 +33,13 @@ use super::abi::{
     jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_free_framed, jit_fe_free_inline,
     jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_dim_r, jit_fetch_obj_r_poly,
     jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
-    jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_plain_obj,
-    jit_num_arith, jit_num_cmp, jit_prepare_closure_call, jit_prepare_method_call,
-    jit_reset_frameless_slots, jit_restore_closure_obj, jit_resume_materialized_parent,
-    jit_rope_op, jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr,
-    jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare,
-    jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed,
-    jit_zval_drop_raw_frameless,
+    jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
+    jit_new_plain_obj, jit_num_arith, jit_num_cmp, jit_prepare_closure_call,
+    jit_prepare_method_call, jit_reset_frameless_slots, jit_restore_closure_obj,
+    jit_resume_materialized_parent, jit_rope_op, jit_str_eq_raw, jit_str_len1_truthy,
+    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
+    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
+    jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -327,6 +327,12 @@ enum UserCallReceiver {
     DynamicClosureCv(u32),
     /// `InitDynamicCall` on a closure held in `Tmp(tmp)` (e.g. `(self::$fn)(...)`, `($this->cbs[$k])(...)`).
     DynamicClosureTmp(u32),
+    /// Exact positional initialization, with no constructor frame or call.
+    InitProps {
+        class_id: ClassId,
+        dst_tmp: u32,
+        arity: usize,
+    },
     /// `New` + frameless `__construct(...)` writing the new object into `Tmp(dst_tmp)`.
     NewObject {
         ce_ptr: usize,
@@ -5431,6 +5437,7 @@ fn emit_inlined_leaf_call(
         }
         UserCallReceiver::DynamicClosureCv(_)
         | UserCallReceiver::DynamicClosureTmp(_)
+        | UserCallReceiver::InitProps { .. }
         | UserCallReceiver::NewObject { .. } => {
             unreachable!()
         }
@@ -5586,6 +5593,85 @@ fn emit_inlined_leaf_call(
     a.bind(lbl_done);
 }
 
+/// Prove that the entire constructor just copies each required argument
+/// into the corresponding public slot. No conversions, hooks, default-value
+/// destruction or observable PHP calls may be skipped.
+fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
+    let ctor = ce.magic.ctor.as_ref()?;
+    let FuncBody::User(oa) = &ctor.body else {
+        return None;
+    };
+    let n = ctor.params.len();
+    if !(1..=8).contains(&n)
+        || !ce.plain_instantiation
+        || !ce.defaults_ready.get()
+        || !ce.statics_ready.get()
+        || ce.parent.is_some()
+        || ce.flags & (cflags::DEPRECATED | cflags::NONPLAIN_PROPS | cflags::READONLY) != 0
+        || ce.magic.dtor.is_some()
+        || ce.slots.len() != n
+        || !ce
+            .defaults
+            .try_borrow()
+            .ok()?
+            .iter()
+            .all(|v| matches!(v, Zval::Null))
+        || ctor.scope != Some(ce.id)
+        || ctor.visibility() != acc::PUBLIC
+        || ctor.hook.is_some()
+        || ctor.ret_type.is_some()
+        || !is_frameless_eligible(ctor, oa)
+        || oa.ops.len() != 3 * n + 1
+    {
+        return None;
+    }
+    for (i, param) in ctor.params.iter().enumerate() {
+        let recv = &oa.ops[i];
+        let assign = &oa.ops[n + 2 * i];
+        let data = &oa.ops[n + 2 * i + 1];
+        let (Operand::Const(pos), Operand::Const(name)) = (recv.op1, assign.op2) else {
+            return None;
+        };
+        let Zval::Str(name) = oa.literals.get(name as usize)? else {
+            return None;
+        };
+        let prop = ce.props.get(name)?;
+        if param.ty.is_some()
+            || param.default.is_some()
+            || param.promoted != 0
+            || recv.code != Opcode::Recv
+            || recv.result != Operand::Cv(i as u32)
+            || !matches!(oa.literals.get(pos as usize)?, Zval::Long(k) if *k == i as i64 + 1)
+            || assign.code != Opcode::AssignObj
+            || !assign.op1.is_unused()
+            || !assign.result.is_unused()
+            || assign.ext != 0
+            || data.code != Opcode::OpData
+            || data.op1 != recv.result
+            || prop.slot as usize != i
+            || prop.ty.is_some()
+            || prop.visibility() != acc::PUBLIC
+            || prop.is_static()
+            || prop.is_readonly()
+            || prop.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET | acc::DEPRECATED) != 0
+            || prop.has_hooks()
+            || prop.is_virtual()
+        {
+            return None;
+        }
+    }
+    let ret = oa.ops.last()?;
+    match (ret.code, ret.op1) {
+        (Opcode::Return, Operand::Unused) => Some(n),
+        (Opcode::Return, Operand::Const(k))
+            if matches!(oa.literals.get(k as usize)?, Zval::Null) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_virtual_user_calls(
     vm: &Vm<'_>,
@@ -5730,6 +5816,21 @@ fn analyze_virtual_user_calls(
                     unreachable!()
                 };
                 (UserCallReceiver::DynamicClosureTmp(tmp), Vec::new())
+            }
+            Opcode::New
+                if matches!(op.op1, Operand::Const(_))
+                    && let Operand::Tmp(dst_tmp) = op.result
+                    && let Some(ce) = oa.cached_class(i)
+                    && let Some(arity) = initializer_arity(&ce) =>
+            {
+                (
+                    UserCallReceiver::InitProps {
+                        class_id: ce.id,
+                        dst_tmp,
+                        arity,
+                    },
+                    Vec::new(),
+                )
             }
             Opcode::New
                 if !mode.is_frameless()
@@ -6007,6 +6108,30 @@ fn analyze_virtual_user_calls(
             i += 1;
             continue;
         }
+        // Only speculate on computations which produce unowned scalars
+        // and can be replayed at NEW after a failed guard. Every TMP send
+        // must come from this span, so no pre-existing owner is consumed.
+        if let UserCallReceiver::InitProps { arity, dst_tmp, .. } = receiver
+            && (args.len() != arity
+                || !ops[end].result.is_unused()
+                || produced_tmps.contains(&dst_tmp)
+                || args
+                    .iter()
+                    .any(|a| matches!(a, Operand::Tmp(t) if !produced_tmps.contains(t)))
+                || inter_ops.iter().any(|op| {
+                    !matches!(
+                        op,
+                        VirtualInterOp::IntBinOp {
+                            op1: Operand::Cv(_) | Operand::Const(_),
+                            op2: Operand::Cv(_) | Operand::Const(_),
+                            ..
+                        } | VirtualInterOp::BoolNot { .. }
+                    )
+                }))
+        {
+            i += 1;
+            continue;
+        }
         let is_dynamic_closure = matches!(
             receiver,
             UserCallReceiver::DynamicClosureCv(_) | UserCallReceiver::DynamicClosureTmp(_)
@@ -6036,7 +6161,11 @@ fn analyze_virtual_user_calls(
                 });
             }
         }
-        if !is_dynamic_closure && final_arms.is_empty() && megamorphic_method.is_none() {
+        if !is_dynamic_closure
+            && !matches!(receiver, UserCallReceiver::InitProps { .. })
+            && final_arms.is_empty()
+            && megamorphic_method.is_none()
+        {
             i += 1;
             continue;
         }
@@ -6604,7 +6733,9 @@ fn emit_virtual_user_call(
     };
 
     // Guard destination slot is scalar/undef before running
-    if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
+    if let UserCallReceiver::NewObject { dst_tmp, .. }
+    | UserCallReceiver::InitProps { dst_tmp, .. } = ucall.receiver
+    {
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst_tmp, slow_init);
     }
     if !result_unused
@@ -6798,6 +6929,48 @@ fn emit_virtual_user_call(
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
             a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 24); // prev_closure_obj
             a.str(MJ_SCR0, SP, OFF_PREV_CLOSURE);
+        }
+        UserCallReceiver::InitProps {
+            class_id, dst_tmp, ..
+        } => {
+            emit_virtual_inter_ops(
+                a,
+                abi,
+                literals,
+                &ucall.inter_ops,
+                lbl_abort,
+                pinned_consts,
+                lbl_stub_clone,
+            );
+            // This leaf never links a child frame. Its outgoing packet and
+            // link space can hold eight borrowed pointers until the call returns.
+            const _: () = assert!(OFF_PARENT_MAT_PKT + 8 * 8 <= FRAME_RAW_END);
+            for (i, &arg) in ucall.args.iter().enumerate() {
+                emit_operand_ptr(a, arg, MJ_SCR0);
+                a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 8 * i as u32);
+            }
+            a.mov(ARG0, MJ_VM);
+            a.mov_imm64(ARG1, class_id as u64);
+            a.mov_imm64(ARG2, ucall.args.len() as u64);
+            a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
+            a.slot_addr(ARG4, MJ_SLOTS, dst_tmp);
+            a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
+            if !ucall.produced_tmps.is_empty() {
+                let cleanup = a.label();
+                a.b(cleanup);
+                a.bind(lbl_abort);
+                a.mov_imm64(RET0, 0);
+                a.bind(cleanup);
+                for &t in &ucall.produced_tmps {
+                    emit_store_undef(a, abi, MJ_SLOTS, t);
+                }
+            }
+            a.cbz(RET0, slow_init);
+            // Once published, a pending collection must not replay NEW.
+            let exit = make_dtor_exit(a, slow_sites, ucall.do_ip + 1);
+            a.cmp_imm(RET0, 2);
+            a.b_cond(Cond::Eq, exit);
+            return;
         }
         UserCallReceiver::NewObject { .. } => {
             let arm = ucall.arms[0];

@@ -2403,6 +2403,46 @@ pub(crate) unsafe extern "C" fn jit_bind_static_closure(
     1
 }
 
+/// Build the final property table directly for a proven positional initializer.
+/// A miss (0) leaves the destination and all inputs untouched. A hit (1)
+/// commits the object. If GC scheduled work (2), resume after DO_FCALL.
+///
+/// # Safety
+/// The caller passes a live request class verified by `initializer_arity`,
+/// `argc` aligned shared argument pointers, and a separate scalar result slot.
+pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
+    vm: *const Vm<'_>,
+    class_id: ClassId,
+    argc: usize,
+    argv: *const &Zval,
+    out: *mut Zval,
+) -> usize {
+    let vm = unsafe { &*vm };
+    if !vm.can_enter_direct_call() || !vm.can_omit_prefix_frame() || vm.abandoning {
+        return 0;
+    }
+    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+    if !args.iter().all(|arg| {
+        matches!(
+            arg,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+        )
+    }) {
+        return 0;
+    }
+    let ce = crate::class::class_by_id(class_id);
+    let _infallible = crate::mem::infallible();
+    let props = crate::object::ObjectProps::from_exact_iter(args.iter().copied().cloned());
+    let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
+    }
+    // The interpreter releases the constructor's extra $this owner here.
+    obj.note_possible_root();
+    unsafe { *out = Zval::Obj(obj) };
+    1 + usize::from(vm.safepoint.get() != 0)
+}
+
 /// Fast `New` for plain no-constructor classes. Returns `1` on hit (`*out` written), `0` on OOM.
 pub(crate) unsafe extern "C" fn jit_new_plain_obj(
     ce_ptr: *const crate::class::ClassEntry,
