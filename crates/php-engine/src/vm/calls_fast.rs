@@ -3223,6 +3223,9 @@ impl Vm<'_> {
             {
                 Some(Zval::Long(a / b))
             }
+            (FastBuiltin::Strtr, [Zval::Str(s), Zval::Arr(map)]) => {
+                crate::builtins::string::fast_strtr_unchanged(s, map)
+            }
             (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
                 let fb = from.as_bytes();
                 let tb = to.as_bytes();

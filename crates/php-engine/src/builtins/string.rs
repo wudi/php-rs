@@ -2526,31 +2526,57 @@ fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
     Zval::Str(ZStr::from_buffer(out))
 }
 
-/// For short strings and large translation tables, find candidate keys in
-/// one read-only pass. Mixed rules stay on the general path so diagnostics
-/// and conversions can reenter PHP in their original order.
-fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
-    if map.len() < 32 || input.len() > 64 {
-        return None;
+/// Filter out impossible keys before copying rules. Only borrow the table
+/// for plain strings. Warnings and conversions must run in their usual order.
+fn visit_strtr_candidates(
+    input: &[u8],
+    map: &ZArray,
+    mut visit: impl FnMut(&[u8]) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if input.len() > 64 {
+        return Err(());
     }
     let mut present = [false; 256];
     for &byte in input {
         present[byte as usize] = true;
     }
-    let limit = map.len() / 4;
-    let mut keys = Vec::new();
     map.try_for_each_entry(|key, value| {
         let (Key::Str(key), Zval::Str(_)) = (key, value) else {
             return Err(());
         };
         let &first = key.first().ok_or(())?;
         if key.len() <= input.len() && present[first as usize] {
-            // Avoid building a second large index for dense tables.
-            if keys.len() >= limit {
-                return Err(());
-            }
-            keys.push(key.to_vec());
+            visit(key)?;
         }
+        Ok(())
+    })
+}
+
+const STRTR_LARGE_MAP: usize = 32;
+
+/// A short, unchanged string needs neither a builtin frame nor a rule index.
+/// Bound the speculative scan even when the table contains deleted buckets.
+/// Leave empty inputs and the single-rule conversion to their dedicated paths.
+pub(crate) fn fast_strtr_unchanged(input: &ZStr, map: &ZArray) -> Option<Zval> {
+    if input.is_empty() || map.len() < 2 || map.used() >= STRTR_LARGE_MAP {
+        return None;
+    }
+    visit_strtr_candidates(input, map, |_| Err(())).ok()?;
+    Some(Zval::Str(input.clone()))
+}
+
+fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
+    if map.len() < STRTR_LARGE_MAP {
+        return None;
+    }
+    let limit = map.len() / 4;
+    let mut keys = Vec::new();
+    visit_strtr_candidates(input, map, |key| {
+        // Avoid building a second large index for dense tables.
+        if keys.len() >= limit {
+            return Err(());
+        }
+        keys.push(key.to_vec());
         Ok(())
     })
     .ok()?;
