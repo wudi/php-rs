@@ -300,6 +300,70 @@ fn compile_ref_array_int_func(func: &FuncRef, oa: &OpArray) -> Option<CompiledFu
     })
 }
 
+/// A leading comparison can guard a call that has never resolved. We may
+/// restart from entry on its fallthrough because only parameter reads and
+/// the comparison precede it. Require a straight-line integer continuation:
+/// no other edges can enter the omitted arm or use a local defined there.
+fn guarded_call_exit(oa: &OpArray, params: usize) -> Option<std::ops::Range<usize>> {
+    let ops = &oa.ops;
+    let cmp = ops.get(params)?;
+    let branch = ops.get(params + 1)?;
+    let start = params + 2;
+    let end = branch.jmp as usize;
+    if !matches!(
+        cmp.code,
+        Opcode::IsSmaller
+            | Opcode::IsSmallerOrEqual
+            | Opcode::IsIdentical
+            | Opcode::IsNotIdentical
+            | Opcode::IsEqual
+            | Opcode::IsNotEqual
+    ) || !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+        || branch.op1 != cmp.result
+        || !matches!(cmp.result, Operand::Tmp(_))
+        || !matches!(
+            ops.get(start)?.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        )
+        || end <= start
+        || end >= ops.len()
+        || ops[end - 1].code != Opcode::Return
+        || oa.cached_function(start).is_some()
+        || !ops[..params].iter().all(|op| op.code == Opcode::Recv)
+    {
+        return None;
+    }
+    let input = |op| {
+        matches!(op, Operand::Cv(cv) if (cv as usize) < params) || matches!(op, Operand::Const(_))
+    };
+    if !input(cmp.op1) || !input(cmp.op2) {
+        return None;
+    }
+    let mut defined = HashSet::new();
+    for op in &ops[end..] {
+        let valid =
+            |operand| input(operand) || matches!(operand, Operand::Tmp(t) if defined.contains(&t));
+        match op.code {
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::BwAnd
+            | Opcode::BwOr
+            | Opcode::BwXor
+                if valid(op.op1) && valid(op.op2) =>
+            {
+                let Operand::Tmp(t) = op.result else {
+                    return None;
+                };
+                defined.insert(t);
+            }
+            Opcode::Return | Opcode::VerifyReturnType if valid(op.op1) => {}
+            _ => return None,
+        }
+    }
+    Some(start..end)
+}
+
 /// Shared compiler for `IntFunc` and `RefArrayIntFunc` (both operate on
 /// unboxed `i64` locals/tmps, loops, branches, and direct `bl self_entry` recursion!).
 /// Returns `(code_ptr, returns_bool)`.
@@ -314,7 +378,12 @@ fn compile_int_or_array_body(
     let literals = &oa.literals;
     let self_func_ptr = &**func as *const Func;
 
-    // Pass 1: Validate every opcode in the function and locate self-recursive calls.
+    let exit = if has_ref_array {
+        None
+    } else {
+        guarded_call_exit(oa, num_params)
+    };
+    // Pass 1: Validate the native region and locate self-recursive calls.
     // Supports arbitrary nested straight-line self-calls like `ack($m - 1, ack($m, $n - 1))`.
     // Each `Send*` captures its argument at evaluation time into `(call_depth, arg_idx)`
     // so subsequent argument expressions or nested calls can safely reuse `Tmp` slots or mutate CVs!
@@ -336,6 +405,12 @@ fn compile_int_or_array_body(
 
     let mut ip = 0usize;
     while ip < ops.len() {
+        if let Some(range) = &exit
+            && ip == range.start
+        {
+            ip = range.end;
+            continue;
+        }
         let op = &ops[ip];
         match op.code {
             Opcode::Recv | Opcode::Nop | Opcode::Free | Opcode::Ticks => {
@@ -677,6 +752,13 @@ fn compile_int_or_array_body(
     let mut ip = 0usize;
     while ip < ops.len() {
         a.bind(ip_labels[ip]);
+        if let Some(range) = &exit
+            && ip == range.start
+        {
+            a.b(deopt_lbl);
+            ip = range.end;
+            continue;
+        }
         let op = &ops[ip];
         match op.code {
             Opcode::Recv

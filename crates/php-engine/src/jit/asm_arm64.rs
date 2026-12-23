@@ -795,14 +795,21 @@ impl Assembler {
 
     // ---- Compound Helpers for Large Offsets --------------------------------
 
-    /// Compute `base + slot_idx * 16` into `dst` (or return `(base, offset)` if small).
+    /// Compute `base + slot_idx * 16`. Literal operands use the same register
+    /// for the table base and the result, so both adds must preserve the base.
     pub(crate) fn slot_addr(&mut self, dst: Reg, base: Reg, slot_idx: u32) {
-        let off = slot_idx * 16;
-        if off < 4096 {
-            self.add_imm(dst, base, off as u16);
+        let pages = slot_idx >> 8;
+        let low = ((slot_idx & 255) * 16) as u16;
+        if pages == 0 {
+            self.add_imm(dst, base, low);
+        } else if pages < 4096 {
+            // ADD Xd, Xn, #pages, LSL #12
+            self.emit(0x9140_0000 | (pages << 10) | (base.code() << 5) | dst.code());
+            if low != 0 {
+                self.add_imm(dst, dst, low);
+            }
         } else {
-            self.mov_imm64(dst, off as u64);
-            self.add(dst, base, dst);
+            self.failed = true;
         }
     }
 

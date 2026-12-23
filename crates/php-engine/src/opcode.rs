@@ -2929,6 +2929,24 @@ struct SharedOpArray {
 #[repr(transparent)]
 pub struct OpArrayRef(Rc<SharedOpArray>);
 
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+pub(crate) struct WeakOpArray(std::rc::Weak<SharedOpArray>);
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+impl WeakOpArray {
+    pub(crate) fn clear_jit(self) {
+        if let Some(owner) = self.0.upgrade() {
+            owner.jit.clear();
+        }
+    }
+}
+
 pub(crate) fn empty_case_dispatch() -> std::sync::Arc<CaseDispatch> {
     static EMPTY: OnceLock<std::sync::Arc<CaseDispatch>> = OnceLock::new();
     std::sync::Arc::clone(EMPTY.get_or_init(std::sync::Arc::default))
@@ -3060,6 +3078,14 @@ impl OpArrayRef {
     #[inline(always)]
     pub(crate) fn jit(&self) -> &crate::jit::OpArrayJit {
         &self.0.jit
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn downgrade(&self) -> WeakOpArray {
+        WeakOpArray(Rc::downgrade(&self.0))
     }
 
     pub fn as_ptr(&self) -> *const OpArray {

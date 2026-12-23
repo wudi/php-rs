@@ -750,7 +750,7 @@ pub struct VmState {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    pub(crate) frameless_code: RefCell<Vec<OpArrayRef>>,
+    pub(crate) jit_code: crate::jit::memory::RequestCode,
     /// last byte the SAPI wrote (`php_last_char` in the `-a` shell)
     pub sapi_last_char: u8,
     /// `CLIR_G(prompt_str)`: the SAPI write is appended here as well as to
@@ -1073,14 +1073,13 @@ impl Drop for Vm<'_> {
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
         // Suspended fibers can still hold native continuations until abandoned.
-        // Now break the cycle from code to its frameless metadata and back.
+        // Clear every published tier before this VM releases its code lease.
+        // This also breaks the cycle through frameless metadata.
         #[cfg(all(
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        for oa in self.frameless_code.get_mut().drain(..) {
-            oa.jit().clear();
-        }
+        self.jit_code.clear();
         drop(self.preload_request.take());
     }
 }
@@ -1277,7 +1276,7 @@ impl Vm<'_> {
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
-            frameless_code: RefCell::new(Vec::new()),
+            jit_code: crate::jit::memory::RequestCode::new(),
             sapi_last_char: 0,
             sapi_capture: None,
             sapi_shell: false,

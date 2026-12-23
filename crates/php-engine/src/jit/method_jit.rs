@@ -92,11 +92,56 @@ struct MethodMeta {
     ops_len: usize,
 }
 
+/// Cache misses that prevented specialization when this version was built.
+/// Keep bytecode positions only, never request-local targets or receivers.
+pub(super) struct ColdSites {
+    ips: Box<[u32]>,
+    scope: Option<ClassId>,
+}
+
+impl ColdSites {
+    pub(super) fn ready(&self, oa: &OpArray) -> bool {
+        self.ips.iter().any(|&ip| {
+            let op = &oa.ops[ip as usize];
+            match op.code {
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+                    oa.cached_function(ip as usize).is_some()
+                }
+                Opcode::InitMethodCall => {
+                    let site = op.ext & !METHOD_NAME_LOWERCASE;
+                    site != 0 && oa.method_cache.get_named(site).is_some()
+                }
+                Opcode::InitStaticMethodCall => oa.static_method_cache.get_named(op.jmp).is_some(),
+                Opcode::FetchObjR | Opcode::FetchObjIs => oa
+                    .property_cache
+                    .recent_for_scope(op.ext, self.scope)
+                    .is_some(),
+                Opcode::AssignObj => oa
+                    .property_cache
+                    .recent_write_for_scope(op.jmp & !INTEGER_PROPERTY_UPDATE, self.scope)
+                    .is_some(),
+                _ => false,
+            }
+        })
+    }
+
+    /// Poll at the old recompilation threshold. Back off when the missing
+    /// branch stays cold, but keep noticing sites first reached much later.
+    pub(super) fn should_refresh(&self, oa: &OpArray, hits: &std::cell::Cell<u16>) -> bool {
+        if self.ips.is_empty() {
+            return false;
+        }
+        let n = hits.get() + 1;
+        hits.set(if n == 576 { 288 } else { n });
+        matches!(n, 36 | 72 | 144 | 288 | 576) && self.ready(oa)
+    }
+}
+
 /// Request-local compiled frame-resident method artifact owned by `OpArrayJit`.
 pub(crate) struct CompiledMethod {
     pub(crate) entry: MethodEntryFn,
     pub(crate) can_inline_return: bool,
-    pub(crate) has_cold_sites: bool,
+    pub(super) cold_sites: ColdSites,
     _meta: Box<MethodMeta>,
     _ip_offsets: Box<[u32]>,
     _pinned_consts: Box<[Zval]>,
@@ -109,7 +154,7 @@ pub(crate) struct CompiledFrameless {
     pub(crate) entry: FramelessEntryFn,
     pub(crate) num_slots: u32,
     pub(crate) num_params: u32,
-    pub(crate) has_cold_sites: bool,
+    pub(super) cold_sites: ColdSites,
     pub(super) meta: Box<FramelessMeta>,
     _pinned_consts: Box<[Zval]>,
     _pinned_masks: Box<[Box<[u64; 4]>]>,
@@ -382,7 +427,7 @@ pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
 pub(crate) fn compile_method(
     vm: &Vm<'_>,
     func: &FuncRef,
-    oa: &OpArray,
+    oa: &OpArrayRef,
     scope_id: Option<ClassId>,
     this_obj: Option<&ZObj>,
     allow_inline_return: bool,
@@ -412,20 +457,20 @@ pub(crate) fn compile_method(
     });
     let meta_ptr = (&*meta as *const MethodMeta) as usize;
 
-    let (code, offsets, pinned_consts, pinned_masks, pinned_names, has_cold_sites) =
-        emit_method_code(
-            vm,
-            func,
-            oa,
-            scope_id,
-            expected_this_ce,
-            can_inline_return,
-            EmitMode::Framed,
-            meta_ptr,
-            &[],
-        )?;
+    let (code, offsets, pinned_consts, pinned_masks, pinned_names, cold_sites) = emit_method_code(
+        vm,
+        func,
+        oa,
+        scope_id,
+        expected_this_ce,
+        can_inline_return,
+        EmitMode::Framed,
+        meta_ptr,
+        &[],
+    )?;
 
     let entry_ptr = emit_code(&code)?;
+    oa.jit().published(vm, oa);
     let ip_offsets = offsets.into_boxed_slice();
     meta.code_base = entry_ptr as usize;
     meta.ip_offsets = ip_offsets.as_ptr();
@@ -433,7 +478,7 @@ pub(crate) fn compile_method(
     Some(CompiledMethod {
         entry: unsafe { std::mem::transmute::<*const u8, MethodEntryFn>(entry_ptr) },
         can_inline_return,
-        has_cold_sites,
+        cold_sites,
         _meta: meta,
         _ip_offsets: ip_offsets,
         _pinned_consts: pinned_consts.into_boxed_slice(),
@@ -468,34 +513,29 @@ pub(crate) fn compile_frameless_method(
     });
     let meta_ptr = (&*meta as *const FramelessMeta) as usize;
 
-    let (code, _offsets, pinned_consts, pinned_masks, pinned_names, has_cold_sites) =
-        emit_method_code(
-            vm,
-            func,
-            oa_ref,
-            scope_id,
-            expected_this_ce,
-            true,
-            EmitMode::Frameless {
-                meta_ptr,
-                num_slots: oa_ref.num_slots,
-                num_fe_iters,
-            },
-            0,
-            &fe_iter_tmps,
-        )?;
+    let (code, _offsets, pinned_consts, pinned_masks, pinned_names, cold_sites) = emit_method_code(
+        vm,
+        func,
+        oa_ref,
+        scope_id,
+        expected_this_ce,
+        true,
+        EmitMode::Frameless {
+            meta_ptr,
+            num_slots: oa_ref.num_slots,
+            num_fe_iters,
+        },
+        0,
+        &fe_iter_tmps,
+    )?;
 
     let entry_ptr = emit_code(&code)?;
-    // The published entry and all retired versions share one owner. Keep
-    // the metadata pinned until the VM has finished running user code.
-    if oa_ref.jit().frameless_entry.get() == 0 {
-        vm.frameless_code.borrow_mut().push(oa_ref.clone());
-    }
+    oa_ref.jit().published(vm, oa_ref);
     Some(CompiledFrameless {
         entry: unsafe { std::mem::transmute::<*const u8, FramelessEntryFn>(entry_ptr) },
         num_slots: oa_ref.num_slots,
         num_params: func.num_params() as u32,
-        has_cold_sites,
+        cold_sites,
         meta,
         _pinned_consts: pinned_consts.into_boxed_slice(),
         _pinned_masks: pinned_masks.into_boxed_slice(),
@@ -524,16 +564,29 @@ fn emit_method_code(
     Vec<Zval>,
     Vec<Box<[u64; 4]>>,
     Vec<Box<crate::zval::ZStr>>,
-    bool,
+    ColdSites,
 )> {
     let abi = ZvalAbi::get();
-    let mut has_cold_sites = false;
-    let virtual_builtins =
-        analyze_virtual_builtin_calls(vm, oa, scope_id, expected_this_ce, &mut has_cold_sites);
+    let mut cold_sites = Vec::new();
+    let jump_targets = collect_jump_targets(oa);
+    let virtual_builtins = analyze_virtual_builtin_calls(
+        vm,
+        oa,
+        scope_id,
+        expected_this_ce,
+        &jump_targets,
+        &mut cold_sites,
+    );
     // Pure 0-arg leaf getters/constant returns can be inlined in BOTH Framed
     // and Frameless callers without risking unframed materialization.
-    let inlined_leaf_calls =
-        analyze_inlined_leaf_calls(abi, oa, mode, &virtual_builtins, &mut has_cold_sites);
+    let inlined_leaf_calls = analyze_inlined_leaf_calls(
+        abi,
+        oa,
+        mode,
+        &virtual_builtins,
+        &jump_targets,
+        &mut cold_sites,
+    );
     // Both Framed and Frameless callers can invoke frameless callees directly.
     // Frameless callers link a stack-allocated `FramelessLink` onto
     // `VmStackHeader::frameless_top` so any nested materialization reconstructs
@@ -546,7 +599,8 @@ fn emit_method_code(
         mode,
         &virtual_builtins,
         &inlined_leaf_calls,
-        &mut has_cold_sites,
+        &jump_targets,
+        &mut cold_sites,
     );
 
     let mut pinned_consts: Vec<Zval> = Vec::new();
@@ -554,7 +608,6 @@ fn emit_method_code(
     let mut pinned_names: Vec<Box<crate::zval::ZStr>> = Vec::new();
     let mut a = Assembler::new();
     let frame_size = align_frame_size(FRAME_RAW_END);
-    let jump_targets = collect_jump_targets(oa);
 
     let op_labels: Vec<Label> = (0..oa.ops.len()).map(|_| a.label()).collect();
     let mut slow_sites: Vec<SlowSite> = Vec::new();
@@ -1736,7 +1789,13 @@ fn emit_method_code(
                         a.bind(lbl_fetch_done);
                     }
                 } else {
-                    has_cold_sites = true;
+                    if oa
+                        .property_cache
+                        .recent_for_scope(op.ext, scope_id)
+                        .is_none()
+                    {
+                        cold_sites.push(ip as u32);
+                    }
                     emit_op_slow(
                         &mut a,
                         mode,
@@ -2017,7 +2076,13 @@ fn emit_method_code(
                     a.bind(op_labels[ip - 1]);
                     continue;
                 } else {
-                    has_cold_sites = true;
+                    if oa
+                        .property_cache
+                        .recent_write_for_scope(site, scope_id)
+                        .is_none()
+                    {
+                        cold_sites.push(ip as u32);
+                    }
                     emit_op_slow(
                         &mut a,
                         mode,
@@ -4551,13 +4616,20 @@ fn emit_method_code(
     a.emit_func_epilogue(frame_size);
 
     let (code, offsets) = a.finish_with_labels(&op_labels)?;
+    // The builtin, leaf and direct-call passes can observe the same site.
+    cold_sites.sort_unstable();
+    cold_sites.dedup();
+    let cold_sites = ColdSites {
+        ips: cold_sites.into_boxed_slice(),
+        scope: scope_id,
+    };
     Some((
         code,
         offsets,
         pinned_consts,
         pinned_masks,
         pinned_names,
-        has_cold_sites,
+        cold_sites,
     ))
 }
 
@@ -4695,11 +4767,11 @@ fn analyze_virtual_builtin_calls(
     oa: &OpArray,
     scope_id: Option<ClassId>,
     expected_this_ce: Option<ClassId>,
-    has_cold_sites: &mut bool,
+    jump_targets: &[bool],
+    cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, VirtualBuiltinCall> {
     let ops = &oa.ops;
     let literals = &oa.literals;
-    let jump_targets = collect_jump_targets(oa);
     let mut out = HashMap::new();
     let mut i = 0usize;
 
@@ -4710,7 +4782,7 @@ fn analyze_virtual_builtin_calls(
             continue;
         }
         let Some(func) = oa.cached_function(i) else {
-            *has_cold_sites = true;
+            cold_sites.push(i as u32);
             i += 1;
             continue;
         };
@@ -4790,7 +4862,7 @@ fn analyze_virtual_builtin_calls(
                     let site = cur.ext & !METHOD_NAME_LOWERCASE;
                     let entries = oa.method_cache.entries_at(site);
                     if entries.is_empty() {
-                        *has_cold_sites = true;
+                        cold_sites.push(p as u32);
                     }
                     if let Some(obj_cv) = obj_cv
                         && entries.len() == 1
@@ -5176,10 +5248,10 @@ fn analyze_inlined_leaf_calls(
     oa: &OpArray,
     mode: EmitMode,
     virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
-    has_cold_sites: &mut bool,
+    jump_targets: &[bool],
+    cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, InlinedLeafCall> {
     let ops = &oa.ops;
-    let jump_targets = collect_jump_targets(oa);
     let mut out = HashMap::new();
     let mut i = 0usize;
     while i + 1 < ops.len() {
@@ -5211,7 +5283,7 @@ fn analyze_inlined_leaf_calls(
                 };
                 let entries = oa.method_cache.entries_at(site);
                 if entries.is_empty() {
-                    *has_cold_sites = true;
+                    cold_sites.push(i as u32);
                     i += 1;
                     continue;
                 }
@@ -5248,7 +5320,7 @@ fn analyze_inlined_leaf_calls(
             Opcode::InitStaticMethodCall if op.jmp != 0 => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
                 if entries.is_empty() {
-                    *has_cold_sites = true;
+                    cold_sites.push(i as u32);
                     i += 1;
                     continue;
                 }
@@ -5278,7 +5350,7 @@ fn analyze_inlined_leaf_calls(
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
                 let Some(func) = oa.cached_function(i) else {
-                    *has_cold_sites = true;
+                    cold_sites.push(i as u32);
                     i += 1;
                     continue;
                 };
@@ -5522,11 +5594,11 @@ fn analyze_virtual_user_calls(
     mode: EmitMode,
     virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
     inlined_leaf_calls: &HashMap<usize, InlinedLeafCall>,
-    has_cold_sites: &mut bool,
+    jump_targets: &[bool],
+    cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, VirtualUserCall> {
     let ops = &oa.ops;
     let literals = &oa.literals;
-    let jump_targets = collect_jump_targets(oa);
     let mut out = HashMap::new();
     let mut i = 0usize;
 
@@ -5557,7 +5629,7 @@ fn analyze_virtual_user_calls(
                 };
                 let entries = oa.method_cache.entries_at(site);
                 if entries.is_empty() {
-                    *has_cold_sites = true;
+                    cold_sites.push(i as u32);
                     i += 1;
                     continue;
                 }
@@ -5598,7 +5670,7 @@ fn analyze_virtual_user_calls(
             Opcode::InitStaticMethodCall if op.jmp != 0 => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
                 if entries.is_empty() {
-                    *has_cold_sites = true;
+                    cold_sites.push(i as u32);
                     i += 1;
                     continue;
                 }
@@ -5627,7 +5699,7 @@ fn analyze_virtual_user_calls(
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
                 let Some(func) = oa.cached_function(i) else {
-                    *has_cold_sites = true;
+                    cold_sites.push(i as u32);
                     i += 1;
                     continue;
                 };

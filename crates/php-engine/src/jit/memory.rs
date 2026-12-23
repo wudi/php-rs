@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::ptr;
+use std::rc::Rc;
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB per executable slab
 
@@ -27,8 +28,7 @@ struct CodeSlab {
 }
 
 impl CodeSlab {
-    fn allocate(size: usize) -> Option<Self> {
-        let len = size.max(CHUNK_SIZE).next_multiple_of(16384);
+    fn allocate(len: usize) -> Option<Self> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let (prot, flags) = (
             libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
@@ -51,12 +51,21 @@ impl CodeSlab {
     }
 }
 
-/// Process-local bump arena for executable machine code.
-/// Slabs live for the process lifetime (bounded by a hard cap) so JIT function
-/// pointers stored in request-local `OpArray` caches never dangle during
-/// active execution or unwinding.
+impl Drop for CodeSlab {
+    fn drop(&mut self) {
+        // The mapping belongs exclusively to this slab. Its arena outlives
+        // every cache that can call into it, including retired versions.
+        unsafe { libc::munmap(self.base.cast(), self.len) };
+    }
+}
+
+/// Native calls can link directly across op arrays. Keep the entire thread's
+/// arena pinned while any VM might still execute a cached entry.
+type CodeLease = Rc<RefCell<CodeArena>>;
+
 struct CodeArena {
     slabs: Vec<CodeSlab>,
+    current: usize,
     total_bytes: usize,
 }
 
@@ -66,6 +75,7 @@ impl CodeArena {
     const fn new() -> Self {
         Self {
             slabs: Vec::new(),
+            current: 0,
             total_bytes: 0,
         }
     }
@@ -77,19 +87,22 @@ impl CodeArena {
         }
         // Align every entry point to 16 bytes for optimal instruction fetch alignment.
         let aligned_len = byte_len.next_multiple_of(16);
-        let need_new = self
-            .slabs
-            .last()
-            .is_none_or(|slab| slab.len - slab.used < aligned_len);
-        if need_new {
-            if self.total_bytes + aligned_len.max(CHUNK_SIZE) > MAX_ARENA_BYTES {
+        while let Some(slab) = self.slabs.get(self.current) {
+            if slab.len - slab.used >= aligned_len {
+                break;
+            }
+            self.current += 1;
+        }
+        if self.current == self.slabs.len() {
+            let len = aligned_len.max(CHUNK_SIZE).next_multiple_of(16384);
+            if len > MAX_ARENA_BYTES - self.total_bytes {
                 return None;
             }
-            let slab = CodeSlab::allocate(aligned_len)?;
-            self.total_bytes += slab.len;
+            let slab = CodeSlab::allocate(len)?;
+            self.total_bytes += len;
             self.slabs.push(slab);
         }
-        let slab = self.slabs.last_mut()?;
+        let slab = &mut self.slabs[self.current];
         let dst = unsafe { slab.base.add(slab.used) };
         slab.used += aligned_len;
 
@@ -117,11 +130,73 @@ impl CodeArena {
 }
 
 thread_local! {
-    static ARENA: RefCell<CodeArena> = const { RefCell::new(CodeArena::new()) };
+    static ARENA: CodeLease = Rc::new(RefCell::new(CodeArena::new()));
+}
+
+/// The first VM after all previous VMs have been dropped can reuse
+/// the mappings. A nested VM or suspended caller keeps its own lease.
+fn acquire() -> CodeLease {
+    ARENA.with(|arena| {
+        if Rc::strong_count(arena) == 1 {
+            let mut state = arena.borrow_mut();
+            state.current = 0;
+            for slab in &mut state.slabs {
+                slab.used = 0;
+            }
+        }
+        Rc::clone(arena)
+    })
+}
+
+/// Keep one lease per VM, including while that VM is suspended. Weak handles
+/// let short-lived functions release their bytecode and request charges early.
+pub(crate) struct RequestCode {
+    _lease: CodeLease,
+    owners: RefCell<Vec<crate::opcode::WeakOpArray>>,
+}
+
+impl RequestCode {
+    pub(crate) fn new() -> Self {
+        Self {
+            _lease: acquire(),
+            owners: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn register(&self, oa: &crate::opcode::OpArrayRef) {
+        self.owners.borrow_mut().push(oa.downgrade());
+    }
+
+    pub(crate) fn clear(&mut self) {
+        for owner in self.owners.get_mut().drain(..) {
+            owner.clear_jit();
+        }
+    }
 }
 
 /// Copy assembled machine code bytes into executable memory, flush the
 /// instruction cache where required, and return the 16-byte-aligned entry pointer.
 pub(crate) fn emit_code(bytes: &[u8]) -> Option<*const u8> {
     ARENA.with(|arena| arena.borrow_mut().emit(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_only_after_last_code_owner() {
+        let outer = acquire();
+        let first = emit_code(&[0; 16]).unwrap();
+        let inner = acquire();
+        let second = emit_code(&[0; 16]).unwrap();
+        assert_ne!(first, second);
+        drop(inner);
+        let overlapping = acquire();
+        assert_ne!(first, emit_code(&[0; 16]).unwrap());
+        drop(overlapping);
+        drop(outer);
+        let _next = acquire();
+        assert_eq!(first, emit_code(&[0; 16]).unwrap());
+    }
 }

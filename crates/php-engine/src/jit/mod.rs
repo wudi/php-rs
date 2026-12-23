@@ -101,7 +101,11 @@ thread_local! {
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-const METHOD_HOT_THRESHOLD: u16 = 6;
+fn method_hot_threshold(vm: &Vm<'_>) -> u16 {
+    // FPM retains bytecode but tears down native code at each request.
+    // More entries must pay for compiling a whole method in this request.
+    if vm.fpm_fast_cache { 64 } else { 6 }
+}
 
 /// Bound nested `Vm::execute` calls made by frameless side exits. Deeper
 /// user calls can run in the VM's dispatch loop on the existing native frame.
@@ -243,6 +247,7 @@ enum FramelessState {
 pub(crate) struct OpArrayJit {
     has_loops: bool,
     dirty: Cell<bool>,
+    published: Cell<bool>,
     loops: RefCell<Vec<LoopSlot>>,
     func_hits: Cell<u16>,
     func_state: Cell<FuncState>,
@@ -280,6 +285,7 @@ impl OpArrayJit {
             return Self {
                 has_loops: false,
                 dirty: Cell::new(false),
+                published: Cell::new(false),
                 loops: RefCell::new(Vec::new()),
                 func_hits: Cell::new(0),
                 func_state: Cell::new(FuncState::Unsupported),
@@ -327,6 +333,7 @@ impl OpArrayJit {
         Self {
             has_loops,
             dirty: Cell::new(false),
+            published: Cell::new(false),
             loops: RefCell::new(found),
             func_hits: Cell::new(0),
             func_state: Cell::new(FuncState::Cold),
@@ -341,6 +348,14 @@ impl OpArrayJit {
             frameless_state: RefCell::new(FramelessState::Cold),
             retired_frameless: RefCell::new(Vec::new()),
             compiled_scope: Cell::new(0),
+        }
+    }
+
+    /// Register once across all tiers. The cache can outlive its worker
+    /// request even if it never produced a frameless entry.
+    fn published(&self, vm: &Vm<'_>, oa: &crate::opcode::OpArrayRef) {
+        if !self.published.replace(true) {
+            vm.jit_code.register(oa);
         }
     }
 
@@ -371,27 +386,14 @@ impl OpArrayJit {
         if cur != u32::MAX {
             self.dirty.set(true);
             self.compiled_scope.set(u32::MAX);
-            self.frameless_entry.set(0);
-            let old_m = std::mem::replace(
-                &mut *self.method_state.borrow_mut(),
-                MethodState::Unsupported,
-            );
-            if let MethodState::Compiled(m) = old_m {
-                self.retired_methods.borrow_mut().push(m);
-            }
-            let old_f = std::mem::replace(
-                &mut *self.frameless_state.borrow_mut(),
-                FramelessState::Unsupported,
-            );
-            if let FramelessState::Compiled(f) = old_f {
-                self.retired_frameless.borrow_mut().push(f);
-            }
+            self.replace_method_state(MethodState::Unsupported);
+            self.replace_frameless_state(FramelessState::Unsupported);
         }
         false
     }
 
     /// Eagerly compile and publish `frameless_entry` for a known callee (1-hop
-    /// from a hot caller or on-demand closure call) without waiting for 6 interpreter hits!
+    /// from a hot caller or on-demand closure call) without waiting for the normal entry threshold.
     pub(crate) fn compile_frameless_now(
         &self,
         vm: &Vm<'_>,
@@ -435,13 +437,11 @@ impl OpArrayJit {
                 #[cfg(test)]
                 TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
                 let ptr = f.entry as usize;
-                self.frameless_entry.set(ptr);
-                *self.frameless_state.borrow_mut() = FramelessState::Compiled(f);
+                self.replace_frameless_state(FramelessState::Compiled(f));
                 ptr
             }
             None => {
-                self.frameless_entry.set(0);
-                *self.frameless_state.borrow_mut() = FramelessState::Unsupported;
+                self.replace_frameless_state(FramelessState::Unsupported);
                 0
             }
         }
@@ -464,16 +464,22 @@ impl OpArrayJit {
     /// repeatedly pays both the native and interpreter setup costs.
     pub(crate) fn note_frameless_materialize(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
         const EXIT_THRESHOLD: u32 = 16;
-        let has_cold_sites = match &*self.frameless_state.borrow() {
-            FramelessState::Compiled(f) if std::ptr::eq(f.meta.as_ref(), meta) => f.has_cold_sites,
-            _ => return,
+        let refresh = {
+            let state = self.frameless_state.borrow();
+            let FramelessState::Compiled(f) = &*state else {
+                return;
+            };
+            if !std::ptr::eq(f.meta.as_ref(), meta) {
+                return;
+            }
+            let exits = meta.consecutive_exits.get() + 1;
+            meta.consecutive_exits.set(exits);
+            if exits < EXIT_THRESHOLD {
+                return;
+            }
+            self.frameless_recompiles.get() < 2 && f.cold_sites.ready(&meta.oa)
         };
-        let exits = meta.consecutive_exits.get() + 1;
-        meta.consecutive_exits.set(exits);
-        if exits < EXIT_THRESHOLD {
-            return;
-        }
-        if has_cold_sites && self.frameless_recompiles.get() < 2 {
+        if refresh {
             self.frameless_recompiles
                 .set(self.frameless_recompiles.get() + 1);
             self.frameless_hits.set(0);
@@ -484,16 +490,26 @@ impl OpArrayJit {
                 meta.scope.clone(),
                 None,
             ) {
-                self.frameless_entry.set(f.entry as usize);
                 self.replace_frameless_state(FramelessState::Compiled(f));
                 return;
             }
         }
-        self.frameless_entry.set(0);
         self.replace_frameless_state(FramelessState::Unsupported);
     }
 
+    // A caller can still be executing the previous version on a suspended
+    // or recursive stack, even when publishing its replacement failed.
+    fn replace_method_state(&self, state: MethodState) {
+        if let MethodState::Compiled(previous) = self.method_state.replace(state) {
+            self.retired_methods.borrow_mut().push(previous);
+        }
+    }
+
     fn replace_frameless_state(&self, state: FramelessState) {
+        self.frameless_entry.set(match &state {
+            FramelessState::Compiled(f) => f.entry as usize,
+            _ => 0,
+        });
         let old = self.frameless_state.replace(state);
         if let FramelessState::Compiled(prev) = old {
             self.retired_frameless.borrow_mut().push(prev);
@@ -522,6 +538,7 @@ impl OpArrayJit {
     #[inline]
     pub(crate) fn clear(&self) {
         if self.dirty.replace(false) {
+            self.published.set(false);
             for slot in self.loops.borrow_mut().iter_mut() {
                 slot.hits = 0;
                 slot.fails = 0;
@@ -584,16 +601,12 @@ impl OpArrayJit {
             let state = self.frameless_state.borrow();
             match &*state {
                 FramelessState::Compiled(f) => {
-                    if f.has_cold_sites && self.frameless_recompiles.get() < 2 {
-                        let hits = self.frameless_hits.get().saturating_add(1);
-                        self.frameless_hits.set(hits);
-                        if hits < 36 {
-                            return Some((f.entry, f.num_slots, f.num_params));
-                        }
-                        true
-                    } else {
+                    if self.frameless_recompiles.get() >= 2
+                        || !f.cold_sites.should_refresh(oa_ref, &self.frameless_hits)
+                    {
                         return Some((f.entry, f.num_slots, f.num_params));
                     }
+                    true
                 }
                 FramelessState::Unsupported => return None,
                 FramelessState::Cold => false,
@@ -607,7 +620,7 @@ impl OpArrayJit {
         } else {
             let hits = self.frameless_hits.get().saturating_add(1);
             self.frameless_hits.set(hits);
-            if hits < METHOD_HOT_THRESHOLD {
+            if hits < method_hot_threshold(vm) {
                 return None;
             }
             self.frameless_hits.set(0);
@@ -617,19 +630,11 @@ impl OpArrayJit {
                 #[cfg(test)]
                 TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
                 let res = (f.entry, f.num_slots, f.num_params);
-                self.frameless_entry.set(f.entry as usize);
-                let old = std::mem::replace(
-                    &mut *self.frameless_state.borrow_mut(),
-                    FramelessState::Compiled(f),
-                );
-                if let FramelessState::Compiled(prev) = old {
-                    self.retired_frameless.borrow_mut().push(prev);
-                }
+                self.replace_frameless_state(FramelessState::Compiled(f));
                 Some(res)
             }
             None => {
-                self.frameless_entry.set(0);
-                *self.frameless_state.borrow_mut() = FramelessState::Unsupported;
+                self.replace_frameless_state(FramelessState::Unsupported);
                 None
             }
         }
@@ -678,21 +683,10 @@ impl OpArrayJit {
                     if m.can_inline_return && !can_inline_return_caller {
                         return None;
                     }
-                    if m.has_cold_sites
-                        && self.method_recompiles.get() < 2
+                    need_recompile = self.method_recompiles.get() < 2
                         && start_ip <= vm.frames[fi].func.num_params()
-                    {
-                        let hits = self.method_hits.get().saturating_add(1);
-                        self.method_hits.set(hits);
-                        if hits >= 36 {
-                            need_recompile = true;
-                            None
-                        } else {
-                            Some(m.entry)
-                        }
-                    } else {
-                        Some(m.entry)
-                    }
+                        && m.cold_sites.should_refresh(oa, &self.method_hits);
+                    (!need_recompile).then_some(m.entry)
                 }
                 MethodState::Unsupported => return None,
                 MethodState::Cold => None,
@@ -719,7 +713,7 @@ impl OpArrayJit {
                 } else {
                     let hits = self.method_hits.get().saturating_add(1);
                     self.method_hits.set(hits);
-                    if hits < METHOD_HOT_THRESHOLD {
+                    if hits < method_hot_threshold(vm) {
                         return None;
                     }
                     self.method_hits.set(0);
@@ -727,7 +721,7 @@ impl OpArrayJit {
                 let compiled = method_jit::compile_method(
                     vm,
                     &frame.func,
-                    oa,
+                    oa_ref,
                     frame.scope.as_ref().map(|s| s.id),
                     frame.this.as_ref(),
                     can_inline_return_caller,
@@ -747,16 +741,9 @@ impl OpArrayJit {
                         frame.scope.clone(),
                         frame.this.as_ref(),
                     ) {
-                        self.frameless_entry.set(f.entry as usize);
-                        let old = std::mem::replace(
-                            &mut *self.frameless_state.borrow_mut(),
-                            FramelessState::Compiled(f),
-                        );
-                        if let FramelessState::Compiled(prev) = old {
-                            self.retired_frameless.borrow_mut().push(prev);
-                        }
+                        self.replace_frameless_state(FramelessState::Compiled(f));
                     } else if !need_recompile {
-                        *self.frameless_state.borrow_mut() = FramelessState::Unsupported;
+                        self.replace_frameless_state(FramelessState::Unsupported);
                     }
                 }
                 match compiled {
@@ -765,20 +752,14 @@ impl OpArrayJit {
                         TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
                         let entry = m.entry;
                         let inline_ok = !m.can_inline_return || can_inline_return_caller;
-                        let old = std::mem::replace(
-                            &mut *self.method_state.borrow_mut(),
-                            MethodState::Compiled(m),
-                        );
-                        if let MethodState::Compiled(prev) = old {
-                            self.retired_methods.borrow_mut().push(prev);
-                        }
+                        self.replace_method_state(MethodState::Compiled(m));
                         if !inline_ok {
                             return None;
                         }
                         entry
                     }
                     None => {
-                        *self.method_state.borrow_mut() = MethodState::Unsupported;
+                        self.replace_method_state(MethodState::Unsupported);
                         return None;
                     }
                 }
@@ -936,18 +917,9 @@ impl OpArrayJit {
                     if m.can_inline_return {
                         return None;
                     }
-                    if m.has_cold_sites && self.method_recompiles.get() < 2 {
-                        let hits = self.method_hits.get().saturating_add(1);
-                        self.method_hits.set(hits);
-                        if hits >= 36 {
-                            need_recompile = true;
-                            None
-                        } else {
-                            Some(m.entry)
-                        }
-                    } else {
-                        Some(m.entry)
-                    }
+                    need_recompile = self.method_recompiles.get() < 2
+                        && m.cold_sites.should_refresh(oa, &self.method_hits);
+                    (!need_recompile).then_some(m.entry)
                 }
                 MethodState::Unsupported => return None,
                 MethodState::Cold => None,
@@ -963,7 +935,7 @@ impl OpArrayJit {
                 } else {
                     let hits = self.method_hits.get().saturating_add(1);
                     self.method_hits.set(hits);
-                    if hits < METHOD_HOT_THRESHOLD {
+                    if hits < method_hot_threshold(vm) {
                         return None;
                     }
                     self.method_hits.set(0);
@@ -972,7 +944,7 @@ impl OpArrayJit {
                 let compiled = method_jit::compile_method(
                     vm,
                     &frame.func,
-                    oa,
+                    oa_ref,
                     frame.scope.as_ref().map(|s| s.id),
                     frame.this.as_ref(),
                     false,
@@ -980,18 +952,12 @@ impl OpArrayJit {
                 match compiled {
                     Some(m) => {
                         let e = m.entry;
-                        let old = std::mem::replace(
-                            &mut *self.method_state.borrow_mut(),
-                            MethodState::Compiled(m),
-                        );
-                        if let MethodState::Compiled(prev) = old {
-                            self.retired_methods.borrow_mut().push(prev);
-                        }
+                        self.replace_method_state(MethodState::Compiled(m));
                         e
                     }
                     None => {
                         if !need_recompile {
-                            *self.method_state.borrow_mut() = MethodState::Unsupported;
+                            self.replace_method_state(MethodState::Unsupported);
                         }
                         return None;
                     }
@@ -1158,11 +1124,11 @@ impl OpArrayJit {
         &self,
         vm: &Vm<'_>,
         func: &FuncRef,
-        oa: &OpArray,
+        oa: &crate::opcode::OpArrayRef,
         this_obj: Option<&ZObj>,
         args: &mut [Zval],
     ) -> Option<Zval> {
-        let compiled = self.get_or_compile_func(func, oa, this_obj)?;
+        let compiled = self.get_or_compile_func(vm, func, oa, this_obj)?;
         self.invoke_compiled_func(vm, compiled, this_obj, args)
     }
 
@@ -1174,11 +1140,11 @@ impl OpArrayJit {
         vm: &Vm<'_>,
         fi: usize,
         func: &FuncRef,
-        oa: &OpArray,
+        oa: &crate::opcode::OpArrayRef,
         this_obj: Option<&ZObj>,
         sends: &[Op],
     ) -> Option<Zval> {
-        let compiled = self.get_or_compile_func(func, oa, this_obj)?;
+        let compiled = self.get_or_compile_func(vm, func, oa, this_obj)?;
         let frame = &vm.frames[fi];
         let caller_literals = &frame.oa.as_ref()?.literals;
 
@@ -1315,8 +1281,9 @@ impl OpArrayJit {
     #[inline]
     fn get_or_compile_func(
         &self,
+        vm: &Vm<'_>,
         func: &FuncRef,
-        oa: &OpArray,
+        oa: &crate::opcode::OpArrayRef,
         this_obj: Option<&ZObj>,
     ) -> Option<func_jit::CompiledFunc> {
         match self.func_state.get() {
@@ -1338,6 +1305,7 @@ impl OpArrayJit {
                     Some(c) => {
                         #[cfg(test)]
                         TEST_COMPILED_FUNCS.set(TEST_COMPILED_FUNCS.get() + 1);
+                        self.published(vm, oa);
                         self.func_state.set(FuncState::Compiled(c));
                         Some(c)
                     }
@@ -1499,7 +1467,7 @@ impl OpArrayJit {
         &self,
         vm: &mut Vm<'_>,
         fi: usize,
-        oa: &OpArray,
+        oa: &crate::opcode::OpArrayRef,
         ip: usize,
         timeout_countdown: &mut u32,
     ) -> Option<usize> {
@@ -1547,6 +1515,7 @@ impl OpArrayJit {
                         let mut loops = self.loops.borrow_mut();
                         loops[slot_idx].fails = 0;
                         loops[slot_idx].last_failed_closure = 0;
+                        self.published(vm, oa);
                         loops[slot_idx].state = LoopState::Compiled(f);
                         f
                     }
@@ -1581,7 +1550,7 @@ impl OpArrayJit {
 
         let slots_ptr = vm.frames[fi].slots.as_mut_ptr();
         let literals_ptr = oa.literals.as_ptr();
-        let oa_ptr = oa as *const OpArray;
+        let oa_ptr = oa.as_ptr();
         let vm_ptr = vm as *mut Vm<'_>;
 
         let exit = unsafe { entry(vm_ptr, slots_ptr, literals_ptr, oa_ptr, fi, budget) };
@@ -1693,6 +1662,20 @@ mod tests {
             abi.zobj_fast_layout,
             "ZObject direct offsets should be detected"
         );
+    }
+
+    #[test]
+    fn slot_address_preserves_aliased_base() {
+        for slot in [0, 255, 256, 257, 4096, 65535] {
+            let mut a = Assembler::new();
+            a.slot_addr(ARG0, ARG0, slot);
+            a.mov(RET0, ARG0);
+            a.ret();
+            let bytes = a.finish().unwrap();
+            let code = emit_code(&bytes).unwrap();
+            let address: extern "C" fn(usize) -> usize = unsafe { std::mem::transmute(code) };
+            assert_eq!(address(0x1234_0000), 0x1234_0000 + slot as usize * 16);
+        }
     }
 
     #[test]
@@ -2310,6 +2293,119 @@ mod tests {
         );
         assert_eq!(out, "[1197,197]:99");
         assert!(super::TEST_SCALAR_CALLBACKS.get() > before);
+    }
+
+    #[test]
+    fn integer_guard_restarts_before_the_first_effect() {
+        let out = eval_php_assert_func_jit(
+            r#"<?php
+                function report($n) { echo "seen:$n;"; }
+                function guarded($n) {
+                    if ($n < 0) { report($n); return $n + 100; }
+                    return (($n * 3) + 1) & 255;
+                }
+                for ($i = 0; $i < 128; ++$i) { $last = guarded($i); }
+                echo $last, ':', guarded(-1), ':', guarded(2);
+            "#,
+            "guarded integer continuation",
+        );
+        assert_eq!(out, "126:seen:-1;99:7");
+    }
+
+    #[test]
+    fn cold_call_waits_for_a_resolved_target() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function choose($s) {
+                if ($s === '') { return strrev($s); }
+                return $s . '!';
+            }
+            for ($i = 0; $i < 200; ++$i) { choose('x'); }
+        "#
+            ),
+            0
+        );
+        let oa = vm.functions[b"choose".as_slice()]
+            .op_array()
+            .unwrap()
+            .clone();
+        let jit = oa.jit();
+        assert_ne!(jit.frameless_entry.get(), 0);
+        assert_eq!(jit.frameless_recompiles.get(), 0);
+        let ip = oa
+            .ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op.code,
+                    super::Opcode::InitFcallByName | super::Opcode::InitNsFcallByName
+                )
+            })
+            .unwrap();
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing entry")
+        };
+        assert!(!f.cold_sites.ready(&oa));
+        oa.set_cached_function(ip, vm.find_function(b"strrev").unwrap());
+        assert!(f.cold_sites.ready(&oa));
+        let hits = std::cell::Cell::new(286);
+        assert!(!f.cold_sites.should_refresh(&oa, &hits));
+        assert!(f.cold_sites.should_refresh(&oa, &hits));
+        drop(state);
+        // A failed replacement must leave the old metadata alive for callers
+        // that have not yet returned from the previously published code.
+        jit.replace_frameless_state(super::FramelessState::Unsupported);
+        assert_eq!(jit.frameless_entry.get(), 0);
+        assert_eq!(jit.retired_frameless.borrow().len(), 1);
+        drop(vm);
+        assert!(jit.retired_frameless.borrow().is_empty());
+    }
+
+    #[test]
+    fn request_clears_cached_native_entries_in_every_tier() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function twice($x) { return $x * 2; }
+            function decorated($x) { return $x . '!'; }
+            for ($i = 0; $i < 120; ++$i) { twice($i); decorated('x'); }
+        "#
+            ),
+            0
+        );
+        let integer = vm.functions[b"twice".as_slice()]
+            .op_array()
+            .unwrap()
+            .clone();
+        let method = vm.functions[b"decorated".as_slice()]
+            .op_array()
+            .unwrap()
+            .clone();
+        assert!(matches!(
+            integer.jit().func_state.get(),
+            super::FuncState::Compiled(_)
+        ));
+        assert!(matches!(
+            *method.jit().method_state.borrow(),
+            super::MethodState::Compiled(_)
+        ));
+        method
+            .jit()
+            .replace_method_state(super::MethodState::Unsupported);
+        assert_eq!(method.jit().retired_methods.borrow().len(), 1);
+        drop(vm);
+        assert!(matches!(
+            integer.jit().func_state.get(),
+            super::FuncState::Cold
+        ));
+        assert!(method.jit().retired_methods.borrow().is_empty());
+        assert_eq!(method.jit().frameless_entry.get(), 0);
     }
 
     #[test]

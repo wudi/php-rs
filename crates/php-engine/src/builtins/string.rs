@@ -2526,23 +2526,63 @@ fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
     Zval::Str(ZStr::from_buffer(out))
 }
 
+/// For short strings and large translation tables, find candidate keys in
+/// one read-only pass. Mixed rules stay on the general path so diagnostics
+/// and conversions can reenter PHP in their original order.
+fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
+    if map.len() < 32 || input.len() > 64 {
+        return None;
+    }
+    let mut present = [false; 256];
+    for &byte in input {
+        present[byte as usize] = true;
+    }
+    let limit = map.len() / 4;
+    let mut keys = Vec::new();
+    map.try_for_each_entry(|key, value| {
+        let (Key::Str(key), Zval::Str(_)) = (key, value) else {
+            return Err(());
+        };
+        let &first = key.first().ok_or(())?;
+        if key.len() <= input.len() && present[first as usize] {
+            // Avoid building a second large index for dense tables.
+            if keys.len() >= limit {
+                return Err(());
+            }
+            keys.push(key.to_vec());
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some(keys)
+}
+
 // string.c: php_strtr_array_ex. Match longest keys against the original
 // input. Convert only the selected replacement, once per occurrence.
 fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
     // Keep slot versions until a match needs conversion. Index by the
     // first byte so that misses never hash a long prefix of the input.
-    let mut rules = Vec::with_capacity(map.len());
-    for (key, value) in map.iter() {
-        let bytes = match &*key {
-            Key::Str(s) if s.is_empty() => {
-                vm.warn("strtr(): Ignoring replacement of empty string");
-                continue;
-            }
-            Key::Str(s) if s.len() > input.len() => continue,
-            Key::Str(s) => s.to_vec(),
-            Key::Int(i) => i.to_string().into_bytes(),
-        };
-        rules.push((bytes, value));
+    let mut rules = Vec::new();
+    if let Some(keys) = strtr_candidates(&input, map) {
+        rules.reserve(keys.len());
+        for key in keys {
+            let value = map.get_str(&key).expect("unchanged translation table");
+            rules.push((key, value));
+        }
+    } else {
+        rules.reserve(map.len());
+        for (key, value) in map.iter() {
+            let bytes = match &*key {
+                Key::Str(s) if s.is_empty() => {
+                    vm.warn("strtr(): Ignoring replacement of empty string");
+                    continue;
+                }
+                Key::Str(s) if s.len() > input.len() => continue,
+                Key::Str(s) => s.to_vec(),
+                Key::Int(i) => i.to_string().into_bytes(),
+            };
+            rules.push((bytes, value));
+        }
     }
     if rules.is_empty() {
         return Zval::Str(input);
