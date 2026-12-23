@@ -240,7 +240,7 @@ pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
 fn back_zval(o: &ZObj) -> Zval {
     with_data(o, |d| match &d.back {
         Some(b) => Zval::Obj(b.clone()),
-        None => Zval::Arr(d.storage.clone()),
+        None => Zval::Arr(d.storage.native_alias()),
     })
     .unwrap_or(Zval::Null)
 }

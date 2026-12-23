@@ -1657,7 +1657,16 @@ mod tests {
         assert!(abi.tag_arr >= 16 && abi.tag_arr < 32);
         assert!(abi.tag_obj >= 16 && abi.tag_obj < 32);
         assert!(abi.tag_ref >= 16 && abi.tag_ref < 32);
-        assert!(abi.slot_size_16, "ArraySlot<Zval> should be 16 bytes");
+        assert!(abi.slot_inline_matches_zval);
+        assert!(abi.slot_key_matches_zval);
+        assert_eq!(abi.raw_undef, [u64::from(abi.tag_undef), 0]);
+        assert_eq!(abi.raw_null, [u64::from(abi.tag_null), 0]);
+        assert_eq!(abi.raw_bool_false, [u64::from(abi.tag_bool), 0]);
+        let [lo, hi] = abi.raw_bool_true;
+        assert_eq!(
+            u128::from(lo) | (u128::from(hi) << 64),
+            u128::from(abi.tag_bool) | (1 << (8 * abi.bool_byte_offset))
+        );
         assert!(
             abi.zobj_fast_layout,
             "ZObject direct offsets should be detected"

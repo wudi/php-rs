@@ -183,6 +183,12 @@ impl EntryRead<'_> {
 }
 
 impl super::ArrayHandle {
+    /// Export the backing table of a native container that bypasses COW.
+    pub(crate) fn native_alias(&self) -> Self {
+        self.body.borrow().set_flag(ArrayBody::NATIVE_ALIAS);
+        self.clone()
+    }
+
     /// Separate a shared packed table for unset($a[0]) without acquiring
     /// and immediately releasing its sole scalar. The original still owns
     /// that value. Keep the normal header/bucket charges and cursor history.
@@ -574,6 +580,9 @@ impl ZArray {
             return None;
         }
         let body = self.body.inline.try_borrow().ok()?;
+        if body.has_flag(ArrayBody::NATIVE_ALIAS) {
+            return None;
+        }
         match &body.data {
             ArrayData::Packed(slots) => {
                 let len = slots.len();

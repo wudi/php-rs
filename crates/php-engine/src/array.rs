@@ -376,6 +376,9 @@ impl ArrayBody {
     /// A full scan found no direct reference slots. Only valid for inline
     /// storage until a write could introduce a reference or a bucket escapes.
     const NO_DIRECT_REFS: u8 = 2;
+    /// An SPL backing table escaped to PHP. Native writes can resize it
+    /// even while a by-value iterator owns another handle.
+    const NATIVE_ALIAS: u8 = 4;
 
     fn has_flag(&self, flag: u8) -> bool {
         self.flags.get() & flag != 0

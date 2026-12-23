@@ -94,16 +94,33 @@ pub(crate) struct ZvalAbi {
 
 static ZVAL_ABI: LazyLock<ZvalAbi> = LazyLock::new(ZvalAbi::detect);
 
-#[inline]
-fn raw_bytes_16<T>(val: &T) -> [u8; 16] {
+// The supported JIT layouts use the first byte for the tag or string
+// flags. Other bytes may be padding, even in two equal scalar values.
+fn tag_byte<T>(value: &T) -> u8 {
     assert_eq!(std::mem::size_of::<T>(), 16);
-    unsafe { std::ptr::read(val as *const T as *const [u8; 16]) }
+    unsafe { std::ptr::from_ref(value).cast::<u8>().read() }
 }
 
-#[inline]
-fn raw_u64x2<T>(val: &T) -> [u64; 2] {
-    assert_eq!(std::mem::size_of::<T>(), 16);
-    unsafe { std::ptr::read(val as *const T as *const [u64; 2]) }
+fn payload_offset<T, U>(value: &T, payload: &U) -> usize {
+    std::ptr::from_ref(payload).addr() - std::ptr::from_ref(value).addr()
+}
+
+fn owner_ptr(value: &Zval) -> *const usize {
+    match value {
+        Zval::Str(s) => assert_eq!(payload_offset(value, s), 0),
+        Zval::Arr(a) => assert_eq!(payload_offset(value, a), 8),
+        Zval::Obj(o) => assert_eq!(payload_offset(value, o), 8),
+        _ => unreachable!(),
+    }
+    // The string header pointer is at offset 8 within StringHandle.
+    // Array and object handles contain the owning pointer directly.
+    unsafe {
+        std::ptr::from_ref(value)
+            .cast::<u8>()
+            .add(8)
+            .cast::<*const usize>()
+            .read()
+    }
 }
 
 impl ZvalAbi {
@@ -127,43 +144,34 @@ impl ZvalAbi {
         let arr = Zval::Arr(ArrayHandle::new(ZArray::new()));
         let r = Zval::Ref(ZRef::new(Zval::Null));
 
-        let b_undef = raw_bytes_16(&undef);
-        let b_null = raw_bytes_16(&null);
-        let b_bfalse = raw_bytes_16(&bfalse);
-        let b_btrue = raw_bytes_16(&btrue);
-        let b_long = raw_bytes_16(&long);
-        let b_double = raw_bytes_16(&double);
-        let b_str = raw_bytes_16(&s);
-        let b_arr = raw_bytes_16(&arr);
-        let b_ref = raw_bytes_16(&r);
+        assert!(matches!(&long, Zval::Long(v) if payload_offset(&long, v) == 8));
+        assert!(matches!(&double, Zval::Double(v) if payload_offset(&double, v) == 8));
+        assert!(tag_byte(&s) < 16, "Zval::Str tag must be in 0..16");
 
-        let u_long = raw_u64x2(&long);
-        let u_double = raw_u64x2(&double);
+        let tag_undef = tag_byte(&undef);
+        let tag_null = tag_byte(&null);
+        let tag_bool = tag_byte(&bfalse);
+        assert_eq!(tag_byte(&btrue), tag_bool, "Zval::Bool tag consistency");
+        let Zval::Bool(payload) = &btrue else {
+            unreachable!()
+        };
+        let bool_byte_offset = payload_offset(&btrue, payload);
+        assert!((1..16).contains(&bool_byte_offset));
+        let tag_long = tag_byte(&long);
+        let tag_double = tag_byte(&double);
+        let tag_arr = tag_byte(&arr);
+        let tag_ref = tag_byte(&r);
 
-        assert_eq!(u_long[1], MAGIC_I64 as u64, "Zval::Long payload offset");
-        assert_eq!(
-            u_double[1],
-            MAGIC_F64.to_bits(),
-            "Zval::Double payload offset"
-        );
-        assert!(b_str[0] < 16, "Zval::Str tag must be in 0..16");
-
-        let tag_undef = b_undef[0];
-        let tag_null = b_null[0];
-        let tag_bool = b_bfalse[0];
-        assert_eq!(b_btrue[0], tag_bool, "Zval::Bool tag consistency");
-        let bool_byte_offset = (1..16)
-            .find(|&i| b_bfalse[i] == 0 && b_btrue[i] == 1)
-            .expect("Zval::Bool payload byte") as u32;
-        let tag_long = b_long[0];
-        let tag_double = b_double[0];
-        let tag_arr = b_arr[0];
-        let tag_ref = b_ref[0];
+        // Emit only the initialized fields. Zero padding keeps immediate
+        // materialization independent of the stack contents during detection.
+        let raw_null = [u64::from(tag_null), 0];
+        let raw_bool_false = [u64::from(tag_bool), 0];
+        let mut raw_bool_true = raw_bool_false;
+        raw_bool_true[bool_byte_offset / 8] |= 1 << (8 * (bool_byte_offset % 8));
 
         // Probe Zval::Obj + ZObject direct offsets (both Inline and Heap ObjectProps).
         let (
             tag_obj,
-            slot_tag_obj_probed,
             zobj_fast_layout,
             zobj_rc_delta,
             zobj_ce_off,
@@ -199,17 +207,8 @@ impl ZvalAbi {
             let one_ptr = obj_one.as_ptr() as *const u8;
             let two_ptr = obj_two.as_ptr() as *const u8;
             let obj_val = Zval::Obj(obj_heap.clone());
-            let b_obj = raw_bytes_16(&obj_val);
-            let u_obj = raw_u64x2(&obj_val);
-            let tag_obj = b_obj[0];
-            let slot_tag_obj_probed = if std::mem::size_of::<ArraySlot<Zval>>() == 16 {
-                let s_obj = ArraySlot::new(Zval::Obj(obj_heap.clone()));
-                raw_bytes_16(&s_obj)[0]
-            } else {
-                0
-            };
-
-            let rc_delta = (obj_ptr as usize).checked_sub(u_obj[1] as usize);
+            let tag_obj = tag_byte(&obj_val);
+            let rc_delta = (obj_ptr as usize).checked_sub(owner_ptr(&obj_val).addr());
             let ce_off = std::mem::offset_of!(ZObject, ce) as u32;
             let flags_off = std::mem::offset_of!(ZObject, flags) as u32;
             let props_off = std::mem::offset_of!(ZObject, props) as u32;
@@ -309,36 +308,10 @@ impl ZvalAbi {
                 && rd <= 64
             {
                 (
-                    tag_obj,
-                    slot_tag_obj_probed,
-                    true,
-                    rd as u32,
-                    ce_off,
-                    flags_off,
-                    cid,
-                    cfl,
-                    bo,
-                    to,
-                    io,
-                    po,
-                    lo,
+                    tag_obj, true, rd as u32, ce_off, flags_off, cid, cfl, bo, to, io, po, lo,
                 )
             } else {
-                (
-                    tag_obj,
-                    slot_tag_obj_probed,
-                    false,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                )
+                (tag_obj, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             }
         };
 
@@ -354,108 +327,24 @@ impl ZvalAbi {
             | (1u32 << tag_long)
             | (1u32 << tag_double);
 
-        // Probe `ArraySlot<Zval>` layout.
+        // Inline contains a real Zval. If it starts at the slot address,
+        // all variants share the offsets and tags probed above.
         let slot_size_16 = std::mem::size_of::<ArraySlot<Zval>>() == 16;
-        let (
-            slot_tag_long,
-            slot_tag_double,
-            slot_tag_bool,
-            slot_tag_null,
-            slot_scalar_tag_mask,
-            slot_raw_long_tag_word,
-            slot_raw_double_tag_word,
-            slot_raw_bool_false,
-            slot_raw_bool_true,
-            slot_raw_null,
-            slot_bool_byte_offset,
-            slot_tag_hole,
-            slot_inline_matches_zval,
-        ) = if slot_size_16 {
-            let sl = ArraySlot::new(Zval::Long(MAGIC_I64));
-            let sd = ArraySlot::new(Zval::Double(MAGIC_F64));
-            let sbf = ArraySlot::new(Zval::Bool(false));
-            let sbt = ArraySlot::new(Zval::Bool(true));
-            let sn = ArraySlot::new(Zval::Null);
-            let sh = ArraySlot::<Zval>::hole();
-
-            let bl = raw_bytes_16(&sl);
-            let bd = raw_bytes_16(&sd);
-            let bbf = raw_bytes_16(&sbf);
-            let bbt = raw_bytes_16(&sbt);
-            let bn = raw_bytes_16(&sn);
-            let bh = raw_bytes_16(&sh);
-
-            let ul = raw_u64x2(&sl);
-            let ud = raw_u64x2(&sd);
-
-            let same_payload = ul[1] == MAGIC_I64 as u64
-                && ud[1] == MAGIC_F64.to_bits()
-                && bbf[0] == bbt[0]
-                && bl[0] < 32
-                && bd[0] < 32
-                && bbf[0] < 32
-                && bn[0] < 32
-                && bh[0] != bl[0]
-                && bh[0] != bd[0]
-                && bh[0] != bbf[0]
-                && bh[0] != bn[0];
-
-            let inline_matches_zval = if same_payload {
-                let z_str = Zval::Str(ZStr::from_slice(b"jit_slot_probe"));
-                let s_str = ArraySlot::new(z_str.clone());
-                let z_arr = Zval::Arr(ArrayHandle::new(ZArray::new()));
-                let s_arr = ArraySlot::new(z_arr.clone());
-                let probe_ce = crate::class::ClassEntry::shared(
-                    crate::class::ClassEntry::placeholder(0x5A3C_7E91, ZStr::empty()),
-                );
-                let z_obj = Zval::Obj(ZObj::new_unregistered_for_probe(probe_ce, vec![]));
-                let s_obj = ArraySlot::new(z_obj.clone());
-                let all_match = raw_bytes_16(&sl) == raw_bytes_16(&long)
-                    && raw_bytes_16(&sd) == raw_bytes_16(&double)
-                    && raw_bytes_16(&sbf) == raw_bytes_16(&bfalse)
-                    && raw_bytes_16(&sbt) == raw_bytes_16(&btrue)
-                    && raw_bytes_16(&sn) == raw_bytes_16(&null)
-                    && raw_bytes_16(&s_str) == raw_bytes_16(&z_str)
-                    && raw_bytes_16(&s_arr) == raw_bytes_16(&z_arr)
-                    && raw_bytes_16(&s_obj) == raw_bytes_16(&z_obj)
-                    && bh[0] >= 16
-                    && bh[0] != tag_undef
-                    && bh[0] != tag_null
-                    && bh[0] != tag_bool
-                    && bh[0] != tag_long
-                    && bh[0] != tag_double
-                    && bh[0] != tag_arr
-                    && bh[0] != tag_obj
-                    && bh[0] != tag_ref;
-                drop((s_str, z_str, s_arr, z_arr, s_obj, z_obj));
-                all_match
-            } else {
-                false
-            };
-
-            if same_payload {
-                let s_bool_off = (1..16).find(|&i| bbf[i] == 0 && bbt[i] == 1).unwrap_or(1) as u32;
-                let mask = (1u32 << bl[0]) | (1u32 << bd[0]) | (1u32 << bbf[0]) | (1u32 << bn[0]);
-                (
-                    bl[0],
-                    bd[0],
-                    bbf[0],
-                    bn[0],
-                    mask,
-                    ul[0],
-                    ud[0],
-                    raw_u64x2(&sbf),
-                    raw_u64x2(&sbt),
-                    raw_u64x2(&sn),
-                    s_bool_off,
-                    bh[0],
-                    inline_matches_zval,
-                )
-            } else {
-                (0, 0, 0, 0, 0, 0, 0, [0; 2], [0; 2], [0; 2], 0, 0, false)
-            }
+        let (slot_tag_hole, slot_inline_matches_zval) = if slot_size_16 {
+            let inline = ArraySlot::new(Zval::Long(MAGIC_I64));
+            let hole_tag = tag_byte(&ArraySlot::<Zval>::hole());
+            let mut promoted = ArraySlot::new(Zval::Null);
+            drop(promoted.read());
+            let read_tag = tag_byte(&promoted);
+            let plain_mask = scalar_tag_mask | 0xffff | (1 << tag_arr) | (1 << tag_obj);
+            let outside = |tag: u8| tag >= 32 || plain_mask & (1 << tag) == 0;
+            let valid = std::ptr::eq(std::ptr::from_ref(&inline).cast::<Zval>(), &*inline)
+                && outside(hole_tag)
+                && outside(read_tag)
+                && read_tag != hole_tag;
+            (hole_tag, valid)
         } else {
-            (0, 0, 0, 0, 0, 0, 0, [0; 2], [0; 2], [0; 2], 0, 0, false)
+            (0, false)
         };
 
         // Ensure PhpStringHeader::len offset is 16 as expected by JIT strlen.
@@ -464,7 +353,7 @@ impl ZvalAbi {
         // for `Zval::Str`, `Zval::Arr`, and `Zval::Obj`.
         let fast_rc_at_zero = {
             let s1 = Zval::Str(ZStr::from_slice(b"jit_rc_probe"));
-            let p_s = raw_u64x2(&s1)[1] as *const usize;
+            let p_s = owner_ptr(&s1);
             let s_ok = unsafe { *p_s == 1 } && {
                 let s2 = s1.clone();
                 let ok2 = unsafe { *p_s == 2 };
@@ -474,7 +363,7 @@ impl ZvalAbi {
             drop(s1);
 
             let a1 = Zval::Arr(ArrayHandle::new(ZArray::new()));
-            let p_a = raw_u64x2(&a1)[1] as *const usize;
+            let p_a = owner_ptr(&a1);
             let a_ok = unsafe { *p_a == 1 } && {
                 let a2 = a1.clone();
                 let ok2 = unsafe { *p_a == 2 };
@@ -488,7 +377,7 @@ impl ZvalAbi {
                 ZStr::empty(),
             ));
             let o1 = Zval::Obj(ZObj::new_unregistered_for_probe(probe_ce, vec![]));
-            let p_o = raw_u64x2(&o1)[1] as *const usize;
+            let p_o = owner_ptr(&o1);
             let o_ok = unsafe { *p_o == 1 } && {
                 let o2 = o1.clone();
                 let ok2 = unsafe { *p_o == 2 };
@@ -511,19 +400,18 @@ impl ZvalAbi {
                 let val_off = std::mem::offset_of!(crate::array::Bucket, val) as isize;
                 let delta = key_off - val_off;
                 let ki = ArraySlot::new(Key::Int(MAGIC_I64));
-                let ks_imm = ArraySlot::new(Key::Str(ZStr::interned_empty()));
-                let s_heap = ZStr::from("jit_key_probe");
-                let ks_heap = ArraySlot::new(Key::Str(s_heap.clone()));
-                let zs_imm = Zval::Str(ZStr::interned_empty());
-                let zs_heap = Zval::Str(s_heap);
-                let u_ki = raw_u64x2(&ki);
-                let b_ki = raw_bytes_16(&ki);
+                let ks = ArraySlot::new(Key::Str(ZStr::from("jit_key_probe")));
+                let int_tag = tag_byte(&ki);
+                let mut promoted = ArraySlot::new(Key::Int(0));
+                drop(promoted.read());
+                let read_tag = tag_byte(&promoted);
                 let ok = (delta == 16 || delta == -16)
-                    && u_ki[1] == MAGIC_I64 as u64
-                    && b_ki[0] >= 16
-                    && raw_u64x2(&ks_imm) == raw_u64x2(&zs_imm)
-                    && raw_u64x2(&ks_heap) == raw_u64x2(&zs_heap);
-                (ok, b_ki[0], delta)
+                    && read_tag >= 16
+                    && read_tag != int_tag
+                    && int_tag >= 16
+                    && matches!(&*ki, Key::Int(v) if payload_offset(&ki, v) == 8)
+                    && matches!(&*ks, Key::Str(v) if payload_offset(&ks, v) == 0);
+                (ok, int_tag, delta)
             } else {
                 (false, 0, 0)
             };
@@ -539,26 +427,26 @@ impl ZvalAbi {
             tag_ref,
             str_tag_limit: 16,
             scalar_tag_mask,
-            raw_undef: raw_u64x2(&undef),
-            raw_null: raw_u64x2(&null),
-            raw_bool_false: raw_u64x2(&bfalse),
-            raw_bool_true: raw_u64x2(&btrue),
-            raw_long_tag_word: u_long[0],
-            raw_double_tag_word: u_double[0],
-            bool_byte_offset,
-            slot_size_16: slot_size_16 && slot_scalar_tag_mask != 0,
-            slot_tag_long,
-            slot_tag_double,
-            slot_tag_bool,
-            slot_tag_null,
-            slot_tag_obj: slot_tag_obj_probed,
-            slot_scalar_tag_mask,
-            slot_raw_long_tag_word,
-            slot_raw_double_tag_word,
-            slot_raw_bool_false,
-            slot_raw_bool_true,
-            slot_raw_null,
-            slot_bool_byte_offset,
+            raw_undef: [u64::from(tag_undef), 0],
+            raw_null,
+            raw_bool_false,
+            raw_bool_true,
+            raw_long_tag_word: u64::from(tag_long),
+            raw_double_tag_word: u64::from(tag_double),
+            bool_byte_offset: bool_byte_offset as u32,
+            slot_size_16: slot_inline_matches_zval,
+            slot_tag_long: tag_long,
+            slot_tag_double: tag_double,
+            slot_tag_bool: tag_bool,
+            slot_tag_null: tag_null,
+            slot_tag_obj: tag_obj,
+            slot_scalar_tag_mask: scalar_tag_mask & !(1 << tag_undef),
+            slot_raw_long_tag_word: u64::from(tag_long),
+            slot_raw_double_tag_word: u64::from(tag_double),
+            slot_raw_bool_false: raw_bool_false,
+            slot_raw_bool_true: raw_bool_true,
+            slot_raw_null: raw_null,
+            slot_bool_byte_offset: bool_byte_offset as u32,
             slot_tag_hole,
             slot_inline_matches_zval,
             slot_key_matches_zval,

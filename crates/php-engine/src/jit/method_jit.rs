@@ -3153,8 +3153,9 @@ fn emit_method_code(
                                         a.b_cond(Cond::Hs, lbl_c_fallback);
                                         a.mov_imm64(MJ_SCR4, plain_mask as u64);
                                         a.test_bit_zero(MJ_SCR4, MJ_SCR2, lbl_c_fallback);
-                                        // Commit updated `pos` and save `&buckets[pos - 1].val` in `OFF_ARGV`.
-                                        a.str(MJ_SCR1, SP, fe_off + 8);
+                                        // A read can promote just the key to Rc storage.
+                                        // Validate it before advancing the iterator so the
+                                        // borrowed fallback sees the same bucket on a miss.
                                         a.str(MJ_SCR5, SP, OFF_ARGV);
                                         if abi.bucket_key_minus_val > 0 {
                                             a.add_imm(
@@ -3169,12 +3170,16 @@ fn emit_method_code(
                                                 (-abi.bucket_key_minus_val) as u16,
                                             );
                                         }
-                                        // Load `ArraySlot<Key>` into `(RET0, RET1)`
+                                        a.ldrb(MJ_SCR3, MJ_SCR5, 0);
+                                        let lbl_key_valid = a.label();
+                                        a.cmp_w_imm(MJ_SCR3, abi.key_tag_int as u16);
+                                        a.b_cond(Cond::Eq, lbl_key_valid);
+                                        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+                                        a.b_cond(Cond::Hs, lbl_c_fallback);
+                                        a.bind(lbl_key_valid);
+                                        a.str(MJ_SCR1, SP, fe_off + 8);
                                         a.ldr(RET0, MJ_SCR5, 0);
                                         a.ldr(RET1, MJ_SCR5, 8);
-                                        // Use MJ_SCR3 (never aliases RET0 or RET1 on ARM64 or x86_64).
-                                        a.mov_imm64(MJ_SCR3, 0xFF);
-                                        a.and(MJ_SCR3, RET0, MJ_SCR3);
                                         let lbl_key_str = a.label();
                                         let lbl_key_ready = a.label();
                                         a.cmp_w_imm(MJ_SCR3, abi.key_tag_int as u16);
@@ -4656,17 +4661,13 @@ fn emit_frameless_slot_cleanup(
     let lbl_c_cleanup = a.label();
 
     a.bind(lbl_loop);
-    a.cbz(MJ_THIS_PROPS, lbl_done);
     a.ldrb(MJ_SCR0, MJ_THIS, 0);
     a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
     a.b_cond(Cond::Eq, lbl_next);
     // Scalar (`Null | Bool | Long | Double`): overwrite with Undef directly!
-    let lbl_not_scalar = a.label();
     a.mov_imm64(MJ_SCR1, abi.scalar_tag_mask as u64);
-    a.test_bit_zero(MJ_SCR1, MJ_SCR0, lbl_not_scalar);
-    a.b(lbl_write_undef);
+    a.test_bit_nonzero(MJ_SCR1, MJ_SCR0, lbl_write_undef);
 
-    a.bind(lbl_not_scalar);
     // Str (`tag < 16`): drop via `lbl_stub_drop` (NEVER runs PHP destructors!)
     let lbl_check_arr = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
@@ -4705,13 +4706,13 @@ fn emit_frameless_slot_cleanup(
     a.bind(lbl_write_undef);
     a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
     a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
-    a.str(MJ_SCR3, MJ_THIS, 0);
-    a.str(MJ_SCR4, MJ_THIS, 8);
+    a.stp(MJ_SCR3, MJ_SCR4, MJ_THIS, 0);
 
     a.bind(lbl_next);
     a.add_imm(MJ_THIS, MJ_THIS, 16);
-    a.sub_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, 1);
-    a.b(lbl_loop);
+    a.subs_imm(MJ_THIS_PROPS, MJ_THIS_PROPS, 1);
+    a.b_cond(Cond::Ne, lbl_loop);
+    a.b(lbl_done);
 
     // Remaining `rc == 1` Obj/Arr or `Ref` slots: hand off to `jit_reset_frameless_slots`
     // which drops them cleanly and drains `safepoint::DTORS`!
