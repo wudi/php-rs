@@ -1611,7 +1611,7 @@ fn array_column(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 if vm.property_exists_scoped(o, &name, scope.as_ref())
                     || vm.isset_property(fi, o, &name, false)
                 {
-                    Some(vm.read_property(&o.clone(), &name, None, true))
+                    Some(vm.read_property(o, &name, None, true))
                 } else {
                     None
                 }
@@ -1620,17 +1620,27 @@ fn array_column(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     };
     for row in a.values() {
-        let row = row.deref();
+        // ArrayRead pins the row across property callbacks without making
+        // its object a GC candidate. Only references need a separate value
+        // so that no reference borrow survives a callback.
+        let referent;
+        let row = match &*row {
+            Zval::Ref(r) => {
+                referent = r.get();
+                &referent
+            }
+            value => value,
+        };
         let v = if col.is_null() {
             Some(row.clone())
         } else {
-            fetch(vm, &row, &col)
+            fetch(vm, row, &col)
         };
         let Some(v) = v else { continue };
         if idx.is_null() {
             out.push(v);
         } else {
-            match fetch(vm, &row, &idx) {
+            match fetch(vm, row, &idx) {
                 Some(k) => {
                     // array_set_zval_key: resource/null/float keys diagnose
                     let Some(key) = vm.dim_to_key(&k, crate::vm::execute::DimCtx::Write) else {
