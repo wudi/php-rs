@@ -509,7 +509,10 @@ impl KernelVec<crate::zval::Zval> {
         if self.is_on_stack() {
             reset_stack_values(self.as_mut_slice());
         } else if self.len != 0 {
-            reset_slot_owners(self.as_mut_slice(), false);
+            let live = trim_undef_tail(self.as_mut_slice());
+            if let Some(first) = live.iter().position(|slot| !scalar_slot(slot)) {
+                reset_slot_owners(&mut live[first..], false);
+            }
         }
         self.len = 0;
     }
@@ -568,33 +571,43 @@ fn scalar_slot(slot: &Zval) -> bool {
     )
 }
 
-/// Keep the short scalar path independent of destructor and unwind handling.
-/// No owner is moved until the guarded loop takes over at the first one.
+/// Inspect only initialized slots. A return can leave a long run of unused
+/// temporaries, so test four tags per loop and finish at the last live slot.
+/// Keep the scan shared by stack teardown and recycled heap buffers.
+#[inline(never)]
+fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
+    let mut rest = match &*slots {
+        [prefix @ .., Zval::Undef] => prefix,
+        _ => return slots,
+    };
+    while let [prefix @ .., a, b, c, d] = rest {
+        if !(a.is_undef() & b.is_undef() & c.is_undef() & d.is_undef()) {
+            break;
+        }
+        rest = prefix;
+    }
+    while let [prefix @ .., Zval::Undef] = rest {
+        rest = prefix;
+    }
+    let used = rest.len();
+    &mut slots[..used]
+}
+
+/// A stack reservation must read as Undef on reuse. Process leading scalars
+/// without an unwind guard and transfer the remaining slice at the first owner.
 #[inline(always)]
 fn reset_stack_values(slots: &mut [Zval]) {
-    let mut used = slots.len();
-    while used > 0 && slots[used - 1].is_undef() {
-        used -= 1;
-    }
-    if used == 0 {
-        return;
-    }
-    let live = &mut slots[..used];
-    if live.len() < 32 {
-        for (i, slot) in live.iter_mut().enumerate() {
-            match slot {
-                Zval::Undef => continue,
-                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                    // SAFETY: scalars have no destructor; writing Undef directly
-                    // avoids generating drop_glue<Zval> or dirtying Undef slots.
-                    unsafe { ptr::write(slot, Zval::Undef) };
-                }
-                _ => return reset_slot_owners(&mut live[i..], true),
+    let live = trim_undef_tail(slots);
+    for (i, slot) in live.iter_mut().enumerate() {
+        match slot {
+            Zval::Undef => continue,
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                // SAFETY: scalars have no destructor.
+                unsafe { ptr::write(slot, Zval::Undef) };
             }
+            _ => return reset_slot_owners(&mut live[i..], true),
         }
-        return;
     }
-    reset_slot_owners(live, true);
 }
 
 /// Clear in slot order, taking ownership before running any destructor.
@@ -611,32 +624,8 @@ fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
         }
     }
 
-    // An early return can leave most of a frame untouched. Trim trailing Undef
-    // slots before entering the guarded drop loop.
-    let mut used = slots.len();
-    while used >= 4 {
-        let tail = &slots[used - 4..used];
-        if !(tail[0].is_undef() & tail[1].is_undef() & tail[2].is_undef() & tail[3].is_undef()) {
-            break;
-        }
-        used -= 4;
-    }
-    while used > 0 && slots[used - 1].is_undef() {
-        used -= 1;
-    }
-    if used == 0 {
-        return;
-    }
-    let live = &mut slots[..used];
-    let start = if on_stack {
-        0
-    } else {
-        let Some(first) = live.iter().position(|slot| !scalar_slot(slot)) else {
-            return;
-        };
-        first
-    };
-    let mut remaining = Remaining(live[start..].iter_mut());
+    // Both callers already removed the undefined tail and leading scalars.
+    let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
         // Avoid dirtying untouched Undef slots and skip drop dispatch for scalars.
         match slot {
@@ -1018,6 +1007,37 @@ mod tests {
             assert_eq!(owner.rc_count(), 1 + usize::from(moved.is_some()));
             drop(moved);
             assert_eq!(owner.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn retirement_trims_only_undefined_slots_and_drops_each_owner_once() {
+        let _request = crate::RequestGuard::begin();
+        let owner = crate::zval::ZStr::from_slice(b"live");
+        for count in [1, 2, 3, 4, 5, 8, 15, 16, 31, 32, 33, 65, 128, 511] {
+            for used in 0..=count {
+                for stack in [false, true] {
+                    let mut slots = if stack {
+                        KernelVec::try_stack_capacity(count).unwrap()
+                    } else {
+                        KernelVec::with_capacity(count)
+                    };
+                    slots.resize_undef(count, true);
+                    if used > 0 {
+                        slots[used - 1] = Zval::Str(owner.clone());
+                    }
+                    if used > 3 {
+                        slots[0] = Zval::Long(42);
+                        slots[1] = Zval::Str(owner.clone());
+                        slots[2] = Zval::Bool(true);
+                    }
+                    assert_eq!(trim_undef_tail(slots.as_mut_slice()).len(), used);
+                    slots.clear_zvals_fast();
+                    assert_eq!(owner.rc_count(), 1);
+                    slots.resize_undef(count, true);
+                    assert!(slots.iter().all(Zval::is_undef));
+                }
+            }
         }
     }
 
