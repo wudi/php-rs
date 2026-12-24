@@ -508,6 +508,7 @@ pub struct VmState {
     pub(crate) gc_scratch: crate::vm::gc::GcScratch,
     pub frames: FrameStack,
     parked_chain: Option<generator::ParkedChain>,
+    active_delegation: Option<generator::ActiveDelegation>,
     pub functions: crate::array::FastHashMap<ZStr, FuncRef>,
     pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
@@ -1152,6 +1153,7 @@ impl Vm<'_> {
             gc_scratch: Default::default(),
             frames: FrameStack::new(),
             parked_chain: None,
+            active_delegation: None,
             functions: Default::default(),
             preload_request: None,
             user_function_order: Vec::new(),

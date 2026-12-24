@@ -72,6 +72,9 @@ def check(c: dict[str, int]) -> None:
     assert c["generator_parents_lifted"] <= c["generator_parent_edges"] + c["generator_full_resumes"]
     if "generator_parents_lifted_inline" in c:
         assert c["generator_parents_lifted_inline"] <= c["generator_parents_lifted"]
+    if "generator_direct_resumes" in c:
+        assert c["generator_direct_resumes"] <= c["generator_full_resumes"]
+        assert c["generator_observer_frames"] + c["generator_parents_lifted_inline"] <= c["generator_parents_lifted"]
     miss_reasons = sum(c[key] for key in (
         "parked_disabled", "parked_intervening", "parked_invalid_leaf", "parked_missing_chain",
         "parked_invalid_root", "parked_unavailable", "parked_absent",
@@ -106,6 +109,10 @@ def main() -> int:
         (ROOT / "tests/bench/generator_swapped_calls.php", [str(args.depth), str(args.count), "read"]),
         (ROOT / "tests/bench/generator_swapped_calls.php", [str(args.depth), str(args.count), "swap"]),
     ]
+    # Keep depth fixed while increasing the number of calls in the leaf.
+    for size in (8, 512):
+        cases.append((ROOT / "tests/bench/generator_placement.php",
+                      [str(args.depth), str(size), "before", "call-second"]))
     records: list[dict[str, object]] = []
     for script, argv in cases:
         ref_rc, ref_out, ref_err = run(args.ref_php, script, argv)
@@ -131,6 +138,15 @@ def main() -> int:
     else:
         assert read["counters"]["parked_hits"] != swap["counters"]["parked_hits"], "read/swap profile signal disappeared"
     placement = [r for r in records if r["script"].endswith("generator_placement.php")]
+    calls = [r for r in placement if r["args"][-1] == "call-second"]
+    if "generator_direct_resumes" in calls[0]["counters"]:
+        for record in calls:
+            stats = record["counters"]
+            count = int(record["args"][1])
+            expected = count // 8 + 1 if args.depth else 0
+            assert stats["generator_direct_resumes"] == expected, (record["args"], stats)
+            assert stats["generator_observer_frames"] == 0, stats
+            assert stats["generator_parents_lifted"] == max(0, 2 * args.depth - 1), stats
     mul_first = next(r for r in placement if r["args"][-1] == "mul-first")
     mul_second = next(r for r in placement if r["args"][-1] == "mul-second")
     if "parked_other_numeric" in mul_second["counters"]:
@@ -142,6 +158,8 @@ def main() -> int:
         # The integer loop handles all yields after the first in place,
         # including the multiply at the beginning of each subsequent group.
         for record in placement:
+            if record["args"][-1] == "call-second":
+                continue
             stats = record["counters"]
             assert stats["parked_hits"] == args.count - 1, (record["args"], stats)
             assert stats["parked_prefix_yields"] == 0, (record["args"], stats)
@@ -163,7 +181,17 @@ def main() -> int:
         # Neither the intervening call nor the final return should enter it.
         profile = check_fixture("parked_prefix_barrier.php")
         assert profile["parked_prefix_entries"] == profile["parked_prefix_yields"] == 2, profile
-        if "generator_parents_lifted_inline" in profile:
+        if "generator_direct_resumes" in profile:
+            # The call and return enter the leaf directly. Only the trace
+            # observes the two relays between initial entry and promotion.
+            assert profile["generator_direct_resumes"] == 2, profile
+            assert profile["generator_observer_frames"] == 2, profile
+            assert profile["generator_parents_lifted"] == 6, profile
+            assert profile["generator_parents_lifted_inline"] == 1, profile
+            assert check_fixture("delegated_frame_restore.php")["generator_direct_resumes"] == 0
+            assert check_fixture("logical_delegation.php")["generator_observer_frames"] > 0
+            assert check_fixture("reentrant_delegate_trace.php")["generator_observer_frames"] == 2
+        elif "generator_parents_lifted_inline" in profile:
             # Both relays first enter cold. On the call and final return
             # their frames fit in the stack space used on initial entry.
             assert profile["generator_parents_lifted"] == 6, profile

@@ -5507,10 +5507,15 @@ impl Vm<'_> {
             }
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
+                if crate::object::dtors_pending() && self.popped_direct_leaf() {
+                    self.with_delegated_callers(Self::run_dtors_keep_exception);
+                } else {
+                    self.run_dtors_keep_exception();
+                }
             } else {
                 drop(f);
+                self.run_dtors_keep_exception();
             }
-            self.run_dtors_keep_exception();
             if nested {
                 return false;
             }

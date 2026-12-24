@@ -113,6 +113,10 @@ class Attribution(unittest.TestCase):
         for frames, detail, evidence in [
             ([lift, resume], "generator-frame", "symbol"),
             ([["php_engine::vm::Vm::lift_parent", "", 0], resume], "generator-frame", "symbol"),
+            ([["php_engine::vm::Vm::with_delegated_callers", "", 0], resume], "generator-frame", "symbol"),
+            ([["php_engine::vm::Vm::lift_delegated_callers", "", 0], resume], "generator-frame", "symbol"),
+            ([["php_engine::vm::Vm::yield_from_direct_leaf", "", 0], resume], "generator-resume", "symbol"),
+            ([["php_engine::vm::Vm::execute_generator", "", 0], resume], "generator-resume", "symbol"),
             ([["<php_engine::vm::Vm>::resume_parked_leaf", "", 0]], "generator-resume", "symbol"),
             ([["<php_engine::vm::Vm>::resume_parked_prefix", "", 0]], "generator-resume", "symbol"),
             ([opaque, resume], "generator-resume", "inline-context"),

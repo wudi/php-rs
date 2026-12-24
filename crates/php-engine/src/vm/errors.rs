@@ -810,7 +810,9 @@ impl Vm<'_> {
         crate::vm_profile::count(|c| &c.trace_requests);
         #[cfg(not(target_os = "wasi"))]
         let lens = crate::builtins::fiber::splice_frames(self);
-        let out = self.debug_backtrace_inner(skip, provide_object, ignore_args);
+        let out = self.with_delegated_callers(|vm| {
+            vm.debug_backtrace_inner(skip, provide_object, ignore_args)
+        });
         #[cfg(not(target_os = "wasi"))]
         crate::builtins::fiber::unsplice_frames(self, lens);
         out
@@ -825,9 +827,11 @@ impl Vm<'_> {
         ignore_args: bool,
     ) -> ZArray {
         let saved = std::mem::take(&mut self.frames);
+        let delegation = self.active_delegation.take();
         self.frames = super::FrameStack::from_exact_iter(stack.iter().cloned());
         let out = self.debug_backtrace_inner(0, provide_object, ignore_args);
         self.frames = saved;
+        self.active_delegation = delegation;
         out
     }
 

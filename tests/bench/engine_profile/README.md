@@ -65,7 +65,8 @@ callers. Rules are heuristics, including allocator, hash-table and clone
 symbols from supporting libraries. `ownership` includes value transfers,
 slot reads and writes, clone/drop and reference bookkeeping. `arrays` includes
 hash tables outside PHP arrays. Within `calls`, `generator-frame` covers lifting
-and parking frames, and `generator-resume` covers recognized delegation and
+and parking frames, including temporary restoration for stack observers.
+`generator-resume` covers recognized delegation and
 resumption helpers. A separately identified inner copy still counts toward
 `ownership`. Dispatch counts only known interpreter source
 lines and the dedicated JIT dispatch stub. A helper called from a slow path

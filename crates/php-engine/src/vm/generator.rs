@@ -87,6 +87,14 @@ pub(super) struct ParkedChain {
     leaf: WeakZObj,
 }
 
+/// A main-stack resume pins the root and leaf in gen_resume_inner. The
+/// strong delegate links between them own the suspended callers and slots.
+/// The insertion point is relative to the main stack, before the leaf.
+pub(super) struct ActiveDelegation {
+    chain: ParkedChain,
+    base: usize,
+}
+
 // Keep short template delegation chains inline. Deep chains can still spill.
 type Parents = smallvec::SmallVec<[ZObj; 8]>;
 
@@ -826,6 +834,52 @@ impl Vm<'_> {
         with_gen(owner, |g| self.lift_frame(g, true)) == Some(true)
     }
 
+    /// Follow the root's actual delegates. A shared leaf's reverse link
+    /// can name a different caller. Move frames without cloning slots.
+    #[cold]
+    fn lift_delegated_callers(&mut self, active: &ActiveDelegation, parents: &mut Parents) {
+        // The leaf may have just been popped for return or unwind.
+        // Fiber traces splice the main stack back in before reaching here.
+        debug_assert!(active.base <= self.frames.len());
+        let mut owner = ZObj::from_rc(active.chain.root.upgrade().expect("active root"));
+        while owner.as_ptr() != active.chain.leaf.as_ptr() {
+            let next = Self::delegate_gen(&owner).expect("active delegate");
+            assert!(self.lift_parent(&owner), "active parent must own its frame");
+            #[cfg(feature = "vm-profile")]
+            {
+                crate::vm_profile::count(|c| &c.generator_parent_edges);
+                crate::vm_profile::count(|c| &c.generator_observer_frames);
+            }
+            parents.push(owner);
+            owner = next;
+        }
+        drop(owner);
+        self.frames[active.base..].rotate_right(parents.len());
+    }
+
+    // Keep the stack restoration code out of the dispatch loop's unwind path.
+    #[inline(never)]
+    pub(super) fn with_delegated_callers<R>(&mut self, observe: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(active) = self.active_delegation.take() else {
+            return observe(self);
+        };
+        let mut parents = Parents::new();
+        self.lift_delegated_callers(&active, &mut parents);
+        let result = observe(self);
+        self.frames[active.base..].rotate_left(parents.len());
+        self.unlift_frames(&mut parents);
+        self.active_delegation = Some(active);
+        result
+    }
+
+    /// On the main stack the only pop down to this depth during execute
+    /// is the active leaf itself. Its destructors run in the parent scope.
+    pub(super) fn popped_direct_leaf(&self) -> bool {
+        self.active_delegation.as_ref().is_some_and(|active| {
+            self.frames.len() == active.base && self.ext.fiber_chain.is_empty()
+        })
+    }
+
     fn can_yield_parked(&self) -> bool {
         #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
         if !self.can_skip_dispatch_for_coverage() {
@@ -1062,6 +1116,69 @@ impl Vm<'_> {
         yielded
     }
 
+    /// Run until the frame is popped. A generator that did not yield or
+    /// return explicitly was unwound by an escaped exception or exit.
+    fn execute_generator(&mut self, fi: usize, cur: &ZObj) -> (bool, bool) {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.generator_full_resumes);
+        self.execute(fi);
+        with_gen(cur, |g| {
+            if g.state == GenState::Running {
+                g.state = GenState::Finished;
+                g.frame = None;
+            }
+            let finished = g.state == GenState::Finished;
+            let delegated = !finished && matches!(g.delegate, Some(Delegate::Gen(_)));
+            (finished, delegated)
+        })
+        .unwrap_or((true, false))
+    }
+
+    /// Enter a cached leaf after the parked operations declined it. On a
+    /// yield the same weak endpoints are reusable. A return, escaping
+    /// exception or new generator delegate needs normal descent from the
+    /// root to promote the result or follow the new link.
+    fn yield_from_direct_leaf(&mut self, leaf: &ZObj) -> bool {
+        // Fiber suspension transfers ownership of a physical stack.
+        // Nested delegations also retain their physical callers.
+        if self.active_delegation.is_some() || !self.ext.fiber_chain.is_empty() || self.in_shutdown
+        {
+            return false;
+        }
+        let base = self.frames.len();
+        let entered = with_gen(leaf, |g| {
+            if g.state != GenState::Suspended
+                || g.delegate.is_some()
+                || g.pending_throw.is_some()
+                || g.forced_close
+                || !self.lift_frame(g, false)
+            {
+                return false;
+            }
+            g.state = GenState::Running;
+            true
+        });
+        if entered != Some(true) {
+            return false;
+        }
+        let chain = self.parked_chain.take().expect("validated delegation");
+        self.active_delegation = Some(ActiveDelegation { chain, base });
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.generator_direct_resumes);
+        let (finished, delegated) = self.execute_generator(base, leaf);
+        let active = self.active_delegation.take().expect("active delegation");
+        if finished || delegated || self.bailout || self.exiting {
+            return false;
+        }
+        #[cfg(feature = "vm-profile")]
+        {
+            crate::vm_profile::count(|c| &c.generator_yields);
+            crate::vm_profile::count(|c| &c.parked_publications);
+        }
+        self.parked_chain = Some(active.chain);
+        true
+    }
+
     fn gen_resume_inner(
         &mut self,
         o: &ZObj,
@@ -1077,8 +1194,6 @@ impl Vm<'_> {
                 || chain.leaf.as_ptr() == o.as_ptr()
                 || with_gen(o, |g| matches!(g.delegate, Some(Delegate::Gen(_)))) != Some(false);
             // Explicit next() can resume the logical leaf just like foreach.
-            // Anything observable falls through to the existing descent and
-            // unwind loop, which lifts the exact caller frames before PHP runs.
             if send.is_none()
                 && throw.is_none()
                 && root
@@ -1101,8 +1216,13 @@ impl Vm<'_> {
                     }
                     return Some(ZObj::from_rc(leaf));
                 }
-                // The leaf already declined both parked paths. Reuse each
-                // parent's descent borrow to restore its frame in order.
+                let leaf = ZObj::from_rc(leaf);
+                if self.yield_from_direct_leaf(&leaf) {
+                    return Some(leaf);
+                }
+                if self.bailout || self.exiting {
+                    return None;
+                }
                 lift_on_descent = true;
             }
             // Every interior node owns a Gen delegate. A separate generator
@@ -1114,8 +1234,7 @@ impl Vm<'_> {
         }
         let mut cur = o.clone();
         // Only the prefix [..lifted] is on the VM stack. A plain yield can
-        // leave the rest parked. Before callbacks, diagnostics or execution,
-        // restore the actual caller chain for traces, GC and fiber suspension.
+        // leave the remaining parents parked.
         let mut stacked = Parents::new();
         let mut lifted = 0;
         'resume: loop {
@@ -1144,6 +1263,11 @@ impl Vm<'_> {
                             return Step::Stop;
                         }
                         if !already && g.frame.is_none() {
+                            // A reentrant next() can reach a materialized
+                            // ancestor more than one edge above the leaf.
+                            if Self::gen_state(&Self::gen_innermost(inner)) == GenState::Running {
+                                return Step::Running;
+                            }
                             return Step::Stop;
                         }
                         let next = inner.clone();
@@ -1189,6 +1313,14 @@ impl Vm<'_> {
                     self.park_yield(&mut stacked, o, &cur);
                     return Some(cur);
                 }
+                Step::Running => {
+                    // The failed resume has no PHP frames of its own.
+                    // Report against the original, still running chain.
+                    stacked.truncate(lifted);
+                    self.unlift_frames(&mut stacked);
+                    self.plain_error("Cannot resume an already running generator");
+                    return None;
+                }
                 Step::Stop => break,
                 _ => {}
             }
@@ -1200,10 +1332,6 @@ impl Vm<'_> {
                 lifted += 1;
             }
             match step {
-                Step::Running => {
-                    self.plain_error("Cannot resume an already running generator");
-                    break;
-                }
                 Step::Finished => {
                     if let Some(ex) = throw.take() {
                         self.throw(ex);
@@ -1265,23 +1393,8 @@ impl Vm<'_> {
                 );
                 frame.ip -= 1;
             }
-            #[cfg(feature = "vm-profile")]
-            crate::vm_profile::count(|c| &c.generator_full_resumes);
-            self.execute(fi);
-            // The frame is popped on yield and on return alike.
+            let (finished, has_gen_delegate) = self.execute_generator(fi, &cur);
             lifted = stacked.len();
-            // Single borrow to finalize state and check for a fresh yield-from delegate.
-            let (finished, has_gen_delegate) = with_gen(&cur, |g| {
-                if g.state == GenState::Running {
-                    // still running = exception escaped / exit: mark finished
-                    g.state = GenState::Finished;
-                    g.frame = None;
-                }
-                let fin = g.state == GenState::Finished;
-                let has_del = !fin && matches!(g.delegate, Some(Delegate::Gen(_)));
-                (fin, has_del)
-            })
-            .unwrap_or((true, false));
             // exit()/fatal: PHP's bailout longjmps out of the delegate's
             // frame, so the delegating parent never looks at the aborted
             // delegate and no ClosedGeneratorException is raised
@@ -1864,7 +1977,7 @@ impl Vm<'_> {
     }
 
     pub(crate) fn generator_returned(&mut self, f: Frame, v: Zval) {
-        let mut placeholder = false;
+        let mut delegator = None;
         if let Some(g) = Self::frame_gen(&f) {
             // An interior node must promote its delegate (which clears
             // the hint) before returning. An unrelated leaf can finish.
@@ -1876,16 +1989,13 @@ impl Vm<'_> {
             // a `yield from` still suspended on this generator keeps the last
             // yielded value (`generator_update_current` copies it before
             // the finished generator drops its own)
-            let (value, key, parent) = with_gen(&g, |gd| {
-                (
-                    gd.value.clone(),
-                    gd.key.clone(),
-                    gd.parent.as_ref().and_then(|w| w.upgrade()),
-                )
+            let (value, key) = with_gen(&g, |gd| {
+                delegator = gd.parent.take();
+                (gd.value.clone(), gd.key.clone())
             })
-            .unwrap_or((Zval::Null, Zval::Null, None));
-            let parent = parent.map(ZObj::from_rc);
-            if let Some(p) = &parent {
+            .unwrap_or((Zval::Null, Zval::Null));
+            if let Some(parent) = delegator.as_ref().and_then(|w| w.upgrade()) {
+                let p = &ZObj::from_rc(parent);
                 with_gen(p, |pd| {
                     if let Some(Delegate::Gen(inner)) = &pd.delegate
                         && ZObj::ptr_eq(inner, &g)
@@ -1894,18 +2004,6 @@ impl Vm<'_> {
                         pd.key = key;
                     }
                 });
-            }
-            // GENERATOR_RETURN leaves EG(current_execute_data) on the
-            // delegator's `execute_fake` placeholder while the delegate's
-            // frame (and its CVs' destructors) is cleaned up
-            placeholder = parent.as_ref().is_some_and(|p| {
-                self.frames
-                    .last()
-                    .and_then(Self::frame_gen)
-                    .is_some_and(|g| ZObj::ptr_eq(&g, p))
-            });
-            if placeholder && let Some(p) = self.frames.last_mut() {
-                p.flags |= fflags::PLACEHOLDER;
             }
             let plain_end = with_gen(&g, |gd| {
                 gd.retval = v;
@@ -1916,7 +2014,6 @@ impl Vm<'_> {
                 // copies them into the new root)
                 gd.delegate = None;
                 gd.child = None;
-                gd.parent = None;
                 gd.frame.is_none() && plain(&gd.value) && plain(&gd.key)
             })
             .unwrap_or(false);
@@ -1926,8 +2023,27 @@ impl Vm<'_> {
         }
         drop(f);
         if crate::object::dtors_pending() {
-            self.run_dtors();
+            if self.popped_direct_leaf() {
+                self.with_delegated_callers(|vm| vm.generator_return_dtors(delegator));
+            } else {
+                self.generator_return_dtors(delegator);
+            }
         }
+    }
+
+    // GENERATOR_RETURN leaves the delegator's execute_fake placeholder
+    // visible during cleanup. A shared leaf can name another delegator.
+    fn generator_return_dtors(&mut self, delegator: Option<WeakZObj>) {
+        let placeholder = self
+            .frames
+            .last()
+            .and_then(Frame::generator)
+            .zip(delegator.as_ref())
+            .is_some_and(|(g, p)| WeakZObj::ptr_eq(g, p));
+        if placeholder && let Some(p) = self.frames.last_mut() {
+            p.flags |= fflags::PLACEHOLDER;
+        }
+        self.run_dtors();
         if placeholder && let Some(p) = self.frames.last_mut() {
             p.flags &= !fflags::PLACEHOLDER;
         }

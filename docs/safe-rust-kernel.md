@@ -137,11 +137,18 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   independent physical allocator observer is used by tests. The initial
   model and a reset worker both start with one chunk of available pages,
   so setting a limit before the first allocation cannot charge it twice.
-- **Generators and iterators.** A full resume walks the delegation chain.
-  The first `lifted` parents own frames on the VM stack. Later parents keep
-  their frames in the generator until execution or diagnostics require the
-  complete stack. Before resuming PHP, restore all pending frames in caller
-  order so fibers and stack traces see the same chain. Only normal iteration
+- **Generators and iterators.** On a normal descent the first `lifted`
+  parents own frames on the VM stack. Later parents keep their frames in
+  the generator until the VM needs the complete stack. On the main stack,
+  a validated cached chain can enter the leaf directly. The resume owns
+  the root and leaf, and strong delegate links keep every parent alive.
+  Track the insertion point separately from the suspended foreach cache.
+  Traces and leaf cleanup with pending destructors temporarily move the
+  actual parent frames into caller order, following the root's forward
+  links even for a shared leaf. Restore the frames before resuming dispatch.
+  Return, exception propagation and new generator delegation rejoin normal
+  descent. Resumes inside fibers and nested active delegations retain physical
+  caller frames. Only normal iteration
   rewinds the leaf to `YIELD_FROM`. An injected exception must see that
   instruction at `ip - 1` for catch lookup and destructor line numbers.
 - **Suspended foreach.** A request may retain one weak root and leaf pair
