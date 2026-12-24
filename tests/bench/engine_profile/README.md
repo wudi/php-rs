@@ -16,6 +16,7 @@ done
 python3 -I "$p/record.py" laravel_collections --jit-off --iterations 18000 -o "$out/off.json"
 python3 -I "$p/report.py" "$out"/laravel*.json
 python3 -I "$p/report.py" "$out"/wp*.json --group layer,work
+python3 -I "$p/report.py" "$out"/wp*.json --where work=calls --group detail,function
 python3 -I "$p/report.py" "$out"/wp*.json --sampling --group work
 python3 -I "$p/report.py" "$out"/laravel*.json --where layer=jit --group region,detail
 python3 -I "$p/report.py" "$out"/wp*.json --where layer=jit --where work=types --group function,opcode,site
@@ -63,7 +64,10 @@ Native attribution uses the innermost identifiable operation and then inline
 callers. Rules are heuristics, including allocator, hash-table and clone
 symbols from supporting libraries. `ownership` includes value transfers,
 slot reads and writes, clone/drop and reference bookkeeping. `arrays` includes
-hash tables outside PHP arrays. Dispatch counts only known interpreter source
+hash tables outside PHP arrays. Within `calls`, `generator-frame` covers lifting
+and parking frames, and `generator-resume` covers recognized delegation and
+resumption helpers. A separately identified inner copy still counts toward
+`ownership`. Dispatch counts only known interpreter source
 lines and the dedicated JIT dispatch stub. A helper called from a slow path
 can be charged to its own work. These are exclusive samples, not inclusive
 call graphs. Optimizations may move instructions away from their source lines.

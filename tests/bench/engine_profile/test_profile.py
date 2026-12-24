@@ -106,6 +106,20 @@ class Attribution(unittest.TestCase):
         info = native_info([[name, "option.rs", 24], call], [])
         self.assertEqual((info["work"], info["evidence"]), ("calls", "source-context"))
 
+    def test_generator_frame_and_resume(self):
+        lift = ["<php_engine::vm::Vm>::unlift_frames::{closure#0}", "/vm/generator.rs", 8]
+        resume = ["php_engine::vm::Vm::gen_resume_inner::h0123456789abcdef", "", 0]
+        opaque = ["core::cell::Cell<isize>::get", "cell.rs", 1]
+        for frames, detail, evidence in [
+            ([lift, resume], "generator-frame", "symbol"),
+            ([opaque, resume], "generator-resume", "inline-context"),
+            ([["_platform_memmove", "", 0], lift], "copy", "symbol"),
+        ]:
+            info = native_info(frames, [])
+            self.assertEqual((info["detail"], info["evidence"]), (detail, evidence))
+        unrelated = ["<php_engine::vm::Vm>::gen_resume_inner_extra", "/vm/generator.rs", 9]
+        self.assertEqual(native_info([unrelated], [])["work"], "other")
+
     def test_native_precedence(self):
         caller = ["<php_engine::array::ArrayBody>::find", "array.rs", 12]
         for name, work in [
