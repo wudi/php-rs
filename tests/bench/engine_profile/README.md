@@ -16,6 +16,7 @@ done
 python3 -I "$p/record.py" laravel_collections --jit-off --iterations 18000 -o "$out/off.json"
 python3 -I "$p/report.py" "$out"/laravel*.json
 python3 -I "$p/report.py" "$out"/wp*.json --group layer,work
+python3 -I "$p/report.py" "$out"/wp*.json --sampling --group work
 python3 -I "$p/report.py" "$out"/laravel*.json --where layer=jit --group region,detail
 python3 -I "$p/report.py" "$out"/wp*.json --where layer=jit --where work=types --group function,opcode,site
 python3 -I "$p/report.py" "$out"/wp*.json --where work=other --group function --limit 10
@@ -90,6 +91,19 @@ samples. Inspect `detail` and `evidence` before drawing conclusions.
   The script's `ms` measures only its timed loop (last pass in warm mode).
   Symbolization runs outside the child. JIT map creation and sampling still
   cost CPU. Compare uninstrumented release builds for speed claims.
+
+Use `--sampling` to check the raw distribution before interpreting a hotspot.
+For each capture in input order, the report shows sample count, distinct PCs
+and the fractions of total weight at the busiest PC and the two busiest PCs
+combined. On macOS it also reports ticks per billion process cycles when the
+counter is available. These figures always cover the full process, even under
+`--where`. With `--json` they appear in the optional `sampling` array.
+
+Compare density across repeated runs and controlled changes to the workload.
+For example, retaining output buffers can concentrate timer ticks at a few
+allocation instructions. If releasing the buffers changes tick density and
+PC concentration while total cycles and elapsed time stay similar, investigate
+sampling bias before estimating potential savings from the allocator share.
 
 Work shares identify candidates. To estimate a hypothetical upper bound,
 removing fraction f of an exclusive share s gives 1 / (1 - f × s) speedup

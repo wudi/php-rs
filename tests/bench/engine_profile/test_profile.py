@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import record
-from report import CodeIndex, aggregate, combine, native_info, rows
+from report import CodeIndex, aggregate, combine, native_info, rows, sampling_stats
 
 
 def block(**changes):
@@ -27,6 +27,20 @@ def capture(**changes):
 
 
 class Attribution(unittest.TestCase):
+    def test_tick_concentration_and_density(self):
+        self.assertEqual(sampling_stats(capture(cycles=2_000_000_000)),
+                         dict(pid=9, samples=6, unique_pcs=5, top_pc_share=2 / 6,
+                              top_two_pc_share=3 / 6, ticks_per_billion_cycles=3))
+        for data in (capture(), capture(cycles=0)):
+            self.assertNotIn("ticks_per_billion_cycles", sampling_stats(data))
+        single = sampling_stats(capture(samples=[[9, 1]]))
+        self.assertEqual((single["top_pc_share"], single["top_two_pc_share"]), (1, 1))
+
+    def test_concentration_uses_event_weights(self):
+        data = capture(unit="user_cycle_period", samples=[[1, 2], [2, 5], [1, 4], [3, 9]])
+        self.assertEqual(sampling_stats(data), dict(pid=9, samples=4, unique_pcs=3,
+                                                   top_pc_share=9 / 20, top_two_pc_share=15 / 20))
+
     def test_half_open_ranges_and_precedence(self):
         index = CodeIndex([block(base=140), block()], 9)
         self.assertIsNone(index.lookup(99))

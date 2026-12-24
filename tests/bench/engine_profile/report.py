@@ -137,10 +137,9 @@ def native_info(frames, dispatch):
                 function=symbol, source=f"{frames[0][1]}:{frames[0][2]}", evidence="unknown")
 
 
-def rows(data):
+def pc_weights(data):
     if data["version"] != 1 or data["unit"] not in ("cpu_ticks", "user_cycle_period"):
         raise ValueError("unsupported sample format")
-    index = CodeIndex(data["maps"], data["pid"])
     totals = collections.Counter()
     for pc, weight in data["samples"]:
         if not isinstance(weight, int) or weight <= 0 or (data["unit"] == "cpu_ticks" and weight != 1):
@@ -148,7 +147,25 @@ def rows(data):
         totals[pc] += weight
     if not totals:
         raise ValueError("empty profile")
-    for pc, weight in totals.items():
+    return totals
+
+
+def sampling_stats(data):
+    """Measure concentration before filtering, within one process address space."""
+    weights = pc_weights(data)
+    total = sum(weights.values())
+    peaks = [n for _, n in weights.most_common(2)]
+    stats = dict(pid=data["pid"], samples=len(data["samples"]), unique_pcs=len(weights),
+                 top_pc_share=peaks[0] / total, top_two_pc_share=sum(peaks) / total)
+    if data["unit"] == "cpu_ticks" and data.get("cycles", 0) > 0:
+        stats["ticks_per_billion_cycles"] = total * 1e9 / data["cycles"]
+    return stats
+
+
+def rows(data):
+    weights = pc_weights(data)
+    index = CodeIndex(data["maps"], data["pid"])
+    for pc, weight in weights.items():
         info = index.lookup(pc)
         frames = data["native"].get(str(pc))
         if info is None:
@@ -191,6 +208,8 @@ def main():
     parser.add_argument("--group", default="work", help=", ".join(FIELDS))
     parser.add_argument("--where", action="append", default=[], metavar="FIELD=VALUE")
     parser.add_argument("--limit", type=int, default=30)
+    parser.add_argument("--sampling", action="store_true",
+                        help="show unfiltered PC concentration and tick density for each run")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if len(set(p.resolve() for p in args.capture)) != len(args.capture):
@@ -209,13 +228,22 @@ def main():
               for key, n in buckets.most_common()]
     counters = {k: sum(d[k] for d in captures) for k in ("cycles", "instructions")
                 if all(k in d for d in captures)}
+    sampling = [sampling_stats(d) for d in captures] if args.sampling else []
     if args.json:
-        print(json.dumps(dict(unit=data["unit"], runs=len(captures), total=total, matched=matched,
-                              process=counters, evidence=evidence, rows=result)))
+        report = dict(unit=data["unit"], runs=len(captures), total=total, matched=matched,
+                      process=counters, evidence=evidence, rows=result)
+        if sampling:
+            report["sampling"] = sampling
+        print(json.dumps(report))
         return
     print(data["workload"], len(captures), "runs", data["unit"], f"{matched}/{total}", f"{matched / total:.2%} of all")
     if counters:
         print("Process totals", *(f"{key}={value}" for key, value in counters.items()))
+    for stats in sampling:
+        density = stats.get("ticks_per_billion_cycles")
+        print(f"Sampling pid={stats['pid']} samples={stats['samples']} unique_pcs={stats['unique_pcs']}"
+              f" top_pc={stats['top_pc_share']:.2%} top_two_pcs={stats['top_two_pc_share']:.2%}"
+              + (f" ticks_per_billion_cycles={density:.2f}" if density is not None else ""))
     print("Evidence (% of all)", *(f"{k}={n / total:.2%}" for k, n in evidence.most_common()))
     print("   weight    share ", *fields, sep="  ")
     for row in result[:args.limit]:
