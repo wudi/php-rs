@@ -1721,6 +1721,9 @@ fn emit_method_code(
             }
 
             Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
+                if op.code == Opcode::FetchObjR {
+                    emit_property_comparison(&mut a, abi, oa, scope_id, ip, &op_labels);
+                }
                 if let Operand::Tmp(dst) = op.result
                     && op.op1.is_unused()
                     && let Some(prop_slot) = resolve_this_prop_slot(
@@ -3740,6 +3743,23 @@ fn emit_method_code(
             }
 
             Opcode::CaseStrict | Opcode::Case => {
+                if mode.is_frameless()
+                    && op.code == Opcode::CaseStrict
+                    && oa.case_dispatch.has_site(ip)
+                    && let Some(end) = emit_string_match(
+                        &mut a,
+                        abi,
+                        oa,
+                        ip,
+                        &jump_targets,
+                        &op_labels,
+                        &mut slow_sites,
+                    )
+                {
+                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..end);
+                    ip = end;
+                    continue;
+                }
                 // 1. Multi-arm jump table (`CaseDispatch`) in Framed mode
                 if op.code == Opcode::CaseStrict
                     && !mode.is_frameless()
@@ -7585,8 +7605,26 @@ fn resolve_static_prop_write(
     }
 }
 
-/// Resolve a `$this->prop` slot directly from `scope_ce.props` (invariant across
-/// `scope_ce` AND ALL plain subclasses!) with `property_cache` fallback.
+/// Declared slots keep their offsets in plain subclasses. The method
+/// prologue checks this invariant before setting MJ_THIS_PROPS.
+fn declared_this_prop_slot(
+    scope: Option<ClassId>,
+    operand: Operand,
+    literals: &[Zval],
+) -> Option<usize> {
+    let Operand::Const(index) = operand else {
+        return None;
+    };
+    let Zval::Str(name) = literals.get(index as usize)? else {
+        return None;
+    };
+    crate::class::query_class_by_id(scope?, |ce| {
+        let info = ce.props.get(name)?;
+        (!info.is_static() && info.hooks[0].is_none() && !info.is_virtual())
+            .then_some(info.slot as usize)
+    })?
+}
+
 fn resolve_this_prop_slot(
     oa: &OpArray,
     scope_id: Option<ClassId>,
@@ -7595,19 +7633,7 @@ fn resolve_this_prop_slot(
     prop_name_op: Operand,
     literals: &[Zval],
 ) -> Option<usize> {
-    if let Some(sid) = scope_id
-        && let Operand::Const(ci) = prop_name_op
-        && let Some(Zval::Str(name)) = literals.get(ci as usize)
-        && let Some(slot) = crate::class::query_class_by_id(sid, |ce| {
-            let info = ce.props.get(name)?;
-            if !info.is_static() && info.hooks[0].is_none() && !info.is_virtual() {
-                Some(info.slot as usize)
-            } else {
-                None
-            }
-        })
-        .flatten()
-    {
+    if let Some(slot) = declared_this_prop_slot(scope_id, prop_name_op, literals) {
         return Some(slot);
     }
     if cache_site != 0
@@ -8015,6 +8041,103 @@ fn emit_load_operand_tag(a: &mut Assembler, literals: &[Zval], op: Operand, dst:
         }
         _ => unreachable!(),
     }
+}
+
+/// Forward two plain integer property reads to a branch. No slot has been
+/// modified at a miss, so the ordinary fetches can still run in source order
+/// (including hooks, references, type coercion and temporary destruction).
+fn emit_property_comparison(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    ip: usize,
+    labels: &[Label],
+) {
+    let [first, second, cmp, branch, ..] = &oa.ops[ip..] else {
+        return;
+    };
+    if second.code != Opcode::FetchObjR
+        || cmp.ext != FUSE_NEXT_BRANCH
+        || !matches!(cmp.result, Operand::Tmp(_))
+        || !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+        || branch.op1 != cmp.result
+        || branch.jmp as usize <= ip + 3
+        || branch.jmp as usize >= oa.ops.len()
+        || first.result == second.result
+    {
+        return;
+    }
+    let cond = match cmp.code {
+        Opcode::IsSmaller => Cond::Lt,
+        Opcode::IsSmallerOrEqual => Cond::Le,
+        Opcode::IsEqual => Cond::Eq,
+        Opcode::IsNotEqual => Cond::Ne,
+        _ => return,
+    };
+    let (left, right) = if (cmp.op1, cmp.op2) == (first.result, second.result) {
+        (MJ_SCR5, MJ_SCR4)
+    } else if (cmp.op2, cmp.op1) == (first.result, second.result) {
+        (MJ_SCR4, MJ_SCR5)
+    } else {
+        return;
+    };
+    let resolve = |fetch: &Op| {
+        let (Operand::Tmp(dst), Operand::Const(_)) = (fetch.result, fetch.op2) else {
+            return None;
+        };
+        if fetch.ext == 0 {
+            return None;
+        }
+        match fetch.op1 {
+            Operand::Cv(cv) => {
+                let (ce, slot) = oa.property_cache.recent_for_scope(fetch.ext, scope)?;
+                Some((dst, Some((cv, ce)), slot))
+            }
+            // The prologue validates MJ_THIS_PROPS against the declaring scope.
+            // A declared slot may never have populated a runtime cache entry.
+            Operand::Unused => {
+                let slot = declared_this_prop_slot(scope, fetch.op2, &oa.literals)?;
+                Some((dst, None, slot))
+            }
+            _ => None,
+        }
+    };
+    let (Some(x), Some(y)) = (resolve(first), resolve(second)) else {
+        return;
+    };
+    let fallback = a.label();
+    for ((dst, receiver, slot), payload) in [(x, MJ_SCR5), (y, MJ_SCR4)] {
+        // The ordinary comparison consumes both temporaries, leaving them undefined.
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+        a.b_cond(Cond::Ne, fallback);
+        let base = if let Some((cv, ce)) = receiver {
+            emit_resolve_cv_obj_props(a, abi, cv, ce, fallback);
+            a.ldr(MJ_SCR2, SP, OFF_CV_PROPS);
+            MJ_SCR2
+        } else {
+            a.cbz(MJ_THIS_PROPS, fallback);
+            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+            a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+            a.tst_w(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, fallback);
+            MJ_THIS_PROPS
+        };
+        a.ldp_slot(MJ_SCR3, payload, base, slot as u32, MJ_SCR1);
+        a.uxtb(MJ_SCR3, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR3, abi.tag_long as u16);
+        a.b_cond(Cond::Ne, fallback);
+    }
+    a.cmp(left, right);
+    let taken = if branch.code == Opcode::JmpZ {
+        cond.invert()
+    } else {
+        cond
+    };
+    a.b_cond(taken, labels[branch.jmp as usize]);
+    a.b(labels[ip + 4]);
+    a.bind(fallback);
 }
 
 fn emit_resolve_cv_obj_props(
@@ -8724,6 +8847,141 @@ fn emit_truth_branch(
     a.b(lbl_false);
 }
 
+/// Compare an already length-checked string in SCR0/SCR1 with a literal.
+/// The op array owns the string for the lifetime of the compiled code.
+fn emit_string_literal_eq(a: &mut Assembler, literal: &Zval, equal: Label) {
+    let [tag, ptr] = raw_zval_words(literal);
+    a.mov_imm64(MJ_SCR3, ptr);
+    a.cmp(MJ_SCR1, MJ_SCR3);
+    a.b_cond(Cond::Eq, equal);
+    a.mov(ARG0, MJ_SCR0);
+    a.mov(ARG1, MJ_SCR1);
+    a.mov_imm64(ARG2, tag);
+    a.mov(ARG3, MJ_SCR3);
+    a.call_abs(CALL_TMP, jit_str_eq_raw as *const () as usize);
+    a.cbnz(RET0, equal);
+}
+
+/// A literal fixes the only tag that can match. Keep the dynamic operand
+/// borrowed; its caller still owns any temporary cleanup on both edges.
+fn emit_literal_identity(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    slot: u32,
+    literal: &Zval,
+    equal: Label,
+    different: Label,
+    slow: Label,
+) -> bool {
+    if !matches!(
+        literal,
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Str(_)
+    ) {
+        return false;
+    }
+    a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, slot, MJ_SCR4);
+    a.uxtb(MJ_SCR3, MJ_SCR0);
+    emit_guard_return_tag(a, abi, None, slow);
+    match literal {
+        Zval::Null => a.cmp_w_imm(MJ_SCR3, abi.tag_null as u16),
+        Zval::Bool(value) => {
+            a.cmp_w_imm(MJ_SCR3, abi.tag_bool as u16);
+            a.b_cond(Cond::Ne, different);
+            a.slot_addr(MJ_SCR4, MJ_SLOTS, slot);
+            a.ldrb(MJ_SCR3, MJ_SCR4, abi.bool_byte_offset);
+            a.cmp_w_imm(MJ_SCR3, u16::from(*value));
+        }
+        Zval::Long(value) => {
+            a.cmp_w_imm(MJ_SCR3, abi.tag_long as u16);
+            a.b_cond(Cond::Ne, different);
+            a.mov_imm64(MJ_SCR4, *value as u64);
+            a.cmp(MJ_SCR1, MJ_SCR4);
+        }
+        Zval::Str(text) => {
+            a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+            a.b_cond(Cond::Hs, different);
+            a.ldr_w(MJ_SCR4, MJ_SCR1, 16);
+            a.mov_imm64(MJ_SCR5, text.len() as u64);
+            a.cmp_w(MJ_SCR4, MJ_SCR5);
+            if !text.is_empty() {
+                a.b_cond(Cond::Ne, different);
+                emit_string_literal_eq(a, literal, equal);
+                a.b(different);
+                return true;
+            }
+        }
+        _ => unreachable!(),
+    }
+    a.b_cond(Cond::Eq, equal);
+    a.b(different);
+    true
+}
+
+/// For a small, validated strict string dispatch site, test the subject
+/// once and share length checks. Equal-length arms stay in source order.
+/// Frameless methods can jump directly to each arm without an IP table.
+fn emit_string_match(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    oa: &OpArray,
+    ip: usize,
+    targets: &[bool],
+    labels: &[Label],
+    slow_sites: &mut Vec<SlowSite>,
+) -> Option<usize> {
+    let subject = oa.ops[ip].op1;
+    let (Operand::Cv(slot) | Operand::Tmp(slot)) = subject else {
+        return None;
+    };
+    let mut end = ip;
+    let mut arms = Vec::new();
+    while let Some(case) = oa.ops.get(end)
+        && case.code == Opcode::CaseStrict
+    {
+        // CaseDispatch already proved the common subject, JmpNz pairs and
+        // forward targets. Bound the size of the emitted comparison chain.
+        if arms.len() == 16 || case.result == subject {
+            return None;
+        }
+        let Operand::Const(index) = case.op2 else {
+            return None;
+        };
+        let literal @ Zval::Str(text) = oa.literals.get(index as usize)? else {
+            return None;
+        };
+        arms.push((text.len(), literal, labels[oa.ops[end + 1].jmp as usize]));
+        end += 2;
+    }
+    let &miss = labels.get(end)?;
+    if targets[ip + 1..end].contains(&true) {
+        return None;
+    }
+    arms.sort_by_key(|&(len, _, _)| len);
+    let slow = make_slow(a, slow_sites, ip, ip + 1);
+    a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, slot, MJ_SCR4);
+    a.uxtb(MJ_SCR3, MJ_SCR0);
+    emit_guard_return_tag(a, abi, None, slow);
+    a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, miss);
+    a.ldr_w(MJ_SCR4, MJ_SCR1, 16);
+    for group in arms.chunk_by(|x, y| x.0 == y.0) {
+        let next = a.label();
+        a.mov_imm64(MJ_SCR5, group[0].0 as u64);
+        a.cmp_w(MJ_SCR4, MJ_SCR5);
+        a.b_cond(Cond::Ne, next);
+        for (i, &(_, literal, hit)) in group.iter().enumerate() {
+            if i != 0 {
+                // The previous byte comparison may have clobbered the pair.
+                a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, slot, MJ_SCR4);
+            }
+            emit_string_literal_eq(a, literal, hit);
+        }
+        a.b(miss);
+        a.bind(next);
+    }
+    Some(end)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_strict_identity(
     a: &mut Assembler,
@@ -8735,6 +8993,20 @@ fn emit_strict_identity(
     lbl_ne: Label,
     slow: Label,
 ) {
+    if let (Operand::Cv(slot) | Operand::Tmp(slot), Operand::Const(index))
+    | (Operand::Const(index), Operand::Cv(slot) | Operand::Tmp(slot)) = (op1, op2)
+        && emit_literal_identity(
+            a,
+            abi,
+            slot,
+            &literals[index as usize],
+            lbl_eq,
+            lbl_ne,
+            slow,
+        )
+    {
+        return;
+    }
     match op1 {
         Operand::Cv(i) | Operand::Tmp(i) => a.ldp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, i, MJ_SCR4),
         Operand::Const(i) => {
