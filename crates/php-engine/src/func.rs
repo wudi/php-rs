@@ -209,6 +209,7 @@ fast_builtins! {
     StrStartsWith => b"str_starts_with",
     StrEndsWith => b"str_ends_with",
     Strpos => b"strpos",
+    Strpbrk => b"strpbrk",
     Strspn => b"strspn",
     Strcspn => b"strcspn",
     SubstrCompare => b"substr_compare",

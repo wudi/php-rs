@@ -27,8 +27,8 @@ use super::abi::{
     FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MethodExit, ZvalAbi,
     jit_add_array_elem, jit_arr_is_nonempty, jit_array_count, jit_array_key_exists,
     jit_assertions_enabled, jit_assign_dim, jit_assign_obj_poly, jit_assign_ref_slot,
-    jit_assign_static_prop, jit_bind_static_closure, jit_bind_static_frameless, jit_case_dispatch,
-    jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop,
+    jit_assign_static_prop, jit_bind_static_closure, jit_bind_static_frameless, jit_byte_table,
+    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop,
     jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
     jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
     jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
@@ -137,6 +137,20 @@ impl ColdSites {
     }
 }
 
+/// The assembler embeds data addresses, so each table must stay at a stable
+/// address through publication, execution and retirement of the method.
+#[derive(Default)]
+struct PinnedTables(Vec<Box<dyn std::any::Any>>);
+
+impl PinnedTables {
+    fn pin<T: 'static>(&mut self, table: T) -> *const T {
+        let table = Box::new(table);
+        let ptr = std::ptr::from_ref(&*table);
+        self.0.push(table);
+        ptr
+    }
+}
+
 /// Request-local compiled frame-resident method artifact owned by `OpArrayJit`.
 pub(crate) struct CompiledMethod {
     pub(crate) entry: MethodEntryFn,
@@ -145,7 +159,7 @@ pub(crate) struct CompiledMethod {
     _meta: Box<MethodMeta>,
     _ip_offsets: Box<[u32]>,
     _pinned_consts: Box<[Zval]>,
-    _pinned_masks: Box<[Box<[u64; 4]>]>,
+    _pinned_tables: PinnedTables,
     _pinned_names: Box<[Box<crate::zval::ZStr>]>,
 }
 
@@ -157,7 +171,7 @@ pub(crate) struct CompiledFrameless {
     pub(super) cold_sites: ColdSites,
     pub(super) meta: Box<FramelessMeta>,
     _pinned_consts: Box<[Zval]>,
-    _pinned_masks: Box<[Box<[u64; 4]>]>,
+    _pinned_tables: PinnedTables,
     _pinned_names: Box<[Box<crate::zval::ZStr>]>,
 }
 
@@ -277,6 +291,7 @@ struct VirtualBuiltinCall {
     builtin: FastBuiltin,
     args: Vec<VirtualArg>,
     preg_matches_cv: Option<u32>,
+    byte_table: Option<*const [u8; 256]>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
 }
@@ -465,7 +480,7 @@ pub(crate) fn compile_method(
 
     #[cfg(feature = "jit-profile")]
     let mut map = super::profile::Map::default();
-    let (code, offsets, pinned_consts, pinned_masks, pinned_names, cold_sites) = emit_method_code(
+    let (code, offsets, pinned_consts, pinned_tables, pinned_names, cold_sites) = emit_method_code(
         #[cfg(feature = "jit-profile")]
         &mut map,
         vm,
@@ -494,7 +509,7 @@ pub(crate) fn compile_method(
         _meta: meta,
         _ip_offsets: ip_offsets,
         _pinned_consts: pinned_consts.into_boxed_slice(),
-        _pinned_masks: pinned_masks.into_boxed_slice(),
+        _pinned_tables: pinned_tables,
         _pinned_names: pinned_names.into_boxed_slice(),
     })
 }
@@ -528,23 +543,24 @@ pub(crate) fn compile_frameless_method(
 
     #[cfg(feature = "jit-profile")]
     let mut map = super::profile::Map::default();
-    let (code, _offsets, pinned_consts, pinned_masks, pinned_names, cold_sites) = emit_method_code(
-        #[cfg(feature = "jit-profile")]
-        &mut map,
-        vm,
-        func,
-        oa_ref,
-        scope_id,
-        expected_this_ce,
-        true,
-        EmitMode::Frameless {
-            meta_ptr,
-            num_slots: oa_ref.num_slots,
-            num_fe_iters,
-        },
-        0,
-        &fe_iter_tmps,
-    )?;
+    let (code, _offsets, pinned_consts, pinned_tables, pinned_names, cold_sites) =
+        emit_method_code(
+            #[cfg(feature = "jit-profile")]
+            &mut map,
+            vm,
+            func,
+            oa_ref,
+            scope_id,
+            expected_this_ce,
+            true,
+            EmitMode::Frameless {
+                meta_ptr,
+                num_slots: oa_ref.num_slots,
+                num_fe_iters,
+            },
+            0,
+            &fe_iter_tmps,
+        )?;
 
     let entry_ptr = emit_code(&code)?;
     #[cfg(feature = "jit-profile")]
@@ -557,7 +573,7 @@ pub(crate) fn compile_frameless_method(
         cold_sites,
         meta,
         _pinned_consts: pinned_consts.into_boxed_slice(),
-        _pinned_masks: pinned_masks.into_boxed_slice(),
+        _pinned_tables: pinned_tables,
         _pinned_names: pinned_names.into_boxed_slice(),
     })
 }
@@ -582,19 +598,21 @@ fn emit_method_code(
     Vec<u8>,
     Vec<u32>,
     Vec<Zval>,
-    Vec<Box<[u64; 4]>>,
+    PinnedTables,
     Vec<Box<crate::zval::ZStr>>,
     ColdSites,
 )> {
     let abi = ZvalAbi::get();
     let mut cold_sites = Vec::new();
     let jump_targets = collect_jump_targets(oa);
+    let mut pinned_tables = PinnedTables::default();
     let virtual_builtins = analyze_virtual_builtin_calls(
         vm,
         oa,
         scope_id,
         expected_this_ce,
         &jump_targets,
+        &mut pinned_tables,
         &mut cold_sites,
     );
     // Pure 0-arg leaf getters/constant returns can be inlined in BOTH Framed
@@ -624,7 +642,6 @@ fn emit_method_code(
     );
 
     let mut pinned_consts: Vec<Zval> = Vec::new();
-    let mut pinned_masks: Vec<Box<[u64; 4]>> = Vec::new();
     let mut pinned_names: Vec<Box<crate::zval::ZStr>> = Vec::new();
     let mut a = Assembler::new();
     let frame_size = align_frame_size(FRAME_RAW_END);
@@ -795,7 +812,7 @@ fn emit_method_code(
                 mode,
                 &mut slow_sites,
                 &mut pinned_consts,
-                &mut pinned_masks,
+                &mut pinned_tables,
                 lbl_stub_clone,
                 lbl_stub_drop,
             );
@@ -4649,7 +4666,7 @@ fn emit_method_code(
         code,
         offsets,
         pinned_consts,
-        pinned_masks,
+        pinned_tables,
         pinned_names,
         cold_sites,
     ))
@@ -4831,12 +4848,104 @@ fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
     jump_targets
 }
 
+/// A positional send consumes its TMP. Slot allocation can therefore reuse
+/// it for the next constant and the final result. Read each constant at its
+/// send site, before the ordinary virtual-call analysis requires distinct TMPs.
+fn constant_byte_table(
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    builtin: FastBuiltin,
+    init: usize,
+    targets: &[bool],
+) -> Option<(usize, Operand, [u8; 256])> {
+    let ops = &oa.ops;
+    let first = ops.get(init + 1)?;
+    if !matches!(
+        first.code,
+        Opcode::SendVar | Opcode::SendVarEx | Opcode::SendVal
+    ) || !matches!(first.op1, Operand::Cv(_) | Operand::Const(_))
+        || !first.op2.is_unused()
+    {
+        return None;
+    }
+
+    let mut ip = init + 2;
+    let mut temp = None;
+    let mut next_string = || {
+        let op = ops.get(ip)?;
+        let value = if op.code == Opcode::FetchClassConstant
+            && op.jmp != 0
+            && op.op1.is_unused()
+            && op.ext & 0xff == fetch_class::SELF
+            && matches!(op.result, Operand::Tmp(_))
+            && temp.is_none_or(|previous| previous == op.result)
+        {
+            // Only a successful, scope-checked lookup is eligible. Unresolved,
+            // deprecated and late-bound constants retain normal evaluation.
+            let value = oa
+                .class_constant_cache
+                .get_const_value(op.jmp, scope?, scope)?;
+            temp = Some(op.result);
+            ip += 1;
+            if ops.get(ip)?.op1 != op.result {
+                return None;
+            }
+            value
+        } else if let Operand::Const(index) = op.op1 {
+            oa.literals.get(index as usize)?.clone()
+        } else {
+            return None;
+        };
+        let send = ops.get(ip)?;
+        if send.code != Opcode::SendVal || !send.op2.is_unused() {
+            return None;
+        }
+        ip += 1;
+        let Zval::Str(string) = value else {
+            return None;
+        };
+        Some(string)
+    };
+    let from = next_string()?;
+    let table = match builtin {
+        FastBuiltin::Strtr => {
+            let to = next_string()?;
+            // A single pair uses the byte-search path, which also copies
+            // on a match when source and replacement are identical.
+            if from.len().min(to.len()) < 2 {
+                return None;
+            }
+            crate::builtins::string::translation_table(&from, &to)
+        }
+        FastBuiltin::Strpbrk if !from.is_empty() => {
+            let mut table = [0; 256];
+            for &byte in from.as_bytes() {
+                table[byte as usize] = 1;
+            }
+            table
+        }
+        _ => return None,
+    };
+    let call = ops.get(ip)?;
+    // The result guard also protects the elided temporary, if any.
+    if call.code != Opcode::DoFcall
+        || !matches!(call.result, Operand::Tmp(_))
+        || call.ext & crate::compile::stmt::RESULT_UNUSED != 0
+        || temp.is_some_and(|t| t != call.result)
+        || targets[init + 1..=ip].contains(&true)
+    {
+        return None;
+    }
+    Some((ip, first.op1, table))
+}
+
 fn analyze_virtual_builtin_calls(
     vm: &Vm<'_>,
     oa: &OpArray,
     scope_id: Option<ClassId>,
     expected_this_ce: Option<ClassId>,
     jump_targets: &[bool],
+    pinned_tables: &mut PinnedTables,
     cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, VirtualBuiltinCall> {
     let ops = &oa.ops;
@@ -4865,6 +4974,28 @@ fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         };
+
+        if matches!(builtin, FastBuiltin::Strtr | FastBuiltin::Strpbrk)
+            && func.accepts_positional_values(if builtin == FastBuiltin::Strtr { 3 } else { 2 })
+            && let Some((end, input, table)) =
+                constant_byte_table(oa, scope_id, builtin, i, jump_targets)
+        {
+            out.insert(
+                i,
+                VirtualBuiltinCall {
+                    init_ip: i,
+                    do_ip: end,
+                    builtin,
+                    args: vec![VirtualArg::Op(input)],
+                    preg_matches_cv: None,
+                    byte_table: Some(pinned_tables.pin(table)),
+                    produced_tmps: Vec::new(),
+                    inter_ops: Vec::new(),
+                },
+            );
+            i = end + 1;
+            continue;
+        }
 
         let mut sends: Vec<(Opcode, VirtualArg)> = Vec::new();
         let mut produced_tmps: Vec<u32> = Vec::new();
@@ -5202,6 +5333,7 @@ fn analyze_virtual_builtin_calls(
                 builtin,
                 args,
                 preg_matches_cv,
+                byte_table: None,
                 produced_tmps,
                 inter_ops,
             },
@@ -5220,7 +5352,7 @@ fn classify_inlined_leaf(
     abi: &ZvalAbi,
     ce: Option<&crate::class::ClassEntry>,
     func: &FuncRef,
-    oa: &OpArray,
+    oa: &OpArrayRef,
 ) -> Option<InlinedLeafBody> {
     if oa.is_generator
         || !oa.auto_globals.is_empty()
@@ -5247,65 +5379,38 @@ fn classify_inlined_leaf(
         }
         return None;
     }
-    // Pattern 2: `return $this->prop;` with optional `VerifyReturnType`.
+    // Use the same successful return edge as the VM. A verifier produces
+    // its own temporary and the compiler can append an unreachable epilogue.
     let ce = ce?;
-    let (fetch_op, has_verify) = match &*oa.ops {
-        [f, r] if f.code == Opcode::FetchObjR && r.code == Opcode::Return && f.result == r.op1 => {
-            (f, false)
-        }
-        [f, v, r]
-            if f.code == Opcode::FetchObjR
-                && v.code == Opcode::VerifyReturnType
-                && r.code == Opcode::Return
-                && f.result == v.op1
-                && f.result == r.op1 =>
-        {
-            (f, true)
-        }
-        _ => return None,
-    };
-    if !fetch_op.op1.is_unused() {
-        return None;
-    }
-    let Operand::Const(ci) = fetch_op.op2 else {
+    let crate::opcode::LeafPlan::GetThisProp {
+        cache_slot,
+        verify_ret,
+    } = oa.leaf_plan()
+    else {
         return None;
     };
-    let Some(Zval::Str(prop_name)) = oa.literals.get(ci as usize) else {
-        return None;
-    };
-    let info = ce.props.get(prop_name)?;
-    if info.is_static() || info.hooks[0].is_some() || info.is_virtual() {
-        return None;
-    }
-    // Respect private property visibility when inherited by a subclass.
-    if info.flags & acc::PRIVATE != 0 && func.scope != Some(info.ce) {
-        return None;
-    }
-    let required_tag_mask = if !has_verify {
-        None
-    } else if let Some(rt) = &func.ret_type {
-        if rt.mask & mask::MIXED != 0 {
+    // Only reuse an ordinary property read resolved for this receiver and
+    // declaring scope. This also handles shadowed private properties.
+    let prop_slot = oa.property_cache.get(cache_slot, ce.id, func.scope)?;
+    let required_tag_mask = if verify_ret {
+        let ty = func.ret_type.as_ref()?;
+        if ty.mask & mask::MIXED != 0 {
             None
-        } else if rt.mask & mask::STATIC == 0
-            && info.ty.as_ref() == Some(rt)
-            && func.scope == Some(info.ce)
-        {
-            // Typed property enforces the exact same declared type on every write.
-            None
-        } else if rt.classes.is_empty() {
-            let m = type_decl_fast_tag_mask(abi, rt);
-            if m == 0 {
+        } else {
+            if !ty.classes.is_empty() || ty.mask & mask::STATIC != 0 {
                 return None;
             }
-            Some(m)
-        } else {
-            return None;
+            let tags = type_decl_fast_tag_mask(abi, ty);
+            if tags == 0 {
+                return None;
+            }
+            Some(tags)
         }
     } else {
         None
     };
     Some(InlinedLeafBody::ThisPropRead {
-        prop_slot: info.slot as usize,
+        prop_slot,
         required_tag_mask,
     })
 }
@@ -5365,6 +5470,13 @@ fn analyze_inlined_leaf_calls(
                         }
                         if let FuncBody::User(callee_oa) = &m.body {
                             let body = classify_inlined_leaf(abi, Some(ce), m, callee_oa)?;
+                            // Releasing a temporary receiver can invoke a destructor.
+                            // Keep that call on the normal frame cleanup path.
+                            if matches!(recv, UserCallReceiver::Tmp(_))
+                                && matches!(body, InlinedLeafBody::ThisPropRead { .. })
+                            {
+                                return None;
+                            }
                             Some(InlinedLeafArm {
                                 ce_id: Some(*ce_id),
                                 body,
@@ -5601,37 +5713,8 @@ fn emit_inlined_leaf_call(
                     a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_cloned));
                     a.bl(lbl_stub_clone);
                     a.bind(lbl_cloned);
-                    if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
-                        if recv_tmp == dst {
-                            a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                            a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-                            emit_drop_slot_already_guarded(
-                                a,
-                                abi,
-                                MJ_SLOTS,
-                                recv_tmp,
-                                lbl_stub_drop,
-                            );
-                            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-                            a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-                            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                        } else {
-                            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                            emit_drop_slot_already_guarded(
-                                a,
-                                abi,
-                                MJ_SLOTS,
-                                recv_tmp,
-                                lbl_stub_drop,
-                            );
-                            emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
-                        }
-                    } else {
-                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                    }
-                } else if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
-                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, recv_tmp, lbl_stub_drop);
-                    emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+                    debug_assert!(!matches!(leaf.receiver, UserCallReceiver::Tmp(_)));
+                    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
                 }
             }
         }
@@ -6556,10 +6639,6 @@ fn emit_split_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::vec_box,
-    reason = "Native code embeds the address of each mask."
-)]
 fn emit_virtual_builtin_call(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -6569,11 +6648,7 @@ fn emit_virtual_builtin_call(
     _mode: EmitMode,
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
-    #[allow(
-        clippy::vec_box,
-        reason = "Native code embeds the address of each mask."
-    )]
-    pinned_masks: &mut Vec<Box<[u64; 4]>>,
+    pinned_tables: &mut PinnedTables,
     lbl_stub_clone: Label,
     lbl_stub_drop: Label,
 ) {
@@ -6629,7 +6704,18 @@ fn emit_virtual_builtin_call(
         lbl_stub_clone,
     );
 
-    if let Some(matches_cv) = vcall.preg_matches_cv {
+    if let Some(table) = vcall.byte_table {
+        emit_varg_ptr(a, vcall.args[0], ARG0);
+        a.mov_imm64(ARG1, table as u64);
+        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+        let helper = match vcall.builtin {
+            FastBuiltin::Strtr => jit_byte_table::<true> as *const (),
+            FastBuiltin::Strpbrk => jit_byte_table::<false> as *const (),
+            _ => unreachable!(),
+        };
+        a.call_abs(CALL_TMP, helper as usize);
+        a.cbz(RET0, lbl_abort);
+    } else if let Some(matches_cv) = vcall.preg_matches_cv {
         emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
         a.str(MJ_SCR0, SP, OFF_ARGV);
         emit_varg_ptr(a, vcall.args[1], MJ_SCR0);
@@ -6736,9 +6822,7 @@ fn emit_virtual_builtin_call(
             for &b in mask_str.as_bytes() {
                 bits[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
-            let boxed = Box::new(bits);
-            let mask_ptr = (&*boxed as *const [u64; 4]) as usize;
-            pinned_masks.push(boxed);
+            let mask_ptr = pinned_tables.pin(bits);
             emit_varg_ptr(a, vcall.args[0], ARG0);
             a.mov_imm64(ARG1, mask_ptr as u64);
             if vcall.args.len() >= 3 {

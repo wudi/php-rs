@@ -3227,46 +3227,14 @@ impl Vm<'_> {
                 crate::builtins::string::fast_strtr_unchanged(s, map)
             }
             (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
-                let fb = from.as_bytes();
-                let tb = to.as_bytes();
-                let n = fb.len().min(tb.len());
-                let sb = s.as_bytes();
-                if n == 0 || sb.is_empty() {
-                    return Some(Zval::Str(s.clone()));
-                }
-                if n == 1 {
-                    let fc = fb[0];
-                    let tc = tb[0];
-                    if fc == tc || !sb.contains(&fc) {
-                        return Some(Zval::Str(s.clone()));
-                    }
-                    let mut out = sb.to_vec();
-                    for b in &mut out {
-                        if *b == fc {
-                            *b = tc;
-                        }
-                    }
-                    return Some(Zval::Str(ZStr::from(out)));
-                }
-                let mut map = [0u8; 256];
-                for (i, slot) in map.iter_mut().enumerate() {
-                    *slot = i as u8;
-                }
-                for i in 0..n {
-                    map[fb[i] as usize] = tb[i];
-                }
-                let mut changed = false;
-                for &b in sb {
-                    if map[b as usize] != b {
-                        changed = true;
-                        break;
-                    }
-                }
-                if !changed {
-                    return Some(Zval::Str(s.clone()));
-                }
-                let out: Vec<u8> = sb.iter().map(|&b| map[b as usize]).collect();
-                Some(Zval::Str(ZStr::from(out)))
+                Some(crate::builtins::string::translate_string(s, from, to))
+            }
+            (FastBuiltin::Strpbrk, [Zval::Str(s), Zval::Str(chars)]) if !chars.is_empty() => {
+                let mask = chars.as_bytes();
+                Some(match s.iter().position(|b| mask.contains(b)) {
+                    Some(i) => Zval::Str(ZStr::from_slice(&s[i..])),
+                    None => Zval::Bool(false),
+                })
             }
             (FastBuiltin::MbStrlen | FastBuiltin::MbCheckEncoding, [Zval::Str(s)]) => {
                 crate::builtins::mbstring::fast_utf8_query(

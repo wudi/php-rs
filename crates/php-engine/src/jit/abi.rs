@@ -1721,37 +1721,33 @@ pub(crate) unsafe extern "C" fn jit_strtr_3arg(
     else {
         return 0;
     };
-    let fb = fr.as_bytes();
-    let tb = t.as_bytes();
-    let n = fb.len().min(tb.len());
-    let sb = st.as_bytes();
-    if n == 0 || sb.is_empty() {
-        unsafe { out.write(Zval::Str(st.clone())) };
-        return 1;
+    let val = crate::builtins::string::translate_string(st, fr, t);
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
     }
-    let mut map = [0u8; 256];
-    for (i, slot) in map.iter_mut().enumerate() {
-        *slot = i as u8;
-    }
-    for i in 0..n {
-        map[fb[i] as usize] = tb[i];
-    }
-    let mut changed = false;
-    for &b in sb {
-        if map[b as usize] != b {
-            changed = true;
-            break;
+    unsafe { out.write(val) };
+    1
+}
+
+/// The compiled method owns the immutable table. A failed type check or
+/// allocation leaves the output untouched for ordinary argument processing.
+pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool>(
+    input: *const Zval,
+    table: *const [u8; 256],
+    out: *mut Zval,
+) -> usize {
+    let Zval::Str(s) = (unsafe { &*input }) else {
+        return 0;
+    };
+    let table = unsafe { &*table };
+    let val = if TRANSLATE {
+        crate::builtins::string::translate_bytes(s, table)
+    } else {
+        match s.iter().position(|&b| table[b as usize] != 0) {
+            Some(i) => Zval::Str(ZStr::from_slice(&s[i..])),
+            None => Zval::Bool(false),
         }
-    }
-    if !changed {
-        unsafe { out.write(Zval::Str(st.clone())) };
-        return 1;
-    }
-    let mut buf = Vec::with_capacity(sb.len());
-    for &b in sb {
-        buf.push(map[b as usize]);
-    }
-    let val = Zval::Str(ZStr::from(buf));
+    };
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         drop(val);
         return 0;

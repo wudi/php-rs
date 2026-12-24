@@ -2720,14 +2720,18 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let from = s(args, 1);
     let to = s(args, 2);
+    translate_string(&st, &from, &to)
+}
+
+pub(crate) fn translate_string(st: &ZStr, from: &[u8], to: &[u8]) -> Zval {
     let n = from.len().min(to.len());
-    if n == 0 {
-        return Zval::Str(st);
+    if n == 0 || st.is_empty() {
+        return Zval::Str(st.clone());
     }
     if n == 1 {
-        let mut matches = memchr::memchr_iter(from[0], &st);
+        let mut matches = memchr::memchr_iter(from[0], st);
         let Some(first) = matches.next() else {
-            return Zval::Str(st);
+            return Zval::Str(st.clone());
         };
         let mut out = st.to_vec();
         out[first] = to[0];
@@ -2736,14 +2740,28 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return zs(out);
     }
-    let mut map: [u8; 256] = [0; 256];
-    for (i, m) in map.iter_mut().enumerate() {
-        *m = i as u8;
+    let map = translation_table(from, to);
+    translate_bytes(st, &map)
+}
+
+/// Map only paired bytes. A repeated source byte uses its last replacement.
+pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
+    let mut map = std::array::from_fn(|i| i as u8);
+    for (&source, &replacement) in from.iter().zip(to) {
+        map[source as usize] = replacement;
     }
-    for i in 0..n {
-        map[from[i] as usize] = to[i];
-    }
-    zs(st.iter().map(|&c| map[c as usize]).collect())
+    map
+}
+
+pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
+    let bytes = input.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| map[b as usize] != b) else {
+        return Zval::Str(input.clone());
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..first]);
+    out.extend(bytes[first..].iter().map(|&b| map[b as usize]));
+    zs(out)
 }
 
 fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
