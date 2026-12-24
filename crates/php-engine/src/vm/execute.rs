@@ -5021,6 +5021,70 @@ impl Vm<'_> {
         }
     }
 
+    /// Continue a pending call across consecutive value sends. The JIT can
+    /// enter halfway through an argument list after evaluating a nested call.
+    /// Only commit a path when the interpreter can read it without invoking PHP.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn try_jit_call_tail(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) -> bool {
+        let ops = cursor.ops;
+        let start = cursor.ip;
+        let mut ip = start;
+        while let Some(op) = ops.get(ip) {
+            let end = match op.code {
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                    if self.try_send_value(fi, op) =>
+                {
+                    ip
+                }
+                Opcode::PathBegin if cursor.timeout_countdown > 3 => {
+                    if ops
+                        .get(ip + 2)
+                        .is_some_and(|send| send.code == Opcode::SendVarEx)
+                        && self.try_property_path(fi, ops, ip).is_some()
+                    {
+                        ip + 2
+                    } else if let Some(end) = Self::dimension_send_end(ops, ip)
+                        && self.try_send_dimension(fi, ops, ip, end)
+                    {
+                        end
+                    } else {
+                        break;
+                    }
+                }
+                Opcode::DoFcall => {
+                    cursor.op = op;
+                    cursor.ip = ip;
+                    self.frames[fi].ip = ip as u32 + 1;
+                    if !self.try_fast_do_fcall_user(fi, op) {
+                        self.op_do_fcall(fi, op);
+                    }
+                    return true;
+                }
+                _ => break,
+            };
+            cursor.op = &ops[end];
+            cursor.ip = end;
+            self.frames[fi].ip = end as u32 + 1;
+            // Buffer growth can request an OOM check. Keep the completed
+            // SEND as the event location and never replay earlier arguments.
+            cursor.timeout_countdown -= (end - ip) as u32;
+            if cursor.timeout_countdown == 1
+                || self.safepoint.get() != 0
+                || self.delayed_oom.is_some()
+                || crate::builtins::pcntl::interrupt_requested()
+            {
+                return true;
+            }
+            cursor.timeout_countdown -= 1;
+            ip = end + 1;
+        }
+        cursor.fast_pure = ip != start;
+        cursor.fast_pure
+    }
+
     /// Execute a single opcode (or fused call sequence) on behalf of the General
     /// Method JIT, running any pushed child PHP frame immediately when C-stack
     /// depth permits. Returns `(next_ip, status)` where `status` is:
@@ -5074,6 +5138,14 @@ impl Vm<'_> {
                 if op.ext != 0 && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
             {
                 self.try_property_builtin(fi, &mut cursor)
+            }
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
+                if !self.timer.armed()
+                    && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+                    && self.delayed_oom.is_none()
+                    && self.can_fuse_next_op(fi, &cursor) =>
+            {
+                self.try_jit_call_tail(fi, &mut cursor)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
                 if self.try_send_value(fi, op) {
