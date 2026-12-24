@@ -2983,6 +2983,8 @@ pub(crate) struct FramelessMeta {
     pub(crate) num_slots: u32,
     pub(crate) fe_iter_tmps: Box<[u32]>,
     pub(crate) consecutive_exits: std::cell::Cell<u32>,
+    /// Observation window used after the last unsuccessful frameless probe.
+    pub(crate) retry_delay: std::cell::Cell<u16>,
 }
 
 /// The low word is the caller IP after the call (zero for synchronous VM

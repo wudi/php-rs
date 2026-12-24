@@ -270,6 +270,8 @@ pub(crate) struct OpArrayJit {
     /// become hot immediately without recompiling their callers!
     frameless_entry: Cell<usize>,
     frameless_hits: Cell<u16>,
+    /// Nonzero while a compiled entry is unpublished after repeated exits.
+    frameless_pause: Cell<u16>,
     frameless_recompiles: Cell<u8>,
     frameless_state: RefCell<FramelessState>,
     /// Retired frameless artifacts kept alive until request end.
@@ -303,6 +305,7 @@ impl OpArrayJit {
                 retired_methods: RefCell::new(Vec::new()),
                 frameless_entry: Cell::new(0),
                 frameless_hits: Cell::new(0),
+                frameless_pause: Cell::new(0),
                 frameless_recompiles: Cell::new(0),
                 frameless_state: RefCell::new(FramelessState::Unsupported),
                 retired_frameless: RefCell::new(Vec::new()),
@@ -351,6 +354,7 @@ impl OpArrayJit {
             retired_methods: RefCell::new(Vec::new()),
             frameless_entry: Cell::new(0),
             frameless_hits: Cell::new(0),
+            frameless_pause: Cell::new(0),
             frameless_recompiles: Cell::new(0),
             frameless_state: RefCell::new(FramelessState::Cold),
             retired_frameless: RefCell::new(Vec::new()),
@@ -466,22 +470,27 @@ impl OpArrayJit {
         self.frameless_entry.as_ptr() as *const usize
     }
 
-    /// Retain the frameless entry for functions that regularly finish in native
-    /// code. Recompile cold sites first, then stop offering an entry that
-    /// repeatedly pays both the native and interpreter setup costs.
+    const EXIT_THRESHOLD: u32 = 16;
+
+    /// Recompile cold sites first. When the same code keeps materializing
+    /// frames, keep it alive but route new calls through the framed tier.
     pub(crate) fn note_frameless_materialize(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
-        const EXIT_THRESHOLD: u32 = 16;
         let refresh = {
             let state = self.frameless_state.borrow();
             let FramelessState::Compiled(f) = &*state else {
                 return;
             };
-            if !std::ptr::eq(f.meta.as_ref(), meta) {
+            if self.frameless_pause.get() != 0 || !std::ptr::eq(f.meta.as_ref(), meta) {
                 return;
             }
             let exits = meta.consecutive_exits.get() + 1;
             meta.consecutive_exits.set(exits);
-            if exits < EXIT_THRESHOLD {
+            if exits == 1 {
+                // A native return cleared the previous streak, including a
+                // successful probe. Start the next pause at the minimum.
+                meta.retry_delay.set(0);
+            }
+            if exits < Self::EXIT_THRESHOLD {
                 return;
             }
             self.frameless_recompiles.get() < 2 && f.cold_sites.ready(&meta.oa)
@@ -498,10 +507,54 @@ impl OpArrayJit {
                 None,
             ) {
                 self.replace_frameless_state(FramelessState::Compiled(f));
-                return;
+            } else {
+                self.replace_frameless_state(FramelessState::Unsupported);
             }
+            return;
         }
-        self.replace_frameless_state(FramelessState::Unsupported);
+        // Some calls only succeed in the framed tier. Increase the delay
+        // when a probe repeatedly materializes frames.
+        let delay = meta
+            .retry_delay
+            .get()
+            .saturating_mul(2)
+            .max(method_hot_threshold(vm));
+        meta.retry_delay.set(delay);
+        self.frameless_entry.set(0);
+        self.frameless_pause.set(delay);
+    }
+
+    /// Only full framed calls provide evidence for a retry. The single-op
+    /// bridge and child materialization save a resume IP in the caller.
+    /// An unchanged IP suggests a native run, but is only a heuristic:
+    /// the republished entry still checks every guard on the next call.
+    fn observe_framed_return(&self, vm: &Vm<'_>, fi: usize, start_ip: usize) {
+        let frame = &vm.frames[fi];
+        if start_ip > frame.func.num_params() {
+            return;
+        }
+        let remaining = self.frameless_pause.get();
+        if frame.ip as usize != start_ip {
+            self.frameless_pause
+                .set(remaining.max(method_hot_threshold(vm)));
+            return;
+        }
+        if remaining == 1 {
+            self.retry_frameless();
+        } else {
+            self.frameless_pause.set(remaining - 1);
+        }
+    }
+
+    fn retry_frameless(&self) {
+        self.frameless_pause.set(0);
+        let state = self.frameless_state.borrow();
+        if let FramelessState::Compiled(f) = &*state {
+            // Allow one isolated exit so a periodic slow call cannot defeat
+            // every probe. A native return clears the streak in generated code.
+            f.meta.consecutive_exits.set(Self::EXIT_THRESHOLD - 2);
+            self.frameless_entry.set(f.entry as usize);
+        }
     }
 
     // A caller can still be executing the previous version on a suspended
@@ -513,6 +566,7 @@ impl OpArrayJit {
     }
 
     fn replace_frameless_state(&self, state: FramelessState) {
+        self.frameless_pause.set(0);
         self.frameless_entry.set(match &state {
             FramelessState::Compiled(f) => f.entry as usize,
             _ => 0,
@@ -571,6 +625,7 @@ impl OpArrayJit {
             self.frameless_entry.set(0);
             self.frameless_hits.set(0);
             self.frameless_recompiles.set(0);
+            self.frameless_pause.set(0);
             self.compiled_scope.set(0);
             *self.frameless_state.borrow_mut() = if enabled() {
                 FramelessState::Cold
@@ -608,6 +663,9 @@ impl OpArrayJit {
             let state = self.frameless_state.borrow();
             match &*state {
                 FramelessState::Compiled(f) => {
+                    if self.frameless_pause.get() != 0 {
+                        return None;
+                    }
                     if self.frameless_recompiles.get() >= 2
                         || !f.cold_sites.should_refresh(oa_ref, &self.frameless_hits)
                     {
@@ -737,7 +795,9 @@ impl OpArrayJit {
                 // can invoke this method directly on `VmStack` with ZERO `Frame`!
                 let refresh_frameless = match &*self.frameless_state.borrow() {
                     FramelessState::Cold => true,
-                    FramelessState::Compiled(_) => need_recompile,
+                    FramelessState::Compiled(_) => {
+                        need_recompile && self.frameless_pause.get() == 0
+                    }
                     FramelessState::Unsupported => false,
                 };
                 if refresh_frameless && method_jit::is_frameless_eligible(&frame.func, oa) {
@@ -799,6 +859,9 @@ impl OpArrayJit {
             *timeout_countdown = exit.timeout_remaining as u32;
         }
         if exit.next_ip_or_status == abi::METHOD_EXIT_RETURN {
+            if self.frameless_pause.get() != 0 {
+                self.observe_framed_return(vm, fi, start_ip);
+            }
             Some(MethodRunOutcome::Returned(out_ret))
         } else if exit.next_ip_or_status == abi::METHOD_EXIT_FRAME_DONE {
             Some(MethodRunOutcome::FrameDone)
@@ -2378,6 +2441,84 @@ mod tests {
         assert_eq!(jit.frameless_entry.get(), 0);
         assert_eq!(jit.retired_frameless.borrow().len(), 1);
         drop(vm);
+        assert!(jit.retired_frameless.borrow().is_empty());
+    }
+
+    #[test]
+    fn frameless_entry_recovers_after_a_change_in_workload() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        // Echo needs a frame. One function keeps hitting it, one takes the
+        // fast branch, and one interrupts recovery with another slow call.
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function slow($x) { if ($x) echo 's'; return $x; }
+                function changes($x) { if ($x) echo 'c'; return $x; }
+                function interrupted($x) { if ($x) echo 'i'; return $x; }
+                for ($i = 0; $i < 128; ++$i) {
+                    slow(true);
+                    $a = $i < 64;
+                    $b = $i < 120 || $i == 124;
+                    changes($a);
+                    interrupted($b);
+                }
+                "#
+            ),
+            0
+        );
+        let output = vm.take_output();
+        assert_eq!(output.iter().filter(|&&b| b == b's').count(), 128);
+        assert_eq!(output.iter().filter(|&&b| b == b'c').count(), 64);
+        assert_eq!(output.iter().filter(|&&b| b == b'i').count(), 121);
+        let code = |name: &[u8]| vm.functions[name].op_array().unwrap().clone();
+        let slow = code(b"slow");
+        let changes = code(b"changes");
+        let interrupted = code(b"interrupted");
+        for oa in [&slow, &interrupted] {
+            assert_eq!(oa.jit().frameless_entry.get(), 0);
+            assert_ne!(oa.jit().frameless_pause.get(), 0);
+        }
+        let jit = changes.jit();
+        assert_ne!(jit.frameless_entry.get(), 0);
+        assert_eq!(jit.frameless_pause.get(), 0);
+        assert!(jit.retired_frameless.borrow().is_empty());
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing recovered entry")
+        };
+        assert_eq!(f.meta.consecutive_exits.get(), 0);
+        drop(state);
+
+        // If only the framed tier can finish, each unsuccessful probe
+        // increases the delay until it saturates.
+        let jit = slow.jit();
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing paused entry")
+        };
+        for _ in 0..20 {
+            let delay = f.meta.retry_delay.get();
+            jit.retry_frameless();
+            assert_eq!(jit.frameless_entry.get(), f.entry as usize);
+            jit.note_frameless_materialize(&vm, &f.meta);
+            assert_eq!(jit.frameless_entry.get(), f.entry as usize);
+            jit.note_frameless_materialize(&vm, &f.meta);
+            assert_eq!(jit.frameless_entry.get(), 0);
+            assert_eq!(jit.frameless_pause.get(), delay.saturating_mul(2));
+        }
+        drop(state);
+
+        // A scope mismatch must invalidate even an unpublished artifact.
+        let jit = interrupted.jit();
+        assert!(!jit.check_or_bind_scope(Some(0)));
+        assert_eq!(jit.frameless_pause.get(), 0);
+        assert_eq!(jit.frameless_entry.get(), 0);
+        assert_eq!(jit.retired_frameless.borrow().len(), 1);
+        drop(vm);
+        assert_eq!(slow.jit().frameless_pause.get(), 0);
+        assert_eq!(changes.jit().frameless_entry.get(), 0);
         assert!(jit.retired_frameless.borrow().is_empty());
     }
 

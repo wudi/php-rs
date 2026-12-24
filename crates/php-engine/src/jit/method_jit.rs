@@ -522,6 +522,7 @@ pub(crate) fn compile_frameless_method(
         num_slots: oa_ref.num_slots,
         fe_iter_tmps: fe_iter_tmps.clone().into_boxed_slice(),
         consecutive_exits: std::cell::Cell::new(0),
+        retry_delay: std::cell::Cell::new(0),
     });
     let meta_ptr = (&*meta as *const FramelessMeta) as usize;
 
