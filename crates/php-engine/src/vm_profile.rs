@@ -132,6 +132,7 @@ pub(crate) struct Counters {
     pub array_prefix_defaults: Cell<u64>,
     pub empty_property_returns: Cell<u64>,
     pub nonempty_property_resumes: Cell<u64>,
+    pub parked_prefix_entries: Cell<u64>,
     pub parked_prefix_yields: Cell<u64>,
 }
 
@@ -258,7 +259,7 @@ impl Drop for Counters {
                     "fused_extra_arg_calls={} property_compare_hits={} parked_integer_adds={} ",
                     "parked_other_numeric={} lazy_resumes={} case_comparisons={} ",
                     "array_prefix_hits={} array_prefix_defaults={} empty_property_returns={} ",
-                    "nonempty_property_resumes={} parked_prefix_yields={}",
+                    "nonempty_property_resumes={} parked_prefix_entries={} parked_prefix_yields={}",
                 ),
                 self.array_predicates.get(),
                 self.array_key_predicates.get(),
@@ -333,6 +334,7 @@ impl Drop for Counters {
                 self.array_prefix_defaults.get(),
                 self.empty_property_returns.get(),
                 self.nonempty_property_resumes.get(),
+                self.parked_prefix_entries.get(),
                 self.parked_prefix_yields.get(),
             );
         }

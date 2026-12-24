@@ -76,6 +76,8 @@ def check(c: dict[str, int]) -> None:
     ))
     assert miss_reasons == c["parked_misses"], (miss_reasons, c["parked_misses"])
     assert c["parked_publications"] <= c["generator_yields"]
+    if "parked_prefix_entries" in c:
+        assert c["parked_prefix_yields"] <= c["parked_prefix_entries"]
     assert c["guarded_declared_append_hits"] + c["guarded_declared_append_misses"] == c["guarded_declared_append_attempts"]
 
 
@@ -135,24 +137,34 @@ def main() -> int:
     else:
         assert mul_first["counters"]["parked_hits"] != mul_second["counters"]["parked_hits"], "mul placement profile signal disappeared"
     if "parked_prefix_yields" in mul_second["counters"]:
-        # Initial entry and final return always use full execution. At
-        # depth zero there is no delegated parent to keep parked.
-        expected = args.count // 8 - 1 if args.depth else 0
+        # The integer loop handles all yields after the first in place,
+        # including the multiply at the beginning of each subsequent group.
         for record in placement:
             stats = record["counters"]
-            assert stats["parked_prefix_yields"] == expected, (record["args"], stats)
-        assert mul_first["counters"]["parked_other_numeric"] == expected
-    observer = ROOT / "tests/cases/generators/lazy_caller_chain.php"
-    ref_rc, ref_out, ref_err = run(args.ref_php, observer, [])
-    rs_rc, rs_out, rs_err = run(args.php_rs, observer, [], True)
-    assert ref_rc == rs_rc == 0 and not ref_err and ref_out == rs_out
-    profile = counters(rs_err)
-    check(profile)
+            assert stats["parked_hits"] == args.count - 1, (record["args"], stats)
+            assert stats["parked_prefix_yields"] == 0, (record["args"], stats)
+        assert mul_first["counters"]["parked_other_numeric"] == 0
+
+    def check_fixture(name: str) -> dict[str, int]:
+        script = ROOT / "tests/cases/generators" / name
+        ref_rc, ref_out, ref_err = run(args.ref_php, script, [])
+        rs_rc, rs_out, rs_err = run(args.php_rs, script, [], True)
+        assert ref_rc == rs_rc == 0 and not ref_err and ref_out == rs_out
+        profile = counters(rs_err)
+        check(profile)
+        records.append({"script": str(script.relative_to(ROOT)), "args": [],
+                        "payload": rs_out, "counters": profile})
+        return profile
+
+    if "parked_prefix_entries" in mul_second["counters"]:
+        # The two increments before string yields need the scalar prefix.
+        # Neither the intervening call nor the final return should enter it.
+        profile = check_fixture("parked_prefix_barrier.php")
+        assert profile["parked_prefix_entries"] == profile["parked_prefix_yields"] == 2, profile
+    profile = check_fixture("lazy_caller_chain.php")
     assert profile["trace_requests"] == 3
     if "lazy_resumes" in profile:
         assert profile["lazy_resumes"] == 6
-    records.append({"script": str(observer.relative_to(ROOT)), "args": [],
-                    "payload": rs_out, "counters": profile})
     twig = ROOT / "tests/bench/frameworks/twig3_render.php"
     if args.corpora and (args.corpora / "composer-demo/vendor/autoload.php").is_file():
         extra = {"PHPRS_CORPORA": str(args.corpora), "PHPRS_BENCH_WARM": "0"}

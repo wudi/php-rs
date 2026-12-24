@@ -1414,7 +1414,10 @@ fn try_dimension_update(
 /// The regular numeric handlers check operands, overflow and references.
 /// Only the fused comparison may run here, never its general result store.
 /// Disallow even shared containers on FREE and ASSIGN while parents are absent.
-fn parked_scalar(op: &Op, slots: &[Zval], literals: &[Zval]) -> bool {
+// Keep the opcode filter visible to run_ops::<true> so the compiler
+// can eliminate unreachable handlers from that specialization.
+#[inline(always)]
+pub(super) fn parked_scalar(op: &Op, slots: &[Zval], literals: &[Zval]) -> bool {
     match op.code {
         Opcode::AssignOp | Opcode::PreInc | Opcode::PostInc | Opcode::PreDec | Opcode::PostDec => {
             true

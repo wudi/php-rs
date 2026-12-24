@@ -959,7 +959,11 @@ impl Vm<'_> {
         while let Some(g) = stacked.pop() {
             with_gen(&g, |gd| {
                 assert!(gd.frame.is_none(), "lifted parent already owns a frame");
-                gd.frame = frames.pop();
+                // Keep the empty case separate so the frame can move
+                // directly into its vacant slot without an Option spill.
+                if let Some(frame) = frames.pop() {
+                    gd.frame = Some(frame);
+                }
             });
         }
     }
@@ -1013,13 +1017,31 @@ impl Vm<'_> {
             {
                 return None;
             }
-            let oa = g.frame.as_ref()?.oa.clone()?;
+            let frame = g.frame.as_ref()?;
+            let oa = frame.oa.as_ref()?;
+            // A discarded yield typically leaves a FREE before the next
+            // expression. Moving the frame just for that FREE cannot help
+            // when the expression immediately needs the full caller chain.
+            // Only look ahead here. run_ops still checks every op from ip.
+            let ip = frame.ip as usize;
+            let first = oa.ops.get(ip)?;
+            let next = if first.code == Opcode::Free {
+                oa.ops.get(ip + 1)?
+            } else {
+                first
+            };
+            if !super::execute::parked_scalar(next, &frame.slots, &oa.literals) {
+                return None;
+            }
+            let oa = oa.clone();
             self.frames.push_with(|| g.frame.take().unwrap());
             Some(oa)
         })
         .flatten() else {
             return false;
         };
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.parked_prefix_entries);
         self.run_ops::<true>(fi, fi, oa);
         let frame = self.frames.pop().expect("parked generator frame");
         let yielded = with_gen(leaf, |g| {
