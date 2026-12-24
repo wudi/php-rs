@@ -226,6 +226,36 @@ struct SlowSite {
     exit_only: bool,
 }
 
+impl SlowSite {
+    fn resume(label: Label, ip: usize) -> Self {
+        Self {
+            label,
+            ip,
+            expected_next: ip + 1,
+            exit_only: false,
+        }
+    }
+}
+
+/// Fused instructions fall through to the next body. Framed execution can
+/// resume at an interior opcode, so give it an out-of-line interpreter entry.
+/// Frameless code has no dispatch table and only needs the labels bound.
+fn bind_fused_interior(
+    a: &mut Assembler,
+    mode: EmitMode,
+    sites: &mut Vec<SlowSite>,
+    labels: &[Label],
+    interior: std::ops::Range<usize>,
+) {
+    for ip in interior {
+        if mode.is_frameless() {
+            a.bind(labels[ip]);
+        } else {
+            sites.push(SlowSite::resume(labels[ip], ip));
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VirtualArg {
     Op(Operand),
@@ -817,26 +847,7 @@ fn emit_method_code(
                 lbl_stub_drop,
             );
             let next_ip = vcall.do_ip + 1;
-            if next_ip < ops.len() {
-                a.b(op_labels[next_ip]);
-            }
-            for skipped in (ip + 1)..=vcall.do_ip {
-                a.bind(op_labels[skipped]);
-                if !mode.is_frameless() {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        skipped,
-                        skipped + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-            }
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
             ip = next_ip;
             continue;
         }
@@ -902,26 +913,7 @@ fn emit_method_code(
                 a.bind(lbl_done);
             }
             let next_ip = ip + 5;
-            if next_ip < ops.len() {
-                a.b(op_labels[next_ip]);
-            }
-            for skipped in (ip + 1)..next_ip {
-                a.bind(op_labels[skipped]);
-                if !mode.is_frameless() {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        skipped,
-                        skipped + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-            }
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
             ip = next_ip;
             continue;
         }
@@ -940,26 +932,7 @@ fn emit_method_code(
                 lbl_stub_drop,
             );
             let next_ip = leaf.do_ip + 1;
-            if next_ip < ops.len() {
-                a.b(op_labels[next_ip]);
-            }
-            for skipped in (ip + 1)..=leaf.do_ip {
-                a.bind(op_labels[skipped]);
-                if !mode.is_frameless() {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        skipped,
-                        skipped + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-            }
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
             ip = next_ip;
             continue;
         }
@@ -985,26 +958,7 @@ fn emit_method_code(
                 lbl_exit_frame_done_no_cleanup,
             );
             let next_ip = ucall.do_ip + 1;
-            if next_ip < ops.len() {
-                a.b(op_labels[next_ip]);
-            }
-            for skipped in (ip + 1)..=ucall.do_ip {
-                a.bind(op_labels[skipped]);
-                if !mode.is_frameless() {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        skipped,
-                        skipped + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-            }
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
             ip = next_ip;
             continue;
         }
@@ -1606,6 +1560,25 @@ fn emit_method_code(
                         a.b_cond(Cond::Eq, slow);
                     }
 
+                    // A borrowed type check has no owner to release on either
+                    // edge. Branch straight to the bytecode target.
+                    if fuse_branch
+                        && !matches!(op.op1, Operand::Tmp(_))
+                        && op.ext & mask::RESOURCE == 0
+                    {
+                        let branch = &ops[ip + 1];
+                        let target = op_labels[branch.jmp as usize];
+                        let edge = if branch.code == Opcode::JmpNz {
+                            InMask(target)
+                        } else {
+                            OutsideMask(target)
+                        };
+                        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, edge);
+                        slow_sites.push(SlowSite::resume(op_labels[ip + 1], ip + 1));
+                        ip += 2;
+                        continue;
+                    }
+
                     let lbl_true = a.label();
                     let lbl_false = a.label();
                     let lbl_done = a.label();
@@ -1666,23 +1639,8 @@ fn emit_method_code(
                             a.b(op_labels[target]);
                         }
                         a.bind(lbl_done);
+                        slow_sites.push(SlowSite::resume(op_labels[ip + 1], ip + 1));
                         ip += 2;
-                        if ip < ops.len() {
-                            a.b(op_labels[ip]);
-                        }
-                        a.bind(op_labels[ip - 1]);
-                        emit_op_slow(
-                            &mut a,
-                            mode,
-                            ip - 1,
-                            ip,
-                            &op_labels,
-                            lbl_dispatch_ip,
-                            lbl_exit_interp,
-                            lbl_exit_frame_done,
-                            lbl_exit_return_no_cleanup,
-                            lbl_exit_frame_done_no_cleanup,
-                        );
                         continue;
                     } else {
                         a.bind(lbl_true);
@@ -2405,26 +2363,7 @@ fn emit_method_code(
                     }
                     a.bind(lbl_ok);
                     let next_ip = ip + span;
-                    if next_ip < ops.len() {
-                        a.b(op_labels[next_ip]);
-                    }
-                    for skipped in (ip + 1)..next_ip {
-                        a.bind(op_labels[skipped]);
-                        if !mode.is_frameless() {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                skipped,
-                                skipped + 1,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
-                            );
-                        }
-                    }
+                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
                     ip = next_ip;
                     continue;
                 } else {
@@ -2507,25 +2446,14 @@ fn emit_method_code(
                             a.b(op_labels[target]);
                         }
                         a.bind(lbl_done);
+                        bind_fused_interior(
+                            &mut a,
+                            mode,
+                            &mut slow_sites,
+                            &op_labels,
+                            ip + 1..ip + 2,
+                        );
                         ip += 2;
-                        if ip < ops.len() {
-                            a.b(op_labels[ip]);
-                        }
-                        a.bind(op_labels[ip - 1]);
-                        if !mode.is_frameless() {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip - 1,
-                                ip,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
-                            );
-                        }
                         continue;
                     } else {
                         let lbl_done = a.label();
@@ -3038,228 +2966,19 @@ fn emit_method_code(
                             let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                             let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
                             let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
-                            if abi.slot_inline_matches_zval {
-                                // Inline native Packed + Hash fast path: ZERO C call, ZERO `drop_glue<Zval>`!
-                                // `fe_off + 24` packs `len | (is_hash << 63)`.
-                                // Packed: stride 16 (`<< 4`); Hash: stride 32 (`<< 5`, when key unused).
-                                let lbl_c_fallback = a.label();
-                                let lbl_fe_done = a.label();
-                                a.ldr(MJ_SCR3, SP, fe_off + 16); // data_ptr
-                                a.cbz(MJ_SCR3, lbl_c_fallback);
-                                a.ldr(MJ_SCR4, SP, fe_off + 24); // len | (is_hash << 63)
-                                let inline_keyed_hash = matches!(op.result, Operand::Tmp(_))
-                                    && abi.slot_key_matches_zval;
-                                if matches!(op.result, Operand::Tmp(_)) && !inline_keyed_hash {
-                                    // Keyed Hash foreach falls back to `jit_fe_fetch_r_inline`
-                                    a.lsr_imm(MJ_SCR0, MJ_SCR4, 63);
-                                    a.cbnz(MJ_SCR0, lbl_c_fallback);
-                                }
-                                emit_guard_safe_overwrite_or_str(
-                                    &mut a,
-                                    abi,
-                                    MJ_SLOTS,
-                                    dst_cv,
-                                    lbl_c_fallback,
-                                );
-                                if let Operand::Tmp(k) = op.result {
-                                    emit_guard_scalar_slot(
-                                        &mut a,
-                                        abi,
-                                        MJ_SLOTS,
-                                        k,
-                                        lbl_c_fallback,
-                                    );
-                                }
-                                a.ldr(MJ_SCR3, SP, fe_off + 16); // reload data_ptr (preserved across RET0/RET1!)
-                                a.ldr(MJ_SCR1, SP, fe_off + 8); // pos
-                                a.ldr(MJ_SCR4, SP, fe_off + 24); // len | (is_hash << 63)
-                                let lbl_scan_packed = a.label();
-                                let lbl_scan_hash = a.label();
-                                let lbl_check_elem = a.label();
-                                let lbl_store_val = a.label();
-                                let lbl_exhausted = a.label();
-                                let plain_mask = plain_tag_mask(abi);
-                                if op.result.is_unused() {
-                                    // Extract `len` (mask off bit 63) and branch to Packed vs Hash loop!
-                                    a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
-                                    a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
-                                    a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
-                                    a.cbnz(MJ_SCR5, lbl_scan_hash);
-
-                                    // Packed scan loop (stride 16 = << 4)
-                                    a.bind(lbl_scan_packed);
-                                    a.cmp(MJ_SCR1, MJ_SCR4);
-                                    a.b_cond(Cond::Hs, lbl_exhausted);
-                                    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 4);
-                                    a.ldr(RET0, MJ_SCR5, 0);
-                                    a.ldr(RET1, MJ_SCR5, 8);
-                                    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.uxtb(MJ_SCR5, RET0);
-                                    a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
-                                    a.b_cond(Cond::Eq, lbl_scan_packed);
-                                    a.b(lbl_check_elem);
-
-                                    // Hash scan loop (stride 32 = << 5, data_ptr = &buckets[0].val)
-                                    a.bind(lbl_scan_hash);
-                                    a.cmp(MJ_SCR1, MJ_SCR4);
-                                    a.b_cond(Cond::Hs, lbl_exhausted);
-                                    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 5);
-                                    a.ldr(RET0, MJ_SCR5, 0);
-                                    a.ldr(RET1, MJ_SCR5, 8);
-                                    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.uxtb(MJ_SCR5, RET0);
-                                    a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
-                                    a.b_cond(Cond::Eq, lbl_scan_hash);
-
-                                    a.bind(lbl_check_elem);
-                                    a.cmp_w_imm(MJ_SCR5, 32);
-                                    a.b_cond(Cond::Hs, lbl_c_fallback);
-                                    a.mov_imm64(MJ_SCR4, plain_mask as u64);
-                                    a.test_bit_zero(MJ_SCR4, MJ_SCR5, lbl_c_fallback);
-                                    a.str(MJ_SCR1, SP, fe_off + 8);
-                                } else if let Operand::Tmp(k) = op.result {
-                                    if inline_keyed_hash {
-                                        // Branch Packed vs Keyed Hash (both 100% inline, ZERO C call!).
-                                        a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
-                                        a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
-                                        a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
-                                        a.cbnz(MJ_SCR5, lbl_scan_hash);
-                                    }
-                                    // Packed keyed scan loop (stride 16 = << 4)
-                                    a.bind(lbl_scan_packed);
-                                    a.cmp(MJ_SCR1, MJ_SCR4);
-                                    a.b_cond(Cond::Hs, lbl_exhausted);
-                                    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 4);
-                                    a.ldr(RET0, MJ_SCR5, 0);
-                                    a.ldr(RET1, MJ_SCR5, 8);
-                                    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.uxtb(MJ_SCR5, RET0);
-                                    a.cmp_w_imm(MJ_SCR5, abi.slot_tag_hole as u16);
-                                    a.b_cond(Cond::Eq, lbl_scan_packed);
-                                    a.cmp_w_imm(MJ_SCR5, 32);
-                                    a.b_cond(Cond::Hs, lbl_c_fallback);
-                                    a.mov_imm64(MJ_SCR4, plain_mask as u64);
-                                    a.test_bit_zero(MJ_SCR4, MJ_SCR5, lbl_c_fallback);
-                                    a.str(MJ_SCR1, SP, fe_off + 8);
-                                    a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
-                                    a.mov_imm64(MJ_SCR4, abi.raw_long_tag_word);
-                                    a.stp_slot(MJ_SCR4, MJ_SCR1, MJ_SLOTS, k, MJ_SCR3);
-                                    a.b(lbl_store_val);
-
-                                    if inline_keyed_hash {
-                                        // Keyed Hash scan loop (stride 32 = << 5, data_ptr = &buckets[0].val)
-                                        a.bind(lbl_scan_hash);
-                                        a.cmp(MJ_SCR1, MJ_SCR4);
-                                        a.b_cond(Cond::Hs, lbl_exhausted);
-                                        a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, 5);
-                                        a.ldr(RET0, MJ_SCR5, 0);
-                                        a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-                                        // Use MJ_SCR2 (never aliases RET0 on ARM64 or x86_64).
-                                        a.uxtb(MJ_SCR2, RET0);
-                                        a.cmp_w_imm(MJ_SCR2, abi.slot_tag_hole as u16);
-                                        a.b_cond(Cond::Eq, lbl_scan_hash);
-                                        a.cmp_w_imm(MJ_SCR2, 32);
-                                        a.b_cond(Cond::Hs, lbl_c_fallback);
-                                        a.mov_imm64(MJ_SCR4, plain_mask as u64);
-                                        a.test_bit_zero(MJ_SCR4, MJ_SCR2, lbl_c_fallback);
-                                        // A read can promote just the key to Rc storage.
-                                        // Validate it before advancing the iterator so the
-                                        // borrowed fallback sees the same bucket on a miss.
-                                        a.str(MJ_SCR5, SP, OFF_ARGV);
-                                        if abi.bucket_key_minus_val > 0 {
-                                            a.add_imm(
-                                                MJ_SCR5,
-                                                MJ_SCR5,
-                                                abi.bucket_key_minus_val as u16,
-                                            );
-                                        } else {
-                                            a.sub_imm(
-                                                MJ_SCR5,
-                                                MJ_SCR5,
-                                                (-abi.bucket_key_minus_val) as u16,
-                                            );
-                                        }
-                                        a.ldrb(MJ_SCR3, MJ_SCR5, 0);
-                                        let lbl_key_valid = a.label();
-                                        a.cmp_w_imm(MJ_SCR3, abi.key_tag_int as u16);
-                                        a.b_cond(Cond::Eq, lbl_key_valid);
-                                        a.cmp_w_imm(MJ_SCR3, abi.str_tag_limit as u16);
-                                        a.b_cond(Cond::Hs, lbl_c_fallback);
-                                        a.bind(lbl_key_valid);
-                                        a.str(MJ_SCR1, SP, fe_off + 8);
-                                        a.ldr(RET0, MJ_SCR5, 0);
-                                        a.ldr(RET1, MJ_SCR5, 8);
-                                        let lbl_key_str = a.label();
-                                        let lbl_key_ready = a.label();
-                                        a.cmp_w_imm(MJ_SCR3, abi.key_tag_int as u16);
-                                        a.b_cond(Cond::Ne, lbl_key_str);
-                                        a.mov_imm64(RET0, abi.raw_long_tag_word);
-                                        a.b(lbl_key_ready);
-                                        a.bind(lbl_key_str);
-                                        // `Key::Str(ZStr)` is bit-for-bit identical to `Zval::Str(ZStr)`.
-                                        a.bl(lbl_stub_clone);
-                                        a.bind(lbl_key_ready);
-                                        a.stp_slot(RET0, RET1, MJ_SLOTS, k, MJ_SCR3);
-                                        // Reload `val` from `&buckets[pos - 1].val`
-                                        a.ldr(MJ_SCR3, SP, OFF_ARGV);
-                                        a.ldr(RET0, MJ_SCR3, 0);
-                                        a.ldr(RET1, MJ_SCR3, 8);
-                                        a.uxtb(MJ_SCR5, RET0);
-                                    }
-                                }
-                                a.bind(lbl_store_val);
-                                // Clone non-scalar value inline via `lbl_stub_clone`
-                                let lbl_skip_clone = a.label();
-                                a.branch_tag(
-                                    MJ_SCR5,
-                                    abi.scalar_tag_mask,
-                                    MJ_SCR4,
-                                    InMask(lbl_skip_clone),
-                                );
-                                a.bl(lbl_stub_clone);
-                                a.bind(lbl_skip_clone);
-                                emit_overwrite_slot_and_drop(
-                                    &mut a,
-                                    abi,
-                                    MJ_SLOTS,
-                                    dst_cv,
-                                    lbl_stub_drop,
-                                    dtor_exit,
-                                );
-                                a.b(lbl_fe_done);
-
-                                a.bind(lbl_exhausted);
-                                a.str(MJ_SCR1, SP, fe_off + 8);
-                                a.b(op_labels[op.jmp as usize]);
-
-                                a.bind(lbl_c_fallback);
-                                a.add_imm(ARG0, SP, fe_off as u16);
-                                a.slot_addr(ARG1, MJ_SLOTS, dst_cv);
-                                if let Operand::Tmp(k) = op.result {
-                                    a.slot_addr(ARG2, MJ_SLOTS, k);
-                                } else {
-                                    a.mov_imm64(ARG2, 0);
-                                }
-                                a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
-                                a.cmp_imm(RET0, 2);
-                                a.b_cond(Cond::Eq, slow);
-                                a.cmp_imm(RET0, 1);
-                                a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                                a.bind(lbl_fe_done);
-                            } else {
-                                a.add_imm(ARG0, SP, fe_off as u16);
-                                a.slot_addr(ARG1, MJ_SLOTS, dst_cv);
-                                if let Operand::Tmp(k) = op.result {
-                                    a.slot_addr(ARG2, MJ_SLOTS, k);
-                                } else {
-                                    a.mov_imm64(ARG2, 0);
-                                }
-                                a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
-                                a.cmp_imm(RET0, 2);
-                                a.b_cond(Cond::Eq, slow);
-                                a.cmp_imm(RET0, 1);
-                                a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
-                            }
+                            emit_fe_fetch_inline(
+                                &mut a,
+                                abi,
+                                fe_off,
+                                dst_cv,
+                                op.result,
+                                op_labels[op.jmp as usize],
+                                slow,
+                                dtor_exit,
+                                lbl_stub_clone,
+                                lbl_stub_drop,
+                            );
+                            emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels);
                         } else {
                             emit_op_slow(
                                 &mut a,
@@ -3290,6 +3009,7 @@ fn emit_method_code(
                         a.b_cond(Cond::Eq, slow);
                         a.cmp_imm(RET0, 1);
                         a.b_cond(Cond::Eq, op_labels[op.jmp as usize]);
+                        emit_fe_key_assignment(&mut a, abi, ops, ip, &op_labels);
                     }
                 } else {
                     emit_op_slow(
@@ -3453,23 +3173,8 @@ fn emit_method_code(
                             a.b(op_labels[target]);
                         }
                         a.bind(lbl_done);
+                        slow_sites.push(SlowSite::resume(op_labels[ip + 1], ip + 1));
                         ip += 2;
-                        if ip < ops.len() {
-                            a.b(op_labels[ip]);
-                        }
-                        a.bind(op_labels[ip - 1]);
-                        emit_op_slow(
-                            &mut a,
-                            mode,
-                            ip - 1,
-                            ip,
-                            &op_labels,
-                            lbl_dispatch_ip,
-                            lbl_exit_interp,
-                            lbl_exit_frame_done,
-                            lbl_exit_return_no_cleanup,
-                            lbl_exit_frame_done_no_cleanup,
-                        );
                         continue;
                     } else {
                         let lbl_done = a.label();
@@ -3588,25 +3293,14 @@ fn emit_method_code(
                             a.b(op_labels[target]);
                         }
                         a.bind(lbl_done);
+                        bind_fused_interior(
+                            &mut a,
+                            mode,
+                            &mut slow_sites,
+                            &op_labels,
+                            ip + 1..ip + 2,
+                        );
                         ip += 2;
-                        if ip < ops.len() {
-                            a.b(op_labels[ip]);
-                        }
-                        a.bind(op_labels[ip - 1]);
-                        if !mode.is_frameless() {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip - 1,
-                                ip,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
-                            );
-                        }
                         continue;
                     } else {
                         let lbl_done = a.label();
@@ -4002,25 +3696,14 @@ fn emit_method_code(
                             a.b(op_labels[target]);
                         }
                         a.bind(lbl_done);
+                        bind_fused_interior(
+                            &mut a,
+                            mode,
+                            &mut slow_sites,
+                            &op_labels,
+                            ip + 1..ip + 2,
+                        );
                         ip += 2;
-                        if ip < ops.len() {
-                            a.b(op_labels[ip]);
-                        }
-                        a.bind(op_labels[ip - 1]);
-                        if !mode.is_frameless() {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip - 1,
-                                ip,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
-                            );
-                        }
                         continue;
                     } else {
                         let lbl_done = a.label();
@@ -4170,25 +3853,14 @@ fn emit_method_code(
                             emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                         }
                         a.bind(lbl_done);
+                        bind_fused_interior(
+                            &mut a,
+                            mode,
+                            &mut slow_sites,
+                            &op_labels,
+                            ip + 1..ip + 2,
+                        );
                         ip += 2;
-                        if ip < ops.len() {
-                            a.b(op_labels[ip]);
-                        }
-                        a.bind(op_labels[ip - 1]);
-                        if !mode.is_frameless() {
-                            emit_op_slow(
-                                &mut a,
-                                mode,
-                                ip - 1,
-                                ip,
-                                &op_labels,
-                                lbl_dispatch_ip,
-                                lbl_exit_interp,
-                                lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
-                            );
-                        }
                         continue;
                     } else {
                         let lbl_done = a.label();
@@ -6506,6 +6178,188 @@ fn emit_virtual_inter_ops(
                 a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
             }
         }
+    }
+}
+
+/// Scan one representation of a retained array snapshot. On success SCR5
+/// points to the value and SCR1 holds the next position. A hole advances only
+/// the local cursor. A promoted slot must be read by the borrowing helper.
+fn emit_fe_scan(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    stride_shift: u8,
+    exhausted: Label,
+    fallback: Label,
+) {
+    let scan = a.label();
+    a.bind(scan);
+    a.cmp(MJ_SCR1, MJ_SCR4);
+    a.b_cond(Cond::Hs, exhausted);
+    a.add_lsl(MJ_SCR5, MJ_SCR3, MJ_SCR1, stride_shift);
+    a.ldrb(MJ_SCR2, MJ_SCR5, 0);
+    a.add_imm(MJ_SCR1, MJ_SCR1, 1);
+    a.cmp_w_imm(MJ_SCR2, abi.slot_tag_hole as u16);
+    a.b_cond(Cond::Eq, scan);
+    a.cmp_w_imm(MJ_SCR2, 32);
+    a.b_cond(Cond::Hs, fallback);
+    a.branch_tag(MJ_SCR2, plain_tag_mask(abi), MJ_SCR4, OutsideMask(fallback));
+}
+
+/// SCR5 still points to the bucket value. Only a string key needs the clone
+/// stub and a spill. Validate key storage before committing the iterator.
+fn emit_fe_bucket_key(a: &mut Assembler, abi: &ZvalAbi, fallback: Label, clone: Label) {
+    if abi.bucket_key_minus_val > 0 {
+        a.add_imm(MJ_SCR3, MJ_SCR5, abi.bucket_key_minus_val as u16);
+    } else {
+        a.sub_imm(MJ_SCR3, MJ_SCR5, (-abi.bucket_key_minus_val) as u16);
+    }
+    let integer = a.label();
+    let ready = a.label();
+    a.ldrb(MJ_SCR4, MJ_SCR3, 0);
+    a.cmp_w_imm(MJ_SCR4, abi.key_tag_int as u16);
+    a.b_cond(Cond::Eq, integer);
+    a.cmp_w_imm(MJ_SCR4, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, fallback);
+    // The inline string key has the same representation as Zval::Str.
+    a.ldp_slot(RET0, RET1, MJ_SCR3, 0, MJ_SCR4);
+    a.str(MJ_SCR5, SP, OFF_ARGV);
+    a.str(MJ_SCR1, SP, OFF_ARGV + 8);
+    a.bl(clone);
+    a.ldr(MJ_SCR5, SP, OFF_ARGV);
+    a.ldr(MJ_SCR1, SP, OFF_ARGV + 8);
+    a.b(ready);
+    a.bind(integer);
+    a.mov_imm64(RET0, abi.raw_long_tag_word);
+    a.ldr(RET1, MJ_SCR3, 8);
+    a.bind(ready);
+}
+
+/// Both layouts share destination checks, cursor commit, value acquisition
+/// and release. The helper sees the original position on every guard miss.
+#[allow(clippy::too_many_arguments)]
+fn emit_fe_fetch_inline(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    fe_off: u32,
+    dst: u32,
+    key: Operand,
+    end: Label,
+    slow: Label,
+    dtor_exit: Label,
+    clone: Label,
+    drop_slot: Label,
+) {
+    let done = a.label();
+    if abi.slot_inline_matches_zval {
+        let fallback = a.label();
+        let exhausted = a.label();
+        let hash = a.label();
+        let commit = a.label();
+        emit_guard_safe_overwrite_or_str(a, abi, MJ_SLOTS, dst, fallback);
+        if let Operand::Tmp(k) = key {
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, k, fallback);
+        }
+        a.ldr(MJ_SCR3, SP, fe_off + 16);
+        a.cbz(MJ_SCR3, fallback);
+        a.ldr(MJ_SCR1, SP, fe_off + 8);
+        a.ldr(MJ_SCR4, SP, fe_off + 24);
+        // Bit 63 distinguishes 32-byte buckets from 16-byte packed slots.
+        a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
+        a.cbnz(MJ_SCR5, hash);
+        emit_fe_scan(a, abi, 4, exhausted, fallback);
+        if matches!(key, Operand::Tmp(_)) {
+            a.mov_imm64(RET0, abi.raw_long_tag_word);
+            a.sub_imm(RET1, MJ_SCR1, 1);
+        }
+        a.b(commit);
+
+        a.bind(hash);
+        if key.is_unused() || abi.slot_key_matches_zval {
+            a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
+            a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
+            emit_fe_scan(a, abi, 5, exhausted, fallback);
+            if matches!(key, Operand::Tmp(_)) {
+                emit_fe_bucket_key(a, abi, fallback, clone);
+            }
+        } else {
+            a.b(fallback);
+        }
+
+        a.bind(commit);
+        a.str(MJ_SCR1, SP, fe_off + 8);
+        if let Operand::Tmp(k) = key {
+            a.stp_slot(RET0, RET1, MJ_SLOTS, k, MJ_SCR3);
+        }
+        a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR3);
+        let owned = a.label();
+        a.uxtb(MJ_SCR3, RET0);
+        a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(owned));
+        a.bl(clone);
+        a.bind(owned);
+        emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, dst, drop_slot, dtor_exit);
+        a.b(done);
+
+        a.bind(exhausted);
+        a.str(MJ_SCR1, SP, fe_off + 8);
+        a.b(end);
+        a.bind(fallback);
+    }
+    a.add_imm(ARG0, SP, fe_off as u16);
+    a.slot_addr(ARG1, MJ_SLOTS, dst);
+    if let Operand::Tmp(k) = key {
+        a.slot_addr(ARG2, MJ_SLOTS, k);
+    } else {
+        a.mov_imm64(ARG2, 0);
+    }
+    a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
+    a.cmp_imm(RET0, 2);
+    a.b_cond(Cond::Eq, slow);
+    a.cmp_imm(RET0, 1);
+    a.b_cond(Cond::Eq, end);
+    a.bind(done);
+}
+
+/// Successful array fetches produce an owned integer or string key. Consume
+/// it after the value write, retaining the ordinary Assign entry for aliases,
+/// destructor exits, complex destinations and interpreter re-entry.
+fn emit_fe_key_assignment(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    ops: &[Op],
+    ip: usize,
+    labels: &[Label],
+) {
+    if let Operand::Tmp(key) = ops[ip].result
+        && let Some(assign) = ops.get(ip + 1)
+        && ip + 2 < ops.len()
+        && assign.code == Opcode::Assign
+        && assign.result.is_unused()
+        && assign.op2 == Operand::Tmp(key)
+        && let Operand::Cv(dst) = assign.op1
+        && assign.op1 != ops[ip].op2
+    {
+        let transfer = a.label();
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(transfer));
+        // An immortal key owns nothing. A shared string can release its
+        // share without a call. Keep final releases on the Assign path,
+        // which installs the new key before checking pending destructors.
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Hs, labels[ip + 1]);
+        a.mov_imm64(MJ_SCR1, 4);
+        a.tst_w(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, transfer);
+        a.ldr_slot_payload(MJ_SCR3, MJ_SLOTS, dst, MJ_SCR4);
+        a.ldr(MJ_SCR4, MJ_SCR3, 0);
+        a.cmp_imm(MJ_SCR4, 1);
+        a.b_cond(Cond::Eq, labels[ip + 1]);
+        a.sub_imm(MJ_SCR4, MJ_SCR4, 1);
+        a.str(MJ_SCR4, MJ_SCR3, 0);
+        a.bind(transfer);
+        a.ldp_slot(RET0, RET1, MJ_SLOTS, key, MJ_SCR3);
+        emit_store_undef(a, abi, MJ_SLOTS, key);
+        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+        a.b(labels[ip + 2]);
     }
 }
 
