@@ -2536,55 +2536,6 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::IssetIsEmptyDimObj => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result && op.op2 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    if let Operand::Tmp(t) = op.op1 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
-                    }
-                    if let Operand::Tmp(t) = op.op2 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
-                    }
-                    emit_operand_ptr(&mut a, op.op1, ARG0);
-                    emit_operand_ptr(&mut a, op.op2, ARG1);
-                    a.mov_imm64(ARG2, u64::from(op.ext != 0));
-                    a.call_abs(CALL_TMP, jit_isset_dim as *const () as usize);
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Eq, slow);
-                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                    emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    let lbl_true = a.label();
-                    let lbl_done = a.label();
-                    a.cbnz(MJ_SCR0, lbl_true);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                    a.b(lbl_done);
-                    a.bind(lbl_true);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                    a.bind(lbl_done);
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-                ip += 1;
-            }
-
             Opcode::UnsetDim => {
                 if let Operand::Cv(arr_cv) = op.op1
                     && is_readable_op(op.op2)
@@ -2847,43 +2798,73 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::FetchDimR | Opcode::FetchDimIs | Opcode::FetchListR => {
+            Opcode::FetchDimR
+            | Opcode::FetchDimIs
+            | Opcode::FetchListR
+            | Opcode::IssetIsEmptyDimObj
+            | Opcode::ArrayKeyExists => {
+                // All dimension helpers take the container first and write only
+                // on success. Preserve that order when consuming temporaries.
+                let (container, key) = if op.code == Opcode::ArrayKeyExists {
+                    (op.op2, op.op1)
+                } else {
+                    (op.op1, op.op2)
+                };
                 let is_list = op.code == Opcode::FetchListR;
                 if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                    && (!is_list || (op.ext & 1 == 0 && op.op1 != op.result))
+                    && is_readable_op(container)
+                    && is_readable_op(key)
+                    && (!is_list || (op.ext & 1 == 0 && container != op.result))
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result && op.op2 != op.result {
+                    if container != op.result && key != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    if !is_list && let Operand::Tmp(t) = op.op1 {
+                    if !is_list && let Operand::Tmp(t) = container {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
                     }
-                    if let Operand::Tmp(t) = op.op2 {
+                    if let Operand::Tmp(t) = key {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
                     }
-                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
-                    emit_operand_ptr(&mut a, op.op1, ARG0);
-                    emit_operand_ptr(&mut a, op.op2, ARG1);
-                    a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-                    let flags =
-                        u64::from(op.code == Opcode::FetchDimIs) | (u64::from(is_list) << 1);
-                    a.mov_imm64(ARG3, flags);
-                    a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
+                    // Temporary inputs may alias the result or need cleanup
+                    // before publishing it. CVs and literals are disjoint.
+                    let direct =
+                        !matches!(container, Operand::Tmp(_)) && !matches!(key, Operand::Tmp(_));
+                    emit_operand_ptr(&mut a, container, ARG0);
+                    emit_operand_ptr(&mut a, key, ARG1);
+                    if direct {
+                        a.slot_addr(ARG2, MJ_SLOTS, dst);
+                    } else {
+                        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                    }
+                    let helper = match op.code {
+                        Opcode::ArrayKeyExists => jit_array_key_exists as *const (),
+                        Opcode::IssetIsEmptyDimObj if op.ext & 1 != 0 => {
+                            jit_isset_dim::<true> as *const ()
+                        }
+                        Opcode::IssetIsEmptyDimObj => jit_isset_dim::<false> as *const (),
+                        _ => {
+                            let flags = u64::from(op.code == Opcode::FetchDimIs)
+                                | (u64::from(is_list) << 1);
+                            a.mov_imm64(ARG3, flags);
+                            jit_fetch_dim_r as *const ()
+                        }
+                    };
+                    a.call_abs(CALL_TMP, helper as usize);
                     a.cbz(RET0, slow);
                     if is_list {
-                        if let Operand::Tmp(t) = op.op2 {
+                        if let Operand::Tmp(t) = key {
                             emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
                             emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                         }
                     } else {
-                        emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
+                        emit_consume_two_tmps(&mut a, abi, container, key, lbl_stub_drop);
                     }
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
-                    a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                    if !direct {
+                        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                        a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                    }
                 } else {
                     emit_op_slow(
                         &mut a,
@@ -2959,63 +2940,6 @@ fn emit_method_code(
                     a.bind(op_labels[ip - 1]);
                     continue;
                 }
-            }
-
-            Opcode::ArrayKeyExists => {
-                if let Operand::Tmp(dst) = op.result
-                    && is_readable_op(op.op1)
-                    && is_readable_op(op.op2)
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if op.op1 != op.result && op.op2 != op.result {
-                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    }
-                    if let Operand::Tmp(t) = op.op1 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
-                    }
-                    if let Operand::Tmp(t) = op.op2 {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
-                    }
-                    emit_operand_ptr(&mut a, op.op1, ARG0);
-                    emit_operand_ptr(&mut a, op.op2, ARG1);
-                    a.call_abs(CALL_TMP, jit_array_key_exists as *const () as usize);
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Eq, slow);
-                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                    if let Operand::Tmp(t) = op.op2 {
-                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                    }
-                    if let Operand::Tmp(t) = op.op1
-                        && op.op1 != op.op2
-                    {
-                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                    }
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    let lbl_true = a.label();
-                    let lbl_done = a.label();
-                    a.cbnz(MJ_SCR0, lbl_true);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                    a.b(lbl_done);
-                    a.bind(lbl_true);
-                    emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                    a.bind(lbl_done);
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-                ip += 1;
             }
 
             Opcode::FeResetR => {

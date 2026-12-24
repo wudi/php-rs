@@ -33,9 +33,37 @@ pub(crate) struct DispatchCursor<'a> {
 }
 
 #[inline(always)]
-pub(crate) fn query_plain_dimension_isset(arr: &crate::array::ZArray, key: &Zval) -> Option<bool> {
-    query_plain_dimension(arr, key, |v| array_dim_predicate(v, false))
-        .and_then(|f| f.unwrap_or(Some(false)))
+pub(crate) fn query_plain_dimension_predicate(
+    array: &crate::array::ZArray,
+    key: &Zval,
+    empty: bool,
+) -> Option<bool> {
+    if empty {
+        // A missing key is empty. A present value may still need a
+        // diagnostic or an internal handler, so preserve that fallback.
+        query_plain_dimension(array, key, |value| {
+            let truthy = match value {
+                Zval::Ref(reference) => super::ops::pure_truthy(&reference.borrow()),
+                value => super::ops::pure_truthy(value),
+            };
+            truthy.map(|b| !b)
+        })?
+        .unwrap_or(Some(true))
+    } else {
+        query_plain_dimension_isset(array, key)
+    }
+}
+
+#[inline]
+pub(crate) fn query_plain_dimension_isset(
+    array: &crate::array::ZArray,
+    key: &Zval,
+) -> Option<bool> {
+    let found = query_plain_dimension(array, key, |value| match value {
+        Zval::Ref(reference) => !reference.borrow().is_null(),
+        value => !value.is_null(),
+    })?;
+    Some(found.unwrap_or(false))
 }
 
 #[inline(always)]
@@ -69,14 +97,17 @@ impl DimensionRead {
 
     #[inline(always)]
     pub(crate) fn query(self, container: &Zval, key: &Zval) -> Option<Zval> {
-        // Keep integer reads in the dispatch loop. A missing ordinary key
-        // must still reach the diagnostic handler with both operands intact.
+        // Plain array reads need neither reference borrows nor predicate handling.
+        // A missing ordinary key still reaches diagnostics with both inputs intact.
         if matches!(self, Self::Read | Self::Silent)
-            && let (Zval::Arr(array), Zval::Long(index)) = (container, key)
+            && let Zval::Arr(array) = container
         {
-            return array
-                .query_int(*index, Zval::deref)
-                .or_else(|| (self == Self::Silent).then_some(Zval::Null));
+            let found = match key {
+                Zval::Long(index) => array.query_int(*index, Zval::deref),
+                Zval::Str(name) => query_string_dimension(array, name, Zval::deref),
+                _ => return self.query_general(container, key),
+            };
+            return found.or_else(|| (self == Self::Silent).then_some(Zval::Null));
         }
         self.query_general(container, key)
     }
@@ -99,13 +130,8 @@ impl DimensionRead {
         let found = match (container, key) {
             (Zval::Arr(array), _) => match self {
                 Self::Isset | Self::Empty => {
-                    match query_plain_dimension(array, key, |value| {
-                        array_dim_predicate(value, self == Self::Empty)
-                    })? {
-                        Some(Some(b)) => Some(Zval::Bool(b)),
-                        Some(None) => return None,
-                        None => None,
-                    }
+                    return query_plain_dimension_predicate(array, key, self == Self::Empty)
+                        .map(Zval::Bool);
                 }
                 _ => query_plain_dimension(array, key, Zval::deref)?,
             },
@@ -5862,15 +5888,7 @@ impl Vm<'_> {
                 let empty = consumer.ext & 1 != 0;
                 self.query_cached_property(fi, read, |value| match value {
                     Zval::Arr(array) => {
-                        let result = query_plain_dimension(array, key, |value| {
-                            array_dim_predicate(value, empty)
-                        })?;
-                        let b = match result {
-                            Some(Some(b)) => b,
-                            Some(None) => return None,
-                            None => empty,
-                        };
-                        Some(Zval::Bool(b))
+                        query_plain_dimension_predicate(array, key, empty).map(Zval::Bool)
                     }
                     _ => None,
                 })
@@ -8187,7 +8205,7 @@ impl Vm<'_> {
             crate::array::Key::Int(i) => self.warn(format!("Undefined array key {i}")),
             crate::array::Key::Str(s) => {
                 let mut m = b"Undefined array key \"".to_vec();
-                m.extend_from_slice(s);
+                m.extend_from_slice(crate::zval::prefix_nul(s));
                 m.push(b'"');
                 let (f, l) = self.current_location();
                 self.error_at_bytes(E::WARNING, &m, f, l);
@@ -8409,17 +8427,6 @@ fn array_count(value: &Zval) -> Option<i64> {
     }
 }
 
-#[inline]
-fn array_dim_predicate(value: &Zval, empty: bool) -> Option<bool> {
-    if empty {
-        super::ops::pure_truthy(value).map(|b| !b)
-    } else if let Zval::Ref(reference) = value {
-        Some(!reference.borrow().is_null())
-    } else {
-        Some(!value.is_null())
-    }
-}
-
 /// The outer option rejects keys that need the VM's conversion path.
 #[inline]
 pub(super) fn query_plain_dimension<T>(
@@ -8429,12 +8436,21 @@ pub(super) fn query_plain_dimension<T>(
 ) -> Option<Option<T>> {
     Some(match key {
         Zval::Long(index) => array.query_int(*index, query),
-        Zval::Str(name) => match crate::array::numeric_key(name) {
-            Some(index) => array.query_int(index, query),
-            None => array.query_zstr(name, query),
-        },
+        Zval::Str(name) => query_string_dimension(array, name, query),
         _ => return None,
     })
+}
+
+#[inline]
+fn query_string_dimension<T>(
+    array: &crate::array::ZArray,
+    name: &ZStr,
+    query: impl FnOnce(&Zval) -> T,
+) -> Option<T> {
+    match crate::array::numeric_key(name) {
+        Some(index) => array.query_int(index, query),
+        None => array.query_zstr(name, query),
+    }
 }
 
 #[inline]

@@ -1098,16 +1098,14 @@ impl ArrayBody {
         let ArrayData::Hash(buckets, ix) = &self.data else {
             return None;
         };
-        let kb = key.as_bytes();
         if self.has_duplicate_keys {
-            return buckets.iter().rposition(|b| {
-                !b.val.is_undef()
-                    && matches!(&*b.key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb)
-            });
+            return buckets
+                .iter()
+                .rposition(|b| !b.val.is_undef() && matches!(&*b.key, Key::Str(s) if s == key));
         }
         ix.find(
             key.array_hash(),
-            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || s.as_bytes() == kb),
+            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if s == key),
         )
         .map(|p| p as usize)
     }

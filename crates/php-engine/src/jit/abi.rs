@@ -2176,6 +2176,40 @@ pub(crate) unsafe extern "C" fn jit_fetch_dim_r(
     1
 }
 
+/// Like `jit_fetch_dim_r`, leave the output untouched on fallback. Test the
+/// borrowed value so empty() needs no temporary owner or extra destructor.
+pub(crate) unsafe extern "C" fn jit_isset_dim<const EMPTY: bool>(
+    container: *const Zval,
+    key: *const Zval,
+    out: *mut Zval,
+) -> usize {
+    let Zval::Arr(array) = (unsafe { &*container }) else {
+        return 0;
+    };
+    let key = unsafe { &*key };
+    let Some(value) = crate::vm::execute::query_plain_dimension_predicate(array, key, EMPTY) else {
+        return 0;
+    };
+    unsafe { out.write(Zval::Bool(value)) };
+    1
+}
+
+/// Missing keys produce false and null-valued entries produce true.
+/// Only unsupported operands defer to the interpreter without writing a result.
+pub(crate) unsafe extern "C" fn jit_array_key_exists(
+    container: *const Zval,
+    key: *const Zval,
+    out: *mut Zval,
+) -> usize {
+    let array = unsafe { &*container };
+    let key = unsafe { &*key };
+    let Some(value) = crate::vm::execute::array_key_exists_fast(array, key) else {
+        return 0;
+    };
+    unsafe { out.write(Zval::Bool(value)) };
+    1
+}
+
 /// Fast `AssignDim` (`$arr[] = $rhs` or `$arr[$k] = $rhs`) for plain arrays.
 /// Returns `1` on hit, `0` on miss (no mutation on miss!).
 pub(crate) unsafe extern "C" fn jit_assign_dim(
@@ -2224,16 +2258,6 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
         return 2; // mutated + overflow pending: exit JIT at next IP
     }
     1
-}
-
-/// Fast `ArrayKeyExists` (`array_key_exists($key, $arr)`). Returns `0` = false, `1` = true, `2` = miss.
-pub(crate) unsafe extern "C" fn jit_array_key_exists(key: *const Zval, arr: *const Zval) -> usize {
-    let k = unsafe { &*key };
-    let a = unsafe { &*arr };
-    match crate::vm::execute::array_key_exists_fast(a, k) {
-        Some(found) => usize::from(found),
-        None => 2,
-    }
 }
 
 /// Fast `FeFetchR` on a plain `FeIter::Arr` iterator.
@@ -2631,42 +2655,6 @@ pub(crate) unsafe extern "C" fn jit_fe_free_inline(fe: *mut JitFeIter) {
         fe.packed_len = 0;
         let handle = unsafe { std::mem::transmute::<usize, ArrayHandle>(ptr) };
         drop(handle);
-    }
-}
-
-/// Fast `IssetIsEmptyDimObj` on a plain `Zval::Arr`.
-/// Returns `0` = false, `1` = true, `2` = slow path.
-pub(crate) unsafe extern "C" fn jit_isset_dim(
-    container: *const Zval,
-    key: *const Zval,
-    is_empty: usize,
-) -> usize {
-    let Zval::Arr(arr) = (unsafe { &*container }) else {
-        return 2;
-    };
-    let key = unsafe { &*key };
-    if is_empty == 0 {
-        match crate::vm::execute::query_plain_dimension_isset(arr, key) {
-            Some(b) => usize::from(b),
-            None => 2,
-        }
-    } else {
-        match crate::vm::execute::query_plain_dimension_get(arr, key) {
-            Some(None) => 1,
-            Some(Some(val)) => {
-                let truthy = match &val {
-                    Zval::Null | Zval::Undef => false,
-                    Zval::Bool(b) => *b,
-                    Zval::Long(n) => *n != 0,
-                    Zval::Double(f) => *f != 0.0,
-                    Zval::Str(s) => !s.is_empty() && s.as_bytes() != b"0",
-                    Zval::Arr(a) => !a.is_empty(),
-                    _ => return 2,
-                };
-                usize::from(!truthy)
-            }
-            None => 2,
-        }
     }
 }
 
