@@ -32,10 +32,10 @@ use super::abi::{
     jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
     jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
     jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
-    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
-    jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce, jit_is_callable_obj,
-    jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith, jit_num_cmp,
-    jit_prepare_closure_call, jit_prepare_method_call, jit_reset_frameless_slots,
+    jit_fetch_class_name, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
+    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce,
+    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith,
+    jit_num_cmp, jit_prepare_closure_call, jit_prepare_method_call, jit_reset_frameless_slots,
     jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op, jit_str_eq_raw,
     jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
     jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
@@ -116,7 +116,7 @@ impl ColdSites {
                     .property_cache
                     .recent_for_scope(op.ext, self.scope)
                     .is_some(),
-                Opcode::AssignObj => oa
+                Opcode::AssignObj | Opcode::AssignObjOp => oa
                     .property_cache
                     .recent_write_for_scope(op.jmp & !INTEGER_PROPERTY_UPDATE, self.scope)
                     .is_some(),
@@ -1467,6 +1467,34 @@ fn emit_method_code(
                 ip += 1;
             }
 
+            Opcode::FetchClassName
+                if let (Operand::Cv(src), Operand::Tmp(dst)) = (op.op1, op.result)
+                    && src != dst =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                a.slot_addr(ARG0, MJ_SLOTS, src);
+                a.slot_addr(ARG1, MJ_SLOTS, dst);
+                a.call_abs(CALL_TMP, jit_fetch_class_name as *const () as usize);
+                a.cbz(RET0, slow);
+                ip += 1;
+            }
+
+            // A discarded ??= result still consumes the temporary. Restrict
+            // this to defined scalars and strings so dropping cannot run PHP.
+            Opcode::QmAssign
+                if op.result.is_unused()
+                    && let Operand::Tmp(t) = op.op1 =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                let plain = (abi.scalar_tag_mask | 0xffff) & !(1 << abi.tag_undef);
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
+                a.branch_tag(MJ_SCR0, plain, MJ_SCR1, OutsideMask(slow));
+                emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                ip += 1;
+            }
+
             Opcode::QmAssign => {
                 if let Operand::Tmp(dst) = op.result
                     && is_readable_op(op.op1)
@@ -2132,10 +2160,9 @@ fn emit_method_code(
                     || op.ext == Opcode::BwAnd as u32
                     || op.ext == Opcode::BwOr as u32
                     || op.ext == Opcode::BwXor as u32;
-                if arith_ok
-                    && op.op1.is_unused()
-                    && is_readable_op(rhs_op)
-                    && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
+                let target = match op.op1 {
+                    _ if !arith_ok || !is_readable_op(rhs_op) => None,
+                    Operand::Unused => resolve_this_prop_write(
                         vm,
                         oa,
                         abi,
@@ -2145,19 +2172,40 @@ fn emit_method_code(
                         op.op2,
                         literals,
                     )
-                    && (rhs_tag_mask & (1u32 << abi.tag_long)) != 0
-                {
+                    .filter(|(_, tags, _)| tags & (1 << abi.tag_long) != 0)
+                    .map(|(slot, _, _)| (slot, None)),
+                    Operand::Cv(cv) => {
+                        let cached = oa.property_cache.recent_write_for_scope(site, scope_id);
+                        if cached.is_none() {
+                            cold_sites.push(ip as u32);
+                        }
+                        cached
+                            .filter(|(_, _, accepted)| accepted.mask & mask::LONG != 0)
+                            .map(|(ce, slot, _)| (slot, Some((cv, ce))))
+                    }
+                    _ => None,
+                };
+                if let Some((prop_slot, receiver)) = target {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
-                    a.cbz(MJ_THIS_PROPS, slow);
                     if let Operand::Tmp(dst) = op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
-                    a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    let props = if let Some((cv, ce)) = receiver {
+                        emit_resolve_cv_obj_props(&mut a, abi, cv, ce, slow);
+                        a.ldr(MJ_SCR5, SP, OFF_CV_OBJ);
+                        emit_guard_obj_slot_writable(&mut a, abi, MJ_SCR5, prop_slot, slow);
+                        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                        MJ_SCR5
+                    } else {
+                        a.cbz(MJ_THIS_PROPS, slow);
+                        emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
+                        MJ_THIS_PROPS
+                    };
+                    a.ldrb_slot(MJ_SCR0, props, prop_slot as u32, MJ_SCR3);
                     a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
                     a.b_cond(Cond::Ne, slow);
                     emit_load_long_or_slow(&mut a, abi, literals, rhs_op, MJ_SCR1, MJ_SCR3, slow);
-                    a.ldr_slot_payload(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    a.ldr_slot_payload(MJ_SCR0, props, prop_slot as u32, MJ_SCR3);
                     if op.ext == Opcode::Add as u32 {
                         a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
                         a.b_cond(Cond::Vs, slow);
@@ -2177,7 +2225,11 @@ fn emit_method_code(
                         emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                     }
                     a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                    a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    // Checked multiplication can reuse the receiver scratch register.
+                    if receiver.is_some() {
+                        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                    }
+                    a.stp_slot(MJ_SCR0, MJ_SCR2, props, prop_slot as u32, MJ_SCR3);
                     if let Operand::Tmp(dst) = op.result {
                         a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, dst, MJ_SCR3);
                     }

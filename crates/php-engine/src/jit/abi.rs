@@ -835,6 +835,16 @@ pub(crate) unsafe extern "C" fn jit_verify_fn_cache(
     usize::from(std::ptr::eq(&*func as *const _, expected_func))
 }
 
+/// The emitter passes a borrowed CV and a distinct scalar result slot.
+/// Leave both intact for the interpreter on an undefined or indirect read.
+pub(crate) extern "C" fn jit_fetch_class_name(value: &Zval, out: &mut Zval) -> usize {
+    let Zval::Obj(obj) = value else {
+        return 0;
+    };
+    *out = Zval::Str(obj.class_name().clone());
+    1
+}
+
 /// Check that a receiver slot holds an object of `expected_ce_id` with no blocked flags,
 /// and return its `*const ZObject` (or null on miss).
 pub(crate) unsafe extern "C" fn jit_check_obj_class(
