@@ -112,6 +112,9 @@ class Attribution(unittest.TestCase):
         opaque = ["core::cell::Cell<isize>::get", "cell.rs", 1]
         for frames, detail, evidence in [
             ([lift, resume], "generator-frame", "symbol"),
+            ([["php_engine::vm::Vm::lift_parent", "", 0], resume], "generator-frame", "symbol"),
+            ([["<php_engine::vm::Vm>::resume_parked_leaf", "", 0]], "generator-resume", "symbol"),
+            ([["<php_engine::vm::Vm>::resume_parked_prefix", "", 0]], "generator-resume", "symbol"),
             ([opaque, resume], "generator-resume", "inline-context"),
             ([["_platform_memmove", "", 0], lift], "copy", "symbol"),
         ]:

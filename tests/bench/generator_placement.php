@@ -1,5 +1,5 @@
 <?php
-// Vary which of eight yields evaluates an arithmetic expression.
+// Vary which of eight yields evaluates an expression or calls a function.
 function placement_leaf_before(int $count): Generator
 {
     for ($base = 0; $base < $count; $base += 8) {
@@ -36,6 +36,21 @@ function placement_leaf_mul_second(int $count): Generator
     }
 }
 
+function placement_identity(int $value): int
+{
+    return $value;
+}
+
+// The call needs its logical callers even when the other yields stay parked.
+function placement_leaf_call_second(int $count): Generator
+{
+    for ($base = 0; $base < $count; $base += 8) {
+        $x = 7;
+        yield $x; yield placement_identity($x); yield $x; yield $x;
+        yield $x; yield $x; yield $x; yield $x;
+    }
+}
+
 function placement_relay(Generator $source): Generator
 {
     return yield from $source;
@@ -45,15 +60,16 @@ $depth = max(0, (int)($argv[1] ?? 8));
 $count = max(1, (int)($argv[2] ?? 512));
 $placement = ($argv[3] ?? 'before') === 'after' ? 'after' : 'before';
 $intervening = $argv[4] ?? 'none';
-if (!in_array($intervening, ['none', 'mul-first', 'mul-second'], true)) {
+if (!in_array($intervening, ['none', 'mul-first', 'mul-second', 'call-second'], true)) {
     throw new InvalidArgumentException(
-        'the fourth argument must be none, mul-first, or mul-second'
+        'the fourth argument must be none, mul-first, mul-second, or call-second'
     );
 }
 
 $leaf = match ($intervening) {
     'mul-first' => placement_leaf_mul_first($count),
     'mul-second' => placement_leaf_mul_second($count),
+    'call-second' => placement_leaf_call_second($count),
     default => $placement === 'before'
         ? placement_leaf_before($count)
         : placement_leaf_after($count),

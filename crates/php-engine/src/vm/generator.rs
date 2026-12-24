@@ -809,21 +809,21 @@ impl Vm<'_> {
 
     /// Preserve the parked instruction pointer until the leaf knows whether
     /// it will continue execution or handle an injected exception.
-    fn lift_frame(&mut self, owner: &ZObj, _parent: bool) -> bool {
-        let frames = &mut self.frames;
-        with_gen(owner, |g| {
-            let Some(frame) = g.frame.as_mut() else {
-                return false;
-            };
-            frame.flags |= fflags::NESTED | fflags::GENERATOR;
-            frames.push_with(|| g.frame.take().unwrap());
-            #[cfg(feature = "vm-profile")]
-            if _parent {
-                crate::vm_profile::count(|c| &c.generator_parents_lifted);
-            }
-            true
-        })
-        .unwrap_or(false)
+    fn lift_frame(&mut self, g: &mut GeneratorData, _parent: bool) -> bool {
+        let Some(frame) = g.frame.as_mut() else {
+            return false;
+        };
+        frame.flags |= fflags::NESTED | fflags::GENERATOR;
+        self.frames.push_with(|| g.frame.take().unwrap());
+        #[cfg(feature = "vm-profile")]
+        if _parent {
+            crate::vm_profile::count(|c| &c.generator_parents_lifted);
+        }
+        true
+    }
+
+    fn lift_parent(&mut self, owner: &ZObj) -> bool {
+        with_gen(owner, |g| self.lift_frame(g, true)) == Some(true)
     }
 
     fn can_yield_parked(&self) -> bool {
@@ -992,23 +992,28 @@ impl Vm<'_> {
         self.gen_resume_inner(o, send, throw);
     }
 
-    /// Run a bounded scalar prefix with only the leaf on the VM stack.
-    /// No borrows into the generator survive the move. Restore its frame
-    /// before attempting a yield or materializing the logical callers.
-    fn resume_parked_prefix(&mut self, leaf: &ZObject) -> bool {
-        #[cfg(feature = "ext-parallel")]
-        if self.parallel_interrupt.is_some() {
-            return false;
+    /// Try the direct yield and prepare a bounded scalar prefix under the
+    /// same borrow. Release it before running any instructions on the VM.
+    fn resume_parked_leaf(&mut self, leaf: &ZObject) -> bool {
+        enum Action {
+            Yielded,
+            Prefix(crate::opcode::OpArrayRef),
         }
         let fi = self.frames.len();
-        if fi == self.frames.capacity()
-            || self.timer.armed()
-            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-        {
-            return false;
-        }
-        let Some(oa) = with_gen(leaf, |g| {
-            if g.state != GenState::Suspended
+        let action = with_gen(leaf, |g| {
+            if g.state != GenState::Suspended {
+                return None;
+            }
+            if g.yield_parked() {
+                return Some(Action::Yielded);
+            }
+            #[cfg(feature = "ext-parallel")]
+            if self.parallel_interrupt.is_some() {
+                return None;
+            }
+            if fi == self.frames.capacity()
+                || self.timer.armed()
+                || crate::builtins::pcntl::asynchronous_interrupts_enabled()
                 || g.forced_close
                 || g.pending_throw.is_some()
                 || g.delegate.is_some()
@@ -1035,10 +1040,12 @@ impl Vm<'_> {
             }
             let oa = oa.clone();
             self.frames.push_with(|| g.frame.take().unwrap());
-            Some(oa)
-        })
-        .flatten() else {
-            return false;
+            Some(Action::Prefix(oa))
+        });
+        let oa = match action.flatten() {
+            Some(Action::Yielded) => return true,
+            Some(Action::Prefix(oa)) => oa,
+            None => return false,
         };
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.parked_prefix_entries);
@@ -1063,15 +1070,18 @@ impl Vm<'_> {
     ) -> Option<ZObj> {
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.generator_resumes);
+        let mut lift_on_descent = false;
         if let Some(chain) = &self.parked_chain {
-            let participant = chain.leaf.as_ptr() == o.as_ptr()
+            let root = chain.root.as_ptr() == o.as_ptr();
+            let participant = root
+                || chain.leaf.as_ptr() == o.as_ptr()
                 || with_gen(o, |g| matches!(g.delegate, Some(Delegate::Gen(_)))) != Some(false);
             // Explicit next() can resume the logical leaf just like foreach.
             // Anything observable falls through to the existing descent and
             // unwind loop, which lifts the exact caller frames before PHP runs.
             if send.is_none()
                 && throw.is_none()
-                && chain.root.as_ptr() == o.as_ptr()
+                && root
                 && self.can_yield_parked()
                 && with_gen(o, |g| {
                     g.state == GenState::Suspended
@@ -1082,17 +1092,18 @@ impl Vm<'_> {
                         && matches!(g.delegate, Some(Delegate::Gen(_)))
                 }) == Some(true)
                 && let Some(leaf) = chain.leaf.upgrade()
-                && (with_gen(&leaf, |g| {
-                    g.state == GenState::Suspended && g.yield_parked()
-                }) == Some(true)
-                    || self.resume_parked_prefix(&leaf))
             {
-                #[cfg(feature = "vm-profile")]
-                {
-                    crate::vm_profile::count(|c| &c.lazy_resumes);
-                    crate::vm_profile::count(|c| &c.generator_yields);
+                if self.resume_parked_leaf(&leaf) {
+                    #[cfg(feature = "vm-profile")]
+                    {
+                        crate::vm_profile::count(|c| &c.lazy_resumes);
+                        crate::vm_profile::count(|c| &c.generator_yields);
+                    }
+                    return Some(ZObj::from_rc(leaf));
                 }
-                return Some(ZObj::from_rc(leaf));
+                // The leaf already declined both parked paths. Reuse each
+                // parent's descent borrow to restore its frame in order.
+                lift_on_descent = true;
             }
             // Every interior node owns a Gen delegate. A separate generator
             // may run without invalidating these endpoints. Reentrant link
@@ -1135,11 +1146,24 @@ impl Vm<'_> {
                         if !already && g.frame.is_none() {
                             return Step::Stop;
                         }
-                        return Step::Descend(inner.clone());
+                        let next = inner.clone();
+                        // Defer stack growth to the normal materialization
+                        // point. Only a contiguous prefix may be lifted.
+                        if lift_on_descent
+                            && !already
+                            && self.frames.len() < self.frames.capacity()
+                            && self.lift_frame(g, true)
+                        {
+                            lifted += 1;
+                            #[cfg(feature = "vm-profile")]
+                            crate::vm_profile::count(|c| &c.generator_parents_lifted_inline);
+                        }
+                        return Step::Descend(next);
                     }
                     _ => {}
                 }
-                if !already
+                if !lift_on_descent
+                    && !already
                     && send.is_none()
                     && throw.is_none()
                     && self.can_yield_parked()
@@ -1168,8 +1192,9 @@ impl Vm<'_> {
                 Step::Stop => break,
                 _ => {}
             }
+            lift_on_descent = false;
             while lifted < stacked.len() {
-                if !self.lift_frame(&stacked[lifted], true) {
+                if !self.lift_parent(&stacked[lifted]) {
                     break 'resume;
                 }
                 lifted += 1;
@@ -1187,7 +1212,7 @@ impl Vm<'_> {
                 }
                 Step::Promote(inner) => {
                     if !already {
-                        if !self.lift_frame(&cur, true) {
+                        if !self.lift_parent(&cur) {
                             break;
                         }
                         stacked.push(cur.clone());
@@ -1199,18 +1224,20 @@ impl Vm<'_> {
                 Step::Enter => {}
                 _ => unreachable!(),
             }
-            if !already && !self.lift_frame(&cur, false) {
-                break;
-            }
-            let (target, pending, repoll) = with_gen(&cur, |g| {
+            let Some((target, pending, repoll)) = with_gen(&cur, |g| {
+                if !already && !self.lift_frame(g, false) {
+                    return None;
+                }
                 g.state = GenState::Running;
                 let repoll = matches!(
                     g.delegate,
                     Some(Delegate::Array { .. } | Delegate::Iter { .. })
                 );
-                (g.send_target, g.pending_throw.take(), repoll)
+                Some((g.send_target, g.pending_throw.take(), repoll))
             })
-            .expect("generator being resumed");
+            .flatten() else {
+                break;
+            };
             let fi = self.frames.len() - 1;
             if let Some(v) = send.take()
                 && let Operand::Tmp(i) | Operand::Cv(i) = target

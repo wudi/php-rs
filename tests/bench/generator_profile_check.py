@@ -70,6 +70,8 @@ def check(c: dict[str, int]) -> None:
     for key, value in c.items():
         assert value >= 0, key
     assert c["generator_parents_lifted"] <= c["generator_parent_edges"] + c["generator_full_resumes"]
+    if "generator_parents_lifted_inline" in c:
+        assert c["generator_parents_lifted_inline"] <= c["generator_parents_lifted"]
     miss_reasons = sum(c[key] for key in (
         "parked_disabled", "parked_intervening", "parked_invalid_leaf", "parked_missing_chain",
         "parked_invalid_root", "parked_unavailable", "parked_absent",
@@ -161,6 +163,12 @@ def main() -> int:
         # Neither the intervening call nor the final return should enter it.
         profile = check_fixture("parked_prefix_barrier.php")
         assert profile["parked_prefix_entries"] == profile["parked_prefix_yields"] == 2, profile
+        if "generator_parents_lifted_inline" in profile:
+            # Both relays first enter cold. On the call and final return
+            # their frames fit in the stack space used on initial entry.
+            assert profile["generator_parents_lifted"] == 6, profile
+            assert profile["generator_parents_lifted_inline"] == 4, profile
+            check_fixture("delegated_frame_restore.php")
     profile = check_fixture("lazy_caller_chain.php")
     assert profile["trace_requests"] == 3
     if "lazy_resumes" in profile:

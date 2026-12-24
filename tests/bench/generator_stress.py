@@ -22,11 +22,12 @@ def workloads():
     for depth in (*DEPTHS, 512):
         # Keep the very deep control short to measure memory at suspension.
         count = "64" if depth == 512 else "8192"
-        for placement, arithmetic in (("before", "none"), ("after", "none"),
-                                      ("before", "mul-first"), ("before", "mul-second")):
-            name = placement if arithmetic == "none" else arithmetic
+        for placement, expression in (("before", "none"), ("after", "none"),
+                                      ("before", "mul-first"), ("before", "mul-second"),
+                                      ("before", "call-second")):
+            name = placement if expression == "none" else expression
             yield name, depth, [HERE / "generator_placement.php", str(depth), count,
-                                placement, arithmetic]
+                                placement, expression]
         for variant in ("read", "swap"):
             yield variant, depth, [HERE / "generator_swapped_calls.php", str(depth), count, variant]
 
