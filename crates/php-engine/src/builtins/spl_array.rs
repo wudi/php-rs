@@ -344,8 +344,12 @@ impl Cursor {
         self.pos.set(position);
     }
 
+    fn bound_to(&self, owner: &Cursor) -> bool {
+        self.owner.as_ptr() == Rc::as_ptr(&owner.pos)
+    }
+
     fn set(&mut self, position: usize, owner: &mut Cursor) {
-        if self.owner.as_ptr() != Rc::as_ptr(&owner.pos) {
+        if !self.bound_to(owner) {
             // Rebinding retires any registration on the previous store.
             self.pos = Rc::new(Cell::new(position));
             self.owner = Rc::downgrade(&owner.pos);
@@ -554,6 +558,54 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super:
     }
 }
 
+/// Fetch from a direct array or an already registered view of one.
+/// The outer option rejects cases requiring the general iterator path.
+/// A rejected step must leave both the cursor and first-fetch flag intact.
+#[inline]
+pub(crate) fn try_fetch_array(
+    o: &ZObj,
+    first: &mut bool,
+    need_key: bool,
+) -> Option<Option<(Zval, Zval)>> {
+    // The general path releases a temporary object owner. Preserve that
+    // release when it could add a new GC root.
+    if o.gc_idx.get() == 0 {
+        return None;
+    }
+    with_data(o, |d| {
+        if !d.cursor.initialized {
+            return None;
+        }
+        let read = |a: &ZArray| a.cursor_entry(d.cursor.pos.get(), !*first, need_key);
+        let (pos, entry) = if let Some(a) = d.direct_array() {
+            read(a)
+        } else {
+            let owner = d.back.as_ref()?;
+            if d.flags & (SPL_ARRAY_USE_OTHER | SPL_ARRAY_IS_SELF) != SPL_ARRAY_USE_OTHER
+                || owner.gc_idx.get() == 0
+                || ZObj::ptr_eq(o, owner)
+            {
+                return None;
+            }
+            // Rewind registered this position for compaction and deletion.
+            // Leave registration after a store change to set_position.
+            with_data(owner, |root| {
+                if !d.cursor.bound_to(&root.cursor) {
+                    return None;
+                }
+                root.direct_array().map(read)
+            })??
+        };
+        // Rewind already positioned the first entry. A read may skip a
+        // hole, but only an advance changes the object's shared cursor.
+        if !*first {
+            d.cursor.move_to(pos);
+        }
+        *first = false;
+        Some(entry)
+    })?
+}
+
 /// `spl_array_it_valid` + `spl_array_it_get_current_data`/`_key`.
 pub(crate) fn it_current_vm(vm: &mut Vm, o: &ZObj) -> Option<(Key, Zval)> {
     let pos = with_data(o, |d| {
@@ -622,7 +674,7 @@ pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
     let pos = with_data(o, |d| {
         let pos = d.cursor.pos.get();
         if let Some(a) = d.direct_array() {
-            let next = next_bucket(a, pos);
+            let next = a.next_live_bucket(pos);
             d.cursor.move_to(next);
             None
         } else {
@@ -631,24 +683,11 @@ pub(crate) fn it_next(vm: &mut Vm, o: &ZObj) {
     });
     let Some(Some(pos)) = pos else { return };
     match store(o) {
-        Store::Arr(owner, a) => set_position(o, &owner, next_bucket(&a, pos)),
+        Store::Arr(owner, a) => set_position(o, &owner, a.next_live_bucket(pos)),
         Store::Obj(obj) => {
             let n = visible_count(vm, &obj);
             with_data(o, |d| d.cursor.move_to((pos + 1).min(n)));
         }
-    }
-}
-
-fn next_bucket(a: &ZArray, pos: usize) -> usize {
-    let used = a.used();
-    if a.len() == used {
-        return (pos + 1).min(used);
-    }
-    let current = a.valid_pos(pos);
-    if current < used {
-        a.valid_pos(current + 1)
-    } else {
-        used
     }
 }
 

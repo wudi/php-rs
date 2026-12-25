@@ -357,6 +357,50 @@ impl ZArray {
     pub fn valid_pos(&self, position: usize) -> usize {
         self.body.borrow().valid_pos(position)
     }
+    /// Advance a live cursor past the current entry. A deletion may have
+    /// left it on a hole, and a shortened table can end before the cursor.
+    #[inline]
+    fn next_bucket(body: &ArrayBody, position: usize) -> usize {
+        let used = body.used();
+        if body.len() == used {
+            return (position + 1).min(used);
+        }
+        let current = body.valid_pos(position);
+        if current < used {
+            body.valid_pos(current + 1)
+        } else {
+            used
+        }
+    }
+
+    pub(crate) fn next_live_bucket(&self, position: usize) -> usize {
+        Self::next_bucket(&self.body.borrow(), position)
+    }
+
+    /// Read the live entry and its physical position under one borrow.
+    /// Preserve reference wrappers until the foreach destination is known.
+    #[inline]
+    pub(crate) fn cursor_entry(
+        &self,
+        position: usize,
+        advance: bool,
+        need_key: bool,
+    ) -> (usize, Option<(Zval, Zval)>) {
+        let body = self.body.borrow();
+        let position = if advance {
+            Self::next_bucket(&body, position)
+        } else {
+            body.valid_pos(position)
+        };
+        let entry = body.query_entry_at(position, |key, value| {
+            (
+                if need_key { key.to_zval() } else { Zval::Undef },
+                value.clone(),
+            )
+        });
+        (position, entry)
+    }
+
     pub fn prev_pos(&self, position: usize) -> Option<usize> {
         self.body.borrow().prev_pos(position)
     }

@@ -823,6 +823,22 @@ impl Vm<'_> {
                 *idx = next;
                 return self.store_foreach_value(fi, op, key, value);
             }
+            if let Some(cold) = self.frames[fi].cold.as_deref_mut()
+                && let FeIter::SplArr {
+                    obj,
+                    by_ref: false,
+                    first,
+                    ..
+                } = &mut cold.iters[pos].1
+                && let Some(entry) =
+                    crate::builtins::spl_array::try_fetch_array(obj, first, want_key)
+            {
+                let Some((key, value)) = entry else {
+                    self.frames[fi].ip = op.jmp;
+                    return true;
+                };
+                return self.store_foreach_value(fi, op, key, value);
+            }
             if let FeIter::Gen {
                 obj, first: false, ..
             } = &self.frames[fi].iters()[pos].1

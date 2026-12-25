@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "iterators": ("iterator_steps.php", ["dense", "keyed", "sparse", "strings", "view", "array"],
+                  ["64", "4096"]),
     "rowcolumns": ("row_columns.php", ["literal", "variable", "numeric", "repeat", "periodic"],
                    ["256", "4096"]),
     "packedrows": ("packed_rows.php", ["packed", "last", "periodic", "mixed"], ["256", "4096"]),

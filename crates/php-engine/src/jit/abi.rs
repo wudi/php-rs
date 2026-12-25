@@ -2331,7 +2331,7 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
     1
 }
 
-/// Fast `FeFetchR` on a plain `FeIter::Arr` iterator.
+/// Fast `FeFetchR` on by-value arrays and native SPL array iterators.
 /// Returns: `0` = fetched next item (continue at `ip + 1`), `1` = exhausted (jump to `op.jmp`),
 /// `2` = miss (run slow path).
 pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
@@ -2378,6 +2378,18 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
             first,
             ..
         } => {
+            if let Some(entry) =
+                crate::builtins::spl_array::try_fetch_array(obj, first, key_tmp != u32::MAX)
+            {
+                let Some((key, value)) = entry else {
+                    return 1;
+                };
+                frame.slots[dst_cv as usize] = value.unref();
+                if key_tmp != u32::MAX {
+                    frame.slots[key_tmp as usize] = key;
+                }
+                return 0;
+            }
             let obj = obj.clone();
             let was_first = *first;
             *first = false;
