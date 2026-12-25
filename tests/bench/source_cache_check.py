@@ -123,7 +123,7 @@ CORPUS = (
     'functions/resolved_prefix_guards.php', 'generators/lazy_caller_chain.php',
     'functions/array_predicate_edges.php', 'arrays/nested_append_guards.php',
     'functions/temporary_method_receivers.php', 'destructor/temporary_receiver_release.php',
-    'oop/jit_static_returns.php',
+    'oop/jit_static_returns.php', 'oop/relative_static_calls.php', 'gc/static_call_roots.php',
     'oop/jit_property_updates.php', 'functions/frameless_receivers.php', 'functions/frameless_surplus.php',
     'functions/pending_frame_slots.php', 'functions/jit_guarded_array_calls.php',
     'arrays/jit_guarded_fetch.php', 'strings/url_decode_calls.php',

@@ -5236,7 +5236,8 @@ fn analyze_inlined_leaf_calls(
                 }
                 (recv, resolved)
             }
-            Opcode::InitStaticMethodCall if op.jmp != 0 => {
+            // Relative targets require the live frame's scope and called scope.
+            Opcode::InitStaticMethodCall if op.jmp != 0 && !op.op1.is_unused() => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
                 if entries.is_empty() {
                     cold_sites.push(i as u32);
@@ -5626,7 +5627,8 @@ fn analyze_virtual_user_calls(
                 }
                 (recv, resolved)
             }
-            Opcode::InitStaticMethodCall if op.jmp != 0 => {
+            // Relative targets require the live frame's scope and called scope.
+            Opcode::InitStaticMethodCall if op.jmp != 0 && !op.op1.is_unused() => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
                 if entries.is_empty() {
                     cold_sites.push(i as u32);

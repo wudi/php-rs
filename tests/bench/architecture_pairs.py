@@ -11,6 +11,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "relative": ("relative_static_calls.php", ["self", "late", "pending", "named", "inherited"]),
     "receivers": ("receiver_calls.php", ["property", "chain", "nested", "mixed", "array", "local"]),
     "fluent": ("static_returns.php", ["chain", "peer", "nullable", "framed", "subclass", "control"]),
     "listeners": ("listener_calls.php", ["extra", "exact", "mixed"]),

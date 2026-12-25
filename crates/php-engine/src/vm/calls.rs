@@ -20,6 +20,52 @@ use crate::object::ZObj;
 use crate::opcode::{METHOD_NAME_LOWERCASE, Op, Opcode, Operand, fetch_class};
 use crate::zval::{ZRef, ZStr, Zval};
 
+impl Frame {
+    /// A relative site can be shared by traits or rebound closures. Key
+    /// visibility by lexical scope and dispatch by the late-bound class.
+    /// Only cache self:: when lookup and forwarding select the same class.
+    #[inline]
+    pub(super) fn cached_static_method(&self, op: &Op) -> Option<(Rc<ClassEntry>, usize)> {
+        let cache = &self.oa.as_ref()?.static_method_cache;
+        if op.op1.is_unused() {
+            let ce = self.called_scope.as_ref()?;
+            let scope = self.scope.as_ref()?.id;
+            let index = cache.get_scoped(op.jmp, ce.id, Some(scope))?;
+            Some((ce.clone(), index))
+        } else {
+            let (cid, index) = cache.get_named(op.jmp)?;
+            Some((crate::class::class_by_id(cid), index))
+        }
+    }
+
+    fn cache_static_method(&self, op: &Op, ce: &ClassEntry, name: &[u8], func: &FuncRef) {
+        let scope = if op.op1.is_unused() {
+            let (Some(scope), Some(called)) = (&self.scope, &self.called_scope) else {
+                return;
+            };
+            if called.id != ce.id {
+                return;
+            }
+            Some(scope.id)
+        } else if func.flags & acc::PUBLIC != 0 {
+            None
+        } else {
+            return;
+        };
+        // Visibility resolution can select an ancestor's private method
+        // instead of the method occupying this class's table entry.
+        let mut buffer = [0; 64];
+        let lc = super::lowercase_lookup_name(name, &mut buffer);
+        if let Some((index, _, method)) = ce.methods.get_full(lc.as_ref())
+            && FuncRef::ptr_eq(method, func)
+            && let Some(oa) = &self.oa
+        {
+            oa.static_method_cache
+                .insert_scoped(op.jmp, ce.id, scope, index);
+        }
+    }
+}
+
 impl Call {
     /// A surplus scalar has no destructor or reference identity. Keep it
     /// after the opcode slots for func_get_args and backtraces. Values
@@ -845,7 +891,9 @@ impl Vm<'_> {
         obj: Option<ZObj>,
     ) -> Option<Call> {
         let scope = self.scope_of(fi);
-        let this = obj.or_else(|| self.frames[fi].this.clone());
+        // Dropping an unnecessary receiver clone adds a possible GC root.
+        // Static methods never take ownership of the caller's $this.
+        let receiver = |vm: &Self| obj.or_else(|| vm.frames[fi].this.clone());
         let mut buffer = [0; 64];
         let lc = super::lowercase_lookup_name(name, &mut buffer);
         let f = ce.methods.get(lc.as_ref()).cloned();
@@ -863,6 +911,7 @@ impl Vm<'_> {
                     MethodLookup::Found(f) => f,
                     MethodLookup::Magic(_) | MethodLookup::Inaccessible(_) => {
                         // __callStatic/__call fallback for inaccessible methods
+                        let this = receiver(self);
                         if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
                             return Some(c);
                         }
@@ -886,6 +935,7 @@ impl Vm<'_> {
                 }
             }
             None => {
+                let this = receiver(self);
                 if let Some(c) = self.magic_static_call(ce, name, this.as_ref()) {
                     return Some(c);
                 }
@@ -922,7 +972,7 @@ impl Vm<'_> {
         if f.is_static() {
             c.called_scope = Some(ce.clone());
         } else {
-            match this {
+            match receiver(self) {
                 Some(t) if t.ce().instance_of(ce) => {
                     c.called_scope = Some(t.ce().clone());
                     c.this = Some(t);
@@ -1417,18 +1467,13 @@ impl Vm<'_> {
             return self.init_parent_hook_call(fi, op);
         }
         if op.jmp != 0
-            && let Some((cid, midx)) = self.frames[fi]
-                .oa
-                .as_ref()
-                .and_then(|oa| oa.static_method_cache.get_named(op.jmp))
+            && let Some((ce, midx)) = self.frames[fi].cached_static_method(op)
+            && let Some((_, func)) = ce.methods.get_index(midx)
         {
-            let ce = crate::class::class_by_id(cid);
-            if let Some((_, func)) = ce.methods.get_index(midx) {
-                let mut c = Call::new(func.clone());
-                c.called_scope = Some(ce);
-                self.push_call(fi, c);
-                return;
-            }
+            let mut c = Call::new(func.clone());
+            c.called_scope = Some(ce);
+            self.push_call(fi, c);
+            return;
         }
         let kind = op.ext & 0xff;
         let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
@@ -1499,14 +1544,9 @@ impl Vm<'_> {
             && c.func.is_static()
             && c.magic_name.is_none()
             && c.this.is_none()
-            && c.func.flags & acc::PUBLIC != 0
             && c.func.flags & (acc::DEPRECATED | acc::ABSTRACT) == 0
-            && let Some(midx) = ce
-                .methods
-                .get_index_of(name.as_bytes().to_ascii_lowercase().as_slice())
-            && let Some(oa) = self.frames[fi].oa.as_ref()
         {
-            oa.static_method_cache.insert(op.jmp, ce.id, midx);
+            self.frames[fi].cache_static_method(op, &ce, &name, &c.func);
         }
         // parent::/self::/static:: forward the late static binding scope
         if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {

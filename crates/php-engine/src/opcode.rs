@@ -797,9 +797,9 @@ fn pure_numeric_call(ops: &[Op]) -> bool {
 /// boundary.
 fn mark_adjacent_calls(ops: &mut [Op], literals: &[Zval]) {
     for ip in 0..ops.len() {
-        if matches!(ops[ip].code, Opcode::InitStaticMethodCall | Opcode::New)
-            && ops[ip].jmp != 0
-            && matches!(ops[ip].op1, Operand::Const(_))
+        if ops[ip].jmp != 0
+            && (ops[ip].code == Opcode::InitStaticMethodCall
+                || (ops[ip].code == Opcode::New && matches!(ops[ip].op1, Operand::Const(_))))
         {
             // Static calls use jmp for the method cache slot and NEW uses it
             // for the end of the live range. Preserve the class fetch flags.
@@ -1019,9 +1019,13 @@ impl ClassMemberCache {
             .filter(|op| op.code == Opcode::InitStaticMethodCall)
         {
             op.jmp = 0;
+            let cacheable_class = match op.op1 {
+                Operand::Const(ci) => matches!(literals.get(ci as usize), Some(Zval::Str(_))),
+                Operand::Unused => matches!(op.ext & 0xff, fetch_class::SELF | fetch_class::STATIC),
+                _ => false,
+            };
             if op.ext & PARENT_HOOK == 0
-                && let Operand::Const(ci) = op.op1
-                && matches!(literals.get(ci as usize), Some(Zval::Str(_)))
+                && cacheable_class
                 && let Operand::Const(mi) = op.op2
                 && let Some(Zval::Str(name)) = literals.get(mi as usize)
                 && !name.as_bytes().eq_ignore_ascii_case(b"__construct")
@@ -3635,6 +3639,14 @@ mod call_span_tests {
             mark_adjacent_calls(&mut ops, &[]);
             assert_eq!(ops[0].jmp, 17);
             assert_eq!(ops[0].class_call_span(), expected);
+            ops[0].op1 = Operand::Unused;
+            for kind in [fetch_class::SELF, fetch_class::STATIC] {
+                ops[0].ext = kind;
+                mark_adjacent_calls(&mut ops, &[]);
+                assert_eq!(ops[0].ext & 0xff, kind);
+                assert_eq!(ops[0].class_call_span(), expected);
+                assert_eq!(ops[0].jmp, 17);
+            }
             if count > 0 {
                 let last = count as usize;
                 ops[last].op2 = Operand::Const(0);

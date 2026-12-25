@@ -4844,27 +4844,26 @@ impl Vm<'_> {
                     Opcode::InitStaticMethodCall
                         if op.jmp != 0 && op.ext & crate::opcode::PARENT_HOOK == 0 =>
                     {
-                        if let Some((cid, midx)) = oa.static_method_cache.get_named(op.jmp) {
-                            let ce = crate::class::class_by_id(cid);
-                            if let Some((_, func)) = ce.methods.get_index(midx) {
-                                if func.is_static()
-                                    && matches!(func.body, crate::func::FuncBody::User(_))
-                                {
-                                    self.frames[fi].ip = ip as u32 + 1;
-                                    direct_call = self.try_direct_fused_static_method_call(
-                                        fi,
-                                        &mut cursor,
-                                        &ce,
-                                        func,
-                                    );
-                                }
-                                if !direct_call {
-                                    let mut c = super::Call::new(func.clone());
-                                    c.called_scope = Some(ce);
-                                    self.frames[fi].calls.push(c);
-                                    ip += 1;
-                                    continue;
-                                }
+                        if let Some((ce, midx)) = self.frames[fi].cached_static_method(op)
+                            && let Some((_, func)) = ce.methods.get_index(midx)
+                        {
+                            if func.is_static()
+                                && matches!(func.body, crate::func::FuncBody::User(_))
+                            {
+                                self.frames[fi].ip = ip as u32 + 1;
+                                direct_call = self.try_direct_fused_static_method_call(
+                                    fi,
+                                    &mut cursor,
+                                    &ce,
+                                    func,
+                                );
+                            }
+                            if !direct_call {
+                                let mut c = super::Call::new(func.clone());
+                                c.called_scope = Some(ce);
+                                self.frames[fi].calls.push(c);
+                                ip += 1;
+                                continue;
                             }
                         }
                     }
@@ -5195,10 +5194,9 @@ impl Vm<'_> {
                     && op.class_call_span() != 0
                     && op.ext & crate::opcode::PARENT_HOOK == 0 =>
             {
-                oa.static_method_cache
-                    .get_named(op.jmp)
-                    .is_some_and(|(cid, midx)| {
-                        let ce = crate::class::class_by_id(cid);
+                self.frames[fi]
+                    .cached_static_method(op)
+                    .is_some_and(|(ce, midx)| {
                         ce.methods.get_index(midx).is_some_and(|(_, func)| {
                             func.is_static()
                                 && self.try_direct_fused_static_method_call(
