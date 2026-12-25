@@ -11,6 +11,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "refcall": ("reference_frames.php", ["function", "static", "method", "value", "plain", "fresh"]),
     "receive": ("receive_arguments.php", ["missing", "array", "integer", "coerce", "supplied",
                                          "deferred", "literal"]),
     "relative": ("relative_static_calls.php", ["self", "late", "pending", "named", "inherited"]),

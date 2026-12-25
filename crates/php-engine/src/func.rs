@@ -350,14 +350,14 @@ impl FuncRef {
                 .position(|param| param.by_ref)
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(u32::MAX);
-            // Only a supplied argument can skip its receive instruction.
-            // Stop at the first type check or non-parameter instruction.
+            // SEND has already bound any references. A supplied, defined
+            // slot needs no RECV work until the first type check, variadic
+            // parameter or non-parameter instruction.
             let untyped_receives = match &self.body {
                 FuncBody::User(oa) => self
                     .params
                     .iter()
                     .zip(&oa.ops)
-                    .take(by_value as usize)
                     .enumerate()
                     .take_while(|(i, (param, op))| {
                         param.ty.is_none()
