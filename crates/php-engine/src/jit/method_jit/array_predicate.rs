@@ -88,7 +88,15 @@ impl ArrayPredicate {
         }
     }
 
-    pub(super) fn emit(self, a: &mut Assembler, abi: &ZvalAbi, dst: u32, slow: Label, done: Label) {
+    pub(super) fn emit(
+        self,
+        a: &mut Assembler,
+        abi: &ZvalAbi,
+        dst: u32,
+        slow: Label,
+        done: Label,
+        read: Option<super::guarded_read::GuardedRead>,
+    ) {
         // Until all tags match, preserve the stack header, old and new SP
         // in SCR0, SCR1 and SCR3 for the ordinary frameless call.
         let call = a.label();
@@ -106,6 +114,11 @@ impl ArrayPredicate {
                 a.ldrb_slot(MJ_SCR2, MJ_SLOTS, key, MJ_SCR4);
                 let keys = ((1u32 << abi.str_tag_limit) - 1) | (1u32 << abi.tag_long);
                 a.branch_tag(MJ_SCR2, keys, MJ_SCR4, OutsideMask(call));
+                if let Some(read) = read {
+                    read.emit(a, abi, slow);
+                    a.bind(call);
+                    return;
+                }
                 a.slot_addr(ARG0, MJ_SLOTS, array);
                 a.slot_addr(ARG1, MJ_SLOTS, key);
                 a.slot_addr(ARG2, MJ_SLOTS, dst);

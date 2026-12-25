@@ -21,6 +21,7 @@
 //!      100% PHP 8.5 semantic parity!
 
 mod array_predicate;
+mod guarded_read;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -948,7 +949,7 @@ fn emit_method_code(
                 ops,
                 literals,
                 ucall,
-                expected_this_ce,
+                &op_labels,
                 mode,
                 &mut slow_sites,
                 &mut pinned_consts,
@@ -2776,6 +2777,16 @@ fn emit_method_code(
                     }
                     if let Operand::Tmp(t) = key {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if (op.code == Opcode::ArrayKeyExists
+                        || (op.code == Opcode::IssetIsEmptyDimObj && op.ext & 1 == 0))
+                        && let Some(read) = guarded_read::GuardedRead::analyze(
+                            ops, literals, &op_labels, ip, container, key,
+                        )
+                    {
+                        let fallback = a.label();
+                        read.emit(&mut a, abi, fallback);
+                        a.bind(fallback);
                     }
                     // Temporary inputs may alias the result or need cleanup
                     // before publishing it. CVs and literals are disjoint.
@@ -6846,7 +6857,7 @@ fn emit_virtual_user_call(
     ops: &[Op],
     literals: &[Zval],
     ucall: &VirtualUserCall,
-    _expected_this_ce: Option<ClassId>,
+    labels: &[Label],
     mode: EmitMode,
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
@@ -7179,7 +7190,20 @@ fn emit_virtual_user_call(
         && let Operand::Tmp(dst) = do_op.result
     {
         let done = a.label();
-        predicate.emit(a, abi, dst, slow_init, done);
+        let read = match predicate {
+            array_predicate::ArrayPredicate::Contains { array, key } => {
+                guarded_read::GuardedRead::analyze(
+                    ops,
+                    literals,
+                    labels,
+                    ucall.do_ip,
+                    Operand::Cv(array),
+                    Operand::Cv(key),
+                )
+            }
+            _ => None,
+        };
+        predicate.emit(a, abi, dst, slow_init, done, read);
         Some(done)
     } else {
         None

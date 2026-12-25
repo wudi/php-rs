@@ -134,6 +134,14 @@ class Attribution(unittest.TestCase):
         clone = ["<php_engine::array::ArrayHandle>::clone", "", 0]
         self.assertEqual(native_info([clone, bind], [])["work"], "ownership")
 
+    def test_guarded_array_read(self):
+        for suffix in ("", "::<true>", "::<false>::h0123456789abcdef"):
+            read = ["php_engine::jit::abi::jit_guarded_dim" + suffix, "abi.rs", 1]
+            info = native_info([read], [])
+            self.assertEqual((info["work"], info["detail"]), ("arrays", "guarded-read"))
+            deref = ["<php_engine::zval::Zval>::deref", "zval.rs", 2]
+            self.assertEqual(native_info([deref, read], [])["work"], "ownership")
+
     def test_row_column_lookup(self):
         for name in ("jit_bind_row_column", "integer_column"):
             bind = [f"php_engine::jit::abi::{name}", "abi.rs", 1]

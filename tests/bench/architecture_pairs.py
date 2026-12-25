@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "guardfetch": ("guarded_fetch.php", ["wrapped", "direct", "chain", "isset", "literal",
+                                        "different"], ["id", "missing"]),
     "guarded": ("guarded_array_calls.php", ["accept", "contains", "both", "object", "direct"],
                 ["id", "missing"]),
     "iterators": ("iterator_steps.php", ["dense", "keyed", "sparse", "strings", "view", "array"],

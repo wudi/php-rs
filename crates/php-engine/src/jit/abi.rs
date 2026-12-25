@@ -2265,6 +2265,27 @@ pub(crate) unsafe extern "C" fn jit_isset_dim<const EMPTY: bool>(
     1
 }
 
+/// A guarded read returns 1 with an owned value, 2 for the missing
+/// branch, or 0 to retry the original test. Only a hit writes the output.
+pub(crate) unsafe extern "C" fn jit_guarded_dim<const ISSET: bool>(
+    container: *const Zval,
+    key: *const Zval,
+    out: *mut Zval,
+) -> usize {
+    let Zval::Arr(array) = (unsafe { &*container }) else {
+        return 0;
+    };
+    let Some(found) = crate::vm::execute::query_plain_dimension_get(array, unsafe { &*key }) else {
+        return 0;
+    };
+    let Some(value) = found else { return 2 };
+    if ISSET && value.is_null() {
+        return 2;
+    }
+    unsafe { out.write(value) };
+    1
+}
+
 /// Missing keys produce false and null-valued entries produce true.
 /// Only unsupported operands defer to the interpreter without writing a result.
 pub(crate) unsafe extern "C" fn jit_array_key_exists(
