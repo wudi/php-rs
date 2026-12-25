@@ -104,34 +104,45 @@ fn hash_int(i: i64) -> u64 {
     fold_mul(i as u64 ^ 0x243f_6a88_85a3_08d3, 0x9e37_79b9_7f4a_7c15)
 }
 
-#[inline]
-pub(crate) const fn hash_bytes(b: &[u8]) -> u64 {
-    let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
-    let mut i = 0;
-    while i + 8 <= b.len() {
-        let chunk = u64::from_le_bytes([
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
-        ]);
-        h = fold_mul(h ^ chunk, 0x9e37_79b9_7f4a_7c15);
-        i += 8;
+// Most array reads hit the string's cached hash. Keep the full byte loop
+// out of those callers and the monomorphized internal map operations.
+#[inline(never)]
+pub(crate) const fn hash_bytes(mut bytes: &[u8]) -> u64 {
+    let mut h = 0x1319_8a2e_0370_7344 ^ bytes.len() as u64;
+    while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+        h = fold_mul(h ^ u64::from_le_bytes(*chunk), 0x9e37_79b9_7f4a_7c15);
+        bytes = rest;
     }
-    if i < b.len() {
-        let mut buf = [0u8; 8];
-        let mut j = 0;
-        while i + j < b.len() {
-            buf[j] = b[i + j];
-            j += 1;
-        }
-        h = fold_mul(h ^ u64::from_le_bytes(buf), 0xa076_1d64_78bd_642f);
+    if !bytes.is_empty() {
+        // Pack the tail as a zero-extended little-endian word. For 4..=7
+        // bytes the two loads overlap, with identical bits at the overlap.
+        let tail = match bytes {
+            [a] => *a as u64,
+            [a, b] => u16::from_le_bytes([*a, *b]) as u64,
+            [a, b, c] => u32::from_le_bytes([*a, *b, *c, 0]) as u64,
+            _ => {
+                let low = u32::from_le_bytes(*bytes.first_chunk().unwrap());
+                let high = u32::from_le_bytes(*bytes.last_chunk().unwrap());
+                low as u64 | ((high as u64) << ((bytes.len() - 4) * 8))
+            }
+        };
+        h = fold_mul(h ^ tail, 0xa076_1d64_78bd_642f);
     }
     fold_mul(h, 0xe703_7ed1_a0b4_28db)
+}
+
+/// An index tag only filters candidates. For common short field names
+/// compare all bytes with two overlapping word loads, even for binary keys.
+#[inline]
+fn equal_key_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if (4..=8).contains(&a.len()) {
+        return a.first_chunk::<4>() == b.first_chunk::<4>()
+            && a.last_chunk::<4>() == b.last_chunk::<4>();
+    }
+    a == b
 }
 
 /// Fast non-cryptographic hasher for internal VM/class/PCRE tables (replaces SipHash-1-3).
@@ -1090,6 +1101,15 @@ impl ArrayBody {
         self.find_str_pos_with(k, || hash_bytes(k))
     }
 
+    // Duplicate property names have last-live-bucket semantics. Keep the
+    // reverse scan separate from ordinary indexed lookups.
+    #[cold]
+    fn last_string_position(buckets: &[Bucket], key: &[u8]) -> Option<usize> {
+        buckets.iter().rposition(|b| {
+            !b.val.is_undef() && matches!(&*b.key, Key::Str(s) if s.as_bytes() == key)
+        })
+    }
+
     #[inline]
     pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
         if self.storage_flags.get() & 1 != 0 {
@@ -1099,13 +1119,11 @@ impl ArrayBody {
             return None;
         };
         if self.has_duplicate_keys {
-            return buckets
-                .iter()
-                .rposition(|b| !b.val.is_undef() && matches!(&*b.key, Key::Str(s) if s == key));
+            return Self::last_string_position(buckets, key);
         }
         ix.find(
             key.array_hash(),
-            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if s == key),
+            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || equal_key_bytes(s, key)),
         )
         .map(|p| p as usize)
     }
@@ -1119,13 +1137,11 @@ impl ArrayBody {
             return None;
         };
         if self.has_duplicate_keys {
-            return buckets.iter().rposition(|b| {
-                !b.val.is_undef() && matches!(&*b.key, Key::Str(s) if s.as_bytes() == k)
-            });
+            return Self::last_string_position(buckets, k);
         }
         ix.find(
             hash(),
-            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if equal_key_bytes(s, k)),
         )
         .map(|p| p as usize)
     }
@@ -1880,6 +1896,45 @@ const _: () = {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn short_key_equality_checks_every_byte_and_the_length() {
+        let data = b"\0a\xffbc\0d\x80efg";
+        for len in 0..=data.len() {
+            let key = &data[..len];
+            let mut other = key.to_vec();
+            assert!(equal_key_bytes(key, &other));
+            for byte in 0..len {
+                other[byte] ^= 1;
+                assert!(!equal_key_bytes(key, &other));
+                other[byte] ^= 1;
+            }
+            other.push(0);
+            assert!(!equal_key_bytes(key, &other));
+        }
+    }
+
+    #[test]
+    fn hash_words_match_zero_padded_bytes_at_every_alignment() {
+        let input: Vec<u8> = (0..=255).map(|i| (i as u8).wrapping_mul(157)).collect();
+        for offset in 0..8 {
+            for len in 0..=input.len() - offset {
+                let bytes = &input[offset..offset + len];
+                let mut h = 0x1319_8a2e_0370_7344 ^ len as u64;
+                for chunk in bytes.chunks(8) {
+                    let mut padded = [0u8; 8];
+                    padded[..chunk.len()].copy_from_slice(chunk);
+                    let factor = if chunk.len() == 8 {
+                        0x9e37_79b9_7f4a_7c15
+                    } else {
+                        0xa076_1d64_78bd_642f
+                    };
+                    h = fold_mul(h ^ u64::from_le_bytes(padded), factor);
+                }
+                assert_eq!(hash_bytes(bytes), fold_mul(h, 0xe703_7ed1_a0b4_28db));
+            }
+        }
+    }
 
     #[test]
     fn promotion_does_not_charge_php_heap_or_copy_nested_array_owner() {

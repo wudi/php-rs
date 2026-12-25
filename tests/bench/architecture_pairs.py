@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "stringkeys": ("string_key_lookup.php", ["shared", "equal", "miss", "fresh"],
+                   ["3", "4", "6", "8", "9", "16", "64"]),
     "keytemps": ("temporary_key_operands.php", ["local", "assign", "property", "both", "fresh"],
                  ["key", "1", "missing"]),
     "boundaries": ("delegated_call_boundaries.php", ["call", "offset", "plain"], ["0", "1", "5", "64"]),
