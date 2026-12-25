@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "urldecode": ("url_decode.php", ["raw", "form", "wrapper", "query"],
+                  ["plain", "escaped", "plus"]),
     "guardfetch": ("guarded_fetch.php", ["wrapped", "direct", "chain", "isset", "literal",
                                         "different"], ["id", "missing"]),
     "guarded": ("guarded_array_calls.php", ["accept", "contains", "both", "object", "direct"],

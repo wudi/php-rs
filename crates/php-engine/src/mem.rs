@@ -565,6 +565,17 @@ pub fn demand_string(request: usize) -> bool {
 pub(crate) fn demand_string_bytes(length: usize) -> bool {
     demand_string(length.saturating_add(STRING_OVERHEAD))
 }
+
+/// A frameless call cannot report an allocation failure at the builtin.
+/// Leave huge results and tight budgets to the normal call. A non-huge
+/// buffer and its separate owner can each require a new chunk. This check
+/// must not record a pending failure before the call frame exists.
+#[inline]
+pub(crate) fn has_string_result_headroom(max_len: usize) -> bool {
+    string_allocation_size(max_len) <= MAX_LARGE
+        && read_model(|model| model.values[LIMIT_I].saturating_sub(model.real_usage()) >= 2 * CHUNK)
+}
+
 /// Lowering the limit below the live real heap fails.
 pub fn set_limit(value: usize) -> bool {
     if value < 64 * 1024 * 1024 {

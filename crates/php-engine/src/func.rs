@@ -245,6 +245,8 @@ fast_builtins! {
     MethodExists => b"method_exists",
     Rawurlencode => b"rawurlencode",
     Urlencode => b"urlencode",
+    Rawurldecode => b"rawurldecode",
+    Urldecode => b"urldecode",
     ArraySearch => b"array_search",
     ArrayFirst => b"array_first",
     ArrayLast => b"array_last",

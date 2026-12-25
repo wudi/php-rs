@@ -70,8 +70,13 @@ pub(crate) fn url_encode(st: &[u8], raw: bool) -> ByteBuffer {
 
 /// `php_url_decode_ex`; `plus` maps `+` to space.
 pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
+    decode_from(st, plus, 0)
+}
+
+fn decode_from(st: &[u8], plus: bool, start: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
-    let mut i = 0;
+    out.extend_from_slice(&st[..start]);
+    let mut i = start;
     while i < st.len() {
         let c = st[i];
         if plus && c == b'+' {
@@ -92,6 +97,20 @@ pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
     out
 }
 
+/// Both decoders return a fresh string even when the input is unchanged.
+/// Copy plain bytes into the final allocation without a temporary Vec.
+pub(crate) fn url_decode_string(st: &[u8], plus: bool) -> ZStr {
+    let first = if plus {
+        memchr::memchr2(b'%', b'+', st)
+    } else {
+        memchr::memchr(b'%', st)
+    };
+    match first {
+        None => ZStr::from_slice(st),
+        Some(start) => ZStr::new(decode_from(st, plus, start)),
+    }
+}
+
 fn urlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::from_buffer(url_encode(&s(args, 0), false)))
 }
@@ -101,11 +120,11 @@ fn rawurlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn urldecode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    zs(url_decode(&s(args, 0), true))
+    Zval::Str(url_decode_string(&s(args, 0), true))
 }
 
 fn rawurldecode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    zs(url_decode(&s(args, 0), false))
+    Zval::Str(url_decode_string(&s(args, 0), false))
 }
 
 /// ext/standard/url.c:php_url_parse_ex2, goto targets turned into a mode.

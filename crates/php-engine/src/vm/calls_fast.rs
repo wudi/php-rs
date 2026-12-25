@@ -3084,6 +3084,14 @@ impl Vm<'_> {
                     None
                 }
             }
+            (FastBuiltin::Rawurldecode | FastBuiltin::Urldecode, [Zval::Str(s)])
+                if crate::mem::has_string_result_headroom(s.len()) =>
+            {
+                Some(Zval::Str(crate::builtins::string::url_decode_string(
+                    s,
+                    builtin == FastBuiltin::Urldecode,
+                )))
+            }
             (FastBuiltin::Rawurlencode, [Zval::Str(s)]) => {
                 let enc = crate::builtins::string::url_encode(s.as_bytes(), true);
                 Some(Zval::Str(ZStr::from_slice(&enc)))

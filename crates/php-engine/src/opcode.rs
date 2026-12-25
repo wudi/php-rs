@@ -1979,7 +1979,10 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
         && let Operand::Const(name) = init.op2
         && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
         && let Some(
-            builtin @ (crate::func::FastBuiltin::Strtolower | crate::func::FastBuiltin::Strtoupper),
+            builtin @ (crate::func::FastBuiltin::Strtolower
+            | crate::func::FastBuiltin::Strtoupper
+            | crate::func::FastBuiltin::Rawurldecode
+            | crate::func::FastBuiltin::Urldecode),
         ) = crate::func::FastBuiltin::from_name(name.as_bytes())
         && matches!(
             send.code,
