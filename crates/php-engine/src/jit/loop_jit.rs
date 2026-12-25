@@ -12,12 +12,12 @@
 use std::collections::{HashMap, HashSet};
 
 use super::abi::{
-    ExpectedCapture, LoopExit, ZvalAbi, jit_array_count, jit_bind_packed_row, jit_check_obj_class,
-    jit_concat_prefix_int, jit_foreach_enter, jit_foreach_sync, jit_foreach_sync_obj,
-    jit_hashmap_prefix_int_add, jit_materialize_foreach_iter, jit_obj_prop_ptr,
-    jit_packed_read_view, jit_packed_write_view, jit_resolve_declared_prop,
-    jit_resolve_dynamic_prop, jit_resolve_prop_packed_write, jit_resolve_static_prop,
-    jit_verify_closure, jit_verify_fn_cache,
+    ExpectedCapture, LoopExit, ZvalAbi, integer_column, jit_array_count, jit_bind_packed_row,
+    jit_bind_row_column, jit_check_obj_class, jit_concat_prefix_int, jit_foreach_enter,
+    jit_foreach_sync, jit_foreach_sync_obj, jit_hashmap_prefix_int_add,
+    jit_materialize_foreach_iter, jit_obj_prop_ptr, jit_packed_read_view, jit_packed_write_view,
+    jit_resolve_declared_prop, jit_resolve_dynamic_prop, jit_resolve_prop_packed_write,
+    jit_resolve_static_prop, jit_verify_closure, jit_verify_fn_cache,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, FReg, FSCR0, FSCR1,
@@ -806,29 +806,53 @@ pub(crate) fn compile_loop(
             let Zval::Arr(row) = frame.slots.get(cv as usize)? else {
                 return None;
             };
-            if !row.is_packed() {
-                return None;
-            }
-            let fetch = packed_row_fetch(&ops[header_ip..=backedge_ip], cv)?;
-            // Sample the actual columns, not just element zero. Do not
-            // specialize a loop that would already exit on the sampled row.
-            // Each native load still checks its own index and element tag.
-            for read in &ops[header_ip + fetch + 2..=backedge_ip] {
-                if read.code != Opcode::FetchDimR {
-                    continue;
-                }
-                let Zval::Long(key) = (match read.op2 {
+            let fetch = row_fetch(&ops[header_ip..=backedge_ip], cv)?;
+            let reads = ops[header_ip + fetch + 2..=backedge_ip]
+                .iter()
+                .filter(|op| op.code == Opcode::FetchDimR);
+            // Packed rows can use several direct indices. For other rows,
+            // project one invariant key at bind time and reuse the integer
+            // until the next iteration. Never assume a fixed bucket order.
+            let packed = row.is_packed();
+            let mut column = None;
+            for read in reads {
+                let key = match read.op2 {
                     Operand::Const(i) => literals.get(i as usize)?,
                     Operand::Cv(i) => frame.slots.get(i as usize)?,
                     _ => return None,
-                }) else {
-                    return None;
                 };
-                if !row.query_int(*key, |v| matches!(v, Zval::Long(_)))? {
-                    return None;
+                if packed {
+                    let Zval::Long(index) = key else { return None };
+                    if !row.query_int(*index, |v| matches!(v, Zval::Long(_)))? {
+                        return None;
+                    }
+                } else {
+                    if matches!(read.op2, Operand::Cv(i) if written_cvs.contains(&i)) {
+                        return None;
+                    }
+                    match column {
+                        None => {
+                            integer_column(row, key)?;
+                            column = Some(read.op2);
+                        }
+                        Some(prev) if prev == read.op2 => {}
+                        // Equal source literals can have separate table slots.
+                        Some(Operand::Const(i)) if matches!(read.op2, Operand::Const(_)) => {
+                            match (literals.get(i as usize)?, key) {
+                                (Zval::Str(a), Zval::Str(b)) if a.as_bytes() == b.as_bytes() => {}
+                                (Zval::Long(a), Zval::Long(b)) if a == b => {}
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
                 }
             }
-            row_binding = Some((header_ip + fetch, cv));
+            row_binding = Some(RowBinding {
+                fetch: header_ip + fetch,
+                cv,
+                column,
+            });
         }
     }
     for &cv in array_write_cvs.iter().chain(array_count_cvs.iter()) {
@@ -904,7 +928,7 @@ pub(crate) fn compile_loop(
     let mut float_array_cvs: HashSet<u32> = HashSet::new();
     let mut bool_array_cvs: HashSet<u32> = HashSet::new();
     for &arr_cv in array_read_cvs.iter().chain(array_write_cvs.iter()) {
-        if row_binding.is_some_and(|(_, row)| row == arr_cv) {
+        if row_binding.is_some_and(|row| row.cv == arr_cv) {
             continue;
         }
         let sample = match frame.slots.get(arr_cv as usize) {
@@ -984,8 +1008,14 @@ pub(crate) fn compile_loop(
             str_cvs.insert(cv);
         }
     }
+    // The column helper checks the boxed key on every entry, including
+    // cached loops invoked with a different key or key type.
+    let column_key = row_binding.and_then(|row| row.column);
     all_scalar_cvs.retain(|cv| {
-        !str_cvs.contains(cv) && !deferred_concat_cvs.contains(cv) && !hashmap_arr_cvs.contains(cv)
+        column_key != Some(Operand::Cv(*cv))
+            && !str_cvs.contains(cv)
+            && !deferred_concat_cvs.contains(cv)
+            && !hashmap_arr_cvs.contains(cv)
     });
     for &cv in &deferred_concat_cvs {
         if obj_cvs.contains(&cv) || str_cvs.contains(&cv) {
@@ -1097,11 +1127,15 @@ pub(crate) fn compile_loop(
             len_loc,
         });
     }
+    let column_value = column_key.map(|_| fa.gpr());
     for &arr_cv in &array_read_cvs {
+        if column_value.is_some() && row_binding.is_some_and(|row| row.cv == arr_cv) {
+            continue;
+        }
         let ptr_loc = fa.gpr();
         let len_loc = fa.gpr();
         packed_views.insert(arr_cv, (ptr_loc, len_loc, false));
-        if row_binding.is_some_and(|(_, row)| row == arr_cv) {
+        if row_binding.is_some_and(|row| row.cv == arr_cv) {
             continue;
         }
         hoisted.push(Hoisted::PackedRead {
@@ -2077,11 +2111,19 @@ pub(crate) fn compile_loop(
                 let Operand::Tmp(dst) = op.result else {
                     return None;
                 };
+                if let Some(value) = column_value
+                    && row_binding.is_some_and(|row| row.cv == arr_cv)
+                {
+                    load_gpr(&mut a, SCR0, value);
+                    store_gpr(&mut a, tmps.alloc(dst, ValType::Int), SCR0);
+                    ip += 1;
+                    continue;
+                }
                 let &(ptr_loc, len_loc, _) = packed_views.get(&arr_cv)?;
                 if operand_type(op.op2, literals, &cv_map, &tmps.locs)? != ValType::Int {
                     return None;
                 }
-                let bind = row_binding.filter(|&(fetch, _)| fetch == ip);
+                let bind = row_binding.filter(|row| row.fetch == ip);
                 let deopt = if bind.is_some() {
                     // Only a pure index calculation can precede the binding.
                     // Restart it instead of recovering a caller-saved TMP.
@@ -2097,14 +2139,28 @@ pub(crate) fn compile_loop(
                 a.b_cond(Cond::Hs, deopt);
                 load_gpr(&mut a, SCR1, ptr_loc);
                 a.add_lsl(SCR1, SCR1, SCR0, 4); // &ptr[idx]
-                if let Some((_, row)) = bind {
-                    let &(row_ptr, row_len, _) = packed_views.get(&row)?;
+                if let Some(row) = bind {
                     a.mov(ARG0, SCR1);
-                    a.slot_addr(ARG1, REG_SLOTS, row);
-                    a.call_abs(SCR_CALL, jit_bind_packed_row as *const () as usize);
-                    a.cbz(RET0, deopt);
-                    store_gpr(&mut a, row_ptr, RET0);
-                    store_gpr(&mut a, row_len, RET1);
+                    a.slot_addr(ARG1, REG_SLOTS, row.cv);
+                    if let Some(key) = row.column {
+                        match key {
+                            Operand::Cv(i) => a.slot_addr(ARG2, REG_SLOTS, i),
+                            Operand::Const(i) => {
+                                a.ldr(ARG2, SP, OFF_LITERALS);
+                                a.slot_addr(ARG2, ARG2, i);
+                            }
+                            _ => return None,
+                        }
+                        a.call_abs(SCR_CALL, jit_bind_row_column as *const () as usize);
+                        a.cbz(RET0, deopt);
+                        store_gpr(&mut a, column_value?, RET1);
+                    } else {
+                        let &(row_ptr, row_len, _) = packed_views.get(&row.cv)?;
+                        a.call_abs(SCR_CALL, jit_bind_packed_row as *const () as usize);
+                        a.cbz(RET0, deopt);
+                        store_gpr(&mut a, row_ptr, RET0);
+                        store_gpr(&mut a, row_len, RET1);
+                    }
                     ip += 2; // FetchDimR + Assign
                     continue;
                 }
@@ -2668,11 +2724,18 @@ pub(crate) fn compile_loop(
 
 // ---- Helper Analysis Functions ---------------------------------------------
 
+#[derive(Clone, Copy)]
+struct RowBinding {
+    fetch: usize,
+    cv: u32,
+    column: Option<Operand>,
+}
+
 /// Prove that the body binds one read-only row before any use. No branch
 /// can enter the binding or skip it. Requiring each temporary to be consumed
 /// immediately keeps caller-saved registers dead across the helper and makes
 /// the existing operand-only side-exit maps sufficient for later reads.
-fn packed_row_fetch(body: &[Op], row: u32) -> Option<usize> {
+fn row_fetch(body: &[Op], row: u32) -> Option<usize> {
     use Opcode::*;
     let row = Operand::Cv(row);
     let fetch = usize::from(body.first()?.code == FusedBitAndFetchDim);

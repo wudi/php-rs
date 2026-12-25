@@ -8484,7 +8484,7 @@ fn array_count(value: &Zval) -> Option<i64> {
 
 /// The outer option rejects keys that need the VM's conversion path.
 #[inline]
-pub(super) fn query_plain_dimension<T>(
+pub(crate) fn query_plain_dimension<T>(
     array: &crate::array::ZArray,
     key: &Zval,
     query: impl FnOnce(&Zval) -> T,

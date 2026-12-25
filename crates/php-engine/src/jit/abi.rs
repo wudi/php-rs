@@ -509,9 +509,53 @@ pub(crate) unsafe extern "C" fn jit_bind_packed_row(
     let Some((ptr, len)) = row.jit_packed_slice_ptr() else {
         return PackedView::MISS;
     };
+    if !bind_row(unsafe { &mut *dst }, row) {
+        return PackedView::MISS;
+    }
+    PackedView { ptr, len }
+}
+
+/// Return the value in a separate word so every i64, including zero, is valid.
+#[repr(C)]
+pub(crate) struct RowColumn {
+    hit: usize,
+    value: i64,
+}
+
+#[inline]
+pub(crate) fn integer_column(row: &ZArray, key: &Zval) -> Option<i64> {
+    crate::vm::execute::query_plain_dimension(row, key, |v| match v {
+        Zval::Long(n) => Some(*n),
+        _ => None,
+    })??
+}
+
+/// The caller bounds checks the outer packed view and supplies distinct
+/// destination and key slots. Resolve the current key before committing the
+/// assignment. A miss can therefore restart at the loop header.
+pub(crate) unsafe extern "C" fn jit_bind_row_column(
+    source: *const ArraySlot<Zval>,
+    dst: *mut Zval,
+    key: *const Zval,
+) -> RowColumn {
+    const MISS: RowColumn = RowColumn { hit: 0, value: 0 };
+    let Zval::Arr(row) = (unsafe { &**source }) else {
+        return MISS;
+    };
+    let Some(value) = integer_column(row, unsafe { &*key }) else {
+        return MISS;
+    };
+    if !bind_row(unsafe { &mut *dst }, row) {
+        return MISS;
+    }
+    RowColumn { hit: 1, value }
+}
+
+#[inline]
+fn bind_row(dst: &mut Zval, row: &ArrayHandle) -> bool {
     // A cached loop may enter on the first iteration of a fresh frame.
     // Never release a last owner or write through a reference here.
-    match unsafe { &mut *dst } {
+    match dst {
         Zval::Arr(old) if ArrayHandle::strong_count(old) > 1 => {
             if !ArrayHandle::ptr_eq(old, row) {
                 *old = row.clone();
@@ -520,9 +564,9 @@ pub(crate) unsafe extern "C" fn jit_bind_packed_row(
         slot @ (Zval::Undef | Zval::Null | Zval::Long(_) | Zval::Bool(_) | Zval::Double(_)) => {
             *slot = Zval::Arr(row.clone());
         }
-        _ => return PackedView::MISS,
+        _ => return false,
     }
-    PackedView { ptr, len }
+    true
 }
 
 /// Resolve a loop-invariant array (or reference to array) for packed READS.

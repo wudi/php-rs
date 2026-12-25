@@ -1874,6 +1874,71 @@ mod tests {
     }
 
     #[test]
+    fn osr_row_column_checks_the_key_on_each_row() {
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                $rows = [['price' => 3, 'tax' => 20], ['tax' => 10, 'price' => -1]];
+                $sum = 0;
+                for ($i = 0; $i < 128; ++$i) {
+                    $row = $rows[$i & 1];
+                    $sum += $row['price'];
+                    $sum += $row['price'];
+                }
+                $row['price'] = 123;
+                echo $sum, ',', $row['price'], ',', $rows[1]['price'];",
+                "literal row column"
+            ),
+            "256,123,-1"
+        );
+    }
+
+    #[test]
+    fn cached_row_column_uses_the_current_frames_key() {
+        let before = super::TEST_COMPILED_LOOPS.get();
+        assert_eq!(
+            eval_php(
+                "<?php
+                function scan($rows, $key) {
+                    $sum = 0;
+                    for ($i = 0; $i < 128; ++$i) {
+                        $row = $rows[$i];
+                        $sum += $row[$key];
+                    }
+                    echo $sum, ',';
+                }
+                $rows = array_fill(0, 128, ['qty' => 3, 1 => 0, '01' => 5]);
+                scan($rows, 'qty');
+                scan($rows, '1');
+                scan($rows, '01');
+                scan($rows, 1);"
+            ),
+            "384,0,640,0,"
+        );
+        assert_eq!(super::TEST_COMPILED_LOOPS.get() - before, 1);
+    }
+
+    #[test]
+    fn row_column_miss_replays_the_iteration_once() {
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                $rows = array_fill(0, 80, ['p' => 1]);
+                $rows[79] = ['p' => '7'];
+                $sum = 0;
+                for ($i = 0; $i < 80; ++$i) {
+                    $row = $rows[$i];
+                    $sum += 3;
+                    $sum += $row['p'];
+                }
+                echo $sum, ',', $row['p'];",
+                "row column type exit"
+            ),
+            "326,7"
+        );
+    }
+
+    #[test]
     fn osr_loop_jit_end_to_end_correctness() {
         // 1. Arith loop + empty loop
         assert_eq!(
