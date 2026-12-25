@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "guarded": ("guarded_array_calls.php", ["accept", "contains", "both", "object", "direct"],
+                ["id", "missing"]),
     "iterators": ("iterator_steps.php", ["dense", "keyed", "sparse", "strings", "view", "array"],
                   ["64", "4096"]),
     "rowcolumns": ("row_columns.php", ["literal", "variable", "numeric", "repeat", "periodic"],

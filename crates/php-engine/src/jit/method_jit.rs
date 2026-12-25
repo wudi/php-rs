@@ -20,6 +20,8 @@
 //!      a real PHP `Frame` at the exact `ip` (`jit_frameless_materialize`) with
 //!      100% PHP 8.5 semantic parity!
 
+mod array_predicate;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -393,6 +395,7 @@ struct VirtualUserCall {
     receiver: UserCallReceiver,
     /// Up to 4 PIC arms for polymorphic method calls; 1 arm for monomorphic / static / free calls.
     arms: Vec<UserCallArm>,
+    array_predicate: Option<array_predicate::ArrayPredicate>,
     /// Optional megamorphic fallback `(method_name_zstr, scope_id_plus_1)` for `InitMethodCall`
     /// when a 5th+ class arrives at a polymorphic interface call site!
     megamorphic_method: Option<(crate::zval::ZStr, usize)>,
@@ -5962,6 +5965,7 @@ fn analyze_virtual_user_calls(
             UserCallReceiver::DynamicClosureCv(_) | UserCallReceiver::DynamicClosureTmp(_)
         );
         let mut final_arms = Vec::new();
+        let mut array_predicate = None;
         for (ce_id, callee_func, callee_oa) in arms {
             let num_params = callee_func.num_params();
             if num_params <= callee_oa.num_slots as usize
@@ -5978,6 +5982,20 @@ fn analyze_virtual_user_calls(
                     callee_scope,
                     None,
                 );
+                if receiver == UserCallReceiver::None
+                    && matches!(args.len(), 1 | 2)
+                    && inter_ops.is_empty()
+                    && crate::opcode::adjacent_call_end(ops, i) == Some(end)
+                    && let Operand::Tmp(_) = ops[end].result
+                    && ops[end].ext & crate::compile::stmt::RESULT_UNUSED == 0
+                {
+                    array_predicate = array_predicate::ArrayPredicate::analyze(
+                        vm,
+                        &callee_func,
+                        &callee_oa,
+                        &args,
+                    );
+                }
                 final_arms.push(UserCallArm {
                     ce_id,
                     entry_slot_ptr: callee_oa.jit().frameless_entry_ptr() as usize,
@@ -6001,6 +6019,7 @@ fn analyze_virtual_user_calls(
                 do_ip: end,
                 receiver,
                 arms: final_arms,
+                array_predicate,
                 megamorphic_method,
                 args,
                 produced_tmps,
@@ -7154,6 +7173,17 @@ fn emit_virtual_user_call(
     a.ldr(MJ_SCR4, MJ_SCR0, 8); // cap
     a.cmp(MJ_SCR3, MJ_SCR4);
     a.b_cond(Cond::Hi, lbl_abort_post_closure);
+    // Check the entry, depth and contiguous stack capacity even on a
+    // borrowed return. No callee slots have been committed at this point.
+    let predicate_done = if let Some(predicate) = ucall.array_predicate
+        && let Operand::Tmp(dst) = do_op.result
+    {
+        let done = a.label();
+        predicate.emit(a, abi, dst, slow_init, done);
+        Some(done)
+    } else {
+        None
+    };
     if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
         // Allocate the new object BEFORE committing `hdr.sp` so OOM aborts cleanly!
         a.mov_imm64(ARG0, ce_ptr as u64);
@@ -7463,6 +7493,9 @@ fn emit_virtual_user_call(
         }
         a.b(slow_init);
         a.bind(lbl_after_abort);
+    }
+    if let Some(done) = predicate_done {
+        a.bind(done);
     }
 }
 
