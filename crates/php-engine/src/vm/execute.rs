@@ -1435,6 +1435,16 @@ pub(super) fn parked_scalar(op: &Op, slots: &[Zval], literals: &[Zval]) -> bool 
     }
 }
 
+#[inline(always)]
+fn checked_integer_result(code: Opcode, x: i64, y: i64) -> Option<i64> {
+    match code {
+        Opcode::Add => x.checked_add(y),
+        Opcode::Sub => x.checked_sub(y),
+        Opcode::Mul => x.checked_mul(y),
+        _ => None,
+    }
+}
+
 /// Validate both inputs before retiring any temporary. References and
 /// user conversions need the ordinary read and assignment handlers.
 #[inline(always)]
@@ -1456,12 +1466,7 @@ fn try_numeric(slots: &mut [Zval], literals: &[Zval], ops: &[Op], ip: usize) -> 
     // separate result slot must be checked before consuming either input.
     // Overflow falls through to the usual floating-point promotion.
     if let (Zval::Long(x), Zval::Long(y)) = (a, b)
-        && let Some(n) = (match code {
-            Opcode::Add => x.checked_add(*y),
-            Opcode::Sub => x.checked_sub(*y),
-            Opcode::Mul => x.checked_mul(*y),
-            _ => None,
-        })
+        && let Some(n) = checked_integer_result(code, *x, *y)
     {
         let assign = op.code == Opcode::AssignOp;
         if !assign && !slot_is_safe_overwrite(&slots[dst as usize]) {
@@ -1800,6 +1805,44 @@ fn store_temporary(slots: &mut [Zval], ops: &[Op], ip: usize, tmp: u32, value: Z
         write_slot_fast(&mut slots[tmp as usize], value);
         ip + 1
     }
+}
+
+/// The lookup has already consumed its operands. Leave an empty temporary
+/// untouched when the next opcode can use the value directly. Otherwise
+/// materialize it and resume at the consumer, never repeat the lookup.
+#[inline(always)]
+fn store_dimension(slots: &mut [Zval], ops: &[Op], ip: usize, tmp: u32, value: Zval) -> usize {
+    if matches!(value, Zval::Ref(_) | Zval::Undef) {
+        write_slot_fast(&mut slots[tmp as usize], value);
+        return ip + 1;
+    }
+    if let Some(next) = ops.get(ip + 1) {
+        if next.code == Opcode::AssignOp
+            && next.op2 == Operand::Tmp(tmp)
+            && let Zval::Long(rhs) = value
+            && slots[tmp as usize].is_undef()
+            && let Some((code, dst)) = next.numeric_target()
+            && let Zval::Long(lhs) = &mut slots[dst as usize]
+            && let Some(n) = checked_integer_result(code, *lhs, rhs)
+        {
+            *lhs = n;
+            return ip + 2;
+        }
+        if next.code == Opcode::Coalesce
+            && next.op1 == Operand::Tmp(tmp)
+            && next.jmp as usize > ip + 1
+            && slots[tmp as usize].is_undef()
+            && let Operand::Tmp(dst) = next.result
+            && slots[dst as usize].is_undef()
+        {
+            if matches!(value, Zval::Null) {
+                return ip + 2;
+            }
+            write_slot_fast(&mut slots[dst as usize], value);
+            return next.jmp as usize;
+        }
+    }
+    store_temporary(slots, ops, ip, tmp, value)
 }
 
 #[inline(always)]
@@ -2637,8 +2680,12 @@ impl Vm<'_> {
                                     fused_bitand_dimension(slots, literals, ops, ip) =>
                             {
                                 write_slot_fast(&mut slots[key_slot as usize], Zval::Undef);
-                                write_slot_fast(&mut slots[result as usize], value);
-                                ip += 2;
+                                if matches!(value, Zval::Ref(_) | Zval::Undef) {
+                                    write_slot_fast(&mut slots[result as usize], value);
+                                    ip += 2;
+                                } else {
+                                    ip = store_temporary(slots, ops, ip + 1, result, value);
+                                }
                                 continue;
                             }
                             Opcode::FusedFeFetchAdd
@@ -4310,8 +4357,8 @@ impl Vm<'_> {
                                             continue;
                                         }
                                     }
-                                    if !fuse_branch && !matches!(val, Zval::Ref(_) | Zval::Undef) {
-                                        ip = store_temporary(slots, ops, ip, dst, val);
+                                    if !fuse_branch {
+                                        ip = store_dimension(slots, ops, ip, dst, val);
                                     } else {
                                         write_slot_fast(&mut slots[dst as usize], val);
                                         ip += 1;

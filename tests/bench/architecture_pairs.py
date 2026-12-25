@@ -11,6 +11,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "dimensions": ("dimension_consumers.php", ["add", "assign", "hit", "miss"], ["packed", "hash"]),
     "stringkeys": ("string_key_lookup.php", ["shared", "equal", "miss", "fresh"],
                    ["3", "4", "6", "8", "9", "16", "64"]),
     "keytemps": ("temporary_key_operands.php", ["local", "assign", "property", "both", "fresh"],
