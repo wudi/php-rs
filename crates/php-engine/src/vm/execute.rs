@@ -5096,6 +5096,18 @@ impl Vm<'_> {
         }
     }
 
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn can_fuse_jit_call_tail(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
+        !self.timer.armed()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && self.delayed_oom.is_none()
+            && self.can_fuse_next_op(fi, cursor)
+    }
+
     /// Continue a pending call across consecutive value sends. The JIT can
     /// enter halfway through an argument list after evaluating a nested call.
     /// Only commit a path when the interpreter can read it without invoking PHP.
@@ -5216,10 +5228,7 @@ impl Vm<'_> {
                 self.try_path_builtin(fi, &mut cursor)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
-                if !self.timer.armed()
-                    && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
-                    && self.delayed_oom.is_none()
-                    && self.can_fuse_next_op(fi, &cursor) =>
+                if self.can_fuse_jit_call_tail(fi, &cursor) =>
             {
                 self.try_jit_call_tail(fi, &mut cursor)
             }
@@ -5234,6 +5243,42 @@ impl Vm<'_> {
         };
         if !direct {
             self.dispatch(fi, &mut cursor);
+            // An argument expression can prevent whole-call fusion even
+            // when the first few sends are simple. Continue the pending
+            // call before returning to native code.
+            // Keep INIT as the completed opcode if the first send misses.
+            if matches!(
+                op.code,
+                Opcode::InitFcallByName
+                    | Opcode::InitNsFcallByName
+                    | Opcode::InitMethodCall
+                    | Opcode::InitStaticMethodCall
+                    | Opcode::InitDynamicCall
+                    | Opcode::New
+            ) && cursor.ip == ip
+                && let Some(next) = ops.get(ip + 1)
+                && matches!(
+                    next.code,
+                    Opcode::SendVal
+                        | Opcode::SendVar
+                        | Opcode::SendVarEx
+                        | Opcode::PathBegin
+                        | Opcode::DoFcall
+                )
+                && !self.abandoning
+                && self.can_fuse_jit_call_tail(fi, &cursor)
+                && !self.frames[fi].calls.is_empty()
+            {
+                let mut tail = DispatchCursor {
+                    ip: ip + 1,
+                    op: next,
+                    timeout_countdown: cursor.timeout_countdown - 1,
+                    ..cursor
+                };
+                if self.try_jit_call_tail(fi, &mut tail) {
+                    cursor = tail;
+                }
+            }
         }
         if cursor.fast_pure {
             return (self.frames[fi].ip as usize, 0);
