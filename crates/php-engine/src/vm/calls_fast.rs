@@ -1682,9 +1682,7 @@ impl Vm<'_> {
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if nonempty_ip == 0 {
-            let this_ref = this.as_ref().unwrap();
-            let this_ptr = this_ref.as_ptr();
+        let this = if nonempty_ip == 0 {
             match callee_oa.jit().try_call_frameless_sends(
                 self,
                 fi,
@@ -1692,24 +1690,24 @@ impl Vm<'_> {
                 &func,
                 &callee_oa,
                 scope.clone(),
-                this_ptr,
-                Some(this_ref),
+                this,
+                op.op1.is_unused(),
                 0,
                 sends,
             ) {
                 crate::jit::FramelessCallOutcome::Returned(ret) => {
-                    drop(this);
                     self.finish_direct_result(fi, end, call, ret);
                     return true;
                 }
                 crate::jit::FramelessCallOutcome::Unwound => {
-                    drop(this);
                     self.frames[fi].ip = (end + 1) as u32;
                     return true;
                 }
-                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                crate::jit::FramelessCallOutcome::Skipped(receiver) => receiver,
             }
-        }
+        } else {
+            this
+        };
         self.push_fused_frame::<false>(
             fi,
             ip,
@@ -1835,8 +1833,8 @@ impl Vm<'_> {
                 &func,
                 &callee_oa,
                 scope.clone(),
-                std::ptr::null(),
                 None,
+                false,
                 0,
                 sends,
             ) {
@@ -1848,7 +1846,7 @@ impl Vm<'_> {
                     self.frames[fi].ip = (ip + site.len()) as u32;
                     return true;
                 }
-                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                crate::jit::FramelessCallOutcome::Skipped(_) => {}
             }
         }
 
@@ -2079,11 +2077,10 @@ impl Vm<'_> {
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if this.is_some()
+        let this = if this.is_some()
             || called_scope.is_none()
             || called_scope.as_ref().map(|c| c.id) == scope.as_ref().map(|s| s.id)
         {
-            let this_ptr = this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr);
             let closure_ptr = closure.as_ref().map_or(0, |c| c.as_ptr() as usize);
             match callee_oa.jit().try_call_frameless_sends(
                 self,
@@ -2092,27 +2089,27 @@ impl Vm<'_> {
                 &func,
                 &callee_oa,
                 scope.clone(),
-                this_ptr,
-                this.as_ref(),
+                this,
+                false,
                 closure_ptr,
                 sends,
             ) {
                 crate::jit::FramelessCallOutcome::Returned(ret) => {
                     drop(closure);
-                    drop(this);
                     let end = ip + site.len() - 1;
                     self.finish_direct_result(fi, end, &site[site.len() - 1], ret);
                     return true;
                 }
                 crate::jit::FramelessCallOutcome::Unwound => {
                     drop(closure);
-                    drop(this);
                     self.frames[fi].ip = (ip + site.len()) as u32;
                     return true;
                 }
-                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                crate::jit::FramelessCallOutcome::Skipped(receiver) => receiver,
             }
-        }
+        } else {
+            this
+        };
         let callee = FusedCallee {
             func,
             oa: callee_oa,
@@ -2426,8 +2423,8 @@ impl Vm<'_> {
                         &func,
                         &callee_oa_rc,
                         scope,
-                        std::ptr::null(),
                         None,
+                        false,
                         0,
                         sends,
                     ) {
@@ -2440,7 +2437,7 @@ impl Vm<'_> {
                             self.frames[fi].ip = (ip + site.len()) as u32;
                             return true;
                         }
-                        crate::jit::FramelessCallOutcome::Skipped(()) => {}
+                        crate::jit::FramelessCallOutcome::Skipped(_) => {}
                     }
                 }
                 let callee_oa = callee_oa.clone();

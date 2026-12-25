@@ -3107,13 +3107,18 @@ pub(crate) struct FramelessMeta {
 }
 
 /// The low word is the caller IP after the call (zero for synchronous VM
-/// clients). The high word records the supplied count and whether the
-/// allocation includes one extra scalar slot after the compiled locals.
+/// clients). The high word records the supplied count, an optional extra
+/// scalar slot after the locals and the receiver's release convention.
 pub(crate) const EXTRA_SCALAR_SLOT: usize = 1 << 63;
+pub(crate) const BORROWED_THIS: usize = 1 << 62;
 
-pub(crate) fn pack_frameless_call(caller_resume_ip: usize, nargs: usize) -> usize {
-    debug_assert!(u32::try_from(caller_resume_ip).is_ok() && i32::try_from(nargs).is_ok());
-    (nargs << 32) | caller_resume_ip
+pub(crate) fn pack_frameless_call(
+    caller_resume_ip: usize,
+    nargs: usize,
+    borrowed_this: bool,
+) -> usize {
+    debug_assert!(u32::try_from(caller_resume_ip).is_ok() && nargs < 1 << 30);
+    (nargs << 32) | caller_resume_ip | if borrowed_this { BORROWED_THIS } else { 0 }
 }
 
 /// Packet passed to `jit_frameless_materialize`.
@@ -3188,7 +3193,7 @@ unsafe fn push_materialized_frameless_frame(
     pkt: &MaterializePacket,
     closure_obj: usize,
 ) -> usize {
-    let nargs = ((pkt.call_info & !EXTRA_SCALAR_SLOT) >> 32) as u32;
+    let nargs = ((pkt.call_info & !(EXTRA_SCALAR_SLOT | BORROWED_THIS)) >> 32) as u32;
     let extra_scalar = pkt.call_info & EXTRA_SCALAR_SLOT != 0;
     let num_params = meta.func.num_params();
     let extra_general = if !extra_scalar && (nargs as usize) > num_params {
@@ -3210,8 +3215,8 @@ unsafe fn push_materialized_frameless_frame(
         .jit_pending_receiver
         .take_if(|(slots, _)| *slots == pkt.slots as usize)
     {
-        // A pending call already holds the PHP receiver reference. Move it
-        // into this frame so observers see exactly one owner for the call.
+        // Transfer the VM entry's handle exactly once. Nested native calls
+        // have distinct slot ranges even when they share this receiver.
         debug_assert_eq!(owner.as_ptr(), pkt.this_obj);
         Some(owner)
     } else {
@@ -3241,6 +3246,9 @@ unsafe fn push_materialized_frameless_frame(
         }
     }
     frame.this = this;
+    if pkt.call_info & BORROWED_THIS != 0 {
+        frame.flags |= crate::vm::fflags::BORROWED_THIS;
+    }
     frame.called_scope = called_scope;
     frame.flags |= crate::vm::fflags::NESTED;
     if meta.func.is_closure() && closure_obj != 0 {

@@ -96,8 +96,8 @@ pub mod fflags {
     pub const PLACEHOLDER: u32 = 1 << 19;
     /// The last frame slot holds one extra non-owning scalar argument.
     pub const EXTRA_SCALAR: u32 = 1 << 20;
-    /// An implicit $this stays owned by the caller for a synchronous call.
-    pub(super) const BORROWED_THIS: u32 = 1 << 21;
+    /// The receiver stays owned by the caller or by its bound callable.
+    pub(crate) const BORROWED_THIS: u32 = 1 << 21;
     /// Frames that execute code in the caller's symbol table.
     pub(super) const SHARED_SYMBOLS: u32 = INCLUDE | EVAL;
 }
@@ -327,11 +327,32 @@ impl Frame {
         self.cold.as_deref().and_then(|c| c.named_extra.as_ref())
     }
 
-    /// A synchronous implicit call borrows the caller's receiver. Retiring
-    /// our Rust handle must not add a possible root to the PHP collector.
+    #[inline]
+    fn borrows_this(&self) -> bool {
+        self.flags & fflags::BORROWED_THIS != 0 || self.closure.is_some()
+    }
+
+    /// The caller or the bound closure already owns the receiver. Exclude
+    /// Rust handles kept alive during argument evaluation and execution
+    /// from debug_zval_dump, without changing the collector's strong counts.
+    pub(crate) fn borrowed_receivers(&self, object: &ZObj) -> usize {
+        let same = |o: &ZObj| ZObj::ptr_eq(o, object);
+        usize::from(self.borrows_this() && self.this.as_ref().is_some_and(same))
+            + self
+                .calls
+                .iter()
+                .filter(|c| {
+                    (c.implicit_this || c.closure.is_some()) && c.this.as_ref().is_some_and(same)
+                })
+                .count()
+    }
+
+    /// Retiring a borrowed handle must not add a second possible root
+    /// alongside the closure. A generator retains its own frame.
     #[inline]
     pub(super) fn release_borrowed_this(&mut self) {
-        if self.flags & fflags::BORROWED_THIS != 0
+        if self.borrows_this()
+            && self.flags & fflags::GENERATOR == 0
             && let Some(receiver) = self.this.take()
         {
             receiver.drop_borrow();
@@ -746,8 +767,8 @@ pub struct VmState {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    /// A pending method owns its receiver until its exact slot reservation
-    /// materializes. Nested calls can share the object but never the slots.
+    /// Receiver handle from the VM entry, keyed by the native frame's slots
+    /// so only the corresponding materialized frame can take it.
     pub(crate) jit_pending_receiver: Option<(usize, ZObj)>,
     #[cfg(all(
         not(target_os = "wasi"),

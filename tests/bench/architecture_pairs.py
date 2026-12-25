@@ -11,7 +11,9 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
-    "pending": ("pending_frames.php", ["method", "function", "nested", "adjacent", "dynamic"]),
+    "listeners": ("listener_calls.php", ["extra", "exact", "mixed"]),
+    "pending": ("pending_frames.php", ["method", "function", "nested", "adjacent", "dynamic",
+                                       "implicit", "alias"]),
     "filterrows": ("filter_rows.php", ["field", "both", "either", "mixed", "typed", "key", "plain"],
                    ["packed", "keyed"]),
     "splitfirst": ("url_decode.php", ["first", "query", "formquery", "other"],

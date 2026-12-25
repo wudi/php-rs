@@ -231,6 +231,15 @@ pub(crate) enum FramelessCallOutcome<T = ()> {
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
+enum FramelessReceiver<'a> {
+    Call(Option<ZObj>),
+    Callback(Option<&'a ZObj>),
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 enum MethodState {
     Cold,
     Compiled(method_jit::CompiledMethod),
@@ -899,7 +908,6 @@ impl OpArrayJit {
             || !call.args.is_on_stack()
             || call.is_ctor
             || call.dynamic
-            || call.implicit_this
             || call.closure.is_some()
             || call.func.hook.is_some()
             || !Self::can_enter_frameless(vm)
@@ -936,26 +944,21 @@ impl OpArrayJit {
 
         call.args.resize_undef(slots as usize);
         let slots = call.args.as_mut_ptr();
-        let this = call.this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr);
-        let owner = call.this.take().map(|obj| (slots as usize, obj));
-        let outer = std::mem::replace(&mut vm.jit_pending_receiver, owner);
         #[cfg(test)]
         TEST_PENDING_ENTRIES.set(TEST_PENDING_ENTRIES.get() + 1);
         // SAFETY: the pending call owns the initialized stack range. The VM
         // holds the receiver until native return or transfer to a real frame.
         // DO_FCALL has already published its continuation in the caller.
-        let outcome = unsafe {
+        unsafe {
             Self::run_frameless(
                 vm,
                 entry,
                 slots,
-                this,
+                FramelessReceiver::Call(call.this.take()),
                 0,
-                abi::pack_frameless_call(0, nargs),
+                abi::pack_frameless_call(0, nargs, call.implicit_this),
             )
-        };
-        vm.jit_pending_receiver = outer;
-        outcome
+        }
     }
 
     /// Execute a hot user method/function directly on `VmStack` from adjacent
@@ -971,18 +974,18 @@ impl OpArrayJit {
         func: &FuncRef,
         oa_ref: &crate::opcode::OpArrayRef,
         scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
-        this_ptr: *const crate::object::ZObject,
-        this_obj_for_compile: Option<&ZObj>,
+        this: Option<ZObj>,
+        implicit_this: bool,
         closure_ptr: usize,
         sends: &[Op],
-    ) -> FramelessCallOutcome {
+    ) -> FramelessCallOutcome<Option<ZObj>> {
         if !Self::can_enter_frameless(vm) {
-            return FramelessCallOutcome::Skipped(());
+            return FramelessCallOutcome::Skipped(this);
         }
         let Some((entry, num_slots, num_params)) =
-            self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj_for_compile)
+            self.get_or_compile_frameless(vm, func, oa_ref, scope, this.as_ref())
         else {
-            return FramelessCallOutcome::Skipped(());
+            return FramelessCallOutcome::Skipped(this);
         };
         let nargs = sends.len();
         let params = num_params as usize;
@@ -992,11 +995,11 @@ impl OpArrayJit {
                 && (nargs != params + 1
                     || !crate::vm::calls_fast::has_extra_scalar(&vm.frames[fi], sends)))
         {
-            return FramelessCallOutcome::Skipped(());
+            return FramelessCallOutcome::Skipped(this);
         }
         let count = num_slots as usize + usize::from(extra);
         let Some(nn_slots) = crate::kernel::stack::alloc_frame_slots(count) else {
-            return FramelessCallOutcome::Skipped(());
+            return FramelessCallOutcome::Skipped(this);
         };
         let slots_ptr = nn_slots.as_ptr();
         {
@@ -1021,10 +1024,15 @@ impl OpArrayJit {
                 nn_slots,
                 num_slots as usize,
                 extra,
-                this_ptr,
+                FramelessReceiver::Call(this),
                 closure_ptr,
-                caller_resume_ip,
-                nargs,
+                // A first-class method callable shares the original method's
+                // bytecode. Its declaration alone cannot identify this borrow.
+                abi::pack_frameless_call(
+                    caller_resume_ip,
+                    nargs,
+                    implicit_this || closure_ptr != 0,
+                ),
             )
         }
     }
@@ -1182,7 +1190,6 @@ impl OpArrayJit {
             return FramelessCallOutcome::Skipped(args);
         };
         let slots_ptr = nn_slots.as_ptr();
-        let this_ptr = this_obj.map_or(std::ptr::null(), ZObj::as_ptr);
         {
             let dst = unsafe { std::slice::from_raw_parts_mut(slots_ptr, count) };
             for (i, value) in args.into_iter().enumerate() {
@@ -1198,10 +1205,9 @@ impl OpArrayJit {
                 nn_slots,
                 num_slots as usize,
                 extra,
-                this_ptr,
+                FramelessReceiver::Callback(this_obj),
                 closure_ptr,
-                0,
-                N,
+                abi::pack_frameless_call(0, N, closure_ptr != 0),
             )
         }
     }
@@ -1217,18 +1223,16 @@ impl OpArrayJit {
         nn_slots: std::ptr::NonNull<Zval>,
         num_slots: usize,
         extra: bool,
-        this_ptr: *const crate::object::ZObject,
+        receiver: FramelessReceiver<'_>,
         closure_ptr: usize,
-        caller_resume_ip: usize,
-        nargs: usize,
+        info: usize,
     ) -> FramelessCallOutcome<T> {
         let count = num_slots + usize::from(extra);
         let slots_ptr = nn_slots.as_ptr();
-        let info = abi::pack_frameless_call(caller_resume_ip, nargs)
-            | if extra { abi::EXTRA_SCALAR_SLOT } else { 0 };
+        let info = info | if extra { abi::EXTRA_SCALAR_SLOT } else { 0 };
         // SAFETY: the allocation and receiver remain live until the entry returns.
         let outcome =
-            unsafe { Self::run_frameless(vm, entry, slots_ptr, this_ptr, closure_ptr, info) };
+            unsafe { Self::run_frameless(vm, entry, slots_ptr, receiver, closure_ptr, info) };
         #[cfg(test)]
         if extra {
             TEST_SCALAR_CALLBACKS.set(TEST_SCALAR_CALLBACKS.get() + 1);
@@ -1250,12 +1254,27 @@ impl OpArrayJit {
         vm: &mut Vm<'_>,
         entry: method_jit::FramelessEntryFn,
         slots_ptr: *mut Zval,
-        this_ptr: *const crate::object::ZObject,
+        receiver: FramelessReceiver<'_>,
         closure_ptr: usize,
         info: usize,
     ) -> FramelessCallOutcome<T> {
-        let prev_closure = std::mem::replace(&mut vm.active_closure_obj, closure_ptr);
-        crate::kernel::stack::set_active_closure(closure_ptr);
+        // A callback's client keeps its own handle. A VM call instead hands
+        // its existing handle to the materializer or releases it on return.
+        let (this_ptr, outer) = match receiver {
+            FramelessReceiver::Call(Some(obj)) => {
+                let ptr = obj.as_ptr();
+                let prev = vm.jit_pending_receiver.replace((slots_ptr as usize, obj));
+                (ptr, Some(prev))
+            }
+            FramelessReceiver::Call(None) => (std::ptr::null(), None),
+            FramelessReceiver::Callback(obj) => (obj.map_or(std::ptr::null(), ZObj::as_ptr), None),
+        };
+        // Ordinary method calls usually leave the active closure unchanged.
+        let prev_closure = vm.active_closure_obj;
+        if prev_closure != closure_ptr {
+            vm.active_closure_obj = closure_ptr;
+            crate::kernel::stack::set_active_closure(closure_ptr);
+        }
         let mut out_ret = Zval::Undef;
         let exit = unsafe {
             entry(
@@ -1267,8 +1286,18 @@ impl OpArrayJit {
                 &mut out_ret as *mut Zval,
             )
         };
-        vm.active_closure_obj = prev_closure;
-        crate::kernel::stack::set_active_closure(prev_closure);
+        if prev_closure != closure_ptr {
+            vm.active_closure_obj = prev_closure;
+            crate::kernel::stack::set_active_closure(prev_closure);
+        }
+        if let Some(prev) = outer {
+            let owner = std::mem::replace(&mut vm.jit_pending_receiver, prev);
+            if info & abi::BORROWED_THIS != 0
+                && let Some((_, obj)) = owner
+            {
+                obj.drop_borrow();
+            }
+        }
         if exit.next_ip_or_status == abi::METHOD_EXIT_RETURN {
             FramelessCallOutcome::Returned(out_ret)
         } else {
@@ -2596,6 +2625,29 @@ mod tests {
             "#,
         );
         assert_eq!(out, "stop:5149");
+        assert!(super::TEST_PENDING_ENTRIES.get() > before);
+    }
+
+    #[test]
+    fn implicit_method_reuses_pending_slots() {
+        let before = super::TEST_PENDING_ENTRIES.get();
+        let out = eval_php(
+            r#"<?php
+            class Pricing {
+                function apply(int $price, int $fee = 2): int {
+                    return $price < 1000 ? $price + $fee : $price - 1;
+                }
+                function run(int $n): int {
+                    $sum = 0;
+                    for ($i = 0; $i < $n; ++$i) $sum += $this->apply($i % 2000);
+                    return $sum;
+                }
+            }
+            $p = new Pricing;
+            echo $p->run(120);
+            "#,
+        );
+        assert_eq!(out, "7380");
         assert!(super::TEST_PENDING_ENTRIES.get() > before);
     }
 

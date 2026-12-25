@@ -814,7 +814,12 @@ fn debug_zval_dump_into(
             vm.ext.dump_objects.push(p);
             // the dump's own property clones inflate the count; PHP reads the
             // slot itself, so take it before `debug_props` copies them
-            let mut own_rc = o.refcount();
+            let handles = vm
+                .frames
+                .iter()
+                .map(|f| f.borrowed_receivers(o))
+                .sum::<usize>();
+            let mut own_rc = o.refcount().saturating_sub(handles);
             // `spl_fixedarray_object_get_properties_for` copies the elements
             // into a temporary table with Z_TRY_ADDREF_P, so an element that is
             // the object itself is an extra holder PHP counts

@@ -85,6 +85,13 @@ boundaries and give Rust-owned storage an explicit lifetime and owner.
   PHP owner, even if the local aliases `$this`. A method that runs without
   a frame must still notify the collector for that local. A temporary
   transfers its existing handle to the call.
+  A frameless VM entry keeps the handle with its stack slot address.
+  Materialization moves it into the matching frame once. Nested native
+  calls use distinct slot ranges even if they have the same receiver.
+  The packed call information carries the implicit receiver flag through
+  side exits, so both return paths use the same release convention.
+  Object dumps exclude handles borrowed from a caller or bound closure,
+  including pending calls that are still evaluating their arguments.
 - **Type checks.** Exact builtin types can match one member of a union
   before looking up class names. References, missing arguments and
   conversions still require their usual handling. Only cache object

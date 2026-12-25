@@ -5,6 +5,17 @@ class Pricing {
     public function apply(int $price, int $fee = 2): int {
         return $price < 1000 ? $price + $fee : $price - 1;
     }
+
+    public function run(int $n, bool $implicit): int {
+        $total = 0;
+        if ($implicit) {
+            for ($i = 0; $i < $n; ++$i) $total += $this->apply($i % 2000);
+        } else {
+            $alias = $this;
+            for ($i = 0; $i < $n; ++$i) $total += $alias->apply($i % 2000);
+        }
+        return $total;
+    }
 }
 
 function applyFee(int $price, int $fee = 2): int {
@@ -17,6 +28,10 @@ $n = 300000;
 $total = 0;
 $start = hrtime(true);
 switch ($argv[1]) {
+    case 'implicit':
+    case 'alias':
+        $total = $pricing->run($n, $argv[1] === 'implicit');
+        break;
     case 'method':
         for ($i = 0; $i < $n; ++$i) $total += $pricing->apply($i % 2000);
         break;

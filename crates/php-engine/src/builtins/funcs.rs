@@ -784,12 +784,12 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut nf = (*func).clone();
     nf.scope = Some(new_scope.id);
     let mut call = crate::vm::Call::new(FuncRef::new(nf));
-    call.this = Some(new_this.clone());
+    call.this = Some(new_this);
     call.called_scope = Some(new_scope);
     call.magic_name = magic_name;
     call.extra_named = extra_named;
     if (!fake || func.is_user()) && call.magic_name.is_none() {
-        call.closure = Some(c.clone());
+        call.closure = Some(c);
     }
     let rest = args.slice(1..).to_values();
     if vm

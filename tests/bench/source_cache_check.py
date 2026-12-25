@@ -122,6 +122,7 @@ CORPUS = (
     'functions/protected_temporaries.php', 'functions/namespace_query_guards.php',
     'functions/resolved_prefix_guards.php', 'generators/lazy_caller_chain.php',
     'functions/array_predicate_edges.php', 'arrays/nested_append_guards.php',
+    'oop/jit_property_updates.php', 'functions/frameless_receivers.php', 'functions/frameless_surplus.php',
     'functions/pending_frame_slots.php', 'functions/jit_guarded_array_calls.php',
     'arrays/jit_guarded_fetch.php', 'strings/url_decode_calls.php',
     'strings/split_first.php',
