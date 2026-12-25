@@ -11,6 +11,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "truth": ("borrowed_truth.php", ["integer", "boolean", "string", "choose", "temporary", "nullish"]),
     "compare": ("string_comparisons.php", ["label", "numeric", "query", "order", "both", "integer"]),
     "stream": ("foreach_echo.php", ["direct", "nested", "array", "count"]),
     "prefix": ("call_prefix.php", ["function", "method", "static", "dynamic", "path", "offset", "control"]),

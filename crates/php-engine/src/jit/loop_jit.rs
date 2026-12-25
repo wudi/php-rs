@@ -304,10 +304,12 @@ impl TmpAlloc {
     }
 
     fn alloc(&mut self, t: u32, ty: ValType) -> Loc {
-        if let Some(&(loc, existing_ty)) = self.locs.get(&t)
-            && ((existing_ty == ValType::Float) == (ty == ValType::Float))
+        if let Some((loc, existing_ty)) = self.locs.get_mut(&t)
+            && ((*existing_ty == ValType::Float) == (ty == ValType::Float))
         {
-            return loc;
+            // Int and Bool share registers, but require distinct tags on exit.
+            *existing_ty = ty;
+            return *loc;
         }
         let loc = match ty {
             ValType::Int | ValType::Bool => {
@@ -923,38 +925,36 @@ pub(crate) fn compile_loop(
         array_read_cvs.remove(&cv);
     }
 
-    // Sample live packed arrays to detect `float` and `bool` arrays
-    // (e.g. `matmul` `$a[$i*$n+$k] * $b[...]` and `sieve` `$flags[$i]`).
-    let mut float_array_cvs: HashSet<u32> = HashSet::new();
-    let mut bool_array_cvs: HashSet<u32> = HashSet::new();
+    // The sample selects a specialization only. Every read guards its actual tag.
+    #[derive(Clone, Copy)]
+    enum PackedSample {
+        Float,
+        Bool,
+        String,
+        Other,
+    }
+    let classify = |value: &Zval| match value {
+        Zval::Double(_) => PackedSample::Float,
+        Zval::Bool(_) => PackedSample::Bool,
+        Zval::Str(_) => PackedSample::String,
+        _ => PackedSample::Other,
+    };
+    let mut samples = HashMap::new();
     for &arr_cv in array_read_cvs.iter().chain(array_write_cvs.iter()) {
         if row_binding.is_some_and(|row| row.cv == arr_cv) {
             continue;
         }
+        let first = crate::array::Key::Int(0);
         let sample = match frame.slots.get(arr_cv as usize) {
-            Some(Zval::Arr(arr)) => arr.query(&crate::array::Key::Int(0), |v| match v {
-                Zval::Double(_) => 1u8,
-                Zval::Bool(_) => 2u8,
-                _ => 0u8,
-            }),
+            Some(Zval::Arr(arr)) => arr.query(&first, classify),
             Some(Zval::Ref(r)) => r.0.val.try_borrow().ok().and_then(|v| match &*v {
-                Zval::Arr(arr) => arr.query(&crate::array::Key::Int(0), |e| match e {
-                    Zval::Double(_) => 1u8,
-                    Zval::Bool(_) => 2u8,
-                    _ => 0u8,
-                }),
+                Zval::Arr(arr) => arr.query(&first, classify),
                 _ => None,
             }),
             _ => None,
         };
-        match sample {
-            Some(1) => {
-                float_array_cvs.insert(arr_cv);
-            }
-            Some(2) => {
-                bool_array_cvs.insert(arr_cv);
-            }
-            _ => {}
+        if let Some(sample) = sample {
+            samples.insert(arr_cv, sample);
         }
     }
 
@@ -1407,6 +1407,7 @@ pub(crate) fn compile_loop(
     }
     tmp_ids.sort_unstable();
     tmp_ids.dedup();
+    let live_in = loop_live_tmps(&ops[header_ip..=backedge_ip], header_ip, &tmp_ids)?;
     let tmp_stack_cap = (tmp_ids.len() as u32 + 32) * 8;
     let tmp_stack_base = fa.stack(tmp_stack_cap);
     let mut tmps = TmpAlloc::new(tmp_stack_base, tmp_stack_cap);
@@ -1415,17 +1416,7 @@ pub(crate) fn compile_loop(
     let mut internal_targets: HashSet<usize> = HashSet::new();
     for check_ip in header_ip..=backedge_ip {
         let cop = &ops[check_ip];
-        if matches!(
-            cop.code,
-            Opcode::Jmp
-                | Opcode::JmpZ
-                | Opcode::JmpNz
-                | Opcode::JmpZEx
-                | Opcode::JmpNzEx
-                | Opcode::FeResetR
-                | Opcode::FeFetchR
-                | Opcode::FusedFeFetchAdd
-        ) {
+        if loop_branch(cop.code) {
             let tgt = cop.jmp as usize;
             if tgt >= header_ip && tgt <= backedge_ip {
                 internal_targets.insert(tgt);
@@ -1738,6 +1729,25 @@ pub(crate) fn compile_loop(
         a.region("body", Some(ip));
         let op = &ops[ip];
 
+        let mut deopt_here = |a: &mut Assembler| {
+            let mut mask = live_in[ip - header_ip];
+            let mut live = Vec::with_capacity(mask.count_ones() as usize);
+            while mask != 0 {
+                let slot = tmp_ids[mask.trailing_zeros() as usize];
+                mask &= mask - 1;
+                // Iterators are materialized separately from scalar TMPs.
+                if let Some(&(loc, ty)) = tmps.locs.get(&slot) {
+                    live.push((slot, loc, ty));
+                }
+            }
+            make_deopt(ip, active_nested_fe, live, a)
+        };
+        let mut test_truth = |a: &mut Assembler| {
+            let ty = operand_type(op.op1, literals, &cv_map, &tmps.locs)?;
+            let nan_exit = (ty == ValType::Float).then(|| deopt_here(a));
+            emit_truthy_test(a, op.op1, ty, literals, &cv_map, &tmps.locs, nan_exit)
+        };
+
         match op.code {
             Opcode::Nop | Opcode::Free | Opcode::Ticks => {
                 ip += 1;
@@ -1780,8 +1790,7 @@ pub(crate) fn compile_loop(
                 };
                 let info = *cv_map.get(&dst)?;
                 let bin_code = crate::vm::paths::opcode_from_ext(op.ext);
-                let live = collect_live_tmps_for_op(op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 emit_binop(
                     &mut a, bin_code, op.op1, op.op2, info.ty, info.loc, deopt, literals, &cv_map,
                     &tmps.locs,
@@ -1801,7 +1810,7 @@ pub(crate) fn compile_loop(
                 let is_post = matches!(op.code, Opcode::PostInc | Opcode::PostDec);
                 match info.ty {
                     ValType::Int => {
-                        let deopt = make_deopt(ip, active_nested_fe, Vec::new(), &mut a);
+                        let deopt = deopt_here(&mut a);
                         load_gpr(&mut a, SCR0, info.loc);
                         if is_post && let Operand::Tmp(res) = op.result {
                             let res_loc = tmps.alloc(res, ValType::Int);
@@ -1887,8 +1896,7 @@ pub(crate) fn compile_loop(
                 } else {
                     ValType::Int
                 };
-                let live = collect_live_tmps_for_op(op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 // Fuse `BinOp -> Tmp(dst); Assign(Cv(cv), Tmp(dst))` directly into `cv`
                 // to eliminate intermediate tmp writes/reads on hot arithmetic chains!
                 let fused_assign_cv = if ip < backedge_ip
@@ -1952,8 +1960,7 @@ pub(crate) fn compile_loop(
                 let Operand::Tmp(dst) = op.result else {
                     return None;
                 };
-                let ty = operand_type(op.op1, literals, &cv_map, &tmps.locs)?;
-                emit_truthy_test(&mut a, op.op1, ty, literals, &cv_map, &tmps.locs)?;
+                test_truth(&mut a)?;
                 let cond = if op.code == Opcode::Bool {
                     Cond::Ne
                 } else {
@@ -2062,8 +2069,7 @@ pub(crate) fn compile_loop(
                 ip += 1;
             }
             Opcode::JmpZ | Opcode::JmpNz => {
-                let ty = operand_type(op.op1, literals, &cv_map, &tmps.locs)?;
-                emit_truthy_test(&mut a, op.op1, ty, literals, &cv_map, &tmps.locs)?;
+                test_truth(&mut a)?;
                 let take_cond = if op.code == Opcode::JmpNz {
                     Cond::Ne
                 } else {
@@ -2089,8 +2095,7 @@ pub(crate) fn compile_loop(
                 let Operand::Tmp(dst) = op.result else {
                     return None;
                 };
-                let ty = operand_type(op.op1, literals, &cv_map, &tmps.locs)?;
-                emit_truthy_test(&mut a, op.op1, ty, literals, &cv_map, &tmps.locs)?;
+                test_truth(&mut a)?;
                 a.cset(SCR0, Cond::Ne);
                 let dst_loc = tmps.alloc(dst, ValType::Bool);
                 store_gpr(&mut a, dst_loc, SCR0);
@@ -2129,8 +2134,7 @@ pub(crate) fn compile_loop(
                     // Restart it instead of recovering a caller-saved TMP.
                     make_deopt(header_ip, None, Vec::new(), &mut a)
                 } else {
-                    let live = collect_live_tmps_for_op(op, &tmps.locs);
-                    make_deopt(ip, active_nested_fe, live, &mut a)
+                    deopt_here(&mut a)
                 };
                 load_int_operand(&mut a, SCR0, op.op2, literals, &cv_map, &tmps.locs)?;
                 load_gpr(&mut a, SCR1, len_loc);
@@ -2166,22 +2170,24 @@ pub(crate) fn compile_loop(
                 }
                 a.ldrb(SCR2, SCR1, 0);
 
-                // Peek consumer to see if Bool or Int or Float is expected!
-                let expect_bool = bool_array_cvs.contains(&arr_cv)
-                    && ip < backedge_ip
+                // A directly consumed condition never needs an owned string TMP.
+                let truth_only = ip < backedge_ip
+                    && !internal_targets.contains(&(ip + 1))
                     && matches!(
                         ops[ip + 1].code,
                         Opcode::JmpZ | Opcode::JmpNz | Opcode::Bool | Opcode::BoolNot
                     )
                     && ops[ip + 1].op1 == op.result;
-                if expect_bool {
-                    // Accept Bool directly (fast path for bool sieve `$a[$i]`).
+                let sample = samples.get(&arr_cv);
+                if truth_only && matches!(sample, Some(PackedSample::Bool)) {
                     a.cmp_w_imm(SCR2, abi.slot_tag_bool as u16);
                     a.b_cond(Cond::Ne, deopt);
                     a.ldrb(SCR0, SCR1, abi.slot_bool_byte_offset);
-                    let dst_loc = tmps.alloc(dst, ValType::Bool);
-                    store_gpr(&mut a, dst_loc, SCR0);
-                } else if float_array_cvs.contains(&arr_cv) {
+                    store_gpr(&mut a, tmps.alloc(dst, ValType::Bool), SCR0);
+                } else if truth_only && matches!(sample, Some(PackedSample::String)) {
+                    emit_packed_string_truth(&mut a, abi, deopt);
+                    store_gpr(&mut a, tmps.alloc(dst, ValType::Bool), SCR0);
+                } else if matches!(sample, Some(PackedSample::Float)) {
                     // Float packed-array read (fast path for `matmul` `$a[...] * $b[...]`).
                     a.cmp_w_imm(SCR2, abi.slot_tag_double as u16);
                     a.b_cond(Cond::Ne, deopt);
@@ -2210,8 +2216,7 @@ pub(crate) fn compile_loop(
                 if operand_type(op.op2, literals, &cv_map, &tmps.locs)? != ValType::Int {
                     return None;
                 }
-                let live = collect_live_tmps_for_pair(op, data_op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 emit_packed_slot_write(
                     &mut a,
                     abi,
@@ -2234,8 +2239,7 @@ pub(crate) fn compile_loop(
                 if operand_type(dim_op.op2, literals, &cv_map, &tmps.locs)? != ValType::Int {
                     return None;
                 }
-                let live = collect_live_tmps_for_pair(dim_op, data_op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 emit_packed_slot_write(
                     &mut a,
                     abi,
@@ -2256,7 +2260,7 @@ pub(crate) fn compile_loop(
                 };
                 if let Some(&(expected_ce_id, prop_slot)) = fe_obj_prop_reads.get(&ip) {
                     let (_, obj_loc) = fe_obj_val_loc?;
-                    let deopt = make_deopt(ip, active_nested_fe, Vec::new(), &mut a);
+                    let deopt = deopt_here(&mut a);
                     const BLOCKED: u32 = oflags::LAZY_GHOST
                         | oflags::LAZY_PROXY
                         | oflags::LAZY_UNINIT
@@ -2316,7 +2320,7 @@ pub(crate) fn compile_loop(
                     ip += 1;
                 } else {
                     let &ptr_loc = prop_read_locs.get(&ip)?;
-                    let deopt = make_deopt(ip, active_nested_fe, Vec::new(), &mut a);
+                    let deopt = deopt_here(&mut a);
                     load_gpr(&mut a, SCR1, ptr_loc);
                     a.ldrb(SCR2, SCR1, 0);
                     a.cmp_w_imm(SCR2, abi.tag_long as u16);
@@ -2330,8 +2334,7 @@ pub(crate) fn compile_loop(
             Opcode::AssignObj => {
                 let data_op = &ops[ip + 1];
                 let &(ptr_loc, is_dyn) = prop_write_locs.get(&ip)?;
-                let live = collect_live_tmps_for_op(data_op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 if is_dyn {
                     emit_slot_scalar_store(
                         &mut a,
@@ -2362,8 +2365,7 @@ pub(crate) fn compile_loop(
             Opcode::AssignStaticProp => {
                 let data_op = &ops[ip + 1];
                 let &ptr_loc = static_write_locs.get(&ip)?;
-                let live = collect_live_tmps_for_op(data_op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 emit_slot_scalar_store(
                     &mut a,
                     abi,
@@ -2382,7 +2384,7 @@ pub(crate) fn compile_loop(
                     return None;
                 };
                 let &ptr_loc = static_read_locs.get(&ip)?;
-                let deopt = make_deopt(ip, active_nested_fe, Vec::new(), &mut a);
+                let deopt = deopt_here(&mut a);
                 load_gpr(&mut a, SCR1, ptr_loc);
                 a.ldrb(SCR2, SCR1, 0);
                 a.cmp_w_imm(SCR2, abi.tag_long as u16);
@@ -2396,8 +2398,8 @@ pub(crate) fn compile_loop(
                 let Operand::Tmp(dst) = op.result else {
                     return None;
                 };
+                let deopt = deopt_here(&mut a);
                 let dst_loc = tmps.alloc(dst, ValType::Int);
-                let deopt = make_deopt(ip, active_nested_fe, Vec::new(), &mut a);
                 emit_strlen(&mut a, abi, op.op1, dst_loc, deopt, literals)?;
                 ip += 1;
             }
@@ -2463,7 +2465,7 @@ pub(crate) fn compile_loop(
                     } else {
                         return None;
                     };
-                let deopt = make_deopt(ip, active_nested_fe, Vec::new(), &mut a);
+                let deopt = deopt_here(&mut a);
                 load_gpr(&mut a, SCR0, pos_loc);
                 load_gpr(&mut a, SCR1, len_loc);
                 let end_lbl = get_target_label(op.jmp as usize, &mut a);
@@ -2510,16 +2512,7 @@ pub(crate) fn compile_loop(
             | Opcode::InitMethodCall
             | Opcode::InitDynamicCall => {
                 let call = inlined_calls.get(&ip)?;
-                let mut live = Vec::new();
-                for &arg in &call.arg_ops {
-                    if let Operand::Tmp(t) = arg
-                        && let Some(&(loc, ty)) = tmps.locs.get(&t)
-                        && !live.iter().any(|&(id, _, _)| id == t)
-                    {
-                        live.push((t, loc, ty));
-                    }
-                }
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let deopt = deopt_here(&mut a);
                 match &call.kind {
                     InlinedKind::Strlen => {
                         if let Operand::Tmp(dst) = call.result_op {
@@ -2807,37 +2800,53 @@ fn operand_type(
     }
 }
 
-fn collect_live_tmps_for_op(
-    op: &Op,
-    tmp_locs: &HashMap<u32, (Loc, ValType)>,
-) -> Vec<(u32, Loc, ValType)> {
-    let mut out = Vec::new();
-    for operand in [op.op1, op.op2] {
-        if let Operand::Tmp(t) = operand
-            && let Some(&(loc, ty)) = tmp_locs.get(&t)
-            && !out.iter().any(|&(id, _, _)| id == t)
-        {
-            out.push((t, loc, ty));
-        }
-    }
-    out
+fn loop_branch(code: Opcode) -> bool {
+    matches!(
+        code,
+        Opcode::Jmp
+            | Opcode::JmpZ
+            | Opcode::JmpNz
+            | Opcode::JmpZEx
+            | Opcode::JmpNzEx
+            | Opcode::FeResetR
+            | Opcode::FeFetchR
+            | Opcode::FusedFeFetchAdd
+    )
 }
 
-fn collect_live_tmps_for_pair(
-    a_op: &Op,
-    b_op: &Op,
-    tmp_locs: &HashMap<u32, (Loc, ValType)>,
-) -> Vec<(u32, Loc, ValType)> {
-    let mut out = collect_live_tmps_for_op(a_op, tmp_locs);
-    for operand in [b_op.op1, b_op.op2] {
-        if let Operand::Tmp(t) = operand
-            && let Some(&(loc, ty)) = tmp_locs.get(&t)
-            && !out.iter().any(|&(id, _, _)| id == t)
-        {
-            out.push((t, loc, ty));
+/// A side exit resumes at the current instruction. Its operands alone miss
+/// outer expression values, e.g. the product's left side in (i+1) * (a[i] ? x : y).
+/// Index bits by the region's sorted result slots, independent of frame size.
+fn loop_live_tmps(body: &[Op], header: usize, slots: &[u32]) -> Option<Vec<u128>> {
+    if slots.len() > u128::BITS as usize {
+        return None;
+    }
+    let bit = |operand| match operand {
+        Operand::Tmp(t) => slots.binary_search(&t).map_or(0, |idx| 1u128 << idx),
+        _ => 0,
+    };
+    let mut live = vec![0; body.len()];
+    loop {
+        let mut changed = false;
+        let mut next = 0;
+        for (i, op) in body.iter().enumerate().rev() {
+            if op.code == Opcode::Jmp {
+                next = 0;
+            }
+            if loop_branch(op.code)
+                && let Some(target) = (op.jmp as usize).checked_sub(header)
+                && let Some(&taken) = live.get(target)
+            {
+                next |= taken;
+            }
+            next = (next & !bit(op.result)) | bit(op.op1) | bit(op.op2);
+            changed |= live[i] != next;
+            live[i] = next;
+        }
+        if !changed {
+            return Some(live);
         }
     }
-    out
 }
 
 fn analyze_inlined_func_call(
@@ -3813,6 +3822,7 @@ fn emit_truthy_test(
     literals: &[Zval],
     cv_map: &HashMap<u32, CvInfo>,
     tmp_locs: &HashMap<u32, (Loc, ValType)>,
+    nan_exit: Option<Label>,
 ) -> Option<()> {
     match ty {
         ValType::Int => {
@@ -3835,6 +3845,9 @@ fn emit_truthy_test(
         }
         ValType::Float => {
             load_float_operand(a, FSCR0, op, literals, cv_map, tmp_locs)?;
+            // Resume before consuming the operand so the warning handler can run.
+            let unordered = a.fcmp_cond(Opcode::IsNotEqual, FSCR0, FSCR0, SCR0, SCR1)?;
+            a.b_cond(unordered, nan_exit?);
             a.fcmp_zero_test(FSCR0, SCR0);
             Some(())
         }
@@ -4001,6 +4014,40 @@ fn emit_slot_scalar_store_addr(
             Some(())
         }
     }
+}
+
+/// SCR1 points to the guarded packed slot, SCR2 holds its tag. Return
+/// the truth value in SCR0, or restart the fetch without consuming its key.
+fn emit_packed_string_truth(a: &mut Assembler, abi: &ZvalAbi, deopt: Label) {
+    use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+
+    a.cmp_w_imm(SCR2, abi.str_tag_limit as u16);
+    a.b_cond(Cond::Hs, deopt);
+    a.ldr(SCR1, SCR1, 8);
+    a.ldr_w(
+        SCR0,
+        SCR1,
+        std::mem::offset_of!(PhpStringHeader, len) as u32,
+    );
+    let use_length = a.label();
+    let done = a.label();
+    a.cmp_w_imm(SCR0, 1);
+    a.b_cond(Cond::Ne, use_length);
+    // Transferred buffers do not store bytes immediately after the header.
+    a.ldrb(
+        SCR2,
+        SCR1,
+        std::mem::offset_of!(PhpStringHeader, bin) as u32,
+    );
+    a.cmp_w_imm(SCR2, u16::from(BUFFER_BIN));
+    a.b_cond(Cond::Eq, deopt);
+    a.ldrb(SCR0, SCR1, HEADER_SIZE as u32);
+    a.cmp_w_imm(SCR0, u16::from(b'0'));
+    a.b(done);
+    a.bind(use_length);
+    a.cmp_w_imm(SCR0, 0);
+    a.bind(done);
+    a.cset(SCR0, Cond::Ne);
 }
 
 fn emit_strlen(
@@ -4466,5 +4513,30 @@ fn emit_store_zval_to_slot(a: &mut Assembler, abi: &ZvalAbi, slot: u32, loc: Loc
             a.slot_addr(SCR2, REG_SLOTS, slot);
             a.strb(SCR1, SCR2, abi.bool_byte_offset);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Operand::{Const, Cv, Tmp, Unused};
+
+    #[test]
+    fn exit_preserves_outer_values_across_both_ternary_arms() {
+        let mut body = [
+            Op::new(Opcode::Add, Cv(0), Const(0), Tmp(7), 1),
+            Op::new(Opcode::FetchDimR, Cv(1), Cv(0), Tmp(9), 1),
+            Op::new(Opcode::JmpZ, Tmp(9), Unused, Unused, 1),
+            Op::new(Opcode::QmAssign, Const(1), Unused, Tmp(9), 1),
+            Op::new(Opcode::Jmp, Unused, Unused, Unused, 1),
+            Op::new(Opcode::QmAssign, Const(2), Unused, Tmp(9), 1),
+            Op::new(Opcode::Mul, Tmp(7), Tmp(9), Tmp(11), 1),
+            Op::new(Opcode::JmpNz, Tmp(11), Unused, Unused, 1),
+        ];
+        body[2].jmp = 15;
+        body[4].jmp = 16;
+        body[7].jmp = 10;
+        let live = loop_live_tmps(&body, 10, &[7, 9, 11]).unwrap();
+        assert_eq!(live, [0, 1, 3, 1, 3, 1, 3, 4]);
     }
 }

@@ -711,6 +711,27 @@ mod tests {
     }
 
     #[test]
+    fn boolean_switch_branches_on_labels_without_comparison_slots() {
+        let file = compile_generated(
+            "<?php function yes($x) { switch (true) { case $x: return 1; } }
+            function no($x) { switch (false) { case $x: return 2; } }
+            function dynamic($v, $x) { switch ($v) { case $x: return 3; } }"
+                .to_owned(),
+        );
+        for (i, branch) in [Opcode::JmpNz, Opcode::JmpZ].into_iter().enumerate() {
+            let body = file.functions[i].op_array().unwrap();
+            assert!(!body.ops.iter().any(|op| op.code == Opcode::Case));
+            assert!(
+                body.ops
+                    .iter()
+                    .any(|op| op.code == branch && op.op1 == Operand::Cv(0))
+            );
+        }
+        let body = file.functions[2].op_array().unwrap();
+        assert!(body.ops.iter().any(|op| op.code == Opcode::Case));
+    }
+
+    #[test]
     fn generated_match_and_switch_do_not_grow_slots_per_case() {
         let arms = (0..512)
             .map(|i| format!("{i} => {i}"))

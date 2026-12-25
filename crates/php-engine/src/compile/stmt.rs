@@ -988,9 +988,23 @@ impl<'e> Compiler<'e> {
             _ => None,
         }));
         self.cur().loops.last_mut().unwrap().is_switch = true;
-        // Each Case result is consumed immediately by its JmpNz. Reuse one
-        // logical scalar temporary, distinct from the switch subject.
-        let case_result = self.new_tmp();
+        // A constant boolean subject tests each label as a condition
+        // (compile.c:6365). Unlike loose equality this diagnoses NAN.
+        let (branch, case_result) = if let Operand::Const(i) = subj
+            && let Zval::Bool(expected) = self.cur().literals[i as usize]
+        {
+            (
+                if expected {
+                    Opcode::JmpNz
+                } else {
+                    Opcode::JmpZ
+                },
+                None,
+            )
+        } else {
+            // Ordinary comparisons share a temporary distinct from the subject.
+            (Opcode::JmpNz, Some(self.new_tmp()))
+        };
         let mut case_jumps = Vec::new();
         for c in cases {
             if c.semicolon {
@@ -1004,8 +1018,13 @@ impl<'e> Compiler<'e> {
             if let Some(cond) = &c.cond {
                 self.line = cond.line;
                 let v = self.compile_expr(cond)?;
-                self.emit(Opcode::Case, subj, v, case_result);
-                case_jumps.push(Some(self.emit_jmp(Opcode::JmpNz, case_result)));
+                let test = if let Some(result) = case_result {
+                    self.emit(Opcode::Case, subj, v, result);
+                    result
+                } else {
+                    v
+                };
+                case_jumps.push(Some(self.emit_jmp(branch, test)));
             } else {
                 case_jumps.push(None);
             }

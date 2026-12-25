@@ -18,7 +18,7 @@ use super::heap::{alloc_bytes, free_bytes};
 use crate::byte_buffer::ByteBuffer;
 use crate::heap_allocation::{FixedHeader, STRING_HEADER_REQUEST};
 
-const BUFFER_BIN: u8 = super::heap::LARGE_BIN - 1;
+pub(crate) const BUFFER_BIN: u8 = super::heap::LARGE_BIN - 1;
 
 /// Only BUFFER_BIN headers have this layout. The header must stay first.
 #[repr(C)]

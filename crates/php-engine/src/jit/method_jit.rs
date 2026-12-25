@@ -3775,26 +3775,7 @@ fn emit_method_code(
                             &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
                         );
                     } else {
-                        let const_bool_op1 = match op.op1 {
-                            Operand::Const(ci) => match literals.get(ci as usize) {
-                                Some(Zval::Bool(b)) => Some(*b),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(expected_bool) = const_bool_op1 {
-                            // `switch (true) { case <bool_expr>: ... }` (e.g. Symfony YAML `Inline::dump`)!
-                            emit_load_operand_tag(&mut a, literals, op.op2, MJ_SCR0, MJ_SCR3);
-                            a.cmp_w_imm(MJ_SCR0, abi.tag_bool as u16);
-                            a.b_cond(Cond::Ne, slow);
-                            emit_operand_ptr(&mut a, op.op2, MJ_SCR1);
-                            a.ldrb(MJ_SCR0, MJ_SCR1, abi.bool_byte_offset);
-                            a.cmp_w_imm(MJ_SCR0, u16::from(expected_bool));
-                            a.b_cond(Cond::Eq, lbl_eq);
-                            a.b(lbl_ne);
-                        } else {
-                            emit_loose_comparison(&mut a, abi, literals, op, lbl_eq, lbl_ne, slow);
-                        }
+                        emit_loose_comparison(&mut a, abi, literals, op, lbl_eq, lbl_ne, slow);
                     }
                     if fuse_branch {
                         let target = ops[ip + 1].jmp as usize;
@@ -3855,27 +3836,32 @@ fn emit_method_code(
                 }
             }
 
-            Opcode::Coalesce if (op.jmp as usize) > ip && (op.jmp as usize) < ops.len() => {
+            Opcode::Coalesce | Opcode::JmpSet
+                if (op.jmp as usize) > ip && (op.jmp as usize) < ops.len() =>
+            {
                 if let Operand::Tmp(dst) = op.result
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
+                    && let Operand::Cv(src) | Operand::Tmp(src) = op.op1
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     if op.op1 != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    let src = match op.op1 {
-                        Operand::Cv(i) | Operand::Tmp(i) => i,
-                        _ => unreachable!(),
-                    };
-                    let lbl_nullish = a.label();
-                    let lbl_done = a.label();
-                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                    a.b_cond(Cond::Eq, slow);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Eq, lbl_nullish);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
-                    a.b_cond(Cond::Eq, lbl_nullish);
+                    let fallback = a.label();
+                    if op.code == Opcode::JmpSet {
+                        // Unlike ??, ?: must warn on an undefined local.
+                        let taken = a.label();
+                        emit_slot_truth_branch(&mut a, abi, src, None, taken, fallback, slow);
+                        a.bind(taken);
+                    } else {
+                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                        a.b_cond(Cond::Eq, slow);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Eq, fallback);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+                        a.b_cond(Cond::Eq, fallback);
+                    }
+                    // Forward the original value, including a reused TMP slot.
                     if op.op1 != op.result {
                         emit_read_owned_value(
                             &mut a,
@@ -3889,11 +3875,14 @@ fn emit_method_code(
                         a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
                     }
                     a.b(op_labels[op.jmp as usize]);
-                    a.bind(lbl_nullish);
+                    a.bind(fallback);
                     if let Operand::Tmp(t) = op.op1 {
+                        if op.code == Opcode::JmpSet {
+                            // Both "" and "0" are false and can own storage.
+                            emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        }
                         emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                     }
-                    a.bind(lbl_done);
                 } else {
                     emit_op_slow(
                         &mut a,
@@ -4469,6 +4458,8 @@ fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
             | Opcode::JmpNz
             | Opcode::JmpZEx
             | Opcode::JmpNzEx
+            | Opcode::JmpSet
+            | Opcode::Coalesce
             | Opcode::FeResetR
             | Opcode::FeResetRw
             | Opcode::FeFetchR
@@ -8910,15 +8901,28 @@ fn emit_truth_branch(
         return;
     }
 
-    let (slot_idx, is_tmp) = match op {
-        Operand::Cv(i) => (i, false),
-        Operand::Tmp(i) => (i, true),
+    let (slot, drop_tmp) = match op {
+        Operand::Cv(i) => (i, None),
+        Operand::Tmp(i) => (i, Some(lbl_stub_drop)),
         _ => {
             a.b(slow);
             return;
         }
     };
+    emit_slot_truth_branch(a, abi, slot, drop_tmp, lbl_true, lbl_false, slow);
+}
 
+/// A borrowed test leaves the slot intact on both edges. A consuming test
+/// releases the temporary once its truth value is known.
+fn emit_slot_truth_branch(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    slot_idx: u32,
+    drop_tmp: Option<Label>,
+    lbl_true: Label,
+    lbl_false: Label,
+    slow: Label,
+) {
     a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot_idx, MJ_SCR3);
 
     let lbl_not_bool = a.label();
@@ -8926,7 +8930,7 @@ fn emit_truth_branch(
     a.b_cond(Cond::Ne, lbl_not_bool);
     a.slot_addr(MJ_SCR1, MJ_SLOTS, slot_idx);
     a.ldrb(MJ_SCR2, MJ_SCR1, abi.bool_byte_offset);
-    if is_tmp {
+    if drop_tmp.is_some() {
         emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
     }
     a.cbnz_w(MJ_SCR2, lbl_true);
@@ -8936,7 +8940,7 @@ fn emit_truth_branch(
     let lbl_not_null = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
     a.b_cond(Cond::Ne, lbl_not_null);
-    if is_tmp {
+    if drop_tmp.is_some() {
         emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
     }
     a.b(lbl_false);
@@ -8946,7 +8950,7 @@ fn emit_truth_branch(
     a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
     a.b_cond(Cond::Ne, lbl_not_long);
     a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
-    if is_tmp {
+    if drop_tmp.is_some() {
         emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
     }
     a.cbnz(MJ_SCR1, lbl_true);
@@ -8960,7 +8964,7 @@ fn emit_truth_branch(
     a.ldr_w(MJ_SCR0, MJ_SCR2, 16);
     let lbl_str_nonzero = a.label();
     a.cbnz_w(MJ_SCR0, lbl_str_nonzero);
-    if is_tmp {
+    if let Some(lbl_stub_drop) = drop_tmp {
         a.mov(ARG0, MJ_SCR1);
         a.mov(ARG1, MJ_SCR2);
         a.bl(lbl_stub_drop);
@@ -8972,7 +8976,7 @@ fn emit_truth_branch(
     let lbl_str_len1 = a.label();
     a.cmp_w_imm(MJ_SCR0, 1);
     a.b_cond(Cond::Eq, lbl_str_len1);
-    if is_tmp {
+    if let Some(lbl_stub_drop) = drop_tmp {
         a.mov(ARG0, MJ_SCR1);
         a.mov(ARG1, MJ_SCR2);
         a.bl(lbl_stub_drop);
@@ -8984,7 +8988,7 @@ fn emit_truth_branch(
     a.mov(ARG0, MJ_SCR1);
     a.mov(ARG1, MJ_SCR2);
     a.call_abs(CALL_TMP, jit_str_len1_truthy as *const () as usize);
-    if is_tmp {
+    if let Some(lbl_stub_drop) = drop_tmp {
         a.str(RET0, SP, OFF_SCRATCH_ZVAL);
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
         a.bl(lbl_stub_drop);
@@ -8998,8 +9002,14 @@ fn emit_truth_branch(
     a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
     a.b_cond(Cond::Ne, slow);
     a.ldr_slot_payload(ARG0, MJ_SLOTS, slot_idx, MJ_SCR3);
+    if drop_tmp.is_some() {
+        // Only the last owner can release elements and run destructors.
+        a.ldr(MJ_SCR1, ARG0, 0);
+        a.cmp_imm(MJ_SCR1, 1);
+        a.b_cond(Cond::Eq, slow);
+    }
     a.call_abs(CALL_TMP, jit_arr_is_nonempty as *const () as usize);
-    if is_tmp {
+    if let Some(lbl_stub_drop) = drop_tmp {
         a.str(RET0, SP, OFF_SCRATCH_ZVAL);
         a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
         a.bl(lbl_stub_drop);
