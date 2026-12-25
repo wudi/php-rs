@@ -2100,6 +2100,10 @@ pub(crate) unsafe extern "C" fn jit_concat_zvals(
     1
 }
 
+pub(crate) extern "C" fn jit_reference_matches(slot: &Zval, mask: u32) -> usize {
+    usize::from(crate::vm::calls::reference_matches_mask(slot, mask))
+}
+
 /// The called class is stable for this activation, including after an
 /// interpreter round trip. Reserve zero for frames without a called class.
 pub(crate) extern "C" fn jit_called_scope(vm: &Vm<'_>, fi: usize) -> usize {

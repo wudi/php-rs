@@ -212,6 +212,30 @@ fn pass_func() -> FuncRef {
     })
 }
 
+/// SEND has already established the alias. An exact builtin type needs
+/// neither a value copy nor a write back through the reference. Leave
+/// coercion, class resolution and callable checks to verify_recv.
+#[inline]
+pub(crate) fn reference_matches_mask(value: &Zval, mask: u32) -> bool {
+    let Zval::Ref(reference) = value else {
+        return false;
+    };
+    let inner = reference.borrow();
+    !inner.is_undef() && super::typecheck::plain_type_mask(&inner) & mask != 0
+}
+
+#[inline]
+pub(super) fn accepts_received_value(
+    ty: &crate::types::TypeDecl,
+    value: &Zval,
+    cache: Option<&std::cell::Cell<u32>>,
+) -> bool {
+    match value {
+        Zval::Ref(_) => reference_matches_mask(value, ty.mask),
+        _ => accepts_plain_value_cached(ty, value, cache),
+    }
+}
+
 /// An exact builtin member satisfies a union even when the declaration
 /// also contains class names. Coercion and references stay in the VM.
 #[inline]
@@ -3625,7 +3649,7 @@ impl Vm<'_> {
             if !value.is_undef()
                 && frame.func.params[i].ty.as_ref().is_none_or(|ty| {
                     let cache = frame.oa.as_deref().and_then(|o| o.param_ce_cache.get(i));
-                    accepts_plain_value_cached(ty, value, cache)
+                    accepts_received_value(ty, value, cache)
                 })
             {
                 return;

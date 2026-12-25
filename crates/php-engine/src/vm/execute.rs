@@ -3125,7 +3125,7 @@ impl Vm<'_> {
                                     if i < frame.num_args as usize && !val.is_undef() {
                                         if let Some(ty) =
                                             frame.func.params.get(i).and_then(|p| p.ty.as_ref())
-                                            && !super::calls::accepts_plain_value_cached(
+                                            && !super::calls::accepts_received_value(
                                                 ty,
                                                 val,
                                                 oa.param_ce_cache.get(i),

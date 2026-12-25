@@ -39,11 +39,12 @@ use super::abi::{
     jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
     jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
     jit_new_plain_obj, jit_num_arith, jit_num_cmp, jit_prepare_closure_call,
-    jit_prepare_method_call, jit_reset_frameless_slots, jit_restore_closure_obj,
-    jit_resume_materialized_parent, jit_rope_op, jit_static_return_matches, jit_str_eq_raw,
-    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
-    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
-    jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    jit_prepare_method_call, jit_reference_matches, jit_reset_frameless_slots,
+    jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op,
+    jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with,
+    jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr,
+    jit_substr_compare, jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw,
+    jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -1056,79 +1057,55 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::Recv => {
+            Opcode::Recv | Opcode::RecvInit => {
                 if let Operand::Cv(cv) = op.result
                     && let Some(param) = func.params.get(cv as usize)
-                    && !param.by_ref
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let cached_ce = oa
-                        .param_ce_cache
-                        .get(cv as usize)
-                        .map_or(0, std::cell::Cell::get);
-                    let decl_ce = param
-                        .ty
-                        .as_ref()
-                        .and_then(|ty| resolve_single_type_class_id(vm, scope_id, ty));
-                    emit_guard_param_present_and_typed(
-                        &mut a,
-                        abi,
-                        cv,
-                        param.ty.as_ref(),
-                        cached_ce,
-                        decl_ce,
-                        slow,
-                    );
-                } else {
-                    emit_op_slow(
-                        &mut a,
-                        mode,
-                        ip,
-                        ip + 1,
-                        &op_labels,
-                        lbl_dispatch_ip,
-                        lbl_exit_interp,
-                        lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
-                    );
-                }
-                ip += 1;
-            }
-
-            Opcode::RecvInit => {
-                if let Operand::Cv(cv) = op.result
-                    && let Some(param) = func.params.get(cv as usize)
-                    && !param.by_ref
-                    && let Operand::Const(ci) = op.op2
-                    && let Some(lit) = literals.get(ci as usize)
-                    && (is_inline_literal_copyable(lit) || matches!(lit, Zval::Arr(_)))
-                {
-                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    let lbl_present = a.label();
-                    let lbl_done = a.label();
+                    let done = a.label();
                     a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-                    a.b_cond(Cond::Ne, lbl_present);
-                    if is_inline_literal_copyable(lit) {
-                        emit_load_const_cloned(&mut a, abi, lit, RET0, RET1, lbl_stub_clone);
-                    } else {
-                        load_lits(&mut a, MJ_SCR3);
-                        a.ldp_slot(RET0, RET1, MJ_SCR3, ci, MJ_SCR4);
-                        a.bl(lbl_stub_clone);
+                    // Only a missing argument needs its default. A supplied
+                    // argument can skip even a deferred default expression.
+                    if op.code == Opcode::RecvInit
+                        && let Operand::Const(ci) = op.op2
+                        && let Some(lit) = literals.get(ci as usize)
+                        && (is_inline_literal_copyable(lit) || matches!(lit, Zval::Arr(_)))
+                    {
+                        let present = a.label();
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Ne, present);
+                        if is_inline_literal_copyable(lit) {
+                            emit_load_const_cloned(&mut a, abi, lit, RET0, RET1, lbl_stub_clone);
+                        } else {
+                            load_lits(&mut a, MJ_SCR3);
+                            a.ldp_slot(RET0, RET1, MJ_SCR3, ci, MJ_SCR4);
+                            a.bl(lbl_stub_clone);
+                        }
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
+                        a.b(done);
+                        a.bind(present);
+                    } else if param.ty.is_none() {
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Eq, slow);
                     }
-                    a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
-                    a.b(lbl_done);
-                    a.bind(lbl_present);
                     if let Some(ty) = param.ty.as_ref() {
-                        let cached_ce = oa
-                            .param_ce_cache
-                            .get(cv as usize)
-                            .map_or(0, std::cell::Cell::get);
-                        let decl_ce = resolve_single_type_class_id(vm, scope_id, ty);
-                        emit_guard_loaded_type(&mut a, abi, cv, ty, cached_ce, decl_ce, slow);
+                        // Both typed guards reject Undef, so a missing required
+                        // argument or deferred default resumes at this receive.
+                        if param.by_ref {
+                            a.slot_addr(ARG0, MJ_SLOTS, cv);
+                            a.mov_imm64(ARG1, ty.mask as u64);
+                            a.call_abs(CALL_TMP, jit_reference_matches as *const () as usize);
+                            a.cbz(RET0, slow);
+                        } else {
+                            let cached_ce = oa
+                                .param_ce_cache
+                                .get(cv as usize)
+                                .map_or(0, std::cell::Cell::get);
+                            let decl_ce = resolve_single_type_class_id(vm, scope_id, ty);
+                            emit_guard_loaded_type(&mut a, abi, cv, ty, cached_ce, decl_ce, slow);
+                        }
                     }
-                    a.bind(lbl_done);
+                    a.bind(done);
                 } else {
                     emit_op_slow(
                         &mut a,
@@ -8456,24 +8433,6 @@ fn resolve_single_type_class_id(
             }
         }
         _ => None,
-    }
-}
-
-fn emit_guard_param_present_and_typed(
-    a: &mut Assembler,
-    abi: &ZvalAbi,
-    cv: u32,
-    ty: Option<&TypeDecl>,
-    cached_ce: u32,
-    decl_ce: Option<ClassId>,
-    slow: Label,
-) {
-    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
-    if let Some(ty) = ty {
-        emit_guard_loaded_type(a, abi, cv, ty, cached_ce, decl_ce, slow);
-    } else {
-        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-        a.b_cond(Cond::Eq, slow);
     }
 }
 
