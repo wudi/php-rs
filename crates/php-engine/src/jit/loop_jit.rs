@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::abi::{
-    ExpectedCapture, LoopExit, ZvalAbi, jit_array_count, jit_check_obj_class,
+    ExpectedCapture, LoopExit, ZvalAbi, jit_array_count, jit_bind_packed_row, jit_check_obj_class,
     jit_concat_prefix_int, jit_foreach_enter, jit_foreach_sync, jit_foreach_sync_obj,
     jit_hashmap_prefix_int_add, jit_materialize_foreach_iter, jit_obj_prop_ptr,
     jit_packed_read_view, jit_packed_write_view, jit_resolve_declared_prop,
@@ -795,12 +795,43 @@ pub(crate) fn compile_loop(
     }
     let fe_obj_cv_id = standalone_fe_obj_cv.map(|(cv, _)| cv);
 
-    // Verify all hoisted array/object CVs are truly loop-invariant (never reassigned in loop).
-    for &cv in array_read_cvs
-        .iter()
-        .chain(array_write_cvs.iter())
-        .chain(array_count_cvs.iter())
-    {
+    // A row loaded at the loop header dominates its uses but its buffer
+    // changes on every iteration. All other array views remain invariant.
+    let mut row_binding = None;
+    for &cv in &array_read_cvs {
+        if written_cvs.contains(&cv) {
+            if row_binding.is_some() || read_cvs.contains(&cv) {
+                return None;
+            }
+            let Zval::Arr(row) = frame.slots.get(cv as usize)? else {
+                return None;
+            };
+            if !row.is_packed() {
+                return None;
+            }
+            let fetch = packed_row_fetch(&ops[header_ip..=backedge_ip], cv)?;
+            // Sample the actual columns, not just element zero. Do not
+            // specialize a loop that would already exit on the sampled row.
+            // Each native load still checks its own index and element tag.
+            for read in &ops[header_ip + fetch + 2..=backedge_ip] {
+                if read.code != Opcode::FetchDimR {
+                    continue;
+                }
+                let Zval::Long(key) = (match read.op2 {
+                    Operand::Const(i) => literals.get(i as usize)?,
+                    Operand::Cv(i) => frame.slots.get(i as usize)?,
+                    _ => return None,
+                }) else {
+                    return None;
+                };
+                if !row.query_int(*key, |v| matches!(v, Zval::Long(_)))? {
+                    return None;
+                }
+            }
+            row_binding = Some((header_ip + fetch, cv));
+        }
+    }
+    for &cv in array_write_cvs.iter().chain(array_count_cvs.iter()) {
         if written_cvs.contains(&cv) {
             return None;
         }
@@ -873,6 +904,9 @@ pub(crate) fn compile_loop(
     let mut float_array_cvs: HashSet<u32> = HashSet::new();
     let mut bool_array_cvs: HashSet<u32> = HashSet::new();
     for &arr_cv in array_read_cvs.iter().chain(array_write_cvs.iter()) {
+        if row_binding.is_some_and(|(_, row)| row == arr_cv) {
+            continue;
+        }
         let sample = match frame.slots.get(arr_cv as usize) {
             Some(Zval::Arr(arr)) => arr.query(&crate::array::Key::Int(0), |v| match v {
                 Zval::Double(_) => 1u8,
@@ -996,7 +1030,8 @@ pub(crate) fn compile_loop(
 
     // If any loop body statement performs a C-ABI helper call, verify no Float CVs
     // (XMM registers are caller-saved on System V AMD64) and no TMP lives across a C call.
-    let has_body_c_calls = deferred_concats.values().any(|p| p.hashmap.is_some());
+    let has_body_c_calls =
+        row_binding.is_some() || deferred_concats.values().any(|p| p.hashmap.is_some());
     if has_body_c_calls {
         if cv_map.values().any(|c| c.ty == ValType::Float) {
             return None;
@@ -1066,6 +1101,9 @@ pub(crate) fn compile_loop(
         let ptr_loc = fa.gpr();
         let len_loc = fa.gpr();
         packed_views.insert(arr_cv, (ptr_loc, len_loc, false));
+        if row_binding.is_some_and(|(_, row)| row == arr_cv) {
+            continue;
+        }
         hoisted.push(Hoisted::PackedRead {
             arr_cv,
             ptr_loc,
@@ -2043,8 +2081,15 @@ pub(crate) fn compile_loop(
                 if operand_type(op.op2, literals, &cv_map, &tmps.locs)? != ValType::Int {
                     return None;
                 }
-                let live = collect_live_tmps_for_op(op, &tmps.locs);
-                let deopt = make_deopt(ip, active_nested_fe, live, &mut a);
+                let bind = row_binding.filter(|&(fetch, _)| fetch == ip);
+                let deopt = if bind.is_some() {
+                    // Only a pure index calculation can precede the binding.
+                    // Restart it instead of recovering a caller-saved TMP.
+                    make_deopt(header_ip, None, Vec::new(), &mut a)
+                } else {
+                    let live = collect_live_tmps_for_op(op, &tmps.locs);
+                    make_deopt(ip, active_nested_fe, live, &mut a)
+                };
                 load_int_operand(&mut a, SCR0, op.op2, literals, &cv_map, &tmps.locs)?;
                 load_gpr(&mut a, SCR1, len_loc);
                 // Unsigned compare `idx >= len` catches both negative and out-of-bounds!
@@ -2052,6 +2097,17 @@ pub(crate) fn compile_loop(
                 a.b_cond(Cond::Hs, deopt);
                 load_gpr(&mut a, SCR1, ptr_loc);
                 a.add_lsl(SCR1, SCR1, SCR0, 4); // &ptr[idx]
+                if let Some((_, row)) = bind {
+                    let &(row_ptr, row_len, _) = packed_views.get(&row)?;
+                    a.mov(ARG0, SCR1);
+                    a.slot_addr(ARG1, REG_SLOTS, row);
+                    a.call_abs(SCR_CALL, jit_bind_packed_row as *const () as usize);
+                    a.cbz(RET0, deopt);
+                    store_gpr(&mut a, row_ptr, RET0);
+                    store_gpr(&mut a, row_len, RET1);
+                    ip += 2; // FetchDimR + Assign
+                    continue;
+                }
                 a.ldrb(SCR2, SCR1, 0);
 
                 // Peek consumer to see if Bool or Int or Float is expected!
@@ -2611,6 +2667,53 @@ pub(crate) fn compile_loop(
 }
 
 // ---- Helper Analysis Functions ---------------------------------------------
+
+/// Prove that the body binds one read-only row before any use. No branch
+/// can enter the binding or skip it. Requiring each temporary to be consumed
+/// immediately keeps caller-saved registers dead across the helper and makes
+/// the existing operand-only side-exit maps sufficient for later reads.
+fn packed_row_fetch(body: &[Op], row: u32) -> Option<usize> {
+    use Opcode::*;
+    let row = Operand::Cv(row);
+    let fetch = usize::from(body.first()?.code == FusedBitAndFetchDim);
+    let load = body.get(fetch)?;
+    let assign = body.get(fetch + 1)?;
+    if load.code != FetchDimR
+        || load.op1 == row
+        || !matches!(load.result, Operand::Tmp(_))
+        || assign.code != Assign
+        || assign.op1 != row
+        || assign.op2 != load.result
+        || !assign.result.is_unused()
+    {
+        return None;
+    }
+    let mut pending = None;
+    for (i, op) in body.iter().enumerate() {
+        for operand in [op.op1, op.op2] {
+            if matches!(operand, Operand::Tmp(_)) && pending.take() != Some(operand) {
+                return None;
+            }
+        }
+        if pending.is_some() {
+            return None;
+        }
+        pending = matches!(op.result, Operand::Tmp(_)).then_some(op.result);
+        if i <= fetch + 1 {
+            continue;
+        }
+        match op.code {
+            FetchDimR if op.op1 == row => {}
+            Assign if op.op1 != row && op.result.is_unused() => {}
+            AssignOp if op.numeric_target().is_some() => {}
+            PreInc | PostInc | PreDec | PostDec if op.result.is_unused() => {}
+            Add | Sub | Mul | BwAnd | BwOr | BwXor | IsSmaller | IsSmallerOrEqual => {}
+            Jmp | JmpZ | JmpNz if i + 1 == body.len() => {}
+            _ => return None,
+        }
+    }
+    pending.is_none().then_some(fetch)
+}
 
 fn note_read(op: Operand, read_cvs: &mut HashSet<u32>) {
     if let Operand::Cv(cv) = op {

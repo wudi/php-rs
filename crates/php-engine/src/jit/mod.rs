@@ -1813,6 +1813,67 @@ mod tests {
     }
 
     #[test]
+    fn osr_rebinds_packed_rows_and_preserves_the_last_owner() {
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                $rows = [[1, 2], [3, 4], [5, 6], [7, 8]];
+                $sum = 0;
+                for ($i = 0; $i < 100; ++$i) {
+                    $row = $rows[$i & 3];
+                    $sum += $row[0];
+                    $sum += $row[1];
+                }
+                $row[0] = 99;
+                echo $sum, ',', $row[1], ',', $rows[3][0];",
+                "packed row binding"
+            ),
+            "900,8,7"
+        );
+    }
+
+    #[test]
+    fn cached_row_loop_accepts_fresh_frames_without_recompiling() {
+        let mut src = String::from(
+            "<?php
+            function sum_rows($rows) {
+                $sum = 0;
+                for ($i = 0; $i < 128; ++$i) {
+                    $row = $rows[$i];
+                    $sum += $row[1];
+                }
+                return $sum;
+            }
+            $rows = array_fill(0, 128, [0.5, 3]);",
+        );
+        // No caller loop: only the callee can increment the OSR counter.
+        src.push_str(&"echo sum_rows($rows), ',';".repeat(80));
+        let before = super::TEST_COMPILED_LOOPS.get();
+        assert_eq!(eval_php(&src), "384,".repeat(80));
+        assert_eq!(super::TEST_COMPILED_LOOPS.get() - before, 1);
+    }
+
+    #[test]
+    fn osr_row_exit_keeps_prior_updates_and_the_current_row() {
+        assert_eq!(
+            eval_php_assert_jit(
+                "<?php
+                $rows = array_fill(0, 80, [1, 2]);
+                $rows[79] = [5, '7'];
+                $sum = 0;
+                for ($i = 0; $i < 80; ++$i) {
+                    $row = $rows[$i];
+                    $sum += $row[0];
+                    $sum += $row[1];
+                }
+                echo $sum, ',', $row[0], ',', $row[1];",
+                "packed row side exit"
+            ),
+            "249,5,7"
+        );
+    }
+
+    #[test]
     fn osr_loop_jit_end_to_end_correctness() {
         // 1. Arith loop + empty loop
         assert_eq!(

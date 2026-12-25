@@ -488,6 +488,43 @@ pub(crate) struct PackedView {
     pub(crate) len: usize,
 }
 
+impl PackedView {
+    const MISS: Self = Self {
+        ptr: std::ptr::null_mut(),
+        len: 0,
+    };
+}
+
+/// Bind a read-only row at the start of an iteration. The caller bounds
+/// checks the source in a pinned packed view and supplies a distinct CV.
+/// A miss leaves the old CV intact. On success the frame owns the row, so
+/// every subsequent side exit already sees the correct array and COW count.
+pub(crate) unsafe extern "C" fn jit_bind_packed_row(
+    source: *const ArraySlot<Zval>,
+    dst: *mut Zval,
+) -> PackedView {
+    let Zval::Arr(row) = (unsafe { &**source }) else {
+        return PackedView::MISS;
+    };
+    let Some((ptr, len)) = row.jit_packed_slice_ptr() else {
+        return PackedView::MISS;
+    };
+    // A cached loop may enter on the first iteration of a fresh frame.
+    // Never release a last owner or write through a reference here.
+    match unsafe { &mut *dst } {
+        Zval::Arr(old) if ArrayHandle::strong_count(old) > 1 => {
+            if !ArrayHandle::ptr_eq(old, row) {
+                *old = row.clone();
+            }
+        }
+        slot @ (Zval::Undef | Zval::Null | Zval::Long(_) | Zval::Bool(_) | Zval::Double(_)) => {
+            *slot = Zval::Arr(row.clone());
+        }
+        _ => return PackedView::MISS,
+    }
+    PackedView { ptr, len }
+}
+
 /// Resolve a loop-invariant array (or reference to array) for packed READS.
 /// Returns `ptr == null` if the value is not a packed inline `ZArray`.
 pub(crate) unsafe extern "C" fn jit_packed_read_view(slot: *const Zval) -> PackedView {
@@ -507,10 +544,7 @@ pub(crate) unsafe extern "C" fn jit_packed_read_view(slot: *const Zval) -> Packe
     };
     match view {
         Some((ptr, len)) => PackedView { ptr, len },
-        None => PackedView {
-            ptr: std::ptr::null_mut(),
-            len: 0,
-        },
+        None => PackedView::MISS,
     }
 }
 
@@ -533,10 +567,7 @@ pub(crate) unsafe extern "C" fn jit_packed_write_view(slot: *mut Zval) -> Packed
     };
     match view {
         Some((ptr, len)) => PackedView { ptr, len },
-        None => PackedView {
-            ptr: std::ptr::null_mut(),
-            len: 0,
-        },
+        None => PackedView::MISS,
     }
 }
 

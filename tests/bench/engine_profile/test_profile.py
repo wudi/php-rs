@@ -127,6 +127,13 @@ class Attribution(unittest.TestCase):
         unrelated = ["<php_engine::vm::Vm>::gen_resume_inner_extra", "/vm/generator.rs", 9]
         self.assertEqual(native_info([unrelated], [])["work"], "other")
 
+    def test_packed_row_binding(self):
+        bind = ["php_engine::jit::abi::jit_bind_packed_row", "abi.rs", 1]
+        info = native_info([bind], [])
+        self.assertEqual((info["work"], info["detail"]), ("arrays", "row-bind"))
+        clone = ["<php_engine::array::ArrayHandle>::clone", "", 0]
+        self.assertEqual(native_info([clone, bind], [])["work"], "ownership")
+
     def test_native_precedence(self):
         caller = ["<php_engine::array::ArrayBody>::find", "array.rs", 12]
         for name, work in [

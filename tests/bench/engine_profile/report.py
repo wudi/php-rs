@@ -91,6 +91,7 @@ NATIVE_RULES = [
     ("ownership", "refcount", r"::kernel::rc::|::(?:strong_count|weak_count|refcount|drop_last)$|jit_zval_(?:clone|drop)"),
     ("ownership", "copy", r"(?:^|::)_*(?:memcpy|memmove|platform_memmove|copy_nonoverlapping|clone|clone_from)$|::Zval>::(?:deref|unref)$"),
     ("ownership", "drop", r"::(?:drop_in_place|drop_glue)::<php_engine::(?:zval|object|array|kernel)::|^<php_engine::(?:zval|object|kernel::string)::.*::drop$"),
+    ("arrays", "row-bind", r"::jit::abi::jit_bind_packed_row$"),
     ("arrays", "hash", r"^<?(?:hashbrown::|std::collections::hash::)"),
     ("arrays", "table", r"^<*php_engine::array(?:::|_)|::(?:array_key_exists_fast|query_plain_dimension|DimensionRead>::|jit_(?:array_|fe_|fetch_dim|assign_dim|unset_dim|isset_dim|init_array|packed_))"),
     ("types", "type", r"::(?:typecheck|types|coerce)::|::(?:type_check|verify_type|check_type|coerce_|to_zstr|to_long|is_numeric_string|jit_(?:type_check|cast_|instanceof))"),
