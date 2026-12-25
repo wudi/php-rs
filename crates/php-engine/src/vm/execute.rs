@@ -5101,11 +5101,70 @@ impl Vm<'_> {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline]
-    fn can_fuse_jit_call_tail(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
+    fn can_fuse_jit_next_op(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
         !self.timer.armed()
             && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
             && self.delayed_oom.is_none()
             && self.can_fuse_next_op(fi, cursor)
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    fn jit_has_pending_events(&self) -> bool {
+        self.exception.is_some()
+            || self.exiting
+            || self.bailout
+            || self.abandoning
+            || self.delayed_oom.is_some()
+            || self.safepoint.get() != 0
+            || crate::builtins::pcntl::interrupt_requested()
+    }
+
+    /// Continue in the VM when the loop body consists of a single echo.
+    /// Both operations can run PHP. Publish each site before entering it and
+    /// return to finish_opcode at that site if it leaves any events pending.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    fn jit_fetch_and_echo<'a>(&mut self, fi: usize, cursor: &mut DispatchCursor<'a>, echo: &'a Op) {
+        let fetch = cursor.op;
+        let ip = cursor.ip;
+        let repeats = cursor
+            .ops
+            .get(ip + 2)
+            .is_some_and(|jump| jump.code == Opcode::Jmp && jump.jmp as usize == ip);
+        loop {
+            self.op_fe_fetch(fi, fetch);
+            if cursor.timeout_countdown <= 1
+                || self.abandoning
+                || !self.can_fuse_jit_next_op(fi, cursor)
+            {
+                return;
+            }
+            cursor.ip = ip + 1;
+            cursor.op = echo;
+            cursor.timeout_countdown -= 1;
+            self.frames[fi].ip = ip as u32 + 2;
+            self.op_echo(fi, echo);
+
+            // Charge both ECHO and the backedge. Leave the jump to native
+            // code when the budget is spent or a callback armed a timer.
+            if !repeats
+                || cursor.timeout_countdown <= 2
+                || self.abandoning
+                || !self.can_fuse_jit_next_op(fi, cursor)
+            {
+                return;
+            }
+            cursor.ip = ip;
+            cursor.op = fetch;
+            cursor.timeout_countdown -= 2;
+            self.frames[fi].ip = ip as u32 + 1;
+        }
     }
 
     /// Continue a pending call across consecutive value sends. The JIT can
@@ -5228,7 +5287,7 @@ impl Vm<'_> {
                 self.try_path_builtin(fi, &mut cursor)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
-                if self.can_fuse_jit_call_tail(fi, &cursor) =>
+                if self.can_fuse_jit_next_op(fi, &cursor) =>
             {
                 self.try_jit_call_tail(fi, &mut cursor)
             }
@@ -5237,6 +5296,13 @@ impl Vm<'_> {
                     return (ip + 1, 0);
                 }
                 false
+            }
+            Opcode::FeFetchR
+                if let Some(echo) = ops.get(ip + 1)
+                    && echo.code == Opcode::Echo =>
+            {
+                self.jit_fetch_and_echo(fi, &mut cursor, echo);
+                true
             }
             Opcode::DoFcall => self.try_fast_do_fcall_user(fi, op),
             _ => false,
@@ -5266,7 +5332,7 @@ impl Vm<'_> {
                         | Opcode::DoFcall
                 )
                 && !self.abandoning
-                && self.can_fuse_jit_call_tail(fi, &cursor)
+                && self.can_fuse_jit_next_op(fi, &cursor)
                 && !self.frames[fi].calls.is_empty()
             {
                 let mut tail = DispatchCursor {
@@ -5299,21 +5365,19 @@ impl Vm<'_> {
             if self.frames.len() != depth {
                 return (0, 2);
             }
-            let next_ip = self.frames[fi].ip as usize;
-            if self.exception.is_some()
-                || self.exiting
-                || self.bailout
-                || self.abandoning
-                || self.delayed_oom.is_some()
-                || self.safepoint.get() != 0
-                || crate::builtins::pcntl::interrupt_requested()
-            {
-                return (next_ip, 1);
-            }
-            return (next_ip, 0);
+            return (
+                self.frames[fi].ip as usize,
+                usize::from(self.jit_has_pending_events()),
+            );
         }
         if self.frames.len() < depth {
             return (0, 2);
+        }
+        // The bridge owns a local countdown. With no events and no poll
+        // due, finish_opcode would only read the IP and decrement that
+        // discarded counter. Check for pending work once on this path.
+        if cursor.timeout_countdown > 1 && !self.jit_has_pending_events() {
+            return (self.frames[fi].ip as usize, 0);
         }
         let mut timeout_countdown = cursor.timeout_countdown;
         let Some(next_ip) = self.finish_opcode(fi, &oa, &cursor, false, &mut timeout_countdown)
@@ -5326,17 +5390,7 @@ impl Vm<'_> {
         if self.frames.len() != depth {
             return (0, 2);
         }
-        if self.exception.is_some()
-            || self.exiting
-            || self.bailout
-            || self.abandoning
-            || self.delayed_oom.is_some()
-            || self.safepoint.get() != 0
-            || crate::builtins::pcntl::interrupt_requested()
-        {
-            return (next_ip, 1);
-        }
-        (next_ip, 0)
+        (next_ip, usize::from(self.jit_has_pending_events()))
     }
 
     fn run_observed_ops(&mut self, fi: usize, oa: &OpArrayRef, can_optimize: bool) {
@@ -7207,20 +7261,7 @@ impl Vm<'_> {
             }
 
             IncludeOrEval => self.op_include_or_eval(fi, op),
-            Echo => {
-                let v = self.rd(fi, op.op1);
-                match &v {
-                    Zval::Str(s) => {
-                        let s = s.clone();
-                        self.echo_bytes(&s);
-                    }
-                    v => {
-                        if let Some(s) = self.to_zstr(v) {
-                            self.echo_bytes(&s);
-                        }
-                    }
-                }
-            }
+            Echo => self.op_echo(fi, op),
             Exit => {
                 // Older bytecode has a dedicated Exit opcode.
                 let args: Vec<Zval> = if op.op1.is_unused() {
@@ -8106,6 +8147,21 @@ impl Vm<'_> {
                 // left the element's reference in the slot
                 let v = self.rd_raw(fi, o);
                 self.set(fi, op.result, v);
+            }
+        }
+    }
+
+    fn op_echo(&mut self, fi: usize, op: &Op) {
+        let v = self.rd(fi, op.op1);
+        match &v {
+            Zval::Str(s) => {
+                let s = s.clone();
+                self.echo_bytes(&s);
+            }
+            v => {
+                if let Some(s) = self.to_zstr(v) {
+                    self.echo_bytes(&s);
+                }
             }
         }
     }
