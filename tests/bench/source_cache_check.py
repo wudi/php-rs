@@ -136,6 +136,7 @@ CORPUS = (
     'arrays/nested_reference_append.php', 'oop/declared_row_transfer.php',
     'functions/receive_references.php', 'functions/reference_frames.php',
     'functions/jit_call_prefix.php', 'generators/foreach_echo.php',
+    'control_flow/jit_string_comparisons.php',
     'functions/forward_argument_guards.php', 'functions/forward_weak_transitions.php',
     'functions/forward_conversion_edges.php', 'functions/return_conversion_exception.php',
     'functions/local_return_ownership.php', 'functions/closure_literal_guards.php',

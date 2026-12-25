@@ -38,13 +38,13 @@ use super::abi::{
     jit_fe_reset_r_inline, jit_fetch_class_name, jit_fetch_dim_r, jit_fetch_obj_r_poly,
     jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
     jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_num_arith, jit_num_cmp, jit_prepare_closure_call,
-    jit_prepare_method_call, jit_reference_matches, jit_reset_frameless_slots,
-    jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op,
-    jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with,
-    jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr,
-    jit_substr_compare, jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw,
-    jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    jit_new_plain_obj, jit_num_arith, jit_prepare_closure_call, jit_prepare_method_call,
+    jit_reference_matches, jit_reset_frameless_slots, jit_restore_closure_obj,
+    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_static_return_matches,
+    jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos,
+    jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare,
+    jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -3245,79 +3245,43 @@ fn emit_method_code(
                     if !fuse_branch && op.op1 != op.result && op.op2 != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    let cmp_kind: u64 = match op.code {
-                        Opcode::IsSmaller => 0,
-                        Opcode::IsSmallerOrEqual => 1,
-                        Opcode::IsEqual => 2,
-                        _ => 3,
-                    };
-                    let lbl_num_fallback = a.label();
-                    let lbl_res_true = a.label();
-                    let lbl_res_false = a.label();
-                    emit_load_long_or_slow(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op1,
-                        MJ_SCR0,
-                        MJ_SCR3,
-                        lbl_num_fallback,
-                    );
-                    emit_load_long_or_slow(
-                        &mut a,
-                        abi,
-                        literals,
-                        op.op2,
-                        MJ_SCR1,
-                        MJ_SCR3,
-                        lbl_num_fallback,
-                    );
-                    a.cmp(MJ_SCR0, MJ_SCR1);
-                    let cond = match op.code {
-                        Opcode::IsSmaller => Cond::Lt,
-                        Opcode::IsSmallerOrEqual => Cond::Le,
-                        Opcode::IsEqual => Cond::Eq,
-                        _ => Cond::Ne,
-                    };
-                    a.b_cond(cond, lbl_res_true);
-                    a.b(lbl_res_false);
-
-                    a.bind(lbl_num_fallback);
-                    emit_operand_ptr(&mut a, op.op1, ARG0);
-                    emit_operand_ptr(&mut a, op.op2, ARG1);
-                    a.mov_imm64(ARG2, cmp_kind);
-                    a.call_abs(CALL_TMP, jit_num_cmp as *const () as usize);
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Eq, slow);
-                    a.cbnz(RET0, lbl_res_true);
-
-                    if fuse_branch {
-                        let branch = &ops[ip + 1];
-                        let target = branch.jmp as usize;
-                        let lbl_done = a.label();
-                        a.bind(lbl_res_false);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    let yes = a.label();
+                    let no = a.label();
+                    emit_loose_comparison(&mut a, abi, literals, op, yes, no, slow);
+                    // A numeric literal rules out string pairs. On either
+                    // success edge the other operand needs no drop.
+                    let numeric_tmp = match (op.op1, op.op2) {
+                        (Operand::Tmp(t), Operand::Const(i))
+                        | (Operand::Const(i), Operand::Tmp(t))
+                            if matches!(literals[i as usize], Zval::Long(_) | Zval::Double(_)) =>
+                        {
+                            Some(t)
                         }
-                        if let Operand::Tmp(t) = op.op2 {
+                        _ => None,
+                    };
+                    let done = a.label();
+                    for (label, value) in [(no, false), (yes, true)] {
+                        a.bind(label);
+                        if let Some(t) = numeric_tmp {
                             emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        if branch.code == Opcode::JmpZ {
-                            a.b(op_labels[target]);
                         } else {
-                            a.b(lbl_done);
+                            emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
                         }
-                        a.bind(lbl_res_true);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        if fuse_branch {
+                            let branch = &ops[ip + 1];
+                            if value == (branch.code == Opcode::JmpNz) {
+                                a.b(op_labels[branch.jmp as usize]);
+                                continue;
+                            }
+                        } else {
+                            emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, value);
                         }
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        if !value {
+                            a.b(done);
                         }
-                        if branch.code == Opcode::JmpNz {
-                            a.b(op_labels[target]);
-                        }
-                        a.bind(lbl_done);
+                    }
+                    a.bind(done);
+                    if fuse_branch {
                         bind_fused_interior(
                             &mut a,
                             mode,
@@ -3327,26 +3291,6 @@ fn emit_method_code(
                         );
                         ip += 2;
                         continue;
-                    } else {
-                        let lbl_done = a.label();
-                        a.bind(lbl_res_false);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, false);
-                        a.b(lbl_done);
-                        a.bind(lbl_res_true);
-                        if let Operand::Tmp(t) = op.op1 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        if let Operand::Tmp(t) = op.op2 {
-                            emit_store_undef(&mut a, abi, MJ_SLOTS, t);
-                        }
-                        emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
-                        a.bind(lbl_done);
                     }
                 } else {
                     emit_op_slow(
@@ -3831,11 +3775,6 @@ fn emit_method_code(
                             &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
                         );
                     } else {
-                        // Loose `Case`: handle exact same-tag `Long == Long` or `Str == Str` (non-numeric) inline!
-                        // If both are strings, note PHP 8 loose string == string checks numeric strings too;
-                        // if byte-identical (`jit_str_eq_raw == 1`), ALWAYS equal! Otherwise slow ONLY if numeric,
-                        // or even simpler: for `Case` with literal non-numeric string `op2` (like `'href'`, `'A'`),
-                        // if `op1` is a `Str`, loose `==` is IDENTICAL to byte equality!!
                         let const_bool_op1 = match op.op1 {
                             Operand::Const(ci) => match literals.get(ci as usize) {
                                 Some(Zval::Bool(b)) => Some(*b),
@@ -3843,13 +3782,6 @@ fn emit_method_code(
                             },
                             _ => None,
                         };
-                        let non_numeric_str_const = matches!(
-                            op.op2,
-                            Operand::Const(ci) if matches!(
-                                &literals[ci as usize],
-                                Zval::Str(s) if !s.as_bytes().iter().any(|b| b.is_ascii_digit())
-                            )
-                        );
                         if let Some(expected_bool) = const_bool_op1 {
                             // `switch (true) { case <bool_expr>: ... }` (e.g. Symfony YAML `Inline::dump`)!
                             emit_load_operand_tag(&mut a, literals, op.op2, MJ_SCR0, MJ_SCR3);
@@ -3860,24 +3792,8 @@ fn emit_method_code(
                             a.cmp_w_imm(MJ_SCR0, u16::from(expected_bool));
                             a.b_cond(Cond::Eq, lbl_eq);
                             a.b(lbl_ne);
-                        } else if non_numeric_str_const {
-                            emit_load_operand_tag(&mut a, literals, op.op1, MJ_SCR0, MJ_SCR3);
-                            a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-                            a.b_cond(Cond::Hs, slow);
-                            emit_strict_identity(
-                                &mut a, abi, literals, op.op1, op.op2, lbl_eq, lbl_ne, slow,
-                            );
                         } else {
-                            // Integer-to-integer loose equality fast path.
-                            emit_load_long_or_slow(
-                                &mut a, abi, literals, op.op1, MJ_SCR0, MJ_SCR3, slow,
-                            );
-                            emit_load_long_or_slow(
-                                &mut a, abi, literals, op.op2, MJ_SCR1, MJ_SCR3, slow,
-                            );
-                            a.cmp(MJ_SCR0, MJ_SCR1);
-                            a.b_cond(Cond::Eq, lbl_eq);
-                            a.b(lbl_ne);
+                            emit_loose_comparison(&mut a, abi, literals, op, lbl_eq, lbl_ne, slow);
                         }
                     }
                     if fuse_branch {
@@ -8878,6 +8794,66 @@ fn emit_read_owned_value(
         }
         _ => unreachable!(),
     }
+}
+
+/// Ordinary comparisons consume both temporaries, while CASE retains the
+/// subject. Route to the caller's cleanup only after both inputs are known
+/// to be numbers or both are strings.
+fn emit_loose_comparison(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    op: &Op,
+    yes: Label,
+    no: Label,
+    slow: Label,
+) {
+    let (cond, kind) = match op.code {
+        Opcode::IsSmaller => (Cond::Lt, 0),
+        Opcode::IsSmallerOrEqual => (Cond::Le, 1),
+        Opcode::IsEqual | Opcode::Case => (Cond::Eq, 2),
+        Opcode::IsNotEqual => (Cond::Ne, 3),
+        _ => unreachable!(),
+    };
+    // A literal without digits cannot be numeric. Once the other
+    // operand is known to be a string, equality is byte equality.
+    if matches!(op.code, Opcode::IsEqual | Opcode::IsNotEqual | Opcode::Case)
+        && let (Operand::Const(i), other) | (other, Operand::Const(i)) = (op.op1, op.op2)
+        && let Zval::Str(s) = &literals[i as usize]
+        && !s.as_bytes().iter().any(u8::is_ascii_digit)
+    {
+        emit_load_operand_tag(a, literals, other, MJ_SCR0, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Hs, slow);
+        let (eq, ne) = if op.code == Opcode::IsNotEqual {
+            (no, yes)
+        } else {
+            (yes, no)
+        };
+        emit_strict_identity(a, abi, literals, op.op1, op.op2, eq, ne, slow);
+        return;
+    }
+    let can_be_long = |v| match v {
+        Operand::Const(i) => matches!(literals[i as usize], Zval::Long(_)),
+        _ => true,
+    };
+    if can_be_long(op.op1) && can_be_long(op.op2) {
+        let fallback = a.label();
+        emit_load_long_or_slow(a, abi, literals, op.op1, MJ_SCR0, MJ_SCR3, fallback);
+        emit_load_long_or_slow(a, abi, literals, op.op2, MJ_SCR1, MJ_SCR3, fallback);
+        a.cmp(MJ_SCR0, MJ_SCR1);
+        a.b_cond(cond, yes);
+        a.b(no);
+        a.bind(fallback);
+    }
+    emit_operand_ptr(a, op.op1, ARG0);
+    emit_operand_ptr(a, op.op2, ARG1);
+    a.mov_imm64(ARG2, kind);
+    a.call_abs(CALL_TMP, jit_scalar_cmp as *const () as usize);
+    a.cmp_imm(RET0, 2);
+    a.b_cond(Cond::Eq, slow);
+    a.cbnz(RET0, yes);
+    a.b(no);
 }
 
 fn emit_load_long_or_slow(

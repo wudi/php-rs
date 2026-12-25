@@ -1493,13 +1493,27 @@ pub(crate) unsafe extern "C" fn jit_case_dispatch(
     oa.case_dispatch.lookup(ip, val).unwrap_or(usize::MAX)
 }
 
-/// Fast numeric comparison (`0 = Lt`, `1 = Le`, `2 = Eq`, `3 = Ne`) for
-/// `Long`/`Double` pairs. Returns `0` = false, `1` = true, `2` = slow path.
-pub(crate) unsafe extern "C" fn jit_num_cmp(a: *const Zval, b: *const Zval, kind: usize) -> usize {
+/// Compare borrowed scalars (`0 = Lt`, `1 = Le`, `2 = Eq`, `3 = Ne`).
+/// Return 2 before consuming anything when VM coercion is required.
+/// The emitter releases any temporary strings after a successful comparison.
+pub(crate) unsafe extern "C" fn jit_scalar_cmp(
+    a: *const Zval,
+    b: *const Zval,
+    kind: usize,
+) -> usize {
     let (fa, fb) = match (unsafe { &*a }, unsafe { &*b }) {
         (Zval::Double(x), Zval::Double(y)) => (*x, *y),
         (Zval::Long(x), Zval::Double(y)) => (*x as f64, *y),
         (Zval::Double(x), Zval::Long(y)) => (*x, *y as f64),
+        (Zval::Str(x), Zval::Str(y)) => {
+            let order = crate::vm::ops::smart_strcmp(x, y);
+            return usize::from(match kind {
+                0 => order < 0,
+                1 => order <= 0,
+                2 => order == 0,
+                _ => order != 0,
+            });
+        }
         (Zval::Long(x), Zval::Long(y)) => {
             let b = match kind {
                 0 => x < y,
