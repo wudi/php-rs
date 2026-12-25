@@ -3117,8 +3117,10 @@ pub(crate) struct FramelessMeta {
 }
 
 /// The low word is the caller IP after the call (zero for synchronous VM
-/// clients). The high word records the supplied count, an optional extra
-/// scalar slot after the locals and the receiver's release convention.
+/// clients). The high word holds the argument count (16 bits), one plus
+/// the caller's temporary receiver slot (14 bits, zero if absent), and two
+/// flags. Compiled callers have at most 512 slots and frameless callees
+/// have at most 128 locals plus one extra argument on VM entry.
 pub(crate) const EXTRA_SCALAR_SLOT: usize = 1 << 63;
 pub(crate) const BORROWED_THIS: usize = 1 << 62;
 
@@ -3126,9 +3128,12 @@ pub(crate) fn pack_frameless_call(
     caller_resume_ip: usize,
     nargs: usize,
     borrowed_this: bool,
+    receiver_tmp: Option<u32>,
 ) -> usize {
-    debug_assert!(u32::try_from(caller_resume_ip).is_ok() && nargs < 1 << 30);
-    (nargs << 32) | caller_resume_ip | if borrowed_this { BORROWED_THIS } else { 0 }
+    debug_assert!(u32::try_from(caller_resume_ip).is_ok() && u16::try_from(nargs).is_ok());
+    let slot = receiver_tmp.map_or(0, |i| i as usize + 1);
+    debug_assert!(slot < 1 << 14 && !(slot != 0 && borrowed_this));
+    (slot << 48) | (nargs << 32) | caller_resume_ip | if borrowed_this { BORROWED_THIS } else { 0 }
 }
 
 /// Packet passed to `jit_frameless_materialize`.
@@ -3203,7 +3208,9 @@ unsafe fn push_materialized_frameless_frame(
     pkt: &MaterializePacket,
     closure_obj: usize,
 ) -> usize {
-    let nargs = ((pkt.call_info & !(EXTRA_SCALAR_SLOT | BORROWED_THIS)) >> 32) as u32;
+    let nargs = (pkt.call_info >> 32) as u16 as u32;
+    let receiver_slot =
+        ((pkt.call_info & !(EXTRA_SCALAR_SLOT | BORROWED_THIS)) >> 48).checked_sub(1);
     let extra_scalar = pkt.call_info & EXTRA_SCALAR_SLOT != 0;
     let num_params = meta.func.num_params();
     let extra_general = if !extra_scalar && (nargs as usize) > num_params {
@@ -3221,6 +3228,16 @@ unsafe fn push_materialized_frameless_frame(
     }
     let this = if pkt.this_obj.is_null() {
         None
+    } else if let Some(slot) = receiver_slot {
+        // Outer frames are already present, including materialized parents.
+        // INIT_METHOD_CALL consumes the object even if the result reuses
+        // its slot. Move it before any PHP code can inspect either frame.
+        let caller = vm.frames.last_mut().unwrap();
+        let Zval::Obj(owner) = std::mem::take(&mut caller.slots[slot]) else {
+            unreachable!("guarded temporary receiver");
+        };
+        debug_assert_eq!(owner.as_ptr(), pkt.this_obj);
+        Some(owner)
     } else if let Some((_, owner)) = vm
         .jit_pending_receiver
         .take_if(|(slots, _)| *slots == pkt.slots as usize)
@@ -3413,6 +3430,11 @@ pub(crate) unsafe extern "C" fn jit_frameless_materialize(
     let saved_closure = std::mem::replace(&mut vm.active_closure_obj, 0);
     crate::kernel::stack::set_active_closure(0);
     vm.jit_materialization_depth += 1;
+    // A committed release resumes after the operation. Run pending
+    // destructors with the complete caller chain before its next instruction.
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+    }
     vm.execute(base);
     vm.jit_materialization_depth -= 1;
     vm.active_closure_obj = saved_closure;

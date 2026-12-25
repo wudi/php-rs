@@ -5579,7 +5579,7 @@ fn analyze_virtual_user_calls(
                 let recv = match op.op1 {
                     Operand::Unused => UserCallReceiver::This,
                     Operand::Cv(cv) => UserCallReceiver::Cv(cv),
-                    Operand::Tmp(t) if !mode.is_frameless() => UserCallReceiver::Tmp(t),
+                    Operand::Tmp(t) => UserCallReceiver::Tmp(t),
                     _ => {
                         i += 1;
                         continue;
@@ -5596,6 +5596,7 @@ fn analyze_virtual_user_calls(
                     let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
                         let (_, m) = ce.methods.get_index(*method_idx)?;
                         if let FuncBody::User(callee_oa) = &m.body
+                            && !m.is_static()
                             && is_frameless_eligible(m, callee_oa)
                         {
                             Some((Some(*ce_id), m.clone(), callee_oa.clone()))
@@ -7297,6 +7298,12 @@ fn emit_virtual_user_call(
     a.mov_imm64(MJ_TIMEOUT, 1);
     a.bind(lbl_timeout_ok);
 
+    // Materialization consumes this slot when it builds the child frame.
+    // Otherwise the native caller releases the receiver on return.
+    let receiver_tmp = match ucall.receiver {
+        UserCallReceiver::Tmp(slot) => Some(slot),
+        _ => None,
+    };
     // If caller is Frameless, link our shadow `FramelessLink` onto `VmStackHeader::frameless_top`
     // so any nested materialization reconstructs the full PHP call stack outermost-to-innermost.
     if let EmitMode::Frameless {
@@ -7354,6 +7361,7 @@ fn emit_virtual_user_call(
             ucall.do_ip + 1,
             ucall.args.len(),
             ucall.receiver == UserCallReceiver::This,
+            receiver_tmp,
         ) as u64,
     );
     a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
@@ -7481,12 +7489,23 @@ fn emit_virtual_user_call(
         a.bind(lbl_not_mat);
     }
 
-    // Drop receiver Tmp (if any) and any produced Tmps that were NOT moved into args
-    if let UserCallReceiver::Tmp(recv_tmp) | UserCallReceiver::DynamicClosureTmp(recv_tmp) =
-        ucall.receiver
+    // A framed caller can reenter PHP while releasing the receiver. Clear
+    // the slot first and propagate a throwing destructor like a failed call.
+    if !mode.is_frameless()
+        && let UserCallReceiver::Tmp(slot) | UserCallReceiver::DynamicClosureTmp(slot) =
+            ucall.receiver
     {
-        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, recv_tmp, lbl_stub_drop);
-        emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+        let done = a.label();
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, done);
+        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot, MJ_SCR3);
+        emit_store_undef(a, abi, MJ_SLOTS, slot);
+        a.bl(lbl_stub_drop);
+        a.cbz(RET0, done);
+        a.mov_imm64(MJ_SCR0, METHOD_EXIT_FRAME_DONE as u64);
+        a.str(MJ_SCR0, SP, OFF_ARGV + 8);
+        a.bind(done);
     }
     for &t in &ucall.produced_tmps {
         if !ucall.args.contains(&Operand::Tmp(t)) {
@@ -7524,6 +7543,7 @@ fn emit_virtual_user_call(
     }
 
     a.bind(lbl_call_ok);
+    let deferred_receiver = receiver_tmp.filter(|_| mode.is_frameless());
     if result_unused {
         a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
         a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
@@ -7532,10 +7552,26 @@ fn emit_virtual_user_call(
         a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
         a.bl(lbl_stub_drop);
         a.bind(lbl_done);
-    } else if let Operand::Tmp(dst) = do_op.result {
+    } else if let Operand::Tmp(dst) = do_op.result
+        && deferred_receiver != Some(dst)
+    {
         a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
         a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+    }
+
+    if let Some(slot) = deferred_receiver {
+        let exit = make_dtor_exit(a, slow_sites, ucall.do_ip + 1);
+        if !result_unused && do_op.result == Operand::Tmp(slot) {
+            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+            a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+            emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, slot, lbl_stub_drop, exit);
+        } else {
+            a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot, MJ_SCR3);
+            emit_store_undef(a, abi, MJ_SLOTS, slot);
+            a.bl(lbl_stub_drop);
+            a.cbnz(RET0, exit);
+        }
     }
 
     if is_dynamic_closure || !ucall.produced_tmps.is_empty() {

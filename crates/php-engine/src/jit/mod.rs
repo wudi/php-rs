@@ -956,7 +956,7 @@ impl OpArrayJit {
                 slots,
                 FramelessReceiver::Call(call.this.take()),
                 0,
-                abi::pack_frameless_call(0, nargs, call.implicit_this),
+                abi::pack_frameless_call(0, nargs, call.implicit_this, None),
             )
         }
     }
@@ -1032,6 +1032,7 @@ impl OpArrayJit {
                     caller_resume_ip,
                     nargs,
                     implicit_this || closure_ptr != 0,
+                    None,
                 ),
             )
         }
@@ -1207,7 +1208,7 @@ impl OpArrayJit {
                 extra,
                 FramelessReceiver::Callback(this_obj),
                 closure_ptr,
-                abi::pack_frameless_call(0, N, closure_ptr != 0),
+                abi::pack_frameless_call(0, N, closure_ptr != 0, None),
             )
         }
     }
