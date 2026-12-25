@@ -3206,6 +3206,14 @@ unsafe fn push_materialized_frameless_frame(
     }
     let this = if pkt.this_obj.is_null() {
         None
+    } else if let Some((_, owner)) = vm
+        .jit_pending_receiver
+        .take_if(|(slots, _)| *slots == pkt.slots as usize)
+    {
+        // A pending call already holds the PHP receiver reference. Move it
+        // into this frame so observers see exactly one owner for the call.
+        debug_assert_eq!(owner.as_ptr(), pkt.this_obj);
+        Some(owner)
     } else {
         let abi = ZvalAbi::get();
         let rc_ptr = (pkt.this_obj as usize) - (abi.zobj_rc_delta as usize);

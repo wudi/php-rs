@@ -746,6 +746,13 @@ pub struct VmState {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
+    /// A pending method owns its receiver until its exact slot reservation
+    /// materializes. Nested calls can share the object but never the slots.
+    pub(crate) jit_pending_receiver: Option<(usize, ZObj)>,
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     pub(crate) jit_materialization_depth: usize,
     #[cfg(all(
         not(target_os = "wasi"),
@@ -1269,6 +1276,11 @@ impl Vm<'_> {
                 any(target_arch = "aarch64", target_arch = "x86_64")
             ))]
             active_closure_obj: 0,
+            #[cfg(all(
+                not(target_os = "wasi"),
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))]
+            jit_pending_receiver: None,
             #[cfg(all(
                 not(target_os = "wasi"),
                 any(target_arch = "aarch64", target_arch = "x86_64")

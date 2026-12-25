@@ -106,6 +106,12 @@ class Attribution(unittest.TestCase):
         info = native_info([[name, "option.rs", 24], call], [])
         self.assertEqual((info["work"], info["evidence"]), ("calls", "source-context"))
 
+    def test_frameless_entry(self):
+        for method in ("try_call_pending", "run_frameless::<()>", "enter_frameless", "can_enter_frameless"):
+            frame = [f"<php_engine::jit::OpArrayJit>::{method}", "/jit/mod.rs", 1]
+            info = native_info([frame], [])
+            self.assertEqual((info["work"], info["detail"]), ("calls", "frameless"))
+
     def test_generator_frame_and_resume(self):
         lift = ["<php_engine::vm::Vm>::unlift_frames::{closure#0}", "/vm/generator.rs", 8]
         resume = ["php_engine::vm::Vm::gen_resume_inner::h0123456789abcdef", "", 0]

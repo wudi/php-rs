@@ -101,6 +101,7 @@ NATIVE_RULES = [
     ("types", "type", r"::(?:typecheck|types|coerce)::|::(?:type_check|verify_type|check_type|coerce_|to_zstr|to_long|is_numeric_string|jit_(?:type_check|cast_|instanceof))"),
     ("calls", "generator-frame", r"^<?php_engine::vm::Vm>?::(?:lift_frame|lift_parent|unlift_frames|park_yield|lift_delegated_callers|with_delegated_callers)(?:$|::)"),
     ("calls", "generator-resume", r"^<?php_engine::vm::Vm>?::(?:gen_resume(?:_inner)?|resume_parked_(?:prefix|leaf)|gen_fetch_parked(?:_inner)?|gen_next_and_current|promote_delegate|execute_generator|yield_from_direct_leaf)(?:$|::)"),
+    ("calls", "frameless", r"^<?php_engine::jit::OpArrayJit>?::(?:try_call_pending|can_enter_frameless|run_frameless|enter_frameless)$"),
     ("calls", "frame", r"::(?:Frame|FrameStack|VmStackHeader|SlotPool)>::|::kernel::stack::|::(?:jit_reset_frameless_slots|jit_prepare_|pop_or_recycle_frame|recycle_frame_storage|push_frame|prepare_call)"),
     ("calls", "call", r"::vm::calls(?:_fast)?::|::(?:op_do_fcall|do_call|invoke_call|try_method_jit|try_frameless|try_call_frameless|try_fast_do_fcall|call_user_func|push_arg|find_function|deliver_return)"),
     ("other", "string", r"^_*(?:platform_)?(?:memcmp|memchr)$|::(?:kernel::string|builtins::string)::|::ZStr>::|::jit_(?:strspn|strpos|explode|strtr)"),

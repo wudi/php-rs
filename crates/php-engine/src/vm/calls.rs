@@ -1163,11 +1163,32 @@ impl Vm<'_> {
         let num_slots = oa.num_slots as usize;
         let nparams = call.func.num_params();
         let n = call.args.len();
-        let called_scope = call.called_scope.take();
         let scope = call
             .func
             .scope
-            .map(|sid| self.resolve_scope_ce(fi, sid, called_scope.as_ref()));
+            .map(|sid| self.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if let Operand::Tmp(dst) = op.result
+            && op.ext & crate::compile::stmt::RESULT_UNUSED == 0
+            && self.frames[fi].slots[dst as usize].is_undef()
+        {
+            match oa
+                .jit()
+                .try_call_pending(self, &mut call, &oa, scope.as_ref())
+            {
+                crate::jit::FramelessCallOutcome::Returned(value) => {
+                    drop(call);
+                    self.set(fi, op.result, value);
+                    return true;
+                }
+                crate::jit::FramelessCallOutcome::Unwound => return true,
+                crate::jit::FramelessCallOutcome::Skipped(()) => {}
+            }
+        }
+        let called_scope = call.called_scope.take();
         let mut extra_args = None;
         let mut extra_scalar = false;
         let slots = if n <= nparams {

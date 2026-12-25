@@ -99,6 +99,7 @@ use crate::zval::Zval;
 thread_local! {
     static TEST_COMPILED_LOOPS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
+    static TEST_PENDING_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_SCALAR_CALLBACKS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_METHODS: Cell<usize> = const { Cell::new(0) };
 }
@@ -870,6 +871,93 @@ impl OpArrayJit {
         }
     }
 
+    #[inline]
+    fn can_enter_frameless(vm: &Vm<'_>) -> bool {
+        vm.jit_materialization_depth < MAX_MATERIALIZATION_DEPTH
+            && !vm.timer.armed()
+            && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+            && vm.exception.is_none()
+            && !vm.exiting
+            && !vm.bailout
+            && !vm.abandoning
+            && vm.delayed_oom.is_none()
+            && vm.safepoint.get() == 0
+    }
+
+    /// The first positional SEND may already have reserved every local on
+    /// VmStack. Borrow that reservation only after all fallback checks pass.
+    #[inline]
+    pub(crate) fn try_call_pending(
+        &self,
+        vm: &mut Vm<'_>,
+        call: &mut crate::vm::Call,
+        oa: &crate::opcode::OpArrayRef,
+        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+    ) -> FramelessCallOutcome {
+        let nargs = call.args.len();
+        if self.frameless_entry.get() == 0
+            || !call.args.is_on_stack()
+            || call.is_ctor
+            || call.dynamic
+            || call.implicit_this
+            || call.closure.is_some()
+            || call.func.hook.is_some()
+            || !Self::can_enter_frameless(vm)
+            || vm.sandbox.is_some()
+        {
+            return FramelessCallOutcome::Skipped(());
+        }
+        #[cfg(feature = "ext-parallel")]
+        if vm.parallel_interrupt.is_some() {
+            return FramelessCallOutcome::Skipped(());
+        }
+        // Materialization derives called_scope from the receiver or the
+        // declaration. Static forwarding can require a different scope.
+        match (&call.this, &call.called_scope) {
+            (Some(obj), Some(ce)) if obj.ce().id == ce.id => {}
+            (None, None) if scope.is_none() => {}
+            _ => return FramelessCallOutcome::Skipped(()),
+        }
+        let Some((entry, slots, params)) =
+            self.get_or_compile_frameless(vm, &call.func, oa, scope.cloned(), call.this.as_ref())
+        else {
+            return FramelessCallOutcome::Skipped(());
+        };
+        if nargs > params as usize
+            || nargs > slots as usize
+            || call.args.capacity() != slots as usize
+            || call
+                .args
+                .iter()
+                .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
+        {
+            return FramelessCallOutcome::Skipped(());
+        }
+
+        call.args.resize_undef(slots as usize);
+        let slots = call.args.as_mut_ptr();
+        let this = call.this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr);
+        let owner = call.this.take().map(|obj| (slots as usize, obj));
+        let outer = std::mem::replace(&mut vm.jit_pending_receiver, owner);
+        #[cfg(test)]
+        TEST_PENDING_ENTRIES.set(TEST_PENDING_ENTRIES.get() + 1);
+        // SAFETY: the pending call owns the initialized stack range. The VM
+        // holds the receiver until native return or transfer to a real frame.
+        // DO_FCALL has already published its continuation in the caller.
+        let outcome = unsafe {
+            Self::run_frameless(
+                vm,
+                entry,
+                slots,
+                this,
+                0,
+                abi::pack_frameless_call(0, nargs),
+            )
+        };
+        vm.jit_pending_receiver = outer;
+        outcome
+    }
+
     /// Execute a hot user method/function directly on `VmStack` from adjacent
     /// `SEND_*` ops (`try_method_at`, `try_function_at`, `try_static_method_at`)
     /// with ZERO `Frame` struct allocation!
@@ -888,16 +976,7 @@ impl OpArrayJit {
         closure_ptr: usize,
         sends: &[Op],
     ) -> FramelessCallOutcome {
-        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH
-            || vm.timer.armed()
-            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-            || vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some()
-            || vm.safepoint.get() != 0
-        {
+        if !Self::can_enter_frameless(vm) {
             return FramelessCallOutcome::Skipped(());
         }
         let Some((entry, num_slots, num_params)) =
@@ -1081,16 +1160,7 @@ impl OpArrayJit {
         closure_ptr: usize,
         args: [Zval; N],
     ) -> FramelessCallOutcome<[Zval; N]> {
-        if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH
-            || vm.timer.armed()
-            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
-            || vm.exception.is_some()
-            || vm.exiting
-            || vm.bailout
-            || vm.abandoning
-            || vm.delayed_oom.is_some()
-            || vm.safepoint.get() != 0
-        {
+        if !Self::can_enter_frameless(vm) {
             return FramelessCallOutcome::Skipped(args);
         }
         let Some((entry, num_slots, num_params)) =
@@ -1154,22 +1224,11 @@ impl OpArrayJit {
     ) -> FramelessCallOutcome<T> {
         let count = num_slots + usize::from(extra);
         let slots_ptr = nn_slots.as_ptr();
-        let prev_closure = std::mem::replace(&mut vm.active_closure_obj, closure_ptr);
-        crate::kernel::stack::set_active_closure(closure_ptr);
-        let mut out_ret = Zval::Undef;
-        let exit = unsafe {
-            entry(
-                vm as *mut Vm<'_>,
-                slots_ptr,
-                this_ptr,
-                UNARMED_JIT_BUDGET,
-                abi::pack_frameless_call(caller_resume_ip, nargs)
-                    | if extra { abi::EXTRA_SCALAR_SLOT } else { 0 },
-                &mut out_ret as *mut Zval,
-            )
-        };
-        vm.active_closure_obj = prev_closure;
-        crate::kernel::stack::set_active_closure(prev_closure);
+        let info = abi::pack_frameless_call(caller_resume_ip, nargs)
+            | if extra { abi::EXTRA_SCALAR_SLOT } else { 0 };
+        // SAFETY: the allocation and receiver remain live until the entry returns.
+        let outcome =
+            unsafe { Self::run_frameless(vm, entry, slots_ptr, this_ptr, closure_ptr, info) };
         #[cfg(test)]
         if extra {
             TEST_SCALAR_CALLBACKS.set(TEST_SCALAR_CALLBACKS.get() + 1);
@@ -1180,6 +1239,36 @@ impl OpArrayJit {
             unsafe { *slots_ptr.add(num_slots) = Zval::Undef };
         }
         unsafe { crate::kernel::stack::free_frame_slots(nn_slots, count) };
+        outcome
+    }
+
+    /// Borrow initialized VmStack slots matching the compiled entry and
+    /// packed argument count. The caller keeps all backing owners live and
+    /// releases the reservation after the entry has reset or moved its slots.
+    #[inline]
+    unsafe fn run_frameless<T>(
+        vm: &mut Vm<'_>,
+        entry: method_jit::FramelessEntryFn,
+        slots_ptr: *mut Zval,
+        this_ptr: *const crate::object::ZObject,
+        closure_ptr: usize,
+        info: usize,
+    ) -> FramelessCallOutcome<T> {
+        let prev_closure = std::mem::replace(&mut vm.active_closure_obj, closure_ptr);
+        crate::kernel::stack::set_active_closure(closure_ptr);
+        let mut out_ret = Zval::Undef;
+        let exit = unsafe {
+            entry(
+                vm as *mut Vm<'_>,
+                slots_ptr,
+                this_ptr,
+                UNARMED_JIT_BUDGET,
+                info,
+                &mut out_ret as *mut Zval,
+            )
+        };
+        vm.active_closure_obj = prev_closure;
+        crate::kernel::stack::set_active_closure(prev_closure);
         if exit.next_ip_or_status == abi::METHOD_EXIT_RETURN {
             FramelessCallOutcome::Returned(out_ret)
         } else {
@@ -2481,6 +2570,33 @@ mod tests {
             after > before,
             "Method JIT did NOT compile Scanner::step (before={before}, after={after})"
         );
+    }
+
+    #[test]
+    fn pending_call_reuses_stack_slots_and_materializes_once() {
+        let before = super::TEST_PENDING_ENTRIES.get();
+        let out = eval_php(
+            r#"<?php
+            class Reader {
+                function read($value, $extra = 2) {
+                    if ($value < 0) throw new Exception("stop");
+                    return $value + $extra;
+                }
+            }
+            $r = new Reader;
+            $sum = 0;
+            for ($i = 0; $i < 100; ++$i) {
+                try {
+                    $sum += $r->read($i === 98 ? -1 : $i + 1);
+                } catch (Exception $e) {
+                    echo $e->getMessage(), ":";
+                }
+            }
+            echo $sum;
+            "#,
+        );
+        assert_eq!(out, "stop:5149");
+        assert!(super::TEST_PENDING_ENTRIES.get() > before);
     }
 
     #[test]
