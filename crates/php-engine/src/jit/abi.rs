@@ -2097,6 +2097,16 @@ pub(crate) unsafe extern "C" fn jit_concat_zvals(
     1
 }
 
+/// The active frame carries the late-bound class, including forwarded static
+/// calls and rebound closures. Never cache this answer on the shared op array.
+pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot: usize) -> usize {
+    let frame = &vm.frames[fi];
+    usize::from(matches!(
+        (&frame.slots[slot], &frame.called_scope),
+        (Zval::Obj(object), Some(called)) if object.ce().instance_of(called)
+    ))
+}
+
 /// Check `instanceof` for a `Zval::Obj` raw payload against a target `ClassId`.
 pub(crate) unsafe extern "C" fn jit_instanceof_ce(obj_w1: u64, target_ce: u32) -> usize {
     let obj_raw = obj_w1 as usize;

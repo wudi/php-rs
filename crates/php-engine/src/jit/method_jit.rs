@@ -39,10 +39,11 @@ use super::abi::{
     jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce,
     jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith,
     jit_num_cmp, jit_prepare_closure_call, jit_prepare_method_call, jit_reset_frameless_slots,
-    jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op, jit_str_eq_raw,
-    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
-    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
-    jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op,
+    jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with,
+    jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr,
+    jit_substr_compare, jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw,
+    jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -4013,15 +4014,29 @@ fn emit_method_code(
                     && is_readable_op(op.op1)
                     && let Some(ret_ty) = func.ret_type.as_ref()
                 {
-                    let cached_ce = oa.ret_ce_cache.get();
-                    let decl_ce = resolve_single_type_class_id(vm, scope_id, ret_ty);
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     if !fuse_ret && op.op1 != op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    emit_guard_typed_operand(
-                        &mut a, abi, literals, op.op1, ret_ty, cached_ce, decl_ce, slow,
-                    );
+                    if ret_ty.mask & mask::STATIC != 0
+                        && ret_ty.mask & mask::CALLABLE == 0
+                        && ret_ty.classes.is_empty()
+                        && (!mode.is_frameless() || (!func.is_static() && !func.is_closure()))
+                        && let Operand::Tmp(slot) | Operand::Cv(slot) = op.op1
+                    {
+                        emit_guard_static_return(&mut a, abi, mode, slot, ret_ty, slow);
+                    } else {
+                        emit_guard_typed_operand(
+                            &mut a,
+                            abi,
+                            literals,
+                            op.op1,
+                            ret_ty,
+                            oa.ret_ce_cache.get(),
+                            resolve_single_type_class_id(vm, scope_id, ret_ty),
+                            slow,
+                        );
+                    }
                     if fuse_ret {
                         emit_inline_return_operand(
                             &mut a,
@@ -8426,6 +8441,48 @@ fn emit_guard_loaded_type(
         a.b(slow);
         a.bind(lbl_ok);
     }
+    #[cfg(feature = "jit-profile")]
+    a.span(start, "guard");
+}
+
+fn emit_guard_static_return(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    mode: EmitMode,
+    slot: u32,
+    ty: &TypeDecl,
+    slow: Label,
+) {
+    #[cfg(feature = "jit-profile")]
+    let start = a.byte_offset();
+    let ok = a.label();
+    let plain = type_decl_fast_tag_mask(abi, ty);
+    if plain != 0 || mode.is_frameless() {
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+        if plain != 0 {
+            a.branch_tag(MJ_SCR0, plain, MJ_SCR1, InMask(ok));
+        }
+    }
+    if mode.is_frameless() {
+        // An ordinary instance activation materializes with the receiver's
+        // runtime class. Exact equality proves the return type. A different
+        // class may still be a subclass, so leave that decision to the VM.
+        a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+        a.b_cond(Cond::Ne, slow);
+        a.cbz(MJ_THIS, slow);
+        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot, MJ_SCR3);
+        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+        a.ldr(MJ_SCR1, MJ_THIS, abi.zobj_ce_off);
+        a.cmp(MJ_SCR2, MJ_SCR1);
+        a.b_cond(Cond::Ne, slow);
+    } else {
+        a.mov(ARG0, MJ_VM);
+        load_fi_or_depth(a, ARG1);
+        a.mov_imm64(ARG2, slot as u64);
+        a.call_abs(CALL_TMP, jit_static_return_matches as *const () as usize);
+        a.cbz(RET0, slow);
+    }
+    a.bind(ok);
     #[cfg(feature = "jit-profile")]
     a.span(start, "guard");
 }
