@@ -31,19 +31,19 @@ use super::abi::{
     jit_add_array_elem, jit_arr_is_nonempty, jit_array_count, jit_array_key_exists,
     jit_assertions_enabled, jit_assign_dim, jit_assign_obj_poly, jit_assign_ref_slot,
     jit_assign_static_prop, jit_bind_static_closure, jit_bind_static_frameless, jit_byte_table,
-    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop,
-    jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
-    jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
-    jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
-    jit_fetch_class_name, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
-    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce,
-    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith,
-    jit_num_cmp, jit_prepare_closure_call, jit_prepare_method_call, jit_reset_frameless_slots,
-    jit_restore_closure_obj, jit_resume_materialized_parent, jit_rope_op,
-    jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with,
-    jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr,
-    jit_substr_compare, jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw,
-    jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    jit_called_scope, jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals,
+    jit_end_this_prop, jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches,
+    jit_exec_op_slow, jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline,
+    jit_fe_finish_inline, jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed,
+    jit_fe_reset_r_inline, jit_fetch_class_name, jit_fetch_dim_r, jit_fetch_obj_r_poly,
+    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
+    jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
+    jit_new_plain_obj, jit_num_arith, jit_num_cmp, jit_prepare_closure_call,
+    jit_prepare_method_call, jit_reset_frameless_slots, jit_restore_closure_obj,
+    jit_resume_materialized_parent, jit_rope_op, jit_static_return_matches, jit_str_eq_raw,
+    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
+    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
+    jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -204,6 +204,8 @@ const MAX_INLINE_FE_ITERS: usize = 4;
 const FE_ITER_STRIDE: u32 = 32;
 const OFF_FE_ITERS: u32 = MJ_SAVE_BYTES + 176; // 4 * 32 = 128 bytes
 const OFF_SELF_CLOSURE: u32 = MJ_SAVE_BYTES + 304; // 8 bytes (Frameless closure self-object)
+// Framed callers have no shadow link and never save a closure here.
+const OFF_CALLED_SCOPE: u32 = OFF_SELF_CLOSURE;
 const OFF_PARENT_MAT_PKT: u32 = MJ_SAVE_BYTES + 312; // 40 bytes (MaterializePacket for shadow link)
 const OFF_FL_LINK: u32 = MJ_SAVE_BYTES + 352; // 48 bytes (FramelessLink: 6 words)
 const FRAME_RAW_END: u32 = MJ_SAVE_BYTES + 400;
@@ -400,6 +402,8 @@ struct VirtualUserCall {
     init_ip: usize,
     do_ip: usize,
     receiver: UserCallReceiver,
+    /// Lexical and called classes for a monomorphic self:: or static:: site.
+    relative_scope: Option<(ClassId, ClassId)>,
     /// Up to 4 PIC arms for polymorphic method calls; 1 arm for monomorphic / static / free calls.
     arms: Vec<UserCallArm>,
     array_predicate: Option<array_predicate::ArrayPredicate>,
@@ -720,6 +724,15 @@ fn emit_method_code(
             if !virtual_user_calls.is_empty() {
                 a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
                 a.str(RET0, SP, OFF_STACK_HDR);
+            }
+            if virtual_user_calls
+                .values()
+                .any(|call| call.relative_scope.is_some())
+            {
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(&mut a, ARG1);
+                a.call_abs(CALL_TMP, jit_called_scope as *const () as usize);
+                a.str(RET0, SP, OFF_CALLED_SCOPE);
             }
         }
         EmitMode::Frameless { num_fe_iters, .. } => {
@@ -5573,6 +5586,7 @@ fn analyze_virtual_user_calls(
         let op = &ops[i];
 
         // Determine receiver + cached callee arms (up to 4 PIC arms + megamorphic fallback for methods).
+        let mut relative_scope = None;
         let mut megamorphic_method: Option<(crate::zval::ZStr, usize)> = None;
         let (receiver, arms): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
             Opcode::InitMethodCall if op.ext != 0 => {
@@ -5627,8 +5641,7 @@ fn analyze_virtual_user_calls(
                 }
                 (recv, resolved)
             }
-            // Relative targets require the live frame's scope and called scope.
-            Opcode::InitStaticMethodCall if op.jmp != 0 && !op.op1.is_unused() => {
+            Opcode::InitStaticMethodCall if op.jmp != 0 => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
                 if entries.is_empty() {
                     cold_sites.push(i as u32);
@@ -5640,6 +5653,23 @@ fn analyze_virtual_user_calls(
                     continue;
                 }
                 let (ce_id, method_idx) = entries[0];
+                if op.op1.is_unused() {
+                    // A cache entry from another lexical scope cannot prove
+                    // visibility. The called class is checked at the call site.
+                    let Some(scope) = scope_id else {
+                        i += 1;
+                        continue;
+                    };
+                    if oa
+                        .static_method_cache
+                        .get_scoped(op.jmp, ce_id, Some(scope))
+                        != Some(method_idx)
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    relative_scope = Some((scope, ce_id));
+                }
                 let Some(item) = crate::class::query_class_by_id(ce_id, |ce| {
                     let (_, m) = ce.methods.get_index(method_idx)?;
                     if m.flags & acc::STATIC != 0
@@ -6064,6 +6094,7 @@ fn analyze_virtual_user_calls(
                 init_ip: i,
                 do_ip: end,
                 receiver,
+                relative_scope,
                 arms: final_arms,
                 array_predicate,
                 megamorphic_method,
@@ -6909,6 +6940,27 @@ fn emit_virtual_user_call(
     lbl_exit_frame_done_no_cleanup: Label,
 ) {
     let slow_init = make_slow(a, slow_sites, ucall.init_ip, ucall.do_ip + 1);
+    if let Some((scope, called)) = ucall.relative_scope {
+        // Check before producing any argument temporaries. A miss resumes
+        // at INIT with the original caller and all operands intact.
+        if mode.is_frameless() {
+            // Match push_materialized_frameless_frame: a receiver supplies
+            // the called class, otherwise the declared scope does.
+            let matched = a.label();
+            a.cbz(MJ_THIS, if scope == called { matched } else { slow_init });
+            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+            a.mov_imm64(MJ_SCR1, called as u64);
+            a.cmp_w(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, slow_init);
+            a.bind(matched);
+        } else {
+            a.ldr(MJ_SCR0, SP, OFF_CALLED_SCOPE);
+            a.mov_imm64(MJ_SCR1, called as u64 + 1);
+            a.cmp(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, slow_init);
+        }
+    }
     let do_op = &ops[ucall.do_ip];
     let result_unused =
         do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;

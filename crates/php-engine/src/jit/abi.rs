@@ -1932,6 +1932,9 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
         return 0;
     }
     let mut entry = callee_oa.jit().frameless_entry.get();
+    if entry != 0 && !callee_oa.jit().check_or_bind_scope(m.scope) {
+        return 0;
+    }
     if entry == 0 {
         if !super::method_jit::is_frameless_eligible(m, callee_oa) {
             return 0;
@@ -2095,6 +2098,15 @@ pub(crate) unsafe extern "C" fn jit_concat_zvals(
     }
     unsafe { out.write(Zval::Str(res)) };
     1
+}
+
+/// The called class is stable for this activation, including after an
+/// interpreter round trip. Reserve zero for frames without a called class.
+pub(crate) extern "C" fn jit_called_scope(vm: &Vm<'_>, fi: usize) -> usize {
+    vm.frames[fi]
+        .called_scope
+        .as_ref()
+        .map_or(0, |ce| ce.id as usize + 1)
 }
 
 /// The active frame carries the late-bound class, including forwarded static
@@ -3069,7 +3081,26 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call(
         return 0;
     }
     let vm = unsafe { &mut *vm };
-    let mut entry = unsafe { *oa.jit().frameless_entry_ptr() };
+    // A materialized native closure recovers its called class from the
+    // receiver or lexical scope. A forwarded static closure can differ.
+    if let Some(called) = &c.called_scope
+        && c.this
+            .as_ref()
+            .map(|o| o.ce())
+            .or(c.scope.as_ref())
+            .map(|ce| ce.id)
+            != Some(called.id)
+    {
+        return 0;
+    }
+    let mut entry = oa.jit().frameless_entry.get();
+    if entry != 0
+        && !oa
+            .jit()
+            .check_or_bind_scope(c.scope.as_ref().map(|ce| ce.id))
+    {
+        return 0;
+    }
     if entry == 0 {
         entry = oa
             .jit()
