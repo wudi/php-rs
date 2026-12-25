@@ -98,6 +98,7 @@ var_dump($child instanceof Contract, (new ArrayIterator([42]))->current());
                      'strings/url_decode_calls.php',
                      'strings/split_first.php',
                      'arrays/borrowed_key_predicates.php',
+                     'arrays/filter_rows.php', 'arrays/filter_nan.php',
                      'arrays/temporary_key_operands.php', 'generators/delegated_call_boundaries.php',
                      'arrays/nested_reference_append.php', 'oop/declared_row_transfer.php',
                      'functions/forward_argument_guards.php', 'functions/forward_weak_transitions.php',

@@ -127,6 +127,7 @@ CORPUS = (
     'strings/split_first.php',
     'functions/namespace_array_predicate.php', 'arrays/shared_singleton_unset.php',
     'arrays/borrowed_key_predicates.php',
+    'arrays/filter_rows.php', 'arrays/filter_nan.php',
     'arrays/temporary_key_operands.php', 'generators/delegated_call_boundaries.php',
     'arrays/nested_reference_append.php', 'oop/declared_row_transfer.php',
     'functions/forward_argument_guards.php', 'functions/forward_weak_transitions.php',

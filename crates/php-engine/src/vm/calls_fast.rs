@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_os = "wasi"))]
+mod filter;
 pub(crate) mod split;
 
 use std::rc::Rc;

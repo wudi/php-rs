@@ -1015,6 +1015,35 @@ impl ZArray {
         self.callback_input(&mut self.body.borrow_mut(), position, true)
     }
 
+    /// Copy the matching prefix into a fresh result without a second key
+    /// lookup. Each key occurs only once and is copied without conversion.
+    /// The predicate cannot call PHP. On a miss return the number of live
+    /// entries already tested so the caller can resume outside the borrows.
+    #[inline]
+    pub(crate) fn filter_prefix(
+        &self,
+        out: &mut ZArray,
+        mut test: impl FnMut(&Zval) -> Option<bool>,
+    ) -> Option<usize> {
+        let src = self.body.borrow();
+        let mut dst = out.body.borrow_mut();
+        if src.has_duplicate_keys || dst.used() != 0 {
+            return Some(0);
+        }
+        let mut processed = 0;
+        src.try_for_each_entry(|key, value| {
+            let Some(keep) = test(value) else {
+                return Err(processed);
+            };
+            if keep {
+                dst.insert_missing(key.clone(), value.clone());
+            }
+            processed += 1;
+            Ok(())
+        })
+        .err()
+    }
+
     /// Capture the arguments and the bucket token under one borrow. Only
     /// the key and the callback argument are snapshots. The accepted value
     /// must be read through the cursor after the callback has returned.

@@ -755,17 +755,66 @@ pub(crate) fn prepare_cb(vm: &mut Vm, cb: &Zval) -> Option<crate::vm::Call> {
     vm.callable_to_call(fi, cb, false)
 }
 
+/// A filter tests a reference's live value. Do not carry a RefCell
+/// borrow across a diagnostic, which can replace the referenced value.
+#[inline(always)]
+fn filter_truth(value: &Zval) -> Option<bool> {
+    let guard;
+    let value = if let Zval::Ref(r) = value {
+        guard = r.borrow();
+        &*guard
+    } else {
+        value
+    };
+    match value {
+        Zval::Double(d) if d.is_nan() => None,
+        Zval::Arr(a) => Some(!a.is_empty()),
+        _ => Some(truthy(value)),
+    }
+}
+
+#[inline(always)]
+fn filter_result(vm: &mut Vm, value: &Zval) -> Option<bool> {
+    match value {
+        Zval::Bool(keep) => Some(*keep),
+        Zval::Ref(_) | Zval::Double(_) => filter_checked_result(vm, value),
+        _ => Some(truthy(value)),
+    }
+}
+
+fn filter_checked_result(vm: &mut Vm, value: &Zval) -> Option<bool> {
+    if let Some(keep) = filter_truth(value) {
+        return Some(keep);
+    }
+    vm.is_true(&value.deref());
+    (vm.exception.is_none() && !vm.is_exiting()).then(|| truthy(value))
+}
+
 fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = arr(args, 0);
     let mode = l(args, 2, 0);
     let mut out = ZArray::new();
     let cb = arg(args, 1);
     if cb.is_null() {
-        a.for_each_entry(|k, v| {
-            if truthy(v) {
-                out.set(k.clone(), v.clone());
+        // A NAN conversion can invoke an error handler. Finish the plain
+        // prefix under one borrow, then release it before any diagnostics.
+        if let Some(processed) = a.filter_prefix(&mut out, filter_truth) {
+            for (entry, key, value) in a.filter_inputs(true).skip(processed) {
+                if !vm.is_true(&value) {
+                    continue;
+                }
+                if vm.exception.is_some() || vm.is_exiting() {
+                    return Zval::Null;
+                }
+                // The handler can change a referenced NAN before the test.
+                let warned = matches!(value, Zval::Double(d) if d.is_nan());
+                if let Some(Some(value)) =
+                    entry.query(|_, v| (!warned || truthy(v)).then(|| v.clone()))
+                {
+                    out.set(key.clone(), value);
+                }
             }
-        });
+        }
         return Zval::arr(out);
     }
     let Some(call) = prepare_cb(vm, &cb) else {
@@ -776,7 +825,7 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         && a.try_for_each_entry(|_, v| (!v.is_ref()).then_some(()).ok_or(()))
             .is_ok()
     {
-        let mut pos = 0;
+        let mut pos = vm.filter_row_prefix(&call, &a, mode, &mut out);
         while let Some((next, key_zv, value)) = a.next_valid_entry(pos, true) {
             pos = next;
             let result = match mode {
@@ -785,7 +834,10 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 _ => vm.invoke_call_fixed(&call, [value.clone()]),
             };
             let Some(r) = result else { return Zval::Null };
-            if truthy(&r) {
+            let Some(keep) = filter_result(vm, &r) else {
+                return Zval::Null;
+            };
+            if keep {
                 let k = match key_zv {
                     Zval::Long(i) => Key::Int(i),
                     Zval::Str(s) => Key::Str(s),
@@ -803,7 +855,10 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             _ => vm.invoke_call_fixed(&call, [value]),
         };
         let Some(r) = result else { return Zval::Null };
-        if truthy(&r) {
+        let Some(keep) = filter_result(vm, &r) else {
+            return Zval::Null;
+        };
+        if keep {
             // array.c copies operand after the callback, while the foreach
             // key was cached before it. A pending Fiber write can change it.
             let Some(value) = entry.query(|_, value| value.clone()) else {

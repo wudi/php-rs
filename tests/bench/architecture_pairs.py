@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "filterrows": ("filter_rows.php", ["field", "both", "either", "mixed", "typed", "key", "plain"],
+                   ["packed", "keyed"]),
     "splitfirst": ("url_decode.php", ["first", "query", "formquery", "other"],
                    ["plain", "escaped", "plus"]),
     "urldecode": ("url_decode.php", ["raw", "form", "wrapper", "query"],
