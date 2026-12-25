@@ -2615,6 +2615,33 @@ pub(crate) struct JitFeIter {
     pub(crate) packed_len: usize,
 }
 
+/// Project a temporary split into a scalar result without materializing its array.
+///
+/// # Safety
+/// The emitter passes a live VM, a readable CV and a distinct writable
+/// temporary whose old value is scalar. A miss leaves both slots intact.
+pub(crate) unsafe extern "C" fn jit_split_first(
+    vm: *const Vm<'_>,
+    delimiter: u8,
+    input: *const Zval,
+    builtin: u8,
+    out: *mut Zval,
+) -> usize {
+    let Some(consumer) = crate::func::FastBuiltin::from_u8(builtin) else {
+        return 0;
+    };
+    let Some(value) = crate::vm::calls_fast::split::evaluate(
+        unsafe { &*vm },
+        delimiter,
+        unsafe { &*input },
+        consumer,
+    ) else {
+        return 0;
+    };
+    unsafe { out.write(value) };
+    1
+}
+
 /// Scalar-replace a one-piece split consumed by a by-value loop. Keep
 /// the snapshot's extra string owner even across callbacks.
 /// A miss leaves every slot untouched.

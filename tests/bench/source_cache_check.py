@@ -124,6 +124,7 @@ CORPUS = (
     'functions/array_predicate_edges.php', 'arrays/nested_append_guards.php',
     'functions/jit_guarded_array_calls.php', 'arrays/jit_guarded_fetch.php',
     'strings/url_decode_calls.php',
+    'strings/split_first.php',
     'functions/namespace_array_predicate.php', 'arrays/shared_singleton_unset.php',
     'arrays/borrowed_key_predicates.php',
     'arrays/temporary_key_operands.php', 'generators/delegated_call_boundaries.php',

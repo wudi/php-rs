@@ -721,6 +721,52 @@ fn property_call_span(ops: &[Op]) -> Option<u32> {
     None
 }
 
+/// Mark only single-byte splits read at literal integer index zero. The
+/// runtime must still confirm both callees through the request's caches.
+fn split_first_span(ops: &[Op], literals: &[Zval]) -> Option<u32> {
+    let (inner, dim, span) = match ops {
+        [init, _, _, call, fetch, ..]
+            if init.jmp == 3 && fetch.code == Opcode::FetchDimR && fetch.op1 == call.result =>
+        {
+            (0, fetch, 4)
+        }
+        [init, inner, _, _, call, begin, dim, send, outer, ..]
+            if init.jmp == 0
+                && matches!(
+                    inner.code,
+                    Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                )
+                && adjacent_call_end(ops, 1) == Some(4)
+                && begin.code == Opcode::PathBegin
+                && begin.ext == path_base::VAR
+                && begin.op1 == call.result
+                && dim.code == Opcode::PathDim
+                && dim.op1 == Operand::Path
+                && send.code == Opcode::SendVarEx
+                && send.op1 == Operand::Path
+                && send.op2.is_unused()
+                && send.ext == 1
+                && outer.code == Opcode::DoFcall =>
+        {
+            (1, dim, 8)
+        }
+        _ => return None,
+    };
+    let call = &ops[inner + 3];
+    let last = &ops[span];
+    let (Operand::Const(sep), Operand::Cv(_), Operand::Const(index)) =
+        (ops[inner + 1].op1, ops[inner + 2].op1, dim.op2)
+    else {
+        return None;
+    };
+    (matches!(literals.get(index as usize), Some(Zval::Long(0)))
+        && matches!(literals.get(sep as usize), Some(Zval::Str(s)) if s.len() == 1)
+        && matches!(call.result, Operand::Tmp(_))
+        && matches!(last.result, Operand::Tmp(_))
+        && (call.ext | last.ext) & crate::compile::stmt::RESULT_UNUSED == 0)
+        .then_some(span as u32)
+}
+
 /// A single scalar arithmetic expression can feed a unary numeric leaf call.
 /// Runtime guards keep non-integer conversions on the original opcode path.
 fn pure_numeric_call(ops: &[Op]) -> bool {
@@ -749,7 +795,7 @@ fn pure_numeric_call(ops: &[Op]) -> bool {
 
 /// Keep the original instructions so the VM can resume at any send/call
 /// boundary.
-fn mark_adjacent_calls(ops: &mut [Op]) {
+fn mark_adjacent_calls(ops: &mut [Op], literals: &[Zval]) {
     for ip in 0..ops.len() {
         if matches!(ops[ip].code, Opcode::InitStaticMethodCall | Opcode::New)
             && ops[ip].jmp != 0
@@ -776,13 +822,17 @@ fn mark_adjacent_calls(ops: &mut [Op]) {
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName
             ) {
                 ops[ip].ext = if ops[ip].jmp == 0 {
-                    property_call_span(&ops[ip..]).unwrap_or_else(|| {
-                        if pure_numeric_call(&ops[ip..]) {
-                            FUSE_PURE_NUMERIC_CALL
-                        } else {
-                            0
-                        }
-                    })
+                    property_call_span(&ops[ip..])
+                        .or_else(|| split_first_span(&ops[ip..], literals))
+                        .unwrap_or_else(|| {
+                            if pure_numeric_call(&ops[ip..]) {
+                                FUSE_PURE_NUMERIC_CALL
+                            } else {
+                                0
+                            }
+                        })
+                } else if ops[ip].jmp == 3 {
+                    split_first_span(&ops[ip..], literals).unwrap_or(0)
                 } else {
                     0
                 };
@@ -2977,7 +3027,7 @@ impl OpArrayRef {
         mark_adjacent_property_consumers(ops);
         mark_fused_property_reductions(ops);
         mark_fused_count_add(ops);
-        mark_adjacent_calls(ops);
+        mark_adjacent_calls(ops, &payload.literals);
         Self::allocate(payload)
     }
 
@@ -3476,6 +3526,49 @@ mod call_span_tests {
     use super::*;
 
     #[test]
+    fn split_spans_exclude_other_indexes_and_named_sends() {
+        use Operand::{Const, Cv, Path, Tmp, Unused};
+        let op = |code, a, b, dst| Op::new(code, a, b, dst, 1);
+        let mut ops = [
+            op(Opcode::InitNsFcallByName, Const(0), Const(1), Unused),
+            op(Opcode::InitFcallByName, Unused, Const(2), Unused),
+            op(Opcode::SendVal, Const(3), Unused, Unused),
+            op(Opcode::SendVarEx, Cv(0), Unused, Unused),
+            op(Opcode::DoFcall, Unused, Unused, Tmp(1)),
+            op(Opcode::PathBegin, Tmp(1), Unused, Unused),
+            op(Opcode::PathDim, Path, Const(4), Unused),
+            op(Opcode::SendVarEx, Path, Unused, Unused),
+            op(Opcode::DoFcall, Unused, Unused, Tmp(2)),
+        ];
+        ops[2].ext = 1;
+        ops[3].ext = 2;
+        ops[5].ext = path_base::VAR;
+        ops[7].ext = 1;
+        let mut literals = [
+            Zval::Null,
+            Zval::Null,
+            Zval::Null,
+            Zval::Str(ZStr::from_slice_fast(b"=")),
+            Zval::Long(0),
+        ];
+        mark_adjacent_calls(&mut ops, &literals);
+        assert_eq!((ops[0].ext, ops[1].jmp), (8, 3));
+        ops[7].op2 = Const(1);
+        mark_adjacent_calls(&mut ops, &literals);
+        assert_eq!(ops[0].ext, 0);
+        ops[7].op2 = Unused;
+        literals[4] = Zval::Long(1);
+        mark_adjacent_calls(&mut ops, &literals);
+        assert_eq!(ops[0].ext, 0);
+        ops[5] = op(Opcode::FetchDimR, Tmp(1), Const(4), Tmp(2));
+        mark_adjacent_calls(&mut ops, &literals);
+        assert_eq!((ops[1].jmp, ops[1].ext), (3, 0));
+        literals[4] = Zval::Long(0);
+        mark_adjacent_calls(&mut ops, &literals);
+        assert_eq!((ops[1].jmp, ops[1].ext), (3, 4));
+    }
+
+    #[test]
     fn property_spans_require_complete_positional_sends() {
         use Operand::{Const, Cv, Path, Unused};
         let op = |code, a, b| Op::new(code, a, b, Unused, 1);
@@ -3491,11 +3584,11 @@ mod call_span_tests {
         ops[2].ext = path_base::VAR;
         ops[3].jmp = 1;
         ops[4].ext = 2;
-        mark_adjacent_calls(&mut ops);
+        mark_adjacent_calls(&mut ops, &[]);
         assert_eq!((ops[0].jmp, ops[0].ext), (0, 5));
         assert_eq!(property_call_span(&ops[..5]), None);
         ops[4].op2 = Const(4);
-        mark_adjacent_calls(&mut ops);
+        mark_adjacent_calls(&mut ops, &[]);
         assert_eq!((ops[0].jmp, ops[0].ext), (0, 0));
         ops[4].op2 = Unused;
         ops[4].ext = 1;
@@ -3526,30 +3619,30 @@ mod call_span_tests {
                 Opcode::InitDynamicCall,
             ] {
                 ops[0].code = code;
-                mark_adjacent_calls(&mut ops);
+                mark_adjacent_calls(&mut ops, &[]);
                 assert_eq!(ops[0].jmp, if count <= 8 { count + 1 } else { 0 });
             }
             ops[0].code = Opcode::New;
             ops[0].op1 = Operand::Const(0);
             ops[0].jmp = count + 2;
-            mark_adjacent_calls(&mut ops);
+            mark_adjacent_calls(&mut ops, &[]);
             let expected = if count <= 8 { count + 1 } else { 0 };
             assert_eq!(ops[0].jmp, count + 2);
             assert_eq!(ops[0].class_call_span(), expected);
             ops[0].code = Opcode::InitStaticMethodCall;
             ops[0].jmp = 17;
             ops[0].ext = fetch_class::DEFAULT;
-            mark_adjacent_calls(&mut ops);
+            mark_adjacent_calls(&mut ops, &[]);
             assert_eq!(ops[0].jmp, 17);
             assert_eq!(ops[0].class_call_span(), expected);
             if count > 0 {
                 let last = count as usize;
                 ops[last].op2 = Operand::Const(0);
-                mark_adjacent_calls(&mut ops);
+                mark_adjacent_calls(&mut ops, &[]);
                 assert_eq!(ops[0].class_call_span(), 0);
                 assert_eq!(ops[0].jmp, 17);
                 ops[0].code = Opcode::InitDynamicCall;
-                mark_adjacent_calls(&mut ops);
+                mark_adjacent_calls(&mut ops, &[]);
                 assert_eq!(ops[0].jmp, 0);
                 ops[last].op2 = Operand::Unused;
                 ops[last].ext |= crate::compile::expr::SEND_FROM_CALL;

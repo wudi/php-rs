@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod split;
+
 use std::rc::Rc;
 
 use super::calls::{MAX_FRAMES, accepts_plain_object, accepts_plain_value_cached};
@@ -2135,6 +2137,9 @@ impl Vm<'_> {
         fi: usize,
         cursor: &mut super::execute::DispatchCursor<'_>,
     ) -> bool {
+        if cursor.op.ext == 4 && cursor.try_adjacent_call(4, |ip, _| self.try_split_first(fi, ip)) {
+            return true;
+        }
         cursor.try_adjacent_call(cursor.op.jmp, |ip, site| self.try_function_at(fi, ip, site))
     }
 
@@ -2212,16 +2217,22 @@ impl Vm<'_> {
         true
     }
 
-    /// A property path may be passed by reference or trigger user code.
+    /// An argument path may be passed by reference or trigger user code.
     /// Only borrow defined scalar values for a confirmed by-value builtin.
     /// On failure the ordinary INIT and all argument reads still run.
     #[inline(never)]
-    pub(super) fn try_property_builtin(
+    pub(super) fn try_path_builtin(
         &mut self,
         fi: usize,
         cursor: &mut super::execute::DispatchCursor<'_>,
     ) -> bool {
         cursor.try_adjacent_call(cursor.op.ext, |ip, site| {
+            if matches!(
+                site[1].code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            ) {
+                return self.try_split_first(fi, ip);
+            }
             let Some(value) = self.property_builtin_result(fi, ip, site) else {
                 return false;
             };

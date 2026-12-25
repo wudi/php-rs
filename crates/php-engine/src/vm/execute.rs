@@ -4938,7 +4938,7 @@ impl Vm<'_> {
                         if op.ext != 0 && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
                     {
                         self.frames[fi].ip = ip as u32 + 1;
-                        direct_call = self.try_property_builtin(fi, &mut cursor);
+                        direct_call = self.try_path_builtin(fi, &mut cursor);
                     }
                     Opcode::DoFcall => {
                         self.frames[fi].ip = ip as u32 + 1;
@@ -5211,9 +5211,11 @@ impl Vm<'_> {
                     })
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName
-                if op.ext != 0 && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
+                if op.jmp == 0
+                    && op.ext != 0
+                    && op.ext != crate::opcode::FUSE_PURE_NUMERIC_CALL =>
             {
-                self.try_property_builtin(fi, &mut cursor)
+                self.try_path_builtin(fi, &mut cursor)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
                 if !self.timer.armed()

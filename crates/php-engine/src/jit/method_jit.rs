@@ -832,6 +832,30 @@ fn emit_method_code(
         #[cfg(feature = "jit-profile")]
         a.region("body", Some(ip));
 
+        // Leave the ordinary lowering and every resume label intact on a miss.
+        if matches!(
+            ops[ip].code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName
+        ) && let Some(plan) = crate::vm::calls_fast::split::SplitFirst::resolve(vm, oa, ip)
+            && let Some(&hit) = op_labels.get(plan.next)
+        {
+            let miss = a.label();
+            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, plan.array, miss);
+            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, plan.result, miss);
+            a.mov(ARG0, MJ_VM);
+            a.mov_imm64(ARG1, u64::from(plan.delimiter));
+            a.slot_addr(ARG2, MJ_SLOTS, plan.input);
+            a.mov_imm64(ARG3, plan.consumer as u64);
+            a.slot_addr(ARG4, MJ_SLOTS, plan.result);
+            a.call_abs(CALL_TMP, super::abi::jit_split_first as *const () as usize);
+            a.cbz(RET0, miss);
+            if plan.array != plan.result {
+                emit_store_undef(&mut a, abi, MJ_SLOTS, plan.array);
+            }
+            a.b(hit);
+            a.bind(miss);
+        }
+
         // 1. Virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`)!
         if let Some(vcall) = virtual_builtins.get(&ip) {
             if mode.is_frameless() && vcall.builtin == FastBuiltin::Explode {

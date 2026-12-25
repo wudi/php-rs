@@ -96,6 +96,7 @@ var_dump($child instanceof Contract, (new ArrayIterator([42]))->current());
                      'functions/array_predicate_edges.php', 'arrays/nested_append_guards.php',
                      'functions/jit_guarded_array_calls.php', 'arrays/jit_guarded_fetch.php',
                      'strings/url_decode_calls.php',
+                     'strings/split_first.php',
                      'arrays/borrowed_key_predicates.php',
                      'arrays/temporary_key_operands.php', 'generators/delegated_call_boundaries.php',
                      'arrays/nested_reference_append.php', 'oop/declared_row_transfer.php',

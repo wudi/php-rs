@@ -134,6 +134,11 @@ class Attribution(unittest.TestCase):
         clone = ["<php_engine::array::ArrayHandle>::clone", "", 0]
         self.assertEqual(native_info([clone, bind], [])["work"], "ownership")
 
+    def test_split_first(self):
+        for name in ("jit::abi::jit_split_first", "vm::calls_fast::split::evaluate"):
+            info = native_info([[f"php_engine::{name}", "", 0]], [])
+            self.assertEqual((info["work"], info["detail"]), ("arrays", "split-first"))
+
     def test_guarded_array_read(self):
         for suffix in ("", "::<true>", "::<false>::h0123456789abcdef"):
             read = ["php_engine::jit::abi::jit_guarded_dim" + suffix, "abi.rs", 1]

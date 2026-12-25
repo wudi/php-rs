@@ -15,6 +15,18 @@ function run($mode, $s, $n) {
         case 'wrapper':
             for ($i = 0; $i < $n; ++$i) $sum += strlen(decodeKey($s));
             break;
+        case 'first':
+            $pair = $s . '=value';
+            for ($i = 0; $i < $n; ++$i) $sum += \strlen(explode('=', $pair)[0]);
+            break;
+        case 'formquery':
+            $pair = $s . '=value';
+            for ($i = 0; $i < $n; ++$i) $sum += strlen(urldecode(explode('=', $pair)[0]));
+            break;
+        case 'other':
+            $pair = 'key=' . $s;
+            for ($i = 0; $i < $n; ++$i) $sum += strlen(rawurldecode(explode('=', $pair)[1]));
+            break;
         case 'query':
             $pair = $s . '=value';
             for ($i = 0; $i < $n; ++$i) $sum += strlen(rawurldecode(explode('=', $pair)[0]));
