@@ -271,11 +271,23 @@ fn bind_fused_interior(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VirtualArg {
     Op(Operand),
+    /// The original CV or a literal can supply a positional value without
+    /// storing the expression result in its otherwise unused temporary.
+    Defaulted {
+        cv: u32,
+        tmp: u32,
+        literal: u32,
+    },
     /// Borrowed pointer directly into `$this->props[prop_slot]` (from `PathBegin($this)+PathObj+SendVarEx(Path)`).
     ThisProp(usize),
 }
 
 enum VirtualInterOp {
+    ScalarCast {
+        cv: u32,
+        kind: u32,
+        dst_tmp: u32,
+    },
     FetchThis {
         dst_tmp: u32,
     },
@@ -1452,7 +1464,7 @@ fn emit_method_code(
                     emit_operand_ptr(&mut a, op.op1, ARG0);
                     a.mov_imm64(ARG1, op.ext as u64);
                     a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-                    a.call_abs(CALL_TMP, jit_cast_plain as *const () as usize);
+                    a.call_abs(CALL_TMP, jit_cast_plain::<false> as *const () as usize);
                     a.cbz(RET0, slow);
                     if src_is_tmp && let Operand::Tmp(t) = op.op1 {
                         emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
@@ -4651,6 +4663,49 @@ fn analyze_virtual_builtin_calls(
                     do_ip = Some(p);
                     break;
                 }
+                // The coalesce joins at its own SEND. Select the original
+                // CV or the literal directly, including for undefined locals.
+                Opcode::Coalesce
+                    if let (Operand::Cv(cv), Operand::Tmp(tmp)) = (cur.op1, cur.result)
+                        && p + 2 < max_end
+                        && cur.jmp as usize == p + 2
+                        && !jump_targets[p + 1]
+                        && ops[p + 1].code == Opcode::QmAssign
+                        && ops[p + 1].result == cur.result
+                        && let Operand::Const(literal) = ops[p + 1].op1
+                        && ops[p + 2].code == Opcode::SendVal
+                        && ops[p + 2].op1 == cur.result
+                        && ops[p + 2].op2.is_unused() =>
+                {
+                    sends.push((Opcode::SendVal, VirtualArg::Defaulted { cv, tmp, literal }));
+                    p += 3;
+                    continue;
+                }
+                Opcode::Cast
+                    if let (Operand::Cv(cv), Operand::Tmp(dst_tmp)) = (cur.op1, cur.result)
+                        && matches!(
+                            cur.ext,
+                            crate::compile::expr::CAST_STRING
+                                | crate::compile::expr::CAST_LONG
+                                | crate::compile::expr::CAST_DOUBLE
+                        )
+                        && p + 1 < max_end
+                        && !jump_targets[p + 1]
+                        && ops[p + 1].code == Opcode::SendVal
+                        && ops[p + 1].op1 == cur.result
+                        && ops[p + 1].op2.is_unused()
+                        && !produced_tmps.contains(&dst_tmp) =>
+                {
+                    produced_tmps.push(dst_tmp);
+                    inter_ops.push(VirtualInterOp::ScalarCast {
+                        cv,
+                        kind: cur.ext,
+                        dst_tmp,
+                    });
+                    sends.push((Opcode::SendVal, VirtualArg::Op(cur.result)));
+                    p += 2;
+                    continue;
+                }
                 // Recognize `PathBegin($this) + PathObj("prop", jmp=site) + SendVarEx(Path)`!
                 Opcode::PathBegin
                     if cur.ext == path_base::THIS
@@ -4925,6 +4980,26 @@ fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         }
+        // Default selection and scalar casts may cross only plain reads.
+        // Leave calls, property reads and writable arguments to normal dispatch.
+        let derived = sends
+            .iter()
+            .any(|(_, arg)| matches!(arg, VirtualArg::Defaulted { .. }))
+            || inter_ops
+                .iter()
+                .any(|op| matches!(op, VirtualInterOp::ScalarCast { .. }));
+        if derived
+            && (inter_ops
+                .iter()
+                .any(|op| !matches!(op, VirtualInterOp::ScalarCast { .. }))
+                || sends
+                    .iter()
+                    .any(|(_, arg)| matches!(arg, VirtualArg::ThisProp(_))))
+        {
+            i += 1;
+            continue;
+        }
+
         // Reject duplicate Tmp arguments
         let mut valid_order = true;
         for (idx, &(_, arg)) in sends.iter().enumerate() {
@@ -4940,7 +5015,8 @@ fn analyze_virtual_builtin_calls(
             continue;
         }
 
-        let preg_matches_cv = if builtin == FastBuiltin::PregMatch
+        let preg_matches_cv = if !derived
+            && builtin == FastBuiltin::PregMatch
             && (3..=5).contains(&sends.len())
             && sends[2].0 == Opcode::SendVarEx
             && let VirtualArg::Op(Operand::Cv(mcv)) = sends[2].1
@@ -6008,6 +6084,21 @@ fn emit_fetch_this_to_slot(a: &mut Assembler, abi: &ZvalAbi, dst: u32) {
 fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
     match arg {
         VirtualArg::Op(opnd) => emit_operand_ptr(a, opnd, dst),
+        VirtualArg::Defaulted { cv, literal, .. } => {
+            let abi = ZvalAbi::get();
+            let fallback = a.label();
+            let done = a.label();
+            a.ldrb_slot(dst, MJ_SLOTS, cv, MJ_SCR3);
+            a.cmp_w_imm(dst, abi.tag_undef as u16);
+            a.b_cond(Cond::Eq, fallback);
+            a.cmp_w_imm(dst, abi.tag_null as u16);
+            a.b_cond(Cond::Eq, fallback);
+            a.slot_addr(dst, MJ_SLOTS, cv);
+            a.b(done);
+            a.bind(fallback);
+            emit_operand_ptr(a, Operand::Const(literal), dst);
+            a.bind(done);
+        }
         VirtualArg::ThisProp(slot) => a.slot_addr(dst, MJ_THIS_PROPS, slot as u32),
     }
 }
@@ -6042,6 +6133,15 @@ fn emit_virtual_inter_ops(
 ) {
     for inter in inter_ops {
         match inter {
+            VirtualInterOp::ScalarCast { cv, kind, dst_tmp } => {
+                // Both abort and success release produced_tmps. The destination
+                // was checked to contain no owner before the first conversion.
+                a.slot_addr(ARG0, MJ_SLOTS, *cv);
+                a.mov_imm64(ARG1, *kind as u64);
+                a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
+                a.call_abs(CALL_TMP, jit_cast_plain::<true> as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            }
             VirtualInterOp::InlinedPropGetter {
                 obj_cv,
                 ce_id,
@@ -6525,6 +6625,13 @@ fn emit_virtual_builtin_call(
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
     }
     for &arg in &vcall.args {
+        if let VirtualArg::Defaulted { cv, tmp, .. } = arg {
+            // Skipping a TMP write must not skip the release of a live owner.
+            emit_guard_scalar_slot(a, abi, MJ_SLOTS, tmp, slow_init);
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+            a.b_cond(Cond::Eq, slow_init);
+        }
         if let VirtualArg::Op(Operand::Tmp(t)) = arg
             && !vcall.produced_tmps.contains(&t)
         {

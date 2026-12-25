@@ -3575,7 +3575,7 @@ pub(crate) unsafe extern "C" fn jit_assign_static_prop(
 /// Fast `Cast` for plain non-NaN values (`CAST_STRING`, `CAST_LONG`, `CAST_BOOL`,
 /// `CAST_ARRAY`, `CAST_DOUBLE`). Returns `1` on hit (writing owned value to `*out`),
 /// `0` on slow path.
-pub(crate) unsafe extern "C" fn jit_cast_plain(
+pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
     src_ptr: *const Zval,
     cast_kind: usize,
     out: *mut Zval,
@@ -3634,6 +3634,14 @@ pub(crate) unsafe extern "C" fn jit_cast_plain(
         },
         _ => return 0,
     };
+    // An allocation during argument evaluation must not allow the fused
+    // builtin to run past a pending memory error. Replay from INIT instead.
+    if SPECULATIVE
+        && matches!(res, Zval::Str(_))
+        && crate::safepoint::test(crate::safepoint::OVERFLOW)
+    {
+        return 0;
+    }
     unsafe { out.write(res) };
     1
 }

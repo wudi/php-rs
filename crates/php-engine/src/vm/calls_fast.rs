@@ -2737,6 +2737,7 @@ impl Vm<'_> {
     #[inline(never)]
     fn eval_other_builtin(&self, builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
         match (builtin, args) {
+            (FastBuiltin::NumberFormat, _) => crate::builtins::string::fast_number_format(args),
             (FastBuiltin::PregMatch, [Zval::Str(pat), Zval::Str(subj)]) => {
                 crate::builtins::pcre::fast_preg_match_2(self, pat, subj.as_bytes())
             }

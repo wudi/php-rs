@@ -204,6 +204,7 @@ macro_rules! fast_builtins {
 
 fast_builtins! {
     PregMatch => b"preg_match",
+    NumberFormat => b"number_format",
     Strlen => b"strlen",
     StrContains => b"str_contains",
     StrStartsWith => b"str_starts_with",

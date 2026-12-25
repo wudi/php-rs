@@ -572,7 +572,9 @@ pub(crate) fn demand_string_bytes(length: usize) -> bool {
 /// must not record a pending failure before the call frame exists.
 #[inline]
 pub(crate) fn has_string_result_headroom(max_len: usize) -> bool {
-    string_allocation_size(max_len) <= MAX_LARGE
+    // A conservative result-size bound can saturate before header alignment.
+    max_len <= MAX_LARGE
+        && string_allocation_size(max_len) <= MAX_LARGE
         && read_model(|model| model.values[LIMIT_I].saturating_sub(model.real_usage()) >= 2 * CHUNK)
 }
 

@@ -3666,24 +3666,72 @@ fn vprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn number_format(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let num = arg(args, 0);
     let dec = l(args, 1, 0);
-    let dp = if has_arg(args, 2) && !arg(args, 2).is_null() {
-        s(args, 2).to_vec()
+    let dp = arg(args, 2);
+    let ts = arg(args, 3);
+    let dp = if let Zval::Str(s) = &dp {
+        s.as_bytes()
     } else {
-        b".".to_vec()
+        b"."
     };
-    let ts = if has_arg(args, 3) && !arg(args, 3).is_null() {
-        s(args, 3).to_vec()
+    let ts = if let Zval::Str(s) = &ts {
+        s.as_bytes()
     } else {
-        b",".to_vec()
+        b","
     };
+    format_number_value(&num, dec, dp, ts)
+}
+
+/// Preserve the builtin frame for conversions, diagnostics and large results.
+pub(crate) fn fast_number_format(args: &[&Zval]) -> Option<Zval> {
+    let [num @ (Zval::Long(_) | Zval::Double(_)), rest @ ..] = args else {
+        return None;
+    };
+    let dec = match rest.first() {
+        None => 0,
+        Some(Zval::Long(n)) if *n <= 64 => *n,
+        _ => return None,
+    };
+    let dp: &[u8] = match rest.get(1) {
+        None | Some(Zval::Null) => b".",
+        Some(Zval::Str(s)) => s.as_bytes(),
+        _ => return None,
+    };
+    let ts: &[u8] = match rest.get(2) {
+        None | Some(Zval::Null) => b",",
+        Some(Zval::Str(s)) => s.as_bytes(),
+        _ => return None,
+    };
+    if rest.len() > 3 || !format_result_fits(dec, dp.len(), ts.len()) {
+        return None;
+    }
+    Some(format_number_value(num, dec, dp, ts))
+}
+
+fn format_result_fits(dec: i64, point: usize, group: usize) -> bool {
+    // At most 309 integer digits for a finite double, 102 group separators,
+    // a sign and the fractional part. Allow for growth of the output buffer.
+    let digits = 310 + dec.max(0) as usize;
+    let bound = digits
+        .saturating_add(point)
+        .saturating_add(group.saturating_mul(102));
+    crate::mem::has_string_result_headroom(bound.saturating_mul(2))
+}
+
+#[test]
+fn wide_number_format_retains_the_builtin_frame() {
+    assert!(!format_result_fits(2, 1, 2_500_000));
+    assert!(!format_result_fits(1, usize::MAX, 1));
+}
+
+fn format_number_value(num: &Zval, dec: i64, dp: &[u8], ts: &[u8]) -> Zval {
     // ints (and doubles of >= 2^52, which have no fractional part left) take
     // PHP's integer path: `(int64_t)` truncation, then long rounding
     let out = match num {
-        Zval::Long(l) => number_format_long(l, dec, &dp, &ts),
-        Zval::Double(d) if d.abs() >= 4503599627370496.0 && crate::vm::ops::fits_long(d) => {
-            number_format_long(d as i64, dec, &dp, &ts)
+        Zval::Long(l) => number_format_long(*l, dec, dp, ts),
+        Zval::Double(d) if d.abs() >= 4503599627370496.0 && crate::vm::ops::fits_long(*d) => {
+            number_format_long(*d as i64, dec, dp, ts)
         }
-        v => number_format_bytes(crate::vm::ops::to_double(&v), dec, &dp, &ts),
+        v => number_format_bytes(crate::vm::ops::to_double(v), dec, dp, ts),
     };
     zs(out)
 }
