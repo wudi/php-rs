@@ -1262,26 +1262,29 @@ fn array_pop(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::Null;
     };
-    let v = with_ref_array(&r, |a| {
-        let Some(k) = a
-            .prev_pos(a.used())
-            .and_then(|position| a.query_entry_at(position, |key, _| key.clone()))
-        else {
-            return Zval::Null;
-        };
-        let v = a.remove(&k).unwrap_or(Zval::Null);
-        // nNextFreeElement only decreases when the popped key was the last one
-        if let Key::Int(i) = k
-            && i + 1 == a.next_index()
-        {
-            a.set_next_free(i);
-        }
-        a.reset_ip();
-        v
-    })
-    .unwrap_or(Zval::Null);
-    // outside the borrow: the element may reference the array itself
-    v.unref()
+    with_ref_array(&r, pop_element)
+        .unwrap_or(Zval::Null)
+        .unref()
+}
+
+// Keep the element wrapped until the caller releases the array borrow.
+// The last element can be a reference to the array itself.
+pub(crate) fn pop_element(a: &mut ZArray) -> Zval {
+    let Some(k) = a
+        .prev_pos(a.used())
+        .and_then(|position| a.query_entry_at(position, |key, _| key.clone()))
+    else {
+        return Zval::Null;
+    };
+    let v = a.remove(&k).unwrap_or(Zval::Null);
+    // nNextFreeElement only decreases when the popped key was the last one.
+    if let Key::Int(i) = k
+        && i.checked_add(1) == Some(a.next_index())
+    {
+        a.set_next_free(i);
+    }
+    a.reset_ip();
+    v
 }
 
 fn array_shift(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3783,63 +3786,29 @@ fn ptr_op(args: &mut CallArgs, op: u8) -> Zval {
         }
         return Zval::Bool(false);
     };
-    let mut inner = r.borrow_mut();
-    let Zval::Arr(a) = &mut *inner else {
-        return Zval::Bool(false);
-    };
-    let a = ArrayHandle::make_mut(a);
+    // A self-reference must only be read after releasing the array borrow.
+    with_ref_array(&r, |a| pointer_element(a, op))
+        .unwrap_or(Zval::Bool(false))
+        .unref()
+}
+
+#[inline]
+pub(crate) fn pointer_element(a: &mut ZArray, op: u8) -> Zval {
     match op {
-        b'c' => {
-            let p = a.ip();
-            a.entry_at(p)
-                .map(|(_, v)| v.deref())
-                .unwrap_or(Zval::Bool(false))
-        }
+        b'c' => {}
         b'k' => {
-            let p = a.ip();
-            a.entry_at(p)
-                .map(|(k, _)| k.to_zval())
-                .unwrap_or(Zval::Null)
+            return a
+                .query_entry_at(a.ip(), |k, _| k.to_zval())
+                .unwrap_or(Zval::Null);
         }
-        b'n' => {
-            let p = a.ip();
-            let np = a.valid_pos(p + 1);
-            a.set_ip(np);
-            a.entry_at(np)
-                .map(|(_, v)| v.deref())
-                .unwrap_or(Zval::Bool(false))
-        }
-        b'p' => {
-            let p = a.ip();
-            match a.prev_pos(p) {
-                Some(q) => {
-                    a.set_ip(q);
-                    a.entry_at(q)
-                        .map(|(_, v)| v.deref())
-                        .unwrap_or(Zval::Bool(false))
-                }
-                None => {
-                    a.set_ip(a.used());
-                    Zval::Bool(false)
-                }
-            }
-        }
-        b'r' => {
-            a.reset_ip();
-            let p = a.ip();
-            a.entry_at(p)
-                .map(|(_, v)| v.deref())
-                .unwrap_or(Zval::Bool(false))
-        }
-        b'e' => {
-            a.end_ip();
-            let p = a.ip();
-            a.entry_at(p)
-                .map(|(_, v)| v.deref())
-                .unwrap_or(Zval::Bool(false))
-        }
-        _ => Zval::Null,
+        b'n' => a.set_ip(a.valid_pos(a.ip() + 1)),
+        b'p' => a.set_ip(a.prev_pos(a.ip()).unwrap_or(a.used())),
+        b'r' => a.reset_ip(),
+        b'e' => a.end_ip(),
+        _ => return Zval::Null,
     }
+    a.query_entry_at(a.ip(), |_, v| v.clone())
+        .unwrap_or(Zval::Bool(false))
 }
 
 /// The internal-iterator builtins on an object: `get_ht_for_iap` deprecates
