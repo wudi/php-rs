@@ -28,23 +28,23 @@ use std::rc::Rc;
 
 use super::abi::{
     FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MethodExit, ZvalAbi,
-    jit_add_array_elem, jit_arr_is_nonempty, jit_array_count, jit_array_key_exists,
-    jit_assertions_enabled, jit_assign_dim, jit_assign_obj_poly, jit_assign_ref_slot,
-    jit_assign_static_prop, jit_bind_static_closure, jit_bind_static_frameless, jit_byte_table,
-    jit_called_scope, jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_concat_zvals,
-    jit_end_this_prop, jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches,
-    jit_exec_op_slow, jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline,
-    jit_fe_finish_inline, jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed,
-    jit_fe_reset_r_inline, jit_fetch_class_name, jit_fetch_dim_r, jit_fetch_obj_r_poly,
-    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
-    jit_init_array, jit_instanceof_ce, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_num_arith, jit_prepare_closure_call, jit_prepare_method_call,
-    jit_reference_matches, jit_reset_frameless_slots, jit_restore_closure_obj,
-    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_static_return_matches,
-    jit_str_eq_raw, jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos,
-    jit_strspn_mask256, jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare,
-    jit_type_check_slow, jit_unset_dim, jit_zval_clone_raw, jit_zval_drop_raw_framed,
-    jit_zval_drop_raw_frameless,
+    jit_add_array_elem, jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty,
+    jit_array_count, jit_array_key_exists, jit_assertions_enabled, jit_assign_dim,
+    jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop, jit_bind_static_closure,
+    jit_bind_static_frameless, jit_byte_table, jit_called_scope, jit_case_dispatch, jit_cast_plain,
+    jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop, jit_ensure_vm_stack_hdr,
+    jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
+    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
+    jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
+    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
+    jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce, jit_is_callable_obj,
+    jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith,
+    jit_prepare_closure_call, jit_prepare_method_call, jit_reference_matches,
+    jit_reset_frameless_slots, jit_restore_closure_obj, jit_resume_materialized_parent,
+    jit_rope_op, jit_scalar_cmp, jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy,
+    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
+    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
+    jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -3517,6 +3517,39 @@ fn emit_method_code(
                         lbl_exit_frame_done_no_cleanup,
                     );
                 }
+                ip += 1;
+            }
+
+            Opcode::AssignOp
+                if op.ext == Opcode::Concat as u32
+                    && op.result.is_unused()
+                    && let Operand::Cv(cv) = op.op1
+                    && match op.op2 {
+                        Operand::Cv(i) | Operand::Tmp(i) => i != cv,
+                        Operand::Const(i) => matches!(literals[i as usize], Zval::Str(_)),
+                        _ => false,
+                    } =>
+            {
+                // CVs and temporaries share the slot array. Keep self-append
+                // on the normal path so the helper can borrow distinct slots.
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                // References and conversions should go straight to the VM.
+                for operand in [op.op1, op.op2] {
+                    if let Operand::Cv(i) | Operand::Tmp(i) = operand {
+                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, i, MJ_SCR3);
+                        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                        a.b_cond(Cond::Hs, slow);
+                    }
+                }
+                a.slot_addr(ARG0, MJ_SLOTS, cv);
+                emit_operand_ptr(&mut a, op.op2, ARG1);
+                let helper = if matches!(op.op2, Operand::Tmp(_)) {
+                    jit_append_string_tmp as *const ()
+                } else {
+                    jit_append_string as *const ()
+                };
+                a.call_abs(CALL_TMP, helper as usize);
+                a.cbz(RET0, slow);
                 ip += 1;
             }
 

@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "append": ("string_append.php", ["literal", "local", "property", "byte", "slice", "shared",
+                                     "reference", "number"]),
     "fresh": ("fresh_reference_sends.php", ["local", "static", "method", "nested", "same",
                                            "alias", "control"]),
     "reserved": ("reserved_send.php", ["computed", "lookup", "adjacent", "reference"]),

@@ -140,6 +140,7 @@ CORPUS = (
     'control_flow/jit_borrowed_truth.php', 'functions/jit_builtin_inputs.php',
     'functions/jit_optional_reference.php', 'functions/jit_reserved_send.php',
     'functions/fresh_reference_sends.php', 'functions/positional_reference_mask.php',
+    'interpreter/jit_string_append.php',
     'functions/forward_argument_guards.php', 'functions/forward_weak_transitions.php',
     'functions/forward_conversion_edges.php', 'functions/return_conversion_exception.php',
     'functions/local_return_ownership.php', 'functions/closure_literal_guards.php',

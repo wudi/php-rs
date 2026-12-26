@@ -2100,6 +2100,35 @@ pub(crate) unsafe extern "C" fn jit_num_arith(
     1
 }
 
+/// The emitter guarantees distinct slots. Shared string storage is fine:
+/// append detaches it before writing. A miss must leave both operands live.
+#[inline]
+pub(crate) extern "C" fn jit_append_string(dst: &mut Zval, rhs: &Zval) -> usize {
+    let (Zval::Str(current), Zval::Str(suffix)) = (dst, rhs) else {
+        return 0;
+    };
+    // An append can double the previous capacity when it outgrows it.
+    // Bail before mutation if growth could require a delayed OOM diagnostic.
+    let bound = current
+        .len()
+        .saturating_add(suffix.len())
+        .saturating_mul(2)
+        .saturating_add(crate::kernel::string::HEADER_SIZE);
+    if !crate::mem::has_string_result_headroom(bound) {
+        return 0;
+    }
+    current.append(suffix);
+    1
+}
+
+pub(crate) extern "C" fn jit_append_string_tmp(dst: &mut Zval, rhs: &mut Zval) -> usize {
+    if jit_append_string(dst, rhs) == 0 {
+        return 0;
+    }
+    *rhs = Zval::Undef;
+    1
+}
+
 /// Fast string/scalar concatenation for `Concat` / `FastConcat`.
 /// Returns `1` on fast success (`*out` overwritten), `0` if operands need slow path.
 pub(crate) unsafe extern "C" fn jit_concat_zvals(
