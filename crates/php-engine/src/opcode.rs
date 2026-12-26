@@ -639,6 +639,9 @@ fn mark_adjacent_property_consumers(ops: &mut [Op]) {
     }
 }
 
+/// Also bounds the per-function mask used when binding reference arguments.
+pub(crate) const MAX_ADJACENT_ARGS: u32 = 8;
+
 /// Bound per-site scanning and generated argument copies. The call opcode
 /// follows the last send. Stop before any operand that may require evaluation.
 pub(crate) fn adjacent_call_end(ops: &[Op], ip: usize) -> Option<usize> {
@@ -649,7 +652,7 @@ pub(crate) fn adjacent_call_end(ops: &[Op], ip: usize) -> Option<usize> {
 // FETCH_THIS out of the direct frame path, which only accepts CVs and literals.
 fn positional_call_end<const ALLOW_THIS: bool>(ops: &[Op], ip: usize) -> Option<usize> {
     let mut pos = ip + 1;
-    for arg in 1..=8 {
+    for arg in 1..=MAX_ADJACENT_ARGS {
         let mut op = ops.get(pos)?;
         if op.code == Opcode::DoFcall {
             return Some(pos);

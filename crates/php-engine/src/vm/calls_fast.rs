@@ -14,7 +14,7 @@ use super::{Call, Frame, Vm, fflags};
 use crate::array::{ArrayHandle, Key, ZArray};
 use crate::builtins::string::{explode_value, substr_value};
 use crate::class::ClassEntry;
-use crate::func::{FastBuiltin, FuncBody, FuncRef, acc};
+use crate::func::{FastBuiltin, FuncBody, FuncRef, ReferencePlan, acc};
 use crate::object::ZObj;
 use crate::opcode::{METHOD_NAME_LOWERCASE, Op, OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
@@ -161,20 +161,24 @@ pub(crate) fn has_extra_scalar(frame: &Frame, sends: &[Op]) -> bool {
     }
 }
 
-/// Validate the arguments that can be copied directly into a fused frame.
+/// The caller has checked that the signature accepts positional values.
 /// Returns whether the final send is the one scalar kept in the frame tail.
 #[inline(always)]
-fn fused_arguments(frame: &Frame, func: &FuncRef, sends: &[Op], num_slots: usize) -> Option<bool> {
+fn fused_operands(
+    frame: &Frame,
+    num_params: usize,
+    sends: &[Op],
+    num_slots: usize,
+) -> Option<bool> {
     let nargs = sends.len();
-    let num_params = func.num_params();
     if nargs <= num_params {
-        (nargs <= num_slots && plain_arguments(frame, func, sends)).then_some(false)
+        (nargs <= num_slots && plain_operands(frame, sends)).then_some(false)
     } else if nargs == num_params + 1 {
         if !has_extra_scalar(frame, sends) {
             return None;
         }
         let prefix = &sends[..num_params];
-        (num_params <= num_slots && plain_arguments(frame, func, prefix)).then_some(true)
+        (num_params <= num_slots && plain_operands(frame, prefix)).then_some(true)
     } else {
         None
     }
@@ -1651,8 +1655,8 @@ impl Vm<'_> {
             self.finish_direct_result(fi, end, call, value);
             return true;
         }
-        if !func.accepts_positional_values(sends.len()) {
-            return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.clone()));
+        if let Some(plan) = func.adjacent_references(nargs) {
+            return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.clone()), plan);
         }
         if !plain_operands(frame, sends) {
             return false;
@@ -1800,8 +1804,8 @@ impl Vm<'_> {
             return true;
         }
         let frame = &self.frames[fi];
-        if !func.accepts_positional_values(sends.len()) {
-            return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.clone()));
+        if let Some(plan) = func.adjacent_references(nargs) {
+            return self.try_reference_frame(fi, ip, site, func.clone(), Some(ce.clone()), plan);
         }
         if !plain_operands(frame, sends) {
             return false;
@@ -2072,8 +2076,15 @@ impl Vm<'_> {
             self.finish_direct_result(fi, ip + 1, call, value.clone());
             return true;
         }
-        let Some(extra_scalar) = fused_arguments(frame, &func, sends, callee_oa.num_slots as usize)
-        else {
+        if !func.accepts_positional_values(sends.len()) {
+            return false;
+        }
+        let Some(extra_scalar) = fused_operands(
+            frame,
+            func.num_params(),
+            sends,
+            callee_oa.num_slots as usize,
+        ) else {
             return false;
         };
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {
@@ -2395,14 +2406,19 @@ impl Vm<'_> {
                 // A single surplus scalar is kept in the frame tail. It is
                 // an actual argument (and must remain visible to
                 // func_get_args/backtrace), but must not occupy a CV/local.
+                if let Some(plan) = func.adjacent_references(sends.len()) {
+                    return self.try_reference_frame(fi, ip, site, func, None, plan);
+                }
                 let frame = &self.frames[fi];
-                let Some(extra_scalar) =
-                    fused_arguments(frame, &func, sends, callee_oa.num_slots as usize)
-                else {
+                let Some(extra_scalar) = fused_operands(
+                    frame,
+                    func.num_params(),
+                    sends,
+                    callee_oa.num_slots as usize,
+                ) else {
                     // Ordinary SEND can dereference a CV for a value-only
                     // signature and still enter the callee without a frame.
-                    return !func.accepts_positional_values(sends.len())
-                        && self.try_reference_frame(fi, ip, site, func, None);
+                    return false;
                 };
                 if !numeric_leaf
                     && leaf_plan.accepts_value_args(sends.len())
@@ -3367,6 +3383,7 @@ impl Vm<'_> {
         site: &[Op],
         func: FuncRef,
         called_scope: Option<Rc<ClassEntry>>,
+        plan: ReferencePlan,
     ) -> bool {
         let [init, sends @ .., _] = site else {
             unreachable!()
@@ -3374,7 +3391,8 @@ impl Vm<'_> {
         let FuncBody::User(oa) = &func.body else {
             return false;
         };
-        if sends.len() > func.params.len()
+        if sends.len() > crate::opcode::MAX_ADJACENT_ARGS as usize
+            || sends.len() > func.params.len()
             || sends.len() > oa.num_slots as usize
             || oa.is_generator
             || (self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit)
@@ -3382,9 +3400,9 @@ impl Vm<'_> {
             return false;
         }
         let mut bind = false;
-        let caller = &self.frames[fi];
+        let caller = &mut self.frames[fi];
         for (i, send) in sends.iter().enumerate() {
-            let by_ref = func.params[i].by_ref;
+            let by_ref = plan.mask & (1 << i) != 0;
             match send.op1 {
                 Operand::Const(_) if !by_ref => {}
                 Operand::Cv(cv) => match &caller.slots[cv as usize] {
@@ -3419,8 +3437,7 @@ impl Vm<'_> {
                     Some(obj.clone())
                 }
                 Operand::Tmp(i) => {
-                    let Zval::Obj(obj) = std::mem::take(&mut self.frames[fi].slots[i as usize])
-                    else {
+                    let Zval::Obj(obj) = std::mem::take(&mut caller.slots[i as usize]) else {
                         unreachable!()
                     };
                     Some(obj)
@@ -3431,13 +3448,12 @@ impl Vm<'_> {
             None
         };
         // Bind and snapshot in source order, including repeated uses of a CV.
-        let caller = &mut self.frames[fi];
         let slots = positional_slots_with(
             &caller.oa.as_ref().unwrap().literals,
             sends,
             oa.num_slots as usize,
             |arg, cv| {
-                let by_ref = func.params[arg].by_ref;
+                let by_ref = plan.mask & (1 << arg) != 0;
                 match &mut caller.slots[cv] {
                     Zval::Ref(r) if by_ref => Zval::Ref(r.clone()),
                     Zval::Ref(r) => r.get(),
@@ -3457,7 +3473,7 @@ impl Vm<'_> {
             this,
             closure: None,
         };
-        self.push_prepared_frame::<false>(fi, ip, site, callee, slots);
+        self.push_prepared_frame::<false>(fi, ip, site, callee, slots, plan.entry);
         true
     }
 
@@ -3483,7 +3499,8 @@ impl Vm<'_> {
             // func_get_args read this tail slot without allocating Arguments.
             slots.swap(callee.func.num_params(), num_slots);
         }
-        self.push_prepared_frame::<EXTRA>(fi, ip, site, callee, slots);
+        let entry = callee.func.positional_entry(sends.len() as u32);
+        self.push_prepared_frame::<EXTRA>(fi, ip, site, callee, slots, entry);
     }
 
     #[inline(always)]
@@ -3494,6 +3511,7 @@ impl Vm<'_> {
         site: &[Op],
         callee: FusedCallee,
         slots: crate::value_buffer::ValueBuffer,
+        entry: u32,
     ) {
         let [init, sends @ .., call] = site else {
             unreachable!()
@@ -3503,7 +3521,6 @@ impl Vm<'_> {
             init.code == Opcode::InitMethodCall && init.op1.is_unused() && !callee.oa.is_generator;
         self.frames[fi].ip = (ip + site.len()) as u32;
 
-        let entry = callee.func.positional_entry(sends.len() as u32);
         self.frames.push_with(|| {
             let mut f =
                 Frame::with_slots_and_scope(callee.func, Some(callee.oa), slots, callee.scope);

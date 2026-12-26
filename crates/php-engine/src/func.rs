@@ -297,8 +297,14 @@ struct PositionalParams {
     untyped_receives: u32,
 }
 
+pub(crate) struct ReferencePlan {
+    pub mask: u8,
+    pub entry: u32,
+}
+
 struct SharedFunc {
     positional_values: std::cell::OnceCell<PositionalParams>,
+    reference_mask: std::cell::OnceCell<u8>,
     fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
     plain_binary_leaf: Cell<u8>,
     func: Func,
@@ -316,6 +322,7 @@ impl FuncRef {
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedFunc {
             positional_values: std::cell::OnceCell::new(),
+            reference_mask: std::cell::OnceCell::new(),
             fast_builtin: std::cell::OnceCell::new(),
             plain_binary_leaf: Cell::new(0),
             func,
@@ -330,6 +337,7 @@ impl FuncRef {
         let shared = Rc::get_mut(&mut this.0).expect("unique function after copying");
         shared.fast_builtin.take();
         shared.positional_values.take();
+        shared.reference_mask.take();
         shared.plain_binary_leaf.set(0);
         &mut shared.func
     }
@@ -339,6 +347,34 @@ impl FuncRef {
     #[inline]
     pub(crate) fn accepts_positional_values(&self, count: usize) -> bool {
         count <= self.positional_params().by_value as usize
+    }
+
+    /// Only inspect individual parameters when an adjacent call actually
+    /// supplies a reference. Omitted defaults must still run in the callee.
+    #[inline]
+    pub(crate) fn adjacent_references(&self, count: usize) -> Option<ReferencePlan> {
+        let params = self.positional_params();
+        if count <= params.by_value as usize {
+            return None;
+        }
+        let mask = *self.0.reference_mask.get_or_init(|| {
+            use crate::opcode::MAX_ADJACENT_ARGS;
+            const { assert!(MAX_ADJACENT_ARGS <= u8::BITS) };
+            let mut mask = 0;
+            for (i, param) in self
+                .params
+                .iter()
+                .take(MAX_ADJACENT_ARGS as usize)
+                .enumerate()
+            {
+                mask |= u8::from(param.by_ref) << i;
+            }
+            mask
+        });
+        Some(ReferencePlan {
+            mask,
+            entry: params.untyped_receives.min(count as u32),
+        })
     }
 
     #[inline]
