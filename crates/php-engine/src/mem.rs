@@ -566,6 +566,16 @@ pub(crate) fn demand_string_bytes(length: usize) -> bool {
     demand_string(length.saturating_add(STRING_OVERHEAD))
 }
 
+/// Up to eight consecutive reference headers can cross one model chunk
+/// boundary. KernelRc can also refill its small bin from a new slab, which
+/// note_alloc charges as a separate page-aligned mapping. Leave tight
+/// budgets to individual SENDs so failures retain their line and stack.
+#[inline]
+pub(crate) fn has_reference_headroom() -> bool {
+    let slab = align(allocation_size(CHUNK, false), real_page());
+    read_model(|model| model.values[LIMIT_I].saturating_sub(model.real_usage()) >= CHUNK + slab)
+}
+
 /// A frameless call cannot report an allocation failure at the builtin.
 /// Leave huge results and tight budgets to the normal call. A non-huge
 /// buffer and its separate owner can each require a new chunk. This check
@@ -922,6 +932,17 @@ mod tests {
     #[test]
     fn real_size_counts_whole_chunks() {
         assert_eq!(real_usage_now(), CHUNK);
+    }
+
+    #[test]
+    fn reference_sends_reserve_both_header_and_slab_growth() {
+        let saved = limit();
+        let used = real_usage_now();
+        with_model(|model| model.values[LIMIT_I] = used + 2 * CHUNK);
+        assert!(!has_reference_headroom());
+        with_model(|model| model.values[LIMIT_I] = used + 2 * CHUNK + real_page());
+        assert!(has_reference_headroom());
+        with_model(|model| model.values[LIMIT_I] = saved);
     }
 
     /// FPM workers are threads: one worker's live bytes and limit must not be

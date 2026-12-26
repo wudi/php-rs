@@ -92,8 +92,8 @@ impl Call {
         slots
     }
 
-    /// An existing CV reference can supply either its value or its handle.
-    /// Leave creating a reference and diagnosing invalid sends to op_send.
+    /// A plain CV can supply either a snapshot or a writable alias. Keep
+    /// special sends and reference diagnostics in op_send.
     #[inline]
     pub(super) fn try_send_positional(
         &mut self,
@@ -108,7 +108,7 @@ impl Call {
         }
         let by_ref = self.func.arg_by_ref(argno - 1);
         let value = match op.op1 {
-            Operand::Cv(i) => match &slots[i as usize] {
+            Operand::Cv(i) => match &mut slots[i as usize] {
                 Zval::Ref(r) if op.code == Opcode::SendVarEx && op.ext == argno as u32 => {
                     if by_ref {
                         Zval::Ref(r.clone())
@@ -120,7 +120,14 @@ impl Call {
                         inner.clone()
                     }
                 }
-                Zval::Undef | Zval::Ref(_) => return false,
+                Zval::Ref(_) | Zval::Indirect(_) => return false,
+                slot if by_ref && op.code == Opcode::SendVarEx && op.ext == argno as u32 => {
+                    if !crate::mem::has_reference_headroom() {
+                        return false;
+                    }
+                    Zval::Ref(super::make_ref(slot))
+                }
+                Zval::Undef => return false,
                 v if !by_ref => v.clone(),
                 _ => return false,
             },

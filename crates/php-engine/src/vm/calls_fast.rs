@@ -186,26 +186,30 @@ pub(super) fn positional_slots(
     sends: &[Op],
     count: usize,
 ) -> crate::value_buffer::ValueBuffer {
-    positional_slots_with(caller, sends, count, |_, value| value.clone())
+    positional_slots_with(
+        &caller.oa.as_ref().unwrap().literals,
+        sends,
+        count,
+        |_, cv| caller.slots[cv].clone(),
+    )
 }
 
 /// A frame is fresh and each destination is visited exactly once. Discard
 /// only the initial Undef, never a previously installed PHP value.
 #[inline(always)]
 fn positional_slots_with(
-    caller: &Frame,
+    literals: &[Zval],
     sends: &[Op],
     count: usize,
-    read_cv: impl Fn(usize, &Zval) -> Zval,
+    mut read_cv: impl FnMut(usize, usize) -> Zval,
 ) -> crate::value_buffer::ValueBuffer {
     let mut slots = crate::value_buffer::ValueBuffer::undef(count);
     if sends.is_empty() {
         return slots;
     }
-    let literals = &caller.oa.as_ref().unwrap().literals;
     for (arg, (dst, send)) in slots[..sends.len()].iter_mut().zip(sends).enumerate() {
         let value = match send.op1 {
-            Operand::Cv(i) => read_cv(arg, &caller.slots[i as usize]),
+            Operand::Cv(i) => read_cv(arg, i as usize),
             Operand::Const(i) => literals[i as usize].clone(),
             _ => unreachable!(),
         };
@@ -3354,10 +3358,8 @@ impl Vm<'_> {
         }
     }
 
-    /// An adjacent call that failed the plain-value check can still use a
-    /// real user frame when every required alias already exists. Validate
-    /// the whole span before cloning anything: dropping a partial argument
-    /// list on a miss could register extra GC roots.
+    /// Validate the entire call before binding any CV. A later SEND can
+    /// still require a diagnostic, and a miss must leave no new aliases.
     fn try_reference_frame(
         &mut self,
         fi: usize,
@@ -3379,6 +3381,7 @@ impl Vm<'_> {
         {
             return false;
         }
+        let mut bind = false;
         let caller = &self.frames[fi];
         for (i, send) in sends.iter().enumerate() {
             let by_ref = func.params[i].by_ref;
@@ -3390,7 +3393,11 @@ impl Vm<'_> {
                             return false;
                         }
                     }
-                    Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return false,
+                    Zval::Ref(_) | Zval::Indirect(_) => return false,
+                    _ if by_ref && send.code == Opcode::SendVarEx && send.ext == i as u32 + 1 => {
+                        bind = true;
+                    }
+                    Zval::Undef => return false,
                     _ if !by_ref => {}
                     _ => return false,
                 },
@@ -3398,18 +3405,10 @@ impl Vm<'_> {
             }
         }
 
-        // The same CV can occur in both positions. Only by-value sends
-        // snapshot the contents. RECV retains all coercion and writeback.
-        let slots =
-            positional_slots_with(
-                caller,
-                sends,
-                oa.num_slots as usize,
-                |arg, value| match value {
-                    Zval::Ref(r) if !func.params[arg].by_ref => r.get(),
-                    value => value.clone(),
-                },
-            );
+        if bind && !crate::mem::has_reference_headroom() {
+            return false;
+        }
+        // INIT captures the receiver before a SEND can turn its CV into a reference.
         let this = if init.code == Opcode::InitMethodCall && !func.is_static() {
             match init.op1 {
                 Operand::Unused => caller.this.clone(),
@@ -3431,6 +3430,22 @@ impl Vm<'_> {
         } else {
             None
         };
+        // Bind and snapshot in source order, including repeated uses of a CV.
+        let caller = &mut self.frames[fi];
+        let slots = positional_slots_with(
+            &caller.oa.as_ref().unwrap().literals,
+            sends,
+            oa.num_slots as usize,
+            |arg, cv| {
+                let by_ref = func.params[arg].by_ref;
+                match &mut caller.slots[cv] {
+                    Zval::Ref(r) if by_ref => Zval::Ref(r.clone()),
+                    Zval::Ref(r) => r.get(),
+                    slot if by_ref => Zval::Ref(super::make_ref(slot)),
+                    value => value.clone(),
+                }
+            },
+        );
         let scope = func
             .scope
             .map(|id| self.resolve_scope_ce(fi, id, called_scope.as_ref()));

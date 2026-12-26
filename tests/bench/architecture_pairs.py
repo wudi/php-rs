@@ -11,6 +11,8 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "fresh": ("fresh_reference_sends.php", ["local", "static", "method", "nested", "same",
+                                           "alias", "control"]),
     "reserved": ("reserved_send.php", ["computed", "lookup", "adjacent", "reference"]),
     "optional": ("optional_reference.php", ["global", "static", "pending", "method", "regex",
                                           "reference", "plain"]),
