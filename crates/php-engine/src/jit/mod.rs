@@ -573,8 +573,15 @@ impl OpArrayJit {
         }
         let remaining = self.frameless_pause.get();
         if frame.ip as usize != start_ip {
-            self.frameless_pause
-                .set(remaining.max(method_hot_threshold(vm)));
+            // Count a bridged call against two native returns. A periodic
+            // miss should not erase all progress in a mostly native loop.
+            // Preserve longer delays from unsuccessful probes.
+            self.frameless_pause.set(
+                remaining
+                    .saturating_add(2)
+                    .min(method_hot_threshold(vm))
+                    .max(remaining),
+            );
             return;
         }
         if remaining == 1 {
@@ -808,7 +815,8 @@ impl OpArrayJit {
                     }
                     need_recompile = self.method_recompiles.get() < 2
                         && start_ip <= vm.frames[fi].func.num_params()
-                        && m.cold_sites.should_refresh(oa, &self.method_hits);
+                        // The fast entry has already sampled this call.
+                        && m.cold_sites.ready(oa);
                     (!need_recompile).then_some(m.entry)
                 }
                 MethodState::Unsupported => return None,
@@ -908,10 +916,12 @@ impl OpArrayJit {
         }
         if self.method_needs_cold_check.get() {
             let hits = self.method_hits.get().wrapping_add(1);
-            self.method_hits.set(hits);
+            // try_method_jit owns the polling call. Advancing here too
+            // would skip every sample in direct framed callers.
             if (hits & 63) == 0 {
                 return None;
             }
+            self.method_hits.set(hits);
         }
         Some(unsafe { std::mem::transmute::<usize, method_jit::MethodEntryFn>(fast_entry) })
     }
@@ -2868,6 +2878,61 @@ mod tests {
         assert_eq!(jit.retired_frameless.borrow().len(), 1);
         drop(vm);
         assert!(jit.retired_frameless.borrow().is_empty());
+    }
+
+    #[test]
+    fn periodic_slow_calls_allow_frameless_recovery() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function periodic($slow) {
+                if ($slow) echo '.';
+                return $slow;
+            }
+            for ($i = 0; $i < 200; ++$i) {
+                $slow = $i < 60 || $i % 5 === 0;
+                periodic($slow);
+            }
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), vec![b'.'; 88]);
+        let oa = vm.functions[b"periodic".as_slice()].op_array().unwrap();
+        assert_ne!(oa.jit().frameless_entry.get(), 0);
+    }
+
+    #[test]
+    fn framed_direct_calls_refresh_newly_resolved_sites() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function late_site($s) {
+                echo '.';
+                if ($s !== '') return strrev($s);
+                return $s;
+            }
+            for ($i = 0; $i < 300; ++$i) {
+                $s = $i < 100 ? '' : 'abc';
+                $last = late_site($s);
+            }
+            echo $last;
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            format!("{}cba", ".".repeat(300)).as_bytes()
+        );
+        let oa = vm.functions[b"late_site".as_slice()].op_array().unwrap();
+        assert!(oa.jit().method_recompiles.get() > 0);
     }
 
     #[test]
