@@ -214,6 +214,7 @@ fast_builtins! {
     Strspn => b"strspn",
     Strcspn => b"strcspn",
     SubstrCompare => b"substr_compare",
+    SubstrCount => b"substr_count",
     Ord => b"ord",
     Strrpos => b"strrpos",
     Substr => b"substr",
@@ -302,9 +303,18 @@ pub(crate) struct ReferencePlan {
     pub entry: u32,
 }
 
+/// User calls need reference positions, while bundled functions need
+/// parameter parser rules. Only one applies to a given declaration.
+#[derive(Clone, Copy)]
+enum ParameterPlan {
+    Unknown,
+    UserReferences(u8),
+    Builtin { count: u8, plain: bool },
+}
+
 struct SharedFunc {
     positional_values: std::cell::OnceCell<PositionalParams>,
-    reference_mask: std::cell::OnceCell<u8>,
+    parameter_plan: Cell<ParameterPlan>,
     fast_builtin: std::cell::OnceCell<Option<FastBuiltin>>,
     plain_binary_leaf: Cell<u8>,
     func: Func,
@@ -322,7 +332,7 @@ impl FuncRef {
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedFunc {
             positional_values: std::cell::OnceCell::new(),
-            reference_mask: std::cell::OnceCell::new(),
+            parameter_plan: Cell::new(ParameterPlan::Unknown),
             fast_builtin: std::cell::OnceCell::new(),
             plain_binary_leaf: Cell::new(0),
             func,
@@ -337,7 +347,7 @@ impl FuncRef {
         let shared = Rc::get_mut(&mut this.0).expect("unique function after copying");
         shared.fast_builtin.take();
         shared.positional_values.take();
-        shared.reference_mask.take();
+        shared.parameter_plan.set(ParameterPlan::Unknown);
         shared.plain_binary_leaf.set(0);
         &mut shared.func
     }
@@ -357,7 +367,9 @@ impl FuncRef {
         if count <= params.by_value as usize {
             return None;
         }
-        let mask = *self.0.reference_mask.get_or_init(|| {
+        let mask = if let ParameterPlan::UserReferences(mask) = self.0.parameter_plan.get() {
+            mask
+        } else {
             use crate::opcode::MAX_ADJACENT_ARGS;
             const { assert!(MAX_ADJACENT_ARGS <= u8::BITS) };
             let mut mask = 0;
@@ -369,8 +381,11 @@ impl FuncRef {
             {
                 mask |= u8::from(param.by_ref) << i;
             }
+            self.0
+                .parameter_plan
+                .set(ParameterPlan::UserReferences(mask));
             mask
-        });
+        };
         Some(ReferencePlan {
             mask,
             entry: params.untyped_receives.min(count as u32),
@@ -435,6 +450,49 @@ impl FuncRef {
                 None
             }
         })
+    }
+
+    /// Cache only declaration facts for the last argument count. Some
+    /// internal functions change their parameter parser with the arity.
+    /// The caller verifies bundled identity and the actual values each time.
+    #[inline]
+    pub(crate) fn plain_builtin_arity(&self, count: usize) -> bool {
+        let Ok(n) = u8::try_from(count) else {
+            return false;
+        };
+        if let ParameterPlan::Builtin {
+            count: cached,
+            plain,
+        } = self.0.parameter_plan.get()
+            && cached == n
+        {
+            return plain;
+        }
+        let plain = self.has_plain_builtin_params(count);
+        self.0
+            .parameter_plan
+            .set(ParameterPlan::Builtin { count: n, plain });
+        plain
+    }
+
+    #[inline(never)]
+    fn has_plain_builtin_params(&self, count: usize) -> bool {
+        use crate::builtins::{zpp_arg_override, zpp_arity, zpp_path_arg, zpp_skipped};
+        self.scope.is_none()
+            && self.flags & (acc::CUSTOM_ARGUMENT_CHECK | acc::USER_ARG_INFO | acc::VARIADIC) == 0
+            && (self.required as usize..=self.params.len()).contains(&count)
+            && !zpp_skipped(self)
+            && zpp_arity(self, count).is_none()
+            && (1..=count)
+                .all(|i| !zpp_path_arg(self, i) && zpp_arg_override(self, i, count).is_none())
+            && self.params[count..].iter().all(|p| {
+                matches!(
+                    p.default,
+                    Some(CExpr::Lit(
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+                    ))
+                )
+            })
     }
 
     #[inline]

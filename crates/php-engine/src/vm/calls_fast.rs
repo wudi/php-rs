@@ -2821,8 +2821,8 @@ impl Vm<'_> {
                 }
             }
             (
-                FastBuiltin::Strspn | FastBuiltin::Strcspn,
-                [Zval::Str(s), Zval::Str(mask), rest @ ..],
+                FastBuiltin::Strspn | FastBuiltin::Strcspn | FastBuiltin::SubstrCount,
+                [Zval::Str(s), Zval::Str(needle), rest @ ..],
             ) => {
                 let (offset, length) = match rest {
                     [] => (0, None),
@@ -2830,9 +2830,19 @@ impl Vm<'_> {
                     [Zval::Long(n), Zval::Long(len)] => (*n, Some(*len)),
                     _ => return None,
                 };
+                if builtin == FastBuiltin::SubstrCount {
+                    return crate::builtins::string::count_substrings(
+                        s.as_bytes(),
+                        needle.as_bytes(),
+                        offset,
+                        length,
+                    )
+                    .ok()
+                    .map(Zval::Long);
+                }
                 let size = crate::builtins::string::byte_span(
                     s.as_bytes(),
-                    mask.as_bytes(),
+                    needle.as_bytes(),
                     offset,
                     length,
                     builtin == FastBuiltin::Strspn,

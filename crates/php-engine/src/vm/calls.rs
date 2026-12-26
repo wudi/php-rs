@@ -67,6 +67,26 @@ impl Frame {
 }
 
 impl Call {
+    /// Inspect the contiguous arguments before installing the internal frame.
+    /// Stop at the first coercion: a callback may change later references.
+    #[inline]
+    fn checked_builtin_prefix(&self) -> Option<usize> {
+        if self.has_named
+            || self.named.is_some()
+            || !self.func.plain_builtin_arity(self.args.len())
+            || self.args.iter().any(Zval::is_undef)
+        {
+            return None;
+        }
+        Some(
+            self.args
+                .iter()
+                .zip(&self.func.params)
+                .take_while(|(v, p)| p.ty.as_ref().is_none_or(|t| t.accepts_scalar(v.ty())))
+                .count(),
+        )
+    }
+
     /// A surplus scalar has no destructor or reference identity. Keep it
     /// after the opcode slots for func_get_args and backtraces. Values
     /// with ownership stay in Arguments to preserve frame destruction order.
@@ -2851,6 +2871,12 @@ impl Vm<'_> {
                     .get(fi)
                     .and_then(|f| f.oa.as_ref())
                     .is_some_and(|o| o.strict_types);
+                let bundled = self.bundled_function_semantics(&func);
+                let checked = if bundled {
+                    call.checked_builtin_prefix()
+                } else {
+                    None
+                };
                 let args = std::mem::take(&mut call.args);
                 let mut f = Frame::new(func.clone(), None);
                 f.flags |= fflags::INTERNAL;
@@ -2905,7 +2931,7 @@ impl Vm<'_> {
                 let named = self.frames[idx].named_extra().cloned();
                 // a deprecation php-src raises above its ZPP (IntlCalendar::set
                 // past 2 args) must come before the arity/type errors
-                if self.bundled_function_semantics(&func) {
+                if bundled {
                     crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
                 }
                 if self.exception.is_some() || self.bailout {
@@ -2915,7 +2941,19 @@ impl Vm<'_> {
                     self.frames.pop();
                     return None;
                 }
-                let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
+                let ok = if let Some(start) = checked {
+                    let frame = &mut self.frames[idx];
+                    let n = frame.num_args as usize;
+                    for param in &func.params[n..] {
+                        let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
+                            unreachable!("plain builtin defaults are literals");
+                        };
+                        frame.args.push(value.clone());
+                    }
+                    start == n || self.coerce_builtin_args(&func, idx, start..n, strict, bundled)
+                } else {
+                    self.prepare_builtin_args(&func, idx, named.as_deref(), strict, bundled)
+                };
                 if !ok {
                     self.frames.pop();
                     return None;
@@ -3263,6 +3301,7 @@ impl Vm<'_> {
         idx: usize,
         named: Option<&ZArray>,
         strict: bool,
+        bundled: bool,
     ) -> bool {
         let nparams = func.num_params();
         let variadic = func.is_variadic();
@@ -3271,16 +3310,9 @@ impl Vm<'_> {
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
         // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
-        let bundled = self.bundled_function_semantics(func);
         let own_zpp = bundled && crate::builtins::zpp_skipped(func);
         #[cfg(all(unix, feature = "ext-ev"))]
         let own_zpp = own_zpp || (!bundled && crate::builtins::ev::uses_native_parameters(func));
-        #[cfg(all(unix, feature = "ext-ev"))]
-        let preserve_ev_scalars = !bundled
-            && func.scope.is_some_and(|scope| {
-                let class = crate::class::class_by_id(scope);
-                self.extensions.class_owner(class.lcname.as_bytes()) == Some("ev")
-            });
         // An `UNKNOWN` parameter default leaves arity validation to the
         // native handler's parameter parser.
         let (min_args, max_args) = if bundled {
@@ -3443,13 +3475,34 @@ impl Vm<'_> {
                 }
             }
         }
+        own_zpp || self.coerce_builtin_args(func, idx, 0..n, strict, bundled)
+    }
+
+    /// Coerce the supplied arguments in order, leaving defaults untouched.
+    /// Keep the full supplied count for arity-dependent parameter overrides.
+    fn coerce_builtin_args(
+        &mut self,
+        func: &FuncRef,
+        idx: usize,
+        remaining: std::ops::Range<usize>,
+        strict: bool,
+        bundled: bool,
+    ) -> bool {
+        let n = remaining.end;
+        let nparams = func.num_params();
+        let variadic = func.is_variadic();
+        #[cfg(all(unix, feature = "ext-ev"))]
+        let preserve_ev_scalars = !bundled
+            && func.scope.is_some_and(|scope| {
+                let class = crate::class::class_by_id(scope);
+                self.extensions.class_owner(class.lcname.as_bytes()) == Some("ev")
+            });
         let custom_argument_check = if func.flags & acc::CUSTOM_ARGUMENT_CHECK != 0 {
             self.extensions.custom_argument_check(func.name.as_bytes())
         } else {
             None
         };
-        // coercion
-        for i in 0..n {
+        for i in remaining {
             let p = if i < nparams {
                 &func.params[i]
             } else if variadic {
@@ -3460,7 +3513,7 @@ impl Vm<'_> {
             // by-ref args are still type-checked (ZPP derefs them), but the
             // coerced value must not replace the referenced slot
             let by_ref = p.by_ref;
-            if own_zpp || custom_argument_check.is_some_and(|check| check(p)) {
+            if custom_argument_check.is_some_and(|check| check(p)) {
                 continue;
             }
             // ZPP's NUL check runs after the coercion, before the native body

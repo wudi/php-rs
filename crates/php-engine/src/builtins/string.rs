@@ -1735,43 +1735,85 @@ fn strnatcasecmp(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(strnatcmp_ex(&s(args, 0), &s(args, 1), true) as i64)
 }
 
+/// Return the invalid argument number so a fused call can defer diagnostics
+/// to its internal frame. Length is relative to the remaining bytes.
+pub(crate) fn count_substrings(
+    haystack: &[u8],
+    needle: &[u8],
+    offset: i64,
+    length: Option<i64>,
+) -> Result<i64, usize> {
+    if needle.is_empty() {
+        return Err(2);
+    }
+    let start = search_offset(haystack.len(), offset).ok_or(3usize)?;
+    let mut bytes = &haystack[start..];
+    if let Some(length) = length {
+        let end = search_offset(bytes.len(), length).ok_or(4usize)?;
+        bytes = &bytes[..end];
+    }
+    let count = match needle {
+        [byte] => memchr::memchr_iter(*byte, bytes).count(),
+        _ => count_non_overlapping(bytes, needle),
+    };
+    Ok(count as i64)
+}
+
+/// Count a nonempty multi-byte needle without restarting a substring search
+/// for each match in a dense run.
+fn count_non_overlapping(mut bytes: &[u8], needle: &[u8]) -> usize {
+    let mut finder = None;
+    let mut count = 0;
+    while bytes.len() >= needle.len() {
+        if bytes[0] != needle[0] {
+            let Some(skip) = memchr::memchr(needle[0], &bytes[1..]) else {
+                break;
+            };
+            bytes = &bytes[skip + 1..];
+        }
+        if !bytes.starts_with(needle) {
+            // A false prefix can recur at every byte. Let the full search
+            // skip those candidates and reuse its preprocessed needle.
+            let search = finder.get_or_insert_with(|| memchr::memmem::Finder::new(needle));
+            let Some(skip) = search.find(&bytes[1..]) else {
+                break;
+            };
+            bytes = &bytes[skip + 1..];
+        }
+        // The first block consists of whole matches. An equal adjacent
+        // block doubles that count without admitting overlapping matches.
+        let mut width = needle.len();
+        let mut copies = 1;
+        while bytes.len() - width >= width
+            && bytes[width] == needle[0]
+            && bytes[..width] == bytes[width..2 * width]
+        {
+            width *= 2;
+            copies *= 2;
+        }
+        count += copies;
+        bytes = &bytes[width..];
+    }
+    count
+}
+
 fn substr_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
-    if n.is_empty() {
-        vm.arg_value_error(2, "must not be empty");
-        return Zval::Null;
-    }
-    let off = l(args, 2, 0);
-    let len = h.len() as i64;
-    let o = if off < 0 { len + off } else { off };
-    if o < 0 || o > len {
-        vm.arg_value_error(3, "must be contained in argument #1 ($haystack)");
-        return Zval::Null;
-    }
-    let end = if has_arg(args, 3) && !arg(args, 3).is_null() {
-        let ln = l(args, 3, 0);
-        let e = if ln < 0 { len + ln } else { o + ln };
-        if e < o || e > len {
-            vm.arg_value_error(4, "must be contained in argument #1 ($haystack)");
-            return Zval::Null;
-        }
-        e
-    } else {
-        len
-    };
-    let hay = &h[o as usize..end as usize];
-    let mut c = 0;
-    let mut i = 0;
-    while i + n.len() <= hay.len() {
-        if &hay[i..i + n.len()] == n.as_bytes() {
-            c += 1;
-            i += n.len();
-        } else {
-            i += 1;
+    let offset = l(args, 2, 0);
+    let length = (has_arg(args, 3) && !arg(args, 3).is_null()).then(|| l(args, 3, 0));
+    match count_substrings(h.as_bytes(), n.as_bytes(), offset, length) {
+        Ok(count) => Zval::Long(count),
+        Err(argno) => {
+            let message = if argno == 2 {
+                "must not be empty"
+            } else {
+                "must be contained in argument #1 ($haystack)"
+            };
+            vm.arg_value_error(argno, message);
+            Zval::Null
         }
     }
-    Zval::Long(c)
 }
 
 fn strstr_impl(args: &CallArgs, ci: bool) -> Zval {
