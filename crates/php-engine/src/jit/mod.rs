@@ -679,7 +679,7 @@ impl OpArrayJit {
                     if self.frameless_recompiles.get() >= 2
                         || !f.cold_sites.should_refresh(oa_ref, &self.frameless_hits)
                     {
-                        return Some((f.entry, f.num_slots, f.num_params));
+                        return Some((f.entry, f.num_slots, f.value_params));
                     }
                     true
                 }
@@ -704,7 +704,7 @@ impl OpArrayJit {
             Some(f) => {
                 #[cfg(test)]
                 TEST_COMPILED_METHODS.set(TEST_COMPILED_METHODS.get() + 1);
-                let res = (f.entry, f.num_slots, f.num_params);
+                let res = (f.entry, f.num_slots, f.value_params);
                 self.replace_frameless_state(FramelessState::Compiled(f));
                 Some(res)
             }
@@ -801,10 +801,13 @@ impl OpArrayJit {
                     frame.this.as_ref(),
                     can_inline_return_caller,
                 );
-                // Also publish/refresh a Frameless Direct entry if eligible so JIT callers
-                // can invoke this method directly on `VmStack` with ZERO `Frame`!
+                // A hot framed call alone doesn't show that an optional
+                // reference is ever omitted. Let a direct caller with a
+                // compatible argument count request that second entry.
                 let refresh_frameless = match &*self.frameless_state.borrow() {
-                    FramelessState::Cold => true,
+                    FramelessState::Cold => frame
+                        .func
+                        .accepts_positional_values(frame.func.num_params()),
                     FramelessState::Compiled(_) => {
                         need_recompile && self.frameless_pause.get() == 0
                     }
@@ -924,15 +927,16 @@ impl OpArrayJit {
         match (&call.this, &call.called_scope) {
             (Some(obj), Some(ce)) if obj.ce().id == ce.id => {}
             (None, None) if scope.is_none() => {}
+            (None, Some(ce)) if call.func.is_static() && scope.is_some_and(|s| s.id == ce.id) => {}
             _ => return FramelessCallOutcome::Skipped(()),
         }
-        let Some((entry, slots, params)) =
+        let Some((entry, slots, value_params)) =
             self.get_or_compile_frameless(vm, &call.func, oa, scope.cloned(), call.this.as_ref())
         else {
             return FramelessCallOutcome::Skipped(());
         };
-        if nargs > params as usize
-            || nargs > slots as usize
+        // Matching capacity also proves the live prefix fits the frame.
+        if nargs > value_params as usize
             || call.args.capacity() != slots as usize
             || call
                 .args
@@ -982,17 +986,18 @@ impl OpArrayJit {
         if !Self::can_enter_frameless(vm) {
             return FramelessCallOutcome::Skipped(this);
         }
-        let Some((entry, num_slots, num_params)) =
+        let Some((entry, num_slots, value_params)) =
             self.get_or_compile_frameless(vm, func, oa_ref, scope, this.as_ref())
         else {
             return FramelessCallOutcome::Skipped(this);
         };
         let nargs = sends.len();
-        let params = num_params as usize;
+        let params = value_params as usize;
         let extra = nargs > params;
         if nargs.min(params) > num_slots as usize
             || (extra
-                && (nargs != params + 1
+                && (params != func.num_params()
+                    || nargs != params + 1
                     || !crate::vm::calls_fast::has_extra_scalar(&vm.frames[fi], sends)))
         {
             return FramelessCallOutcome::Skipped(this);
@@ -1172,15 +1177,16 @@ impl OpArrayJit {
         if !Self::can_enter_frameless(vm) {
             return FramelessCallOutcome::Skipped(args);
         }
-        let Some((entry, num_slots, num_params)) =
+        let Some((entry, num_slots, value_params)) =
             self.get_or_compile_frameless(vm, func, oa_ref, scope, this_obj)
         else {
             return FramelessCallOutcome::Skipped(args);
         };
-        let params = num_params as usize;
+        let params = value_params as usize;
         let extra = N > params;
         if N.min(params) > num_slots as usize
-            || (extra && !crate::vm::Call::extra_scalar(&args, params))
+            || (extra
+                && (params != func.num_params() || !crate::vm::Call::extra_scalar(&args, params)))
         {
             return FramelessCallOutcome::Skipped(args);
         }
@@ -2626,6 +2632,37 @@ mod tests {
             "#,
         );
         assert_eq!(out, "stop:5149");
+        assert!(super::TEST_PENDING_ENTRIES.get() > before);
+    }
+
+    #[test]
+    fn pending_static_call_can_omit_an_optional_reference() {
+        let before = super::TEST_PENDING_ENTRIES.get();
+        let out = eval_php(
+            r#"<?php
+            class Counter {
+                static function add(int $x, int &$sum = 2) {
+                    $sum += $x;
+                    if ($x < 0) throw new Exception(static::class);
+                    return $sum;
+                }
+            }
+            // Publish the value entry through adjacent sends, then reuse
+            // it from a call with a non-adjacent argument expression.
+            for ($i = 0; $i < 32; ++$i) Counter::add($i);
+            $total = 0;
+            for ($i = 0; $i < 100; ++$i) {
+                try {
+                    $total += Counter::add($i === 98 ? -1 : $i + 1);
+                } catch (Exception $e) {
+                    echo $e->getMessage(), ":";
+                }
+            }
+            $x = 5;
+            echo $total, ":", Counter::add(7, $x), ":", $x;
+            "#,
+        );
+        assert_eq!(out, "Counter:5149:12:12");
         assert!(super::TEST_PENDING_ENTRIES.get() > before);
     }
 

@@ -11,6 +11,9 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PROBES = {
+    "reserved": ("reserved_send.php", ["computed", "lookup", "adjacent", "reference"]),
+    "optional": ("optional_reference.php", ["global", "static", "pending", "method", "regex",
+                                          "reference", "plain"]),
     "inputs": ("builtin_inputs.php", ["default", "null", "cast", "format", "integer", "coerce", "plain"]),
     "truth": ("borrowed_truth.php", ["integer", "boolean", "string", "choose", "temporary", "nullish"]),
     "compare": ("string_comparisons.php", ["label", "numeric", "query", "order", "both", "integer"]),

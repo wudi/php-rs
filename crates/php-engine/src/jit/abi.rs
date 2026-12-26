@@ -1339,6 +1339,12 @@ pub(crate) struct RawZval {
     pub(crate) w1: u64,
 }
 
+/// Move a temporary into reserved argument storage in the current frame.
+pub(crate) unsafe extern "C" fn jit_reserved_send(vm: *mut Vm<'_>, fi: usize, ip: usize) -> usize {
+    let vm = unsafe { &mut *vm };
+    usize::from(vm.try_jit_reserved_send(fi, ip))
+}
+
 /// Execute a single bytecode op (or fused call sequence) through the exact VM
 /// dispatcher on behalf of the General Method JIT.
 pub(crate) unsafe extern "C" fn jit_exec_op_slow(

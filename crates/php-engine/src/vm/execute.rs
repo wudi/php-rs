@@ -5123,6 +5123,36 @@ impl Vm<'_> {
             || crate::builtins::pcntl::interrupt_requested()
     }
 
+    /// An isolated positional SEND can fill an existing argument slot without
+    /// allocating or entering PHP. A miss leaves the temporary and IP intact.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    pub(crate) fn try_jit_reserved_send(&mut self, fi: usize, ip: usize) -> bool {
+        if self.jit_has_pending_events()
+            || self.timer.armed()
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        {
+            return false;
+        }
+        let state = &mut **self;
+        let frame = &mut state.frames[fi];
+        let Some(call) = frame.calls.last_mut() else {
+            return false;
+        };
+        let oa = frame.oa.as_ref().unwrap();
+        let op = &oa.ops[ip];
+        debug_assert!(op.code == Opcode::SendVal && op.op2.is_unused());
+        if call.args.len() >= call.args.capacity()
+            || !call.try_send_positional(&mut state.slot_pool, &mut frame.slots, &oa.literals, op)
+        {
+            return false;
+        }
+        frame.ip = ip as u32 + 1;
+        true
+    }
+
     /// Continue in the VM when the loop body consists of a single echo.
     /// Both operations can run PHP. Publish each site before entering it and
     /// return to finish_opcode at that site if it leaves any events pending.

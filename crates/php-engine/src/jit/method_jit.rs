@@ -177,7 +177,9 @@ pub(crate) struct CompiledMethod {
 pub(crate) struct CompiledFrameless {
     pub(crate) entry: FramelessEntryFn,
     pub(crate) num_slots: u32,
-    pub(crate) num_params: u32,
+    /// Leading parameters accepted by the value-only entry. A surplus
+    /// scalar is possible only when this covers the complete signature.
+    pub(crate) value_params: u32,
     pub(super) cold_sites: ColdSites,
     pub(super) meta: Box<FramelessMeta>,
     _pinned_consts: Box<[Zval]>,
@@ -468,7 +470,9 @@ pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
         || func.is_variadic()
         || func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
             != 0
-        || func.params.iter().any(|p| p.by_ref)
+        // A missing optional reference receives a local default. Callers
+        // check the supplied prefix before entering the value-only ABI.
+        || !func.accepts_positional_values(func.required as usize)
     {
         return false;
     }
@@ -626,7 +630,7 @@ pub(crate) fn compile_frameless_method(
     Some(CompiledFrameless {
         entry: unsafe { std::mem::transmute::<*const u8, FramelessEntryFn>(entry_ptr) },
         num_slots: oa_ref.num_slots,
-        num_params: func.num_params() as u32,
+        value_params: func.params.iter().take_while(|p| !p.by_ref).count() as u32,
         cold_sites,
         meta,
         _pinned_consts: pinned_consts.into_boxed_slice(),
@@ -1066,6 +1070,36 @@ fn emit_method_code(
                         lbl_exit_frame_done_no_cleanup,
                     );
                 }
+                ip += 1;
+            }
+
+            // Keep consecutive sends and DO_FCALL together in the call-tail
+            // bridge. The first send still needs to reserve argument storage.
+            Opcode::SendVal
+                if !mode.is_frameless()
+                    && op.op2.is_unused()
+                    && op.ext & crate::compile::expr::SEND_ARGS > 1
+                    && matches!(op.op1, Operand::Tmp(_))
+                    && ops.get(ip + 1).is_some_and(|next| {
+                        !matches!(
+                            next.code,
+                            Opcode::SendVal
+                                | Opcode::SendVar
+                                | Opcode::SendVarEx
+                                | Opcode::PathBegin
+                                | Opcode::DoFcall
+                        )
+                    }) =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(&mut a, ARG1);
+                a.mov_imm64(ARG2, ip as u64);
+                a.call_abs(
+                    CALL_TMP,
+                    super::abi::jit_reserved_send as *const () as usize,
+                );
+                a.cbz(RET0, slow);
                 ip += 1;
             }
 
