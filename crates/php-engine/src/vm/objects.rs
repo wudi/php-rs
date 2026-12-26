@@ -3037,7 +3037,7 @@ impl Vm<'_> {
         // hook's own backing-store write is what initializes the object
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
-                self.call_method_func(o.clone(), s.clone(), vec![v.clone()])?;
+                self.call_method_func_args(o.clone(), s.clone(), [v.clone()])?;
                 Some(v)
             }
             _ => {

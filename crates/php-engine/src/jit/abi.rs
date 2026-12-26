@@ -1493,6 +1493,28 @@ pub(crate) unsafe extern "C" fn jit_arr_is_nonempty(arr_ptr: usize) -> usize {
     usize::from(!borrowed.is_empty())
 }
 
+/// A captured counter may be an untyped reference. Leave conversions,
+/// overflow and typed property constraints to the normal increment handler.
+pub(crate) unsafe extern "C" fn jit_step_ref_long(slot: *const Zval, delta: i64) -> usize {
+    let Zval::Ref(r) = (unsafe { &*slot }) else {
+        return 0;
+    };
+    if !r.0.sources.try_borrow().is_ok_and(|s| s.is_empty()) {
+        return 0;
+    }
+    let Ok(mut cell) = r.0.val.try_borrow_mut() else {
+        return 0;
+    };
+    let Zval::Long(n) = &mut *cell else {
+        return 0;
+    };
+    let Some(next) = n.checked_add(delta) else {
+        return 0;
+    };
+    *n = next;
+    1
+}
+
 /// Fast `Assign` when the destination slot holds an untyped `Zval::Ref`.
 /// Returns: `0` = miss (run slow path), `1` = assigned cleanly, `2` = assigned + dtor/exc exit needed.
 pub(crate) unsafe extern "C" fn jit_assign_ref_slot(
@@ -2450,31 +2472,33 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
     let entry = func.positional_entry(argc as u32);
     let scope_id = scope.as_ref().map(|s| s.id);
-    let mut frame =
-        crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
-    frame.ip = entry;
-    frame.num_args = argc as u32;
-    if extra {
-        if crate::vm::Call::extra_scalar(&frame.slots, count) {
-            frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
-        } else {
-            frame.args.push(frame.slots.pop().unwrap());
-        }
-    }
-    frame.this = this;
-    frame.called_scope = called_scope;
-    frame.flags |= crate::vm::fflags::NESTED;
-    if implicit_this {
-        frame.flags |= crate::vm::fflags::BORROWED_THIS;
-    }
-    if is_ctor {
-        frame.flags |= crate::vm::fflags::CTOR;
-    }
     vm.frames[fi].ip = caller_resume_ip;
-    frame.call_line = vm.frames[fi].line();
-
+    let call_line = vm.frames[fi].line();
     let child_fi = vm.frames.len();
-    vm.frames.push(frame);
+    vm.frames.push_with(|| {
+        let mut frame =
+            crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
+        frame.ip = entry;
+        frame.num_args = argc as u32;
+        if extra {
+            if crate::vm::Call::extra_scalar(&frame.slots, count) {
+                frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
+            } else {
+                frame.args.push(frame.slots.pop().unwrap());
+            }
+        }
+        frame.this = this;
+        frame.called_scope = called_scope;
+        frame.flags |= crate::vm::fflags::NESTED;
+        if implicit_this {
+            frame.flags |= crate::vm::fflags::BORROWED_THIS;
+        }
+        if is_ctor {
+            frame.flags |= crate::vm::fflags::CTOR;
+        }
+        frame.call_line = call_line;
+        frame
+    });
 
     let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
     let mut timeout_countdown = crate::timer::POLL_INTERVAL;
@@ -3222,7 +3246,7 @@ pub(crate) unsafe extern "C" fn jit_eval_fast_builtin(
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
-    // OFF_ARGV already holds exactly the slice the evaluator consumes.
+    // The caller supplies a contiguous slice of borrowed arguments.
     let args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
     if args.iter().any(|v| matches!(v, Zval::Undef | Zval::Ref(_))) {
         return 0;
@@ -4220,64 +4244,55 @@ pub(crate) unsafe extern "C" fn jit_assign_nested_obj_prop(
     1
 }
 
-/// Fast `\end($this->prop)` for `InitFcallByName("end") + PathBegin($this) + PathObj + SendVarEx + DoFcall`.
-/// Moves the array's internal pointer to the last element (separating if shared) and writes the result to `*out`.
-/// Returns `1` on hit, `0` on miss (falls back to interpreter).
+// A previous by-reference send may have left the property in a reference
+// container. Mutate its array in place, preserving aliases and type sources.
+// Return an owned element so a self-reference is read after the borrow ends.
+fn with_property_array(
+    value: &mut Zval,
+    op: impl FnOnce(&mut ArrayHandle) -> Zval,
+) -> Option<Zval> {
+    let mut inner;
+    let value = if let Zval::Ref(r) = value {
+        inner = r.0.val.try_borrow_mut().ok()?;
+        &mut *inner
+    } else {
+        value
+    };
+    let Zval::Arr(owner) = value else {
+        return None;
+    };
+    Some(op(owner))
+}
+
+/// Both operations return zero before mutation on a miss. Once the pointer
+/// or array has changed, resume after the call even on pending overflow.
 pub(crate) unsafe extern "C" fn jit_end_this_prop(
     container: *mut Zval,
     out_slot: *mut Zval,
 ) -> usize {
-    let Zval::Arr(owner) = (unsafe { &mut *container }) else {
+    let Some(val) = with_property_array(unsafe { &mut *container }, |owner| {
+        crate::builtins::array::pointer_element(ArrayHandle::make_mut(owner), b'e')
+    }) else {
         return 0;
     };
-    let arr = ArrayHandle::make_mut(owner);
-    arr.end_ip();
-    let p = arr.ip();
-    let val = arr
-        .entry_at(p)
-        .map(|(_, v)| v.deref())
-        .unwrap_or(Zval::Bool(false));
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 0;
-    }
-    unsafe { *out_slot = val };
-    1
+    unsafe { *out_slot = val.unref() };
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
 }
 
-/// Fast `\array_pop($this->prop)` for `InitFcallByName("array_pop") + PathBegin($this) + PathObj + SendVarEx(Path) + DoFcall`.
-/// Returns `1` on hit, `0` on miss (no mutation), `2` on hit with pending overflow.
 pub(crate) unsafe extern "C" fn jit_array_pop_this_prop(
     container: *mut Zval,
     out_slot: *mut Zval,
 ) -> usize {
-    let Zval::Arr(owner) = (unsafe { &mut *container }) else {
+    let Some(val) = with_property_array(unsafe { &mut *container }, |owner| {
+        if owner.is_empty() {
+            return Zval::Null;
+        }
+        crate::builtins::array::pop_element(ArrayHandle::make_mut(owner))
+    }) else {
         return 0;
     };
-    if owner.is_empty() {
-        unsafe { *out_slot = Zval::Null };
-        return 1;
-    }
-    let arr = ArrayHandle::make_mut(owner);
-    let Some(pos) = arr.prev_pos(arr.used()) else {
-        unsafe { *out_slot = Zval::Null };
-        return 1;
-    };
-    let Some(k) = arr.query_entry_at(pos, |key, _| key.clone()) else {
-        unsafe { *out_slot = Zval::Null };
-        return 1;
-    };
-    let val = arr.remove(&k).unwrap_or(Zval::Null);
-    if let Key::Int(i) = k
-        && i + 1 == arr.next_index()
-    {
-        arr.set_next_free(i);
-    }
-    arr.reset_ip();
-    unsafe { *out_slot = val.deref() };
-    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-        return 2;
-    }
-    1
+    unsafe { *out_slot = val.unref() };
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
 }
 
 pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
@@ -5192,6 +5207,7 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
             Zval::Long(n) => Zval::Long(*n),
             Zval::Bool(b) => Zval::Long(*b as i64),
             Zval::Null => Zval::Long(0),
+            Zval::Str(_) => Zval::Long(crate::vm::ops::to_long(v)),
             _ => return 0,
         },
         CAST_DOUBLE => match v {

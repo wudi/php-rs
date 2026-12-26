@@ -45,10 +45,10 @@ use super::abi::{
     jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at, jit_num_arith,
     jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
     jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
-    jit_send_positional_framed, jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy,
-    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
-    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
-    jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw,
+    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
+    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
+    jit_unset_dim, jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
     jit_zval_drop_raw_frameless,
 };
 use super::arch::{
@@ -161,7 +161,7 @@ impl ColdSites {
         if self.ips.is_empty() {
             return false;
         }
-        let n = hits.get() + 1;
+        let n = hits.get().wrapping_add(1);
         hits.set(if n == 576 { 288 } else { n });
         matches!(n, 36 | 72 | 144 | 288 | 576) && self.ready(oa)
     }
@@ -308,6 +308,7 @@ enum VirtualInterOp {
     ScalarCast {
         cv: u32,
         kind: u32,
+        preserve_null: bool,
         dst_tmp: u32,
     },
     FetchThis {
@@ -490,7 +491,7 @@ struct VirtualUserCall {
     /// Optional megamorphic fallback `(method_name_zstr, scope_id_plus_1)` for `InitMethodCall`
     /// when a 5th+ class arrives at a polymorphic interface call site!
     megamorphic_method: Option<(crate::zval::ZStr, usize)>,
-    args: Vec<Operand>,
+    args: Vec<VirtualArg>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
     nested_user_call: Option<Box<VirtualUserCall>>,
@@ -1132,6 +1133,7 @@ fn emit_method_code(
                 ops[ip + 2].jmp,
                 ops[ip + 2].op2,
                 literals,
+                false,
             )
             && (rhs_tag_mask & (1u32 << abi.tag_arr)) != 0
         {
@@ -1152,11 +1154,9 @@ fn emit_method_code(
                 a.slot_addr(ARG1, MJ_SLOTS, dst);
                 a.call_abs(CALL_TMP, helper);
                 a.cbz(RET0, slow);
-                if is_array_pop {
-                    let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Eq, exit);
-                }
+                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, exit);
             } else {
                 emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
@@ -1167,16 +1167,17 @@ fn emit_method_code(
                 a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
                 a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
                 let lbl_done = a.label();
+                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
                 a.uxtb(MJ_SCR0, ARG0);
                 a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
                 a.bl(lbl_stub_drop);
+                // A discarded pop can release the last owner. Handle a
+                // queued destructor before executing the next instruction.
+                a.cbnz(RET0, exit);
                 a.bind(lbl_done);
-                if is_array_pop {
-                    let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
-                    a.ldr(MJ_SCR0, SP, OFF_ARGV);
-                    a.cmp_imm(MJ_SCR0, 2);
-                    a.b_cond(Cond::Eq, exit);
-                }
+                a.ldr(MJ_SCR0, SP, OFF_ARGV);
+                a.cmp_imm(MJ_SCR0, 2);
+                a.b_cond(Cond::Eq, exit);
             }
             let next_ip = ip + 5;
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
@@ -2775,9 +2776,21 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::AssignObj if op.jmp != 0 && ip + 1 < ops.len() => {
+            Opcode::AssignObj
+                if ip + 1 < ops.len()
+                    && op.ext == 0
+                    && (op.jmp != 0
+                        || (op.op1.is_unused() && matches!(op.result, Operand::Tmp(_)))) =>
+            {
                 let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
                 let rhs_op = ops[ip + 1].op1;
+                // A set hook's write to its own backed property bypasses the
+                // hook. Require the exact declaring class at runtime so an
+                // override cannot change the backing slot or its type.
+                let backing_write = matches!((&func.hook, op.op2),
+                    (Some((name, true)), Operand::Const(ci))
+                        if matches!(literals.get(ci as usize), Some(Zval::Str(prop)) if name == prop)
+                            && scope_id.is_some() && scope_id == func.scope);
                 if op.op1.is_unused()
                     && is_readable_op(rhs_op)
                     && let Some((prop_slot, rhs_tag_mask, target_class)) = resolve_this_prop_write(
@@ -2789,11 +2802,28 @@ fn emit_method_code(
                         site,
                         op.op2,
                         literals,
+                        backing_write,
                     )
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 2);
                     let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 2);
                     a.cbz(MJ_THIS_PROPS, slow);
+                    if backing_write {
+                        a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+                        a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+                        a.mov_imm64(MJ_SCR1, scope_id.unwrap() as u64);
+                        a.cmp_w(MJ_SCR0, MJ_SCR1);
+                        a.b_cond(Cond::Ne, slow);
+                    }
+                    if let Operand::Tmp(dst) = op.result {
+                        // A scalar assignment expression can write both
+                        // destinations without cloning an owner or running
+                        // a destructor between the two stores.
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                        emit_guard_scalar_slot(&mut a, abi, MJ_THIS_PROPS, prop_slot as u32, slow);
+                        emit_load_operand_tag(&mut a, literals, rhs_op, MJ_SCR0, MJ_SCR3);
+                        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, OutsideMask(slow));
+                    }
                     emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
                     emit_guard_prop_write_type(
                         &mut a,
@@ -2816,6 +2846,9 @@ fn emit_method_code(
                         RET1,
                         lbl_stub_clone,
                     );
+                    if let Operand::Tmp(dst) = op.result {
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                    }
                     emit_overwrite_slot_and_drop(
                         &mut a,
                         abi,
@@ -3004,6 +3037,7 @@ fn emit_method_code(
                         site,
                         op.op2,
                         literals,
+                        false,
                     )
                     .filter(|(_, tags, _)| tags & (1 << abi.tag_long) != 0)
                     .map(|(slot, _, _)| (slot, None)),
@@ -3113,7 +3147,10 @@ fn emit_method_code(
                     && ops[ip + 1].code == Opcode::PathObj
                     && matches!(ops[ip + 2].code, Opcode::AssignDim | Opcode::UnsetDim)
                     && ops[ip + 2].op1 == Operand::Path
-                    && ops[ip + 2].result.is_unused() =>
+                    && (ops[ip + 2].result.is_unused()
+                        || (ops[ip + 2].code == Opcode::AssignDim
+                            && matches!(ops[ip + 2].result, Operand::Tmp(_))
+                            && matches!(ops[ip + 2].op2, Operand::Cv(_) | Operand::Const(_)))) =>
             {
                 let prop_op = &ops[ip + 1];
                 let dim_op = &ops[ip + 2];
@@ -3132,6 +3169,7 @@ fn emit_method_code(
                         prop_op.jmp,
                         prop_op.op2,
                         literals,
+                        false,
                     )
                     && (rhs_tag_mask & (1u32 << abi.tag_arr)) != 0
                 {
@@ -3140,6 +3178,11 @@ fn emit_method_code(
                     emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
                     if let Operand::Tmp(t) = dim_op.op2 {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    if let Operand::Tmp(dst) = dim_op.result {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                        emit_load_operand_tag(&mut a, literals, ops[ip + 3].op1, MJ_SCR0, MJ_SCR3);
+                        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, OutsideMask(slow));
                     }
                     a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
                     if dim_op.op2.is_unused() {
@@ -3150,7 +3193,12 @@ fn emit_method_code(
                     if is_assign {
                         let rhs_op = ops[ip + 3].op1;
                         emit_operand_ptr(&mut a, rhs_op, ARG2);
-                        a.mov_imm64(ARG3, u64::from(matches!(rhs_op, Operand::Tmp(_))));
+                        a.mov_imm64(
+                            ARG3,
+                            u64::from(
+                                dim_op.result.is_unused() && matches!(rhs_op, Operand::Tmp(_)),
+                            ),
+                        );
                         a.call_abs(CALL_TMP, jit_assign_dim as *const () as usize);
                     } else {
                         a.call_abs(CALL_TMP, jit_unset_dim as *const () as usize);
@@ -3160,6 +3208,22 @@ fn emit_method_code(
                         a.str(RET0, SP, OFF_SCRATCH_ZVAL);
                         emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
                         emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    if let Operand::Tmp(dst) = dim_op.result {
+                        // The helper copied a scalar. Consume the RHS only
+                        // after it committed the write, retaining its status.
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_read_owned_value(
+                            &mut a,
+                            abi,
+                            literals,
+                            ops[ip + 3].op1,
+                            RET0,
+                            RET1,
+                            lbl_stub_clone,
+                        );
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
                         a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
                     }
                     let lbl_ok = a.label();
@@ -4242,9 +4306,10 @@ fn emit_method_code(
                     if let Operand::Tmp(dst) = op.result {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
+                    let check_ref = op.result.is_unused().then(|| a.label());
                     a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
                     a.cmp_w_imm(MJ_SCR0, abi.tag_long as u16);
-                    a.b_cond(Cond::Ne, slow);
+                    a.b_cond(Cond::Ne, check_ref.unwrap_or(slow));
                     a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
                     let is_inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
                     if is_inc {
@@ -4262,6 +4327,16 @@ fn emit_method_code(
                             MJ_SCR1
                         };
                         a.stp_slot(MJ_SCR2, res, MJ_SLOTS, dst, MJ_SCR3);
+                    }
+                    if let Some(check_ref) = check_ref {
+                        let done = a.label();
+                        a.b(done);
+                        a.bind(check_ref);
+                        a.slot_addr(ARG0, MJ_SLOTS, cv);
+                        a.mov_imm64(ARG1, if is_inc { 1 } else { u64::MAX });
+                        a.call_abs(CALL_TMP, jit_step_ref_long as *const () as usize);
+                        a.cbz(RET0, slow);
+                        a.bind(done);
                     }
                 } else {
                     emit_op_slow(
@@ -5437,6 +5512,27 @@ fn constant_byte_table(
     Some((ip, first.op1, table))
 }
 
+fn positional_cast(
+    ops: &[Op],
+    ip: usize,
+    targets: &[bool],
+    produced: &[u32],
+) -> Option<(u32, u32)> {
+    use crate::compile::expr::{CAST_DOUBLE, CAST_LONG, CAST_STRING};
+    let cast = &ops[ip];
+    let send = ops.get(ip + 1)?;
+    let (Operand::Cv(cv), Operand::Tmp(dst)) = (cast.op1, cast.result) else {
+        return None;
+    };
+    (matches!(cast.ext, CAST_STRING | CAST_LONG | CAST_DOUBLE)
+        && !targets[ip + 1]
+        && send.code == Opcode::SendVal
+        && send.op1 == cast.result
+        && send.op2.is_unused()
+        && !produced.contains(&dst))
+    .then_some((cv, dst))
+}
+
 fn analyze_virtual_builtin_calls(
     vm: &Vm<'_>,
     oa: &OpArray,
@@ -5541,24 +5637,14 @@ fn analyze_virtual_builtin_calls(
                     continue;
                 }
                 Opcode::Cast
-                    if let (Operand::Cv(cv), Operand::Tmp(dst_tmp)) = (cur.op1, cur.result)
-                        && matches!(
-                            cur.ext,
-                            crate::compile::expr::CAST_STRING
-                                | crate::compile::expr::CAST_LONG
-                                | crate::compile::expr::CAST_DOUBLE
-                        )
-                        && p + 1 < max_end
-                        && !jump_targets[p + 1]
-                        && ops[p + 1].code == Opcode::SendVal
-                        && ops[p + 1].op1 == cur.result
-                        && ops[p + 1].op2.is_unused()
-                        && !produced_tmps.contains(&dst_tmp) =>
+                    if let Some((cv, dst_tmp)) =
+                        positional_cast(ops, p, jump_targets, &produced_tmps) =>
                 {
                     produced_tmps.push(dst_tmp);
                     inter_ops.push(VirtualInterOp::ScalarCast {
                         cv,
                         kind: cur.ext,
+                        preserve_null: false,
                         dst_tmp,
                     });
                     sends.push((Opcode::SendVal, VirtualArg::Op(cur.result)));
@@ -6739,7 +6825,7 @@ fn analyze_virtual_user_calls(
         };
 
         // Scan forward to matching DoFcall (0..=8 positional args, pure intermediate ops allowed).
-        let mut args: Vec<Operand> = Vec::new();
+        let mut args: Vec<VirtualArg> = Vec::new();
         let mut produced_tmps: Vec<u32> = Vec::new();
         let mut inter_ops: Vec<VirtualInterOp> = Vec::new();
         let mut do_ip = None;
@@ -6864,7 +6950,87 @@ fn analyze_virtual_user_calls(
                         ok = false;
                         break;
                     }
-                    args.push(cur.op1);
+                    args.push(VirtualArg::Op(cur.op1));
+                }
+                // A positional property send needs a writable path only if the
+                // resolved parameter takes a reference. Each direct arm and
+                // the runtime method/closure lookup check the supplied prefix.
+                Opcode::PathBegin
+                    if !matches!(receiver, UserCallReceiver::InitProps { .. })
+                        && cur.ext == path_base::THIS
+                        && cur.op1.is_unused()
+                        && p + 2 < max_end
+                        && !jump_targets[p + 1]
+                        && !jump_targets[p + 2]
+                        && ops[p + 1].code == Opcode::PathObj
+                        && ops[p + 2].code == Opcode::SendVarEx
+                        && ops[p + 2].op1 == Operand::Path
+                        && ops[p + 2].op2.is_unused()
+                        && let Some(slot) =
+                            declared_this_prop_slot(scope_id, ops[p + 1].op2, literals) =>
+                {
+                    args.push(VirtualArg::ThisProp(slot));
+                    p += 3;
+                    continue;
+                }
+                // $v !== null ? (string) $v : null. Neither branch
+                // performs a call. Check every elided temporary before
+                // executing the cast so a miss can replay the full span.
+                Opcode::IsNotIdentical
+                    if p + 6 < max_end
+                        && let (Operand::Cv(cv), Operand::Const(ci), Operand::Tmp(test)) =
+                            (cur.op1, cur.op2, cur.result)
+                        && matches!(literals.get(ci as usize), Some(Zval::Null))
+                        && !jump_targets[p + 1..=p + 4].contains(&true)
+                        && ops[p + 1].code == Opcode::JmpZ
+                        && ops[p + 1].op1 == cur.result
+                        && ops[p + 1].jmp as usize == p + 5
+                        && ops[p + 2].code == Opcode::Cast
+                        && ops[p + 2].op1 == cur.op1
+                        && ops[p + 2].ext == crate::compile::expr::CAST_STRING
+                        && let Operand::Tmp(converted) = ops[p + 2].result
+                        && ops[p + 3].code == Opcode::QmAssign
+                        && ops[p + 3].op1 == ops[p + 2].result
+                        && let Operand::Tmp(dst_tmp) = ops[p + 3].result
+                        && ops[p + 4].code == Opcode::Jmp
+                        && ops[p + 4].jmp as usize == p + 6
+                        && ops[p + 5].code == Opcode::QmAssign
+                        && ops[p + 5].op1 == cur.op2
+                        && ops[p + 5].result == ops[p + 3].result
+                        && ops[p + 6].code == Opcode::SendVal
+                        && ops[p + 6].op1 == ops[p + 3].result
+                        && ops[p + 6].op2.is_unused()
+                        && [test, converted, dst_tmp].iter().all(|t| {
+                            !produced_tmps.contains(t)
+                                && !args.contains(&VirtualArg::Op(Operand::Tmp(*t)))
+                        }) =>
+                {
+                    for slot in [test, converted, dst_tmp] {
+                        if !produced_tmps.contains(&slot) {
+                            produced_tmps.push(slot);
+                        }
+                    }
+                    inter_ops.push(VirtualInterOp::ScalarCast {
+                        cv,
+                        kind: ops[p + 2].ext,
+                        preserve_null: true,
+                        dst_tmp,
+                    });
+                    args.push(VirtualArg::Op(Operand::Tmp(dst_tmp)));
+                    p += 7;
+                    continue;
+                }
+                Opcode::Cast
+                    if let Some((cv, dst_tmp)) =
+                        positional_cast(ops, p, jump_targets, &produced_tmps) =>
+                {
+                    produced_tmps.push(dst_tmp);
+                    inter_ops.push(VirtualInterOp::ScalarCast {
+                        cv,
+                        kind: cur.ext,
+                        preserve_null: false,
+                        dst_tmp,
+                    });
                 }
                 Opcode::FetchThis => {
                     if let Operand::Tmp(dst) = cur.result
@@ -7280,7 +7446,7 @@ fn analyze_virtual_user_calls(
                             && next.op2.is_unused()
                             && is_readable_op(next.op1)
                         {
-                            args.push(next.op1);
+                            args.push(VirtualArg::Op(next.op1));
                             p = done_q + 1;
                         } else {
                             p = done_q;
@@ -7306,7 +7472,7 @@ fn analyze_virtual_user_calls(
             continue;
         }
         if let UserCallReceiver::Tmp(rt) = receiver
-            && (args.contains(&Operand::Tmp(rt)) || produced_tmps.contains(&rt))
+            && (args.contains(&VirtualArg::Op(Operand::Tmp(rt))) || produced_tmps.contains(&rt))
         {
             i += 1;
             continue;
@@ -7314,7 +7480,7 @@ fn analyze_virtual_user_calls(
         // Reject duplicate Tmp args
         let mut dup_tmp = false;
         for (idx, &a) in args.iter().enumerate() {
-            if matches!(a, Operand::Tmp(_)) && args[idx + 1..].contains(&a) {
+            if matches!(a, VirtualArg::Op(Operand::Tmp(_))) && args[idx + 1..].contains(&a) {
                 dup_tmp = true;
                 break;
             }
@@ -7324,7 +7490,7 @@ fn analyze_virtual_user_calls(
             continue;
         }
         if let UserCallReceiver::DynamicClosureTmp(t) = receiver
-            && (args.contains(&Operand::Tmp(t)) || produced_tmps.contains(&t))
+            && (args.contains(&VirtualArg::Op(Operand::Tmp(t))) || produced_tmps.contains(&t))
         {
             i += 1;
             continue;
@@ -7336,9 +7502,9 @@ fn analyze_virtual_user_calls(
             && (args.len() != plan.arity as usize
                 || !ops[end].result.is_unused()
                 || produced_tmps.contains(&dst_tmp)
-                || args
-                    .iter()
-                    .any(|a| matches!(a, Operand::Tmp(t) if !produced_tmps.contains(t)))
+                || args.iter().any(
+                    |a| matches!(a, VirtualArg::Op(Operand::Tmp(t)) if !produced_tmps.contains(t)),
+                )
                 || inter_ops.iter().any(|op| {
                     !matches!(
                         op,
@@ -7868,7 +8034,7 @@ fn promote_nested_user_calls(
                 arms: final_arms,
                 array_predicate: None,
                 megamorphic_method: None,
-                args,
+                args: args.into_iter().map(VirtualArg::Op).collect(),
                 produced_tmps,
                 inter_ops,
                 nested_user_call: Some(Box::new(inner)),
@@ -7918,15 +8084,18 @@ fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
 /// Top-level and nested calls share the same borrowed argument layout.
 /// Callers guard property access and keep all inputs live through the call.
 fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg], abort: Label) {
+    // OFF_ARGV holds the outer user call's slot count and extra-argument
+    // layout. Its shadow link is not published until after argument evaluation.
+    const _: () = assert!(OFF_PARENT_MAT_PKT + 5 * 8 <= OFF_FL_LINK);
     debug_assert!((1..=5).contains(&args.len()));
     for (idx, &arg) in args.iter().enumerate() {
         emit_varg_ptr(a, arg, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + (idx as u32) * 8);
     }
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, (builtin as u8) as u64);
     a.mov_imm64(ARG2, args.len() as u64);
-    a.add_imm(ARG3, SP, OFF_ARGV as u16);
+    a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
     // The helper writes the result only on success. Abort never reads it.
     a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
     a.call_abs(CALL_TMP, jit_eval_fast_builtin as *const () as usize);
@@ -7946,7 +8115,23 @@ fn emit_virtual_inter_ops(
 ) {
     for inter in inter_ops {
         match inter {
-            VirtualInterOp::ScalarCast { cv, kind, dst_tmp } => {
+            VirtualInterOp::ScalarCast {
+                cv,
+                kind,
+                preserve_null,
+                dst_tmp,
+            } => {
+                let done = a.label();
+                if *preserve_null {
+                    let convert = a.label();
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, *cv, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+                    a.b_cond(Cond::Ne, convert);
+                    a.ldp_slot(RET0, RET1, MJ_SLOTS, *cv, MJ_SCR3);
+                    a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                    a.b(done);
+                    a.bind(convert);
+                }
                 // Both abort and success release produced_tmps. The destination
                 // was checked to contain no owner before the first conversion.
                 a.slot_addr(ARG0, MJ_SLOTS, *cv);
@@ -7954,6 +8139,7 @@ fn emit_virtual_inter_ops(
                 a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
                 a.call_abs(CALL_TMP, jit_cast_plain::<true> as *const () as usize);
                 a.cbz(RET0, lbl_abort);
+                a.bind(done);
             }
             VirtualInterOp::InlinedPropGetter {
                 obj_cv,
@@ -8994,6 +9180,28 @@ fn emit_virtual_builtin_call(
     }
 }
 
+fn emit_guard_user_arg(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    literals: &[Zval],
+    arg: VirtualArg,
+    slow: Label,
+) {
+    match arg {
+        VirtualArg::Op(op) => emit_guard_plain_value(a, abi, literals, op, slow),
+        VirtualArg::ThisProp(slot) => {
+            a.cbz(MJ_THIS_PROPS, slow);
+            a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+            a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+            a.tst_w(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, slow);
+            a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, slot as u32, MJ_SCR3);
+            a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
+        }
+        VirtualArg::Defaulted { .. } => unreachable!(),
+    }
+}
+
 /// Emit a direct 7-instruction `VmStack` frameless JIT-to-JIT call!
 #[allow(clippy::too_many_arguments)]
 #[allow(
@@ -9066,7 +9274,7 @@ fn emit_virtual_user_call(
     }
     if !result_unused
         && let Operand::Tmp(dst) = do_op.result
-        && !ucall.args.contains(&do_op.result)
+        && !ucall.args.contains(&VirtualArg::Op(do_op.result))
         && !ucall.produced_tmps.contains(&dst)
         && ucall.receiver != UserCallReceiver::Tmp(dst)
         && ucall.receiver != UserCallReceiver::DynamicClosureTmp(dst)
@@ -9105,8 +9313,10 @@ fn emit_virtual_user_call(
             arm.callee_num_slots as u64
         }
     };
+    // Relative static arms already checked the live called class above.
+    // Analysis requires the target to declare the method on that same
+    // class, which is the called scope constructed by the framed helper.
     let allow_framed_direct = !mode.is_frameless()
-        && ucall.relative_scope.is_none()
         && matches!(
             ucall.receiver,
             UserCallReceiver::None
@@ -9516,7 +9726,7 @@ fn emit_virtual_user_call(
             // link space can hold eight borrowed pointers until the call returns.
             const _: () = assert!(OFF_PARENT_MAT_PKT + 8 * 8 <= FRAME_RAW_END);
             for (i, &arg) in ucall.args.iter().enumerate() {
-                emit_operand_ptr(a, arg, MJ_SCR0);
+                emit_varg_ptr(a, arg, MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 8 * i as u32);
             }
             let plan_ptr = pinned_tables.pin(plan) as usize;
@@ -9604,7 +9814,7 @@ fn emit_virtual_user_call(
 
     // Guard every positional argument is a plain defined non-ref value BEFORE bumping VmStack!
     for &arg in &ucall.args {
-        emit_guard_plain_value(a, abi, literals, arg, lbl_abort_post_closure);
+        emit_guard_user_arg(a, abi, literals, arg, lbl_abort_post_closure);
     }
 
     // 7-instruction native `VmStack` bump allocation!
@@ -9676,7 +9886,15 @@ fn emit_virtual_user_call(
         a.str(MJ_SCR3, SP, EXTRA_BASE);
     }
     for (idx, &arg) in ucall.args.iter().enumerate() {
-        emit_read_owned_value(a, abi, literals, arg, RET0, RET1, lbl_stub_clone);
+        match arg {
+            VirtualArg::Op(op) => {
+                emit_read_owned_value(a, abi, literals, op, RET0, RET1, lbl_stub_clone)
+            }
+            VirtualArg::ThisProp(slot) => {
+                emit_clone_slot(a, abi, MJ_THIS_PROPS, slot as u32, lbl_stub_clone)
+            }
+            VirtualArg::Defaulted { .. } => unreachable!(),
+        }
         a.ldr(MJ_SCR3, SP, OFF_CALLEE_SLOTS);
         if may_have_extra {
             // The clone stub may clobber every scratch register.
@@ -9911,7 +10129,7 @@ fn emit_virtual_user_call(
         a.bind(done);
     }
     for &t in &ucall.produced_tmps {
-        if !ucall.args.contains(&Operand::Tmp(t)) {
+        if !ucall.args.contains(&VirtualArg::Op(Operand::Tmp(t))) {
             emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
             emit_store_undef(a, abi, MJ_SLOTS, t);
         }
@@ -9994,7 +10212,7 @@ fn emit_virtual_user_call(
                     lbl_stub_clone,
                 );
                 for &arg in &ucall.args {
-                    emit_guard_plain_value(a, abi, literals, arg, lbl_abort);
+                    emit_guard_user_arg(a, abi, literals, arg, lbl_abort);
                 }
                 if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
                     a.mov_imm64(ARG0, ce_ptr as u64);
@@ -10009,7 +10227,7 @@ fn emit_virtual_user_call(
             // Populate `argv[0..argc]` at `SP + OFF_FE_ITERS + 48` (64 bytes = 8 args)
             // and `FramedCallTarget` at `SP + OFF_FE_ITERS` (48 bytes).
             for (idx, &arg) in ucall.args.iter().enumerate() {
-                emit_operand_ptr(a, arg, MJ_SCR0);
+                emit_varg_ptr(a, arg, MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_FE_ITERS + 48 + (idx as u32) * 8);
             }
             let mut flags_bits: u64 = if ucall.nested_user_call.is_some() {
@@ -10056,7 +10274,7 @@ fn emit_virtual_user_call(
             }
             a.str(RET0, SP, OFF_ARGV + 16);
             for &arg in &ucall.args {
-                if let Operand::Tmp(t) = arg {
+                if let VirtualArg::Op(Operand::Tmp(t)) = arg {
                     emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
                     emit_store_undef(a, abi, MJ_SLOTS, t);
                 }
@@ -10297,6 +10515,7 @@ fn resolve_this_prop_write(
     cache_site: u32,
     prop_name_op: Operand,
     literals: &[Zval],
+    backing_write: bool,
 ) -> Option<(usize, u32, Option<ClassId>)> {
     if let Some(sid) = scope_id
         && let Operand::Const(ci) = prop_name_op
@@ -10304,7 +10523,7 @@ fn resolve_this_prop_write(
         && let Some(info) = crate::class::query_class_by_id(sid, |ce| {
             let info = ce.props.get(name)?;
             if !info.is_static()
-                && !info.has_hooks()
+                && (!info.has_hooks() || (backing_write && info.ce == sid))
                 && !info.is_virtual()
                 && !info.is_readonly()
                 && (info.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET) == 0 || info.ce == sid)
@@ -11390,6 +11609,15 @@ fn emit_guard_plain_value(
     }
 }
 
+fn emit_clone_slot(a: &mut Assembler, abi: &ZvalAbi, base: Reg, i: u32, lbl_stub_clone: Label) {
+    a.ldp_slot(RET0, RET1, base, i, MJ_SCR3);
+    let lbl_done = a.label();
+    a.uxtb(MJ_SCR3, RET0);
+    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_done));
+    a.bl(lbl_stub_clone);
+    a.bind(lbl_done);
+}
+
 fn emit_read_owned_value(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -11405,14 +11633,7 @@ fn emit_read_owned_value(
             a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
             emit_store_undef(a, abi, MJ_SLOTS, i);
         }
-        Operand::Cv(i) => {
-            a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
-            let lbl_done = a.label();
-            a.uxtb(MJ_SCR3, RET0);
-            a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_done));
-            a.bl(lbl_stub_clone);
-            a.bind(lbl_done);
-        }
+        Operand::Cv(i) => emit_clone_slot(a, abi, MJ_SLOTS, i, lbl_stub_clone),
         Operand::Const(i) => {
             let lit = &literals[i as usize];
             if is_inline_literal_copyable(lit) {
@@ -11530,6 +11751,7 @@ fn emit_truth_branch(
             Zval::Null => Some(false),
             Zval::Bool(b) => Some(*b),
             Zval::Long(n) => Some(*n != 0),
+            Zval::Double(f) if f.is_finite() => Some(*f != 0.0),
             Zval::Str(s) => Some(!s.is_empty() && s.as_bytes() != b"0"),
             _ => None,
         };
@@ -11661,6 +11883,23 @@ fn emit_slot_truth_branch(
     a.b(lbl_false);
 
     a.bind(lbl_not_arr);
+    let lbl_not_double = a.label();
+    a.cmp_w_imm(MJ_SCR0, abi.tag_double as u16);
+    a.b_cond(Cond::Ne, lbl_not_double);
+    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
+    // Shift away the sign bit to handle both signed zeros. Keep nonfinite
+    // values on the VM path so NaN emits its conversion warning.
+    a.add(MJ_SCR1, MJ_SCR1, MJ_SCR1);
+    a.mov_imm64(MJ_SCR2, f64::INFINITY.to_bits() << 1);
+    a.cmp(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Hs, slow);
+    if drop_tmp.is_some() {
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.cbnz(MJ_SCR1, lbl_true);
+    a.b(lbl_false);
+
+    a.bind(lbl_not_double);
     a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
     a.b_cond(Cond::Ne, slow);
     a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);

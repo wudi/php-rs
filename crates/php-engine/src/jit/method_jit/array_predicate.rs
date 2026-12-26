@@ -3,7 +3,7 @@
 
 use super::{
     ARG0, ARG1, ARG2, Assembler, CALL_TMP, Cond, Label, MJ_SCR2, MJ_SCR4, MJ_SLOTS, MJ_TIMEOUT,
-    OutsideMask, RET0, ZvalAbi, emit_store_bool_const, jit_array_key_exists,
+    OutsideMask, RET0, VirtualArg, ZvalAbi, emit_store_bool_const, jit_array_key_exists,
 };
 use crate::func::{FastBuiltin, FuncRef, acc};
 use crate::opcode::{LeafPlan, OpArrayRef, Opcode, Operand, adjacent_call_end};
@@ -35,7 +35,7 @@ impl ArrayPredicate {
         vm: &Vm<'_>,
         func: &FuncRef,
         oa: &OpArrayRef,
-        args: &[Operand],
+        args: &[VirtualArg],
     ) -> Option<Self> {
         if func.hook.is_some()
             || func.params.len() != args.len()
@@ -47,7 +47,7 @@ impl ArrayPredicate {
         {
             return None;
         }
-        let [Operand::Cv(array), rest @ ..] = args else {
+        let [VirtualArg::Op(Operand::Cv(array)), rest @ ..] = args else {
             return None;
         };
         if func.params[0]
@@ -71,7 +71,7 @@ impl ArrayPredicate {
                 }
                 Some(Self::Accepts { array: *array })
             }
-            [Operand::Cv(key)]
+            [VirtualArg::Op(Operand::Cv(key))]
                 if func.params[1].ty.as_ref().is_none_or(|ty| {
                     ty.accepts_scalar(Ty::Long) && ty.accepts_scalar(Ty::String)
                 }) =>

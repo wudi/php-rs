@@ -4485,7 +4485,7 @@ impl Vm<'_> {
         self.call_method_func_args(o, f, args)
     }
 
-    fn call_method_func_args(
+    pub(super) fn call_method_func_args(
         &mut self,
         o: ZObj,
         f: FuncRef,
