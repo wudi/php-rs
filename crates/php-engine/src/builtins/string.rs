@@ -2615,12 +2615,82 @@ fn visit_strtr_candidates(
 
 const STRTR_LARGE_MAP: usize = 32;
 
+// Only plain string replacements can be evaluated without callbacks or
+// conversion diagnostics. Match each input byte once, even if a replacement
+// itself contains a key.
+fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
+    let n = map.len();
+    if (2..=8).contains(&n) {
+        let mut keys = [0u8; 8];
+        let mut count = 0usize;
+        let all_1byte_str = map
+            .try_for_each_entry(|k, v| {
+                let Key::Str(ks) = k else {
+                    return Err(());
+                };
+                if ks.len() != 1 || !matches!(v, Zval::Str(_)) {
+                    return Err(());
+                }
+                keys[count] = ks.as_bytes()[0];
+                count += 1;
+                Ok(())
+            })
+            .is_ok();
+        if all_1byte_str {
+            let src = input.as_bytes();
+            let active = &keys[..count];
+            let Some(mut pos) = src.iter().position(|b| active.contains(b)) else {
+                return Some(Zval::Str(input.clone()));
+            };
+            let mut vals: [Option<ZStr>; 8] = [const { None }; 8];
+            let mut idx = 0usize;
+            let _ = map.try_for_each_entry(|_, v| -> Result<(), ()> {
+                if let Zval::Str(s) = v {
+                    vals[idx] = Some(s.clone());
+                }
+                idx += 1;
+                Ok(())
+            });
+            let mut out = ByteBuffer::with_capacity(src.len() + 8);
+            let mut copied = 0usize;
+            while pos < src.len() {
+                if let Some(kidx) = active.iter().position(|&b| b == src[pos]) {
+                    if pos > copied {
+                        out.extend_from_slice(&src[copied..pos]);
+                    }
+                    if let Some(ref rep) = vals[kidx] {
+                        out.extend_from_slice(rep.as_bytes());
+                    }
+                    if crate::mem::overflow_pending() {
+                        return Some(Zval::Null);
+                    }
+                    pos += 1;
+                    copied = pos;
+                } else {
+                    pos += 1;
+                }
+            }
+            if copied < src.len() {
+                out.extend_from_slice(&src[copied..]);
+            }
+            if crate::mem::overflow_pending() {
+                return Some(Zval::Null);
+            }
+            return Some(Zval::Str(ZStr::from_buffer(out)));
+        }
+    }
+    None
+}
+
 /// A short, unchanged string needs neither a builtin frame nor a rule index.
 /// Bound the speculative scan even when the table contains deleted buckets.
 /// Leave empty inputs and the single-rule conversion to their dedicated paths.
-pub(crate) fn fast_strtr_unchanged(input: &ZStr, map: &ZArray) -> Option<Zval> {
+pub(crate) fn fast_strtr_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
     if input.is_empty() || map.len() < 2 || map.used() >= STRTR_LARGE_MAP {
         return None;
+    }
+    if let Some(result) = translate_byte_keys(input, map) {
+        return Some(result);
     }
     visit_strtr_candidates(input, map, |_| Err(())).ok()?;
     Some(Zval::Str(input.clone()))
@@ -2647,68 +2717,8 @@ fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
 // string.c: php_strtr_array_ex. Match longest keys against the original
 // input. Convert only the selected replacement, once per occurrence.
 fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
-    // Zero-allocation fast path for small 1-byte-key string maps (e.g., Guzzle's
-    // `['=' => '%3D', '&' => '%26', '+' => '%2B']`): avoids ArraySlot promotion,
-    // Vec allocations, sorting, and 1 KiB lookup tables.
-    let n = map.len();
-    if (2..=8).contains(&n) {
-        let mut keys = [0u8; 8];
-        let mut count = 0usize;
-        let all_1byte_str = map
-            .try_for_each_entry(|k, v| {
-                let Key::Str(ks) = k else {
-                    return Err(());
-                };
-                if ks.len() != 1 || !matches!(v, Zval::Str(_)) {
-                    return Err(());
-                }
-                keys[count] = ks.as_bytes()[0];
-                count += 1;
-                Ok(())
-            })
-            .is_ok();
-        if all_1byte_str {
-            let src = input.as_bytes();
-            let active = &keys[..count];
-            let Some(mut pos) = src.iter().position(|b| active.contains(b)) else {
-                return Zval::Str(input);
-            };
-            let mut vals: [Option<ZStr>; 8] = [const { None }; 8];
-            let mut idx = 0usize;
-            let _ = map.try_for_each_entry(|_, v| -> Result<(), ()> {
-                if let Zval::Str(s) = v {
-                    vals[idx] = Some(s.clone());
-                }
-                idx += 1;
-                Ok(())
-            });
-            let mut out = ByteBuffer::with_capacity(src.len() + 8);
-            let mut copied = 0usize;
-            while pos < src.len() {
-                if let Some(kidx) = active.iter().position(|&b| b == src[pos]) {
-                    if pos > copied {
-                        out.extend_from_slice(&src[copied..pos]);
-                    }
-                    if let Some(ref rep) = vals[kidx] {
-                        out.extend_from_slice(rep.as_bytes());
-                    }
-                    if crate::mem::overflow_pending() {
-                        return Zval::Null;
-                    }
-                    pos += 1;
-                    copied = pos;
-                } else {
-                    pos += 1;
-                }
-            }
-            if copied < src.len() {
-                out.extend_from_slice(&src[copied..]);
-            }
-            if crate::mem::overflow_pending() {
-                return Zval::Null;
-            }
-            return Zval::Str(ZStr::from_buffer(out));
-        }
+    if let Some(result) = translate_byte_keys(&input, map) {
+        return result;
     }
     // Keep slot versions until a match needs conversion. Index by the
     // first byte so that misses never hash a long prefix of the input.

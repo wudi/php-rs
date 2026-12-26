@@ -3294,7 +3294,7 @@ impl Vm<'_> {
                 Some(Zval::Long(a / b))
             }
             (FastBuiltin::Strtr, [Zval::Str(s), Zval::Arr(map)]) => {
-                crate::builtins::string::fast_strtr_unchanged(s, map)
+                crate::builtins::string::fast_strtr_map(s, map)
             }
             (FastBuiltin::Strtr, [Zval::Str(s), Zval::Str(from), Zval::Str(to)]) => {
                 Some(crate::builtins::string::translate_string(s, from, to))
