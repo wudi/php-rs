@@ -381,6 +381,46 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     oa.num_slots = next;
 }
 
+/// Store a count of untouched trailing slots in RETURN.jmp. Before the
+/// earliest backedge target only the lexical prefix can have run. Catch
+/// dispatch goes forward, but a finally block can return to an earlier IP.
+/// Keep every CV and both input operands, since some ops mutate their inputs.
+pub(super) fn mark_return_tails(oa: &mut OpArray) {
+    const MIN_TAIL: u32 = 32;
+    let mut used = oa.vars.len() as u32;
+    if oa.num_slots < used + MIN_TAIL
+        || oa.is_generator
+        || oa.try_catch.iter().any(|tc| tc.finally_op != 0)
+    {
+        return;
+    }
+    let limit = oa
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(ip, op)| {
+            (jump_target(op)
+                && !(op.code == Opcode::Catch && op.jmp == 0)
+                && (op.jmp as usize) < ip)
+                .then_some(op.jmp as usize)
+        })
+        .min()
+        .unwrap_or(oa.ops.len());
+    for op in &mut oa.ops.make_mut()[..limit] {
+        for operand in [op.op1, op.op2, op.result] {
+            if let Operand::Tmp(i) = operand {
+                used = used.max(i + 1);
+            }
+        }
+        if used + MIN_TAIL > oa.num_slots {
+            break;
+        }
+        if op.code == Opcode::Return {
+            op.jmp = oa.num_slots - used;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +449,53 @@ mod tests {
         )
         .expect("generated PHP compiles");
         file
+    }
+
+    #[test]
+    fn return_tails_keep_locals_and_stop_at_backedges_and_finally() {
+        let work = "$n += $a[0];".repeat(64);
+        let file = compile_generated(format!(
+            "<?php
+            function early($a, $stop) {{
+                if ($stop) return 1;
+                $n = 0; {work} return $n;
+            }}
+            function chained($a, $stop) {{
+                done: if ($stop) return 1;
+                goto start;
+                middle: goto done;
+                start: $n = 0; {work} $stop = true; goto middle;
+            }}
+            function guarded($a, $stop) {{
+                try {{ if ($stop) return 1; $n = 0; {work} return $n; }}
+                finally {{ echo 'done'; }}
+            }}
+            function suspended($a, $stop) {{
+                if ($stop) return 1; $n = 0; {work} yield $n;
+            }}
+            function caught($a, $stop) {{
+                try {{ if ($stop) return $a[0]; }}
+                catch (Throwable $e) {{ return 0; }}
+                $n = 0; {work} return $n;
+            }}"
+        ));
+        let body = |i: usize| file.functions[i].op_array().unwrap();
+        let first = |oa: &OpArray| {
+            oa.ops
+                .iter()
+                .find(|op| matches!(op.code, Opcode::Return | Opcode::GeneratorReturn))
+                .unwrap()
+                .jmp
+        };
+        let early = body(0);
+        assert!(early.num_slots >= 64);
+        assert_eq!(first(early), early.num_slots - early.vars.len() as u32);
+        for i in 1..=3 {
+            assert!(body(i).num_slots >= 64);
+            assert_eq!(first(body(i)), 0);
+        }
+        let caught = body(4);
+        assert!(first(caught) >= 32 && first(caught) < caught.num_slots - caught.vars.len() as u32);
     }
 
     /// Only for the forward-only match and switch bodies below. Count live

@@ -196,11 +196,7 @@ pub(crate) fn retire(frame: &crate::vm::Frame, used: usize) {
     let _ = COUNTS.try_with(|stats| {
         let add = |field: &Cell<u64>, n: usize| field.set(field.get().wrapping_add(n as u64));
         let stack = frame.slots.is_on_stack();
-        let slots = if stack {
-            &frame.slots[..used.min(frame.slots.len())]
-        } else {
-            &frame.slots[..]
-        };
+        let slots = &frame.slots[..used.min(frame.slots.len())];
         // Exclude extra arguments and frame storage beyond the op array.
         let temps = frame.oa.as_ref().map_or(0..0, |oa| {
             oa.vars.len()..slots.len().min(oa.num_slots as usize)

@@ -184,8 +184,8 @@ impl OwnedVec<crate::zval::Zval> {
     }
 
     #[inline(always)]
-    pub(crate) fn clamp_stack_len(&mut self, used: usize) {
-        self.values.clamp_stack_len(used);
+    pub(crate) fn clamp_frame_len(&mut self, used: usize) {
+        self.values.clamp_frame_len(used);
     }
 
     #[inline(always)]

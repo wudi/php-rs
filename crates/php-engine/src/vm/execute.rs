@@ -2265,11 +2265,12 @@ impl Vm<'_> {
         base: usize,
         mut fi: usize,
         mut oa: OpArrayRef,
+        mut untouched: u32,
         value: Zval,
     ) -> Option<(usize, OpArrayRef)> {
         loop {
             let ret = self.frames[fi].ret_op;
-            let used = oa.num_slots as usize;
+            let used = (oa.num_slots - untouched) as usize;
             if ret.is_unused() {
                 drop(value);
                 if self.safepoint.get() & crate::safepoint::DTORS != 0 {
@@ -2320,6 +2321,8 @@ impl Vm<'_> {
                     {
                         fi -= 1;
                         oa = code.clone();
+                        // The bound belongs only to the returning callee.
+                        untouched = 0;
                         // Releasing the previous code can queue a destructor.
                         // Resume the caller with the value in its original slot.
                         if state.safepoint.get() != 0 {
@@ -2399,7 +2402,8 @@ impl Vm<'_> {
                     &mut timeout_countdown,
                 ) {
                     match outcome {
-                        crate::jit::MethodRunOutcome::Returned(val) => {
+                        crate::jit::MethodRunOutcome::Returned(output) => {
+                            let val = output.value;
                             let flags = self.frames[fi].flags;
                             if flags & fflags::NESTED != 0 {
                                 let result = if flags & fflags::CTOR != 0 {
@@ -2432,7 +2436,8 @@ impl Vm<'_> {
                                 }
                                 return;
                             }
-                            if let Some((next_fi, next_oa)) = self.deliver_return(base, fi, oa, val)
+                            if let Some((next_fi, next_oa)) =
+                                self.deliver_return(base, fi, oa, output.untouched, val)
                             {
                                 fi = next_fi;
                                 oa = next_oa;
@@ -5013,7 +5018,10 @@ impl Vm<'_> {
                             _ => None,
                         };
                         if let Some(v) = val {
-                            let Some((caller, code)) = self.deliver_return(base, fi, oa, v) else {
+                            let untouched = op.jmp;
+                            let Some((caller, code)) =
+                                self.deliver_return(base, fi, oa, untouched, v)
+                            else {
                                 return;
                             };
                             fi = caller;

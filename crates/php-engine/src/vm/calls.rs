@@ -1388,7 +1388,7 @@ impl Vm<'_> {
         }
         let frame = &mut self.frames[fi];
         if frame.cold.is_none() && frame.slots.is_on_stack() {
-            frame.slots.clamp_stack_len(used);
+            frame.slots.clamp_frame_len(used);
             self.frames.truncate(fi);
             return;
         }
@@ -1409,8 +1409,8 @@ impl Vm<'_> {
             cold.silence.clear();
             self.cold_frame_pool.push(cold);
         }
+        self.frames[fi].slots.clamp_frame_len(used);
         if self.frames[fi].slots.is_on_stack() {
-            self.frames[fi].slots.clamp_stack_len(used);
             self.frames.truncate(fi);
             return;
         }

@@ -488,12 +488,16 @@ impl KernelVec<crate::zval::Zval> {
         v
     }
 
-    /// For `VmStack`-backed frame slots where only `0..used` were touched
-    /// before an early return, clamp `len` so `Drop` only scans the touched prefix.
+    /// Retire only the touched prefix of a returning frame. The reservation
+    /// retains its full capacity until the original stack or heap release.
     #[inline(always)]
-    pub(crate) fn clamp_stack_len(&mut self, used: usize) {
-        if self.bin == STACK_BIN && used < self.len {
-            self.shorten(used);
+    pub(crate) fn clamp_frame_len(&mut self, used: usize) {
+        if used < self.len {
+            // Frame retirement can omit only slots proven to be Undef.
+            // Unlike a pop, this leaves their initialized tags intact. Never
+            // restore a tail flag already cleared by an earlier move.
+            debug_assert!(self.as_mut_slice()[used..].iter().all(Zval::is_undef));
+            self.len = used;
         }
     }
 
@@ -1007,6 +1011,27 @@ mod tests {
             assert_eq!(owner.rc_count(), 1 + usize::from(moved.is_some()));
             drop(moved);
             assert_eq!(owner.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn return_bound_preserves_only_an_already_initialized_tail() {
+        let _request = crate::RequestGuard::begin();
+        for moved in [false, true] {
+            let mut slots = KernelVec::frame_slots_on_stack(64);
+            let base = slots.as_ptr();
+            slots[0] = Zval::str("local");
+            if moved {
+                slots[63] = Zval::Long(17);
+                assert!(matches!(slots.pop(), Some(Zval::Long(17))));
+            }
+            slots.clamp_frame_len(1);
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots.flags & FLAG_UNDEF_TAIL != 0, !moved);
+            drop(slots);
+            let reused = KernelVec::frame_slots_on_stack(64);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
         }
     }
 

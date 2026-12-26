@@ -67,6 +67,15 @@ use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
 use crate::zval::Zval;
 
+/// A framed return writes the value first. Only a successful early return
+/// with a proven untouched suffix sets the number of slots to omit from cleanup.
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct FramedReturn {
+    pub(crate) value: Zval,
+    pub(crate) untouched: u32,
+}
+
 /// Native entry point for a frame-resident general compiled PHP method/function.
 /// `fi_and_start_ip` packs `fi` in bits `0..32` and `start_ip` in bits `32..64`.
 pub(crate) type MethodEntryFn = unsafe extern "C" fn(
@@ -75,7 +84,7 @@ pub(crate) type MethodEntryFn = unsafe extern "C" fn(
     slots: *mut Zval,
     this_obj: *const ZObject,
     timeout: u64,
-    out_ret: *mut Zval,
+    out_ret: *mut FramedReturn,
 ) -> MethodExit;
 
 /// Native entry point for a frameless compiled PHP method/function/closure.
@@ -879,6 +888,8 @@ fn emit_method_code(
     let ops = &oa.ops;
     let literals = &oa.literals;
     let mut ip = 0usize;
+    // A frameless caller provides only a Zval, with no trailing metadata.
+    let return_tail = |ip: usize| (!mode.is_frameless() && ops[ip].jmp != 0).then_some(ops[ip].jmp);
 
     while ip < ops.len() {
         a.bind(op_labels[ip]);
@@ -4016,7 +4027,7 @@ fn emit_method_code(
                             &mut a,
                             abi,
                             literals,
-                            ReturnOperand::Verified(op.op1),
+                            ReturnOperand::Verified(op.op1, return_tail(ip + 1)),
                             slow,
                             lbl_stub_clone,
                             lbl_exit_return,
@@ -4104,7 +4115,7 @@ fn emit_method_code(
                                 &mut a,
                                 abi,
                                 literals,
-                                ReturnOperand::Plain(op1),
+                                ReturnOperand::Plain(op1, return_tail(ip)),
                                 slow,
                                 lbl_stub_clone,
                                 lbl_exit_return,
@@ -8654,8 +8665,8 @@ fn emit_guard_typed_operand(
 }
 
 enum ReturnOperand {
-    Plain(Operand),
-    Verified(Operand),
+    Plain(Operand, Option<u32>),
+    Verified(Operand, Option<u32>),
 }
 
 fn emit_inline_return_operand(
@@ -8667,17 +8678,13 @@ fn emit_inline_return_operand(
     lbl_stub_clone: Label,
     lbl_exit_return: Label,
 ) {
-    let (op, verified) = match source {
-        ReturnOperand::Plain(op) => (op, false),
-        ReturnOperand::Verified(op) => (op, true),
+    let (op, verified, untouched) = match source {
+        ReturnOperand::Plain(op, untouched) => (op, false, untouched),
+        ReturnOperand::Verified(op, untouched) => (op, true, untouched),
     };
     match op {
         Operand::Const(ci) if is_inline_literal_copyable(&literals[ci as usize]) => {
             emit_load_const_cloned(a, abi, &literals[ci as usize], RET0, RET1, lbl_stub_clone);
-            load_out_ret(a, MJ_SCR3);
-            a.str(RET0, MJ_SCR3, 0);
-            a.str(RET1, MJ_SCR3, 8);
-            a.b(lbl_exit_return);
         }
         Operand::Tmp(i) | Operand::Cv(i) => {
             a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);
@@ -8703,13 +8710,24 @@ fn emit_inline_return_operand(
             } else {
                 emit_store_undef(a, abi, MJ_SLOTS, i);
             }
-            load_out_ret(a, MJ_SCR3);
-            a.str(RET0, MJ_SCR3, 0);
-            a.str(RET1, MJ_SCR3, 8);
-            a.b(lbl_exit_return);
         }
-        _ => a.b(slow),
+        _ => {
+            a.b(slow);
+            return;
+        }
     }
+    load_out_ret(a, MJ_SCR3);
+    a.str(RET0, MJ_SCR3, 0);
+    a.str(RET1, MJ_SCR3, 8);
+    if let Some(untouched) = untouched {
+        a.mov_imm64(MJ_SCR0, untouched as u64);
+        a.str_w(
+            MJ_SCR0,
+            MJ_SCR3,
+            std::mem::offset_of!(FramedReturn, untouched) as u32,
+        );
+    }
+    a.b(lbl_exit_return);
 }
 
 fn emit_load_const_cloned(
