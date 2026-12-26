@@ -5212,9 +5212,13 @@ impl Vm<'_> {
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    fn try_jit_call_tail(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) -> bool {
+    fn try_jit_call_tail(
+        &mut self,
+        fi: usize,
+        cursor: &mut DispatchCursor<'_>,
+        start: usize,
+    ) -> bool {
         let ops = cursor.ops;
-        let start = cursor.ip;
         let mut ip = start;
         while let Some(op) = ops.get(ip) {
             let end = match op.code {
@@ -5279,13 +5283,14 @@ impl Vm<'_> {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     pub(crate) fn exec_single_op_for_jit(&mut self, fi: usize, ip: usize) -> (usize, usize) {
-        let Some(oa) = self.frames[fi].oa.clone() else {
+        let frame = &mut self.frames[fi];
+        let Some(oa) = frame.oa.clone() else {
             return (0, 2);
         };
-        let ops = &oa.ops;
+        let ops: &[Op] = &oa.ops;
         let depth = fi + 1;
         let op = &ops[ip];
-        self.frames[fi].ip = ip as u32 + 1;
+        frame.ip = ip as u32 + 1;
         let mut cursor = DispatchCursor {
             ops,
             op,
@@ -5327,7 +5332,7 @@ impl Vm<'_> {
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx | Opcode::PathBegin
                 if self.can_fuse_jit_next_op(fi, &cursor) =>
             {
-                self.try_jit_call_tail(fi, &mut cursor)
+                self.try_jit_call_tail(fi, &mut cursor, ip)
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
                 if self.try_send_value(fi, op) {
@@ -5347,20 +5352,36 @@ impl Vm<'_> {
         };
         if !direct {
             self.dispatch(fi, &mut cursor);
-            // An argument expression can prevent whole-call fusion even
-            // when the first few sends are simple. Continue the pending
-            // call before returning to native code.
-            // Keep INIT as the completed opcode if the first send misses.
-            if matches!(
-                op.code,
-                Opcode::InitFcallByName
-                    | Opcode::InitNsFcallByName
-                    | Opcode::InitMethodCall
-                    | Opcode::InitStaticMethodCall
-                    | Opcode::InitDynamicCall
-                    | Opcode::New
-            ) && cursor.ip == ip
-                && let Some(next) = ops.get(ip + 1)
+        }
+        loop {
+            if cursor.fast_pure {
+                return (self.frames[fi].ip as usize, 0);
+            }
+            let child = self.frames.len() > depth;
+            if child {
+                // Avoid deep C-stack recursion through Vm::execute.
+                if self.depth >= 8 {
+                    return (0, 2);
+                }
+                self.execute(depth);
+                if self.frames.len() != depth {
+                    return (0, 2);
+                }
+                if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    self.run_dtors_safe();
+                }
+            }
+            if self.frames.len() != depth {
+                return (0, 2);
+            }
+
+            // A slow argument expression or a nested call can finish just
+            // before a SEND. Only look ahead for a pending call on fallthrough.
+            let frame = &self.frames[fi];
+            let next_ip = frame.ip as usize;
+            if !frame.calls.is_empty()
+                && cursor.timeout_countdown > 1
+                && let Some(next) = cursor.ops.get(next_ip)
                 && matches!(
                     next.code,
                     Opcode::SendVal
@@ -5371,51 +5392,22 @@ impl Vm<'_> {
                 )
                 && !self.abandoning
                 && self.can_fuse_jit_next_op(fi, &cursor)
-                && !self.frames[fi].calls.is_empty()
             {
-                let mut tail = DispatchCursor {
-                    ip: ip + 1,
-                    op: next,
-                    timeout_countdown: cursor.timeout_countdown - 1,
-                    ..cursor
-                };
-                if self.try_jit_call_tail(fi, &mut tail) {
-                    cursor = tail;
+                // Only a successful send or call changes the completed site.
+                cursor.timeout_countdown -= 1;
+                if self.try_jit_call_tail(fi, &mut cursor, next_ip) {
+                    continue;
                 }
+                cursor.timeout_countdown += 1;
             }
-        }
-        if cursor.fast_pure {
-            return (self.frames[fi].ip as usize, 0);
-        }
-        if self.frames.len() > depth {
-            // Avoid deep C-stack recursion through `Vm::execute` (especially in debug builds).
-            if self.depth < 8 {
-                self.execute(depth);
-            } else {
-                return (0, 2);
+
+            // A child has handled its own opcode boundary. Otherwise leave
+            // pending events and timer polls to finish_opcode.
+            let pending = self.jit_has_pending_events();
+            if child || (!pending && cursor.timeout_countdown > 1) {
+                return (next_ip, usize::from(pending));
             }
-            if self.frames.len() != depth {
-                return (0, 2);
-            }
-            if self.safepoint.get() & crate::safepoint::DTORS != 0 {
-                self.run_dtors_safe();
-            }
-            if self.frames.len() != depth {
-                return (0, 2);
-            }
-            return (
-                self.frames[fi].ip as usize,
-                usize::from(self.jit_has_pending_events()),
-            );
-        }
-        if self.frames.len() < depth {
-            return (0, 2);
-        }
-        // The bridge owns a local countdown. With no events and no poll
-        // due, finish_opcode would only read the IP and decrement that
-        // discarded counter. Check for pending work once on this path.
-        if cursor.timeout_countdown > 1 && !self.jit_has_pending_events() {
-            return (self.frames[fi].ip as usize, 0);
+            break;
         }
         let mut timeout_countdown = cursor.timeout_countdown;
         let Some(next_ip) = self.finish_opcode(fi, &oa, &cursor, false, &mut timeout_countdown)

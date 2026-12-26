@@ -22,6 +22,7 @@ PROBES = {
     "truth": ("borrowed_truth.php", ["integer", "boolean", "string", "choose", "temporary", "nullish"]),
     "compare": ("string_comparisons.php", ["label", "numeric", "query", "order", "both", "integer"]),
     "stream": ("foreach_echo.php", ["direct", "nested", "array", "count"]),
+    "sends": ("nested_sends.php", ["call", "array", "constant", "nested", "control"]),
     "prefix": ("call_prefix.php", ["function", "method", "static", "dynamic", "path", "offset", "control"]),
     "refcall": ("reference_frames.php", ["function", "static", "method", "value", "plain", "fresh"]),
     "receive": ("receive_arguments.php", ["missing", "array", "integer", "coerce", "supplied",
