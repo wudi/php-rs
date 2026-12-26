@@ -27,24 +27,29 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::abi::{
-    FramelessMeta, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN, MethodExit, ZvalAbi,
-    jit_add_array_elem, jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty,
-    jit_array_count, jit_array_key_exists, jit_assertions_enabled, jit_assign_dim,
-    jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop, jit_bind_static_closure,
-    jit_bind_static_frameless, jit_byte_table, jit_called_scope, jit_case_dispatch, jit_cast_plain,
-    jit_clone_plain_obj, jit_concat_zvals, jit_end_this_prop, jit_ensure_vm_stack_hdr,
+    ClosurePic, FramelessMeta, InitPropsPlan, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN,
+    MethodExit, ObjDimPic, ZvalAbi, is_direct_jit_safe_builtin, jit_add_array_elem,
+    jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty, jit_array_count,
+    jit_array_key_exists, jit_array_pop_this_prop, jit_assertions_enabled, jit_assign_dim,
+    jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop,
+    jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless, jit_byte_table,
+    jit_call_builtin_direct, jit_call_user_framed_direct, jit_called_scope, jit_case_dispatch,
+    jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim, jit_concat_zvals,
+    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_ensure_vm_stack_hdr,
     jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
     jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
     jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
-    jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r, jit_frameless_materialize,
-    jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce, jit_is_callable_obj,
-    jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj, jit_num_arith,
-    jit_prepare_closure_call, jit_prepare_method_call, jit_reference_matches,
-    jit_reset_frameless_slots, jit_restore_closure_obj, jit_resume_materialized_parent,
-    jit_rope_op, jit_scalar_cmp, jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy,
+    jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
+    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce,
+    jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
+    jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at, jit_num_arith,
+    jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
+    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
+    jit_send_positional_framed, jit_static_return_matches, jit_str_eq_raw, jit_str_len1_truthy,
     jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
     jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
-    jit_zval_clone_raw, jit_zval_drop_raw_framed, jit_zval_drop_raw_frameless,
+    jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_zval_drop_raw_frameless,
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
@@ -114,6 +119,11 @@ pub(super) struct ColdSites {
 }
 
 impl ColdSites {
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.ips.is_empty()
+    }
+
     pub(super) fn ready(&self, oa: &OpArray) -> bool {
         self.ips.iter().any(|&ip| {
             let op = &oa.ops[ip as usize];
@@ -135,7 +145,8 @@ impl ColdSites {
                 | Opcode::PreIncObj
                 | Opcode::PostIncObj
                 | Opcode::PreDecObj
-                | Opcode::PostDecObj => oa
+                | Opcode::PostDecObj
+                | Opcode::PathObj => oa
                     .property_cache
                     .recent_write_for_scope(op.jmp & !INTEGER_PROPERTY_UPDATE, self.scope)
                     .is_some(),
@@ -332,6 +343,18 @@ enum VirtualInterOp {
         prop_slot: usize,
         dst_tmp: u32,
     },
+    /// Dynamic string concatenation `op1 . op2 -> dst_tmp` (e.g., `$cache->get('sku.' . $id, ...)`).
+    Concat {
+        op1: Operand,
+        op2: Operand,
+        dst_tmp: u32,
+    },
+    /// 1-level nested `new Class(args...)` for classes with simple property-initializing constructors.
+    InitProps {
+        plan: InitPropsPlan,
+        args: Vec<Operand>,
+        dst_tmp: u32,
+    },
     /// 1-level nested `FastBuiltin` call producing `dst_tmp` (e.g., `str_replace(..., substr(...))`).
     NestedBuiltin {
         builtin: FastBuiltin,
@@ -347,18 +370,50 @@ enum VirtualInterOp {
         required_tag_mask: Option<u32>,
         dst_tmp: u32,
     },
+    /// Array element read `$arr[$k]` (`FetchDimR` / `FetchDimIs`) producing `dst_tmp`.
+    FetchDimR {
+        container: Operand,
+        key: Operand,
+        is_is: bool,
+        dst_tmp: u32,
+    },
+    /// Empty or 1-element array literal `[]` / `[$v]` / `[$k => $v]` producing `dst_tmp`.
+    InitArray {
+        key: Option<Operand>,
+        val: Option<Operand>,
+        dst_tmp: u32,
+    },
+    /// Fused `$this->prop[$key] ?? $fallback` without intermediate `Tmp`s or array cloning.
+    CoalesceThisPropDim {
+        prop_slot: usize,
+        key: Operand,
+        fallback: Operand,
+        dst_tmp: u32,
+    },
+    /// General `Coalesce(val, L_merge) + QmAssign(fallback)` producing `dst_tmp`.
+    Coalesce {
+        val: Operand,
+        fallback: Operand,
+        dst_tmp: u32,
+    },
 }
 
-/// Pre-analyzed virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`).
+/// Pre-analyzed virtualized builtin call span (`Init*Fcall* ... DoFcall`).
+enum BuiltinDispatch {
+    Fast(FastBuiltin),
+    Direct(FuncRef),
+}
+
 struct VirtualBuiltinCall {
     init_ip: usize,
     do_ip: usize,
-    builtin: FastBuiltin,
+    dispatch: BuiltinDispatch,
     args: Vec<VirtualArg>,
     preg_matches_cv: Option<u32>,
     byte_table: Option<*const [u8; 256]>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
+    nested_user_call: Option<Box<VirtualUserCall>>,
 }
 
 #[derive(Clone, Copy)]
@@ -367,6 +422,8 @@ struct UserCallArm {
     entry_slot_ptr: usize,
     callee_num_slots: u32,
     callee_num_params: u32,
+    func_ptr: usize,
+    oa_ptr: usize,
 }
 
 /// A pure 0-arg leaf method/function body that can be inlined directly into
@@ -409,9 +466,8 @@ enum UserCallReceiver {
     DynamicClosureTmp(u32),
     /// Exact positional initialization, with no constructor frame or call.
     InitProps {
-        class_id: ClassId,
+        plan: InitPropsPlan,
         dst_tmp: u32,
-        arity: usize,
     },
     /// `New` + frameless `__construct(...)` writing the new object into `Tmp(dst_tmp)`.
     NewObject {
@@ -437,6 +493,7 @@ struct VirtualUserCall {
     args: Vec<Operand>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
+    nested_user_call: Option<Box<VirtualUserCall>>,
 }
 
 /// Collect distinct `FeResetR` iterator tmp slots in `oa` (at most `MAX_INLINE_FE_ITERS`).
@@ -471,7 +528,6 @@ pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
     if oa.is_generator
         || oa.ops.len() < 2
         || oa.ops.len() > 2048
-        || oa.num_slots == 0
         || oa.num_slots > 128
         || !oa.auto_globals.is_empty()
         || oa.try_catch.iter().any(|tc| tc.finally_op != 0)
@@ -527,8 +583,7 @@ pub(crate) fn compile_method(
     if !abi.zobj_fast_layout || !abi.fast_rc_at_zero {
         return None;
     }
-    if oa.is_generator
-        || oa.ops.len() < 2
+    if oa.ops.len() < 2
         || oa.ops.len() > 16384
         || oa.num_slots > 512
         || (allow_inline_return && !oa.auto_globals.is_empty())
@@ -538,8 +593,10 @@ pub(crate) fn compile_method(
 
     let expected_this_ce = this_obj.map(|o| o.ce().id);
     let has_finally = oa.try_catch.iter().any(|tc| tc.finally_op != 0);
-    let can_inline_return =
-        allow_inline_return && !has_finally && func.flags & acc::RETURN_REFERENCE == 0;
+    let can_inline_return = allow_inline_return
+        && !oa.is_generator
+        && !has_finally
+        && func.flags & acc::RETURN_REFERENCE == 0;
 
     let mut meta = Box::new(MethodMeta {
         code_base: 0,
@@ -676,7 +733,7 @@ fn emit_method_code(
     let mut cold_sites = Vec::new();
     let jump_targets = collect_jump_targets(oa);
     let mut pinned_tables = PinnedTables::default();
-    let virtual_builtins = analyze_virtual_builtin_calls(
+    let mut virtual_builtins = analyze_virtual_builtin_calls(
         vm,
         oa,
         scope_id,
@@ -699,7 +756,7 @@ fn emit_method_code(
     // Frameless callers link a stack-allocated `FramelessLink` onto
     // `VmStackHeader::frameless_top` so any nested materialization reconstructs
     // the full PHP call stack outermost-to-innermost.
-    let virtual_user_calls = analyze_virtual_user_calls(
+    let mut virtual_user_calls = analyze_virtual_user_calls(
         vm,
         oa,
         scope_id,
@@ -708,8 +765,34 @@ fn emit_method_code(
         &virtual_builtins,
         &inlined_leaf_calls,
         &jump_targets,
+        &mut pinned_tables,
         &mut cold_sites,
     );
+    if !mode.is_frameless() {
+        promote_nested_builtin_calls(
+            vm,
+            oa,
+            &inlined_leaf_calls,
+            &jump_targets,
+            &mut virtual_builtins,
+            &mut virtual_user_calls,
+        );
+        for _ in 0..2 {
+            if !promote_nested_user_calls(
+                vm,
+                oa,
+                scope_id,
+                expected_this_ce,
+                &virtual_builtins,
+                &inlined_leaf_calls,
+                &jump_targets,
+                &mut pinned_tables,
+                &mut virtual_user_calls,
+            ) {
+                break;
+            }
+        }
+    }
 
     let mut pinned_consts: Vec<Zval> = Vec::new();
     let mut pinned_names: Vec<Box<crate::zval::ZStr>> = Vec::new();
@@ -747,13 +830,27 @@ fn emit_method_code(
             a.str(MJ_SCR2, SP, OFF_SAVED_SP);
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
-            if !virtual_user_calls.is_empty() {
+            if !virtual_user_calls.is_empty()
+                || virtual_builtins
+                    .values()
+                    .any(|v| v.nested_user_call.is_some())
+            {
                 a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
                 a.str(RET0, SP, OFF_STACK_HDR);
             }
             if virtual_user_calls
                 .values()
                 .any(|call| call.relative_scope.is_some())
+                || virtual_builtins.values().any(|v| {
+                    v.nested_user_call
+                        .as_ref()
+                        .is_some_and(|c| c.relative_scope.is_some())
+                })
+                || oa.ops.iter().any(|op| {
+                    op.code == Opcode::InstanceOf
+                        && op.op2.is_unused()
+                        && (op.ext & 0xff) == fetch_class::STATIC
+                })
             {
                 a.mov(ARG0, MJ_VM);
                 load_fi_or_depth(&mut a, ARG1);
@@ -772,7 +869,11 @@ fn emit_method_code(
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
             // Only nested native calls read the header and shadow link.
-            if !virtual_user_calls.is_empty() {
+            if !virtual_user_calls.is_empty()
+                || virtual_builtins
+                    .values()
+                    .any(|v| v.nested_user_call.is_some())
+            {
                 // Locate 256 KiB aligned `VmStackHeader` in 1 bitwise AND — ZERO C call, ZERO TLS!
                 a.mov_imm64(MJ_SCR0, !(256 * 1024 - 1) as u64);
                 a.and(MJ_SCR0, MJ_SLOTS, MJ_SCR0);
@@ -833,12 +934,40 @@ fn emit_method_code(
             if !scope_has_internal {
                 // Exact `this.ce.id == scope_id` skips `NONPLAIN_PROPS` because
                 // `resolve_this_prop_slot` already checked per-property `!has_hooks && !is_virtual`!
-                // (Unlocks Symfony `Request` where `$headers` has a hook while `$server` is plain!)
+                // Also allow a known subclass `expected_this_ce` (e.g., Symfony `JsonResponse`
+                // extending `Response`) when it has no internal handlers and adds no hooks/virtuals
+                // to any plain property declared on `scope_id`.
+                let safe_subclass_ce = expected_this_ce.filter(|&eid| {
+                    eid != sid
+                        && crate::class::query_class_by_id(sid, |parent_ce| {
+                            crate::class::query_class_by_id(eid, |child_ce| {
+                                !child_ce.has_internal_property_handlers
+                                    && parent_ce.slots.iter().all(|p| {
+                                        p.has_hooks()
+                                            || p.is_virtual()
+                                            || child_ce.slots.get(p.slot as usize).is_some_and(
+                                                |cp| {
+                                                    cp.name == p.name
+                                                        && !cp.has_hooks()
+                                                        && !cp.is_virtual()
+                                                },
+                                            )
+                                    })
+                            })
+                            .unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+                });
                 let lbl_ce_ok = a.label();
                 a.ldr_w(MJ_SCR2, MJ_SCR0, abi.ce_rc_id_off);
                 a.mov_imm64(MJ_SCR1, sid as u64);
                 a.cmp_w(MJ_SCR2, MJ_SCR1);
                 a.b_cond(Cond::Eq, lbl_ce_ok);
+                if let Some(sub_id) = safe_subclass_ce {
+                    a.mov_imm64(MJ_SCR1, sub_id as u64);
+                    a.cmp_w(MJ_SCR2, MJ_SCR1);
+                    a.b_cond(Cond::Eq, lbl_ce_ok);
+                }
                 a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_flags_off);
                 a.mov_imm64(MJ_SCR1, cflags::NONPLAIN_PROPS as u64);
                 a.tst_w(MJ_SCR0, MJ_SCR1);
@@ -864,7 +993,7 @@ fn emit_method_code(
         a.cbnz(MJ_SCR0, lbl_no_this_props);
         a.ldrb(MJ_SCR0, MJ_THIS, abi.zobj_props_tag_off);
         let lbl_heap_props = a.label();
-        a.cmp_w_imm(MJ_SCR0, 3);
+        a.cmp_w_imm(MJ_SCR0, 5);
         a.b_cond(Cond::Eq, lbl_heap_props);
         a.cbz_w(MJ_SCR0, lbl_no_this_props);
         a.add_imm(MJ_THIS_PROPS, MJ_THIS, abi.zobj_props_inline_off as u16);
@@ -920,23 +1049,32 @@ fn emit_method_code(
             a.bind(miss);
         }
 
-        // 1. Virtualized `FastBuiltin` call span (`Init*Fcall* ... DoFcall`)!
+        // 1. Virtualized builtin call span (`Init*Fcall* ... DoFcall`)!
         if let Some(vcall) = virtual_builtins.get(&ip) {
-            if mode.is_frameless() && vcall.builtin == FastBuiltin::Explode {
+            if mode.is_frameless()
+                && matches!(vcall.dispatch, BuiltinDispatch::Fast(FastBuiltin::Explode))
+            {
                 emit_split_loop(&mut a, oa, vcall, fe_iter_tmps, &op_labels);
             }
             emit_virtual_builtin_call(
                 &mut a,
                 abi,
+                vm,
                 ops,
                 literals,
                 vcall,
+                &op_labels,
                 mode,
                 &mut slow_sites,
                 &mut pinned_consts,
                 &mut pinned_tables,
+                &mut pinned_names,
                 lbl_stub_clone,
                 lbl_stub_drop,
+                lbl_exit_interp,
+                lbl_exit_frame_done,
+                lbl_exit_return_no_cleanup,
+                lbl_exit_frame_done_no_cleanup,
             );
             let next_ip = vcall.do_ip + 1;
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
@@ -944,7 +1082,7 @@ fn emit_method_code(
             continue;
         }
 
-        // 1a. Fast `\end($this->prop)` (`Init[Ns]FcallByName("end") + PathBegin($this) + PathObj + SendVarEx(Path) + DoFcall`)!
+        // 1a. Fast `\end($this->prop)` & `\array_pop($this->prop)`!
         if ip + 4 < ops.len()
             && matches!(
                 ops[ip].code,
@@ -963,8 +1101,27 @@ fn emit_method_code(
             && !jump_targets[ip + 2]
             && !jump_targets[ip + 3]
             && !jump_targets[ip + 4]
-            && let Some(func) = oa.cached_function(ip)
-            && func.name.as_bytes().eq_ignore_ascii_case(b"end")
+            && let Some(func) = oa.cached_function(ip).or_else(|| {
+                if ops[ip].code == Opcode::InitFcallByName
+                    && let Operand::Const(ci) = ops[ip].op2
+                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
+                {
+                    let b = name.as_bytes();
+                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                    vm.functions
+                        .get(trimmed.to_ascii_lowercase().as_slice())
+                        .cloned()
+                } else {
+                    None
+                }
+            })
+            && let Some(is_array_pop) = if func.name.as_bytes().eq_ignore_ascii_case(b"end") {
+                Some(false)
+            } else if func.name.as_bytes().eq_ignore_ascii_case(b"array_pop") {
+                Some(true)
+            } else {
+                None
+            }
             && vm.bundled_function_semantics(&func)
             && let Some((prop_slot, rhs_tag_mask, _)) = resolve_this_prop_write(
                 vm,
@@ -982,20 +1139,31 @@ fn emit_method_code(
             let result_unused =
                 do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
             let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 5);
+            let helper = if is_array_pop {
+                jit_array_pop_this_prop as *const () as usize
+            } else {
+                jit_end_this_prop as *const () as usize
+            };
             a.cbz(MJ_THIS_PROPS, slow);
             emit_guard_obj_slot_writable(&mut a, abi, MJ_THIS, prop_slot, slow);
             if !result_unused && let Operand::Tmp(dst) = do_op.result {
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
                 a.slot_addr(ARG1, MJ_SLOTS, dst);
-                a.call_abs(CALL_TMP, jit_end_this_prop as *const () as usize);
+                a.call_abs(CALL_TMP, helper);
                 a.cbz(RET0, slow);
+                if is_array_pop {
+                    let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Eq, exit);
+                }
             } else {
                 emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
                 a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
-                a.call_abs(CALL_TMP, jit_end_this_prop as *const () as usize);
+                a.call_abs(CALL_TMP, helper);
                 a.cbz(RET0, slow);
+                a.str(RET0, SP, OFF_ARGV);
                 a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
                 a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
                 let lbl_done = a.label();
@@ -1003,6 +1171,12 @@ fn emit_method_code(
                 a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
                 a.bl(lbl_stub_drop);
                 a.bind(lbl_done);
+                if is_array_pop {
+                    let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
+                    a.ldr(MJ_SCR0, SP, OFF_ARGV);
+                    a.cmp_imm(MJ_SCR0, 2);
+                    a.b_cond(Cond::Eq, exit);
+                }
             }
             let next_ip = ip + 5;
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
@@ -1010,7 +1184,170 @@ fn emit_method_code(
             continue;
         }
 
-        // 1b. Inlined pure 0-arg leaf getters & constant returns (Framed + Frameless)!
+        // 1b. Fast `\assert($cond [, Const(desc)])` when `$cond === true` (returns `true` with
+        // zero side effects regardless of `zend.assertions`!). `compile_assert` always appends
+        // a synthetic `SendVal(Const(description))` for 1-arg calls.
+        if ip + 3 < ops.len()
+            && matches!(
+                ops[ip].code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            )
+            && matches!(
+                ops[ip + 1].code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            )
+            && ops[ip + 1].op2.is_unused()
+            && matches!(ops[ip + 1].op1, Operand::Cv(_) | Operand::Tmp(_))
+            && ops[ip + 2].code == Opcode::SendVal
+            && matches!(ops[ip + 2].op1, Operand::Const(_))
+            && ops[ip + 2].op2.is_unused()
+            && ops[ip + 3].code == Opcode::DoFcall
+            && matches!(ops[ip + 3].result, Operand::Tmp(_) | Operand::Unused)
+            && !jump_targets[ip + 1]
+            && !jump_targets[ip + 2]
+            && !jump_targets[ip + 3]
+            && let Some(func) = oa.cached_function(ip).or_else(|| {
+                if ops[ip].code == Opcode::InitFcallByName
+                    && let Operand::Const(ci) = ops[ip].op2
+                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
+                {
+                    let b = name.as_bytes();
+                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                    if trimmed.eq_ignore_ascii_case(b"assert") {
+                        vm.functions.get(b"assert".as_slice()).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            && func.name.as_bytes().eq_ignore_ascii_case(b"assert")
+            && vm.bundled_function_semantics(&func)
+        {
+            let do_op = &ops[ip + 3];
+            let result_unused =
+                do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 4);
+            let cond_slot = match ops[ip + 1].op1 {
+                Operand::Cv(s) | Operand::Tmp(s) => s,
+                _ => unreachable!(),
+            };
+            if !result_unused
+                && let Operand::Tmp(dst) = do_op.result
+                && ops[ip + 1].op1 != do_op.result
+            {
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+            }
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cond_slot, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_bool as u16);
+            a.b_cond(Cond::Ne, slow);
+            a.slot_addr(MJ_SCR1, MJ_SLOTS, cond_slot);
+            a.ldrb(MJ_SCR2, MJ_SCR1, abi.bool_byte_offset);
+            a.cbz_w(MJ_SCR2, slow);
+            if matches!(ops[ip + 1].op1, Operand::Tmp(_)) {
+                emit_store_undef(&mut a, abi, MJ_SLOTS, cond_slot);
+            }
+            if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+            }
+            let next_ip = ip + 4;
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
+            ip = next_ip;
+            continue;
+        }
+
+        // 1b-2. Fast `\assert($x instanceof Foo)` (`InitFcall("assert") + InstanceOf + SendVal + SendVal(Const) + DoFcall`)!
+        if ip + 4 < ops.len()
+            && matches!(
+                ops[ip].code,
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            )
+            && ops[ip + 1].code == Opcode::InstanceOf
+            && matches!(ops[ip + 1].op1, Operand::Cv(_))
+            && let Operand::Tmp(iof_tmp) = ops[ip + 1].result
+            && matches!(
+                ops[ip + 2].code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            )
+            && ops[ip + 2].op1 == Operand::Tmp(iof_tmp)
+            && ops[ip + 2].op2.is_unused()
+            && ops[ip + 3].code == Opcode::SendVal
+            && matches!(ops[ip + 3].op1, Operand::Const(_))
+            && ops[ip + 3].op2.is_unused()
+            && ops[ip + 4].code == Opcode::DoFcall
+            && matches!(ops[ip + 4].result, Operand::Tmp(_) | Operand::Unused)
+            && !jump_targets[ip + 1]
+            && !jump_targets[ip + 2]
+            && !jump_targets[ip + 3]
+            && !jump_targets[ip + 4]
+            && let Some(func) = oa.cached_function(ip).or_else(|| {
+                if ops[ip].code == Opcode::InitFcallByName
+                    && let Operand::Const(ci) = ops[ip].op2
+                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
+                {
+                    let b = name.as_bytes();
+                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                    if trimmed.eq_ignore_ascii_case(b"assert") {
+                        vm.functions.get(b"assert".as_slice()).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            && func.name.as_bytes().eq_ignore_ascii_case(b"assert")
+            && vm.bundled_function_semantics(&func)
+            && let Some(target_ce) = oa.cached_class(ip + 1).map(|ce| ce.id).or_else(|| {
+                if let Operand::Const(ci) = ops[ip + 1].op2
+                    && let Some(Zval::Str(cname)) = literals.get(ci as usize)
+                {
+                    let b = cname.as_bytes();
+                    let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                    vm.classes
+                        .get(trimmed.to_ascii_lowercase().as_slice())
+                        .map(|c| c.id)
+                } else {
+                    None
+                }
+            })
+        {
+            let do_op = &ops[ip + 4];
+            let result_unused =
+                do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
+            let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 5);
+            let Operand::Cv(src) = ops[ip + 1].op1 else {
+                unreachable!()
+            };
+            if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+            }
+            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, src, MJ_SCR3);
+            a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+            a.b_cond(Cond::Ne, slow);
+            a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR3);
+            a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
+            a.mov_imm64(MJ_SCR3, target_ce as u64);
+            let lbl_ok = a.label();
+            a.cmp_w(MJ_SCR2, MJ_SCR3);
+            a.b_cond(Cond::Eq, lbl_ok);
+            a.mov(ARG0, MJ_SCR1);
+            a.mov_imm64(ARG1, target_ce as u64);
+            a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+            a.cbz(RET0, slow);
+            a.bind(lbl_ok);
+            if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                emit_store_bool_const(&mut a, abi, MJ_SLOTS, dst, true);
+            }
+            let next_ip = ip + 5;
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
+            ip = next_ip;
+            continue;
+        }
+
+        // 1c. Inlined pure 0-arg leaf getters & constant returns (Framed + Frameless)!
         if let Some(leaf) = inlined_leaf_calls.get(&ip) {
             emit_inlined_leaf_call(
                 &mut a,
@@ -1020,6 +1357,7 @@ fn emit_method_code(
                 mode,
                 &mut slow_sites,
                 &mut pinned_consts,
+                &mut pinned_tables,
                 lbl_stub_clone,
                 lbl_stub_drop,
             );
@@ -1034,6 +1372,7 @@ fn emit_method_code(
             emit_virtual_user_call(
                 &mut a,
                 abi,
+                vm,
                 ops,
                 literals,
                 ucall,
@@ -1041,6 +1380,7 @@ fn emit_method_code(
                 mode,
                 &mut slow_sites,
                 &mut pinned_consts,
+                &mut pinned_tables,
                 &mut pinned_names,
                 lbl_stub_clone,
                 lbl_stub_drop,
@@ -1048,6 +1388,7 @@ fn emit_method_code(
                 lbl_exit_frame_done,
                 lbl_exit_return_no_cleanup,
                 lbl_exit_frame_done_no_cleanup,
+                None,
             );
             let next_ip = ucall.do_ip + 1;
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
@@ -1067,6 +1408,92 @@ fn emit_method_code(
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     emit_check_and_drop_slot_safe(&mut a, abi, MJ_SLOTS, t, slow, lbl_stub_drop);
                     emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::UnsetCv => {
+                if let Operand::Cv(cv) = op.op1 {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                    let lbl_done = a.label();
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Eq, lbl_done);
+                    a.branch_tag(MJ_SCR0, plain_tag_mask(abi), MJ_SCR1, OutsideMask(slow));
+                    a.ldp_slot(ARG0, ARG1, MJ_SLOTS, cv, MJ_SCR3);
+                    emit_store_undef(&mut a, abi, MJ_SLOTS, cv);
+                    a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
+                    a.bl(lbl_stub_drop);
+                    a.cbnz(RET0, dtor_exit);
+                    a.bind(lbl_done);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::DeclareLambdaFunction => {
+                if !mode.is_frameless()
+                    && let Operand::Tmp(dst) = op.result
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                    a.mov(ARG0, MJ_VM);
+                    load_fi_or_depth(&mut a, ARG1);
+                    a.mov_imm64(ARG2, op.ext as u64);
+                    a.slot_addr(ARG3, MJ_SLOTS, dst);
+                    a.call_abs(CALL_TMP, jit_declare_lambda_framed as *const () as usize);
+                    a.cbz(RET0, slow);
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::BindLexical => {
+                if let (Operand::Tmp(cl_tmp), Operand::Cv(cv)) = (op.op1, op.op2) {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.slot_addr(ARG0, MJ_SLOTS, cl_tmp);
+                    a.slot_addr(ARG1, MJ_SLOTS, cv);
+                    a.mov_imm64(ARG2, op.ext as u64);
+                    a.call_abs(CALL_TMP, jit_bind_lexical as *const () as usize);
+                    a.cbz(RET0, slow);
                 } else {
                     emit_op_slow(
                         &mut a,
@@ -1423,7 +1850,9 @@ fn emit_method_code(
                             slow
                         };
                         let lbl_assign_done = a.label();
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, dst, lbl_not_safe);
+                        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                        a.b_cond(Cond::Eq, lbl_not_safe);
                         emit_read_owned_value(
                             &mut a,
                             abi,
@@ -1785,11 +2214,129 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::FetchClassConstant if op.jmp != 0 => {
-                let folded = resolve_folded_class_const(oa, scope_id, op);
+            Opcode::DoFcall if !mode.is_frameless() => {
+                let res_packed: usize = match op.result {
+                    Operand::Tmp(t) => (1usize << 32) | (t as usize),
+                    Operand::Cv(c) => (2usize << 32) | (c as usize),
+                    _ => 0,
+                };
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(&mut a, ARG1);
+                a.mov_imm64(ARG2, ip as u64);
+                a.mov_imm64(ARG3, res_packed as u64);
+                a.mov_imm64(ARG4, op.ext as u64);
+                a.call_abs(CALL_TMP, jit_do_fcall_framed as *const () as usize);
+                let lbl_cont = a.label();
+                a.cbz(RET0, lbl_cont);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, lbl_exit_frame_done);
+                a.mov_imm64(RET0, (ip + 1) as u64);
+                a.b(lbl_exit_interp);
+                a.bind(lbl_cont);
+                ip += 1;
+            }
+
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                if !mode.is_frameless()
+                    && op.op2.is_unused()
+                    && is_readable_op(op.op1)
+                    && (op.ext & crate::compile::expr::SEND_ARGS) != 0 =>
+            {
+                let argno = (op.ext & crate::compile::expr::SEND_ARGS) as usize;
+                let is_tmp = matches!(op.op1, Operand::Tmp(_));
+                let is_send_var_ex_cv = op.code == Opcode::SendVarEx
+                    && op.ext == argno as u32
+                    && matches!(op.op1, Operand::Cv(_));
+                let packed =
+                    argno | (usize::from(is_tmp) << 24) | (usize::from(is_send_var_ex_cv) << 25);
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                a.mov(ARG0, MJ_VM);
+                load_fi_or_depth(&mut a, ARG1);
+                match op.op1 {
+                    Operand::Cv(s) | Operand::Tmp(s) => a.slot_addr(ARG2, MJ_SLOTS, s),
+                    Operand::Const(ci) => {
+                        load_lits(&mut a, MJ_SCR0);
+                        a.slot_addr(ARG2, MJ_SCR0, ci);
+                    }
+                    _ => unreachable!(),
+                }
+                a.mov_imm64(ARG3, packed as u64);
+                a.call_abs(CALL_TMP, jit_send_positional_framed as *const () as usize);
+                a.cbz(RET0, slow);
+                ip += 1;
+            }
+
+            Opcode::FetchConstant => {
+                if let Operand::Tmp(dst) = op.result {
+                    if let Some(val) = resolve_folded_global_const(vm, op, literals) {
+                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                        emit_load_const_cloned(&mut a, abi, &val, RET0, RET1, lbl_stub_clone);
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                        if !matches!(
+                            val,
+                            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                        ) {
+                            pinned_consts.push(val);
+                        }
+                    } else if let Operand::Const(p_ci) = op.op1
+                        && let Some(Zval::Str(prim)) = literals.get(p_ci as usize)
+                    {
+                        let fb_ptr = if let Operand::Const(f_ci) = op.op2
+                            && let Some(Zval::Str(fb)) = literals.get(f_ci as usize)
+                        {
+                            pinned_names.push(Box::new(fb.clone()));
+                            (&**pinned_names.last().unwrap() as *const crate::zval::ZStr) as usize
+                        } else {
+                            0usize
+                        };
+                        pinned_names.push(Box::new(prim.clone()));
+                        let prim_ptr =
+                            (&**pinned_names.last().unwrap() as *const crate::zval::ZStr) as usize;
+                        let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                        a.mov(ARG0, MJ_VM);
+                        a.mov_imm64(ARG1, prim_ptr as u64);
+                        a.mov_imm64(ARG2, fb_ptr as u64);
+                        a.slot_addr(ARG3, MJ_SLOTS, dst);
+                        a.call_abs(CALL_TMP, jit_fetch_constant as *const () as usize);
+                        a.cbz(RET0, slow);
+                    } else {
+                        emit_op_slow(
+                            &mut a,
+                            mode,
+                            ip,
+                            ip + 1,
+                            &op_labels,
+                            lbl_dispatch_ip,
+                            lbl_exit_interp,
+                            lbl_exit_frame_done,
+                            lbl_exit_return_no_cleanup,
+                            lbl_exit_frame_done_no_cleanup,
+                        );
+                    }
+                } else {
+                    emit_op_slow(
+                        &mut a,
+                        mode,
+                        ip,
+                        ip + 1,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                        lbl_exit_return_no_cleanup,
+                        lbl_exit_frame_done_no_cleanup,
+                    );
+                }
+                ip += 1;
+            }
+
+            Opcode::FetchClassConstant if op.jmp != 0 || (op.ext & 0xff) == fetch_class::SELF => {
+                let folded = resolve_folded_class_const(vm, oa, scope_id, op);
                 if let Operand::Tmp(dst) = op.result
                     && let Some(val) = folded
-                    && is_inline_literal_copyable(&val)
+                    && (is_inline_literal_copyable(&val) || matches!(val, Zval::Arr(_)))
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
@@ -2033,6 +2580,201 @@ fn emit_method_code(
                 }
             }
 
+            // Direct `$obj->prop1->prop2 = $val` (`PathBegin(VAR) + PathObj + AssignObj + OpData`)!
+            Opcode::PathBegin
+                if !mode.is_frameless()
+                    && op.ext == path_base::VAR
+                    && let Operand::Cv(obj_cv) = op.op1
+                    && ip + 3 < ops.len()
+                    && !jump_targets[ip + 1]
+                    && !jump_targets[ip + 2]
+                    && !jump_targets[ip + 3]
+                    && ops[ip + 1].code == Opcode::PathObj
+                    && matches!(ops[ip + 1].op2, Operand::Const(_))
+                    && ops[ip + 2].code == Opcode::AssignObj
+                    && ops[ip + 2].op1 == Operand::Path
+                    && matches!(ops[ip + 2].op2, Operand::Const(_))
+                    && ops[ip + 2].result.is_unused()
+                    && ops[ip + 3].code == Opcode::OpData
+                    && is_readable_op(ops[ip + 3].op1) =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 4);
+                let val_op = ops[ip + 3].op1;
+                a.mov(ARG0, MJ_VM);
+                a.slot_addr(ARG1, MJ_SLOTS, obj_cv);
+                emit_operand_ptr(&mut a, ops[ip + 1].op2, ARG2);
+                emit_operand_ptr(&mut a, ops[ip + 2].op2, ARG3);
+                emit_operand_ptr(&mut a, val_op, ARG4);
+                a.mov_imm64(ARG5, scope_id.map_or(0, |id| id as u64 + 1));
+                a.call_abs(
+                    CALL_TMP,
+                    super::abi::jit_assign_nested_obj_prop as *const () as usize,
+                );
+                a.cbz(RET0, slow);
+                if let Operand::Tmp(t) = val_op {
+                    a.str(RET0, SP, OFF_ARGV);
+                    emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                    emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                    a.ldr(RET0, SP, OFF_ARGV);
+                }
+                let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 4);
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Eq, exit);
+                bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..ip + 4);
+                ip += 4;
+            }
+
+            // Direct `$obj->prop[$k] = $v`, `$obj->prop[] = $v`, `unset($obj->prop[$k])`!
+            Opcode::PathBegin
+                if op.ext == path_base::VAR
+                    && let Operand::Cv(obj_cv) = op.op1
+                    && ip + 2 < ops.len()
+                    && ops[ip + 1].code == Opcode::PathObj
+                    && matches!(ops[ip + 2].code, Opcode::AssignDim | Opcode::UnsetDim)
+                    && ops[ip + 2].op1 == Operand::Path
+                    && ops[ip + 2].result.is_unused() =>
+            {
+                let prop_op = &ops[ip + 1];
+                let dim_op = &ops[ip + 2];
+                let is_assign = dim_op.code == Opcode::AssignDim;
+                let span = if is_assign { 4 } else { 3 };
+                if ip + span <= ops.len()
+                    && (!is_assign || (dim_op.ext == 0 && is_readable_op(ops[ip + 3].op1)))
+                    && (dim_op.op2.is_unused() || is_readable_op(dim_op.op2))
+                    && (is_assign || !dim_op.op2.is_unused())
+                    && let Operand::Const(name_ci) = prop_op.op2
+                    && let Some(Zval::Str(prop_name)) = literals.get(name_ci as usize)
+                {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + span);
+                    if let Operand::Tmp(t) = dim_op.op2 {
+                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
+                    }
+                    let pic_ptr = pinned_tables.pin(ObjDimPic::default()) as usize;
+                    let boxed = Box::new(prop_name.clone());
+                    let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
+                    pinned_names.push(boxed);
+                    let scope_plus_1 = scope_id.map_or(0, |id| id as usize + 1);
+                    if is_assign {
+                        let rhs_op = ops[ip + 3].op1;
+                        // 7th arg (`pic_ptr`) goes in `OFF_ARGV`? Wait: `jit_assign_obj_dim_pic`
+                        // has 7 args — pack `move_rhs` into bit 63 of `pic_ptr` so it's 6 register args!
+                        a.slot_addr(ARG0, MJ_SLOTS, obj_cv);
+                        a.mov_imm64(ARG1, name_ptr as u64);
+                        a.mov_imm64(ARG2, scope_plus_1 as u64);
+                        if dim_op.op2.is_unused() {
+                            a.mov_imm64(ARG3, 0);
+                        } else {
+                            emit_operand_ptr(&mut a, dim_op.op2, ARG3);
+                        }
+                        emit_operand_ptr(&mut a, rhs_op, ARG4);
+                        let tagged_pic =
+                            pic_ptr | (usize::from(matches!(rhs_op, Operand::Tmp(_))) << 63);
+                        a.mov_imm64(ARG5, tagged_pic as u64);
+                        a.call_abs(CALL_TMP, jit_assign_obj_dim_pic as *const () as usize);
+                    } else {
+                        a.slot_addr(ARG0, MJ_SLOTS, obj_cv);
+                        a.mov_imm64(ARG1, name_ptr as u64);
+                        a.mov_imm64(ARG2, scope_plus_1 as u64);
+                        emit_operand_ptr(&mut a, dim_op.op2, ARG3);
+                        a.mov_imm64(ARG4, pic_ptr as u64);
+                        a.call_abs(CALL_TMP, jit_unset_obj_dim_pic as *const () as usize);
+                    }
+                    a.cbz(RET0, slow);
+                    if let Operand::Tmp(t) = dim_op.op2 {
+                        a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                        emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, t);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    }
+                    let lbl_ok = a.label();
+                    a.cmp_imm(RET0, 1);
+                    a.b_cond(Cond::Eq, lbl_ok);
+                    if mode.is_frameless() {
+                        let slow_next =
+                            make_slow(&mut a, &mut slow_sites, ip + span, ip + span + 1);
+                        a.b(slow_next);
+                    } else {
+                        a.mov(ARG0, MJ_VM);
+                        load_fi_or_depth(&mut a, ARG1);
+                        a.mov_imm64(ARG2, (ip + 2) as u64);
+                        a.call_abs(CALL_TMP, jit_note_overflow_at as *const () as usize);
+                        a.mov_imm64(RET0, (ip + span) as u64);
+                        a.b(lbl_exit_interp);
+                    }
+                    a.bind(lbl_ok);
+                    let next_ip = ip + span;
+                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
+                    ip = next_ip;
+                    continue;
+                }
+                emit_op_slow(
+                    &mut a,
+                    mode,
+                    ip,
+                    ip + 1,
+                    &op_labels,
+                    lbl_dispatch_ip,
+                    lbl_exit_interp,
+                    lbl_exit_frame_done,
+                    lbl_exit_return_no_cleanup,
+                    lbl_exit_frame_done_no_cleanup,
+                );
+                ip += 1;
+            }
+
+            // Direct `clone $this` and `clone $obj` for plain objects!
+            Opcode::Clone
+                if let Operand::Tmp(dst) = op.result
+                    && (op.op1.is_unused()
+                        || matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))) =>
+            {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                if op.op1 != op.result {
+                    emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                }
+                if op.op1.is_unused() {
+                    a.cbz(MJ_THIS, slow);
+                    a.mov(ARG0, MJ_THIS);
+                    a.slot_addr(ARG1, MJ_SLOTS, dst);
+                    a.call_abs(CALL_TMP, jit_clone_this_obj as *const () as usize);
+                    a.cbz(RET0, slow);
+                } else if let Operand::Cv(src) = op.op1 {
+                    a.slot_addr(ARG0, MJ_SLOTS, src);
+                    a.slot_addr(ARG1, MJ_SLOTS, dst);
+                    a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                    a.cbz(RET0, slow);
+                } else if let Operand::Tmp(src) = op.op1 {
+                    if src == dst {
+                        a.slot_addr(ARG0, MJ_SLOTS, src);
+                        a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
+                        a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                        a.cbz(RET0, slow);
+                        let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                        a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                        emit_overwrite_slot_and_drop(
+                            &mut a,
+                            abi,
+                            MJ_SLOTS,
+                            dst,
+                            lbl_stub_drop,
+                            dtor_exit,
+                        );
+                    } else {
+                        a.slot_addr(ARG0, MJ_SLOTS, src);
+                        a.slot_addr(ARG1, MJ_SLOTS, dst);
+                        a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
+                        a.cbz(RET0, slow);
+                        let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
+                        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, src, MJ_SCR3);
+                        emit_store_undef(&mut a, abi, MJ_SLOTS, src);
+                        a.bl(lbl_stub_drop);
+                        a.cbnz(RET0, dtor_exit);
+                    }
+                }
+                ip += 1;
+            }
+
             Opcode::AssignObj if op.jmp != 0 && ip + 1 < ops.len() => {
                 let site = op.jmp & !INTEGER_PROPERTY_UPDATE;
                 let rhs_op = ops[ip + 1].op1;
@@ -2062,13 +2804,9 @@ fn emit_method_code(
                         target_class,
                         slow,
                     );
-                    emit_guard_safe_overwrite_or_str(
-                        &mut a,
-                        abi,
-                        MJ_THIS_PROPS,
-                        prop_slot as u32,
-                        slow,
-                    );
+                    a.ldrb_slot(MJ_SCR0, MJ_THIS_PROPS, prop_slot as u32, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
                     emit_read_owned_value(
                         &mut a,
                         abi,
@@ -2120,7 +2858,9 @@ fn emit_method_code(
                         slow,
                     );
                     a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-                    emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SCR5, prop_slot as u32, slow);
+                    a.ldrb_slot(MJ_SCR0, MJ_SCR5, prop_slot as u32, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                    a.b_cond(Cond::Eq, slow);
                     emit_read_owned_value(
                         &mut a,
                         abi,
@@ -2430,6 +3170,10 @@ fn emit_method_code(
                             make_slow(&mut a, &mut slow_sites, ip + span, ip + span + 1);
                         a.b(slow_next);
                     } else {
+                        a.mov(ARG0, MJ_VM);
+                        load_fi_or_depth(&mut a, ARG1);
+                        a.mov_imm64(ARG2, (ip + 2) as u64);
+                        a.call_abs(CALL_TMP, jit_note_overflow_at as *const () as usize);
                         a.mov_imm64(RET0, (ip + span) as u64);
                         a.b(lbl_exit_interp);
                     }
@@ -3369,6 +4113,7 @@ fn emit_method_code(
             Opcode::Add
             | Opcode::Sub
             | Opcode::Mul
+            | Opcode::Mod
             | Opcode::BwAnd
             | Opcode::BwOr
             | Opcode::BwXor => {
@@ -3429,6 +4174,10 @@ fn emit_method_code(
                                 MJ_SCR5,
                                 lbl_num_fallback,
                             );
+                        }
+                        Opcode::Mod => {
+                            a.smod_checked(MJ_SCR0, MJ_SCR0, MJ_SCR1, MJ_SCR2, lbl_num_fallback);
+                            a.mov(MJ_SCR2, MJ_SCR0);
                         }
                         Opcode::BwAnd => a.and(MJ_SCR2, MJ_SCR0, MJ_SCR1),
                         Opcode::BwOr => a.orr(MJ_SCR2, MJ_SCR0, MJ_SCR1),
@@ -3727,6 +4476,30 @@ fn emit_method_code(
                         a.b_cond(Cond::Eq, lbl_true);
                         a.mov(ARG0, MJ_SCR1);
                         a.mov_imm64(ARG1, target_ce as u64);
+                        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                        a.cbnz(RET0, lbl_true);
+                    } else if matches!(op.op2, Operand::Cv(_)) {
+                        a.ldr_slot_payload(ARG1, MJ_SLOTS, src, MJ_SCR3);
+                        a.mov(ARG0, MJ_VM);
+                        emit_operand_ptr(&mut a, op.op2, ARG2);
+                        a.call_abs(CALL_TMP, jit_instanceof_dynamic as *const () as usize);
+                        a.cmp_imm(RET0, 2);
+                        a.b_cond(Cond::Eq, slow);
+                        a.cbnz(RET0, lbl_true);
+                    } else if op.op2.is_unused()
+                        && (op.ext & 0xff) == fetch_class::STATIC
+                        && !mode.is_frameless()
+                    {
+                        a.ldr(MJ_SCR3, SP, OFF_CALLED_SCOPE);
+                        a.cbz(MJ_SCR3, slow);
+                        a.sub_imm(MJ_SCR3, MJ_SCR3, 1);
+                        a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, src, MJ_SCR4);
+                        a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+                        a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_id_off);
+                        a.cmp_w(MJ_SCR2, MJ_SCR3);
+                        a.b_cond(Cond::Eq, lbl_true);
+                        a.mov(ARG0, MJ_SCR1);
+                        a.mov(ARG1, MJ_SCR3);
                         a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
                         a.cbnz(RET0, lbl_true);
                     } else {
@@ -4695,12 +5468,19 @@ fn analyze_virtual_builtin_calls(
             i += 1;
             continue;
         }
-        let Some(builtin) = func.fast_builtin() else {
+        let dispatch = if let Some(builtin) = func.fast_builtin() {
+            BuiltinDispatch::Fast(builtin)
+        } else if func.builtin_handler().is_some()
+            && is_direct_jit_safe_builtin(func.name.as_bytes())
+        {
+            BuiltinDispatch::Direct(func.clone())
+        } else {
             i += 1;
             continue;
         };
 
-        if matches!(builtin, FastBuiltin::Strtr | FastBuiltin::Strpbrk)
+        if let BuiltinDispatch::Fast(builtin) = dispatch
+            && matches!(builtin, FastBuiltin::Strtr | FastBuiltin::Strpbrk)
             && func.accepts_positional_values(if builtin == FastBuiltin::Strtr { 3 } else { 2 })
             && let Some((end, input, table)) =
                 constant_byte_table(oa, scope_id, builtin, i, jump_targets)
@@ -4710,12 +5490,13 @@ fn analyze_virtual_builtin_calls(
                 VirtualBuiltinCall {
                     init_ip: i,
                     do_ip: end,
-                    builtin,
+                    dispatch: BuiltinDispatch::Fast(builtin),
                     args: vec![VirtualArg::Op(input)],
                     preg_matches_cv: None,
                     byte_table: Some(pinned_tables.pin(table)),
                     produced_tmps: Vec::new(),
                     inter_ops: Vec::new(),
+                    nested_user_call: None,
                 },
             );
             i = end + 1;
@@ -4727,7 +5508,7 @@ fn analyze_virtual_builtin_calls(
         let mut inter_ops: Vec<VirtualInterOp> = Vec::new();
         let mut do_ip = None;
         let mut ok = true;
-        let max_end = (i + 24).min(ops.len());
+        let max_end = (i + 40).min(ops.len());
         let mut p = i + 1;
 
         while p < max_end {
@@ -4952,7 +5733,7 @@ fn analyze_virtual_builtin_calls(
                     }
                     sends.push((cur.code, VirtualArg::Op(cur.op1)));
                 }
-                Opcode::FetchObjR if cur.ext != 0 && cur.op1.is_unused() => {
+                Opcode::FetchObjR | Opcode::FetchObjIs if cur.op1.is_unused() => {
                     if let Operand::Tmp(dst) = cur.result
                         && let Some(prop_slot) = resolve_this_prop_slot(
                             oa,
@@ -4974,12 +5755,24 @@ fn analyze_virtual_builtin_calls(
                         break;
                     }
                 }
+                Opcode::FetchConstant => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(val) = resolve_folded_global_const(vm, cur, literals)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst { dst_tmp: dst, val });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
                 Opcode::FetchClassConstant
                     if cur.jmp != 0 || (cur.ext & 0xff) == fetch_class::SELF =>
                 {
                     if let Operand::Tmp(dst) = cur.result
-                        && let Some(val) = resolve_folded_class_const(oa, scope_id, cur)
-                        && is_inline_literal_copyable(&val)
+                        && let Some(val) = resolve_folded_class_const(vm, oa, scope_id, cur)
+                        && (is_inline_literal_copyable(&val) || matches!(val, Zval::Arr(_)))
                         && !produced_tmps.contains(&dst)
                     {
                         produced_tmps.push(dst);
@@ -5020,12 +5813,71 @@ fn analyze_virtual_builtin_calls(
                             dst_tmp: dst,
                             val: folded,
                         });
+                    } else if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && is_readable_op(cur.op1)
+                        && is_readable_op(cur.op2)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::Concat {
+                            op1: cur.op1,
+                            op2: cur.op2,
+                            dst_tmp: dst,
+                        });
                     } else {
                         ok = false;
                         break;
                     }
                 }
-                Opcode::Add | Opcode::Sub => {
+                Opcode::FetchDimR | Opcode::FetchDimIs => {
+                    let op_ok = |o: Operand| {
+                        matches!(o, Operand::Cv(_) | Operand::Const(_))
+                            || matches!(o, Operand::Tmp(t) if produced_tmps.contains(&t))
+                    };
+                    if let Operand::Tmp(dst) = cur.result
+                        && op_ok(cur.op1)
+                        && op_ok(cur.op2)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FetchDimR {
+                            container: cur.op1,
+                            key: cur.op2,
+                            is_is: cur.code == Opcode::FetchDimIs,
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::InitArray => {
+                    let op_ok = |o: Operand| {
+                        o.is_unused()
+                            || matches!(o, Operand::Cv(_) | Operand::Const(_))
+                            || matches!(o, Operand::Tmp(t) if produced_tmps.contains(&t))
+                    };
+                    if let Operand::Tmp(dst) = cur.result
+                        && op_ok(cur.op1)
+                        && op_ok(cur.op2)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::InitArray {
+                            key: (!cur.op2.is_unused()).then_some(cur.op2),
+                            val: (!cur.op1.is_unused()).then_some(cur.op1),
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mod
+                | Opcode::IsIdentical
+                | Opcode::IsNotIdentical => {
                     if let Operand::Tmp(dst) = cur.result
                         && is_readable_op(cur.op1)
                         && is_readable_op(cur.op2)
@@ -5094,7 +5946,7 @@ fn analyze_virtual_builtin_calls(
         }
 
         let preg_matches_cv = if !derived
-            && builtin == FastBuiltin::PregMatch
+            && matches!(dispatch, BuiltinDispatch::Fast(FastBuiltin::PregMatch))
             && (3..=5).contains(&sends.len())
             && sends[2].0 == Opcode::SendVarEx
             && let VirtualArg::Op(Operand::Cv(mcv)) = sends[2].1
@@ -5119,12 +5971,13 @@ fn analyze_virtual_builtin_calls(
             VirtualBuiltinCall {
                 init_ip: i,
                 do_ip: end,
-                builtin,
+                dispatch,
                 args,
                 preg_matches_cv,
                 byte_table: None,
                 produced_tmps,
                 inter_ops,
+                nested_user_call: None,
             },
         );
         i = end + 1;
@@ -5369,6 +6222,7 @@ fn emit_inlined_leaf_call(
     _mode: EmitMode,
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
+    _pinned_tables: &mut PinnedTables,
     lbl_stub_clone: Label,
     lbl_stub_drop: Label,
 ) {
@@ -5486,7 +6340,7 @@ fn emit_inlined_leaf_call(
                 a.ldrb(MJ_SCR2, MJ_SCR1, abi.zobj_props_tag_off);
                 let lbl_heap = a.label();
                 let lbl_got_props = a.label();
-                a.cmp_w_imm(MJ_SCR2, 3);
+                a.cmp_w_imm(MJ_SCR2, 5);
                 a.b_cond(Cond::Eq, lbl_heap);
                 a.cbz_w(MJ_SCR2, slow_init);
                 a.add_imm(MJ_SCR1, MJ_SCR1, abi.zobj_props_inline_off as u16);
@@ -5519,7 +6373,23 @@ fn emit_inlined_leaf_call(
 /// Prove that the entire constructor just copies each required argument
 /// into the corresponding public slot. No conversions, hooks, default-value
 /// destruction or observable PHP calls may be skipped.
-fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
+fn simple_param_kind(ty: Option<&TypeDecl>) -> Option<u8> {
+    let Some(t) = ty else {
+        return Some(0);
+    };
+    if !t.classes.is_empty() {
+        return None;
+    }
+    match t.mask {
+        mask::LONG => Some(1),
+        mask::BOOL => Some(2),
+        mask::DOUBLE => Some(3),
+        mask::STRING => Some(4),
+        _ => None,
+    }
+}
+
+fn initializer_plan(ce: &Rc<ClassEntry>) -> Option<InitPropsPlan> {
     let ctor = ce.magic.ctor.as_ref()?;
     let FuncBody::User(oa) = &ctor.body else {
         return None;
@@ -5529,16 +6399,21 @@ fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
         || !ce.plain_instantiation
         || !ce.defaults_ready.get()
         || !ce.statics_ready.get()
-        || ce.parent.is_some()
         || ce.flags & (cflags::DEPRECATED | cflags::NONPLAIN_PROPS | cflags::READONLY) != 0
         || ce.magic.dtor.is_some()
-        || ce.slots.len() != n
-        || !ce
-            .defaults
-            .try_borrow()
-            .ok()?
-            .iter()
-            .all(|v| matches!(v, Zval::Null))
+        || ce.slots.len() < n
+        || ce.slots.len() > 16
+        || !ce.defaults.try_borrow().ok()?.iter().all(|v| {
+            matches!(
+                v,
+                Zval::Undef
+                    | Zval::Null
+                    | Zval::Bool(_)
+                    | Zval::Long(_)
+                    | Zval::Double(_)
+                    | Zval::Str(_)
+            )
+        })
         || ctor.scope != Some(ce.id)
         || ctor.visibility() != acc::PUBLIC
         || ctor.hook.is_some()
@@ -5548,6 +6423,8 @@ fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
     {
         return None;
     }
+    let mut slots = [0u8; 8];
+    let mut kinds = [0u8; 8];
     for (i, param) in ctor.params.iter().enumerate() {
         let recv = &oa.ops[i];
         let assign = &oa.ops[n + 2 * i];
@@ -5559,9 +6436,9 @@ fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
             return None;
         };
         let prop = ce.props.get(name)?;
-        if param.ty.is_some()
-            || param.default.is_some()
-            || param.promoted != 0
+        let kind = simple_param_kind(param.ty.as_ref())?;
+        if param.default.is_some()
+            || param.by_ref
             || recv.code != Opcode::Recv
             || recv.result != Operand::Cv(i as u32)
             || !matches!(oa.literals.get(pos as usize)?, Zval::Long(k) if *k == i as i64 + 1)
@@ -5571,9 +6448,9 @@ fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
             || assign.ext != 0
             || data.code != Opcode::OpData
             || data.op1 != recv.result
-            || prop.slot as usize != i
-            || prop.ty.is_some()
-            || prop.visibility() != acc::PUBLIC
+            || prop.slot as usize >= ce.slots.len()
+            || (prop.ty.is_some() && prop.ty != param.ty)
+            || (prop.ce != ce.id && prop.visibility() != acc::PUBLIC)
             || prop.is_static()
             || prop.is_readonly()
             || prop.flags & (acc::PRIVATE_SET | acc::PROTECTED_SET | acc::DEPRECATED) != 0
@@ -5582,17 +6459,41 @@ fn initializer_arity(ce: &ClassEntry) -> Option<usize> {
         {
             return None;
         }
+        slots[i] = prop.slot as u8;
+        kinds[i] = kind;
     }
     let ret = oa.ops.last()?;
+    let ce_ptr = Rc::as_ptr(ce) as usize;
     match (ret.code, ret.op1) {
-        (Opcode::Return, Operand::Unused) => Some(n),
+        (Opcode::Return, Operand::Unused) => Some(InitPropsPlan {
+            ce_ptr,
+            arity: n as u8,
+            slots,
+            kinds,
+        }),
         (Opcode::Return, Operand::Const(k))
             if matches!(oa.literals.get(k as usize)?, Zval::Null) =>
         {
-            Some(n)
+            Some(InitPropsPlan {
+                ce_ptr,
+                arity: n as u8,
+                slots,
+                kinds,
+            })
         }
         _ => None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Check whether a user function/method is eligible for `jit_call_user_framed_direct`.
+pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
+    !oa.is_generator
+        && oa.auto_globals.is_empty()
+        && !func.is_variadic()
+        && func.flags & (acc::RETURN_REFERENCE | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD)
+            == 0
+        && func.accepts_positional_values(func.required as usize)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5605,6 +6506,7 @@ fn analyze_virtual_user_calls(
     virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
     inlined_leaf_calls: &HashMap<usize, InlinedLeafCall>,
     jump_targets: &[bool],
+    pinned_tables: &mut PinnedTables,
     cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, VirtualUserCall> {
     let ops = &oa.ops;
@@ -5639,18 +6541,59 @@ fn analyze_virtual_user_calls(
                     }
                 };
                 let entries = oa.method_cache.entries_at(site);
-                if entries.is_empty() {
-                    cold_sites.push(i as u32);
-                    i += 1;
-                    continue;
-                }
                 let mut resolved = Vec::new();
+                if entries.is_empty() {
+                    // Seed cold `$this->method(...)` directly from `expected_this_ce` or
+                    // `scope_id` so eagerly compiled frameless callees (like `ArrayAdapter::hasItem`
+                    // calling `$this->getCurrentTime()`) virtualize on compile 1 without
+                    // materializing and triggering a frameless-pause cascade!
+                    // Emitted code still guards `this.ce.id == ce_id` at runtime.
+                    if matches!(recv, UserCallReceiver::This)
+                        && let Some(ce_id) = expected_this_ce.or(scope_id)
+                        && let Operand::Const(name_ci) = op.op2
+                        && let Some(Zval::Str(mname)) = literals.get(name_ci as usize)
+                    {
+                        let lc = if op.ext & METHOD_NAME_LOWERCASE != 0 {
+                            mname.clone()
+                        } else {
+                            mname.to_ascii_lowercase()
+                        };
+                        let maybe = crate::class::query_class_by_id(ce_id, |ce| {
+                            let m = ce.methods.get(&lc)?;
+                            let vis_ok = m.visibility() == acc::PUBLIC
+                                || m.scope == scope_id
+                                || (m.visibility() == acc::PROTECTED && scope_id == Some(ce_id));
+                            if vis_ok
+                                && let FuncBody::User(callee_oa) = &m.body
+                                && !m.is_static()
+                                && (is_frameless_eligible(m, callee_oa)
+                                    || (!mode.is_frameless()
+                                        && is_framed_direct_eligible(m, callee_oa)))
+                            {
+                                Some((Some(ce_id), m.clone(), callee_oa.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten();
+                        if let Some(item) = maybe {
+                            resolved.push(item);
+                        }
+                    }
+                    if resolved.is_empty() {
+                        cold_sites.push(i as u32);
+                        i += 1;
+                        continue;
+                    }
+                }
                 for (ce_id, method_idx) in &entries {
                     let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
                         let (_, m) = ce.methods.get_index(*method_idx)?;
                         if let FuncBody::User(callee_oa) = &m.body
                             && !m.is_static()
-                            && is_frameless_eligible(m, callee_oa)
+                            && (is_frameless_eligible(m, callee_oa)
+                                || (!mode.is_frameless()
+                                    && is_framed_direct_eligible(m, callee_oa)))
                         {
                             Some((Some(*ce_id), m.clone(), callee_oa.clone()))
                         } else {
@@ -5713,7 +6656,8 @@ fn analyze_virtual_user_calls(
                     if m.flags & acc::STATIC != 0
                         && m.scope == Some(ce.id)
                         && let FuncBody::User(callee_oa) = &m.body
-                        && is_frameless_eligible(m, callee_oa)
+                        && (is_frameless_eligible(m, callee_oa)
+                            || (!mode.is_frameless() && is_framed_direct_eligible(m, callee_oa)))
                     {
                         Some((None, m.clone(), callee_oa.clone()))
                     } else {
@@ -5736,7 +6680,9 @@ fn analyze_virtual_user_calls(
                     i += 1;
                     continue;
                 };
-                if !is_frameless_eligible(&func, callee_oa) {
+                if !is_frameless_eligible(&func, callee_oa)
+                    && (mode.is_frameless() || !is_framed_direct_eligible(&func, callee_oa))
+                {
                     i += 1;
                     continue;
                 }
@@ -5751,9 +6697,7 @@ fn analyze_virtual_user_calls(
                 };
                 (UserCallReceiver::DynamicClosureCv(cv), Vec::new())
             }
-            Opcode::InitDynamicCall
-                if !mode.is_frameless() && matches!(op.op2, Operand::Tmp(_)) =>
-            {
+            Opcode::InitDynamicCall if matches!(op.op2, Operand::Tmp(_)) => {
                 let Operand::Tmp(tmp) = op.op2 else {
                     unreachable!()
                 };
@@ -5763,19 +6707,13 @@ fn analyze_virtual_user_calls(
                 if matches!(op.op1, Operand::Const(_))
                     && let Operand::Tmp(dst_tmp) = op.result
                     && let Some(ce) = oa.cached_class(i)
-                    && let Some(arity) = initializer_arity(&ce) =>
+                    && let Some(plan) = initializer_plan(&ce) =>
             {
-                (
-                    UserCallReceiver::InitProps {
-                        class_id: ce.id,
-                        dst_tmp,
-                        arity,
-                    },
-                    Vec::new(),
-                )
+                (UserCallReceiver::InitProps { plan, dst_tmp }, Vec::new())
             }
             Opcode::New
-                if !mode.is_frameless()
+                if (!mode.is_frameless()
+                    || oa.cached_class(i).is_some_and(|c| c.magic.dtor.is_none()))
                     && let Operand::Tmp(dst_tmp) = op.result
                     && let Some(ce) = oa.cached_class(i)
                     && ce.plain_instantiation
@@ -5783,7 +6721,8 @@ fn analyze_virtual_user_calls(
                     && let Some(ctor) = &ce.magic.ctor
                     && (ctor.flags & acc::PUBLIC != 0 || ctor.scope == scope_id)
                     && let FuncBody::User(ctor_oa) = &ctor.body
-                    && is_frameless_eligible(ctor, ctor_oa) =>
+                    && (is_frameless_eligible(ctor, ctor_oa)
+                        || (!mode.is_frameless() && is_framed_direct_eligible(ctor, ctor_oa))) =>
             {
                 (
                     UserCallReceiver::NewObject {
@@ -5805,13 +6744,14 @@ fn analyze_virtual_user_calls(
         let mut inter_ops: Vec<VirtualInterOp> = Vec::new();
         let mut do_ip = None;
         let mut ok = true;
-        let max_end = (i + 24).min(ops.len());
+        let max_end = (i + 40).min(ops.len());
         let mut p = i + 1;
+        let mut allow_jump_target_at = usize::MAX;
 
         while p < max_end {
             // Recognize simple ternary inside arg list (e.g., `$preserveKeys ? $key : null` in Laravel `groupBy`!):
             // `p: JmpZ(cond, p+3), p+1: QmAssign(t, a), p+2: Jmp(p+4), p+3: QmAssign(t, b)` (jumps only to p+3 and p+4).
-            if !jump_targets[p]
+            if (!jump_targets[p] || p == allow_jump_target_at)
                 && p + 4 < max_end
                 && ops[p].code == Opcode::JmpZ
                 && ops[p].jmp as usize == p + 3
@@ -5839,28 +6779,81 @@ fn analyze_virtual_user_calls(
                     dst_tmp: dst,
                 });
                 p += 4;
-                // Note: `p` (old `p+4`) is the merge target of `ops[p+2]` (`Jmp(p+4)`), so skip its `jump_targets[p]` check once!
-                if p < max_end {
-                    let cur = &ops[p];
-                    if matches!(
-                        cur.code,
-                        Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                    ) && cur.op2.is_unused()
-                        && is_readable_op(cur.op1)
-                    {
-                        args.push(cur.op1);
-                        p += 1;
-                        continue;
-                    }
-                }
-                ok = false;
-                break;
+                allow_jump_target_at = p;
+                continue;
             }
-            if jump_targets[p] {
+            if jump_targets[p] && p != allow_jump_target_at {
                 ok = false;
                 break;
             }
             let cur = &ops[p];
+            // Recognize `$this->prop[$key] ?? $fallback` (`FetchObjIs`/`FetchObjR` + `FetchDimIs` + `Coalesce` + `QmAssign`)
+            // without allocating intermediate `Tmp`s or cloning the property array!
+            if p + 4 < max_end
+                && matches!(cur.code, Opcode::FetchObjR | Opcode::FetchObjIs)
+                && cur.op1.is_unused()
+                && let Operand::Tmp(prop_tmp) = cur.result
+                && !jump_targets[p + 1]
+                && ops[p + 1].code == Opcode::FetchDimIs
+                && ops[p + 1].op1 == Operand::Tmp(prop_tmp)
+                && (matches!(ops[p + 1].op2, Operand::Cv(_) | Operand::Const(_))
+                    || matches!(ops[p + 1].op2, Operand::Tmp(t) if produced_tmps.contains(&t)))
+                && let Operand::Tmp(dim_tmp) = ops[p + 1].result
+                && !jump_targets[p + 2]
+                && ops[p + 2].code == Opcode::Coalesce
+                && ops[p + 2].op1 == Operand::Tmp(dim_tmp)
+                && ops[p + 2].jmp as usize == p + 4
+                && let Operand::Tmp(dst) = ops[p + 2].result
+                && !jump_targets[p + 3]
+                && ops[p + 3].code == Opcode::QmAssign
+                && ops[p + 3].result == Operand::Tmp(dst)
+                && (matches!(ops[p + 3].op1, Operand::Cv(_) | Operand::Const(_))
+                    || matches!(ops[p + 3].op1, Operand::Tmp(t) if produced_tmps.contains(&t)))
+                && !produced_tmps.contains(&dst)
+                && let Some(prop_slot) = resolve_this_prop_slot(
+                    oa,
+                    scope_id,
+                    expected_this_ce,
+                    cur.ext,
+                    cur.op2,
+                    literals,
+                )
+            {
+                produced_tmps.push(dst);
+                inter_ops.push(VirtualInterOp::CoalesceThisPropDim {
+                    prop_slot,
+                    key: ops[p + 1].op2,
+                    fallback: ops[p + 3].op1,
+                    dst_tmp: dst,
+                });
+                p += 4;
+                allow_jump_target_at = p;
+                continue;
+            }
+            // Recognize general `Coalesce(val, p+2) + QmAssign(fallback)` inside arg list.
+            if p + 2 < max_end
+                && cur.code == Opcode::Coalesce
+                && cur.jmp as usize == p + 2
+                && (matches!(cur.op1, Operand::Cv(_) | Operand::Const(_))
+                    || matches!(cur.op1, Operand::Tmp(t) if produced_tmps.contains(&t)))
+                && let Operand::Tmp(dst) = cur.result
+                && !jump_targets[p + 1]
+                && ops[p + 1].code == Opcode::QmAssign
+                && ops[p + 1].result == Operand::Tmp(dst)
+                && (matches!(ops[p + 1].op1, Operand::Cv(_) | Operand::Const(_))
+                    || matches!(ops[p + 1].op1, Operand::Tmp(t) if produced_tmps.contains(&t)))
+                && !produced_tmps.contains(&dst)
+            {
+                produced_tmps.push(dst);
+                inter_ops.push(VirtualInterOp::Coalesce {
+                    val: cur.op1,
+                    fallback: ops[p + 1].op1,
+                    dst_tmp: dst,
+                });
+                p += 2;
+                allow_jump_target_at = p;
+                continue;
+            }
             match cur.code {
                 Opcode::DoFcall => {
                     do_ip = Some(p);
@@ -5884,7 +6877,7 @@ fn analyze_virtual_user_calls(
                         break;
                     }
                 }
-                Opcode::FetchObjR if cur.ext != 0 && cur.op1.is_unused() => {
+                Opcode::FetchObjR | Opcode::FetchObjIs if cur.op1.is_unused() => {
                     if let Operand::Tmp(dst) = cur.result
                         && let Some(prop_slot) = resolve_this_prop_slot(
                             oa,
@@ -5926,12 +6919,24 @@ fn analyze_virtual_user_calls(
                         break;
                     }
                 }
+                Opcode::FetchConstant => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(val) = resolve_folded_global_const(vm, cur, literals)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst { dst_tmp: dst, val });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
                 Opcode::FetchClassConstant
                     if cur.jmp != 0 || (cur.ext & 0xff) == fetch_class::SELF =>
                 {
                     if let Operand::Tmp(dst) = cur.result
-                        && let Some(val) = resolve_folded_class_const(oa, scope_id, cur)
-                        && is_inline_literal_copyable(&val)
+                        && let Some(val) = resolve_folded_class_const(vm, oa, scope_id, cur)
+                        && (is_inline_literal_copyable(&val) || matches!(val, Zval::Arr(_)))
                         && !produced_tmps.contains(&dst)
                     {
                         produced_tmps.push(dst);
@@ -5972,12 +6977,71 @@ fn analyze_virtual_user_calls(
                             dst_tmp: dst,
                             val: folded,
                         });
+                    } else if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && is_readable_op(cur.op1)
+                        && is_readable_op(cur.op2)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::Concat {
+                            op1: cur.op1,
+                            op2: cur.op2,
+                            dst_tmp: dst,
+                        });
                     } else {
                         ok = false;
                         break;
                     }
                 }
-                Opcode::Add | Opcode::Sub => {
+                Opcode::FetchDimR | Opcode::FetchDimIs => {
+                    let op_ok = |o: Operand| {
+                        matches!(o, Operand::Cv(_) | Operand::Const(_))
+                            || matches!(o, Operand::Tmp(t) if produced_tmps.contains(&t))
+                    };
+                    if let Operand::Tmp(dst) = cur.result
+                        && op_ok(cur.op1)
+                        && op_ok(cur.op2)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FetchDimR {
+                            container: cur.op1,
+                            key: cur.op2,
+                            is_is: cur.code == Opcode::FetchDimIs,
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::InitArray => {
+                    let op_ok = |o: Operand| {
+                        o.is_unused()
+                            || matches!(o, Operand::Cv(_) | Operand::Const(_))
+                            || matches!(o, Operand::Tmp(t) if produced_tmps.contains(&t))
+                    };
+                    if let Operand::Tmp(dst) = cur.result
+                        && op_ok(cur.op1)
+                        && op_ok(cur.op2)
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::InitArray {
+                            key: (!cur.op2.is_unused()).then_some(cur.op2),
+                            val: (!cur.op1.is_unused()).then_some(cur.op1),
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mod
+                | Opcode::IsIdentical
+                | Opcode::IsNotIdentical => {
                     if let Operand::Tmp(dst) = cur.result
                         && is_readable_op(cur.op1)
                         && is_readable_op(cur.op2)
@@ -5995,6 +7059,136 @@ fn analyze_virtual_user_calls(
                         break;
                     }
                 }
+                Opcode::InitMethodCall
+                    if cur.ext != 0
+                        && p + 1 < max_end
+                        && !jump_targets[p + 1]
+                        && ops[p + 1].code == Opcode::DoFcall
+                        && let Operand::Tmp(dst) = ops[p + 1].result
+                        && !produced_tmps.contains(&dst) =>
+                {
+                    let obj_cv = match cur.op1 {
+                        Operand::Unused => Some(None),
+                        Operand::Cv(cv) => Some(Some(cv)),
+                        _ => None,
+                    };
+                    let site = cur.ext & !METHOD_NAME_LOWERCASE;
+                    let entries = oa.method_cache.entries_at(site);
+                    if entries.is_empty() {
+                        cold_sites.push(p as u32);
+                    }
+                    if let Some(obj_cv) = obj_cv
+                        && entries.len() == 1
+                        && let (ce_id, method_idx) = entries[0]
+                        && let Some((prop_slot, required_tag_mask)) =
+                            crate::class::query_class_by_id(ce_id, |ce| {
+                                let (_, m) = ce.methods.get_index(method_idx)?;
+                                if m.flags & acc::STATIC != 0 {
+                                    return None;
+                                }
+                                let FuncBody::User(callee_oa) = &m.body else {
+                                    return None;
+                                };
+                                match classify_inlined_leaf(ZvalAbi::get(), Some(ce), m, callee_oa)?
+                                {
+                                    InlinedLeafBody::ThisPropRead {
+                                        prop_slot,
+                                        required_tag_mask,
+                                    } => Some((prop_slot, required_tag_mask)),
+                                    _ => None,
+                                }
+                            })
+                            .flatten()
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::InlinedPropGetter {
+                            obj_cv,
+                            ce_id,
+                            prop_slot,
+                            required_tag_mask,
+                            dst_tmp: dst,
+                        });
+                        p += 2;
+                        continue;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+                    if let Some(inner_func) = oa.cached_function(p)
+                        && let Some(inner_builtin) = inner_func.fast_builtin()
+                        && inner_builtin != FastBuiltin::PregMatch
+                        && inner_func.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT)
+                            == 0
+                        && vm.bundled_function_semantics(&inner_func)
+                    {
+                        let mut inner_args: Vec<VirtualArg> = Vec::new();
+                        let mut q = p + 1;
+                        let mut inner_do = None;
+                        while q < max_end {
+                            if jump_targets[q] {
+                                break;
+                            }
+                            let ic = &ops[q];
+                            if ic.code == Opcode::DoFcall {
+                                inner_do = Some(q);
+                                break;
+                            } else if ic.code == Opcode::PathBegin
+                                && ic.ext == path_base::THIS
+                                && ic.op1.is_unused()
+                                && q + 2 < max_end
+                                && !jump_targets[q + 1]
+                                && !jump_targets[q + 2]
+                                && ops[q + 1].code == Opcode::PathObj
+                                && ops[q + 1].jmp != 0
+                                && ops[q + 2].code == Opcode::SendVarEx
+                                && ops[q + 2].op1 == Operand::Path
+                                && ops[q + 2].op2.is_unused()
+                                && let Some(prop_slot) = resolve_this_prop_slot(
+                                    oa,
+                                    scope_id,
+                                    expected_this_ce,
+                                    ops[q + 1].jmp,
+                                    ops[q + 1].op2,
+                                    literals,
+                                )
+                            {
+                                inner_args.push(VirtualArg::ThisProp(prop_slot));
+                                q += 3;
+                                continue;
+                            } else if matches!(
+                                ic.code,
+                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                            ) && ic.op2.is_unused()
+                                && is_readable_op(ic.op1)
+                                && !matches!(ic.op1, Operand::Tmp(_))
+                            {
+                                inner_args.push(VirtualArg::Op(ic.op1));
+                                q += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(id_ip) = inner_do
+                            && (1..=5).contains(&inner_args.len())
+                            && inner_func.accepts_positional_values(inner_args.len())
+                            && let Operand::Tmp(dst) = ops[id_ip].result
+                            && !produced_tmps.contains(&dst)
+                        {
+                            produced_tmps.push(dst);
+                            inter_ops.push(VirtualInterOp::NestedBuiltin {
+                                builtin: inner_builtin,
+                                args: inner_args,
+                                dst_tmp: dst,
+                            });
+                            p = id_ip + 1;
+                            continue;
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
                 Opcode::BoolNot => {
                     if let Operand::Tmp(dst) = cur.result
                         && is_readable_op(cur.op1)
@@ -6006,6 +7200,91 @@ fn analyze_virtual_user_calls(
                             op1: cur.op1,
                             dst_tmp: dst,
                         });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::New
+                    if matches!(cur.op1, Operand::Const(_))
+                        && let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && let Some(ce) = oa.cached_class(p)
+                        && let Some(plan) = initializer_plan(&ce) =>
+                {
+                    let arity = plan.arity as usize;
+                    let mut inner_args = Vec::with_capacity(arity);
+                    let mut q = p + 1;
+                    let inner_limit = (q + 16).min(max_end);
+                    let mut inner_do = None;
+                    let mut inner_ok = true;
+                    while q < inner_limit {
+                        let iop = &ops[q];
+                        match iop.code {
+                            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                                if is_readable_op(iop.op1) =>
+                            {
+                                inner_args.push(iop.op1);
+                            }
+                            Opcode::Add
+                            | Opcode::Sub
+                            | Opcode::Mod
+                            | Opcode::IsIdentical
+                            | Opcode::IsNotIdentical
+                                if let Operand::Tmp(idst) = iop.result
+                                    && is_readable_op(iop.op1)
+                                    && is_readable_op(iop.op2)
+                                    && !produced_tmps.contains(&idst) =>
+                            {
+                                produced_tmps.push(idst);
+                                inter_ops.push(VirtualInterOp::IntBinOp {
+                                    code: iop.code,
+                                    op1: iop.op1,
+                                    op2: iop.op2,
+                                    dst_tmp: idst,
+                                });
+                            }
+                            Opcode::DoFcall => {
+                                inner_do = Some(q);
+                                break;
+                            }
+                            _ => {
+                                inner_ok = false;
+                                break;
+                            }
+                        }
+                        q += 1;
+                    }
+                    if inner_ok
+                        && let Some(done_q) = inner_do
+                        && inner_args.len() == arity
+                        && inner_args.len() <= 8
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::InitProps {
+                            plan,
+                            args: inner_args,
+                            dst_tmp: dst,
+                        });
+                        // `Opcode::New` sets `cur.jmp = done_q + 1` to skip `DoFcall` for
+                        // constructorless classes, so `jump_targets[done_q + 1]` is set solely
+                        // for this `New`. Consume the immediately following `SendVal`/`SendVar`
+                        // here just like `TernarySelect` consumes its merge target!
+                        if done_q + 1 == cur.jmp as usize
+                            && done_q + 1 < max_end
+                            && let next = &ops[done_q + 1]
+                            && matches!(
+                                next.code,
+                                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                            )
+                            && next.op2.is_unused()
+                            && is_readable_op(next.op1)
+                        {
+                            args.push(next.op1);
+                            p = done_q + 1;
+                        } else {
+                            p = done_q;
+                        }
                     } else {
                         ok = false;
                         break;
@@ -6053,8 +7332,8 @@ fn analyze_virtual_user_calls(
         // Only speculate on computations which produce unowned scalars
         // and can be replayed at NEW after a failed guard. Every TMP send
         // must come from this span, so no pre-existing owner is consumed.
-        if let UserCallReceiver::InitProps { arity, dst_tmp, .. } = receiver
-            && (args.len() != arity
+        if let UserCallReceiver::InitProps { plan, dst_tmp } = receiver
+            && (args.len() != plan.arity as usize
                 || !ops[end].result.is_unused()
                 || produced_tmps.contains(&dst_tmp)
                 || args
@@ -6063,11 +7342,7 @@ fn analyze_virtual_user_calls(
                 || inter_ops.iter().any(|op| {
                     !matches!(
                         op,
-                        VirtualInterOp::IntBinOp {
-                            op1: Operand::Cv(_) | Operand::Const(_),
-                            op2: Operand::Cv(_) | Operand::Const(_),
-                            ..
-                        } | VirtualInterOp::BoolNot { .. }
+                        VirtualInterOp::IntBinOp { .. } | VirtualInterOp::BoolNot { .. }
                     )
                 }))
         {
@@ -6088,14 +7363,16 @@ fn analyze_virtual_user_calls(
                 // Eagerly compile 1-hop frameless callees so leaf-intercepted helpers
                 // (like `Arr::accessible`, `Arr::exists`, `class_name_updates_to_attributes_updates`)
                 // immediately publish `frameless_entry` instead of forcing callers to materialize!
-                let callee_scope = callee_func.scope.map(crate::class::class_by_id);
-                callee_oa.jit().compile_frameless_now(
-                    vm,
-                    &callee_func,
-                    &callee_oa,
-                    callee_scope,
-                    None,
-                );
+                if is_frameless_eligible(&callee_func, &callee_oa) {
+                    let callee_scope = callee_func.scope.map(crate::class::class_by_id);
+                    callee_oa.jit().compile_frameless_now(
+                        vm,
+                        &callee_func,
+                        &callee_oa,
+                        callee_scope,
+                        None,
+                    );
+                }
                 if receiver == UserCallReceiver::None
                     && matches!(args.len(), 1 | 2)
                     && inter_ops.is_empty()
@@ -6110,11 +7387,21 @@ fn analyze_virtual_user_calls(
                         &args,
                     );
                 }
+                let (func_ptr, oa_ptr) = if !mode.is_frameless() {
+                    (
+                        pinned_tables.pin(callee_func.clone()) as usize,
+                        pinned_tables.pin(callee_oa.clone()) as usize,
+                    )
+                } else {
+                    (0, 0)
+                };
                 final_arms.push(UserCallArm {
                     ce_id,
                     entry_slot_ptr: callee_oa.jit().frameless_entry_ptr() as usize,
                     callee_num_slots: callee_oa.num_slots,
                     callee_num_params: num_params as u32,
+                    func_ptr,
+                    oa_ptr,
                 });
             }
         }
@@ -6139,11 +7426,458 @@ fn analyze_virtual_user_calls(
                 args,
                 produced_tmps,
                 inter_ops,
+                nested_user_call: None,
             },
         );
         i = end + 1;
     }
     out
+}
+
+/// Framed-mode pass 2: fuse outer direct-safe builtin calls whose arguments
+/// contain a single already-analyzed `VirtualUserCall` (e.g., Guzzle's
+/// `implode(', ', $this->getHeader($header))`).
+fn promote_nested_builtin_calls(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    inlined_leaf_calls: &HashMap<usize, InlinedLeafCall>,
+    jump_targets: &[bool],
+    virtual_builtins: &mut HashMap<usize, VirtualBuiltinCall>,
+    virtual_user_calls: &mut HashMap<usize, VirtualUserCall>,
+) {
+    let ops = &oa.ops;
+    let literals = &oa.literals;
+    let mut i = 0usize;
+    while i < ops.len() {
+        if let Some(vb) = virtual_builtins.get(&i) {
+            i = vb.do_ip + 1;
+            continue;
+        }
+        if let Some(leaf) = inlined_leaf_calls.get(&i) {
+            i = leaf.do_ip + 1;
+            continue;
+        }
+        if let Some(uc) = virtual_user_calls.get(&i) {
+            i = uc.do_ip + 1;
+            continue;
+        }
+        let op = &ops[i];
+        let func_ref = match op.code {
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName => oa
+                .cached_function(i)
+                .or_else(|| {
+                    if op.code == Opcode::InitFcallByName
+                        && let Operand::Const(ci) = op.op2
+                        && let Some(Zval::Str(name)) = literals.get(ci as usize)
+                    {
+                        let b = name.as_bytes();
+                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                        vm.functions
+                            .get(trimmed.to_ascii_lowercase().as_slice())
+                            .cloned()
+                    } else {
+                        None
+                    }
+                })
+                .filter(|f| {
+                    f.flags & (acc::DEPRECATED | acc::NODISCARD | acc::ABSTRACT) == 0
+                        && vm.bundled_function_semantics(f)
+                        && f.builtin_handler().is_some()
+                        && (f.fast_builtin().is_some()
+                            || is_direct_jit_safe_builtin(f.name.as_bytes()))
+                        && f.params.iter().all(|p| !p.by_ref && !p.variadic)
+                }),
+            _ => None,
+        };
+        let Some(func_ref) = func_ref else {
+            i += 1;
+            continue;
+        };
+
+        let mut args: Vec<VirtualArg> = Vec::new();
+        let mut produced_tmps: Vec<u32> = Vec::new();
+        let mut nested_ip: Option<usize> = None;
+        let mut do_ip = None;
+        let mut ok = true;
+        let max_end = (i + 40).min(ops.len());
+        let mut p = i + 1;
+        while p < max_end {
+            if jump_targets[p] {
+                ok = false;
+                break;
+            }
+            if nested_ip.is_none()
+                && let Some(inner) = virtual_user_calls.get(&p)
+                && inner.do_ip + 1 < max_end
+                && !jump_targets[inner.do_ip + 1]
+                && let Operand::Tmp(dst_tmp) = ops[inner.do_ip].result
+                && !produced_tmps.contains(&dst_tmp)
+                && matches!(
+                    ops[inner.do_ip + 1].code,
+                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                )
+                && ops[inner.do_ip + 1].op1 == Operand::Tmp(dst_tmp)
+                && ops[inner.do_ip + 1].op2.is_unused()
+            {
+                nested_ip = Some(p);
+                produced_tmps.push(dst_tmp);
+                args.push(VirtualArg::Op(Operand::Tmp(dst_tmp)));
+                p = inner.do_ip + 2;
+                continue;
+            }
+            let cur = &ops[p];
+            match cur.code {
+                Opcode::DoFcall => {
+                    do_ip = Some(p);
+                    break;
+                }
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                    if cur.op2.is_unused()
+                        && is_readable_op(cur.op1)
+                        && !matches!(cur.op1, Operand::Tmp(t) if produced_tmps.contains(&t)) =>
+                {
+                    args.push(VirtualArg::Op(cur.op1));
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            p += 1;
+        }
+        let Some(end) = do_ip else {
+            i += 1;
+            continue;
+        };
+        let Some(nip) = nested_ip else {
+            i += 1;
+            continue;
+        };
+        if !ok
+            || args.is_empty()
+            || args.len() > 5
+            || !matches!(ops[end].result, Operand::Tmp(_) | Operand::Unused)
+        {
+            i += 1;
+            continue;
+        }
+        let inner = virtual_user_calls.remove(&nip).unwrap();
+        virtual_builtins.insert(
+            i,
+            VirtualBuiltinCall {
+                init_ip: i,
+                do_ip: end,
+                dispatch: BuiltinDispatch::Direct(func_ref),
+                args,
+                preg_matches_cv: None,
+                byte_table: None,
+                produced_tmps,
+                inter_ops: Vec::new(),
+                nested_user_call: Some(Box::new(inner)),
+            },
+        );
+        i = end + 1;
+    }
+}
+
+/// Framed-mode pass 2+: fuse outer `This`/`None`/`NewObject` user calls whose
+/// arguments contain a single already-analyzed `VirtualUserCall` (e.g.,
+/// `$this->renderNodes($node->children())` or
+/// `new HtmlElement($tag, $attrs, $this->renderNodes(...))`).
+#[allow(clippy::too_many_arguments)]
+fn promote_nested_user_calls(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    expected_this_ce: Option<ClassId>,
+    virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
+    inlined_leaf_calls: &HashMap<usize, InlinedLeafCall>,
+    jump_targets: &[bool],
+    pinned_tables: &mut PinnedTables,
+    virtual_user_calls: &mut HashMap<usize, VirtualUserCall>,
+) -> bool {
+    let ops = &oa.ops;
+    let literals = &oa.literals;
+    let mut promoted_any = false;
+    let mut i = 0usize;
+    while i < ops.len() {
+        if let Some(vb) = virtual_builtins.get(&i) {
+            i = vb.do_ip + 1;
+            continue;
+        }
+        if let Some(leaf) = inlined_leaf_calls.get(&i) {
+            i = leaf.do_ip + 1;
+            continue;
+        }
+        if let Some(uc) = virtual_user_calls.get(&i) {
+            i = uc.do_ip + 1;
+            continue;
+        }
+        let op = &ops[i];
+        let (receiver, resolved): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
+            Opcode::InitMethodCall if op.ext != 0 && op.op1.is_unused() => {
+                let site = op.ext & !METHOD_NAME_LOWERCASE;
+                let entries = oa.method_cache.entries_at(site);
+                if entries.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut res = Vec::new();
+                for (ce_id, method_idx) in &entries {
+                    let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
+                        let (_, m) = ce.methods.get_index(*method_idx)?;
+                        if let FuncBody::User(callee_oa) = &m.body
+                            && !m.is_static()
+                            && (is_frameless_eligible(m, callee_oa)
+                                || is_framed_direct_eligible(m, callee_oa))
+                        {
+                            Some((Some(*ce_id), m.clone(), callee_oa.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                    if let Some(item) = maybe {
+                        res.push(item);
+                    }
+                }
+                if res.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                (UserCallReceiver::This, res)
+            }
+            Opcode::InitStaticMethodCall if op.jmp != 0 => {
+                let entries = oa.static_method_cache.entries_at(op.jmp);
+                if entries.len() != 1 {
+                    i += 1;
+                    continue;
+                }
+                let (ce_id, method_idx) = entries[0];
+                let maybe = crate::class::query_class_by_id(ce_id, |ce| {
+                    let (_, m) = ce.methods.get_index(method_idx)?;
+                    if let FuncBody::User(callee_oa) = &m.body
+                        && m.is_static()
+                        && (is_frameless_eligible(m, callee_oa)
+                            || is_framed_direct_eligible(m, callee_oa))
+                    {
+                        Some((None, m.clone(), callee_oa.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                let Some(item) = maybe else {
+                    i += 1;
+                    continue;
+                };
+                if op.op1.is_unused()
+                    && !((op.ext & 0xff) == fetch_class::SELF && scope_id == Some(ce_id))
+                {
+                    // Skip `static::`/`parent::` relative calls here to keep guard logic simple.
+                    i += 1;
+                    continue;
+                }
+                (UserCallReceiver::None, vec![item])
+            }
+            Opcode::New
+                if let Operand::Tmp(dst_tmp) = op.result
+                    && let Some(ce) = oa.cached_class(i)
+                    && ce.plain_instantiation
+                    && ce.defaults_ready.get()
+                    && let Some(ctor) = &ce.magic.ctor
+                    && (ctor.flags & acc::PUBLIC != 0 || ctor.scope == scope_id)
+                    && let FuncBody::User(ctor_oa) = &ctor.body
+                    && (is_frameless_eligible(ctor, ctor_oa)
+                        || is_framed_direct_eligible(ctor, ctor_oa)) =>
+            {
+                (
+                    UserCallReceiver::NewObject {
+                        ce_ptr: Rc::as_ptr(&ce) as usize,
+                        dst_tmp,
+                    },
+                    vec![(Some(ce.id), ctor.clone(), ctor_oa.clone())],
+                )
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+
+        let mut args: Vec<Operand> = Vec::new();
+        let mut produced_tmps: Vec<u32> = Vec::new();
+        let mut inter_ops: Vec<VirtualInterOp> = Vec::new();
+        let mut nested_ip: Option<usize> = None;
+        let mut do_ip = None;
+        let mut ok = true;
+        let max_end = (i + 48).min(ops.len());
+        let mut p = i + 1;
+        while p < max_end {
+            if jump_targets[p] {
+                ok = false;
+                break;
+            }
+            if nested_ip.is_none()
+                && let Some(inner) = virtual_user_calls.get(&p)
+                && inner.do_ip + 1 < max_end
+                && !jump_targets[inner.do_ip + 1]
+                && let Operand::Tmp(dst_tmp) = ops[inner.do_ip].result
+                && !produced_tmps.contains(&dst_tmp)
+                && matches!(
+                    ops[inner.do_ip + 1].code,
+                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                )
+                && ops[inner.do_ip + 1].op1 == Operand::Tmp(dst_tmp)
+                && ops[inner.do_ip + 1].op2.is_unused()
+            {
+                nested_ip = Some(p);
+                produced_tmps.push(dst_tmp);
+                args.push(Operand::Tmp(dst_tmp));
+                p = inner.do_ip + 2;
+                continue;
+            }
+            let cur = &ops[p];
+            match cur.code {
+                Opcode::DoFcall => {
+                    do_ip = Some(p);
+                    break;
+                }
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                    if cur.op2.is_unused() && is_readable_op(cur.op1) =>
+                {
+                    args.push(cur.op1);
+                }
+                Opcode::FetchThis if nested_ip.is_none() => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FetchThis { dst_tmp: dst });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::FetchObjR if nested_ip.is_none() && cur.ext != 0 && cur.op1.is_unused() => {
+                    if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && let Some(prop_slot) = resolve_this_prop_slot(
+                            oa,
+                            scope_id,
+                            expected_this_ce,
+                            cur.ext,
+                            cur.op2,
+                            literals,
+                        )
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FetchThisProp {
+                            dst_tmp: dst,
+                            prop_slot,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::FetchClassConstant
+                    if nested_ip.is_none()
+                        && (cur.jmp != 0 || (cur.ext & 0xff) == fetch_class::SELF) =>
+                {
+                    if let Operand::Tmp(dst) = cur.result
+                        && let Some(val) = resolve_folded_class_const(vm, oa, scope_id, cur)
+                        && (is_inline_literal_copyable(&val) || matches!(val, Zval::Arr(_)))
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::FoldedConst { dst_tmp: dst, val });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                Opcode::InitArray
+                    if nested_ip.is_none()
+                        && cur.op1.is_unused()
+                        && cur.op2.is_unused()
+                        && cur.ext == 0 =>
+                {
+                    if let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                    {
+                        produced_tmps.push(dst);
+                        inter_ops.push(VirtualInterOp::InitArray {
+                            key: None,
+                            val: None,
+                            dst_tmp: dst,
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+            p += 1;
+        }
+        let Some(end) = do_ip else {
+            i += 1;
+            continue;
+        };
+        let Some(nip) = nested_ip else {
+            i += 1;
+            continue;
+        };
+        if !ok || args.len() > 8 || !matches!(ops[end].result, Operand::Tmp(_) | Operand::Unused) {
+            i += 1;
+            continue;
+        }
+        let mut final_arms = Vec::with_capacity(resolved.len().min(4));
+        for (ce_id, func, callee_oa) in resolved.into_iter().take(4) {
+            if args.len() < func.required as usize || !func.accepts_positional_values(args.len()) {
+                continue;
+            }
+            let entry_slot_ptr = callee_oa.jit().frameless_entry_ptr() as usize;
+            let func_ptr = pinned_tables.pin(func.clone()) as usize;
+            let oa_ptr = pinned_tables.pin(callee_oa.clone()) as usize;
+            final_arms.push(UserCallArm {
+                ce_id,
+                entry_slot_ptr,
+                callee_num_slots: callee_oa.num_slots,
+                callee_num_params: func.num_params() as u32,
+                func_ptr,
+                oa_ptr,
+            });
+        }
+        if final_arms.is_empty() {
+            i += 1;
+            continue;
+        }
+        let inner = virtual_user_calls.remove(&nip).unwrap();
+        virtual_user_calls.insert(
+            i,
+            VirtualUserCall {
+                init_ip: i,
+                do_ip: end,
+                receiver,
+                relative_scope: None,
+                arms: final_arms,
+                array_predicate: None,
+                megamorphic_method: None,
+                args,
+                produced_tmps,
+                inter_ops,
+                nested_user_call: Some(Box::new(inner)),
+            },
+        );
+        promoted_any = true;
+        i = end + 1;
+    }
+    promoted_any
 }
 
 // ============================================================================
@@ -6207,6 +7941,7 @@ fn emit_virtual_inter_ops(
     inter_ops: &[VirtualInterOp],
     lbl_abort: Label,
     pinned_consts: &mut Vec<Zval>,
+    pinned_tables: &mut PinnedTables,
     lbl_stub_clone: Label,
 ) {
     for inter in inter_ops {
@@ -6283,14 +8018,43 @@ fn emit_virtual_inter_ops(
             } => {
                 emit_load_long_or_slow(a, abi, literals, *op1, MJ_SCR0, MJ_SCR3, lbl_abort);
                 emit_load_long_or_slow(a, abi, literals, *op2, MJ_SCR1, MJ_SCR3, lbl_abort);
-                if *code == Opcode::Add {
-                    a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
-                } else {
-                    a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                match *code {
+                    Opcode::Add => {
+                        a.adds(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                        a.b_cond(Cond::Vs, lbl_abort);
+                        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                        a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                    }
+                    Opcode::Sub => {
+                        a.subs(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                        a.b_cond(Cond::Vs, lbl_abort);
+                        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                        a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                    }
+                    Opcode::Mod => {
+                        a.smod_checked(MJ_SCR0, MJ_SCR0, MJ_SCR1, MJ_SCR2, lbl_abort);
+                        a.mov(MJ_SCR2, MJ_SCR0);
+                        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                        a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                    }
+                    Opcode::IsIdentical | Opcode::IsNotIdentical => {
+                        a.cmp(MJ_SCR0, MJ_SCR1);
+                        let cond = if *code == Opcode::IsIdentical {
+                            Cond::Eq
+                        } else {
+                            Cond::Ne
+                        };
+                        let lbl_t = a.label();
+                        let lbl_d = a.label();
+                        a.b_cond(cond, lbl_t);
+                        emit_store_bool_const(a, abi, MJ_SLOTS, *dst_tmp, false);
+                        a.b(lbl_d);
+                        a.bind(lbl_t);
+                        emit_store_bool_const(a, abi, MJ_SLOTS, *dst_tmp, true);
+                        a.bind(lbl_d);
+                    }
+                    _ => unreachable!(),
                 }
-                a.b_cond(Cond::Vs, lbl_abort);
-                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, *dst_tmp, MJ_SCR3);
             }
             VirtualInterOp::BoolNot { op1, dst_tmp } => {
                 let lbl_t = a.label();
@@ -6337,6 +8101,130 @@ fn emit_virtual_inter_ops(
                 a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
                 a.cbz(RET0, lbl_abort);
             }
+            VirtualInterOp::Concat { op1, op2, dst_tmp } => {
+                emit_guard_plain_value(a, abi, literals, *op1, lbl_abort);
+                emit_guard_plain_value(a, abi, literals, *op2, lbl_abort);
+                emit_operand_ptr(a, *op1, ARG0);
+                emit_operand_ptr(a, *op2, ARG1);
+                a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
+                a.call_abs(CALL_TMP, jit_concat_zvals as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            }
+            VirtualInterOp::InitProps {
+                plan,
+                args,
+                dst_tmp,
+            } => {
+                for &arg in args {
+                    emit_guard_plain_value(a, abi, literals, arg, lbl_abort);
+                }
+                for (i, &arg) in args.iter().enumerate() {
+                    emit_operand_ptr(a, arg, MJ_SCR0);
+                    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 8 * i as u32);
+                }
+                let plan_ptr = pinned_tables.pin(*plan) as usize;
+                a.mov(ARG0, MJ_VM);
+                a.mov_imm64(ARG1, plan_ptr as u64);
+                a.add_imm(ARG2, SP, OFF_PARENT_MAT_PKT as u16);
+                a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
+                a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
+                a.cmp_imm(RET0, 1);
+                a.b_cond(Cond::Ne, lbl_abort);
+            }
+            VirtualInterOp::FetchDimR {
+                container,
+                key,
+                is_is,
+                dst_tmp,
+            } => {
+                emit_operand_ptr(a, *container, ARG0);
+                emit_operand_ptr(a, *key, ARG1);
+                a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
+                a.mov_imm64(ARG3, u64::from(*is_is));
+                a.call_abs(CALL_TMP, jit_fetch_dim_r as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            }
+            VirtualInterOp::InitArray { key, val, dst_tmp } => {
+                if let Some(k) = *key {
+                    emit_operand_ptr(a, k, ARG0);
+                } else {
+                    a.mov_imm64(ARG0, 0);
+                }
+                if let Some(v) = *val {
+                    emit_operand_ptr(a, v, ARG1);
+                } else {
+                    a.mov_imm64(ARG1, 0);
+                }
+                a.mov_imm64(ARG2, 0); // move_val = 0 (keep any produced_tmp intact on abort)
+                a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
+                a.call_abs(CALL_TMP, jit_init_array as *const () as usize);
+                a.cmp_imm(RET0, 1);
+                a.b_cond(Cond::Ne, lbl_abort);
+            }
+            VirtualInterOp::CoalesceThisPropDim {
+                prop_slot,
+                key,
+                fallback,
+                dst_tmp,
+            } => {
+                a.cbz(MJ_THIS_PROPS, lbl_abort);
+                a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
+                a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
+                a.tst_w(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_abort);
+                a.slot_addr(ARG0, MJ_THIS_PROPS, *prop_slot as u32);
+                emit_operand_ptr(a, *key, ARG1);
+                emit_operand_ptr(a, *fallback, ARG2);
+                a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
+                a.call_abs(CALL_TMP, jit_coalesce_dim as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            }
+            VirtualInterOp::Coalesce {
+                val,
+                fallback,
+                dst_tmp,
+            } => {
+                let lbl_use_fb = a.label();
+                let lbl_done = a.label();
+                match *val {
+                    Operand::Const(ci) => {
+                        let c = literals.get(ci as usize).unwrap_or(&Zval::Null);
+                        if matches!(c, Zval::Null | Zval::Undef) {
+                            a.b(lbl_use_fb);
+                        } else {
+                            emit_load_const_cloned(a, abi, c, RET0, RET1, lbl_stub_clone);
+                            a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                            a.b(lbl_done);
+                        }
+                    }
+                    Operand::Cv(s) | Operand::Tmp(s) => {
+                        a.ldp_slot(RET0, RET1, MJ_SLOTS, s, MJ_SCR3);
+                        a.uxtb(MJ_SCR0, RET0);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Eq, lbl_use_fb);
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_null as u16);
+                        a.b_cond(Cond::Eq, lbl_use_fb);
+                        a.branch_tag(
+                            MJ_SCR0,
+                            plain_tag_mask(abi),
+                            MJ_SCR1,
+                            OutsideMask(lbl_abort),
+                        );
+                        let lbl_store = a.label();
+                        a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_store));
+                        a.bl(lbl_stub_clone);
+                        a.bind(lbl_store);
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                        a.b(lbl_done);
+                    }
+                    _ => a.b(lbl_abort),
+                }
+                a.bind(lbl_use_fb);
+                emit_guard_plain_value(a, abi, literals, *fallback, lbl_abort);
+                emit_read_owned_value(a, abi, literals, *fallback, RET0, RET1, lbl_stub_clone);
+                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+                a.bind(lbl_done);
+            }
             VirtualInterOp::NestedBuiltin {
                 builtin,
                 args,
@@ -6366,6 +8254,8 @@ fn emit_fe_scan(
     a: &mut Assembler,
     abi: &ZvalAbi,
     stride_shift: u8,
+    allow_read: bool,
+    allow_ref: bool,
     exhausted: Label,
     fallback: Label,
 ) {
@@ -6378,9 +8268,25 @@ fn emit_fe_scan(
     a.add_imm(MJ_SCR1, MJ_SCR1, 1);
     a.cmp_w_imm(MJ_SCR2, abi.slot_tag_hole as u16);
     a.b_cond(Cond::Eq, scan);
+    if allow_read && abi.slot_read_fast {
+        let not_read = a.label();
+        a.cmp_w_imm(MJ_SCR2, abi.slot_tag_read as u16);
+        a.b_cond(Cond::Ne, not_read);
+        a.ldr(MJ_SCR5, MJ_SCR5, 8);
+        if abi.slot_read_rc_delta != 0 {
+            a.add_imm(MJ_SCR5, MJ_SCR5, abi.slot_read_rc_delta as u16);
+        }
+        a.ldrb(MJ_SCR2, MJ_SCR5, 0);
+        a.bind(not_read);
+    }
     a.cmp_w_imm(MJ_SCR2, 32);
     a.b_cond(Cond::Hs, fallback);
-    a.branch_tag(MJ_SCR2, plain_tag_mask(abi), MJ_SCR4, OutsideMask(fallback));
+    let mask = if allow_ref {
+        plain_tag_mask(abi) | (1u32 << abi.tag_ref)
+    } else {
+        plain_tag_mask(abi)
+    };
+    a.branch_tag(MJ_SCR2, mask, MJ_SCR4, OutsideMask(fallback));
 }
 
 /// SCR5 still points to the bucket value. Only a string key needs the clone
@@ -6433,7 +8339,9 @@ fn emit_fe_fetch_inline(
         let exhausted = a.label();
         let hash = a.label();
         let commit = a.label();
-        emit_guard_safe_overwrite_or_str(a, abi, MJ_SLOTS, dst, fallback);
+        a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
+        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+        a.b_cond(Cond::Eq, fallback);
         if let Operand::Tmp(k) = key {
             emit_guard_scalar_slot(a, abi, MJ_SLOTS, k, fallback);
         }
@@ -6444,7 +8352,9 @@ fn emit_fe_fetch_inline(
         // Bit 63 distinguishes 32-byte buckets from 16-byte packed slots.
         a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
         a.cbnz(MJ_SCR5, hash);
-        emit_fe_scan(a, abi, 4, exhausted, fallback);
+        let allow_read = key.is_unused();
+        let allow_ref = abi.zref_fast_layout && key.is_unused();
+        emit_fe_scan(a, abi, 4, allow_read, allow_ref, exhausted, fallback);
         if matches!(key, Operand::Tmp(_)) {
             a.mov_imm64(RET0, abi.raw_long_tag_word);
             a.sub_imm(RET1, MJ_SCR1, 1);
@@ -6455,7 +8365,7 @@ fn emit_fe_fetch_inline(
         if key.is_unused() || abi.slot_key_matches_zval {
             a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
             a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
-            emit_fe_scan(a, abi, 5, exhausted, fallback);
+            emit_fe_scan(a, abi, 5, allow_read, allow_ref, exhausted, fallback);
             if matches!(key, Operand::Tmp(_)) {
                 emit_fe_bucket_key(a, abi, fallback, clone);
             }
@@ -6464,6 +8374,22 @@ fn emit_fe_fetch_inline(
         }
 
         a.bind(commit);
+        if allow_ref {
+            let not_ref = a.label();
+            a.ldrb(MJ_SCR2, MJ_SCR5, 0);
+            a.cmp_w_imm(MJ_SCR2, abi.tag_ref as u16);
+            a.b_cond(Cond::Ne, not_ref);
+            a.ldr(MJ_SCR2, MJ_SCR5, 8);
+            a.add_imm(MJ_SCR2, MJ_SCR2, abi.zref_rc_delta as u16);
+            a.ldr(MJ_SCR0, MJ_SCR2, abi.zref_borrow_off);
+            a.cbnz(MJ_SCR0, fallback);
+            a.add_imm(MJ_SCR5, MJ_SCR2, abi.zref_val_off as u16);
+            a.ldrb(MJ_SCR2, MJ_SCR5, 0);
+            a.cmp_w_imm(MJ_SCR2, 32);
+            a.b_cond(Cond::Hs, fallback);
+            a.branch_tag(MJ_SCR2, plain_tag_mask(abi), MJ_SCR4, OutsideMask(fallback));
+            a.bind(not_ref);
+        }
         a.str(MJ_SCR1, SP, fe_off + 8);
         if let Operand::Tmp(k) = key {
             a.stp_slot(RET0, RET1, MJ_SLOTS, k, MJ_SCR3);
@@ -6671,18 +8597,29 @@ fn emit_split_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::vec_box,
+    reason = "Native code embeds the address of each method name."
+)]
 fn emit_virtual_builtin_call(
     a: &mut Assembler,
     abi: &ZvalAbi,
+    vm: &Vm<'_>,
     ops: &[Op],
     literals: &[Zval],
     vcall: &VirtualBuiltinCall,
-    _mode: EmitMode,
+    labels: &[Label],
+    mode: EmitMode,
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
     pinned_tables: &mut PinnedTables,
+    pinned_names: &mut Vec<Box<crate::zval::ZStr>>,
     lbl_stub_clone: Label,
     lbl_stub_drop: Label,
+    lbl_exit_interp: Label,
+    lbl_exit_frame_done: Label,
+    lbl_exit_return_no_cleanup: Label,
+    lbl_exit_frame_done_no_cleanup: Label,
 ) {
     let slow_init = make_slow(a, slow_sites, vcall.init_ip, vcall.do_ip + 1);
     let do_op = &ops[vcall.do_ip];
@@ -6740,204 +8677,262 @@ fn emit_virtual_builtin_call(
         &vcall.inter_ops,
         lbl_abort,
         pinned_consts,
+        pinned_tables,
         lbl_stub_clone,
     );
 
-    if let Some(table) = vcall.byte_table {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        a.mov_imm64(ARG1, table as u64);
-        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-        let helper = match vcall.builtin {
-            FastBuiltin::Strtr => jit_byte_table::<true> as *const (),
-            FastBuiltin::Strpbrk => jit_byte_table::<false> as *const (),
-            _ => unreachable!(),
-        };
-        a.call_abs(CALL_TMP, helper as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if let Some(matches_cv) = vcall.preg_matches_cv {
-        emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_ARGV);
-        emit_varg_ptr(a, vcall.args[1], MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_ARGV + 8);
-        if vcall.args.len() >= 4 {
-            emit_varg_ptr(a, vcall.args[3], MJ_SCR0);
-        } else {
-            a.mov_imm64(MJ_SCR0, 0);
-        }
-        a.str(MJ_SCR0, SP, OFF_ARGV + 16);
-        if vcall.args.len() >= 5 {
-            emit_varg_ptr(a, vcall.args[4], MJ_SCR0);
-        } else {
-            a.mov_imm64(MJ_SCR0, 0);
-        }
-        a.str(MJ_SCR0, SP, OFF_ARGV + 24);
+    if let Some(ref inner) = vcall.nested_user_call {
+        emit_virtual_user_call(
+            a,
+            abi,
+            vm,
+            ops,
+            literals,
+            inner,
+            labels,
+            mode,
+            slow_sites,
+            pinned_consts,
+            pinned_tables,
+            pinned_names,
+            lbl_stub_clone,
+            lbl_stub_drop,
+            lbl_exit_interp,
+            lbl_exit_frame_done,
+            lbl_exit_return_no_cleanup,
+            lbl_exit_frame_done_no_cleanup,
+            Some(lbl_abort),
+        );
+    }
 
-        emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
-        a.mov(ARG0, MJ_VM);
-        a.slot_addr(ARG1, MJ_SLOTS, matches_cv);
-        a.add_imm(ARG2, SP, OFF_ARGV as u16);
-        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_eval_preg_match_matches as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if vcall.args.len() == 1
-        && vcall.builtin == FastBuiltin::Strlen
-        && matches!(
-            vcall.args[0],
-            VirtualArg::Op(Operand::Cv(_) | Operand::Tmp(_)) | VirtualArg::ThisProp(_)
-        )
-    {
-        emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
-        a.ldrb(MJ_SCR0, MJ_SCR1, 0);
-        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
-        a.b_cond(Cond::Hs, lbl_abort);
-        a.ldr(MJ_SCR1, MJ_SCR1, 8);
-        a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
-        a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-        a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-        a.str(MJ_SCR2, SP, OFF_SCRATCH_ZVAL + 8);
-    } else if vcall.args.len() == 1
-        && let Some(tc_mask) = vcall.builtin.typecheck_mask()
-        && let Some(tag_mask) = typecheck_fast_tag_mask(abi, tc_mask)
-        && tc_mask & mask::RESOURCE == 0
-    {
-        emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
-        a.ldrb(MJ_SCR0, MJ_SCR1, 0);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
-        a.b_cond(Cond::Eq, lbl_abort);
-        a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-        a.b_cond(Cond::Eq, lbl_abort);
-        let lbl_true = a.label();
-        let lbl_done_tc = a.label();
-        a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
-        a.mov_imm64(MJ_SCR0, abi.raw_bool_false[0]);
-        a.mov_imm64(MJ_SCR1, abi.raw_bool_false[1]);
-        a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-        a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
-        a.b(lbl_done_tc);
-        a.bind(lbl_true);
-        a.mov_imm64(MJ_SCR0, abi.raw_bool_true[0]);
-        a.mov_imm64(MJ_SCR1, abi.raw_bool_true[1]);
-        a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-        a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
-        a.bind(lbl_done_tc);
-    } else if matches!(vcall.builtin, FastBuiltin::Strspn | FastBuiltin::Strcspn)
-        && (2..=4).contains(&vcall.args.len())
-        && let VirtualArg::Op(Operand::Const(mask_ci)) = vcall.args[1]
-        && let Some(Zval::Str(mask_str)) = literals.get(mask_ci as usize)
-    {
-        let mut uniq = [0u8; 4];
-        let mut n_uniq = 0usize;
-        for &b in mask_str.as_bytes() {
-            if !uniq[..n_uniq.min(4)].contains(&b) {
-                if n_uniq < 4 {
-                    uniq[n_uniq] = b;
-                }
-                n_uniq += 1;
+    let mut lbl_post_err: Option<Label> = None;
+    match &vcall.dispatch {
+        BuiltinDispatch::Direct(func_ref) => {
+            let func_ptr = pinned_tables.pin(func_ref.clone()) as usize;
+            for (idx, &arg) in vcall.args.iter().enumerate() {
+                emit_varg_ptr(a, arg, MJ_SCR0);
+                a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
             }
-        }
-        if vcall.builtin == FastBuiltin::Strcspn && (1..=3).contains(&n_uniq) {
-            let packed = (uniq[0] as u64)
-                | ((uniq[1] as u64) << 8)
-                | ((uniq[2] as u64) << 16)
-                | ((n_uniq as u64) << 24);
-            emit_varg_ptr(a, vcall.args[0], ARG0);
-            a.mov_imm64(ARG1, packed);
-            if vcall.args.len() >= 3 {
-                emit_varg_ptr(a, vcall.args[2], ARG2);
-            } else {
-                a.mov_imm64(ARG2, 0);
-            }
-            if vcall.args.len() >= 4 {
-                emit_varg_ptr(a, vcall.args[3], ARG3);
-            } else {
-                a.mov_imm64(ARG3, 0);
-            }
+            emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+            a.mov(ARG0, MJ_VM);
+            a.mov_imm64(ARG1, func_ptr as u64);
+            let argc_bits = (vcall.args.len() as u64)
+                | if vcall.nested_user_call.is_some() {
+                    super::abi::BUILTIN_MUST_COMPLETE as u64
+                } else {
+                    0
+                };
+            a.mov_imm64(ARG2, argc_bits);
+            a.add_imm(ARG3, SP, OFF_ARGV as u16);
             a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
-            a.call_abs(CALL_TMP, jit_strcspn_memchr as *const () as usize);
-            a.cbz(RET0, lbl_abort);
-        } else {
-            // Compile-time precomputed 256-bit mask: ZERO `memset`, ZERO `eval_other_builtin`!
-            let mut bits = [0u64; 4];
-            for &b in mask_str.as_bytes() {
-                bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+            a.call_abs(CALL_TMP, jit_call_builtin_direct as *const () as usize);
+            if vcall.nested_user_call.is_none() {
+                a.cbz(RET0, lbl_abort);
             }
-            let mask_ptr = pinned_tables.pin(bits);
-            emit_varg_ptr(a, vcall.args[0], ARG0);
-            a.mov_imm64(ARG1, mask_ptr as u64);
-            if vcall.args.len() >= 3 {
+            let lbl_err = a.label();
+            a.cmp_imm(RET0, 2);
+            a.b_cond(Cond::Eq, lbl_err);
+            lbl_post_err = Some(lbl_err);
+        }
+        BuiltinDispatch::Fast(builtin) => {
+            let builtin = *builtin;
+            if let Some(table) = vcall.byte_table {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                a.mov_imm64(ARG1, table as u64);
+                a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                let helper = match builtin {
+                    FastBuiltin::Strtr => jit_byte_table::<true> as *const (),
+                    FastBuiltin::Strpbrk => jit_byte_table::<false> as *const (),
+                    _ => unreachable!(),
+                };
+                a.call_abs(CALL_TMP, helper as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if let Some(matches_cv) = vcall.preg_matches_cv {
+                emit_varg_ptr(a, vcall.args[0], MJ_SCR0);
+                a.str(MJ_SCR0, SP, OFF_ARGV);
+                emit_varg_ptr(a, vcall.args[1], MJ_SCR0);
+                a.str(MJ_SCR0, SP, OFF_ARGV + 8);
+                if vcall.args.len() >= 4 {
+                    emit_varg_ptr(a, vcall.args[3], MJ_SCR0);
+                } else {
+                    a.mov_imm64(MJ_SCR0, 0);
+                }
+                a.str(MJ_SCR0, SP, OFF_ARGV + 16);
+                if vcall.args.len() >= 5 {
+                    emit_varg_ptr(a, vcall.args[4], MJ_SCR0);
+                } else {
+                    a.mov_imm64(MJ_SCR0, 0);
+                }
+                a.str(MJ_SCR0, SP, OFF_ARGV + 24);
+
+                emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+                a.mov(ARG0, MJ_VM);
+                a.slot_addr(ARG1, MJ_SLOTS, matches_cv);
+                a.add_imm(ARG2, SP, OFF_ARGV as u16);
+                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_eval_preg_match_matches as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if vcall.args.len() == 1
+                && builtin == FastBuiltin::Strlen
+                && matches!(
+                    vcall.args[0],
+                    VirtualArg::Op(Operand::Cv(_) | Operand::Tmp(_)) | VirtualArg::ThisProp(_)
+                )
+            {
+                emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
+                a.ldrb(MJ_SCR0, MJ_SCR1, 0);
+                a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                a.b_cond(Cond::Hs, lbl_abort);
+                a.ldr(MJ_SCR1, MJ_SCR1, 8);
+                a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
+                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                a.str(MJ_SCR2, SP, OFF_SCRATCH_ZVAL + 8);
+            } else if vcall.args.len() == 1
+                && let Some(tc_mask) = builtin.typecheck_mask()
+                && let Some(tag_mask) = typecheck_fast_tag_mask(abi, tc_mask)
+                && tc_mask & mask::RESOURCE == 0
+            {
+                emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
+                a.ldrb(MJ_SCR0, MJ_SCR1, 0);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                a.b_cond(Cond::Eq, lbl_abort);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
+                a.b_cond(Cond::Eq, lbl_abort);
+                let lbl_true = a.label();
+                let lbl_done_tc = a.label();
+                a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
+                a.mov_imm64(MJ_SCR0, abi.raw_bool_false[0]);
+                a.mov_imm64(MJ_SCR1, abi.raw_bool_false[1]);
+                a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.b(lbl_done_tc);
+                a.bind(lbl_true);
+                a.mov_imm64(MJ_SCR0, abi.raw_bool_true[0]);
+                a.mov_imm64(MJ_SCR1, abi.raw_bool_true[1]);
+                a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
+                a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.bind(lbl_done_tc);
+            } else if matches!(builtin, FastBuiltin::Strspn | FastBuiltin::Strcspn)
+                && (2..=4).contains(&vcall.args.len())
+                && let VirtualArg::Op(Operand::Const(mask_ci)) = vcall.args[1]
+                && let Some(Zval::Str(mask_str)) = literals.get(mask_ci as usize)
+            {
+                let mut uniq = [0u8; 4];
+                let mut n_uniq = 0usize;
+                for &b in mask_str.as_bytes() {
+                    if !uniq[..n_uniq.min(4)].contains(&b) {
+                        if n_uniq < 4 {
+                            uniq[n_uniq] = b;
+                        }
+                        n_uniq += 1;
+                    }
+                }
+                if builtin == FastBuiltin::Strcspn && (1..=3).contains(&n_uniq) {
+                    let packed = (uniq[0] as u64)
+                        | ((uniq[1] as u64) << 8)
+                        | ((uniq[2] as u64) << 16)
+                        | ((n_uniq as u64) << 24);
+                    emit_varg_ptr(a, vcall.args[0], ARG0);
+                    a.mov_imm64(ARG1, packed);
+                    if vcall.args.len() >= 3 {
+                        emit_varg_ptr(a, vcall.args[2], ARG2);
+                    } else {
+                        a.mov_imm64(ARG2, 0);
+                    }
+                    if vcall.args.len() >= 4 {
+                        emit_varg_ptr(a, vcall.args[3], ARG3);
+                    } else {
+                        a.mov_imm64(ARG3, 0);
+                    }
+                    a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+                    a.call_abs(CALL_TMP, jit_strcspn_memchr as *const () as usize);
+                    a.cbz(RET0, lbl_abort);
+                } else {
+                    // Compile-time precomputed 256-bit mask: ZERO `memset`, ZERO `eval_other_builtin`!
+                    let mut bits = [0u64; 4];
+                    for &b in mask_str.as_bytes() {
+                        bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                    let mask_ptr = pinned_tables.pin(bits);
+                    emit_varg_ptr(a, vcall.args[0], ARG0);
+                    a.mov_imm64(ARG1, mask_ptr as u64);
+                    if vcall.args.len() >= 3 {
+                        emit_varg_ptr(a, vcall.args[2], ARG2);
+                    } else {
+                        a.mov_imm64(ARG2, 0);
+                    }
+                    if vcall.args.len() >= 4 {
+                        emit_varg_ptr(a, vcall.args[3], ARG3);
+                    } else {
+                        a.mov_imm64(ARG3, 0);
+                    }
+                    a.mov_imm64(ARG4, u64::from(builtin == FastBuiltin::Strspn));
+                    a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
+                    a.call_abs(CALL_TMP, jit_strspn_mask256 as *const () as usize);
+                    a.cbz(RET0, lbl_abort);
+                }
+            } else if builtin == FastBuiltin::SubstrCompare && (3..=5).contains(&vcall.args.len()) {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                emit_varg_ptr(a, vcall.args[1], ARG1);
                 emit_varg_ptr(a, vcall.args[2], ARG2);
+                if vcall.args.len() >= 4 {
+                    emit_varg_ptr(a, vcall.args[3], ARG3);
+                } else {
+                    a.mov_imm64(ARG3, 0);
+                }
+                if vcall.args.len() >= 5 {
+                    emit_varg_ptr(a, vcall.args[4], ARG4);
+                } else {
+                    a.mov_imm64(ARG4, 0);
+                }
+                a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_substr_compare as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if builtin == FastBuiltin::Strpos && (2..=3).contains(&vcall.args.len()) {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                emit_varg_ptr(a, vcall.args[1], ARG1);
+                if vcall.args.len() == 3 {
+                    emit_varg_ptr(a, vcall.args[2], ARG2);
+                } else {
+                    a.mov_imm64(ARG2, 0);
+                }
+                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_strpos as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if builtin == FastBuiltin::Substr && (2..=3).contains(&vcall.args.len()) {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                emit_varg_ptr(a, vcall.args[1], ARG1);
+                if vcall.args.len() == 3 {
+                    emit_varg_ptr(a, vcall.args[2], ARG2);
+                } else {
+                    a.mov_imm64(ARG2, 0);
+                }
+                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_substr as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if builtin == FastBuiltin::Strtolower && vcall.args.len() == 1 {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_strtolower as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if builtin == FastBuiltin::StrStartsWith && vcall.args.len() == 2 {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                emit_varg_ptr(a, vcall.args[1], ARG1);
+                a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
+                a.cbz(RET0, lbl_abort);
+            } else if builtin == FastBuiltin::Strtr && vcall.args.len() == 3 {
+                emit_varg_ptr(a, vcall.args[0], ARG0);
+                emit_varg_ptr(a, vcall.args[1], ARG1);
+                emit_varg_ptr(a, vcall.args[2], ARG2);
+                a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                a.call_abs(CALL_TMP, jit_strtr_3arg as *const () as usize);
+                a.cbz(RET0, lbl_abort);
             } else {
-                a.mov_imm64(ARG2, 0);
+                emit_fast_builtin(a, builtin, &vcall.args, lbl_abort);
             }
-            if vcall.args.len() >= 4 {
-                emit_varg_ptr(a, vcall.args[3], ARG3);
-            } else {
-                a.mov_imm64(ARG3, 0);
-            }
-            a.mov_imm64(ARG4, u64::from(vcall.builtin == FastBuiltin::Strspn));
-            a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
-            a.call_abs(CALL_TMP, jit_strspn_mask256 as *const () as usize);
-            a.cbz(RET0, lbl_abort);
         }
-    } else if vcall.builtin == FastBuiltin::SubstrCompare && (3..=5).contains(&vcall.args.len()) {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        emit_varg_ptr(a, vcall.args[1], ARG1);
-        emit_varg_ptr(a, vcall.args[2], ARG2);
-        if vcall.args.len() >= 4 {
-            emit_varg_ptr(a, vcall.args[3], ARG3);
-        } else {
-            a.mov_imm64(ARG3, 0);
-        }
-        if vcall.args.len() >= 5 {
-            emit_varg_ptr(a, vcall.args[4], ARG4);
-        } else {
-            a.mov_imm64(ARG4, 0);
-        }
-        a.add_imm(ARG5, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_substr_compare as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if vcall.builtin == FastBuiltin::Strpos && (2..=3).contains(&vcall.args.len()) {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        emit_varg_ptr(a, vcall.args[1], ARG1);
-        if vcall.args.len() == 3 {
-            emit_varg_ptr(a, vcall.args[2], ARG2);
-        } else {
-            a.mov_imm64(ARG2, 0);
-        }
-        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_strpos as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if vcall.builtin == FastBuiltin::Substr && (2..=3).contains(&vcall.args.len()) {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        emit_varg_ptr(a, vcall.args[1], ARG1);
-        if vcall.args.len() == 3 {
-            emit_varg_ptr(a, vcall.args[2], ARG2);
-        } else {
-            a.mov_imm64(ARG2, 0);
-        }
-        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_substr as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if vcall.builtin == FastBuiltin::Strtolower && vcall.args.len() == 1 {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_strtolower as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if vcall.builtin == FastBuiltin::StrStartsWith && vcall.args.len() == 2 {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        emit_varg_ptr(a, vcall.args[1], ARG1);
-        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else if vcall.builtin == FastBuiltin::Strtr && vcall.args.len() == 3 {
-        emit_varg_ptr(a, vcall.args[0], ARG0);
-        emit_varg_ptr(a, vcall.args[1], ARG1);
-        emit_varg_ptr(a, vcall.args[2], ARG2);
-        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-        a.call_abs(CALL_TMP, jit_strtr_3arg as *const () as usize);
-        a.cbz(RET0, lbl_abort);
-    } else {
-        emit_fast_builtin(a, vcall.builtin, &vcall.args, lbl_abort);
     }
 
     for &arg in &vcall.args {
@@ -6967,15 +8962,34 @@ fn emit_virtual_builtin_call(
         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
     }
 
-    if !vcall.produced_tmps.is_empty() {
+    if !vcall.produced_tmps.is_empty() || lbl_post_err.is_some() {
         let lbl_after_abort = a.label();
         a.b(lbl_after_abort);
-        a.bind(lbl_abort);
-        for &t in &vcall.produced_tmps {
-            emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-            emit_store_undef(a, abi, MJ_SLOTS, t);
+        if let Some(lbl_err) = lbl_post_err {
+            a.bind(lbl_err);
+            for &arg in &vcall.args {
+                if let VirtualArg::Op(Operand::Tmp(t)) = arg {
+                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                    emit_store_undef(a, abi, MJ_SLOTS, t);
+                }
+            }
+            for &t in &vcall.produced_tmps {
+                if !vcall.args.contains(&VirtualArg::Op(Operand::Tmp(t))) {
+                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                    emit_store_undef(a, abi, MJ_SLOTS, t);
+                }
+            }
+            let exit = make_dtor_exit(a, slow_sites, vcall.do_ip + 1);
+            a.b(exit);
         }
-        a.b(slow_init);
+        if !vcall.produced_tmps.is_empty() {
+            a.bind(lbl_abort);
+            for &t in &vcall.produced_tmps {
+                emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                emit_store_undef(a, abi, MJ_SLOTS, t);
+            }
+            a.b(slow_init);
+        }
         a.bind(lbl_after_abort);
     }
 }
@@ -6989,6 +9003,7 @@ fn emit_virtual_builtin_call(
 fn emit_virtual_user_call(
     a: &mut Assembler,
     abi: &ZvalAbi,
+    vm: &Vm<'_>,
     ops: &[Op],
     literals: &[Zval],
     ucall: &VirtualUserCall,
@@ -6996,6 +9011,7 @@ fn emit_virtual_user_call(
     mode: EmitMode,
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
+    pinned_tables: &mut PinnedTables,
     #[allow(
         clippy::vec_box,
         reason = "Native code embeds the address of each method name."
@@ -7007,8 +9023,10 @@ fn emit_virtual_user_call(
     lbl_exit_frame_done: Label,
     lbl_exit_return_no_cleanup: Label,
     lbl_exit_frame_done_no_cleanup: Label,
+    override_slow_init: Option<Label>,
 ) {
-    let slow_init = make_slow(a, slow_sites, ucall.init_ip, ucall.do_ip + 1);
+    let slow_init = override_slow_init
+        .unwrap_or_else(|| make_slow(a, slow_sites, ucall.init_ip, ucall.do_ip + 1));
     if let Some((scope, called)) = ucall.relative_scope {
         // Check before producing any argument temporaries. A miss resumes
         // at INIT with the original caller and all operands intact.
@@ -7087,7 +9105,133 @@ fn emit_virtual_user_call(
             arm.callee_num_slots as u64
         }
     };
+    let allow_framed_direct = !mode.is_frameless()
+        && ucall.relative_scope.is_none()
+        && matches!(
+            ucall.receiver,
+            UserCallReceiver::None
+                | UserCallReceiver::This
+                | UserCallReceiver::Cv(_)
+                | UserCallReceiver::Tmp(_)
+                | UserCallReceiver::NewObject { .. }
+        )
+        && (!ucall.arms.is_empty() || ucall.megamorphic_method.is_some());
+    let lbl_framed_direct = if allow_framed_direct {
+        Some(a.label())
+    } else {
+        None
+    };
+    let lbl_post_call = a.label();
     let lbl_arm_ready = a.label();
+
+    // When this outer Framed call contains a `nested_user_call`, run all
+    // side-effect-free pre-checks, pre-nested `inter_ops`, `NewObject`
+    // allocation, and the nested call FIRST; then dispatch the outer call
+    // directly through `lbl_framed_direct` with `FRAMED_CALL_MUST_COMPLETE`
+    // so the nested call is never re-executed on any outer fallback.
+    if let Some(ref inner) = ucall.nested_user_call {
+        let lbl_fd = lbl_framed_direct.expect("nested_user_call requires framed_direct");
+        if matches!(ucall.receiver, UserCallReceiver::This) {
+            a.cbz(MJ_THIS, slow_init);
+            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+            let lbl_this_ok = a.label();
+            for arm in &ucall.arms {
+                a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
+                a.cmp_w(MJ_SCR0, MJ_SCR3);
+                a.b_cond(Cond::Eq, lbl_this_ok);
+            }
+            a.b(slow_init);
+            a.bind(lbl_this_ok);
+        }
+        emit_virtual_inter_ops(
+            a,
+            abi,
+            literals,
+            &ucall.inter_ops,
+            lbl_abort,
+            pinned_consts,
+            pinned_tables,
+            lbl_stub_clone,
+        );
+        if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
+            a.mov_imm64(ARG0, ce_ptr as u64);
+            a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
+            a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+            a.cbz(RET0, lbl_abort);
+        }
+        emit_virtual_user_call(
+            a,
+            abi,
+            vm,
+            ops,
+            literals,
+            inner,
+            labels,
+            mode,
+            slow_sites,
+            pinned_consts,
+            pinned_tables,
+            pinned_names,
+            lbl_stub_clone,
+            lbl_stub_drop,
+            lbl_exit_interp,
+            lbl_exit_frame_done,
+            lbl_exit_return_no_cleanup,
+            lbl_exit_frame_done_no_cleanup,
+            Some(lbl_abort),
+        );
+        match ucall.receiver {
+            UserCallReceiver::None => {
+                let arm = ucall.arms[0];
+                a.mov_imm64(MJ_SCR0, 0);
+                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                a.b(lbl_fd);
+            }
+            UserCallReceiver::NewObject { dst_tmp, .. } => {
+                let arm = ucall.arms[0];
+                a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
+                a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+                a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                a.b(lbl_fd);
+            }
+            UserCallReceiver::This => {
+                a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
+                a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+                for (idx, arm) in ucall.arms.iter().enumerate() {
+                    let lbl_next = if idx + 1 < ucall.arms.len() {
+                        Some(a.label())
+                    } else {
+                        None
+                    };
+                    if let Some(next) = lbl_next {
+                        a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
+                        a.cmp_w(MJ_SCR0, MJ_SCR3);
+                        a.b_cond(Cond::Ne, next);
+                    }
+                    a.mov_imm64(MJ_SCR1, arm.func_ptr as u64);
+                    a.str(MJ_SCR1, SP, OFF_FE_ITERS);
+                    a.mov_imm64(MJ_SCR1, arm.oa_ptr as u64);
+                    a.str(MJ_SCR1, SP, OFF_FE_ITERS + 8);
+                    a.b(lbl_fd);
+                    if let Some(next) = lbl_next {
+                        a.bind(next);
+                    }
+                }
+            }
+            _ => unreachable!("nested_user_call only supports None/This/NewObject"),
+        }
+    }
+
     match ucall.receiver {
         UserCallReceiver::None => {
             let arm = ucall.arms[0];
@@ -7095,7 +9239,20 @@ fn emit_virtual_user_call(
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
             a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
             a.ldr(MJ_SCR1, MJ_SCR1, 0);
-            a.cbz(MJ_SCR1, slow_init);
+            if let Some(lbl_fd) = lbl_framed_direct
+                && arm.func_ptr != 0
+            {
+                let lbl_has_fl = a.label();
+                a.cbnz(MJ_SCR1, lbl_has_fl);
+                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                a.b(lbl_fd);
+                a.bind(lbl_has_fl);
+            } else {
+                a.cbz(MJ_SCR1, slow_init);
+            }
             a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
             a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
         }
@@ -7121,7 +9278,20 @@ fn emit_virtual_user_call(
                     a.b_cond(Cond::Ne, lbl_next_arm);
                     a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
                     a.ldr(MJ_SCR1, MJ_SCR1, 0);
-                    a.cbz(MJ_SCR1, slow_init);
+                    if let Some(lbl_fd) = lbl_framed_direct
+                        && arm.func_ptr != 0
+                    {
+                        let lbl_has_fl = a.label();
+                        a.cbnz(MJ_SCR1, lbl_has_fl);
+                        a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                        a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                        a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                        a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                        a.b(lbl_fd);
+                        a.bind(lbl_has_fl);
+                    } else {
+                        a.cbz(MJ_SCR1, slow_init);
+                    }
                     a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
                     a.mov_imm64(MJ_SCR2, pack_arm_slots(*arm));
                     if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
@@ -7137,6 +9307,8 @@ fn emit_virtual_user_call(
                 let boxed = Box::new(lc_name.clone());
                 let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
                 pinned_names.push(boxed);
+                a.mov_imm64(MJ_SCR0, u64::from(lbl_framed_direct.is_some()));
+                a.str(MJ_SCR0, SP, OFF_MAT_PKT + 24);
                 a.mov(ARG0, MJ_VM);
                 a.ldr(ARG1, SP, OFF_CALLEE_THIS);
                 a.mov_imm64(ARG2, name_ptr as u64);
@@ -7145,6 +9317,17 @@ fn emit_virtual_user_call(
                 a.add_imm(ARG5, SP, OFF_MAT_PKT as u16);
                 a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
                 a.cbz(RET0, slow_init);
+                if let Some(lbl_fd) = lbl_framed_direct {
+                    let lbl_mega_fl = a.label();
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Ne, lbl_mega_fl);
+                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT);
+                    a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 8);
+                    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                    a.b(lbl_fd);
+                    a.bind(lbl_mega_fl);
+                }
                 a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
                 a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
                 a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
@@ -7180,7 +9363,20 @@ fn emit_virtual_user_call(
                     a.b_cond(Cond::Ne, lbl_next_arm);
                     a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
                     a.ldr(MJ_SCR1, MJ_SCR1, 0);
-                    a.cbz(MJ_SCR1, slow_init);
+                    if let Some(lbl_fd) = lbl_framed_direct
+                        && arm.func_ptr != 0
+                    {
+                        let lbl_has_fl = a.label();
+                        a.cbnz(MJ_SCR1, lbl_has_fl);
+                        a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                        a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                        a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                        a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                        a.b(lbl_fd);
+                        a.bind(lbl_has_fl);
+                    } else {
+                        a.cbz(MJ_SCR1, slow_init);
+                    }
                     a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
                     a.mov_imm64(MJ_SCR2, pack_arm_slots(*arm));
                     if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
@@ -7196,6 +9392,8 @@ fn emit_virtual_user_call(
                 let boxed = Box::new(lc_name.clone());
                 let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
                 pinned_names.push(boxed);
+                a.mov_imm64(MJ_SCR0, u64::from(lbl_framed_direct.is_some()));
+                a.str(MJ_SCR0, SP, OFF_MAT_PKT + 24);
                 a.mov(ARG0, MJ_VM);
                 a.ldr(ARG1, SP, OFF_CALLEE_THIS);
                 a.mov_imm64(ARG2, name_ptr as u64);
@@ -7204,6 +9402,17 @@ fn emit_virtual_user_call(
                 a.add_imm(ARG5, SP, OFF_MAT_PKT as u16);
                 a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
                 a.cbz(RET0, slow_init);
+                if let Some(lbl_fd) = lbl_framed_direct {
+                    let lbl_mega_fl = a.label();
+                    a.cmp_imm(RET0, 2);
+                    a.b_cond(Cond::Ne, lbl_mega_fl);
+                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT);
+                    a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 8);
+                    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                    a.b(lbl_fd);
+                    a.bind(lbl_mega_fl);
+                }
                 a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
                 a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
                 a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
@@ -7218,13 +9427,66 @@ fn emit_virtual_user_call(
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cl_slot, MJ_SCR3);
             a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
             a.b_cond(Cond::Ne, slow_init);
-            // Prepare closure target and write `OFF_MAT_PKT`.
+            // Compute `obj_ptr = payload + zobj_rc_delta` in `MJ_SCR0`.
+            a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, cl_slot, MJ_SCR3);
+            a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+            // Inline 4-entry ClosurePic validated by `closure_drop_epoch`.
+            let pic_ptr = pinned_tables.pin(ClosurePic::default()) as usize;
+            let epoch_ptr = crate::object::closure_drop_epoch_ptr() as usize;
+            let active_closure_ptr = std::ptr::from_ref(&vm.active_closure_obj) as usize;
+            let lbl_pic_miss = a.label();
+            let lbl_pic_hit = a.label();
+            a.mov_imm64(MJ_SCR4, pic_ptr as u64);
+            a.mov_imm64(MJ_SCR1, epoch_ptr as u64);
+            a.ldr(MJ_SCR1, MJ_SCR1, 0);
+            a.ldr(MJ_SCR2, MJ_SCR4, 0);
+            a.cmp(MJ_SCR1, MJ_SCR2);
+            a.b_cond(Cond::Ne, lbl_pic_miss);
+            for k in 0..4u32 {
+                let base = 16 + k * 32;
+                let lbl_next = if k < 3 { a.label() } else { lbl_pic_miss };
+                a.ldr(MJ_SCR1, MJ_SCR4, base);
+                a.cmp(MJ_SCR0, MJ_SCR1);
+                a.b_cond(Cond::Ne, lbl_next);
+                a.ldr(MJ_SCR1, MJ_SCR4, base + 8);
+                a.ldr(MJ_SCR1, MJ_SCR1, 0);
+                a.cbz(MJ_SCR1, lbl_pic_miss);
+                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+                a.ldr(MJ_SCR2, MJ_SCR4, base + 16);
+                if !may_have_extra {
+                    a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
+                    a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+                }
+                a.ldr(MJ_SCR1, MJ_SCR4, base + 24);
+                a.str(MJ_SCR1, SP, OFF_CALLEE_THIS);
+                a.mov_imm64(MJ_SCR3, active_closure_ptr as u64);
+                a.ldr(MJ_SCR1, MJ_SCR3, 0);
+                a.str(MJ_SCR1, SP, OFF_PREV_CLOSURE);
+                a.str(MJ_SCR0, MJ_SCR3, 0);
+                a.ldr(MJ_SCR1, SP, OFF_STACK_HDR);
+                a.str(MJ_SCR0, MJ_SCR1, VM_STACK_ACTIVE_CLOSURE_OFFSET);
+                if matches!(ucall.receiver, UserCallReceiver::DynamicClosureCv(_)) {
+                    let lbl_rooted = a.label();
+                    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_gc_idx_off);
+                    a.cbnz_w(MJ_SCR1, lbl_rooted);
+                    a.str(MJ_SCR2, SP, OFF_ARGV);
+                    a.mov(ARG0, MJ_SCR0);
+                    a.call_abs(CALL_TMP, jit_note_obj_possible_root as *const () as usize);
+                    a.ldr(MJ_SCR2, SP, OFF_ARGV);
+                    a.bind(lbl_rooted);
+                }
+                a.b(lbl_pic_hit);
+                if k < 3 {
+                    a.bind(lbl_next);
+                }
+            }
+            a.bind(lbl_pic_miss);
+            a.mov(ARG1, MJ_SCR0);
             a.mov(ARG0, MJ_VM);
-            a.ldr_slot_payload(ARG1, MJ_SLOTS, cl_slot, MJ_SCR3);
-            a.add_imm(ARG1, ARG1, abi.zobj_rc_delta as u16);
             a.mov_imm64(ARG2, ucall.args.len() as u64);
             a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
-            a.call_abs(CALL_TMP, jit_prepare_closure_call as *const () as usize);
+            a.mov_imm64(ARG4, pic_ptr as u64);
+            a.call_abs(CALL_TMP, jit_prepare_closure_call_pic as *const () as usize);
             a.cbz(RET0, slow_init);
             a.ldr(MJ_SCR1, SP, OFF_MAT_PKT); // entry
             a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
@@ -7237,10 +9499,9 @@ fn emit_virtual_user_call(
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
             a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 24); // prev_closure_obj
             a.str(MJ_SCR0, SP, OFF_PREV_CLOSURE);
+            a.bind(lbl_pic_hit);
         }
-        UserCallReceiver::InitProps {
-            class_id, dst_tmp, ..
-        } => {
+        UserCallReceiver::InitProps { plan, dst_tmp } => {
             emit_virtual_inter_ops(
                 a,
                 abi,
@@ -7248,6 +9509,7 @@ fn emit_virtual_user_call(
                 &ucall.inter_ops,
                 lbl_abort,
                 pinned_consts,
+                pinned_tables,
                 lbl_stub_clone,
             );
             // This leaf never links a child frame. Its outgoing packet and
@@ -7257,11 +9519,11 @@ fn emit_virtual_user_call(
                 emit_operand_ptr(a, arg, MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 8 * i as u32);
             }
+            let plan_ptr = pinned_tables.pin(plan) as usize;
             a.mov(ARG0, MJ_VM);
-            a.mov_imm64(ARG1, class_id as u64);
-            a.mov_imm64(ARG2, ucall.args.len() as u64);
-            a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
-            a.slot_addr(ARG4, MJ_SLOTS, dst_tmp);
+            a.mov_imm64(ARG1, plan_ptr as u64);
+            a.add_imm(ARG2, SP, OFF_PARENT_MAT_PKT as u16);
+            a.slot_addr(ARG3, MJ_SLOTS, dst_tmp);
             a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
             if !ucall.produced_tmps.is_empty() {
                 let cleanup = a.label();
@@ -7284,7 +9546,20 @@ fn emit_virtual_user_call(
             let arm = ucall.arms[0];
             a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
             a.ldr(MJ_SCR1, MJ_SCR1, 0);
-            a.cbz(MJ_SCR1, slow_init);
+            if let Some(lbl_fd) = lbl_framed_direct
+                && arm.func_ptr != 0
+            {
+                let lbl_has_fl = a.label();
+                a.cbnz(MJ_SCR1, lbl_has_fl);
+                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                a.b(lbl_fd);
+                a.bind(lbl_has_fl);
+            } else {
+                a.cbz(MJ_SCR1, slow_init);
+            }
             a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
             a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
         }
@@ -7323,6 +9598,7 @@ fn emit_virtual_user_call(
         &ucall.inter_ops,
         lbl_abort_post_closure,
         pinned_consts,
+        pinned_tables,
         lbl_stub_clone,
     );
 
@@ -7424,7 +9700,7 @@ fn emit_virtual_user_call(
     // Materialization consumes this slot when it builds the child frame.
     // Otherwise the native caller releases the receiver on return.
     let receiver_tmp = match ucall.receiver {
-        UserCallReceiver::Tmp(slot) => Some(slot),
+        UserCallReceiver::Tmp(slot) | UserCallReceiver::DynamicClosureTmp(slot) => Some(slot),
         _ => None,
     };
     // If caller is Frameless, link our shadow `FramelessLink` onto `VmStackHeader::frameless_top`
@@ -7509,11 +9785,14 @@ fn emit_virtual_user_call(
         a.bind(lbl_was_mat);
     }
 
-    // Restore `vm.active_closure_obj` if this was a dynamic closure call!
+    // Restore `vm.active_closure_obj` and `hdr.active_closure` inline!
     if is_dynamic_closure {
-        a.mov(ARG0, MJ_VM);
-        a.ldr(ARG1, SP, OFF_PREV_CLOSURE);
-        a.call_abs(CALL_TMP, jit_restore_closure_obj as *const () as usize);
+        let active_closure_ptr = std::ptr::from_ref(&vm.active_closure_obj) as usize;
+        a.ldr(MJ_SCR0, SP, OFF_PREV_CLOSURE);
+        a.mov_imm64(MJ_SCR1, active_closure_ptr as u64);
+        a.str(MJ_SCR0, MJ_SCR1, 0);
+        a.ldr(MJ_SCR1, SP, OFF_STACK_HDR);
+        a.str(MJ_SCR0, MJ_SCR1, VM_STACK_ACTIVE_CLOSURE_OFFSET);
     }
 
     // Drop any surplus arguments stored in `[callee_num_slots .. alloc_slots)` before popping VmStack.
@@ -7612,6 +9891,7 @@ fn emit_virtual_user_call(
         a.bind(lbl_not_mat);
     }
 
+    a.bind(lbl_post_call);
     // A framed caller can reenter PHP while releasing the receiver. Clear
     // the slot first and propagate a throwing destructor like a failed call.
     if !mode.is_frameless()
@@ -7697,17 +9977,121 @@ fn emit_virtual_user_call(
         }
     }
 
-    if is_dynamic_closure || !ucall.produced_tmps.is_empty() {
+    if is_dynamic_closure || !ucall.produced_tmps.is_empty() || lbl_framed_direct.is_some() {
         let lbl_after_abort = a.label();
         a.b(lbl_after_abort);
+        if let Some(lbl_fd) = lbl_framed_direct {
+            a.bind(lbl_fd);
+            if ucall.nested_user_call.is_none() {
+                emit_virtual_inter_ops(
+                    a,
+                    abi,
+                    literals,
+                    &ucall.inter_ops,
+                    lbl_abort,
+                    pinned_consts,
+                    pinned_tables,
+                    lbl_stub_clone,
+                );
+                for &arg in &ucall.args {
+                    emit_guard_plain_value(a, abi, literals, arg, lbl_abort);
+                }
+                if let UserCallReceiver::NewObject { ce_ptr, dst_tmp } = ucall.receiver {
+                    a.mov_imm64(ARG0, ce_ptr as u64);
+                    a.slot_addr(ARG1, MJ_SLOTS, dst_tmp);
+                    a.call_abs(CALL_TMP, jit_new_plain_obj as *const () as usize);
+                    a.cbz(RET0, lbl_abort);
+                    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
+                    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+                    a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+                }
+            }
+            // Populate `argv[0..argc]` at `SP + OFF_FE_ITERS + 48` (64 bytes = 8 args)
+            // and `FramedCallTarget` at `SP + OFF_FE_ITERS` (48 bytes).
+            for (idx, &arg) in ucall.args.iter().enumerate() {
+                emit_operand_ptr(a, arg, MJ_SCR0);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 48 + (idx as u32) * 8);
+            }
+            let mut flags_bits: u64 = if ucall.nested_user_call.is_some() {
+                super::abi::FRAMED_CALL_MUST_COMPLETE as u64
+            } else {
+                0
+            };
+            if let UserCallReceiver::Tmp(slot) = ucall.receiver {
+                a.slot_addr(MJ_SCR0, MJ_SLOTS, slot);
+                flags_bits |= super::abi::FRAMED_CALL_MOVE_THIS as u64;
+            } else {
+                a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
+                if matches!(ucall.receiver, UserCallReceiver::NewObject { .. }) {
+                    flags_bits |= super::abi::FRAMED_CALL_IS_CTOR as u64;
+                } else if matches!(ucall.receiver, UserCallReceiver::This) {
+                    flags_bits |= super::abi::FRAMED_CALL_IMPLICIT_THIS as u64;
+                }
+            }
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 16);
+            a.add_imm(MJ_SCR0, SP, (OFF_FE_ITERS + 48) as u16);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 24);
+            a.add_imm(MJ_SCR0, SP, OFF_SCRATCH_ZVAL as u16);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 32);
+            let packed =
+                flags_bits | ((ucall.args.len() as u64) << 32) | ((ucall.do_ip + 1) as u64);
+            a.mov_imm64(MJ_SCR0, packed);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 40);
+            emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+            a.mov(ARG0, MJ_VM);
+            load_fi_or_depth(a, ARG1);
+            a.add_imm(ARG2, SP, OFF_FE_ITERS as u16);
+            a.call_abs(CALL_TMP, jit_call_user_framed_direct as *const () as usize);
+            if ucall.nested_user_call.is_none() {
+                if let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver {
+                    let lbl_fd_new_ok = a.label();
+                    a.cbnz(RET0, lbl_fd_new_ok);
+                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, dst_tmp, lbl_stub_drop);
+                    emit_store_undef(a, abi, MJ_SLOTS, dst_tmp);
+                    a.b(lbl_abort);
+                    a.bind(lbl_fd_new_ok);
+                } else {
+                    a.cbz(RET0, lbl_abort);
+                }
+            }
+            a.str(RET0, SP, OFF_ARGV + 16);
+            for &arg in &ucall.args {
+                if let Operand::Tmp(t) = arg {
+                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                    emit_store_undef(a, abi, MJ_SLOTS, t);
+                }
+            }
+            a.ldr(MJ_SCR0, SP, OFF_ARGV + 16);
+            a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
+            a.mov_imm64(MJ_SCR2, METHOD_EXIT_FRAME_DONE as u64);
+            a.cmp_imm(MJ_SCR0, 1);
+            let lbl_fd_ok = a.label();
+            a.b_cond(Cond::Eq, lbl_fd_ok);
+            a.mov(MJ_SCR1, MJ_SCR2);
+            a.bind(lbl_fd_ok);
+            a.str(MJ_SCR1, SP, OFF_ARGV + 8);
+            a.b(lbl_post_call);
+        }
         if is_dynamic_closure {
             a.bind(lbl_abort_post_closure);
-            a.mov(ARG0, MJ_VM);
-            a.ldr(ARG1, SP, OFF_PREV_CLOSURE);
-            a.call_abs(CALL_TMP, jit_restore_closure_obj as *const () as usize);
+            let active_closure_ptr = std::ptr::from_ref(&vm.active_closure_obj) as usize;
+            a.ldr(MJ_SCR0, SP, OFF_PREV_CLOSURE);
+            a.mov_imm64(MJ_SCR1, active_closure_ptr as u64);
+            a.str(MJ_SCR0, MJ_SCR1, 0);
+            a.ldr(MJ_SCR1, SP, OFF_STACK_HDR);
+            a.str(MJ_SCR0, MJ_SCR1, VM_STACK_ACTIVE_CLOSURE_OFFSET);
         }
-        if !ucall.produced_tmps.is_empty() {
+        if !ucall.produced_tmps.is_empty()
+            || (ucall.nested_user_call.is_some()
+                && matches!(ucall.receiver, UserCallReceiver::NewObject { .. }))
+        {
             a.bind(lbl_abort);
+            if ucall.nested_user_call.is_some()
+                && let UserCallReceiver::NewObject { dst_tmp, .. } = ucall.receiver
+            {
+                emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, dst_tmp, lbl_stub_drop);
+                emit_store_undef(a, abi, MJ_SLOTS, dst_tmp);
+            }
             for &t in &ucall.produced_tmps {
                 emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
                 emit_store_undef(a, abi, MJ_SLOTS, t);
@@ -8031,10 +10415,38 @@ fn emit_guard_prop_write_type(
     a.bind(lbl_ok);
 }
 
-fn resolve_folded_class_const(oa: &OpArray, scope_id: Option<ClassId>, op: &Op) -> Option<Zval> {
+fn resolve_folded_class_const(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope_id: Option<ClassId>,
+    op: &Op,
+) -> Option<Zval> {
     if !op.op1.is_unused() {
-        oa.class_constant_cache
+        if let Some(v) = oa
+            .class_constant_cache
             .get_named_const_value(op.jmp, scope_id)
+        {
+            return Some(v);
+        }
+        if let (Operand::Const(class_ci), Operand::Const(name_ci)) = (op.op1, op.op2)
+            && let (Some(Zval::Str(cname)), Some(Zval::Str(kname))) = (
+                oa.literals.get(class_ci as usize),
+                oa.literals.get(name_ci as usize),
+            )
+            && let Some(ce) = vm.classes.get(&cname.to_ascii_lowercase())
+            && !vm.unresolved_variance.contains(&ce.id)
+        {
+            let c = ce.consts.get(kname)?;
+            if c.flags & acc::DEPRECATED != 0 {
+                return None;
+            }
+            if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 && scope_id != Some(c.ce) {
+                return None;
+            }
+            let v = c.value.try_borrow().ok()?;
+            return if v.is_undef() { None } else { Some(v.clone()) };
+        }
+        None
     } else if (op.ext & 0xff) == fetch_class::SELF {
         let cid = scope_id?;
         if op.jmp != 0
@@ -8058,6 +10470,39 @@ fn resolve_folded_class_const(oa: &OpArray, scope_id: Option<ClassId>, op: &Op) 
             .flatten();
         }
         None
+    } else {
+        None
+    }
+}
+
+fn resolve_folded_global_const(vm: &Vm<'_>, op: &Op, literals: &[Zval]) -> Option<Zval> {
+    let Operand::Const(ci) = op.op1 else {
+        return None;
+    };
+    let Zval::Str(raw) = literals.get(ci as usize)? else {
+        return None;
+    };
+    let name = raw.as_bytes().strip_prefix(b"\\").unwrap_or(raw.as_bytes());
+    let entry = vm.get_constant_entry(name).or_else(|| {
+        let p = name.iter().rposition(|&b| b == b'\\')?;
+        let mut k = name[..p].to_ascii_lowercase();
+        k.extend_from_slice(&name[p..]);
+        vm.get_constant_entry(k.as_slice())
+    })?;
+    if !entry.attrs.is_empty() {
+        return None;
+    }
+    if let Some(p) = name.iter().rposition(|&b| b == b'\\') {
+        let mut k = name[..p].to_ascii_lowercase();
+        k.extend_from_slice(&name[p..]);
+        if crate::builtins::declarations::deprecated_const(&k).is_some() {
+            return None;
+        }
+    } else if crate::builtins::declarations::deprecated_const(name).is_some() {
+        return None;
+    }
+    if is_inline_literal_copyable(&entry.value) || matches!(entry.value, Zval::Arr(_)) {
+        Some(entry.value.clone())
     } else {
         None
     }
@@ -8422,7 +10867,7 @@ fn emit_resolve_cv_obj_props(
     a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
     let lbl_heap = a.label();
     let lbl_done = a.label();
-    a.cmp_w_imm(MJ_SCR1, 3);
+    a.cmp_w_imm(MJ_SCR1, 5);
     a.b_cond(Cond::Eq, lbl_heap);
     a.cbz_w(MJ_SCR1, slow);
     a.add_imm(MJ_SCR2, MJ_SCR0, abi.zobj_props_inline_off as u16);
@@ -8493,7 +10938,7 @@ fn type_decl_fast_tag_mask(abi: &ZvalAbi, ty: &TypeDecl) -> u32 {
     if ty.mask & mask::STRING != 0 {
         m |= 0xFFFFu32;
     }
-    if ty.mask & mask::ARRAY != 0 {
+    if ty.mask & (mask::ARRAY | mask::ITERABLE) != 0 {
         m |= 1u32 << abi.tag_arr;
     }
     if ty.mask & mask::OBJECT != 0 {
@@ -8507,6 +10952,9 @@ fn resolve_single_type_class_id(
     scope_id: Option<ClassId>,
     ty: &TypeDecl,
 ) -> Option<ClassId> {
+    if ty.classes.is_empty() && ty.mask & mask::ITERABLE != 0 {
+        return vm.classes.get(b"traversable".as_slice()).map(|c| c.id);
+    }
     if ty.classes.len() != 1 {
         return None;
     }
@@ -8748,7 +11196,7 @@ fn emit_load_const_cloned(
         let tag = (w0 & 0xFF) as u8;
         if tag < abi.str_tag_limit && (tag & 4) != 0 {
             // Immortal/static string: zero rc traffic!
-        } else if tag < abi.str_tag_limit {
+        } else if tag < abi.str_tag_limit || tag == abi.tag_arr {
             a.ldr(MJ_SCR3, dst1, 0);
             a.add_imm(MJ_SCR3, MJ_SCR3, 1);
             a.str(MJ_SCR3, dst1, 0);
@@ -9191,8 +11639,9 @@ fn emit_slot_truth_branch(
     a.b(lbl_false);
 
     a.bind(lbl_not_str);
+    let lbl_not_arr = a.label();
     a.cmp_w_imm(MJ_SCR0, abi.tag_arr as u16);
-    a.b_cond(Cond::Ne, slow);
+    a.b_cond(Cond::Ne, lbl_not_arr);
     a.ldr_slot_payload(ARG0, MJ_SLOTS, slot_idx, MJ_SCR3);
     if drop_tmp.is_some() {
         // Only the last owner can release elements and run destructors.
@@ -9210,6 +11659,29 @@ fn emit_slot_truth_branch(
     }
     a.cbnz(RET0, lbl_true);
     a.b(lbl_false);
+
+    a.bind(lbl_not_arr);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+    a.b_cond(Cond::Ne, slow);
+    a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, slot_idx, MJ_SCR3);
+    if drop_tmp.is_some() {
+        // Only the last owner can run __destruct on drop; bail if rc == 1.
+        a.ldr(MJ_SCR2, MJ_SCR1, 0);
+        a.cmp_imm(MJ_SCR2, 1);
+        a.b_cond(Cond::Eq, slow);
+    }
+    // User classes never have custom `(bool)` cast handlers and are always truthy.
+    a.ldr(MJ_SCR2, MJ_SCR1, abi.zobj_rc_delta + abi.zobj_ce_off);
+    a.ldr_w(MJ_SCR2, MJ_SCR2, abi.ce_rc_flags_off);
+    a.mov_imm64(MJ_SCR3, cflags::INTERNAL as u64);
+    a.tst_w(MJ_SCR2, MJ_SCR3);
+    a.b_cond(Cond::Ne, slow);
+    if let Some(lbl_stub_drop) = drop_tmp {
+        a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot_idx, MJ_SCR3);
+        a.bl(lbl_stub_drop);
+        emit_store_undef(a, abi, MJ_SLOTS, slot_idx);
+    }
+    a.b(lbl_true);
 }
 
 /// Compare an already length-checked string in SCR0/SCR1 with a literal.

@@ -72,6 +72,14 @@ impl ZStr {
     pub fn from_slice(b: &[u8]) -> ZStr {
         Self::from_template(StringHandle::from_slice(b), b.is_empty(), false)
     }
+    #[inline]
+    pub(crate) fn from_mapped_bytes(src: &[u8], prefix: usize, map: &[u8; 256]) -> ZStr {
+        Self::from_template(
+            StringHandle::from_mapped_bytes(src, prefix, map),
+            src.is_empty(),
+            false,
+        )
+    }
     /// Empty, uniquely owned storage for a result with a known byte length.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self(StringHandle::with_capacity(capacity))

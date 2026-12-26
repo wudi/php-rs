@@ -1487,13 +1487,13 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                 // Verify RefCell unborrowed (`borrow == 0`), then read Inline (1/2) or Heap (3) ObjectProps!
                 a.ldr(SCR1, SCR0, abi.zobj_props_borrow_off);
                 a.cbnz(SCR1, deopt_lbl);
-                if slot < 2 {
+                if slot < 4 {
                     let heap_lbl = a.label();
                     let done_lbl = a.label();
                     a.ldrb(SCR1, SCR0, abi.zobj_props_tag_off);
-                    a.cmp_w_imm(SCR1, 3);
+                    a.cmp_w_imm(SCR1, 5);
                     a.b_cond(Cond::Eq, heap_lbl);
-                    // Inline ObjectProps (`tag` is 0/1/2 = inline len): zero pointer chase!
+                    // Inline ObjectProps (`tag` is 0..=4 = inline len): zero pointer chase!
                     a.cmp_w_imm(SCR1, (slot + 1) as u16);
                     a.b_cond(Cond::Lo, deopt_lbl);
                     let off = abi.zobj_props_inline_off + (slot as u32) * 16;
@@ -1511,7 +1511,7 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                     a.bind(done_lbl);
                 } else {
                     a.ldrb(SCR1, SCR0, abi.zobj_props_tag_off);
-                    a.cmp_w_imm(SCR1, 3);
+                    a.cmp_w_imm(SCR1, 5);
                     a.b_cond(Cond::Ne, deopt_lbl);
                     a.ldr(SCR1, SCR0, abi.zobj_props_len_off);
                     a.cmp_imm(SCR1, (slot + 1) as u16);
@@ -1778,11 +1778,11 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                             a.b_cond(Cond::Ne, deopt_lbl);
                             a.ldr(SCR3, SCR1, abi.zobj_props_borrow_off);
                             a.cbnz(SCR3, deopt_lbl);
-                            if prop_slot < 2 {
+                            if prop_slot < 4 {
                                 let heap_lbl = a.label();
                                 let loaded_lbl = a.label();
                                 a.ldrb(SCR3, SCR1, abi.zobj_props_tag_off);
-                                a.cmp_w_imm(SCR3, 3);
+                                a.cmp_w_imm(SCR3, 5);
                                 a.b_cond(Cond::Eq, heap_lbl);
                                 a.cmp_w_imm(SCR3, (prop_slot + 1) as u16);
                                 a.b_cond(Cond::Lo, deopt_lbl);
@@ -1804,7 +1804,7 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
                                 a.bind(loaded_lbl);
                             } else {
                                 a.ldrb(SCR3, SCR1, abi.zobj_props_tag_off);
-                                a.cmp_w_imm(SCR3, 3);
+                                a.cmp_w_imm(SCR3, 5);
                                 a.b_cond(Cond::Ne, deopt_lbl);
                                 a.ldr(SCR3, SCR1, abi.zobj_props_len_off);
                                 a.cmp_imm(SCR3, (prop_slot + 1) as u16);
@@ -3086,11 +3086,11 @@ fn emit_load_zobj_long_prop(
     tmp2: Reg,
     deopt: Label,
 ) {
-    if slot < 2 {
+    if slot < 4 {
         let heap_lbl = a.label();
         let done_lbl = a.label();
         a.ldrb(tmp1, obj_reg, abi.zobj_props_tag_off);
-        a.cmp_w_imm(tmp1, 3);
+        a.cmp_w_imm(tmp1, 5);
         a.b_cond(Cond::Eq, heap_lbl);
         a.cmp_w_imm(tmp1, (slot + 1) as u16);
         a.b_cond(Cond::Lo, deopt);
@@ -3112,7 +3112,7 @@ fn emit_load_zobj_long_prop(
         a.bind(done_lbl);
     } else {
         a.ldrb(tmp1, obj_reg, abi.zobj_props_tag_off);
-        a.cmp_w_imm(tmp1, 3);
+        a.cmp_w_imm(tmp1, 5);
         a.b_cond(Cond::Ne, deopt);
         a.ldr(tmp1, obj_reg, abi.zobj_props_len_off);
         a.cmp_imm(tmp1, (slot + 1) as u16);

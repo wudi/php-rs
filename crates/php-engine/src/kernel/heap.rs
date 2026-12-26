@@ -99,6 +99,8 @@ impl Drop for Chunk {
 
 struct RequestHeap {
     free_slots: [*mut FreeSlot; NUM_BINS],
+    bump_cur: [*mut u8; NUM_BINS],
+    bump_end: [*mut u8; NUM_BINS],
     chunks: Vec<Chunk>,
     /// Bytes still checked out of small bins, including values held by TLS owners.
     small_live_bytes: usize,
@@ -110,6 +112,8 @@ impl RequestHeap {
     const fn new() -> Self {
         Self {
             free_slots: [ptr::null_mut(); NUM_BINS],
+            bump_cur: [ptr::null_mut(); NUM_BINS],
+            bump_end: [ptr::null_mut(); NUM_BINS],
             chunks: Vec::new(),
             small_live_bytes: 0,
             accounting: ptr::null(),
@@ -126,6 +130,13 @@ impl RequestHeap {
             self.small_live_bytes += BIN_SIZES[bin];
             return (slot as *mut u8, 0);
         }
+        let cur = self.bump_cur[bin];
+        if cur < self.bump_end[bin] {
+            let slot_size = BIN_SIZES[bin];
+            self.bump_cur[bin] = unsafe { cur.add(slot_size) };
+            self.small_live_bytes += slot_size;
+            return (cur, 0);
+        }
         unsafe { self.refill_bin(bin) }
     }
 
@@ -139,16 +150,10 @@ impl RequestHeap {
 
         let (base, new_chunk_bytes) = unsafe { self.carve_chunk_bytes(need) };
 
-        // Link slots `1..count` onto the free list; return slot 0 directly.
-        let mut head = self.free_slots[bin];
-        for i in (1..count).rev() {
-            let slot = unsafe { base.add(i * slot_size) as *mut FreeSlot };
-            unsafe {
-                (*slot).next = head;
-            }
-            head = slot;
-        }
-        self.free_slots[bin] = head;
+        // Bump-allocate slots `1..count` sequentially on demand instead of
+        // eagerly touching and linking every page in the slab up front.
+        self.bump_cur[bin] = unsafe { base.add(slot_size) };
+        self.bump_end[bin] = unsafe { base.add(need) };
         self.small_live_bytes += slot_size;
         (base, new_chunk_bytes)
     }

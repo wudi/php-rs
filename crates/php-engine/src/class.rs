@@ -62,6 +62,8 @@ pub struct PropInfo {
     pub doc: Option<ZStr>,
     /// class that literally declared this property (see `ClassConst::origin`)
     pub origin: ClassId,
+    /// Cached mangled property name (`\0*\0name` / `\0Class\0name`) for `(array)$obj`.
+    pub mangled_name: std::cell::OnceCell<ZStr>,
 }
 
 const PROP_INFO_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<PropInfo>());

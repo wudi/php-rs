@@ -2593,6 +2593,20 @@ impl Vm<'_> {
                                 && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
                         }};
                     }
+                    #[cfg(all(
+                        not(target_os = "wasi"),
+                        any(target_arch = "aarch64", target_arch = "x86_64")
+                    ))]
+                    let allow_method_osr = !oa.is_generator
+                        && !state.main_finished
+                        && state.frames[fi].calls.is_empty()
+                        && state.frames[fi].flags & fflags::MAIN != 0
+                        && state.frames[fi].flags
+                            & (fflags::SHARED_SYMBOLS
+                                | fflags::ATTACHED
+                                | fflags::EVAL
+                                | fflags::INCLUDE)
+                            == 0;
                     // Keep ip at the first unconsumed instruction until
                     // the branch is known to be safe to consume.
                     macro_rules! integer_branch {
@@ -2615,7 +2629,9 @@ impl Vm<'_> {
                                         not(target_os = "wasi"),
                                         any(target_arch = "aarch64", target_arch = "x86_64")
                                     ))]
-                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                    if !PARKED
+                                        && oa.jit().should_osr_at_backedge(target, allow_method_osr)
+                                    {
                                         ip = target;
                                         osr_jump = true;
                                         break;
@@ -2716,7 +2732,9 @@ impl Vm<'_> {
                                     not(target_os = "wasi"),
                                     any(target_arch = "aarch64", target_arch = "x86_64")
                                 ))]
-                                if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                if !PARKED
+                                    && oa.jit().should_osr_at_backedge(target, allow_method_osr)
+                                {
                                     osr_jump = true;
                                     break;
                                 }
@@ -2756,7 +2774,9 @@ impl Vm<'_> {
                                         not(target_os = "wasi"),
                                         any(target_arch = "aarch64", target_arch = "x86_64")
                                     ))]
-                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                    if !PARKED
+                                        && oa.jit().should_osr_at_backedge(target, allow_method_osr)
+                                    {
                                         osr_jump = true;
                                         break;
                                     }
@@ -2781,7 +2801,9 @@ impl Vm<'_> {
                                         not(target_os = "wasi"),
                                         any(target_arch = "aarch64", target_arch = "x86_64")
                                     ))]
-                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                    if !PARKED
+                                        && oa.jit().should_osr_at_backedge(target, allow_method_osr)
+                                    {
                                         osr_jump = true;
                                         break;
                                     }
@@ -2916,7 +2938,11 @@ impl Vm<'_> {
                                             not(target_os = "wasi"),
                                             any(target_arch = "aarch64", target_arch = "x86_64")
                                         ))]
-                                        if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                        if !PARKED
+                                            && oa
+                                                .jit()
+                                                .should_osr_at_backedge(target, allow_method_osr)
+                                        {
                                             osr_jump = true;
                                             break;
                                         }
@@ -3982,7 +4008,9 @@ impl Vm<'_> {
                                         not(target_os = "wasi"),
                                         any(target_arch = "aarch64", target_arch = "x86_64")
                                     ))]
-                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                    if !PARKED
+                                        && oa.jit().should_osr_at_backedge(target, allow_method_osr)
+                                    {
                                         ip = target;
                                         osr_jump = true;
                                         break;
@@ -4015,7 +4043,9 @@ impl Vm<'_> {
                                         not(target_os = "wasi"),
                                         any(target_arch = "aarch64", target_arch = "x86_64")
                                     ))]
-                                    if !PARKED && oa.jit().should_osr_at_backedge(target) {
+                                    if !PARKED
+                                        && oa.jit().should_osr_at_backedge(target, allow_method_osr)
+                                    {
                                         ip = target;
                                         osr_jump = true;
                                         break;
@@ -5121,7 +5151,7 @@ impl Vm<'_> {
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
     #[inline]
-    fn jit_has_pending_events(&self) -> bool {
+    pub(crate) fn jit_has_pending_events(&self) -> bool {
         self.exception.is_some()
             || self.exiting
             || self.bailout
@@ -5360,7 +5390,7 @@ impl Vm<'_> {
             let child = self.frames.len() > depth;
             if child {
                 // Avoid deep C-stack recursion through Vm::execute.
-                if self.depth >= 8 {
+                if self.depth >= 24 {
                     return (0, 2);
                 }
                 self.execute(depth);

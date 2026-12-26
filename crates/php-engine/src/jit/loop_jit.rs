@@ -2278,11 +2278,11 @@ pub(crate) fn compile_loop(
                     a.b_cond(Cond::Ne, deopt);
                     a.ldr(SCR2, SCR1, abi.zobj_props_borrow_off);
                     a.cbnz(SCR2, deopt);
-                    if prop_slot < 2 {
+                    if prop_slot < 4 {
                         let heap_lbl = a.label();
                         let done_lbl = a.label();
                         a.ldrb(SCR2, SCR1, abi.zobj_props_tag_off);
-                        a.cmp_w_imm(SCR2, 3);
+                        a.cmp_w_imm(SCR2, 5);
                         a.b_cond(Cond::Eq, heap_lbl);
                         a.cmp_w_imm(SCR2, (prop_slot + 1) as u16);
                         a.b_cond(Cond::Lo, deopt);
@@ -2304,7 +2304,7 @@ pub(crate) fn compile_loop(
                         a.bind(done_lbl);
                     } else {
                         a.ldrb(SCR2, SCR1, abi.zobj_props_tag_off);
-                        a.cmp_w_imm(SCR2, 3);
+                        a.cmp_w_imm(SCR2, 5);
                         a.b_cond(Cond::Ne, deopt);
                         a.ldr(SCR2, SCR1, abi.zobj_props_len_off);
                         a.cmp_imm(SCR2, (prop_slot + 1) as u16);

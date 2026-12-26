@@ -652,24 +652,44 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cb = arg(args, 0);
-    let arrays: Vec<ArrayHandle> = args
-        .slice(1..)
-        .iter()
-        .map(|v| match v.deref() {
+    if args.len() == 2 {
+        let a = match arg(args, 1) {
             Zval::Arr(a) => a,
             _ => ArrayHandle::new(ZArray::new()),
-        })
-        .collect();
-    if arrays.len() == 1 {
-        let a = &arrays[0];
+        };
         if cb.is_null() {
-            return Zval::Arr(a.clone());
+            return Zval::Arr(a);
         }
         let fi = vm.caller_frame_idx();
         let Some(call) = vm.callable_to_call(fi, &cb, false) else {
             return Zval::Null;
         };
-        let mut out = ZArray::with_capacity(a.len());
+        let n = a.len();
+        if n == 0 {
+            return Zval::arr(ZArray::new());
+        }
+        if a.is_packed() && n == a.used() {
+            if n == 1
+                && let Some((_, value)) = a.map_input_at(0)
+            {
+                let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
+                    return Zval::Null;
+                };
+                return Zval::arr(ZArray::from_exact_values(std::iter::once(r)));
+            }
+            let mut out = ZArray::with_capacity(n);
+            for position in 0..n {
+                let Some((_, value)) = a.map_input_at(position) else {
+                    continue;
+                };
+                let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
+                    return Zval::Null;
+                };
+                out.push(r);
+            }
+            return Zval::arr(out);
+        }
+        let mut out = ZArray::with_capacity(n);
         for position in 0..a.used() {
             let Some((key, value)) = a.map_input_at(position) else {
                 continue;
@@ -681,6 +701,14 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
+    let arrays: Vec<ArrayHandle> = args
+        .slice(1..)
+        .iter()
+        .map(|v| match v.deref() {
+            Zval::Arr(a) => a,
+            _ => ArrayHandle::new(ZArray::new()),
+        })
+        .collect();
     let n = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
     let call = if cb.is_null() {
         None

@@ -198,7 +198,7 @@ macro_rules! native_leaf {
 /// Builtin per-object state.
 pub enum Extra {
     None,
-    Closure(Box<crate::vm::closure::ClosurePayload>),
+    Closure(crate::vm::closure::ClosureHandle),
     Generator(Box<crate::vm::generator::GeneratorData>),
     Native(Box<dyn NativeData>),
 }
@@ -258,16 +258,18 @@ pub struct ObjectCold {
     pub slot_flags_overflow: Vec<u8>,
 }
 
-/// Inline storage for up to 2 declared properties directly inside `ZObject`
-/// (zero second slab allocation/free and zero pointer chase for 0..=2 prop
+/// Inline storage for up to 4 declared properties directly inside `ZObject`
+/// (zero second slab allocation/free and zero pointer chase for 0..=4 prop
 /// classes); larger classes spill to `OwnedVec<Zval>`.
-/// The discriminant byte itself encodes the inline count (`0`/`1`/`2`) or `3` (`Heap`).
+/// The discriminant byte itself encodes the inline count (`0`..=`4`) or `5` (`Heap`).
 #[repr(C, u8)]
 pub enum ObjectProps {
     Empty = 0,
     One([Zval; 1]) = 1,
     Two([Zval; 2]) = 2,
-    Heap(OwnedVec<Zval>) = 3,
+    Three([Zval; 3]) = 3,
+    Four([Zval; 4]) = 4,
+    Heap(OwnedVec<Zval>) = 5,
 }
 
 impl Default for ObjectProps {
@@ -293,12 +295,24 @@ impl ObjectProps {
         Self::Two([a, b])
     }
 
+    #[inline(always)]
+    pub(crate) fn from_three(a: Zval, b: Zval, c: Zval) -> Self {
+        Self::Three([a, b, c])
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_four(a: Zval, b: Zval, c: Zval, d: Zval) -> Self {
+        Self::Four([a, b, c, d])
+    }
+
     #[inline]
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
         match slice {
             [] => Self::Empty,
             [a] => Self::One([a.clone()]),
             [a, b] => Self::Two([a.clone(), b.clone()]),
+            [a, b, c] => Self::Three([a.clone(), b.clone(), c.clone()]),
+            [a, b, c, d] => Self::Four([a.clone(), b.clone(), c.clone(), d.clone()]),
             many => Self::Heap(OwnedVec::from_exact_iter(many.iter().cloned())),
         }
     }
@@ -313,6 +327,19 @@ impl ObjectProps {
                 let b = iter.next().unwrap();
                 Self::Two([a, b])
             }
+            3 => {
+                let a = iter.next().unwrap();
+                let b = iter.next().unwrap();
+                let c = iter.next().unwrap();
+                Self::Three([a, b, c])
+            }
+            4 => {
+                let a = iter.next().unwrap();
+                let b = iter.next().unwrap();
+                let c = iter.next().unwrap();
+                let d = iter.next().unwrap();
+                Self::Four([a, b, c, d])
+            }
             _ => Self::Heap(OwnedVec::from_exact_iter(iter)),
         }
     }
@@ -325,7 +352,7 @@ impl ObjectProps {
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         match self {
-            Self::Empty | Self::One(_) | Self::Two(_) => 2,
+            Self::Empty | Self::One(_) | Self::Two(_) | Self::Three(_) | Self::Four(_) => 4,
             Self::Heap(v) => v.capacity(),
         }
     }
@@ -344,6 +371,17 @@ impl ObjectProps {
                         vec.push(a);
                         vec.push(b);
                     }
+                    Self::Three([a, b, c]) => {
+                        vec.push(a);
+                        vec.push(b);
+                        vec.push(c);
+                    }
+                    Self::Four([a, b, c, d]) => {
+                        vec.push(a);
+                        vec.push(b);
+                        vec.push(c);
+                        vec.push(d);
+                    }
                     Self::Heap(_) => unreachable!(),
                 }
                 *other = Self::Heap(vec);
@@ -355,7 +393,7 @@ impl ObjectProps {
     pub(crate) fn retire_slots(&mut self) {
         match self {
             Self::Empty => {}
-            Self::One(_) | Self::Two(_) => *self = Self::Empty,
+            Self::One(_) | Self::Two(_) | Self::Three(_) | Self::Four(_) => *self = Self::Empty,
             Self::Heap(v) => v.retire_slots(),
         }
     }
@@ -370,6 +408,8 @@ impl std::ops::Deref for ObjectProps {
             Self::Empty => &[],
             Self::One(v) => v,
             Self::Two(v) => v,
+            Self::Three(v) => v,
+            Self::Four(v) => v,
             Self::Heap(v) => v,
         }
     }
@@ -382,6 +422,8 @@ impl std::ops::DerefMut for ObjectProps {
             Self::Empty => &mut [],
             Self::One(v) => v,
             Self::Two(v) => v,
+            Self::Three(v) => v,
+            Self::Four(v) => v,
             Self::Heap(v) => v,
         }
     }
@@ -413,7 +455,7 @@ pub struct ZObject {
 const _: () = {
     assert!(size_of::<WeakZObj>() == 8);
     assert!(size_of::<Option<WeakZObj>>() == 8);
-    assert!(size_of::<ZObject>() <= 144);
+    assert!(size_of::<ZObject>() <= 176);
 };
 
 impl ZObject {
@@ -830,8 +872,40 @@ pub(crate) fn release_property_source(r: &ZRef, info: &PropInfoRef) {
         .retain(|s| !PropInfoRef::ptr_eq(s, info));
 }
 
+thread_local! {
+    /// Incremented whenever any `Extra::Closure` object is dropped so JIT
+    /// inline closure PICs can validate cached `ZObject` pointers without ABA.
+    static CLOSURE_DROP_EPOCH: Cell<u64> = const { Cell::new(1) };
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[inline(always)]
+pub(crate) fn closure_drop_epoch() -> u64 {
+    CLOSURE_DROP_EPOCH.with(Cell::get)
+}
+
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[inline(always)]
+pub(crate) fn closure_drop_epoch_ptr() -> *const u64 {
+    CLOSURE_DROP_EPOCH.with(|c| c.as_ptr() as *const u64)
+}
+
+#[inline(always)]
+fn bump_closure_drop_epoch() {
+    CLOSURE_DROP_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
 impl Drop for ZObject {
     fn drop(&mut self) {
+        if matches!(*self.extra.get_mut(), Extra::Closure(_)) {
+            bump_closure_drop_epoch();
+        }
         let flags = self.flags.get();
         if flags & oflags::HANDLE_RELEASED != 0 {
             self.props.get_mut().retire_slots();
@@ -1060,6 +1134,19 @@ impl ZObj {
                     Self::mark_shared_source(a);
                     Self::mark_shared_source(b);
                     ObjectProps::from_two(a.clone(), b.clone())
+                }
+                [a, b, c] => {
+                    Self::mark_shared_source(a);
+                    Self::mark_shared_source(b);
+                    Self::mark_shared_source(c);
+                    ObjectProps::from_three(a.clone(), b.clone(), c.clone())
+                }
+                [a, b, c, d] => {
+                    Self::mark_shared_source(a);
+                    Self::mark_shared_source(b);
+                    Self::mark_shared_source(c);
+                    Self::mark_shared_source(d);
+                    ObjectProps::from_four(a.clone(), b.clone(), c.clone(), d.clone())
                 }
                 many => ObjectProps::Heap(OwnedVec::from_exact_iter(many.iter().map(|value| {
                     Self::mark_shared_source(value);

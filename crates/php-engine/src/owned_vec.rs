@@ -37,7 +37,17 @@ impl<T> OwnedVec<T> {
     #[inline]
     pub(crate) fn from_exact_iter(iter: impl ExactSizeIterator<Item = T>) -> Self {
         let mut values = Self::with_capacity(iter.len());
-        values.values.extend_from_iter(iter);
+        values.values.extend_exact(iter);
+        values
+    }
+
+    #[inline]
+    pub(crate) fn from_exact_iter_with_capacity(
+        capacity: usize,
+        iter: impl ExactSizeIterator<Item = T>,
+    ) -> Self {
+        let mut values = Self::with_capacity(capacity.max(iter.len()));
+        values.values.extend_exact(iter);
         values
     }
 
@@ -144,14 +154,34 @@ impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         slots
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(crate) fn clear_scalars_no_drop(&mut self) {
+        // Only callable on `ArraySlot<Zval>` when `ArrayBody` proves every slot
+        // is an inline scalar or hole (no `Rc`/`Str`/`Arr`/`Obj`/`Ref`).
+        self.values.clear_scalars_no_drop();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clone_packed_scalars_memcpy(&self, capacity: usize) -> Self {
+        Self {
+            values: self.values.clone_packed_scalars_memcpy(capacity),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clone_packed_no_refs_memcpy(&self, capacity: usize) -> Self {
+        Self {
+            values: self.values.clone_packed_no_refs_memcpy(capacity),
+        }
+    }
+
     pub(crate) fn from_packed_iter(
         capacity: usize,
         iter: impl ExactSizeIterator<Item = crate::array_storage::ArraySlot<crate::zval::Zval>>,
     ) -> Self {
         debug_assert!(capacity >= iter.len());
         let mut slots = Self::with_packed_capacity(capacity);
-        slots.values.extend_from_iter(iter);
+        slots.values.extend_exact(iter);
         slots
     }
 
@@ -165,6 +195,27 @@ impl OwnedVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
         let mut slots = Self::with_packed_capacity(capacity);
         slots.values.resize_with(count, &mut f);
         slots
+    }
+}
+
+impl OwnedVec<crate::array::Bucket> {
+    #[inline(always)]
+    pub(crate) fn clear_keys_only_no_val_drop(&mut self) {
+        self.values.clear_keys_only_no_val_drop();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clone_hash_scalars_memcpy(&self, capacity: usize) -> Self {
+        Self {
+            values: self.values.clone_hash_scalars_memcpy(capacity),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
+        Self {
+            values: self.values.clone_hash_no_refs_memcpy(capacity),
+        }
     }
 }
 

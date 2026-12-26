@@ -176,7 +176,7 @@ impl Call {
     }
 
     #[inline(always)]
-    pub(super) fn push_positional(
+    pub(crate) fn push_positional(
         &mut self,
         pool: &mut crate::value_buffer::SlotPool,
         value: Zval,
@@ -1272,17 +1272,33 @@ impl Vm<'_> {
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if let Operand::Tmp(dst) = op.result
-            && op.ext & crate::compile::stmt::RESULT_UNUSED == 0
-            && self.frames[fi].slots[dst as usize].is_undef()
-        {
+        let can_frameless_pending =
+            if op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                true
+            } else if let Operand::Tmp(dst) = op.result {
+                self.frames[fi].slots[dst as usize].is_undef()
+            } else {
+                false
+            };
+        #[cfg(all(
+            not(target_os = "wasi"),
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ))]
+        if can_frameless_pending {
             match oa
                 .jit()
                 .try_call_pending(self, &mut call, &oa, scope.as_ref())
             {
                 crate::jit::FramelessCallOutcome::Returned(value) => {
                     drop(call);
-                    self.set(fi, op.result, value);
+                    if op.result.is_unused() || op.ext & crate::compile::stmt::RESULT_UNUSED != 0 {
+                        drop(value);
+                        if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+                            self.run_dtors_safe();
+                        }
+                    } else {
+                        self.set(fi, op.result, value);
+                    }
                     return true;
                 }
                 crate::jit::FramelessCallOutcome::Unwound => return true,

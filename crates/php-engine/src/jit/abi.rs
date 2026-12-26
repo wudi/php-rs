@@ -56,6 +56,9 @@ pub(crate) struct ZvalAbi {
     pub(crate) slot_raw_null: [u64; 2],
     pub(crate) slot_bool_byte_offset: u32,
     pub(crate) slot_tag_hole: u8,
+    pub(crate) slot_tag_read: u8,
+    pub(crate) slot_read_fast: bool,
+    pub(crate) slot_read_rc_delta: u32,
     pub(crate) slot_inline_matches_zval: bool,
     /// `ArraySlot<Key>` inside 32-byte `Bucket`: `Key::Str(s)` matches `Zval::Str(s)`
     /// bit-for-bit, `Key::Int(i)` has tag `key_tag_int` and payload `i` at offset 8,
@@ -87,6 +90,11 @@ pub(crate) struct ZvalAbi {
     pub(crate) zobj_slot_flags_off: u32,
     /// Byte offset inside `ZObject` of `gc_idx: Cell<u32>`.
     pub(crate) zobj_gc_idx_off: u32,
+    /// Direct `Zval::Ref` -> `Reference.val` layout for inline `foreach` deref.
+    pub(crate) zref_fast_layout: bool,
+    pub(crate) zref_rc_delta: u32,
+    pub(crate) zref_borrow_off: u32,
+    pub(crate) zref_val_off: u32,
     /// Runtime-verified: `*(w1 as *const usize)` is the `usize` strong refcount
     /// for `Zval::Str`, `Zval::Arr`, and `Zval::Obj`.
     pub(crate) fast_rc_at_zero: bool,
@@ -195,6 +203,8 @@ impl ZvalAbi {
                     Zval::Long(0x0102_0304),
                     Zval::Long(0x0506_0708),
                     Zval::Long(0x090A_0B0C),
+                    Zval::Long(0x0D0E_0F10),
+                    Zval::Long(0x1112_1314),
                 ],
             );
             let obj_one =
@@ -270,7 +280,7 @@ impl ZvalAbi {
                     let abs = props_off + off as u32;
                     b_one == 1
                         && b_two == 2
-                        && b_heap == 3
+                        && b_heap == 5
                         && borrow_off.is_none_or(|bo| abs < bo || abs >= bo + 8)
                 })
                 .map(|o| props_off + o as u32);
@@ -330,21 +340,40 @@ impl ZvalAbi {
         // Inline contains a real Zval. If it starts at the slot address,
         // all variants share the offsets and tags probed above.
         let slot_size_16 = std::mem::size_of::<ArraySlot<Zval>>() == 16;
-        let (slot_tag_hole, slot_inline_matches_zval) = if slot_size_16 {
+        let (
+            slot_tag_hole,
+            slot_tag_read,
+            slot_read_fast,
+            slot_read_rc_delta,
+            slot_inline_matches_zval,
+        ) = if slot_size_16 {
             let inline = ArraySlot::new(Zval::Long(MAGIC_I64));
             let hole_tag = tag_byte(&ArraySlot::<Zval>::hole());
             let mut promoted = ArraySlot::new(Zval::Null);
             drop(promoted.read());
             let read_tag = tag_byte(&promoted);
+            let raw_read_ptr = unsafe {
+                std::ptr::from_ref(&promoted)
+                    .cast::<u8>()
+                    .add(8)
+                    .cast::<usize>()
+                    .read()
+            };
+            let read_val_addr = std::ptr::from_ref(&*promoted).addr();
+            let read_rc_delta = read_val_addr.checked_sub(raw_read_ptr);
             let plain_mask = scalar_tag_mask | 0xffff | (1 << tag_arr) | (1 << tag_obj);
             let outside = |tag: u8| tag >= 32 || plain_mask & (1 << tag) == 0;
             let valid = std::ptr::eq(std::ptr::from_ref(&inline).cast::<Zval>(), &*inline)
                 && outside(hole_tag)
                 && outside(read_tag)
                 && read_tag != hole_tag;
-            (hole_tag, valid)
+            let (read_fast, delta) = match read_rc_delta {
+                Some(d) if d < 4096 && d.is_multiple_of(8) => (valid, d as u32),
+                _ => (false, 0),
+            };
+            (hole_tag, read_tag, read_fast, delta, valid)
         } else {
-            (0, false)
+            (0, 0, false, 0, false)
         };
 
         // Ensure PhpStringHeader::len offset is 16 as expected by JIT strlen.
@@ -416,6 +445,55 @@ impl ZvalAbi {
                 (false, 0, 0)
             };
 
+        let (zref_fast_layout, zref_rc_delta, zref_borrow_off, zref_val_off) = {
+            let probe_ref = Zval::Ref(ZRef::new(Zval::Long(MAGIC_I64)));
+            let Zval::Ref(zr) = &probe_ref else {
+                unreachable!()
+            };
+            let raw_rc = unsafe {
+                std::ptr::from_ref(&probe_ref)
+                    .cast::<u8>()
+                    .add(8)
+                    .cast::<usize>()
+                    .read()
+            };
+            let ref_base = std::ptr::from_ref(&*zr.0).addr();
+            let rc_delta = ref_base.checked_sub(raw_rc);
+            let val_off = (zr.0.val.as_ptr() as usize).checked_sub(ref_base);
+            let mut borrow_off = None;
+            let ref_size = std::mem::size_of::<crate::zval::Reference>();
+            let mut before = vec![0usize; ref_size / std::mem::size_of::<usize>()];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ref_base as *const usize,
+                    before.as_mut_ptr(),
+                    before.len(),
+                );
+            }
+            {
+                let _b = zr.0.val.borrow();
+                for (idx, &old) in before.iter().enumerate() {
+                    let cur = unsafe { *(ref_base as *const usize).add(idx) };
+                    if old == 0 && cur == 1 {
+                        borrow_off = Some(idx * std::mem::size_of::<usize>());
+                        break;
+                    }
+                }
+            }
+            if let (Some(d), Some(bo), Some(vo)) = (rc_delta, borrow_off, val_off)
+                && d < 4096
+                && bo < 4096
+                && vo < 4096
+                && d.is_multiple_of(8)
+                && bo.is_multiple_of(8)
+                && vo.is_multiple_of(8)
+            {
+                (true, d as u32, bo as u32, vo as u32)
+            } else {
+                (false, 0, 0, 0)
+            }
+        };
+
         Self {
             tag_undef,
             tag_null,
@@ -448,6 +526,9 @@ impl ZvalAbi {
             slot_raw_null: raw_null,
             slot_bool_byte_offset: bool_byte_offset as u32,
             slot_tag_hole,
+            slot_tag_read,
+            slot_read_fast,
+            slot_read_rc_delta,
             slot_inline_matches_zval,
             slot_key_matches_zval,
             key_tag_int,
@@ -465,6 +546,10 @@ impl ZvalAbi {
             zobj_props_len_off,
             zobj_slot_flags_off,
             zobj_gc_idx_off,
+            zref_fast_layout,
+            zref_rc_delta,
+            zref_borrow_off,
+            zref_val_off,
             fast_rc_at_zero,
         }
     }
@@ -1487,6 +1572,220 @@ pub(crate) unsafe extern "C" fn jit_str_len1_truthy(w0: u64, w1: u64) -> usize {
     }
 }
 
+/// Fast leaf global constant lookup for `Opcode::FetchConstant` (handles
+/// primary + namespace fallback without materializing a frame). Returns `1` on
+/// hit (`*out` written), `0` on miss/deprecated/lazy.
+pub(crate) unsafe extern "C" fn jit_fetch_constant(
+    vm: *const Vm<'_>,
+    primary: *const ZStr,
+    fallback: *const ZStr,
+    out: *mut Zval,
+) -> usize {
+    let vm = unsafe { &*vm };
+    let lookup_plain = |raw: &[u8]| -> Option<Zval> {
+        let name = raw.strip_prefix(b"\\").unwrap_or(raw);
+        if let Some(c) = vm.get_constant_entry(name) {
+            if c.attrs.is_empty() && crate::builtins::declarations::deprecated_const(name).is_none()
+            {
+                return Some(c.value.clone());
+            }
+            return None;
+        }
+        if let Some(p) = name.iter().rposition(|&b| b == b'\\') {
+            let mut k = name[..p].to_ascii_lowercase();
+            k.extend_from_slice(&name[p..]);
+            if let Some(c) = vm.get_constant_entry(k.as_slice())
+                && c.attrs.is_empty()
+                && crate::builtins::declarations::deprecated_const(&k).is_none()
+            {
+                return Some(c.value.clone());
+            }
+        }
+        None
+    };
+    let prim_bytes = unsafe { (*primary).as_bytes() };
+    if let Some(v) = lookup_plain(prim_bytes) {
+        unsafe { *out = v };
+        return 1;
+    }
+    if !fallback.is_null() {
+        let fb_bytes = unsafe { (*fallback).as_bytes() };
+        if let Some(v) = lookup_plain(fb_bytes) {
+            unsafe { *out = v };
+            return 1;
+        }
+    }
+    0
+}
+
+/// Fast leaf `$container[$key] ?? $fallback` for `VirtualInterOp::CoalesceThisPropDim`.
+/// Avoids cloning `$container`, returns in O(1) on empty arrays, and writes the
+/// coalesced result into `*out`. Returns `1` on hit, `0` on bailout.
+pub(crate) unsafe extern "C" fn jit_coalesce_dim(
+    container: *const Zval,
+    key: *const Zval,
+    fallback: *const Zval,
+    out: *mut Zval,
+) -> usize {
+    let c = unsafe { &*container };
+    let fb = unsafe { &*fallback };
+    if matches!(fb, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+        return 0;
+    }
+    match c {
+        Zval::Arr(arr) => {
+            if arr.is_empty() {
+                unsafe { *out = fb.clone() };
+                return 1;
+            }
+            let k = unsafe { &*key };
+            let found = match k {
+                Zval::Str(s) => arr.get_str(s),
+                Zval::Long(i) => arr.get_int(*i),
+                Zval::Null => arr.get_str(&ZStr::empty()),
+                Zval::Bool(b) => arr.get_int(i64::from(*b)),
+                _ => return 0,
+            };
+            let val = match found {
+                Some(v) => {
+                    let d = v.deref();
+                    if matches!(d, Zval::Null | Zval::Undef) {
+                        fb.clone()
+                    } else {
+                        d
+                    }
+                }
+                None => fb.clone(),
+            };
+            unsafe { *out = val };
+            1
+        }
+        Zval::Null | Zval::Undef => {
+            unsafe { *out = fb.clone() };
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Direct `Opcode::DoFcall` for Framed Method JIT, bypassing `jit_exec_op_slow`
+/// (`oa.clone()` + `DispatchCursor` + `match op.code`).
+/// Returns `0` (continue JIT at `ip + 1`), `1` (exit to interpreter at `frame.ip`),
+/// or `2` (frame unwound / depth limit / child left on stack).
+pub(crate) unsafe extern "C" fn jit_do_fcall_framed(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+    res_tag_and_idx: usize,
+    ext: u32,
+) -> usize {
+    let vm = unsafe { &mut *vm };
+    let depth = fi + 1;
+    if vm.frames.len() != depth {
+        return 2;
+    }
+    let result = match res_tag_and_idx >> 32 {
+        1 => Operand::Tmp(res_tag_and_idx as u32),
+        2 => Operand::Cv(res_tag_and_idx as u32),
+        _ => Operand::Unused,
+    };
+    vm.frames[fi].ip = ip as u32 + 1;
+    let op = crate::opcode::Op {
+        code: crate::opcode::Opcode::DoFcall,
+        op1: Operand::Unused,
+        op2: Operand::Unused,
+        result,
+        jmp: 0,
+        ext,
+        line: 0,
+    };
+    if !vm.try_fast_do_fcall_user(fi, &op) {
+        vm.op_do_fcall(fi, &op);
+    }
+    if vm.frames.len() > depth {
+        if vm.depth >= 24 {
+            return 2;
+        }
+        vm.execute(depth);
+        if vm.frames.len() != depth {
+            return 2;
+        }
+        if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+            vm.run_dtors_safe();
+        }
+    }
+    if vm.frames.len() != depth {
+        return 2;
+    }
+    usize::from(vm.jit_has_pending_events())
+}
+
+/// Direct positional argument send for Framed Method JIT (`SendVal` / `SendVar` / `SendVarEx`),
+/// bypassing `jit_exec_op_slow` (`oa.clone()` + `DispatchCursor` + `match op.code`).
+/// `argno_and_flags`: bits 0..24 = `argno` (1-based), bit 24 = `is_tmp`, bit 25 = `is_send_var_ex_cv`.
+/// Returns `1` on hit, `0` on bailout to slow path.
+pub(crate) unsafe extern "C" fn jit_send_positional_framed(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    src: *mut Zval,
+    argno_and_flags: usize,
+) -> usize {
+    let vm = unsafe { &mut *vm };
+    let argno = argno_and_flags & 0x00FF_FFFF;
+    if argno == 0 || fi >= vm.frames.len() {
+        return 0;
+    }
+    let Some(call) = vm.frames[fi].calls.last_mut() else {
+        return 0;
+    };
+    if call.magic_name.is_some() {
+        return 0;
+    }
+    let is_tmp = (argno_and_flags & (1 << 24)) != 0;
+    let is_send_var_ex_cv = (argno_and_flags & (1 << 25)) != 0;
+    let by_ref = call.func.arg_by_ref(argno - 1);
+    let slot = unsafe { &mut *src };
+    let value = if by_ref {
+        if !is_send_var_ex_cv {
+            return 0;
+        }
+        match slot {
+            Zval::Ref(r) => Zval::Ref(r.clone()),
+            Zval::Indirect(_) => return 0,
+            _ => {
+                if !crate::mem::has_reference_headroom() {
+                    return 0;
+                }
+                Zval::Ref(crate::vm::make_ref(slot))
+            }
+        }
+    } else if is_tmp {
+        match slot {
+            Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return 0,
+            _ => std::mem::replace(slot, Zval::Undef),
+        }
+    } else {
+        match slot {
+            Zval::Ref(r) if is_send_var_ex_cv => {
+                let inner = r.borrow();
+                if inner.is_undef() {
+                    return 0;
+                }
+                inner.clone()
+            }
+            Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return 0,
+            v => v.clone(),
+        }
+    };
+    let state: &mut crate::vm::VmState = vm;
+    state.frames[fi]
+        .calls
+        .last_mut()
+        .unwrap()
+        .push_positional(&mut state.slot_pool, value);
+    1
+}
+
 /// Fast `CaseDispatch` lookup for `CaseStrict` / `Case`.
 /// Returns target bytecode IP on hit, or `usize::MAX` on miss.
 pub(crate) unsafe extern "C" fn jit_case_dispatch(
@@ -1851,6 +2150,49 @@ pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool>(
     1
 }
 
+/// Fast `Clone` of a plain object directly from `*const ZObject` (`clone $this`).
+pub(crate) unsafe extern "C" fn jit_clone_this_obj(
+    this_ptr: *const ZObject,
+    out_slot: *mut Zval,
+) -> usize {
+    if this_ptr.is_null() {
+        return 0;
+    }
+    let o = unsafe { &*this_ptr };
+    let ce = &o.ce;
+    if ce.has_internal_handlers
+        || ce.is_enum()
+        || ce.magic.clone.is_some()
+        || ce.builtin.is_some_and(|b| b.no_clone)
+        || o.flags.get() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0
+        || !o
+            .extra
+            .try_borrow()
+            .is_ok_and(|e| matches!(*e, crate::object::Extra::None))
+    {
+        return 0;
+    }
+    let Ok(props) = o.props.try_borrow() else {
+        return 0;
+    };
+    let Ok(dyn_props) = o.dyn_props.try_borrow() else {
+        return 0;
+    };
+    if dyn_props.is_some() {
+        return 0;
+    }
+    let cloned_props =
+        crate::object::ObjectProps::from_exact_iter(props.iter().map(Vm::separate_clone_prop));
+    drop(props);
+    drop(dyn_props);
+    let n = ZObj::new_owned(ce.clone(), cloned_props, crate::object::Extra::None);
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 0;
+    }
+    unsafe { *out_slot = Zval::Obj(n) };
+    1
+}
+
 /// Fast plain object `clone` for `VirtualInterOp::CloneThisProp` (e.g., `clone $this->cursor`).
 /// Returns `1` on hit (`*out` written), `0` on miss.
 pub(crate) unsafe extern "C" fn jit_clone_plain_obj(
@@ -1860,7 +2202,7 @@ pub(crate) unsafe extern "C" fn jit_clone_plain_obj(
     let Zval::Obj(o) = (unsafe { &*src_slot }) else {
         return 0;
     };
-    let ce = o.ce();
+    let ce = &o.ce;
     if ce.has_internal_handlers
         || ce.is_enum()
         || ce.magic.clone.is_some()
@@ -1899,6 +2241,307 @@ pub(crate) unsafe extern "C" fn jit_clone_plain_obj(
     1
 }
 
+/// Flag in `FramedCallTarget::argc_and_resume` (bit 60): receiver is `$this`
+/// (implicit_this), so `Frame` borrows it without triggering `gc_possible_root`.
+pub(crate) const FRAMED_CALL_IMPLICIT_THIS: usize = 1usize << 60;
+/// Flag in `FramedCallTarget::argc_and_resume` (bit 61): caller already ran a
+/// side-effecting nested call, so this call must complete (never return `0`).
+pub(crate) const FRAMED_CALL_MUST_COMPLETE: usize = 1usize << 61;
+/// Flag in `FramedCallTarget::argc_and_resume` (bit 62): `this_obj` points to
+/// a `Tmp` `Zval` slot holding the receiver `ZObj`; move it out after guards.
+pub(crate) const FRAMED_CALL_MOVE_THIS: usize = 1usize << 62;
+/// Flag in `FramedCallTarget::argc_and_resume` (bit 63): constructor call (`fflags::CTOR`).
+pub(crate) const FRAMED_CALL_IS_CTOR: usize = 1usize << 63;
+
+/// Target packet for a direct Framed-to-User JIT call when the callee has no
+/// active `frameless_entry` (bypasses `jit_exec_op_slow`, `Call`, `op_init_*`,
+/// `op_send`, `op_do_fcall`, and `Vm::run_ops`).
+#[repr(C)]
+pub(crate) struct FramedCallTarget {
+    pub(crate) func: *const crate::func::FuncRef,
+    pub(crate) oa: *const crate::opcode::OpArrayRef,
+    pub(crate) this_obj: *const ZObject,
+    pub(crate) argv: *const *const Zval,
+    pub(crate) out_ret: *mut Zval,
+    /// Bits 63..61: flags; bits 60..32: `argc`; low 32 bits: `caller_resume_ip`.
+    pub(crate) argc_and_resume: usize,
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn jit_call_user_framed_must_complete(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    target: &FramedCallTarget,
+    func: &crate::func::FuncRef,
+) -> usize {
+    let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
+    let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
+    let argc = (target.argc_and_resume >> 32) & 0x0FFF_FFFF;
+    let caller_resume_ip = target.argc_and_resume as u32;
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+    }
+    if vm.exception.is_some()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+    {
+        return 2;
+    }
+    let this = if target.this_obj.is_null() {
+        None
+    } else if move_this {
+        let slot = unsafe { &mut *(target.this_obj as *mut Zval) };
+        match std::mem::take(slot) {
+            Zval::Obj(o) => Some(o),
+            _ => return 2,
+        }
+    } else {
+        let abi = ZvalAbi::get();
+        let rc_ptr = (target.this_obj as usize) - (abi.zobj_rc_delta as usize);
+        let borrowed =
+            std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
+        Some((*borrowed).clone())
+    };
+    let mut call = crate::vm::Call::new(func.clone());
+    call.called_scope = this
+        .as_ref()
+        .map(|o| o.ce().clone())
+        .or_else(|| func.scope.map(crate::class::class_by_id));
+    call.this = this;
+    call.is_ctor = is_ctor;
+    let argv = unsafe { std::slice::from_raw_parts(target.argv, argc) };
+    let args: Vec<Zval> = argv
+        .iter()
+        .map(|&p| {
+            let v = unsafe { &*p };
+            if v.is_undef() { Zval::Null } else { v.clone() }
+        })
+        .collect();
+    if fi < vm.frames.len() {
+        vm.frames[fi].ip = caller_resume_ip;
+    }
+    match vm.invoke_call(call, args) {
+        Some(val) => {
+            if vm.exception.is_some()
+                || vm.exiting
+                || vm.bailout
+                || vm.abandoning
+                || vm.delayed_oom.is_some()
+                || vm.frames.len() != fi + 1
+            {
+                drop(val);
+                return 2;
+            }
+            unsafe { *target.out_ret = val };
+            1
+        }
+        None => 2,
+    }
+}
+
+/// Execute a user function/method directly from a Framed Method JIT caller
+/// without creating a `Call` or going through `op_init_*` / `op_send` / `op_do_fcall`.
+///
+/// Returns:
+/// - `0` = bailout before side effects (caller replays from `INIT`)
+/// - `1` = normal return (`*target.out_ret` written)
+/// - `2` = frame unwound / exception / exit / bailout (caller exits `METHOD_EXIT_FRAME_DONE`)
+pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    target_ptr: *const FramedCallTarget,
+) -> usize {
+    let vm = unsafe { &mut *vm };
+    let target = unsafe { &*target_ptr };
+    let func = unsafe { &*target.func };
+    let oa = unsafe { &*target.oa };
+    let implicit_this = target.argc_and_resume & FRAMED_CALL_IMPLICIT_THIS != 0;
+    let must_complete = target.argc_and_resume & FRAMED_CALL_MUST_COMPLETE != 0;
+    let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
+    let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
+    let argc = (target.argc_and_resume >> 32) & 0x0FFF_FFFF;
+    let caller_resume_ip = target.argc_and_resume as u32;
+    if !vm.can_enter_direct_call()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+        || vm.exception.is_some()
+        || vm.safepoint.get() != 0
+        || crate::builtins::pcntl::interrupt_requested()
+        || vm.frames.len() >= 50_000
+        || vm.frames.len() != fi + 1
+        || (vm.stack_limit != 0 && crate::vm::stack_position() <= vm.stack_limit)
+    {
+        if must_complete {
+            return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
+        }
+        return 0;
+    }
+    let num_params = func.num_params();
+    if argc > num_params + 1 {
+        if must_complete {
+            return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
+        }
+        return 0;
+    }
+    let argv = unsafe { std::slice::from_raw_parts(target.argv, argc) };
+    for &p in argv {
+        if matches!(
+            unsafe { &*p },
+            Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+        ) {
+            if must_complete {
+                return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
+            }
+            return 0;
+        }
+    }
+    let this = if target.this_obj.is_null() {
+        None
+    } else if move_this {
+        let slot = unsafe { &mut *(target.this_obj as *mut Zval) };
+        let Zval::Obj(o) = std::mem::take(slot) else {
+            return 0;
+        };
+        Some(o)
+    } else {
+        let abi = ZvalAbi::get();
+        let rc_ptr = (target.this_obj as usize) - (abi.zobj_rc_delta as usize);
+        let borrowed =
+            std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
+        Some((*borrowed).clone())
+    };
+    let scope = match func.scope {
+        Some(sid) => {
+            if let Some(ref o) = this
+                && o.ce.id == sid
+            {
+                Some(o.ce.clone())
+            } else {
+                Some(crate::class::class_by_id(sid))
+            }
+        }
+        None => None,
+    };
+    // Allow hot callees invoked through `jit_call_user_framed_direct` to
+    // graduate to the frameless ABI so subsequent calls bypass this helper.
+    oa.jit()
+        .maybe_compile_frameless(vm, func, oa, scope.as_ref(), this.as_ref());
+    let called_scope = this
+        .as_ref()
+        .map(|o| o.ce().clone())
+        .or_else(|| scope.clone());
+
+    let extra = argc > num_params;
+    let count = oa.num_slots as usize;
+    let capacity = count + usize::from(extra);
+    let mut slots = vm.slot_pool.pending(capacity);
+    for &p in argv {
+        slots.push(unsafe { &*p }.clone());
+    }
+    slots.resize_undef(capacity);
+    if extra {
+        slots.swap(num_params, count);
+    }
+    // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
+    let entry = func.positional_entry(argc as u32);
+    let scope_id = scope.as_ref().map(|s| s.id);
+    let mut frame =
+        crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
+    frame.ip = entry;
+    frame.num_args = argc as u32;
+    if extra {
+        if crate::vm::Call::extra_scalar(&frame.slots, count) {
+            frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
+        } else {
+            frame.args.push(frame.slots.pop().unwrap());
+        }
+    }
+    frame.this = this;
+    frame.called_scope = called_scope;
+    frame.flags |= crate::vm::fflags::NESTED;
+    if implicit_this {
+        frame.flags |= crate::vm::fflags::BORROWED_THIS;
+    }
+    if is_ctor {
+        frame.flags |= crate::vm::fflags::CTOR;
+    }
+    vm.frames[fi].ip = caller_resume_ip;
+    frame.call_line = vm.frames[fi].line();
+
+    let child_fi = vm.frames.len();
+    vm.frames.push(frame);
+
+    let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
+    let mut timeout_countdown = crate::timer::POLL_INTERVAL;
+    let mut done_val: Option<Zval> = None;
+    let mut need_execute = true;
+    let jit = oa.jit();
+    let outcome = if vm.jit_materialization_depth < super::MAX_MATERIALIZATION_DEPTH
+        && let Some(fast_fn) = jit.fast_method_entry(scope_id)
+    {
+        jit.run_compiled_method(
+            vm,
+            child_fi,
+            fast_fn,
+            entry as usize,
+            &mut timeout_countdown,
+        )
+    } else {
+        jit.try_method_jit(
+            vm,
+            child_fi,
+            oa,
+            entry as usize,
+            true,
+            &mut timeout_countdown,
+        )
+    };
+    if let Some(outcome) = outcome {
+        match outcome {
+            crate::jit::MethodRunOutcome::Returned(output) => {
+                let used = (oa.num_slots - output.untouched) as usize;
+                vm.pop_or_recycle_frame_used(child_fi, used);
+                if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                    vm.run_dtors_safe();
+                }
+                done_val = Some(output.value);
+                need_execute = false;
+            }
+            crate::jit::MethodRunOutcome::FrameDone => {
+                done_val = Some(std::mem::take(&mut vm.nested_ret));
+                need_execute = false;
+            }
+            crate::jit::MethodRunOutcome::ResumeAt(next_ip) => {
+                if vm.frames.len() > child_fi {
+                    vm.frames[child_fi].ip = next_ip as u32;
+                }
+            }
+        }
+    }
+    if need_execute {
+        vm.execute(child_fi);
+        done_val = Some(std::mem::take(&mut vm.nested_ret));
+    }
+    vm.nested_ret = saved_nested;
+    if vm.exception.is_some()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+        || vm.frames.len() != fi + 1
+    {
+        drop(done_val);
+        return 2;
+    }
+    unsafe { *target.out_ret = done_val.unwrap_or(Zval::Null) };
+    1
+}
+
 /// Megamorphic frameless method resolution (`$obj->method(...)`).
 /// Looks up `name` on `obj.ce`, checks visibility & frameless eligibility (compiling on-demand),
 /// and populates `ClosureCallTarget`. Returns `1` on hit, `0` on miss.
@@ -1924,8 +2567,9 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
         return 0;
     };
     use crate::func::acc;
+    let is_public_direct = m.flags & (acc::PPP_MASK | acc::CHANGED) == acc::PUBLIC;
     let resolved;
-    let m = if m.flags & (acc::PPP_MASK | acc::CHANGED) == acc::PUBLIC {
+    let m = if is_public_direct {
         m
     } else {
         let scope = scope_id_plus_1
@@ -1951,24 +2595,34 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
     {
         return 0;
     }
+    let out = unsafe { &mut *out };
+    let allow_framed = out.prev_closure_obj == 1;
     let mut entry = callee_oa.jit().frameless_entry.get();
     if entry != 0 && !callee_oa.jit().check_or_bind_scope(m.scope) {
-        return 0;
+        entry = 0;
     }
-    if entry == 0 {
-        if !super::method_jit::is_frameless_eligible(m, callee_oa) {
-            return 0;
-        }
-        let callee_scope = m.scope.map(crate::class::class_by_id);
+    if entry == 0 && super::method_jit::is_frameless_eligible(m, callee_oa) {
+        let callee_scope = match m.scope {
+            Some(sid) if sid == ce.id => Some(ce.clone()),
+            Some(sid) => Some(crate::class::class_by_id(sid)),
+            None => None,
+        };
         callee_oa
             .jit()
             .compile_frameless_now(vm, m, callee_oa, callee_scope, None);
         entry = callee_oa.jit().frameless_entry.get();
-        if entry == 0 {
-            return 0;
-        }
     }
-    let out = unsafe { &mut *out };
+    if entry == 0 {
+        if allow_framed
+            && is_public_direct
+            && super::method_jit::is_framed_direct_eligible(m, callee_oa)
+        {
+            out.entry = std::ptr::from_ref(m) as usize;
+            out.slots_and_params = std::ptr::from_ref(callee_oa) as usize;
+            return 2;
+        }
+        return 0;
+    }
     out.entry = entry;
     out.slots_and_params = (num_params << 32) | (callee_oa.num_slots as usize);
     out.this_obj = obj_ptr;
@@ -1991,7 +2645,7 @@ pub(crate) unsafe extern "C" fn jit_assign_obj_poly(
     let Zval::Obj(o) = (unsafe { &*obj_slot }) else {
         return 0;
     };
-    let ce = o.ce();
+    let ce = &o.ce;
     if ce.has_internal_property_handlers
         || o.flags()
             & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN)
@@ -2179,6 +2833,46 @@ pub(crate) unsafe extern "C" fn jit_instanceof_ce(obj_w1: u64, target_ce: u32) -
     usize::from(obj.ce().instance_of_id(target_ce))
 }
 
+/// Dynamic `$obj instanceof $rhs` when `$rhs` is a runtime string class name or object.
+/// Returns `0` = false, `1` = true, `2` = slow path (undef/ref/relative/non-str-obj).
+pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
+    vm: *const Vm<'_>,
+    obj_w1: u64,
+    rhs_slot: *const Zval,
+) -> usize {
+    let obj_raw = obj_w1 as usize;
+    let obj = std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(obj_raw) });
+    match unsafe { &*rhs_slot } {
+        Zval::Obj(rhs_obj) => usize::from(obj.ce().instance_of_id(rhs_obj.ce().id)),
+        Zval::Str(name) => {
+            let b = name.as_bytes();
+            let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+            if trimmed.eq_ignore_ascii_case(b"self")
+                || trimmed.eq_ignore_ascii_case(b"parent")
+                || trimmed.eq_ignore_ascii_case(b"static")
+            {
+                return 2;
+            }
+            let vm = unsafe { &*vm };
+            let mut stack_buf = [0u8; 128];
+            let ce = if trimmed.len() <= stack_buf.len() {
+                for (dst, &src) in stack_buf[..trimmed.len()].iter_mut().zip(trimmed) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                vm.classes.get(&stack_buf[..trimmed.len()])
+            } else {
+                let lc = trimmed.to_ascii_lowercase();
+                vm.classes.get(lc.as_slice())
+            };
+            match ce {
+                Some(target) => usize::from(obj.ce().instance_of_id(target.id)),
+                None => 0,
+            }
+        }
+        _ => 2,
+    }
+}
+
 /// Check `TypeCheck` for a non-trivial slot (e.g., `RESOURCE` mask rejecting closed resources).
 pub(crate) unsafe extern "C" fn jit_type_check_slow(slot: *const Zval, mask_bits: u32) -> usize {
     let val = unsafe { &*slot };
@@ -2190,6 +2884,318 @@ pub(crate) unsafe extern "C" fn jit_type_check_slow(slot: *const Zval, mask_bits
         _ => crate::vm::typecheck::plain_type_mask_pub(val) & mask_bits != 0,
     };
     usize::from(ok)
+}
+
+/// Check whether a bundled internal builtin is safe to invoke directly from
+/// the Method JIT without pushing a `Frame` or materializing a frameless caller
+/// (never invokes PHP callbacks, never inspects caller frames, never throws
+/// when argument types already match its arginfo).
+pub(crate) fn is_direct_jit_safe_builtin(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"preg_replace"
+            | b"preg_split"
+            | b"preg_quote"
+            | b"preg_last_error"
+            | b"preg_last_error_msg"
+            | b"array_slice"
+            | b"array_reverse"
+            | b"array_flip"
+            | b"array_diff_key"
+            | b"array_intersect_key"
+            | b"array_sum"
+            | b"array_product"
+            | b"array_replace"
+            | b"array_replace_recursive"
+            | b"array_merge_recursive"
+            | b"array_change_key_case"
+            | b"array_count_values"
+            | b"array_is_list"
+            | b"md5"
+            | b"sha1"
+            | b"crc32"
+            | b"base64_encode"
+            | b"base64_decode"
+            | b"bin2hex"
+            | b"hex2bin"
+            | b"abs"
+            | b"floor"
+            | b"ceil"
+            | b"round"
+            | b"sqrt"
+            | b"pow"
+            | b"min"
+            | b"max"
+            | b"str_pad"
+            | b"substr_replace"
+            | b"rawurlencode"
+            | b"rawurldecode"
+            | b"urlencode"
+            | b"urldecode"
+            | b"htmlspecialchars"
+            | b"strspn"
+            | b"strcspn"
+            | b"mb_strlen"
+            | b"mb_strtolower"
+            | b"mb_strtoupper"
+            | b"json_encode"
+            | b"json_decode"
+            | b"strcasecmp"
+            | b"strncasecmp"
+            | b"strcmp"
+            | b"strncmp"
+            | b"str_ireplace"
+            | b"strrev"
+            | b"microtime"
+            | b"time"
+            | b"chr"
+            | b"ucfirst"
+            | b"lcfirst"
+            | b"ucwords"
+            | b"nl2br"
+            | b"strip_tags"
+            | b"addslashes"
+            | b"stripslashes"
+            | b"addcslashes"
+            | b"stripcslashes"
+            | b"quotemeta"
+            | b"html_entity_decode"
+            | b"htmlentities"
+            | b"http_build_query"
+            | b"parse_url"
+            | b"mb_substr"
+            | b"mb_strpos"
+            | b"mb_strrpos"
+            | b"mb_stripos"
+            | b"mb_strripos"
+            | b"spl_object_id"
+            | b"spl_object_hash"
+            | b"get_debug_type"
+            | b"gettype"
+            | b"intval"
+            | b"floatval"
+            | b"strval"
+            | b"boolval"
+            | b"dirname"
+            | b"basename"
+            | b"pathinfo"
+            | b"ctype_alnum"
+            | b"ctype_alpha"
+            | b"ctype_cntrl"
+            | b"ctype_digit"
+            | b"ctype_graph"
+            | b"ctype_lower"
+            | b"ctype_print"
+            | b"ctype_punct"
+            | b"ctype_space"
+            | b"ctype_upper"
+            | b"ctype_xdigit"
+            | b"dechex"
+            | b"hexdec"
+            | b"decbin"
+            | b"bindec"
+            | b"decoct"
+            | b"octdec"
+    )
+}
+
+/// Flag in `jit_call_builtin_direct`'s `argc` (bit 63): caller already ran a
+/// side-effecting nested call, so this builtin call must complete (never return `0`).
+pub(crate) const BUILTIN_MUST_COMPLETE: usize = 1usize << 63;
+
+#[cold]
+#[inline(never)]
+unsafe fn jit_call_builtin_must_complete(
+    vm: &mut Vm<'_>,
+    func: &crate::func::FuncRef,
+    argc: usize,
+    arg_ptrs: *const &Zval,
+    out: *mut Zval,
+) -> usize {
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+    }
+    if vm.exception.is_some()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+    {
+        return 2;
+    }
+    let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
+    let args: Vec<Zval> = raw_args
+        .iter()
+        .map(|&v| if v.is_undef() { Zval::Null } else { v.clone() })
+        .collect();
+    match vm.invoke_call(crate::vm::Call::new(func.clone()), args) {
+        Some(r) => {
+            if vm.exception.is_some()
+                || vm.exiting
+                || vm.bailout
+                || vm.abandoning
+                || vm.delayed_oom.is_some()
+                || crate::mem::overflow_pending()
+                || crate::builtins::pcntl::interrupt_pending()
+            {
+                drop(r);
+                return 2;
+            }
+            unsafe { out.write(r) };
+            1
+        }
+        None => 2,
+    }
+}
+
+/// Invoke a safe non-callback, non-frame-inspecting internal builtin directly
+/// from the Method JIT without materializing a frameless caller.
+/// Returns: `0` = bailout (no side effects; replay from `INIT`), `1` = ok (`*out` written),
+/// `2` = ran with pending exception/OOM/interrupt (exit at `do_ip + 1`, do NOT replay).
+pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
+    vm: *mut Vm<'_>,
+    func_ptr: *const crate::func::FuncRef,
+    argc: usize,
+    arg_ptrs: *const &Zval,
+    out: *mut Zval,
+) -> usize {
+    let must_complete = argc & BUILTIN_MUST_COMPLETE != 0;
+    let argc = argc & !BUILTIN_MUST_COMPLETE;
+    let vm = unsafe { &mut *vm };
+    let func = unsafe { &*func_ptr };
+    if argc == 0 || argc > 5 {
+        if must_complete {
+            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+        }
+        return 0;
+    }
+    if vm.sandbox.is_some()
+        || !vm.error_handlers.is_empty()
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+        || vm.exception.is_some()
+        || (vm.timer.armed() && vm.timer.expired())
+    {
+        if must_complete {
+            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+        }
+        return 0;
+    }
+    if argc == 1 && func.name.as_bytes() == b"microtime" {
+        let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, 1) };
+        if let Zval::Bool(true) = raw_args[0] {
+            let d = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            unsafe { out.write(Zval::Double(d.as_secs_f64())) };
+            return 1;
+        }
+    }
+    if argc == 2 && (func.name.as_bytes() == b"min" || func.name.as_bytes() == b"max") {
+        let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, 2) };
+        if let (Zval::Long(a), Zval::Long(b)) = (raw_args[0], raw_args[1]) {
+            let r = if func.name.as_bytes() == b"min" {
+                (*a).min(*b)
+            } else {
+                (*a).max(*b)
+            };
+            unsafe { out.write(Zval::Long(r)) };
+            return 1;
+        }
+    }
+    if let Some(fb) = func.fast_builtin() {
+        let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
+        if !raw_args
+            .iter()
+            .any(|v| matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)))
+            && let Some(r) = vm.eval_fast_fused_builtin(fb, raw_args)
+        {
+            if vm.exception.is_some()
+                || vm.exiting
+                || vm.bailout
+                || vm.abandoning
+                || vm.delayed_oom.is_some()
+                || crate::mem::overflow_pending()
+                || crate::builtins::pcntl::interrupt_pending()
+            {
+                drop(r);
+                return 2;
+            }
+            unsafe { out.write(r) };
+            return 1;
+        }
+    }
+    let Some(h) = func.builtin_handler() else {
+        if must_complete {
+            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+        }
+        return 0;
+    };
+    if !func.plain_builtin_arity(argc) {
+        if must_complete {
+            return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+        }
+        return 0;
+    }
+    let raw_args = unsafe { std::slice::from_raw_parts(arg_ptrs, argc) };
+    for (v, p) in raw_args.iter().zip(&func.params) {
+        if matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+            if must_complete {
+                return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+            }
+            return 0;
+        }
+        if let Some(ty) = &p.ty
+            && !ty.accepts_scalar(v.ty())
+        {
+            if must_complete {
+                return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+            }
+            return 0;
+        }
+    }
+    let mut call_args = vm.args_pool.pop().unwrap_or_default();
+    for &v in raw_args {
+        call_args.push(v.clone());
+    }
+    for param in &func.params[argc..] {
+        let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
+            if vm.args_pool.len() < 16
+                && crate::vm::gc::suppress_roots(|| call_args.clear_for_pool())
+            {
+                vm.args_pool.push(call_args);
+            }
+            if must_complete {
+                return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
+            }
+            return 0;
+        };
+        call_args.push(value.clone());
+    }
+    let r = h(vm, &mut call_args);
+    if vm.args_pool.len() < 16 {
+        let recycled = crate::vm::gc::suppress_roots(|| call_args.clear_for_pool());
+        if recycled {
+            vm.args_pool.push(call_args);
+        } else {
+            crate::vm::gc::suppress_roots(|| drop(call_args));
+        }
+    } else {
+        crate::vm::gc::suppress_roots(|| drop(call_args));
+    }
+    if vm.exception.is_some()
+        || vm.exiting
+        || vm.bailout
+        || vm.abandoning
+        || vm.delayed_oom.is_some()
+        || crate::mem::overflow_pending()
+        || crate::builtins::pcntl::interrupt_pending()
+    {
+        drop(r);
+        return 2;
+    }
+    unsafe { out.write(r) };
+    1
 }
 
 /// Evaluate a positional builtin without taking ownership of its arguments.
@@ -2377,6 +3383,134 @@ pub(crate) unsafe extern "C" fn jit_array_key_exists(
     1
 }
 
+/// 1-entry inline PIC for `$obj->prop[$k] = $v` / `unset($obj->prop[$k])`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ObjDimPic {
+    pub(crate) ce_id: u32,
+    pub(crate) prop_slot: u32,
+}
+
+#[inline(always)]
+fn resolve_obj_dim_slot(
+    o: &ZObject,
+    name_ptr: *const ZStr,
+    scope_plus_1: usize,
+    pic: &mut ObjDimPic,
+) -> Option<usize> {
+    if o.ce.has_internal_property_handlers
+        || o.flags.get()
+            & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN)
+            != 0
+    {
+        return None;
+    }
+    let slot = if pic.ce_id == o.ce.id && pic.ce_id != 0 {
+        pic.prop_slot as usize
+    } else {
+        let name = unsafe { &*name_ptr };
+        let scope = scope_plus_1.checked_sub(1).map(|id| id as ClassId);
+        let info = o.ce.props.get(name)?;
+        if info.is_static()
+            || info.is_readonly()
+            || info.has_hooks()
+            || info.is_virtual()
+            || info.flags & (crate::func::acc::PRIVATE_SET | crate::func::acc::PROTECTED_SET) != 0
+        {
+            return None;
+        }
+        let accessible = info.visibility() == crate::func::acc::PUBLIC
+            || scope == Some(info.ce)
+            || (info.visibility() == crate::func::acc::PROTECTED
+                && scope.is_some_and(|s| {
+                    let sc = crate::class::class_by_id(s);
+                    let decl = crate::class::class_by_id(info.ce);
+                    sc.is_subclass_of_name(&decl.lcname) || decl.is_subclass_of_name(&sc.lcname)
+                }));
+        if !accessible {
+            return None;
+        }
+        if let Some(ty) = &info.ty
+            && ty.mask & crate::types::mask::ARRAY == 0
+        {
+            return None;
+        }
+        pic.ce_id = o.ce.id;
+        pic.prop_slot = info.slot;
+        info.slot as usize
+    };
+    if slot < 8 {
+        if (o.slot_flags_inline.get() >> (slot * 4)) & 0xF != 0 {
+            return None;
+        }
+    } else if o.flags.get() & oflags::HAS_OVERFLOW_SLOT_FLAGS != 0 {
+        return None;
+    }
+    Some(slot)
+}
+
+/// Fast `$obj->prop[$k] = $v` / `$obj->prop[] = $v` with 1-entry `(ce_id, prop_slot)` PIC.
+/// `tagged_pic` packs `move_rhs` in bit 63 and `*mut ObjDimPic` in bits `0..63`.
+/// Returns `1` = ok, `0` = miss (run slow path), `2` = mutated + overflow pending.
+pub(crate) unsafe extern "C" fn jit_assign_obj_dim_pic(
+    obj_slot: *const Zval,
+    name_ptr: *const ZStr,
+    scope_plus_1: usize,
+    key_or_null: *const Zval,
+    rhs_slot: *mut Zval,
+    tagged_pic: usize,
+) -> usize {
+    let Zval::Obj(o) = (unsafe { &*obj_slot }) else {
+        return 0;
+    };
+    let move_rhs = tagged_pic >> 63;
+    let pic = unsafe { &mut *((tagged_pic & !(1usize << 63)) as *mut ObjDimPic) };
+    let Some(slot) = resolve_obj_dim_slot(o, name_ptr, scope_plus_1, pic) else {
+        return 0;
+    };
+    let Ok(mut props) = o.props.try_borrow_mut() else {
+        return 0;
+    };
+    let container = &mut props[slot] as *mut Zval;
+    unsafe { jit_assign_dim(container, key_or_null, rhs_slot, move_rhs) }
+}
+
+/// Fast `unset($obj->prop[$k])` with 1-entry `(ce_id, prop_slot)` PIC.
+/// Returns `1` = ok, `0` = miss (run slow path), `2` = mutated + overflow pending.
+pub(crate) unsafe extern "C" fn jit_unset_obj_dim_pic(
+    obj_slot: *const Zval,
+    name_ptr: *const ZStr,
+    scope_plus_1: usize,
+    key: *const Zval,
+    pic_ptr: *mut ObjDimPic,
+) -> usize {
+    let Zval::Obj(o) = (unsafe { &*obj_slot }) else {
+        return 0;
+    };
+    let pic = unsafe { &mut *pic_ptr };
+    let Some(slot) = resolve_obj_dim_slot(o, name_ptr, scope_plus_1, pic) else {
+        return 0;
+    };
+    let Ok(mut props) = o.props.try_borrow_mut() else {
+        return 0;
+    };
+    let container = &mut props[slot] as *mut Zval;
+    unsafe { jit_unset_dim(container, key) }
+}
+
+/// Record a pending memory overflow at `op_ip` so `delayed_oom` captures the
+/// exact PHP source line before returning to `Vm::execute`.
+pub(crate) unsafe extern "C" fn jit_note_overflow_at(vm: *mut Vm<'_>, fi: usize, op_ip: usize) {
+    let vm = unsafe { &mut *vm };
+    if fi < vm.frames.len() {
+        vm.frames[fi].ip = (op_ip + 1) as u32;
+    }
+    if vm.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+        vm.memory_overflow();
+        vm.report_oom_now();
+    }
+}
+
 /// Fast `AssignDim` (`$arr[] = $rhs` or `$arr[$k] = $rhs`) for plain arrays.
 /// Returns `1` on hit, `0` on miss (no mutation on miss!).
 pub(crate) unsafe extern "C" fn jit_assign_dim(
@@ -2392,18 +3526,65 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
     if matches!(rhs_ref, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
-    let key = if key_or_null.is_null() {
-        None
-    } else {
-        match unsafe { &*key_or_null } {
-            Zval::Long(i) => Some(Key::Int(*i)),
-            Zval::Str(s) => Some(Key::from_zstr(s)),
-            _ => return 0,
-        }
+    if key_or_null.is_null() {
+        let val = if move_rhs != 0 {
+            unsafe { std::mem::take(&mut *rhs_slot) }
+        } else {
+            rhs_ref.clone()
+        };
+        let arr = ArrayHandle::make_mut(owner);
+        arr.push(val);
+        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            2
+        } else {
+            1
+        };
+    }
+    enum KeyRef<'a> {
+        Int(i64),
+        Str(&'a ZStr),
+    }
+    let kref = match unsafe { &*key_or_null } {
+        Zval::Long(i) => KeyRef::Int(*i),
+        Zval::Str(s) => match crate::array::numeric_key(s) {
+            Some(i) => KeyRef::Int(i),
+            None => KeyRef::Str(s),
+        },
+        _ => return 0,
     };
-    if let Some(ref k) = key
-        && let Some(existing) = owner.get(k)
-        && !crate::vm::execute::can_release_slot(&existing)
+    // Fast single-lookup path for uniquely-owned arrays (avoids double lookup & key clone on update).
+    if let Some(arr) = ArrayHandle::get_mut(owner) {
+        let produce = || {
+            if move_rhs != 0 {
+                unsafe { std::mem::take(&mut *rhs_slot) }
+            } else {
+                unsafe { (&*rhs_slot).clone() }
+            }
+        };
+        let ok = match kref {
+            KeyRef::Int(i) => {
+                arr.try_set_int_releasable(i, produce, crate::vm::execute::can_release_slot)
+            }
+            KeyRef::Str(s) => {
+                arr.try_set_zstr_releasable(s, produce, crate::vm::execute::can_release_slot)
+            }
+        };
+        if !ok {
+            return 0;
+        }
+        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            2
+        } else {
+            1
+        };
+    }
+    let key = match kref {
+        KeyRef::Int(i) => Key::Int(i),
+        KeyRef::Str(s) => Key::Str(s.clone()),
+    };
+    if owner
+        .query(&key, crate::vm::execute::can_release_slot)
+        .is_some_and(|ok| !ok)
     {
         return 0;
     }
@@ -2413,14 +3594,7 @@ pub(crate) unsafe extern "C" fn jit_assign_dim(
         rhs_ref.clone()
     };
     let arr = ArrayHandle::make_mut(owner);
-    match key {
-        None => {
-            arr.push(val);
-        }
-        Some(k) => {
-            arr.set(k, val);
-        }
-    }
+    arr.set(key, val);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 2; // mutated + overflow pending: exit JIT at next IP
     }
@@ -2619,14 +3793,25 @@ pub(crate) unsafe extern "C" fn jit_bind_static_closure(
 /// Build the final property table directly for a proven positional initializer.
 /// A miss (0) leaves the destination and all inputs untouched. A hit (1)
 /// commits the object. If GC scheduled work (2), resume after DO_FCALL.
+/// Compact plan for a simple property-initializing constructor (`__construct`)
+/// that assigns `arity` scalar/string parameters directly into known object slots.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InitPropsPlan {
+    pub(crate) ce_ptr: usize,
+    pub(crate) arity: u8,
+    pub(crate) slots: [u8; 8],
+    /// `0` = any non-ref scalar/str, `1` = Long, `2` = Bool, `3` = Double, `4` = Str.
+    pub(crate) kinds: [u8; 8],
+}
+
 ///
 /// # Safety
-/// The caller passes a live request class verified by `initializer_arity`,
-/// `argc` aligned shared argument pointers, and a separate scalar result slot.
+/// The caller passes a live request class verified by `initializer_plan`,
+/// `arity` aligned shared argument pointers, and a separate scalar result slot.
 pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     vm: *const Vm<'_>,
-    class_id: ClassId,
-    argc: usize,
+    plan_ptr: *const InitPropsPlan,
     argv: *const &Zval,
     out: *mut Zval,
 ) -> usize {
@@ -2634,18 +3819,44 @@ pub(crate) unsafe extern "C" fn jit_new_initialized_obj(
     if !vm.can_enter_direct_call() || !vm.can_omit_prefix_frame() || vm.abandoning {
         return 0;
     }
+    let plan = unsafe { &*plan_ptr };
+    let argc = plan.arity as usize;
     let args = unsafe { std::slice::from_raw_parts(argv, argc) };
-    if !args.iter().all(|arg| {
-        matches!(
-            arg,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
-        )
-    }) {
-        return 0;
+    for i in 0..argc {
+        let ok = match plan.kinds[i] {
+            0 => matches!(
+                args[i],
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+            ),
+            1 => matches!(args[i], Zval::Long(_)),
+            2 => matches!(args[i], Zval::Bool(_)),
+            3 => matches!(args[i], Zval::Double(_)),
+            4 => matches!(args[i], Zval::Str(_)),
+            _ => false,
+        };
+        if !ok {
+            return 0;
+        }
     }
-    let ce = crate::class::class_by_id(class_id);
+    let ce = unsafe {
+        let ptr = plan.ce_ptr as *const crate::class::ClassEntry;
+        std::rc::Rc::increment_strong_count(ptr);
+        std::rc::Rc::from_raw(ptr)
+    };
     let _infallible = crate::mem::infallible();
-    let props = crate::object::ObjectProps::from_exact_iter(args.iter().copied().cloned());
+    let props = if ce.slots.len() == argc && (0..argc).all(|i| plan.slots[i] as usize == i) {
+        crate::object::ObjectProps::from_exact_iter(args.iter().copied().cloned())
+    } else {
+        let Ok(defaults) = ce.defaults.try_borrow() else {
+            return 0;
+        };
+        let mut props = crate::object::ObjectProps::from_slice(&defaults);
+        drop(defaults);
+        for i in 0..argc {
+            props[plan.slots[i] as usize] = args[i].clone();
+        }
+        props
+    };
     let obj = ZObj::new_owned(ce, props, crate::object::Extra::None);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 0;
@@ -2866,6 +4077,149 @@ pub(crate) unsafe extern "C" fn jit_fe_free_inline(fe: *mut JitFeIter) {
 
 /// Fast `UnsetDim` on a plain `Zval::Arr`.
 /// Returns `1` = ok, `0` = slow path, `2` = mutated + overflow pending.
+/// Fast `$obj->prop1->prop2 = $val` (`PathBegin(VAR) + PathObj + AssignObj + OpData`).
+/// Returns `0` = miss (no mutation), `1` = written cleanly, `2` = written with pending dtor/exc.
+pub(crate) unsafe extern "C" fn jit_assign_nested_obj_prop(
+    vm: *mut Vm<'_>,
+    base_ptr: *const Zval,
+    prop1_ptr: *const Zval,
+    prop2_ptr: *const Zval,
+    val_ptr: *const Zval,
+    scope_plus_1: usize,
+) -> usize {
+    let vm = unsafe { &mut *vm };
+    let Zval::Obj(base_obj) = (unsafe { &*base_ptr }) else {
+        return 0;
+    };
+    let Zval::Str(p1_name) = (unsafe { &*prop1_ptr }) else {
+        return 0;
+    };
+    let Zval::Str(p2_name) = (unsafe { &*prop2_ptr }) else {
+        return 0;
+    };
+    let val = unsafe { &*val_ptr };
+    if matches!(val, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
+        return 0;
+    }
+    let scope_id = if scope_plus_1 == 0 {
+        None
+    } else {
+        Some((scope_plus_1 - 1) as crate::class::ClassId)
+    };
+    let blocked = crate::object::oflags::LAZY_GHOST
+        | crate::object::oflags::LAZY_PROXY
+        | crate::object::oflags::LAZY_UNINIT
+        | crate::object::oflags::PROPS_FROZEN;
+    if base_obj.ce.has_internal_property_handlers || base_obj.flags() & blocked != 0 {
+        return 0;
+    }
+    let Some(p1_info) = base_obj.ce.props.get(p1_name) else {
+        return 0;
+    };
+    if p1_info.is_static()
+        || p1_info.has_hooks()
+        || p1_info.is_virtual()
+        || (p1_info.flags & crate::func::acc::PRIVATE != 0 && scope_id != Some(p1_info.ce))
+        || (p1_info.flags & crate::func::acc::PROTECTED != 0
+            && !scope_id.is_some_and(|sid| {
+                sid == p1_info.ce
+                    || crate::class::query_class_by_id(sid, |s| {
+                        s.instance_of_id(p1_info.ce) || base_obj.ce.instance_of_id(sid)
+                    })
+                    .unwrap_or(false)
+            }))
+    {
+        return 0;
+    }
+    let inner_obj = {
+        let Ok(props) = base_obj.props.try_borrow() else {
+            return 0;
+        };
+        match props.get(p1_info.slot as usize) {
+            Some(Zval::Obj(o)) => o.clone(),
+            _ => return 0,
+        }
+    };
+    if inner_obj.ce.has_internal_property_handlers || inner_obj.flags() & blocked != 0 {
+        return 0;
+    }
+    let Some(p2_info) = inner_obj.ce.props.get(p2_name) else {
+        return 0;
+    };
+    if p2_info.is_static()
+        || p2_info.has_hooks()
+        || p2_info.is_virtual()
+        || p2_info.is_readonly()
+        || (p2_info.flags & (crate::func::acc::PRIVATE | crate::func::acc::PRIVATE_SET) != 0
+            && scope_id != Some(p2_info.ce))
+        || (p2_info.flags & (crate::func::acc::PROTECTED | crate::func::acc::PROTECTED_SET) != 0
+            && !scope_id.is_some_and(|sid| {
+                sid == p2_info.ce
+                    || crate::class::query_class_by_id(sid, |s| {
+                        s.instance_of_id(p2_info.ce) || inner_obj.ce.instance_of_id(sid)
+                    })
+                    .unwrap_or(false)
+            }))
+    {
+        return 0;
+    }
+    let slot2 = p2_info.slot as usize;
+    if inner_obj.slot_flag(slot2) != 0 {
+        return 0;
+    }
+    if let Some(ref ty) = p2_info.ty {
+        let ok = if ty.accepts_scalar(val.ty()) {
+            true
+        } else if let Zval::Obj(vo) = val {
+            ty.classes.iter().any(|tc| match tc {
+                crate::types::TypeClass::Name(cname) => {
+                    let b = cname.as_bytes();
+                    if b.eq_ignore_ascii_case(b"self") || b.eq_ignore_ascii_case(b"static") {
+                        vo.ce.instance_of_id(p2_info.ce)
+                    } else {
+                        let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
+                        vm.classes
+                            .get(trimmed.to_ascii_lowercase().as_slice())
+                            .is_some_and(|c| vo.ce.instance_of_id(c.id))
+                    }
+                }
+                crate::types::TypeClass::Inter(_) => false,
+            })
+        } else {
+            false
+        };
+        if !ok {
+            return 0;
+        }
+    }
+    let displaced = {
+        let Ok(mut props) = inner_obj.props.try_borrow_mut() else {
+            return 0;
+        };
+        let Some(slot) = props.get_mut(slot2) else {
+            return 0;
+        };
+        if matches!(slot, Zval::Ref(_)) {
+            return 0;
+        }
+        std::mem::replace(slot, val.clone())
+    };
+    drop(displaced);
+    drop(inner_obj);
+    if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+        vm.run_dtors_safe();
+        if vm.exception.is_some()
+            || vm.exiting
+            || vm.bailout
+            || vm.abandoning
+            || vm.delayed_oom.is_some()
+        {
+            return 2;
+        }
+    }
+    1
+}
+
 /// Fast `\end($this->prop)` for `InitFcallByName("end") + PathBegin($this) + PathObj + SendVarEx + DoFcall`.
 /// Moves the array's internal pointer to the last element (separating if shared) and writes the result to `*out`.
 /// Returns `1` on hit, `0` on miss (falls back to interpreter).
@@ -2890,28 +4244,92 @@ pub(crate) unsafe extern "C" fn jit_end_this_prop(
     1
 }
 
+/// Fast `\array_pop($this->prop)` for `InitFcallByName("array_pop") + PathBegin($this) + PathObj + SendVarEx(Path) + DoFcall`.
+/// Returns `1` on hit, `0` on miss (no mutation), `2` on hit with pending overflow.
+pub(crate) unsafe extern "C" fn jit_array_pop_this_prop(
+    container: *mut Zval,
+    out_slot: *mut Zval,
+) -> usize {
+    let Zval::Arr(owner) = (unsafe { &mut *container }) else {
+        return 0;
+    };
+    if owner.is_empty() {
+        unsafe { *out_slot = Zval::Null };
+        return 1;
+    }
+    let arr = ArrayHandle::make_mut(owner);
+    let Some(pos) = arr.prev_pos(arr.used()) else {
+        unsafe { *out_slot = Zval::Null };
+        return 1;
+    };
+    let Some(k) = arr.query_entry_at(pos, |key, _| key.clone()) else {
+        unsafe { *out_slot = Zval::Null };
+        return 1;
+    };
+    let val = arr.remove(&k).unwrap_or(Zval::Null);
+    if let Key::Int(i) = k
+        && i + 1 == arr.next_index()
+    {
+        arr.set_next_free(i);
+    }
+    arr.reset_ip();
+    unsafe { *out_slot = val.deref() };
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        return 2;
+    }
+    1
+}
+
 pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const Zval) -> usize {
     let Zval::Arr(owner) = (unsafe { &mut *container }) else {
         return 0;
     };
-    let k = match unsafe { &*key } {
-        Zval::Long(i) => Key::Int(*i),
-        Zval::Str(s) => Key::from_zstr(s),
+    enum KeyRef<'a> {
+        Int(i64),
+        Str(&'a ZStr),
+    }
+    let kref = match unsafe { &*key } {
+        Zval::Long(i) => KeyRef::Int(*i),
+        Zval::Str(s) => match crate::array::numeric_key(s) {
+            Some(i) => KeyRef::Int(i),
+            None => KeyRef::Str(s),
+        },
         _ => return 0,
     };
-    if k == Key::Int(0) && owner.try_unset_shared_singleton() {
+    // Fast single-lookup path for uniquely-owned arrays (zero ZStr key clone!).
+    if let Some(arr) = ArrayHandle::get_mut(owner) {
+        let ok = match kref {
+            KeyRef::Int(i) => {
+                arr.try_remove_int_releasable(i, crate::vm::execute::can_release_slot)
+            }
+            KeyRef::Str(s) => {
+                arr.try_remove_zstr_releasable(s, crate::vm::execute::can_release_slot)
+            }
+        };
+        if !ok {
+            return 0;
+        }
         return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
             2
         } else {
             1
         };
     }
-    if let Some(existing) = owner.get(&k) {
-        if !crate::vm::execute::can_release_slot(&existing) {
-            return 0;
-        }
-    } else {
-        return 1; // key not present: no-op
+    if matches!(kref, KeyRef::Int(0)) && owner.try_unset_shared_singleton() {
+        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+            2
+        } else {
+            1
+        };
+    }
+    let k = match kref {
+        KeyRef::Int(i) => Key::Int(i),
+        KeyRef::Str(s) => Key::Str(s.clone()),
+    };
+    match owner.query(&k, crate::vm::execute::can_release_slot) {
+        Some(false) => return 0,
+        None => return 1, // key not present: no-op
+        Some(true) => {}
     }
     let arr = ArrayHandle::make_mut(owner);
     arr.remove(&k);
@@ -2991,8 +4409,9 @@ pub(crate) unsafe extern "C" fn jit_add_array_elem(
         }
     };
     if let Some(ref k) = key
-        && let Some(existing) = owner.get(k)
-        && !crate::vm::execute::can_release_slot(&existing)
+        && owner
+            .query(k, crate::vm::execute::can_release_slot)
+            .is_some_and(|ok| !ok)
     {
         return 0;
     }
@@ -3051,6 +4470,75 @@ pub(crate) unsafe extern "C" fn jit_rope_op(
     1
 }
 
+/// Fast `DeclareLambdaFunction` for Framed Method JIT: creates the closure
+/// directly into `*dst` without going through `jit_exec_op_slow`.
+/// Returns `1` on hit, `0` on miss (no mutation).
+pub(crate) unsafe extern "C" fn jit_declare_lambda_framed(
+    vm: *mut Vm<'_>,
+    fi: usize,
+    func_idx: usize,
+    dst: *mut Zval,
+) -> usize {
+    let vm = unsafe { &mut *vm };
+    let Some(oa) = vm.frames.get(fi).and_then(|f| f.oa.as_ref()) else {
+        return 0;
+    };
+    let Some(f) = oa.funcs.get(func_idx).cloned() else {
+        return 0;
+    };
+    let c = vm.create_closure_from_decl(fi, f);
+    if crate::safepoint::test(crate::safepoint::OVERFLOW) {
+        drop(c);
+        return 0;
+    }
+    unsafe { *dst = Zval::Obj(c) };
+    1
+}
+
+/// Fast `BindLexical` for both Framed and Frameless Method JIT: binds a local
+/// CV into a freshly declared closure's `statics[idx]` without cloning/dropping
+/// the closure `ZObj`.
+/// Returns `1` on hit, `0` on miss (e.g., undefined explicit capture needing warning).
+pub(crate) unsafe extern "C" fn jit_bind_lexical(
+    closure_slot: *const Zval,
+    val_slot: *mut Zval,
+    ext: u32,
+) -> usize {
+    let Zval::Obj(c) = (unsafe { &*closure_slot }) else {
+        return 0;
+    };
+    let idx = (ext >> 2) as usize;
+    let slot = unsafe { &mut *val_slot };
+    let v = if ext & crate::compile::expr::BIND_REF != 0 {
+        Zval::Ref(crate::vm::make_ref(slot))
+    } else if ext & crate::compile::expr::BIND_IMPLICIT != 0 {
+        let v = slot.deref();
+        if v.is_undef() {
+            return 1;
+        }
+        v
+    } else {
+        if slot.is_undef() {
+            return 0;
+        }
+        slot.deref()
+    };
+    let Ok(extra) = c.extra.try_borrow() else {
+        return 0;
+    };
+    let crate::object::Extra::Closure(d) = &*extra else {
+        return 0;
+    };
+    let Ok(mut s) = d.statics.try_borrow_mut() else {
+        return 0;
+    };
+    if s.len() <= idx {
+        s.resize_undef(idx + 1);
+    }
+    s[idx] = v;
+    1
+}
+
 /// Fast `BindStatic` inside a frameless closure via `vm.active_closure_obj`.
 /// Returns `1` = hit (`*dst` written), `0` = miss.
 pub(crate) unsafe extern "C" fn jit_bind_static_frameless(
@@ -3105,14 +4593,44 @@ pub(crate) unsafe extern "C" fn jit_is_callable_obj(obj_ptr: *const ZObject) -> 
     usize::from(obj.ce.magic.invoke.is_some())
 }
 
-/// Inspect a `ZObject` closure for direct frameless `InitDynamicCall` dispatch.
-/// If not yet compiled, eagerly compiles it framelessly (1-hop) on demand!
-/// Sets `vm.active_closure_obj = obj_ptr` and writes `out` (returning `1`).
-pub(crate) unsafe extern "C" fn jit_prepare_closure_call(
+/// 4-entry inline polymorphic cache for `InitDynamicCall` closure targets.
+/// Validated against `object::closure_drop_epoch()` so freed closure addresses
+/// can never alias newly allocated closures.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClosurePicEntry {
+    pub(crate) obj_ptr: usize,
+    pub(crate) entry_slot_ptr: usize,
+    pub(crate) slots_and_params: usize,
+    pub(crate) this_obj: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ClosurePic {
+    pub(crate) epoch: u64,
+    pub(crate) next_slot: u64,
+    pub(crate) entries: [ClosurePicEntry; 4],
+}
+
+/// Record a borrowed `ZObject` as a GC possible root when its `gc_idx == 0`
+/// (preserves PHP's `gc_status()['roots']` parity on borrowed closure calls).
+pub(crate) unsafe extern "C" fn jit_note_obj_possible_root(obj_ptr: *const ZObject) {
+    let abi = ZvalAbi::get();
+    let rc_ptr = (obj_ptr as usize) - (abi.zobj_rc_delta as usize);
+    let borrowed =
+        std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(rc_ptr) });
+    borrowed.note_possible_root();
+}
+
+/// Inspect a `ZObject` closure for direct frameless `InitDynamicCall` dispatch
+/// and populate the site's 4-entry inline `ClosurePic` on success.
+pub(crate) unsafe extern "C" fn jit_prepare_closure_call_pic(
     vm: *mut Vm<'_>,
     obj_ptr: *const ZObject,
     nargs: usize,
     out: *mut ClosureCallTarget,
+    pic_ptr: *mut ClosurePic,
 ) -> usize {
     let obj = unsafe { &*obj_ptr };
     let Ok(extra) = obj.extra.try_borrow() else {
@@ -3134,8 +4652,6 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call(
         return 0;
     }
     let vm = unsafe { &mut *vm };
-    // A materialized native closure recovers its called class from the
-    // receiver or lexical scope. A forwarded static closure can differ.
     if let Some(called) = &c.called_scope
         && c.this
             .as_ref()
@@ -3162,28 +4678,49 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call(
             return 0;
         }
     }
+    let entry_slot_ptr = oa.jit().frameless_entry.as_ptr() as usize;
     let this_obj = c.this.as_ref().map_or(std::ptr::null(), ZObj::as_ptr);
     let num_slots = oa.num_slots as usize;
+    let slots_and_params = (num_params << 32) | num_slots;
     drop(extra);
+    if !pic_ptr.is_null() {
+        let pic = unsafe { &mut *pic_ptr };
+        let epoch = crate::object::closure_drop_epoch();
+        if pic.epoch != epoch {
+            pic.entries = [ClosurePicEntry::default(); 4];
+            pic.next_slot = 0;
+            pic.epoch = epoch;
+        }
+        let target_obj = obj_ptr as usize;
+        let new_entry = ClosurePicEntry {
+            obj_ptr: target_obj,
+            entry_slot_ptr,
+            slots_and_params,
+            this_obj: this_obj as usize,
+        };
+        if let Some(existing) = pic.entries.iter_mut().find(|e| e.obj_ptr == target_obj) {
+            *existing = new_entry;
+        } else {
+            let slot = (pic.next_slot as usize) & 3;
+            pic.entries[slot] = new_entry;
+            pic.next_slot = pic.next_slot.wrapping_add(1);
+        }
+    }
     let prev = vm.active_closure_obj;
     vm.active_closure_obj = obj_ptr as usize;
     crate::kernel::stack::set_active_closure(obj_ptr as usize);
+    if obj.gc_idx.get() == 0 {
+        unsafe { jit_note_obj_possible_root(obj_ptr) };
+    }
     unsafe {
         (*out) = ClosureCallTarget {
             entry,
-            slots_and_params: (num_params << 32) | num_slots,
+            slots_and_params,
             this_obj,
             prev_closure_obj: prev,
         };
     }
     1
-}
-
-/// Restore `vm.active_closure_obj` after a direct frameless closure call.
-pub(crate) unsafe extern "C" fn jit_restore_closure_obj(vm: *mut Vm<'_>, prev: usize) {
-    let vm = unsafe { &mut *vm };
-    vm.active_closure_obj = prev;
-    crate::kernel::stack::set_active_closure(prev);
 }
 
 /// Metadata owned by a compiled `FramelessMethod` so lazy frame materialization
@@ -3238,6 +4775,9 @@ pub(crate) unsafe extern "C" fn jit_ensure_vm_stack_hdr() -> *mut u8 {
 
 /// Slow-path release of `VmStack` slots when `hdr.has_holes != 0`.
 pub(crate) unsafe extern "C" fn jit_free_vm_stack_slots_slow(slots: *mut Zval, count: usize) {
+    if count == 0 {
+        return;
+    }
     if let Some(nn) = std::ptr::NonNull::new(slots) {
         unsafe { crate::kernel::stack::free_frame_slots(nn, count) };
     }
@@ -3251,11 +4791,13 @@ pub(crate) unsafe extern "C" fn jit_reset_frameless_slots(
     slots: *mut Zval,
     count: usize,
 ) -> usize {
-    let slice = unsafe { std::slice::from_raw_parts_mut(slots, count) };
-    for slot in slice {
-        if !matches!(slot, Zval::Undef) {
-            let old = std::mem::take(slot);
-            drop(old);
+    if count > 0 {
+        let slice = unsafe { std::slice::from_raw_parts_mut(slots, count) };
+        for slot in slice {
+            if !matches!(slot, Zval::Undef) {
+                let old = std::mem::take(slot);
+                drop(old);
+            }
         }
     }
     let vm = unsafe { &mut *vm };
@@ -3310,9 +4852,23 @@ unsafe fn push_materialized_frameless_frame(
             *dst = std::mem::take(s);
         }
     }
+    let closure_from_tmp = if meta.func.is_closure()
+        && let Some(slot) = receiver_slot
+    {
+        let caller = vm.frames.last_mut().unwrap();
+        let Zval::Obj(owner) = std::mem::take(&mut caller.slots[slot]) else {
+            unreachable!("guarded temporary closure receiver");
+        };
+        debug_assert_eq!(owner.as_ptr() as usize, closure_obj);
+        Some(owner)
+    } else {
+        None
+    };
     let this = if pkt.this_obj.is_null() {
         None
-    } else if let Some(slot) = receiver_slot {
+    } else if !meta.func.is_closure()
+        && let Some(slot) = receiver_slot
+    {
         // Outer frames are already present, including materialized parents.
         // INIT_METHOD_CALL consumes the object even if the result reuses
         // its slot. Move it before any PHP code can inspect either frame.
@@ -3362,7 +4918,9 @@ unsafe fn push_materialized_frameless_frame(
     }
     frame.called_scope = called_scope;
     frame.flags |= crate::vm::fflags::NESTED;
-    if meta.func.is_closure() && closure_obj != 0 {
+    if let Some(owner) = closure_from_tmp {
+        frame.closure = Some(owner);
+    } else if meta.func.is_closure() && closure_obj != 0 {
         let abi = ZvalAbi::get();
         let rc_ptr = closure_obj - (abi.zobj_rc_delta as usize);
         let borrowed =
@@ -3484,8 +5042,7 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
         drop(ret_val);
         return METHOD_EXIT_FRAME_DONE;
     }
-    let meta = unsafe { &*parent_meta };
-    meta.oa.jit().note_frameless_materialize(vm, meta);
+    let _ = parent_meta;
     unsafe { *parent_out_ret = ret_val };
     METHOD_EXIT_RETURN
 }
@@ -3552,7 +5109,7 @@ pub(crate) unsafe extern "C" fn jit_fetch_obj_r_poly(
     let Zval::Obj(o) = (unsafe { &*obj_slot }) else {
         return 0;
     };
-    let ce = o.ce();
+    let ce = &o.ce;
     if ce.has_internal_property_handlers
         || o.flags() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0
     {
@@ -3665,6 +5222,34 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
                 a.push(v.clone());
                 Zval::arr(a)
             }
+            Zval::Obj(o)
+                if !o.ce().has_internal_handlers
+                    && o.flags()
+                        & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT)
+                        == 0
+                    && o.dyn_props.try_borrow().is_ok_and(|d| d.is_none())
+                    && o.cold
+                        .try_borrow()
+                        .is_ok_and(|c| c.as_ref().is_none_or(|c| c.prop_order.is_none())) =>
+            {
+                let Ok(props) = o.props.try_borrow() else {
+                    return 0;
+                };
+                let ce = &o.ce;
+                let mut arr = crate::array::ZArray::with_hash_capacity(ce.slots.len());
+                for info in &ce.slots {
+                    let pv = &props[info.slot as usize];
+                    if pv.is_undef() {
+                        continue;
+                    }
+                    let pv = match pv {
+                        Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                        pv => pv.clone(),
+                    };
+                    arr.insert_unique_str_key(crate::vm::objects::mangle_prop_name(info), pv);
+                }
+                Zval::arr(arr)
+            }
             _ => return 0,
         },
         _ => return 0,
@@ -3672,7 +5257,7 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
     // An allocation during argument evaluation must not allow the fused
     // builtin to run past a pending memory error. Replay from INIT instead.
     if SPECULATIVE
-        && matches!(res, Zval::Str(_))
+        && matches!(res, Zval::Str(_) | Zval::Arr(_))
         && crate::safepoint::test(crate::safepoint::OVERFLOW)
     {
         return 0;

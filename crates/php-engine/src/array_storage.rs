@@ -50,6 +50,7 @@ impl<T> SlotRead<T> {
 }
 
 impl<T: ArrayPayload> ArraySlot<T> {
+    #[inline(always)]
     pub(crate) fn new(value: T) -> Self {
         Self(Repr::Inline(value))
     }
@@ -88,24 +89,29 @@ impl<T: ArrayPayload> ArraySlot<T> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    #[inline(always)]
     pub(crate) fn hole() -> Self {
         Self(Repr::Hole)
     }
 
+    #[inline(always)]
     pub(crate) fn is_hole(&self) -> bool {
         matches!(self.0, Repr::Hole)
     }
 
+    #[inline(always)]
     pub(crate) fn remove(&mut self) -> crate::slot::DisplacedValue {
         let old = std::mem::replace(self, Self::hole());
         old.into_displaced()
     }
 
+    #[inline(always)]
     pub(crate) fn displace(&mut self, value: crate::zval::Zval) -> crate::slot::DisplacedValue {
         assert!(!self.is_hole(), "cannot replace a deleted array bucket");
         std::mem::replace(self, Self::new(value)).into_displaced()
     }
 
+    #[inline(always)]
     fn into_displaced(self) -> crate::slot::DisplacedValue {
         use crate::slot::DisplacedValue;
         match self.0 {
@@ -157,6 +163,7 @@ impl<T: ArrayPayload> ArraySlot<T> {
 impl<T: ArrayPayload> Deref for ArraySlot<T> {
     type Target = T;
 
+    #[inline(always)]
     fn deref(&self) -> &T {
         match &self.0 {
             Repr::Inline(value) => value,

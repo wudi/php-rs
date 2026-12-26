@@ -21,10 +21,20 @@ use crate::zval::{ZStr, Zval};
 
 pub type BucketSplit = (Vec<(Key, Zval)>, Vec<(Key, Zval)>);
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(PartialEq, Eq, Hash, Debug)]
 pub enum Key {
     Int(i64),
     Str(ZStr),
+}
+
+impl Clone for Key {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match self {
+            Key::Int(i) => Key::Int(*i),
+            Key::Str(s) => Key::Str(s.clone()),
+        }
+    }
 }
 
 impl Key {
@@ -240,8 +250,9 @@ impl BucketToken {
         let displaced = {
             let mut body = source.borrow_mut();
             body.token_position(self).map(|position| {
-                body.val_slot_mut(position)
-                    .displace(pending.take().unwrap())
+                let v = pending.take().unwrap();
+                body.note_val(&v);
+                body.val_slot_mut(position).displace(v)
             })
         };
         displaced.ok_or_else(|| pending.take().unwrap())
@@ -353,11 +364,11 @@ struct ArrayBody {
     foreach_offset: i64,
     /// Bumped when `foreach_offset` gains a new adjustment.
     foreach_epoch: u32,
-    /// Identity of this table. A COW copy keeps it; a table built by a
-    /// function (php_splice's output, a fresh assignment) gets a new one. A
-    /// foreach cursor re-seeds from `ip` when it changes, standing in for
-    /// `hash_iterator_pos_ex` seeing a different HashTable.
-    iter_id: u64,
+    /// Identity of this table (`0` until lazily requested via `iter_id()`).
+    /// A COW copy keeps it; a table built by a function (`php_splice`'s output,
+    /// a fresh assignment) gets a new one. A foreach cursor re-seeds from `ip`
+    /// when it changes, standing in for `hash_iterator_pos_ex` seeing a different HashTable.
+    iter_id: Cell<u64>,
     /// Bumped when a trailing delete shrinks `nNumUsed`. Foreach cursors
     /// that sat one past the old end clamp to `shrink_to`, which is where
     /// the next insert lands (`hash_iterators_clamp_max`).
@@ -390,6 +401,30 @@ impl ArrayBody {
     /// An SPL backing table escaped to PHP. Native writes can resize it
     /// even while a by-value iterator owns another handle.
     const NATIVE_ALIAS: u8 = 4;
+    /// Conservative flag: set whenever a nested `Zval::Arr` or `Zval::Ref` may
+    /// have been stored in this table, or a mutable value slot escaped.
+    /// Allows `ArrayBody::drop` to skip its Pass-1 nested-array scan in O(1).
+    const MAY_HAVE_NESTED_ARR: u8 = 8;
+    /// Conservative flag: set whenever a non-scalar `Zval` (or promoted `Read`
+    /// slot) may have been stored in this table. Allows scalar-only arrays to
+    /// skip `Zval::clone` dispatch and O(N) packed drop glue.
+    const MAY_HAVE_OWNED_VAL: u8 = 16;
+    /// Set once `ArraySlot::read()` promotes any key or value slot to `Repr::Read(Rc<T>)`.
+    /// When clear, every slot is guaranteed `Repr::Inline` or `Repr::Hole`, enabling bulk `memcpy` copy.
+    const HAS_PROMOTED_SLOT: u8 = 32;
+
+    #[inline(always)]
+    fn note_val(&self, v: &Zval) {
+        match v {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
+            Zval::Arr(_) | Zval::Ref(_) => {
+                self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
+            }
+            _ => {
+                self.set_flag(Self::MAY_HAVE_OWNED_VAL);
+            }
+        }
+    }
 
     fn has_flag(&self, flag: u8) -> bool {
         self.flags.get() & flag != 0
@@ -416,34 +451,74 @@ impl ArrayBody {
             ArrayData::Packed(OwnedVec::new())
         } else {
             match &self.data {
-                ArrayData::Packed(slots) => ArrayData::Packed(OwnedVec::from_packed_iter(
-                    self.bucket_capacity(),
-                    slots.iter().map(|slot| {
-                        if slot.is_hole() {
-                            ArraySlot::hole()
-                        } else {
-                            ArraySlot::new(dup_bucket_val(source, slot))
-                        }
-                    }),
-                )),
+                ArrayData::Packed(slots) => {
+                    let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
+                        || !self.has_flag(Self::MAY_HAVE_NESTED_ARR);
+                    if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
+                        ArrayData::Packed(slots.clone_packed_scalars_memcpy(self.bucket_capacity()))
+                    } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
+                        ArrayData::Packed(slots.clone_packed_no_refs_memcpy(self.bucket_capacity()))
+                    } else {
+                        ArrayData::Packed(OwnedVec::from_packed_iter(
+                            self.bucket_capacity(),
+                            slots.iter().map(|slot| {
+                                if slot.is_hole() {
+                                    ArraySlot::hole()
+                                } else {
+                                    ArraySlot::new(dup_bucket_val(source, slot))
+                                }
+                            }),
+                        ))
+                    }
+                }
                 ArrayData::Hash(buckets, ix) => {
                     // Deleting a non-tail key leaves a hole. Reserve room for
                     // reinsertion without growing the copy on its first push.
                     let used = buckets.len();
                     let spare =
                         usize::from(used > self.n_live as usize && used < self.bucket_capacity());
-                    let mut copy = OwnedVec::with_capacity(used + spare);
-                    for bucket in buckets.iter() {
-                        let val = if bucket.val.is_hole() {
-                            ArraySlot::hole()
-                        } else {
-                            ArraySlot::new(dup_bucket_val(source, &bucket.val))
-                        };
-                        copy.push(Bucket {
-                            key: ArraySlot::new(bucket.key.clone()),
-                            val,
-                        });
-                    }
+                    let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
+                    let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
+                        || !self.has_flag(Self::MAY_HAVE_NESTED_ARR);
+                    let copy = if scalar_vals {
+                        buckets.clone_hash_scalars_memcpy(used + spare)
+                    } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
+                        buckets.clone_hash_no_refs_memcpy(used + spare)
+                    } else if no_refs {
+                        OwnedVec::from_exact_iter_with_capacity(
+                            used + spare,
+                            buckets.iter().map(|bucket| {
+                                if bucket.val.is_hole() {
+                                    Bucket {
+                                        key: ArraySlot::new(Key::Int(0)),
+                                        val: ArraySlot::hole(),
+                                    }
+                                } else {
+                                    Bucket {
+                                        key: ArraySlot::new(bucket.key.clone()),
+                                        val: ArraySlot::new((*bucket.val).clone()),
+                                    }
+                                }
+                            }),
+                        )
+                    } else {
+                        OwnedVec::from_exact_iter_with_capacity(
+                            used + spare,
+                            buckets.iter().map(|bucket| {
+                                if bucket.val.is_hole() {
+                                    Bucket {
+                                        key: ArraySlot::new(Key::Int(0)),
+                                        val: ArraySlot::hole(),
+                                    }
+                                } else {
+                                    Bucket {
+                                        key: ArraySlot::new(bucket.key.clone()),
+                                        val: ArraySlot::new(dup_bucket_val(source, &bucket.val)),
+                                    }
+                                }
+                            }),
+                        )
+                    };
                     ArrayData::Hash(copy, ix.clone())
                 }
             }
@@ -459,12 +534,16 @@ impl ArrayBody {
             next_free: self.next_free,
             next_free_present: self.next_free_present,
             has_duplicate_keys: self.has_duplicate_keys && !empty,
-            flags: Cell::new(0),
+            flags: Cell::new(if empty {
+                0
+            } else {
+                self.flags.get() & (Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL)
+            }),
             ip: if empty { 0 } else { self.ip },
             generation: self.generation,
             foreach_offset: self.foreach_offset,
             foreach_epoch: self.foreach_epoch,
-            iter_id: self.iter_id,
+            iter_id: Cell::new(self.iter_id()),
             shrink_gen: self.shrink_gen,
             shrink_to: self.shrink_to,
             splice_gen: self.splice_gen,
@@ -486,7 +565,7 @@ fn unshare_ref(v: &Zval) -> Zval {
 
 /// `array_dup_value`: unwrap a reference only this table holds, but keep
 /// one whose value is the table being copied.
-#[inline]
+#[inline(always)]
 fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
     if let Zval::Ref(r) = v
         && r.refcount() == 1
@@ -548,6 +627,19 @@ impl Drop for ArrayBody {
         }
 
         self.bucket_storage = None;
+        // Fast drop when no owned value or promoted value-read was ever stored:
+        // O(1) for packed arrays, and key-only drop (skipping Zval drop glue) for hash arrays.
+        if !self.has_flag(Self::MAY_HAVE_OWNED_VAL) {
+            match &mut self.data {
+                ArrayData::Packed(slots) => slots.clear_scalars_no_drop(),
+                ArrayData::Hash(buckets, _) => buckets.clear_keys_only_no_val_drop(),
+            }
+            return;
+        }
+        // Fast O(1) skip when no nested array or reference was ever stored.
+        if !self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            return;
+        }
         // no nested table: the default glue is one frame deep, so skip the
         // stack allocation (the common case)
         let has_nested = match &self.data {
@@ -688,7 +780,7 @@ fn splice_map_one(
 
 impl ArrayBody {
     pub fn new() -> ArrayBody {
-        Self::with_identity(next_table_id())
+        Self::with_identity(0)
     }
 
     fn placeholder() -> ArrayBody {
@@ -707,7 +799,7 @@ impl ArrayBody {
             generation: 0,
             foreach_offset: 0,
             foreach_epoch: 0,
-            iter_id: identity,
+            iter_id: Cell::new(identity),
             shrink_gen: 0,
             shrink_to: 0,
             splice_gen: 0,
@@ -725,6 +817,34 @@ impl ArrayBody {
             a.data = ArrayData::Packed(OwnedVec::with_packed_capacity(a.bucket_capacity()));
         }
         a
+    }
+
+    pub fn with_hash_capacity(n: usize) -> ArrayBody {
+        let mut a = ArrayBody::new();
+        a.set_bucket_capacity(n);
+        let cap = a.bucket_capacity();
+        if cap != 0 {
+            a.data = ArrayData::Hash(OwnedVec::with_capacity(cap), HashIndex::with_capacity(cap));
+        }
+        a
+    }
+
+    /// Insert a guaranteed-unique non-numeric string key into a preallocated hash body.
+    #[inline]
+    pub fn insert_unique_str_key(&mut self, key: ZStr, val: Zval) {
+        self.storage_flags.set(self.storage_flags.get() | 0x80);
+        self.note_val(&val);
+        let h = key.array_hash();
+        let ArrayData::Hash(buckets, ix) = &mut self.data else {
+            unreachable!("insert_unique_str_key called on non-hash array");
+        };
+        let p = buckets.len();
+        buckets.push(Bucket {
+            key: ArraySlot::new(Key::Str(key)),
+            val: ArraySlot::new(val),
+        });
+        ix.insert_unique(h, p as u32, |&q| hash_key(&buckets[q as usize].key));
+        self.n_live += 1;
     }
 
     /// A packed list `[v0, v1, ...]`.
@@ -767,7 +887,7 @@ impl ArrayBody {
                 generation: 0,
                 foreach_offset: 0,
                 foreach_epoch: 0,
-                iter_id: next_table_id(),
+                iter_id: Cell::new(0),
                 shrink_gen: 0,
                 shrink_to: 0,
                 splice_gen: 0,
@@ -788,13 +908,28 @@ impl ArrayBody {
         let used = start + n;
         let capacity_shift = Self::capacity_shift(used);
         let capacity = if used == 0 { 0 } else { 1 << capacity_shift };
+        let mut init_flags = 0u8;
         let data = OwnedVec::from_packed_iter(
             capacity,
             (0..used).map(|i| {
                 if i < start {
                     ArraySlot::hole()
                 } else {
-                    ArraySlot::new(vals.next().expect("packed value"))
+                    let v = vals.next().expect("packed value");
+                    match &v {
+                        Zval::Undef
+                        | Zval::Null
+                        | Zval::Bool(_)
+                        | Zval::Long(_)
+                        | Zval::Double(_) => {}
+                        Zval::Arr(_) | Zval::Ref(_) => {
+                            init_flags |= Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL;
+                        }
+                        _ => {
+                            init_flags |= Self::MAY_HAVE_OWNED_VAL;
+                        }
+                    }
+                    ArraySlot::new(v)
                 }
             }),
         );
@@ -804,12 +939,12 @@ impl ArrayBody {
             next_free: used as i64,
             next_free_present: n > 0,
             has_duplicate_keys: false,
-            flags: Cell::new(0),
+            flags: Cell::new(init_flags),
             ip: 0,
             generation: 0,
             foreach_offset: 0,
             foreach_epoch: 0,
-            iter_id: next_table_id(),
+            iter_id: Cell::new(0),
             shrink_gen: 0,
             shrink_to: 0,
             splice_gen: 0,
@@ -864,6 +999,12 @@ impl ArrayBody {
 
     #[inline(always)]
     fn val_slot_mut(&mut self, position: usize) -> &mut ArraySlot<Zval> {
+        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
+        self.val_slot_mut_known(position)
+    }
+
+    #[inline(always)]
+    fn val_slot_mut_known(&mut self, position: usize) -> &mut ArraySlot<Zval> {
         match &mut self.data {
             ArrayData::Packed(slots) => &mut slots[position],
             ArrayData::Hash(buckets, _) => &mut buckets[position].val,
@@ -909,6 +1050,7 @@ impl ArrayBody {
 
     pub(crate) fn bucket_value_mut(&mut self, token: &BucketToken) -> Option<&mut Zval> {
         let position = self.token_position(token)?;
+        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         Some(self.val_slot_mut(position).exclusive_mut())
     }
 
@@ -945,8 +1087,15 @@ impl ArrayBody {
     pub fn foreach_offset(&self) -> i64 {
         self.foreach_offset
     }
+    #[inline]
     pub fn iter_id(&self) -> u64 {
-        self.iter_id
+        let id = self.iter_id.get();
+        if id != 0 {
+            return id;
+        }
+        let fresh = next_table_id();
+        self.iter_id.set(fresh);
+        fresh
     }
     pub fn copy_src(&self) -> Option<usize> {
         self.copy_src.map(NonZeroUsize::get)
@@ -977,7 +1126,7 @@ impl ArrayBody {
         } else {
             None
         };
-        self.iter_id = old.iter_id;
+        self.iter_id.set(old.iter_id.get());
         self.generation = old.generation.wrapping_add(1);
         self.foreach_offset = old.foreach_offset;
         self.foreach_epoch = old.foreach_epoch;
@@ -990,14 +1139,14 @@ impl ArrayBody {
     /// and reset the internal pointer, as php_splice does.
     pub fn bump_iter_id(&mut self) {
         self.bucket_storage = None;
-        self.iter_id = next_table_id();
+        self.iter_id.set(next_table_id());
         self.ip = 0;
     }
     pub fn rebuilt_with_foreach_offset(&self, mut out: ArrayBody, offset: i64) -> ArrayBody {
         out.generation = self.generation.wrapping_add(1);
         out.foreach_offset = self.foreach_offset + offset;
         out.foreach_epoch = self.foreach_epoch.wrapping_add(1);
-        out.iter_id = self.iter_id;
+        out.iter_id.set(self.iter_id());
         out.shrink_gen = self.shrink_gen;
         out.shrink_to = self.shrink_to;
         out.splice_gen = self.splice_gen;
@@ -1013,7 +1162,7 @@ impl ArrayBody {
     /// publish the cursor remap. A reassigned variable is a different table
     /// and does not come through here.
     pub fn note_splice(&mut self, old: &ArrayBody, map: CursorPositions) {
-        self.iter_id = old.iter_id;
+        self.iter_id.set(old.iter_id.get());
         self.generation = old.generation.wrapping_add(1);
         self.foreach_offset = old.foreach_offset;
         self.foreach_epoch = old.foreach_epoch;
@@ -1193,10 +1342,12 @@ impl ArrayBody {
     #[inline]
     pub fn get_mut(&mut self, k: &Key) -> Option<&mut Zval> {
         let p = self.find_pos(k)?;
+        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         Some(self.val_slot_mut(p).exclusive_mut())
     }
     pub fn get_str_mut(&mut self, k: &[u8]) -> Option<&mut Zval> {
         let p = self.find_str_pos(k)?;
+        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         Some(self.val_slot_mut(p).exclusive_mut())
     }
 
@@ -1303,6 +1454,7 @@ impl ArrayBody {
     }
 
     fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {
+        self.note_val(&val);
         self.maybe_compact();
         let ArrayData::Hash(buckets, ix) = &mut self.data else {
             unreachable!("hash_insert_new called on packed array");
@@ -1320,8 +1472,9 @@ impl ArrayBody {
 
     /// Insert or overwrite; returns the slot.
     pub fn set(&mut self, k: Key, v: Zval) -> &mut Zval {
+        self.note_val(&v);
         let p = self.lookup_or_insert(k, Zval::Null).0;
-        let slot = self.val_slot_mut(p).exclusive_mut();
+        let slot = self.val_slot_mut_known(p).exclusive_mut();
         *slot = v;
         slot
     }
@@ -1350,7 +1503,16 @@ impl ArrayBody {
         if index != pos as i64 || pos >= capacity || pos == slots.capacity() {
             return None;
         }
-        slots.push(ArraySlot::new(value()));
+        let v = value();
+        let add_flags = match &v {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => 0,
+            Zval::Arr(_) | Zval::Ref(_) => Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL,
+            _ => Self::MAY_HAVE_OWNED_VAL,
+        };
+        slots.push(ArraySlot::new(v));
+        if add_flags != 0 {
+            self.set_flag(add_flags);
+        }
         self.storage_flags.set(self.storage_flags.get() | 0x80);
         self.n_live += 1;
         self.next_free = index + 1;
@@ -1368,6 +1530,7 @@ impl ArrayBody {
     /// The caller has checked that the key is absent under this same borrow.
     fn insert_missing(&mut self, k: Key, value: Zval) -> usize {
         self.storage_flags.set(self.storage_flags.get() | 0x80);
+        self.note_val(&value);
         if let Key::Int(i) = k {
             self.bump_next_free(i);
             if let ArrayData::Packed(slots) = &self.data
@@ -1399,6 +1562,7 @@ impl ArrayBody {
     }
 
     pub fn entry_at_pos_mut(&mut self, p: usize) -> &mut Zval {
+        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         self.val_slot_mut(p).exclusive_mut()
     }
 
@@ -1749,6 +1913,7 @@ impl ArrayBody {
         p: usize,
         update: impl FnOnce(&Key, &mut Zval) -> R,
     ) -> Option<R> {
+        self.set_flag(Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL);
         match &mut self.data {
             ArrayData::Packed(slots) => {
                 let slot = slots.get_mut(p).filter(|s| !s.is_undef())?;
@@ -1825,7 +1990,7 @@ impl ArrayBody {
             self.generation,
             self.foreach_offset,
             self.foreach_epoch,
-            self.iter_id,
+            self.iter_id(),
             self.shrink_gen,
             self.shrink_to,
             self.splice_gen,
@@ -1835,7 +2000,7 @@ impl ArrayBody {
         self.generation = generation;
         self.foreach_offset = foreach_offset;
         self.foreach_epoch = foreach_epoch;
-        self.iter_id = iter_id;
+        self.iter_id.set(iter_id);
         self.shrink_gen = shrink_gen;
         self.shrink_to = shrink_to;
         self.splice_gen = splice_gen;

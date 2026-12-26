@@ -3889,7 +3889,32 @@ impl Vm<'_> {
             let inst = crate::builtins::lazy::get_instance(o);
             return self.std_array_cast(&inst);
         }
-        let ce = o.ce().clone();
+        let ce = o.ce();
+        // Fast path: plain object with no dynamic properties and no custom
+        // property order. Declared property mangled names are guaranteed
+        // unique and non-numeric, so build the Hash table in one pass.
+        if o.dyn_props.borrow().is_none()
+            && o.cold
+                .borrow()
+                .as_ref()
+                .is_none_or(|c| c.prop_order.is_none())
+        {
+            let props = o.props.borrow();
+            let mut out = ZArray::with_hash_capacity(ce.slots.len());
+            for info in &ce.slots {
+                let v = &props[info.slot as usize];
+                if v.is_undef() {
+                    continue;
+                }
+                let v = match v {
+                    Zval::Ref(r) if r.refcount() == 1 => r.get(),
+                    v => v.clone(),
+                };
+                out.insert_unique_str_key(mangle_prop_name(info), v);
+            }
+            return out;
+        }
+        let ce = ce.clone();
         // a dynamic property builds the properties hash, and that path keeps
         // the reference (`proptable_to_symtable`)
         let unwrap_sole = o.dyn_props.borrow().is_none();
@@ -4288,20 +4313,32 @@ pub(crate) enum MethodLookup {
 
 /// Mangled property name: "\0Class\0name" (private), "\0*\0name" (protected).
 pub fn mangle_prop_name(info: &PropInfo) -> ZStr {
-    if info.flags & acc::PRIVATE != 0 {
-        let c = crate::class::class_by_id(info.ce);
-        let mut v = vec![0u8];
-        v.extend_from_slice(&c.name);
-        v.push(0);
-        v.extend_from_slice(&info.name);
-        ZStr::new(v)
-    } else if info.flags & acc::PROTECTED != 0 {
-        let mut v = b"\0*\0".to_vec();
-        v.extend_from_slice(&info.name);
-        ZStr::new(v)
-    } else {
-        info.name.clone()
+    if info.flags & (acc::PRIVATE | acc::PROTECTED) == 0 {
+        return info.name.clone();
     }
+    info.mangled_name
+        .get_or_init(|| {
+            let s = if info.flags & acc::PRIVATE != 0 {
+                let c = crate::class::class_by_id(info.ce);
+                let cname = c.name.as_bytes();
+                let pname = info.name.as_bytes();
+                let mut buf = Vec::with_capacity(2 + cname.len() + pname.len());
+                buf.push(0);
+                buf.extend_from_slice(cname);
+                buf.push(0);
+                buf.extend_from_slice(pname);
+                ZStr::from_slice(&buf)
+            } else {
+                let pname = info.name.as_bytes();
+                let mut buf = Vec::with_capacity(3 + pname.len());
+                buf.extend_from_slice(b"\0*\0");
+                buf.extend_from_slice(pname);
+                ZStr::from_slice(&buf)
+            };
+            let _ = s.array_hash();
+            s
+        })
+        .clone()
 }
 
 /// Split a mangled name into (class or "*", name).

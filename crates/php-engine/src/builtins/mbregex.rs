@@ -671,7 +671,7 @@ fn ereg_replace(vm: &mut Vm, a: &mut CallArgs, icase: bool, is_callable: bool) -
                     subpats.push(Zval::Str(v));
                 }
                 add_names(&re, &regs, &s, &mut subpats);
-                let r = vm.invoke_call(super::array::clone_call(call), vec![Zval::arr(subpats)]);
+                let r = vm.invoke_call_fixed(call, [Zval::arr(subpats)]);
                 match r {
                     Some(v) if vm.exception.is_none() => {
                         if let Some(st) = vm.to_zstr(&v.deref()) {

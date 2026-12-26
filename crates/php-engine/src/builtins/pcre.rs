@@ -1328,7 +1328,7 @@ fn replace_impl(
                             m.md.mark(),
                             *flags,
                         );
-                        let r = vm.invoke_call(super::array::clone_call(call), vec![Zval::arr(a)]);
+                        let r = vm.invoke_call_fixed(call, [Zval::arr(a)]);
                         let r = match r {
                             Some(Zval::Str(st)) => Some(st),
                             Some(v) => {

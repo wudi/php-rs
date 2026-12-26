@@ -1427,6 +1427,7 @@ impl Vm<'_> {
                 attrs: pd.attrs,
                 doc: pd.doc,
                 origin: id,
+                mangled_name: std::cell::OnceCell::new(),
             });
             if !is_static {
                 if reuse {

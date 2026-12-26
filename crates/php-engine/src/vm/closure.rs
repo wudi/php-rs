@@ -15,6 +15,7 @@ use crate::compile::stmt::{
 };
 use crate::func::{Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::heap_allocation::FixedHeader;
+use crate::kernel::rc::KernelRc;
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
 use crate::types::{TypeDecl, mask};
@@ -33,13 +34,13 @@ struct StaticVariables {
 /// duplicates the function's table; a fake closure shares it with the
 /// function it was made from (create_closure_ex).
 #[derive(Clone)]
-pub struct Statics(Rc<StaticVariables>);
+pub struct Statics(KernelRc<StaticVariables>);
 
 impl Statics {
     fn new(values: ValueBuffer) -> Self {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        Self(Rc::new(StaticVariables {
+        Self(KernelRc::new(StaticVariables {
             values: RefCell::new(values),
             _allocation: allocation,
         }))
@@ -56,7 +57,7 @@ impl Statics {
     }
 
     pub(crate) fn identity(&self) -> usize {
-        Rc::as_ptr(&self.0) as usize
+        KernelRc::as_ptr(&self.0) as usize
     }
 }
 
@@ -103,20 +104,34 @@ pub struct ClosurePayload {
     _allocation: FixedHeader<CLOSURE_REQUEST>,
 }
 
+/// Slab-backed handle for `Extra::Closure` (8 bytes, zero OS malloc/free).
+#[repr(transparent)]
+pub struct ClosureHandle(KernelRc<ClosurePayload>);
+
+impl Deref for ClosureHandle {
+    type Target = ClosureData;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0.data
+    }
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<Statics>() == size_of::<usize>());
     assert!(size_of::<ClosureData>() == CLOSURE_REQUEST);
+    assert!(size_of::<ClosureHandle>() == size_of::<usize>());
 };
 
 impl ClosurePayload {
-    pub(crate) fn boxed(data: ClosureData) -> Box<Self> {
+    pub(crate) fn boxed(data: ClosureData) -> ClosureHandle {
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
-        Box::new(Self {
+        ClosureHandle(KernelRc::new(Self {
             data,
             _allocation: allocation,
-        })
+        }))
     }
 }
 
@@ -161,6 +176,7 @@ impl Vm<'_> {
         let Extra::Closure(closure) = &mut *extra else {
             unreachable!("transfer allocated a Closure shell");
         };
+        let closure = KernelRc::get_mut(&mut closure.0).expect("unique closure payload");
         closure.data.this = bound;
         let mut statics = closure.data.statics.borrow_mut();
         for value in values {

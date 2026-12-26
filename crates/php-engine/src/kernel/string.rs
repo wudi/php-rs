@@ -303,6 +303,23 @@ impl StringHandle {
         Self::alloc_with_bytes(bytes, bytes.len(), StringViewFlags::Plain)
     }
 
+    /// Allocate a single inline slab string copying `src[..prefix]` verbatim
+    /// and mapping `src[prefix..]` through `map` (zero intermediate `Vec` / OS `malloc`).
+    #[inline]
+    pub(crate) fn from_mapped_bytes(src: &[u8], prefix: usize, map: &[u8; 256]) -> Self {
+        let len = src.len();
+        let out = Self::alloc_with_bytes(&src[..prefix], len, StringViewFlags::Plain);
+        // SAFETY: `out` is fresh, uniquely owned, and has capacity >= `len`.
+        unsafe {
+            let data = out.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            for (i, &b) in src[prefix..].iter().enumerate() {
+                *data.add(prefix + i) = map[b as usize];
+            }
+            (*out.ptr.as_ptr()).len = u32::try_from(len).expect("string length exceeds u32::MAX");
+        }
+        out
+    }
+
     /// Allocate the complete result and initialize the prefix in one step.
     #[inline]
     pub(crate) fn concat(left: &[u8], right: &[u8]) -> Self {

@@ -1928,6 +1928,9 @@ impl Vm<'_> {
         let mut any_dtor = false;
         let mut any_weak_or_lazy = false;
         'grey: for root in 0..root_count {
+            if nodes[root].color == Color::Grey {
+                continue;
+            }
             stack.push(root as u32);
             while let Some(ku) = stack.pop() {
                 let k = ku as usize;
@@ -1969,12 +1972,19 @@ impl Vm<'_> {
                                     child.gc_mark.set(ck);
                                     let heap_rc = KernelRc::strong_count(child.rc()) as isize;
                                     nodes.push(FastGcNode {
-                                        rc: heap_rc,
+                                        rc: heap_rc - 1,
                                         color: Color::Black,
                                         edge_start: 0,
                                         edge_len: 0,
                                     });
                                     newly_found.push(child.rc().clone());
+                                    stack.push(ck);
+                                } else {
+                                    let cku = ck as usize;
+                                    nodes[cku].rc -= 1;
+                                    if nodes[cku].color != Color::Grey {
+                                        stack.push(ck);
+                                    }
                                 }
                                 edges.push(ck);
                             }
@@ -1997,13 +2007,6 @@ impl Vm<'_> {
                 let edge_end = edges.len();
                 nodes[k].edge_start = edge_start;
                 nodes[k].edge_len = (edge_end - edge_start as usize) as u32;
-                for &edge in &edges[edge_start as usize..edge_end] {
-                    let ck = edge as usize;
-                    nodes[ck].rc -= 1;
-                    if nodes[ck].color != Color::Grey {
-                        stack.push(ck as u32);
-                    }
-                }
             }
         }
 
@@ -2159,6 +2162,9 @@ impl Vm<'_> {
 
         // Phase 4: collect_white.
         for &start in starts.iter() {
+            if nodes[start as usize].color != Color::White {
+                continue;
+            }
             stack.push(start);
             while let Some(ku) = stack.pop() {
                 let k = ku as usize;
@@ -2171,17 +2177,21 @@ impl Vm<'_> {
                 let s = nodes[k].edge_start as usize;
                 let e = s + nodes[k].edge_len as usize;
                 for &cku in edges[s..e].iter().rev() {
-                    stack.push(cku);
+                    if nodes[cku as usize].color == Color::White {
+                        stack.push(cku);
+                    }
                 }
             }
         }
 
-        // Committed to fast collection! Clear `gc_idx` and `gc_mark` now.
-        for o in objs.iter().take(root_count).flatten() {
-            o.gc_idx.set(0);
-        }
-        for o in objs.iter().flatten() {
-            o.gc_mark.set(u32::MAX);
+        // Committed to fast collection! Clear `gc_idx` and `gc_mark` in a single pass.
+        for (idx, o) in objs.iter().enumerate() {
+            if let Some(o) = o {
+                if idx < root_count {
+                    o.gc_idx.set(0);
+                }
+                o.gc_mark.set(u32::MAX);
+            }
         }
 
         set_flag(GC_FLAG_COLLECTING, true);
@@ -2194,6 +2204,9 @@ impl Vm<'_> {
         if count > 1 {
             release_order.reserve(count);
             for &root in starts.iter().chain(garbage.iter()) {
+                if nodes[root as usize].color != Color::Dead {
+                    continue;
+                }
                 rel_stack.push(root as u64);
                 while let Some(action) = rel_stack.pop() {
                     if action & REL_FINISH != 0 {

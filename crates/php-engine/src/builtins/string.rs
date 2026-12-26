@@ -2647,6 +2647,69 @@ fn strtr_candidates(input: &[u8], map: &ZArray) -> Option<Vec<Vec<u8>>> {
 // string.c: php_strtr_array_ex. Match longest keys against the original
 // input. Convert only the selected replacement, once per occurrence.
 fn strtr_map(vm: &mut Vm, input: ZStr, map: &ZArray) -> Zval {
+    // Zero-allocation fast path for small 1-byte-key string maps (e.g., Guzzle's
+    // `['=' => '%3D', '&' => '%26', '+' => '%2B']`): avoids ArraySlot promotion,
+    // Vec allocations, sorting, and 1 KiB lookup tables.
+    let n = map.len();
+    if (2..=8).contains(&n) {
+        let mut keys = [0u8; 8];
+        let mut count = 0usize;
+        let all_1byte_str = map
+            .try_for_each_entry(|k, v| {
+                let Key::Str(ks) = k else {
+                    return Err(());
+                };
+                if ks.len() != 1 || !matches!(v, Zval::Str(_)) {
+                    return Err(());
+                }
+                keys[count] = ks.as_bytes()[0];
+                count += 1;
+                Ok(())
+            })
+            .is_ok();
+        if all_1byte_str {
+            let src = input.as_bytes();
+            let active = &keys[..count];
+            let Some(mut pos) = src.iter().position(|b| active.contains(b)) else {
+                return Zval::Str(input);
+            };
+            let mut vals: [Option<ZStr>; 8] = [const { None }; 8];
+            let mut idx = 0usize;
+            let _ = map.try_for_each_entry(|_, v| -> Result<(), ()> {
+                if let Zval::Str(s) = v {
+                    vals[idx] = Some(s.clone());
+                }
+                idx += 1;
+                Ok(())
+            });
+            let mut out = ByteBuffer::with_capacity(src.len() + 8);
+            let mut copied = 0usize;
+            while pos < src.len() {
+                if let Some(kidx) = active.iter().position(|&b| b == src[pos]) {
+                    if pos > copied {
+                        out.extend_from_slice(&src[copied..pos]);
+                    }
+                    if let Some(ref rep) = vals[kidx] {
+                        out.extend_from_slice(rep.as_bytes());
+                    }
+                    if crate::mem::overflow_pending() {
+                        return Zval::Null;
+                    }
+                    pos += 1;
+                    copied = pos;
+                } else {
+                    pos += 1;
+                }
+            }
+            if copied < src.len() {
+                out.extend_from_slice(&src[copied..]);
+            }
+            if crate::mem::overflow_pending() {
+                return Zval::Null;
+            }
+            return Zval::Str(ZStr::from_buffer(out));
+        }
+    }
     // Keep slot versions until a match needs conversion. Index by the
     // first byte so that misses never hash a long prefix of the input.
     let mut rules = Vec::new();
@@ -2819,10 +2882,7 @@ pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
     let Some(first) = bytes.iter().position(|&b| map[b as usize] != b) else {
         return Zval::Str(input.clone());
     };
-    let mut out = Vec::with_capacity(bytes.len());
-    out.extend_from_slice(&bytes[..first]);
-    out.extend(bytes[first..].iter().map(|&b| map[b as usize]));
-    zs(out)
+    Zval::Str(ZStr::from_mapped_bytes(bytes, first, map))
 }
 
 fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {

@@ -393,6 +393,42 @@ impl<T> KernelVec<T> {
         }
     }
 
+    /// Extend from an `ExactSizeIterator` using direct pointer writes and a
+    /// single length update on drop (zero per-element capacity checks).
+    #[inline]
+    pub(crate) fn extend_exact(&mut self, iter: impl ExactSizeIterator<Item = T>) {
+        let add = iter.len();
+        if add == 0 {
+            return;
+        }
+        self.reserve(add);
+        struct Guard<'a, T> {
+            vec: &'a mut KernelVec<T>,
+            len: usize,
+        }
+        impl<T> Drop for Guard<'_, T> {
+            #[inline(always)]
+            fn drop(&mut self) {
+                self.vec.len = self.len;
+            }
+        }
+        let start = self.len;
+        let base = self.ptr.as_ptr();
+        let mut guard = Guard {
+            vec: self,
+            len: start,
+        };
+        let mut cur = start;
+        for item in iter {
+            debug_assert!(cur < guard.vec.cap);
+            unsafe {
+                base.add(cur).write(item);
+            }
+            cur += 1;
+            guard.len = cur;
+        }
+    }
+
     #[inline]
     pub(crate) fn resize_with(&mut self, count: usize, mut f: impl FnMut() -> T) {
         if count <= self.len {
@@ -550,6 +586,165 @@ impl KernelVec<crate::zval::Zval> {
             }
         }
         self.len = new_len;
+    }
+}
+
+impl KernelVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
+    /// Drop-free O(1) clear when the caller guarantees every slot holds a
+    /// hole or non-owning inline scalar `Zval` (`Undef`, `Null`, `Bool`, `Long`, `Double`).
+    #[inline(always)]
+    pub(crate) fn clear_scalars_no_drop(&mut self) {
+        debug_assert!(self.as_slice().iter().all(|slot| {
+            slot.is_hole()
+                || matches!(
+                    &**slot,
+                    Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                )
+        }));
+        self.len = 0;
+    }
+
+    /// Bulk-copy a packed scalar-only slot vector with a single `memcpy` and
+    /// zero per-element branching. Caller guarantees every slot is an inline
+    /// scalar or hole (never `Repr::Read` or an owning `Zval`).
+    #[inline]
+    pub(crate) fn clone_packed_scalars_memcpy(&self, capacity: usize) -> Self {
+        debug_assert!(capacity >= self.len);
+        let mut out = Self::new();
+        out.set_packed_flag(true);
+        out.reserve_exact(capacity);
+        let len = self.len;
+        if len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), out.ptr.as_ptr(), len);
+            }
+            out.len = len;
+        }
+        out
+    }
+
+    /// Bulk-copy a packed slot vector via a single `memcpy` followed by a tight
+    /// refcount bump for owning values. Caller guarantees no slot is `Repr::Read`
+    /// and no slot holds a sole `Zval::Ref` requiring unwrapping.
+    #[inline]
+    pub(crate) fn clone_packed_no_refs_memcpy(&self, capacity: usize) -> Self {
+        debug_assert!(capacity >= self.len);
+        let mut out = Self::new();
+        out.set_packed_flag(true);
+        out.reserve_exact(capacity);
+        let len = self.len;
+        if len > 0 {
+            let dst = out.ptr.as_ptr();
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
+                for i in 0..len {
+                    let s = &*dst.add(i);
+                    if !s.is_hole() {
+                        bump_zval_refcount(s);
+                    }
+                }
+            }
+            out.len = len;
+        }
+        out
+    }
+}
+
+impl KernelVec<crate::array::Bucket> {
+    /// Drop only `bucket.key` for each bucket and set `len = 0`, skipping
+    /// `drop_glue::<ArraySlot<Zval>>` when the caller guarantees every `val`
+    /// is an inline scalar or hole.
+    #[inline]
+    pub(crate) fn clear_keys_only_no_val_drop(&mut self) {
+        let len = self.len;
+        if len == 0 {
+            return;
+        }
+        let base = self.ptr.as_ptr();
+        self.len = 0;
+        for i in 0..len {
+            unsafe {
+                let b = &mut *base.add(i);
+                debug_assert!(
+                    b.val.is_hole()
+                        || matches!(
+                            &*b.val,
+                            Zval::Undef
+                                | Zval::Null
+                                | Zval::Bool(_)
+                                | Zval::Long(_)
+                                | Zval::Double(_)
+                        )
+                );
+                ptr::drop_in_place(&mut b.key);
+            }
+        }
+    }
+
+    /// Bulk-copy a scalar-valued bucket vector via a single `memcpy` followed
+    /// by a tight refcount bump for string keys. Caller guarantees every `key`
+    /// is `Repr::Inline` and every `val` is an inline scalar or hole.
+    #[inline]
+    pub(crate) fn clone_hash_scalars_memcpy(&self, capacity: usize) -> Self {
+        debug_assert!(capacity >= self.len);
+        let mut out = Self::new();
+        out.reserve_exact(capacity);
+        let len = self.len;
+        if len > 0 {
+            let dst = out.ptr.as_ptr();
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
+                for i in 0..len {
+                    let b = &*dst.add(i);
+                    if let crate::array::Key::Str(s) = &*b.key {
+                        std::mem::forget(s.clone());
+                    }
+                }
+            }
+            out.len = len;
+        }
+        out
+    }
+
+    /// Bulk-copy a bucket vector via a single `memcpy` followed by a tight
+    /// refcount bump for string keys and owning values. Caller guarantees no
+    /// slot is `Repr::Read` and no value holds a sole `Zval::Ref`.
+    #[inline]
+    pub(crate) fn clone_hash_no_refs_memcpy(&self, capacity: usize) -> Self {
+        debug_assert!(capacity >= self.len);
+        let mut out = Self::new();
+        out.reserve_exact(capacity);
+        let len = self.len;
+        if len > 0 {
+            let dst = out.ptr.as_ptr();
+            unsafe {
+                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
+                for i in 0..len {
+                    let b = &*dst.add(i);
+                    if let crate::array::Key::Str(s) = &*b.key {
+                        std::mem::forget(s.clone());
+                    }
+                    if !b.val.is_hole() {
+                        bump_zval_refcount(&b.val);
+                    }
+                }
+            }
+            out.len = len;
+        }
+        out
+    }
+}
+
+#[inline(always)]
+fn bump_zval_refcount(v: &Zval) {
+    match v {
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
+        Zval::Str(s) => std::mem::forget(s.clone()),
+        Zval::Arr(a) => std::mem::forget(a.clone()),
+        Zval::Obj(o) => std::mem::forget(o.clone()),
+        Zval::Ref(r) => std::mem::forget(r.clone()),
+        Zval::Resource(r) => std::mem::forget(r.clone()),
+        Zval::Indirect(p) => std::mem::forget(p.clone()),
     }
 }
 

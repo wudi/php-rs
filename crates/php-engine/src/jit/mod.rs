@@ -121,7 +121,7 @@ fn method_hot_threshold(vm: &Vm<'_>) -> u16 {
     not(target_os = "wasi"),
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
-const MAX_MATERIALIZATION_DEPTH: usize = 4;
+const MAX_MATERIALIZATION_DEPTH: usize = 12;
 
 /// Iterations before OSR compiles a hot loop.
 #[cfg(all(
@@ -263,6 +263,7 @@ enum FramelessState {
 ))]
 pub(crate) struct OpArrayJit {
     has_loops: bool,
+    has_compiled_loop: Cell<bool>,
     dirty: Cell<bool>,
     published: Cell<bool>,
     loops: RefCell<Vec<LoopSlot>>,
@@ -271,6 +272,10 @@ pub(crate) struct OpArrayJit {
     pic_recompiles: Cell<u8>,
     method_hits: Cell<u16>,
     method_recompiles: Cell<u8>,
+    /// Fast steady-state Framed `MethodEntryFn` pointer (`0` while cold/recompiling/loop-backed).
+    method_entry: Cell<usize>,
+    method_inline_return: Cell<bool>,
+    method_needs_cold_check: Cell<bool>,
     method_state: RefCell<MethodState>,
     /// Retired compiled methods kept alive until request end so recursive
     /// activations still executing old code/metadata never see freed memory.
@@ -303,6 +308,7 @@ impl OpArrayJit {
         if !enabled() {
             return Self {
                 has_loops: false,
+                has_compiled_loop: Cell::new(false),
                 dirty: Cell::new(false),
                 published: Cell::new(false),
                 loops: RefCell::new(Vec::new()),
@@ -311,6 +317,9 @@ impl OpArrayJit {
                 pic_recompiles: Cell::new(0),
                 method_hits: Cell::new(0),
                 method_recompiles: Cell::new(0),
+                method_entry: Cell::new(0),
+                method_inline_return: Cell::new(false),
+                method_needs_cold_check: Cell::new(false),
                 method_state: RefCell::new(MethodState::Unsupported),
                 retired_methods: RefCell::new(Vec::new()),
                 frameless_entry: Cell::new(0),
@@ -352,6 +361,7 @@ impl OpArrayJit {
         let has_loops = !found.is_empty();
         Self {
             has_loops,
+            has_compiled_loop: Cell::new(false),
             dirty: Cell::new(false),
             published: Cell::new(false),
             loops: RefCell::new(found),
@@ -360,6 +370,9 @@ impl OpArrayJit {
             pic_recompiles: Cell::new(0),
             method_hits: Cell::new(0),
             method_recompiles: Cell::new(0),
+            method_entry: Cell::new(0),
+            method_inline_return: Cell::new(false),
+            method_needs_cold_check: Cell::new(false),
             method_state: RefCell::new(MethodState::Cold),
             retired_methods: RefCell::new(Vec::new()),
             frameless_entry: Cell::new(0),
@@ -430,13 +443,7 @@ impl OpArrayJit {
         if existing != 0 {
             return existing;
         }
-        if self.has_loops
-            && self
-                .loops
-                .borrow()
-                .iter()
-                .any(|slot| matches!(slot.state, LoopState::Compiled(_)))
-        {
+        if self.has_compiled_loop.get() {
             return 0;
         }
         if !matches!(*self.frameless_state.borrow(), FramelessState::Cold) {
@@ -478,6 +485,27 @@ impl OpArrayJit {
     #[inline(always)]
     pub(crate) fn frameless_entry_ptr(&self) -> *const usize {
         self.frameless_entry.as_ptr() as *const usize
+    }
+
+    /// Increment frameless hotness and compile `frameless_entry` on demand when
+    /// called from `jit_call_user_framed_direct`, so callees graduate to the
+    /// 7-instruction frameless ABI instead of staying on the framed path forever.
+    #[inline]
+    pub(crate) fn maybe_compile_frameless(
+        &self,
+        vm: &Vm<'_>,
+        func: &FuncRef,
+        oa_ref: &crate::opcode::OpArrayRef,
+        scope: Option<&std::rc::Rc<crate::class::ClassEntry>>,
+        this_obj: Option<&ZObj>,
+    ) {
+        if self.frameless_entry.get() != 0 || self.frameless_pause.get() != 0 {
+            return;
+        }
+        if matches!(&*self.frameless_state.borrow(), FramelessState::Unsupported) {
+            return;
+        }
+        let _ = self.get_or_compile_frameless(vm, func, oa_ref, scope.cloned(), this_obj);
     }
 
     const EXIT_THRESHOLD: u32 = 16;
@@ -570,6 +598,19 @@ impl OpArrayJit {
     // A caller can still be executing the previous version on a suspended
     // or recursive stack, even when publishing its replacement failed.
     fn replace_method_state(&self, state: MethodState) {
+        match &state {
+            MethodState::Compiled(m) if !self.has_compiled_loop.get() => {
+                self.method_entry.set(m.entry as usize);
+                self.method_inline_return.set(m.can_inline_return);
+                self.method_needs_cold_check
+                    .set(self.method_recompiles.get() < 2 && !m.cold_sites.is_empty());
+            }
+            _ => {
+                self.method_entry.set(0);
+                self.method_inline_return.set(false);
+                self.method_needs_cold_check.set(false);
+            }
+        }
         if let MethodState::Compiled(previous) = self.method_state.replace(state) {
             self.retired_methods.borrow_mut().push(previous);
         }
@@ -610,6 +651,7 @@ impl OpArrayJit {
     pub(crate) fn clear(&self) {
         if self.dirty.replace(false) {
             self.published.set(false);
+            self.has_compiled_loop.set(false);
             for slot in self.loops.borrow_mut().iter_mut() {
                 slot.hits = 0;
                 slot.fails = 0;
@@ -626,6 +668,9 @@ impl OpArrayJit {
             });
             self.method_hits.set(0);
             self.method_recompiles.set(0);
+            self.method_entry.set(0);
+            self.method_inline_return.set(false);
+            self.method_needs_cold_check.set(false);
             *self.method_state.borrow_mut() = if enabled() {
                 MethodState::Cold
             } else {
@@ -660,13 +705,7 @@ impl OpArrayJit {
         if !self.check_or_bind_scope(scope.as_ref().map(|s| s.id)) {
             return None;
         }
-        if self.has_loops
-            && self
-                .loops
-                .borrow()
-                .iter()
-                .any(|slot| matches!(slot.state, LoopState::Compiled(_)))
-        {
+        if self.has_compiled_loop.get() {
             return None;
         }
         let recompile_cold = {
@@ -736,18 +775,27 @@ impl OpArrayJit {
         if vm.jit_materialization_depth >= MAX_MATERIALIZATION_DEPTH {
             return None;
         }
-        let oa: &OpArray = oa_ref;
         if !self.check_or_bind_scope(vm.frames[fi].scope.as_ref().map(|s| s.id)) {
             return None;
         }
+        let fast_entry = self.method_entry.get();
+        if fast_entry != 0 {
+            if self.method_inline_return.get() && !can_inline_return_caller {
+                return None;
+            }
+            let skip_cold = !self.method_needs_cold_check.get() || {
+                let hits = self.method_hits.get().wrapping_add(1);
+                self.method_hits.set(hits);
+                (hits & 63) != 0 || start_ip > vm.frames[fi].func.num_params()
+            };
+            if skip_cold {
+                let entry: method_jit::MethodEntryFn = unsafe { std::mem::transmute(fast_entry) };
+                return self.run_compiled_method(vm, fi, entry, start_ip, timeout_countdown);
+            }
+        }
+        let oa: &OpArray = oa_ref;
         // Never shadow an unboxed register-promoted OSR `loop_jit` loop!
-        if self.has_loops
-            && self
-                .loops
-                .borrow()
-                .iter()
-                .any(|slot| matches!(slot.state, LoopState::Compiled(_)))
-        {
+        if self.has_compiled_loop.get() {
             return None;
         }
         let mut need_recompile = false;
@@ -805,9 +853,9 @@ impl OpArrayJit {
                 // reference is ever omitted. Let a direct caller with a
                 // compatible argument count request that second entry.
                 let refresh_frameless = match &*self.frameless_state.borrow() {
-                    FramelessState::Cold => frame
-                        .func
-                        .accepts_positional_values(frame.func.num_params()),
+                    FramelessState::Cold => frame.func.accepts_positional_values(
+                        (frame.num_args as usize).min(frame.func.num_params()),
+                    ),
                     FramelessState::Compiled(_) => {
                         need_recompile && self.frameless_pause.get() == 0
                     }
@@ -846,6 +894,37 @@ impl OpArrayJit {
             }
         };
 
+        self.run_compiled_method(vm, fi, entry, start_ip, timeout_countdown)
+    }
+
+    #[inline(always)]
+    pub(crate) fn fast_method_entry(
+        &self,
+        scope_id: Option<crate::class::ClassId>,
+    ) -> Option<method_jit::MethodEntryFn> {
+        let fast_entry = self.method_entry.get();
+        if fast_entry == 0 || !self.check_or_bind_scope(scope_id) {
+            return None;
+        }
+        if self.method_needs_cold_check.get() {
+            let hits = self.method_hits.get().wrapping_add(1);
+            self.method_hits.set(hits);
+            if (hits & 63) == 0 {
+                return None;
+            }
+        }
+        Some(unsafe { std::mem::transmute::<usize, method_jit::MethodEntryFn>(fast_entry) })
+    }
+
+    #[inline(always)]
+    pub(crate) fn run_compiled_method(
+        &self,
+        vm: &mut Vm<'_>,
+        fi: usize,
+        entry: method_jit::MethodEntryFn,
+        start_ip: usize,
+        timeout_countdown: &mut u32,
+    ) -> Option<MethodRunOutcome> {
         let slots_ptr = vm.frames[fi].slots.as_mut_ptr();
         let this_ptr = vm.frames[fi]
             .this
@@ -1632,7 +1711,7 @@ impl OpArrayJit {
     /// Cheap backedge check called inside `'pure: loop`: returns `true` when
     /// `target` is ready to enter or compile via OSR.
     #[inline]
-    pub(crate) fn should_osr_at_backedge(&self, target: usize) -> bool {
+    pub(crate) fn should_osr_at_backedge(&self, target: usize, allow_method_osr: bool) -> bool {
         if !self.has_loops {
             return false;
         }
@@ -1641,7 +1720,16 @@ impl OpArrayJit {
             if slot.header_ip as usize == target {
                 return match slot.state {
                     LoopState::Compiled(_) => true,
-                    LoopState::Unsupported => false,
+                    LoopState::Unsupported => {
+                        if !allow_method_osr {
+                            return false;
+                        }
+                        match &*self.method_state.borrow() {
+                            MethodState::Compiled(m) => !m.can_inline_return,
+                            MethodState::Cold => true,
+                            MethodState::Unsupported => false,
+                        }
+                    }
                     LoopState::Cold => {
                         self.dirty.set(true);
                         slot.hits = slot.hits.saturating_add(1);
@@ -1712,6 +1800,8 @@ impl OpArrayJit {
                         loops[slot_idx].last_failed_closure = 0;
                         self.published(vm, oa);
                         loops[slot_idx].state = LoopState::Compiled(f);
+                        self.has_compiled_loop.set(true);
+                        self.method_entry.set(0);
                         f
                     }
                     None => {
@@ -1865,6 +1955,10 @@ mod tests {
         assert!(
             abi.zobj_fast_layout,
             "ZObject direct offsets should be detected"
+        );
+        assert!(
+            abi.zref_fast_layout,
+            "Reference direct offsets should be detected"
         );
     }
 

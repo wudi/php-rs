@@ -139,7 +139,11 @@ impl EntryCursor<'_> {
         let position = body.token_position(&self.bucket)?;
         let value = match &mut body.data {
             ArrayData::Packed(_) => SlotRead::inline(Key::Int(position as i64)),
-            ArrayData::Hash(buckets, _) => buckets[position].key.read(),
+            ArrayData::Hash(buckets, _) => {
+                let k = buckets[position].key.read();
+                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                k
+            }
         };
         Some(ArrayRead {
             value,
@@ -421,6 +425,15 @@ impl ZArray {
         Self::from_body(ArrayBody::with_capacity(n))
     }
 
+    pub(crate) fn with_hash_capacity(n: usize) -> Self {
+        Self::from_body(ArrayBody::with_hash_capacity(n))
+    }
+
+    #[inline]
+    pub(crate) fn insert_unique_str_key(&mut self, key: ZStr, val: Zval) {
+        self.body.borrow_mut().insert_unique_str_key(key, val);
+    }
+
     pub fn from_list(values: Vec<Zval>) -> Self {
         Self::from_body(ArrayBody::from_list(values))
     }
@@ -463,8 +476,9 @@ impl ZArray {
     pub fn get(&self, key: &Key) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
         let position = body.find_pos(key)?;
+        body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
         Some(ArrayRead {
-            value: body.val_slot_mut(position).read(),
+            value: body.val_slot_mut_known(position).read(),
             owner: PhantomData,
         })
     }
@@ -476,8 +490,9 @@ impl ZArray {
     pub fn get_str(&self, key: &[u8]) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
         let position = body.find_str_pos(key)?;
+        body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
         Some(ArrayRead {
-            value: body.val_slot_mut(position).read(),
+            value: body.val_slot_mut_known(position).read(),
             owner: PhantomData,
         })
     }
@@ -519,6 +534,7 @@ impl ZArray {
     ) -> Option<R> {
         let mut body = self.body.borrow_mut();
         let position = body.find_pos(key)?;
+        body.set_flag(ArrayBody::MAY_HAVE_NESTED_ARR | ArrayBody::MAY_HAVE_OWNED_VAL);
         update(body.val_slot_mut(position).unshared_mut()?)
     }
 
@@ -677,7 +693,7 @@ impl ZArray {
         let Some(pos) = body.find_int_pos(index) else {
             return false;
         };
-        Self::overwrite_scalar(body.val_slot_mut(pos), value)
+        Self::overwrite_scalar(body.val_slot_mut_known(pos), value)
     }
 
     /// Produce the replacement only after finding a live bucket. The
@@ -691,9 +707,9 @@ impl ZArray {
     ) -> Option<crate::slot::DisplacedValue> {
         let mut body = self.body.borrow_mut();
         let position = body.find_int_pos(index)?;
-        let slot = body.val_slot_mut(position);
-        let value = replacement(slot)?;
-        Some(slot.displace(value))
+        let value = replacement(body.val_slot(position))?;
+        body.note_val(&value);
+        Some(body.val_slot_mut_known(position).displace(value))
     }
 
     /// Look up an exact property name. Leave the source untouched if the
@@ -706,9 +722,9 @@ impl ZArray {
     ) -> Option<crate::slot::DisplacedValue> {
         let mut body = self.body.borrow_mut();
         let position = body.find_zstr_pos(name)?;
-        let slot = body.val_slot_mut(position);
-        let value = replacement(slot)?;
-        Some(slot.displace(value))
+        let value = replacement(body.val_slot(position))?;
+        body.note_val(&value);
+        Some(body.val_slot_mut_known(position).displace(value))
     }
 
     /// Raw string key, including numeric property names. Array callers
@@ -719,7 +735,123 @@ impl ZArray {
         let Some(position) = body.find_zstr_pos(name) else {
             return false;
         };
-        Self::overwrite_scalar(body.val_slot_mut(position), value)
+        Self::overwrite_scalar(body.val_slot_mut_known(position), value)
+    }
+
+    /// Single-lookup assign for a non-numeric string key on a uniquely-owned array.
+    /// Avoids cloning `key` when updating an existing bucket, and returns `false`
+    /// without mutating if the existing value fails `can_release`.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_set_zstr_releasable(
+        &mut self,
+        key: &ZStr,
+        val: impl FnOnce() -> Zval,
+        can_release: impl FnOnce(&Zval) -> bool,
+    ) -> bool {
+        let displaced = {
+            let mut body = self.body.borrow_mut();
+            if let Some(pos) = body.find_zstr_pos(key) {
+                if !can_release(body.val_slot(pos)) {
+                    return false;
+                }
+                let v = val();
+                body.note_val(&v);
+                Some(body.val_slot_mut_known(pos).displace(v))
+            } else {
+                let v = val();
+                body.insert_missing(Key::Str(key.clone()), v);
+                None
+            }
+        };
+        drop(displaced);
+        true
+    }
+
+    /// Single-lookup assign for an int key on a uniquely-owned array.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_set_int_releasable(
+        &mut self,
+        key: i64,
+        val: impl FnOnce() -> Zval,
+        can_release: impl FnOnce(&Zval) -> bool,
+    ) -> bool {
+        let displaced = {
+            let mut body = self.body.borrow_mut();
+            if let Some(pos) = body.find_int_pos(key) {
+                if !can_release(body.val_slot(pos)) {
+                    return false;
+                }
+                let v = val();
+                body.note_val(&v);
+                Some(body.val_slot_mut_known(pos).displace(v))
+            } else {
+                let v = val();
+                body.insert_missing(Key::Int(key), v);
+                None
+            }
+        };
+        drop(displaced);
+        true
+    }
+
+    /// Single-lookup unset for a non-numeric string key on a uniquely-owned array.
+    /// Returns `true` if absent or removed, `false` if present and not releasable.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_remove_zstr_releasable(
+        &mut self,
+        key: &ZStr,
+        can_release: impl FnOnce(&Zval) -> bool,
+    ) -> bool {
+        let displaced = {
+            let mut body = self.body.borrow_mut();
+            let Some(pos) = body.find_zstr_pos(key) else {
+                return true;
+            };
+            if !can_release(body.val_slot(pos)) {
+                return false;
+            }
+            Some(body.remove_at_displaced(pos))
+        };
+        drop(displaced);
+        true
+    }
+
+    /// Single-lookup unset for an int key on a uniquely-owned array.
+    /// Returns `true` if absent or removed, `false` if present and not releasable.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_remove_int_releasable(
+        &mut self,
+        key: i64,
+        can_release: impl FnOnce(&Zval) -> bool,
+    ) -> bool {
+        let displaced = {
+            let mut body = self.body.borrow_mut();
+            let Some(pos) = body.find_int_pos(key) else {
+                return true;
+            };
+            if !can_release(body.val_slot(pos)) {
+                return false;
+            }
+            Some(body.remove_at_displaced(pos))
+        };
+        drop(displaced);
+        true
     }
 
     /// Single-probe update or insertion for `$arr[$key] = ($arr[$key] ?? default) + delta`
@@ -733,7 +865,7 @@ impl ZArray {
     ) -> bool {
         let mut body = self.body.borrow_for_scalar_overwrite();
         if let Some(position) = body.find_zstr_pos(key) {
-            let slot = body.val_slot_mut(position);
+            let slot = body.val_slot_mut_known(position);
             return match &**slot {
                 Zval::Long(cur) => match cur.checked_add(delta) {
                     Some(next) => Self::overwrite_scalar(slot, Zval::Long(next)),
@@ -774,7 +906,7 @@ impl ZArray {
     ) -> u8 {
         let mut body = self.body.borrow_for_scalar_overwrite();
         if let Some(position) = body.find_str_pos(key) {
-            let slot = body.val_slot_mut(position);
+            let slot = body.val_slot_mut_known(position);
             return match &**slot {
                 Zval::Long(cur) => match cur.checked_add(delta) {
                     Some(next) => u8::from(Self::overwrite_scalar(slot, Zval::Long(next))),
@@ -975,26 +1107,31 @@ impl ZArray {
         match &mut body.data {
             ArrayData::Packed(slots) => {
                 let slot = slots.get_mut(position).filter(|s| !s.is_undef())?;
+                let value = slot.read();
+                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
                 Some(EntryRead {
                     key: ArrayRead {
                         value: SlotRead::inline(Key::Int(position as i64)),
                         owner: PhantomData,
                     },
                     value: ArrayRead {
-                        value: slot.read(),
+                        value,
                         owner: PhantomData,
                     },
                 })
             }
             ArrayData::Hash(buckets, _) => {
                 let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
+                let key = bucket.key.read();
+                let value = bucket.val.read();
+                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
                 Some(EntryRead {
                     key: ArrayRead {
-                        value: bucket.key.read(),
+                        value: key,
                         owner: PhantomData,
                     },
                     value: ArrayRead {
-                        value: bucket.val.read(),
+                        value,
                         owner: PhantomData,
                     },
                 })
@@ -1076,7 +1213,20 @@ impl ZArray {
             }
             ArrayData::Hash(buckets, _) => {
                 let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
-                (bucket.key.read(), &bucket.val)
+                let key = bucket.key.read();
+                let val = if with_value {
+                    Zval::deref(&bucket.val)
+                } else {
+                    Zval::Undef
+                };
+                body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
+                return Some((
+                    ArrayRead {
+                        value: key,
+                        owner: PhantomData,
+                    },
+                    val,
+                ));
             }
         };
         Some((
@@ -1177,8 +1327,10 @@ impl ZArray {
                 }
                 ArrayData::Hash(buckets, _) => {
                     let bucket = buckets.get_mut(position).filter(|b| !b.val.is_undef())?;
+                    let key = bucket.key.read();
+                    body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
                     Some(ArrayRead {
-                        value: bucket.key.read(),
+                        value: key,
                         owner: PhantomData,
                     })
                 }
@@ -1192,9 +1344,14 @@ impl ZArray {
 
     pub fn value_at(&self, position: usize) -> Option<ArrayRead<'_>> {
         let mut body = self.body.borrow_mut();
-        let slot = body.data.val_at_mut(position).filter(|s| !s.is_undef())?;
+        let value = body
+            .data
+            .val_at_mut(position)
+            .filter(|s| !s.is_undef())?
+            .read();
+        body.set_flag(ArrayBody::MAY_HAVE_OWNED_VAL | ArrayBody::HAS_PROMOTED_SLOT);
         Some(ArrayRead {
-            value: slot.read(),
+            value,
             owner: PhantomData,
         })
     }
@@ -1401,10 +1558,9 @@ impl ZArray {
         position: usize,
         value: Zval,
     ) -> crate::slot::DisplacedValue {
-        self.body
-            .borrow_mut()
-            .val_slot_mut(position)
-            .displace(value)
+        let mut body = self.body.borrow_mut();
+        body.note_val(&value);
+        body.val_slot_mut_known(position).displace(value)
     }
 
     pub(crate) fn replace_bucket(
@@ -1416,8 +1572,9 @@ impl ZArray {
         let displaced = {
             let mut body = self.body.borrow_mut();
             body.token_position(token).map(|position| {
-                body.val_slot_mut(position)
-                    .displace(pending.take().unwrap())
+                let v = pending.take().unwrap();
+                body.note_val(&v);
+                body.val_slot_mut_known(position).displace(v)
             })
         };
         displaced.ok_or_else(|| pending.take().unwrap())
@@ -1451,7 +1608,8 @@ impl ZArray {
     pub(crate) fn native_replace(&self, key: Key, value: Zval) -> crate::slot::DisplacedValue {
         let mut body = self.body.borrow_mut();
         if let Some(position) = body.find_pos(&key) {
-            return body.val_slot_mut(position).displace(value);
+            body.note_val(&value);
+            return body.val_slot_mut_known(position).displace(value);
         }
         body.insert_missing(key, value);
         crate::slot::DisplacedValue::from_value(Zval::Null)
@@ -1509,6 +1667,11 @@ impl ZArray {
             }
         }
         debug_assert_eq!(output.len(), end);
+        let propagate =
+            source.flags.get() & (ArrayBody::MAY_HAVE_NESTED_ARR | ArrayBody::MAY_HAVE_OWNED_VAL);
+        if propagate != 0 {
+            dest.set_flag(propagate);
+        }
         dest.storage_flags.set(dest.storage_flags.get() | 0x80);
         dest.n_live += source.n_live;
         dest.set_next_free(end as i64);

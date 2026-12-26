@@ -7,11 +7,12 @@ use std::fmt;
 use std::ops::Deref;
 use std::rc::Rc;
 
+use crate::kernel::rc::KernelRc;
 use crate::zval::{Ty, ZStr, Zval};
 
 /// An owned immutable read. Sharing its storage never clones the PHP value.
 /// A replaced value remains alive until its last reader leaves.
-pub struct ValueRead(Option<Rc<Zval>>);
+pub struct ValueRead(Option<KernelRc<Zval>>);
 
 impl ValueRead {
     pub(crate) const fn undef() -> Self {
@@ -23,7 +24,7 @@ impl ValueRead {
             Self::undef()
         } else {
             let _metadata = crate::mem::pause();
-            Self(Some(Rc::new(value)))
+            Self(Some(KernelRc::new(value)))
         }
     }
 
@@ -44,7 +45,7 @@ impl ValueRead {
     /// Consume an unshared value without introducing a temporary PHP owner.
     pub fn into_value(self) -> Zval {
         match self.0 {
-            Some(value) => Rc::try_unwrap(value).unwrap_or_else(|value| Zval::clone(&value)),
+            Some(value) => KernelRc::try_unwrap(value).unwrap_or_else(|value| Zval::clone(&value)),
             None => Zval::Undef,
         }
     }
@@ -78,6 +79,7 @@ pub struct DisplacedValue(DisplacedRepr);
 enum DisplacedRepr {
     Inline(Zval),
     Version(ValueRead),
+    SharedArray(Rc<Zval>),
 }
 
 impl DisplacedValue {
@@ -86,7 +88,7 @@ impl DisplacedValue {
     }
 
     pub(crate) fn from_shared(value: Rc<Zval>) -> Self {
-        Self(DisplacedRepr::Version(ValueRead(Some(value))))
+        Self(DisplacedRepr::SharedArray(value))
     }
 
     /// Move an unshared value, or copy the PHP value if another reader still
@@ -95,6 +97,9 @@ impl DisplacedValue {
         match self.0 {
             DisplacedRepr::Inline(value) => value,
             DisplacedRepr::Version(value) => value.into_value(),
+            DisplacedRepr::SharedArray(value) => {
+                Rc::try_unwrap(value).unwrap_or_else(|value| Zval::clone(&value))
+            }
         }
     }
 }
@@ -108,12 +113,12 @@ struct SharedSlot {
 /// Removing the owning slot retires this handle; a later insertion has a
 /// different identity even when it uses the same key or vector position.
 #[derive(Clone)]
-pub(crate) struct SlotHandle(Rc<SharedSlot>);
+pub(crate) struct SlotHandle(KernelRc<SharedSlot>);
 
 impl SlotHandle {
     fn new(value: ValueRead) -> Self {
         let _metadata = crate::mem::pause();
-        Self(Rc::new(SharedSlot {
+        Self(KernelRc::new(SharedSlot {
             live: Cell::new(true),
             value: RefCell::new(value),
         }))
