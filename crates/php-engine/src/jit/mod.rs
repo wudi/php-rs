@@ -99,6 +99,7 @@ use crate::zval::Zval;
 thread_local! {
     static TEST_COMPILED_LOOPS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
+    static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_PENDING_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_SCALAR_CALLBACKS: Cell<usize> = const { Cell::new(0) };
@@ -532,10 +533,18 @@ impl OpArrayJit {
                 // successful probe. Start the next pause at the minimum.
                 meta.retry_delay.set(0);
             }
+            let can_refresh = self.frameless_recompiles.get() < 2;
             if exits < Self::EXIT_THRESHOLD {
-                return;
+                // Direct native calls skip get_or_compile_frameless. Sample
+                // their misses too, even if other paths keep paying down the
+                // exit score before the pause threshold is reached.
+                if !can_refresh || !f.cold_sites.should_refresh(&meta.oa, &self.frameless_hits) {
+                    return;
+                }
+                true
+            } else {
+                can_refresh && f.cold_sites.ready(&meta.oa)
             }
-            self.frameless_recompiles.get() < 2 && f.cold_sites.ready(&meta.oa)
         };
         if refresh {
             self.frameless_recompiles
@@ -1180,7 +1189,8 @@ impl OpArrayJit {
         let extra = nargs > params;
         if nargs.min(params) > num_slots as usize
             || (extra
-                && (params != func.num_params()
+                && (func.is_variadic()
+                    || params != func.num_params()
                     || nargs != params + 1
                     || !crate::vm::calls_fast::has_extra_scalar(&vm.frames[fi], sends)))
         {
@@ -1370,7 +1380,9 @@ impl OpArrayJit {
         let extra = N > params;
         if N.min(params) > num_slots as usize
             || (extra
-                && (params != func.num_params() || !crate::vm::Call::extra_scalar(&args, params)))
+                && (func.is_variadic()
+                    || params != func.num_params()
+                    || !crate::vm::Call::extra_scalar(&args, params)))
         {
             return FramelessCallOutcome::Skipped(args);
         }
@@ -2895,6 +2907,86 @@ mod tests {
         );
         assert_eq!(out, "iterator:constructor:120:295");
         assert!(super::TEST_COMPILED_METHODS.get() > before);
+    }
+
+    #[test]
+    fn register_sends_keep_the_called_scope_and_unwind_once() {
+        let before = super::TEST_SHORT_CALLS.get();
+        let out = eval_php(
+            r#"<?php
+            class ParentFrame {
+                function inner($s, int $n) {
+                    static $calls = 0;
+                    ++$calls;
+                    if ($n === 125) throw new Exception($s . $calls);
+                    return static::class . $s . $calls;
+                }
+                function outer($n) { return $this->inner('!', $n); }
+            }
+            class ChildFrame extends ParentFrame {}
+            $c = new ChildFrame;
+            for ($i = 1; $i <= 150; ++$i) {
+                try { $result = $c->outer($i); }
+                catch (Exception $e) { echo $e->getMessage(), ':', $e->getTrace()[1]['function'], ':'; }
+            }
+            echo $result;
+            "#,
+        );
+        assert_eq!(out, "!125:outer:ChildFrame!150");
+        assert!(super::TEST_SHORT_CALLS.get() > before);
+    }
+
+    #[test]
+    fn nested_constructor_reuses_the_allocated_receiver() {
+        let before = super::TEST_COMMITTED_ENTRIES.get();
+        let out = eval_php(
+            r#"<?php
+            class Input {
+                public int $next = 0;
+                function read() { return ++$this->next; }
+                function make($fee) { return new Product($this->read(), $fee); }
+            }
+            class Product {
+                public int $value;
+                function __construct(int $n, int $fee) {
+                    $this->value = $n + $fee;
+                    if ($n === 115) throw new Exception('failed');
+                }
+            }
+            $input = new Input;
+            for ($i = 0; $i < 140; ++$i) {
+                try { $p = $input->make(2); }
+                catch (Exception $e) { echo $e->getTrace()[1]['function'], ':'; }
+            }
+            echo $input->next, ':', $p->value;
+            "#,
+        );
+        assert_eq!(out, "make:140:142");
+        assert!(super::TEST_COMMITTED_ENTRIES.get() > before);
+    }
+
+    #[test]
+    fn native_variadic_tail_survives_a_type_miss() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function collect_tail($base, int ...$values) {
+                    return $base + count($values) + $values[1];
+                }
+                function send_tail($n) { return collect_tail(2, 3, $n); }
+                for ($i = 0; $i < 160; ++$i) $last = send_tail($i);
+                echo $last, ':', send_tail('41'), ':';
+                try { send_tail([]); } catch (TypeError $e) { echo 'type'; }
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"163:45:type");
+        let oa = vm.functions[b"collect_tail".as_slice()].op_array().unwrap();
+        assert_ne!(oa.jit().frameless_entry.get(), 0);
     }
 
     #[test]

@@ -2457,9 +2457,89 @@ unsafe fn jit_call_user_framed_must_complete(
         vm.frames[fi].ip = caller_resume_ip;
     }
     match vm.invoke_call(call, args) {
-        Some(value) => unsafe { finish_direct_call(vm, fi, target, value) },
+        Some(value) => unsafe { finish_direct_call(vm, fi, target.out_ret, value) },
         None => METHOD_EXIT_FRAME_DONE,
     }
+}
+
+#[inline(always)]
+fn can_push_direct_frame(vm: &Vm<'_>, fi: usize) -> bool {
+    vm.can_enter_direct_call()
+        && !vm.exiting
+        && !vm.bailout
+        && !vm.abandoning
+        && vm.frames.len() == fi + 1
+        && (vm.stack_limit == 0 || crate::vm::stack_position() > vm.stack_limit)
+}
+
+/// Immutable part of a monomorphic call. The scope is lexical, while an
+/// implicit receiver still supplies the called class on every invocation.
+pub(super) struct ShortCall {
+    pub(super) func: crate::func::FuncRef,
+    pub(super) oa: crate::opcode::OpArrayRef,
+    pub(super) scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+    pub(super) entry: u32,
+    pub(super) resume: u32,
+    pub(super) line: u32,
+    pub(super) implicit_this: bool,
+    pub(super) moves: u8,
+}
+
+/// Receive up to two positional sends in registers. The caller has checked
+/// the receiver and all values, and can still replay INIT on a guard miss.
+///
+/// # Safety
+/// The first N argument pointers are live. Each move denotes a distinct
+/// writable TMP. The result is a separate, initialized scratch slot.
+pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ShortCall,
+    out: *mut Zval,
+    first: *const Zval,
+    second: *const Zval,
+) -> usize {
+    if !can_push_direct_frame(vm, fi) {
+        return 0;
+    }
+    let this = if site.implicit_this {
+        let Some(receiver) = vm.frames[fi].this.as_ref() else {
+            return 0;
+        };
+        Some(receiver.clone())
+    } else {
+        None
+    };
+    let oa = &site.oa;
+    oa.jit()
+        .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
+    #[cfg(test)]
+    super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
+    let args = [first, second];
+    let slots = vm.slot_pool.frame_with_args(
+        oa.num_slots as usize,
+        (0..N).map(|i| {
+            if site.moves & (1 << i) != 0 {
+                std::mem::take(unsafe { &mut *args[i].cast_mut() })
+            } else {
+                crate::kernel::vec::clone_slot(unsafe { &*args[i] })
+            }
+        }),
+    );
+    vm.frames[fi].ip = site.resume;
+    DirectFrame {
+        func: &site.func,
+        oa,
+        scope: site.scope.clone(),
+        this,
+        entry: site.entry,
+        argc: N as u32,
+        implicit_this: site.implicit_this,
+        is_ctor: false,
+        line: site.line,
+    }
+    .push(vm, slots);
+    unsafe { run_direct_frame(vm, fi, oa, site.entry, site.func.scope, out) }
 }
 
 /// Execute a user function/method directly from a Framed Method JIT caller
@@ -2484,20 +2564,14 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
     let argc = target.argc();
     let caller_resume_ip = target.argc_and_resume as u32;
-    if !vm.can_enter_direct_call()
-        || vm.exiting
-        || vm.bailout
-        || vm.abandoning
-        || vm.frames.len() != fi + 1
-        || (vm.stack_limit != 0 && crate::vm::stack_position() <= vm.stack_limit)
-    {
+    if !can_push_direct_frame(vm, fi) {
         if must_complete {
             return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
         }
         return 0;
     }
     let num_params = func.num_params();
-    if argc > num_params + 1 {
+    if argc > num_params && (func.is_variadic() || argc > num_params + 1) {
         if must_complete {
             return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
         }
@@ -2599,38 +2673,27 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
                 if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
                     vm.run_dtors_safe();
                 }
-                return unsafe { finish_direct_call(vm, fi, target, value) };
+                return unsafe { finish_direct_call(vm, fi, target.out_ret, value) };
             }
         }
     }
     // Every `argv[..argc]` was checked non-Undef above, so `slots[..argc]` has no holes.
     let entry = func.positional_entry(argc as u32);
     let scope_id = scope.as_ref().map(|s| s.id);
-    let called_scope = this
-        .as_ref()
-        .map(|o| o.ce().clone())
-        .or_else(|| scope.clone());
-
-    let child_fi = vm.frames.len();
-    // Keep extra-argument storage out of the initializer so ordinary calls
-    // can construct the frame directly in the reserved vector slot.
-    vm.frames.push_with(|| {
-        crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope)
-    });
-    let frame = &mut vm.frames[child_fi];
-    frame.ip = entry;
-    frame.num_args = argc as u32;
-    frame.this = this;
-    frame.called_scope = called_scope;
-    frame.flags |= crate::vm::fflags::NESTED;
-    if implicit_this {
-        frame.flags |= crate::vm::fflags::BORROWED_THIS;
+    DirectFrame {
+        func,
+        oa,
+        scope,
+        this,
+        entry,
+        argc: argc as u32,
+        implicit_this,
+        is_ctor,
+        line: target.call_line,
     }
-    if is_ctor {
-        frame.flags |= crate::vm::fflags::CTOR;
-    }
-    frame.call_line = target.call_line;
+    .push(vm, slots);
     if extra {
+        let frame = &mut vm.frames[fi + 1];
         if crate::vm::Call::extra_scalar(&frame.slots, count) {
             frame.flags |= crate::vm::fflags::EXTRA_SCALAR;
         } else {
@@ -2638,6 +2701,73 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         }
     }
 
+    unsafe { run_direct_frame(vm, fi, oa, entry, scope_id, target.out_ret) }
+}
+
+struct DirectFrame<'a> {
+    func: &'a crate::func::FuncRef,
+    oa: &'a crate::opcode::OpArrayRef,
+    scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
+    this: Option<ZObj>,
+    entry: u32,
+    argc: u32,
+    implicit_this: bool,
+    is_ctor: bool,
+    line: u32,
+}
+
+impl DirectFrame<'_> {
+    #[inline(always)]
+    fn push(self, vm: &mut Vm<'_>, slots: crate::value_buffer::ValueBuffer) {
+        let Self {
+            func,
+            oa,
+            scope,
+            this,
+            entry,
+            argc,
+            implicit_this,
+            is_ctor,
+            line,
+        } = self;
+        let called_scope = this
+            .as_ref()
+            .map(|o| o.ce().clone())
+            .or_else(|| scope.clone());
+
+        let child_fi = vm.frames.len();
+        // Keep extra-argument storage out of the initializer so ordinary calls
+        // can construct the frame directly in the reserved vector slot.
+        vm.frames.push_with(|| {
+            crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope)
+        });
+        let frame = &mut vm.frames[child_fi];
+        frame.ip = entry;
+        frame.num_args = argc;
+        frame.this = this;
+        frame.called_scope = called_scope;
+        frame.flags |= crate::vm::fflags::NESTED;
+        if implicit_this {
+            frame.flags |= crate::vm::fflags::BORROWED_THIS;
+        }
+        if is_ctor {
+            frame.flags |= crate::vm::fflags::CTOR;
+        }
+        frame.call_line = line;
+    }
+}
+
+/// Both calling conventions have installed a complete child frame. Keep
+/// compilation, exception dispatch, and frame retirement identical.
+unsafe fn run_direct_frame(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    oa: &crate::opcode::OpArrayRef,
+    entry: u32,
+    scope_id: Option<ClassId>,
+    out: *mut Zval,
+) -> usize {
+    let child_fi = fi + 1;
     let saved_nested = std::mem::replace(&mut vm.nested_ret, Zval::Undef);
     let mut timeout_countdown = crate::timer::POLL_INTERVAL;
     let jit = oa.jit();
@@ -2682,18 +2812,13 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         }
     };
     vm.nested_ret = saved_nested;
-    unsafe { finish_direct_call(vm, fi, target, value) }
+    unsafe { finish_direct_call(vm, fi, out, value) }
 }
 
 /// Both entry paths must finish at the original caller. The caller owns
 /// the initialized output slot for the entire synchronous call.
 #[inline(always)]
-unsafe fn finish_direct_call(
-    vm: &Vm<'_>,
-    fi: usize,
-    target: &FramedCallTarget,
-    value: Zval,
-) -> usize {
+unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval) -> usize {
     if vm.exception.is_some()
         || vm.exiting
         || vm.bailout
@@ -2704,8 +2829,8 @@ unsafe fn finish_direct_call(
         return METHOD_EXIT_FRAME_DONE;
     }
     // Both normal and committed calls start with an empty scratch slot.
-    debug_assert!(unsafe { (*target.out_ret).is_undef() });
-    unsafe { target.out_ret.write(value) };
+    debug_assert!(unsafe { (*out).is_undef() });
+    unsafe { out.write(value) };
     METHOD_EXIT_RETURN
 }
 
@@ -5095,6 +5220,9 @@ pub(crate) const EXTRA_SCALAR_SLOT: usize = 1 << 63;
 pub(crate) const BORROWED_THIS: usize = 1 << 62;
 pub(super) const INHERITED_STATIC: usize = 1 << 61;
 pub(super) const CALL_CONTEXT_MASK: usize = (1 << 13) - 1;
+/// Outside the range of temporary slots. NEW retains the result in the
+/// caller and needs constructor failure cleanup if the callee materializes.
+pub(super) const NEW_RECEIVER: usize = CALL_CONTEXT_MASK;
 
 pub(crate) fn pack_frameless_call(
     caller_resume_ip: usize,
@@ -5104,8 +5232,39 @@ pub(crate) fn pack_frameless_call(
 ) -> usize {
     debug_assert!(u32::try_from(caller_resume_ip).is_ok() && u16::try_from(nargs).is_ok());
     let slot = receiver_tmp.map_or(0, |i| i as usize + 1);
-    debug_assert!(slot <= CALL_CONTEXT_MASK && !(slot != 0 && borrowed_this));
+    debug_assert!(slot < NEW_RECEIVER && !(slot != 0 && borrowed_this));
     (slot << 48) | (nargs << 32) | caller_resume_ip | if borrowed_this { BORROWED_THIS } else { 0 }
+}
+
+/// Receive a by-value positional tail without losing the original arguments
+/// needed for stack inspection. A type miss leaves all slots for the VM.
+///
+/// # Safety
+/// The native caller allocated the locals followed by one slot per extra
+/// argument. The variadic CV is a distinct, uninitialized local.
+pub(super) unsafe extern "C" fn jit_receive_variadic(
+    meta: &FramelessMeta,
+    slots: *mut Zval,
+    info: usize,
+) -> usize {
+    let fixed = meta.func.num_params();
+    let count = ((info >> 32) as u16 as usize).saturating_sub(fixed);
+    debug_assert_eq!(info & EXTRA_SCALAR_SLOT, 0);
+    debug_assert!(fixed < meta.num_slots as usize);
+    let tail = unsafe { std::slice::from_raw_parts(slots.add(meta.num_slots as usize), count) };
+    if let Some(ty) = &meta.func.params[fixed].ty
+        && !tail
+            .iter()
+            .all(|v| crate::vm::calls::accepts_plain_value_cached(ty, v, None))
+    {
+        return 0;
+    }
+    let _infallible = crate::mem::infallible();
+    let array = ZArray::from_exact_values(tail.iter().cloned());
+    let dst = unsafe { &mut *slots.add(fixed) };
+    debug_assert!(dst.is_undef());
+    *dst = Zval::arr(array);
+    1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
 }
 
 /// Packet passed to `jit_frameless_materialize`.
@@ -5183,7 +5342,8 @@ unsafe fn push_materialized_frameless_frame(
     let nargs = (pkt.call_info >> 32) as u16 as u32;
     let context = (pkt.call_info >> 48) & CALL_CONTEXT_MASK;
     let inherited = pkt.call_info & INHERITED_STATIC != 0;
-    let receiver_slot = if inherited {
+    let is_ctor = !inherited && context == NEW_RECEIVER;
+    let receiver_slot = if inherited || is_ctor {
         None
     } else {
         context.checked_sub(1)
@@ -5269,6 +5429,9 @@ unsafe fn push_materialized_frameless_frame(
         }
     }
     frame.this = this;
+    if is_ctor {
+        frame.flags |= crate::vm::fflags::CTOR;
+    }
     if pkt.call_info & BORROWED_THIS != 0 {
         frame.flags |= crate::vm::fflags::BORROWED_THIS;
     }
