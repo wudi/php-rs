@@ -187,6 +187,7 @@ impl PinnedTables {
 pub(crate) struct CompiledMethod {
     pub(crate) entry: MethodEntryFn,
     pub(crate) can_inline_return: bool,
+    pub(super) can_upgrade_return: bool,
     pub(super) cold_sites: ColdSites,
     _meta: Box<MethodMeta>,
     _ip_offsets: Box<[u32]>,
@@ -496,7 +497,7 @@ struct VirtualUserCall {
     arms: Vec<UserCallArm>,
     array_predicate: Option<array_predicate::ArrayPredicate>,
     /// Runtime lookup for receiver classes missing from the compiled arms.
-    megamorphic_method: Option<(crate::zval::ZStr, usize)>,
+    megamorphic_method: Option<(crate::zval::ZStr, Option<ClassId>)>,
     args: Vec<VirtualArg>,
     produced_tmps: Vec<u32>,
     inter_ops: Vec<VirtualInterOp>,
@@ -620,11 +621,10 @@ pub(crate) fn compile_method(
 
     let expected_this_ce = this_obj.map(|o| o.ce().id);
     let has_finally = oa.try_catch.iter().any(|tc| tc.finally_op != 0);
-    let can_inline_return = allow_inline_return
-        && !oa.is_generator
-        && !has_finally
-        && func.flags & acc::RETURN_REFERENCE == 0;
+    let eligible_return =
+        !oa.is_generator && !has_finally && func.flags & acc::RETURN_REFERENCE == 0;
 
+    let can_inline_return = allow_inline_return && eligible_return;
     let mut meta = Box::new(MethodMeta {
         code_base: 0,
         ip_offsets: std::ptr::null(),
@@ -659,6 +659,7 @@ pub(crate) fn compile_method(
     Some(CompiledMethod {
         entry: unsafe { std::mem::transmute::<*const u8, MethodEntryFn>(entry_ptr) },
         can_inline_return,
+        can_upgrade_return: !allow_inline_return && eligible_return && oa.auto_globals.is_empty(),
         cold_sites,
         _meta: meta,
         _ip_offsets: ip_offsets,
@@ -1113,7 +1114,6 @@ fn emit_method_code(
                 &mut slow_sites,
                 &mut pinned_consts,
                 &mut pinned_tables,
-                &mut pinned_names,
                 lbl_stub_clone,
                 lbl_stub_drop,
                 lbl_exit_interp,
@@ -1378,9 +1378,7 @@ fn emit_method_code(
             let lbl_ok = a.label();
             a.cmp_w(MJ_SCR2, MJ_SCR3);
             a.b_cond(Cond::Eq, lbl_ok);
-            a.mov(ARG0, MJ_SCR1);
-            a.mov_imm64(ARG1, target_ce as u64);
-            a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+            emit_subtype_check(&mut a, abi, MJ_SCR1, target_ce);
             a.cbz(RET0, slow);
             a.bind(lbl_ok);
             if !result_unused && let Operand::Tmp(dst) = do_op.result {
@@ -1434,7 +1432,6 @@ fn emit_method_code(
                 &mut slow_sites,
                 &mut pinned_consts,
                 &mut pinned_tables,
-                &mut pinned_names,
                 lbl_stub_clone,
                 lbl_stub_drop,
                 lbl_exit_interp,
@@ -4719,9 +4716,7 @@ fn emit_method_code(
                         a.mov_imm64(MJ_SCR3, target_ce as u64);
                         a.cmp_w(MJ_SCR2, MJ_SCR3);
                         a.b_cond(Cond::Eq, lbl_true);
-                        a.mov(ARG0, MJ_SCR1);
-                        a.mov_imm64(ARG1, target_ce as u64);
-                        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                        emit_subtype_check(&mut a, abi, MJ_SCR1, target_ce);
                         a.cbnz(RET0, lbl_true);
                     } else if matches!(op.op2, Operand::Cv(_)) {
                         a.ldr_slot_payload(ARG1, MJ_SLOTS, src, MJ_SCR3);
@@ -5153,11 +5148,10 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            // Calls that cannot omit their frame still have a known handler.
-            // A nested expression starts a pending method call. An adjacent
-            // function call can dispatch all its sends in one VM operation.
+            // Route known operations to their VM handler without a second
+            // opcode dispatch. Guard misses use the same selection below.
             _ if !mode.is_frameless()
-                && let Some((handler, next)) = framed_handler(op, ip) =>
+                && let Some((handler, next)) = framed_handler(ops, ip) =>
             {
                 #[cfg(feature = "jit-profile")]
                 a.region("framed_handler", Some(ip));
@@ -5225,15 +5219,13 @@ fn emit_method_code(
             a.mov_imm64(RET0, site.ip as u64);
             a.b(lbl_exit_interp);
         } else if !mode.is_frameless()
-            && ops
-                .get(site.ip)
-                .is_some_and(|op| op.code == Opcode::FeResetR)
+            && let Some((handler, next)) = framed_handler(ops, site.ip)
         {
             emit_framed_handler(
                 &mut a,
-                super::abi::jit_reset_iterator as *const () as usize,
+                handler,
                 site.ip,
-                site.ip + 1,
+                next,
                 &op_labels,
                 lbl_dispatch_ip,
                 lbl_exit_interp,
@@ -6719,9 +6711,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                     // A subtype or interface match needs the inheritance table.
                     a.str(RET0, SP, OFF_SCRATCH_ZVAL);
                     a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-                    a.mov(ARG0, RET1);
-                    a.mov_imm64(ARG1, *class as u64);
-                    a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                    emit_subtype_check(a, abi, RET1, *class);
                     a.cbz(RET0, slow_init);
                     a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
                     a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
@@ -7152,7 +7142,7 @@ fn analyze_virtual_user_calls(
 
         // Determine receiver + cached callee arms (up to 4 PIC arms + megamorphic fallback for methods).
         let mut relative_scope = None;
-        let mut megamorphic_method: Option<(crate::zval::ZStr, usize)> = None;
+        let mut megamorphic_method: Option<(crate::zval::ZStr, Option<ClassId>)> = None;
         let (receiver, arms): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
             Opcode::InitMethodCall if op.ext != 0 => {
                 let site = op.ext & !METHOD_NAME_LOWERCASE;
@@ -7249,7 +7239,7 @@ fn analyze_virtual_user_calls(
                     } else {
                         mname.to_ascii_lowercase()
                     };
-                    megamorphic_method = Some((lc, scope_id.map_or(0, |id| id as usize + 1)));
+                    megamorphic_method = Some((lc, scope_id));
                 }
                 if resolved.is_empty() && megamorphic_method.is_none() {
                     i += 1;
@@ -9330,10 +9320,6 @@ fn emit_split_loop(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::vec_box,
-    reason = "Native code embeds the address of each method name."
-)]
 fn emit_virtual_builtin_call(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -9346,7 +9332,6 @@ fn emit_virtual_builtin_call(
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
     pinned_tables: &mut PinnedTables,
-    pinned_names: &mut Vec<Box<crate::zval::ZStr>>,
     lbl_stub_clone: Label,
     lbl_stub_drop: Label,
     lbl_exit_interp: Label,
@@ -9427,7 +9412,6 @@ fn emit_virtual_builtin_call(
             slow_sites,
             pinned_consts,
             pinned_tables,
-            pinned_names,
             lbl_stub_clone,
             lbl_stub_drop,
             lbl_exit_interp,
@@ -9773,10 +9757,6 @@ fn emit_guard_user_arg(
 
 /// Emit a direct 7-instruction `VmStack` frameless JIT-to-JIT call!
 #[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::vec_box,
-    reason = "Native code embeds the address of each method name."
-)]
 fn emit_virtual_user_call(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -9789,11 +9769,6 @@ fn emit_virtual_user_call(
     slow_sites: &mut Vec<SlowSite>,
     pinned_consts: &mut Vec<Zval>,
     pinned_tables: &mut PinnedTables,
-    #[allow(
-        clippy::vec_box,
-        reason = "Native code embeds the address of each method name."
-    )]
-    pinned_names: &mut Vec<Box<crate::zval::ZStr>>,
     lbl_stub_clone: Label,
     lbl_stub_drop: Label,
     lbl_exit_interp: Label,
@@ -9891,6 +9866,53 @@ fn emit_virtual_user_call(
     let lbl_post_call = a.label();
     let lbl_arm_ready = a.label();
 
+    let emit_method_miss =
+        |a: &mut Assembler, pinned_tables: &mut PinnedTables, lbl_mega_or_slow| {
+            let Some((lc_name, scope)) = &ucall.megamorphic_method else {
+                return;
+            };
+            a.bind(lbl_mega_or_slow);
+            let site = pinned_tables.pin(super::abi::MethodSite {
+                name: lc_name.clone(),
+                scope: *scope,
+                nargs: ucall.args.len(),
+                allow_framed: lbl_framed_direct.is_some(),
+                entries: Default::default(),
+            });
+            a.mov(ARG0, MJ_VM);
+            a.ldr(ARG1, SP, OFF_CALLEE_THIS);
+            a.mov_imm64(ARG2, site as u64);
+            a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
+            a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
+            a.cbz(RET0, slow_init);
+            if let Some(lbl_fd) = lbl_framed_direct {
+                let lbl_mega_fl = a.label();
+                a.cmp_imm(RET0, 2);
+                a.b_cond(Cond::Ne, lbl_mega_fl);
+                a.ldr(MJ_SCR0, SP, OFF_MAT_PKT);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 8);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                a.b(lbl_fd);
+                a.bind(lbl_mega_fl);
+            }
+            a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+            a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
+            if !may_have_extra {
+                // Keep the single cached arm's compact argument layout. A
+                // different target with fewer parameters needs the VM's
+                // extra-argument storage before any sends are consumed.
+                if !ucall.args.is_empty() {
+                    a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
+                    a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
+                    a.b_cond(Cond::Lo, slow_init);
+                }
+                a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
+                a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+            }
+        };
+
     // When this outer Framed call contains a `nested_user_call`, run all
     // side-effect-free pre-checks, pre-nested `inter_ops`, `NewObject`
     // allocation, and the nested call FIRST; then dispatch the outer call
@@ -9939,7 +9961,6 @@ fn emit_virtual_user_call(
             slow_sites,
             pinned_consts,
             pinned_tables,
-            pinned_names,
             lbl_stub_clone,
             lbl_stub_drop,
             lbl_exit_interp,
@@ -10085,40 +10106,7 @@ fn emit_virtual_user_call(
                     }
                 }
             }
-            if let Some((ref lc_name, scope_plus_1)) = ucall.megamorphic_method {
-                a.bind(lbl_mega_or_slow);
-                let boxed = Box::new(lc_name.clone());
-                let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
-                pinned_names.push(boxed);
-                a.mov_imm64(MJ_SCR0, u64::from(lbl_framed_direct.is_some()));
-                a.str(MJ_SCR0, SP, OFF_MAT_PKT + 24);
-                a.mov(ARG0, MJ_VM);
-                a.ldr(ARG1, SP, OFF_CALLEE_THIS);
-                a.mov_imm64(ARG2, name_ptr as u64);
-                a.mov_imm64(ARG3, scope_plus_1 as u64);
-                a.mov_imm64(ARG4, ucall.args.len() as u64);
-                a.add_imm(ARG5, SP, OFF_MAT_PKT as u16);
-                a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
-                a.cbz(RET0, slow_init);
-                if let Some(lbl_fd) = lbl_framed_direct {
-                    let lbl_mega_fl = a.label();
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Ne, lbl_mega_fl);
-                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT);
-                    a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 8);
-                    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                    a.b(lbl_fd);
-                    a.bind(lbl_mega_fl);
-                }
-                a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
-                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-                a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
-                if !may_have_extra {
-                    a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
-                    a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
-                }
-            }
+            emit_method_miss(a, pinned_tables, lbl_mega_or_slow);
         }
         UserCallReceiver::Cv(obj_cv) | UserCallReceiver::Tmp(obj_cv) => {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
@@ -10170,48 +10158,7 @@ fn emit_virtual_user_call(
                     }
                 }
             }
-            if let Some((ref lc_name, scope_plus_1)) = ucall.megamorphic_method {
-                a.bind(lbl_mega_or_slow);
-                let boxed = Box::new(lc_name.clone());
-                let name_ptr = (&*boxed as *const crate::zval::ZStr) as usize;
-                pinned_names.push(boxed);
-                a.mov_imm64(MJ_SCR0, u64::from(lbl_framed_direct.is_some()));
-                a.str(MJ_SCR0, SP, OFF_MAT_PKT + 24);
-                a.mov(ARG0, MJ_VM);
-                a.ldr(ARG1, SP, OFF_CALLEE_THIS);
-                a.mov_imm64(ARG2, name_ptr as u64);
-                a.mov_imm64(ARG3, scope_plus_1 as u64);
-                a.mov_imm64(ARG4, ucall.args.len() as u64);
-                a.add_imm(ARG5, SP, OFF_MAT_PKT as u16);
-                a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
-                a.cbz(RET0, slow_init);
-                if let Some(lbl_fd) = lbl_framed_direct {
-                    let lbl_mega_fl = a.label();
-                    a.cmp_imm(RET0, 2);
-                    a.b_cond(Cond::Ne, lbl_mega_fl);
-                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT);
-                    a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                    a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 8);
-                    a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                    a.b(lbl_fd);
-                    a.bind(lbl_mega_fl);
-                }
-                a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
-                a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-                a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
-                if !may_have_extra {
-                    // Keep the single cached arm's compact argument layout. A
-                    // different target with fewer parameters needs the VM's
-                    // extra-argument storage before any sends are consumed.
-                    if !ucall.args.is_empty() {
-                        a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
-                        a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
-                        a.b_cond(Cond::Lo, slow_init);
-                    }
-                    a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
-                    a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
-                }
-            }
+            emit_method_miss(a, pinned_tables, lbl_mega_or_slow);
         }
         UserCallReceiver::DynamicClosureCv(cl_slot)
         | UserCallReceiver::DynamicClosureTmp(cl_slot) => {
@@ -11233,9 +11180,7 @@ fn emit_guard_prop_write_type(
         a.mov_imm64(MJ_SCR3, ce_id as u64);
         a.cmp_w(MJ_SCR2, MJ_SCR3);
         a.b_cond(Cond::Eq, lbl_ok);
-        a.mov(ARG0, MJ_SCR1);
-        a.mov_imm64(ARG1, ce_id as u64);
-        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+        emit_subtype_check(a, abi, MJ_SCR1, ce_id);
         a.cbnz(RET0, lbl_ok);
     }
     a.b(slow);
@@ -11454,15 +11399,39 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
     label
 }
 
-fn framed_handler(op: &Op, ip: usize) -> Option<(usize, usize)> {
+fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
+    use super::abi;
+    let op = ops.get(ip)?;
     let handler = match op.code {
-        Opcode::InitMethodCall if op.jmp == 0 => super::abi::jit_begin_method as *const (),
-        Opcode::New => super::abi::jit_begin_new as *const (),
-        Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp != 0 => {
+        Opcode::FeResetR => abi::jit_reset_iterator as *const (),
+        // Keep the VM's fused fetch/echo path when available.
+        Opcode::FeFetchR
+            if !ops
+                .get(ip + 1)
+                .is_some_and(|next| next.code == Opcode::Echo) =>
+        {
+            abi::jit_fetch_iterator as *const ()
+        }
+        Opcode::RecvInit | Opcode::RecvVariadic => abi::jit_receive as *const (),
+        Opcode::SendUnpack => abi::jit_unpack as *const (),
+        Opcode::AssignOp if op.ext == Opcode::Concat as u32 => abi::jit_concat_assign as *const (),
+        Opcode::InitMethodCall if op.jmp == 0 => abi::jit_begin_method as *const (),
+        Opcode::New => abi::jit_begin_new as *const (),
+        Opcode::InitMethodCall if op.ext != 0 => {
             return Some((
-                super::abi::jit_adjacent_call as *const () as usize,
+                abi::jit_adjacent_call::<true> as *const () as usize,
                 ip + op.jmp as usize + 1,
             ));
+        }
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.jmp != 0 => {
+            return Some((
+                abi::jit_adjacent_call::<false> as *const () as usize,
+                ip + op.jmp as usize + 1,
+            ));
+        }
+        // Other flags can select a fused path argument in try_jit_dispatch.
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName if op.ext == 0 => {
+            abi::jit_begin_function as *const ()
         }
         _ => return None,
     };
@@ -11896,6 +11865,23 @@ fn resolve_single_type_class_id(
     }
 }
 
+/// The exact class comparison precedes every statically resolved check.
+fn emit_subtype_check(a: &mut Assembler, abi: &ZvalAbi, payload: Reg, target: ClassId) {
+    a.mov(ARG0, payload);
+    a.mov_imm64(ARG1, target as u64);
+    if let Some(interface) = crate::class::query_class_by_id(target, ClassEntry::is_interface) {
+        a.add_imm(ARG0, ARG0, abi.zobj_rc_delta as u16);
+        let check = if interface {
+            super::abi::jit_subtype::<true> as *const ()
+        } else {
+            super::abi::jit_subtype::<false> as *const ()
+        };
+        a.call_abs(CALL_TMP, check as usize);
+    } else {
+        a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+    }
+}
+
 /// MJ_SCR0 holds the tag of MJ_SLOTS[slot_idx]. Both the fast mask
 /// and the object path reject Undef and Ref, including missing arguments.
 fn emit_guard_loaded_type(
@@ -11930,14 +11916,12 @@ fn emit_guard_loaded_type(
                 a.b_cond(Cond::Eq, lbl_ok);
             }
             if let Some(dce) = decl_ce {
-                if dce != cached_ce {
+                if cached_ce == 0 || dce != cached_ce {
                     a.mov_imm64(MJ_SCR3, dce as u64);
                     a.cmp_w(MJ_SCR2, MJ_SCR3);
                     a.b_cond(Cond::Eq, lbl_ok);
                 }
-                a.mov(ARG0, MJ_SCR1);
-                a.mov_imm64(ARG1, dce as u64);
-                a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                emit_subtype_check(a, abi, MJ_SCR1, dce);
                 a.cbnz(RET0, lbl_ok);
             }
         }

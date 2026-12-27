@@ -652,8 +652,10 @@ impl OpArrayJit {
             MethodState::Compiled(m) if !self.has_compiled_loop.get() => {
                 self.method_entry.set(m.entry as usize);
                 self.method_inline_return.set(m.can_inline_return);
-                self.method_needs_cold_check
-                    .set(self.method_recompiles.get() < 2 && !m.cold_sites.is_empty());
+                self.method_needs_cold_check.set(
+                    self.method_recompiles.get() < 2
+                        && (m.can_upgrade_return || !m.cold_sites.is_empty()),
+                );
             }
             _ => {
                 self.method_entry.set(0);
@@ -859,7 +861,10 @@ impl OpArrayJit {
                     need_recompile = self.method_recompiles.get() < 2
                         && start_ip <= vm.frames[fi].func.num_params()
                         // The fast entry has already sampled this call.
-                        && m.cold_sites.ready(oa);
+                        // OSR has no caller to receive a native return. Once
+                        // ordinary calls get hot, specialize for their ABI.
+                        && ((m.can_upgrade_return && can_inline_return_caller)
+                            || m.cold_sites.ready(oa));
                     (!need_recompile).then_some(m.entry)
                 }
                 MethodState::Unsupported => return None,
@@ -3154,6 +3159,92 @@ mod tests {
         assert_eq!(jit.retired_frameless.borrow().len(), 1);
         drop(vm);
         assert!(jit.retired_frameless.borrow().is_empty());
+    }
+
+    #[test]
+    fn hot_calls_upgrade_a_loop_entry_to_native_returns() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function collect($parts, $prefix): string {
+                    $result = '';
+                    foreach ($parts as $part) $result .= $part;
+                    echo $prefix;
+                    return $result;
+                }
+                echo strlen(collect(array_fill(0, 80, 'x'), 'start:')), ':';
+                $parts = new ArrayIterator(['a', 'b']);
+                for ($i = 0; $i < 200; ++$i) $r = collect($parts, '');
+                echo $r;
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"start:80:ab");
+        let jit = vm.functions[b"collect".as_slice()]
+            .op_array()
+            .unwrap()
+            .jit();
+        assert!(
+            jit.retired_methods
+                .borrow()
+                .iter()
+                .any(|m| m.can_upgrade_return)
+        );
+        assert!(jit.method_inline_return.get());
+    }
+
+    #[test]
+    fn method_misses_keep_receiver_scope_and_argument_modes() {
+        let out = eval_php(
+            r#"<?php
+            interface Input {}
+            class Base implements Input {
+                protected function read($n) { return $n; }
+                public function visit(Input $v, $n) { return $v->read($n); }
+            }
+            class A extends Base { protected function read($n) { return $n + 1; } }
+            class B extends Base { public function read($n) { return $n + 2; } }
+            class C extends Base { public function read($n) { return $n + 3; } }
+            class D extends Base { public function read($n) { return $n + 4; } }
+            class E extends Base { public function read($n) { return $n + 5; } }
+            class F extends Base { protected function read($n) { return $n + 6; } }
+            class Other implements Input { public function read(&$n) { return ++$n; } }
+            class Magic implements Input { function __call($name, $args) { return $name; } }
+            $visitor = new Base;
+            $values = [new A, new B, new C, new D, new E, new F, new Other, new Magic];
+            for ($i = 0; $i < 120; ++$i) {
+                $s = '';
+                foreach ($values as $v) $s .= $visitor->visit($v, 1);
+            }
+            echo $s;
+            try { $visitor->visit(new stdClass, 0); } catch (TypeError $e) { echo ':type'; }
+            "#,
+        );
+        assert_eq!(out, "2345672read:type");
+    }
+
+    #[test]
+    fn nested_materialization_restores_frames_in_call_order() {
+        let out = eval_php(
+            r#"<?php
+            function inner($n) {
+                if ($n === 0) throw new Exception('stop');
+                return $n;
+            }
+            function middle($n) { return inner($n) + 2; }
+            function outer($n) { return middle($n) + 3; }
+            for ($i = 1; $i < 120; ++$i) $r = outer($i);
+            try { outer(0); } catch (Exception $e) {
+                foreach ($e->getTrace() as $frame) echo $frame['function'], ':';
+            }
+            echo $r, ':', outer(4);
+            "#,
+        );
+        assert_eq!(out, "inner:middle:outer:124:9");
     }
 
     #[test]

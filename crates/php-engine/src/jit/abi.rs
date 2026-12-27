@@ -1441,24 +1441,27 @@ pub(crate) unsafe extern "C" fn jit_exec_op_slow(
     SlowOpResult { next_ip, status }
 }
 
-/// The opcode is known at emission time. Keep the VM's normal boundary
-/// around operations that can call PHP or establish a pending call.
-pub(super) extern "C" fn jit_reset_iterator(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-        vm.op_fe_reset(fi, cursor.op);
-        true
-    });
-    SlowOpResult { next_ip, status }
+// Specialize dispatch at emission time, retaining the VM boundary for
+// callbacks, call-tail fusion, errors and pending events.
+macro_rules! framed_op {
+    ($bridge:ident, $handler:ident) => {
+        pub(super) extern "C" fn $bridge(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+            let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+                vm.$handler(fi, cursor.op);
+                true
+            });
+            SlowOpResult { next_ip, status }
+        }
+    };
 }
 
-pub(super) extern "C" fn jit_begin_method(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
-    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
-        debug_assert_eq!(cursor.op.jmp, 0);
-        vm.op_init_method_call(fi, cursor.op);
-        true
-    });
-    SlowOpResult { next_ip, status }
-}
+framed_op!(jit_reset_iterator, op_fe_reset);
+framed_op!(jit_fetch_iterator, op_fe_fetch);
+framed_op!(jit_begin_method, op_init_method_call);
+framed_op!(jit_begin_function, op_init_fcall);
+framed_op!(jit_receive, op_recv);
+framed_op!(jit_unpack, op_send_unpack);
+framed_op!(jit_concat_assign, op_assign_op);
 
 pub(super) extern "C" fn jit_begin_new(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
@@ -1468,12 +1471,20 @@ pub(super) extern "C" fn jit_begin_new(vm: &mut Vm<'_>, fi: usize, ip: usize) ->
     SlowOpResult { next_ip, status }
 }
 
-pub(super) extern "C" fn jit_adjacent_call(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+pub(super) extern "C" fn jit_adjacent_call<const METHOD: bool>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+) -> SlowOpResult {
     let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
         debug_assert_ne!(cursor.op.jmp, 0);
         // A failed probe must not scan the same arguments again in dispatch.
         cursor.direct_fuse_tried = true;
-        vm.try_direct_fused_fcall(fi, cursor)
+        if METHOD {
+            vm.try_direct_fused_method_call(fi, cursor)
+        } else {
+            vm.try_direct_fused_fcall(fi, cursor)
+        }
     });
     SlowOpResult { next_ip, status }
 }
@@ -2669,41 +2680,57 @@ unsafe fn finish_direct_call(
     1
 }
 
-/// Megamorphic frameless method resolution (`$obj->method(...)`).
-/// Looks up `name` on `obj.ce`, checks visibility & frameless eligibility (compiling on-demand),
-/// and populates `ClosureCallTarget`. Returns `1` on hit, `0` on miss.
-pub(crate) unsafe extern "C" fn jit_prepare_method_call(
+/// A compiled site fixes the literal name, caller scope and positional
+/// sends. Linked class tables keep stable indices for the request. Never
+/// cache a receiver, a native entry or a private ancestor substitution.
+pub(super) struct MethodSite {
+    pub(super) name: ZStr,
+    pub(super) scope: Option<ClassId>,
+    pub(super) nargs: usize,
+    pub(super) allow_framed: bool,
+    pub(super) entries: [std::cell::Cell<Option<(ClassId, u32)>>; 8],
+}
+
+/// Resolve a receiver outside the emitted arms. Return 1 for a native
+/// entry and slot counts, 2 for framed FuncRef and OpArrayRef addresses,
+/// or 0 to replay INIT in the VM. The output occupies two scratch words.
+pub(super) unsafe extern "C" fn jit_prepare_method_call(
     vm: *mut Vm<'_>,
     obj_ptr: *const ZObject,
-    name_ptr: *const ZStr,
-    scope_id_plus_1: usize,
-    nargs: usize,
-    out: *mut ClosureCallTarget,
+    site: &MethodSite,
+    out: *mut [usize; 2],
 ) -> usize {
     let vm = unsafe { &mut *vm };
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
     }
     let obj = unsafe { &*obj_ptr };
-    let name = unsafe { &*name_ptr };
     let ce = &obj.ce;
     if ce.has_internal_handlers {
         return 0;
     }
-    let Some(m) = ce.methods.get(name) else {
-        return 0;
-    };
     use crate::func::acc;
-    let is_public_direct = m.flags & (acc::PPP_MASK | acc::CHANGED) == acc::PUBLIC;
-    let resolved;
-    let m = if is_public_direct {
-        m
+    let slot = &site.entries[ce.id as usize % site.entries.len()];
+    let cached = slot.get().filter(|(id, _)| *id == ce.id);
+    let (index, table_method) = if let Some((_, index)) = cached {
+        let Some((_, method)) = ce.methods.get_index(index as usize) else {
+            return 0;
+        };
+        (index as usize, method)
     } else {
-        let scope = scope_id_plus_1
-            .checked_sub(1)
-            .map(|id| crate::class::class_by_id(id as ClassId));
+        let Some((index, _, method)) = ce.methods.get_full(&site.name) else {
+            return 0;
+        };
+        (index, method)
+    };
+    let is_public_direct = table_method.flags & (acc::PPP_MASK | acc::CHANGED) == acc::PUBLIC;
+    let resolved;
+    let m = if cached.is_some() || is_public_direct {
+        table_method
+    } else {
+        let scope = site.scope.map(crate::class::class_by_id);
         let crate::vm::objects::MethodLookup::Found(method) =
-            vm.resolve_known_method(ce, name, m, scope.as_ref())
+            vm.resolve_known_method(ce, &site.name, table_method, scope.as_ref())
         else {
             return 0;
         };
@@ -2718,12 +2745,19 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
     };
     let num_params = m.num_params();
     if num_params > callee_oa.num_slots as usize
-        || !m.accepts_positional_values(nargs.min(num_params))
+        || !m.accepts_positional_values(site.nargs.min(num_params))
     {
         return 0;
     }
-    let out = unsafe { &mut *out };
-    let allow_framed = out.prev_closure_obj == 1;
+    // Mirror find_instance_method_in_frame: a scoped lookup can select
+    // a different private method from the one in the receiver's table.
+    if cached.is_none()
+        && (is_public_direct
+            || (site.scope.is_some() && crate::func::FuncRef::ptr_eq(m, table_method)))
+        && let Ok(index) = u32::try_from(index)
+    {
+        slot.set(Some((ce.id, index)));
+    }
     let mut entry = callee_oa.jit().frameless_entry.get();
     if entry != 0 && !callee_oa.jit().check_or_bind_scope(m.scope) {
         entry = 0;
@@ -2747,20 +2781,21 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
         entry = callee_oa.jit().frameless_entry.get();
     }
     if entry == 0 {
-        if allow_framed
+        if site.allow_framed
             && is_public_direct
             && super::method_jit::is_framed_direct_eligible(m, callee_oa)
         {
-            out.entry = std::ptr::from_ref(m) as usize;
-            out.slots_and_params = std::ptr::from_ref(callee_oa) as usize;
+            unsafe {
+                out.write([
+                    std::ptr::from_ref(m) as usize,
+                    std::ptr::from_ref(callee_oa) as usize,
+                ]);
+            }
             return 2;
         }
         return 0;
     }
-    out.entry = entry;
-    out.slots_and_params = (num_params << 32) | (callee_oa.num_slots as usize);
-    out.this_obj = obj_ptr;
-    out.prev_closure_obj = 0;
+    unsafe { out.write([entry, (num_params << 32) | callee_oa.num_slots as usize]) };
     1
 }
 
@@ -3052,6 +3087,26 @@ pub(crate) unsafe extern "C" fn jit_instanceof_ce(obj_w1: u64, target_ce: u32) -
     usize::from(obj.ce().instance_of_id(target_ce))
 }
 
+/// The emitter has already excluded an exact class match. A resolved
+/// target's kind selects the same search as ClassEntry::instance_of,
+/// without looking up the target in the class arena for every value.
+pub(super) extern "C" fn jit_subtype<const INTERFACE: bool>(
+    obj: &ZObject,
+    target: ClassId,
+) -> usize {
+    if INTERFACE {
+        return usize::from(obj.ce.interfaces.iter().any(|ce| ce.id == target));
+    }
+    let mut parent = obj.ce.parent.as_deref();
+    while let Some(ce) = parent {
+        if ce.id == target {
+            return 1;
+        }
+        parent = ce.parent.as_deref();
+    }
+    0
+}
+
 /// Dynamic `$obj instanceof $rhs` when `$rhs` is a runtime string class name or object.
 /// Returns `0` = false, `1` = true, `2` = slow path (undef/ref/relative/non-str-obj).
 pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
@@ -3062,7 +3117,7 @@ pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
     let obj_raw = obj_w1 as usize;
     let obj = std::mem::ManuallyDrop::new(unsafe { std::mem::transmute::<usize, ZObj>(obj_raw) });
     match unsafe { &*rhs_slot } {
-        Zval::Obj(rhs_obj) => usize::from(obj.ce().instance_of_id(rhs_obj.ce().id)),
+        Zval::Obj(rhs_obj) => usize::from(obj.ce().instance_of(rhs_obj.ce())),
         Zval::Str(name) => {
             let b = name.as_bytes();
             let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
@@ -3084,7 +3139,7 @@ pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
                 vm.classes.get(lc.as_slice())
             };
             match ce {
-                Some(target) => usize::from(obj.ce().instance_of_id(target.id)),
+                Some(target) => usize::from(obj.ce().instance_of(target)),
                 None => 0,
             }
         }
@@ -5170,20 +5225,23 @@ unsafe fn push_materialized_frameless_frame(
 /// exact PHP call stack.
 unsafe fn materialize_frameless_chain(vm: &mut Vm<'_>) {
     let mut cur = crate::kernel::stack::take_frameless_top();
-    if cur == 0 {
-        return;
-    }
-    let mut links: Vec<*mut FramelessLink> = Vec::new();
+    // The stack header no longer owns these links. Generated callers
+    // skip unlinking once marked materialized, so their prev fields can
+    // hold the reverse chain without allocating a separate pointer stack.
+    let mut outer = 0;
     while cur != 0 {
         let link = unsafe { &mut *(cur as *mut FramelessLink) };
+        let prev = link.prev;
         if link.materialized == 0 {
             link.materialized = 1;
-            links.push(cur as *mut FramelessLink);
+            link.prev = outer;
+            outer = cur;
         }
-        cur = link.prev;
+        cur = prev;
     }
-    for &link_ptr in links.iter().rev() {
-        let link = unsafe { &*link_ptr };
+    while outer != 0 {
+        let link = unsafe { &*(outer as *const FramelessLink) };
+        outer = link.prev;
         let meta = unsafe { &*link.meta };
         let pkt = unsafe { &*link.pkt };
         unsafe {
