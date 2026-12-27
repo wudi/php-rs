@@ -676,7 +676,9 @@ impl KernelVec<crate::array::Bucket> {
         }
         let base = self.ptr.as_ptr();
         self.len = 0;
-        for i in 0..len {
+        let release_key = |i| {
+            // SAFETY: each index in the detached prefix is visited once.
+            // The scalar payload and an integer key require no cleanup.
             unsafe {
                 let b = &mut *base.add(i);
                 debug_assert!(
@@ -694,6 +696,18 @@ impl KernelVec<crate::array::Bucket> {
                     ptr::drop_in_place(&mut b.key);
                 }
             }
+        };
+        // As in clone_hash_scalars, expose several independent string
+        // headers per iteration. Last owners still free in bucket order.
+        let grouped = len / 4 * 4;
+        for i in (0..grouped).step_by(4) {
+            release_key(i);
+            release_key(i + 1);
+            release_key(i + 2);
+            release_key(i + 3);
+        }
+        for i in grouped..len {
+            release_key(i);
         }
     }
 

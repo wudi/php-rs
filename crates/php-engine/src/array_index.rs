@@ -119,19 +119,40 @@ impl HashIndex {
         let mut i = (hash as u32 as usize) & mask;
         loop {
             let pos = slice[i] as u32;
-            if pos == EMPTY {
+            // The two highest positions are reserved. Reusing a tombstone
+            // changes the live count but does not extend the probe chain.
+            if pos >= TOMBSTONE {
                 slice[i] = pack(hash, value);
                 self.live += 1;
-                self.used += 1;
-                return;
-            }
-            if pos == TOMBSTONE {
-                slice[i] = pack(hash, value);
-                self.live += 1;
+                self.used += u32::from(pos == EMPTY);
                 return;
             }
             i = (i + 1) & mask;
         }
+    }
+
+    /// Populate a fresh or cleared index in bucket order. Check the load
+    /// limit once, before inserting into the tombstone-free probe chains.
+    pub(super) fn fill_from_buckets(&mut self, buckets: &[super::Bucket]) {
+        assert_eq!(self.used, 0);
+        let slots = self.slots.as_mut_slice();
+        assert!(buckets.len() <= slots.len() / 4 * 3);
+        for (pos, bucket) in buckets.iter().enumerate() {
+            let hash = super::hash_key(&bucket.key);
+            Self::place_entry(slots, pack(hash, pos as u32));
+        }
+        self.live = buckets.len() as u32;
+        self.used = self.live;
+    }
+
+    #[inline(always)]
+    fn place_entry(slots: &mut [u64], entry: u64) {
+        let mask = slots.len() - 1;
+        let mut i = (entry >> 32) as usize & mask;
+        while slots[i] != EMPTY_ENTRY {
+            i = (i + 1) & mask;
+        }
+        slots[i] = entry;
     }
 
     /// Moving an existing bucket without changing its key leaves the
@@ -183,18 +204,13 @@ impl HashIndex {
         let cap_u32 = u32::try_from(new_cap).expect("array hash index capacity overflow");
         let mut new_slots = KernelU64Buf::new_filled(cap_u32, EMPTY_ENTRY);
         let dst = new_slots.as_mut_slice();
-        let mask = new_cap - 1;
         let mut live = 0u32;
         for &e in self.slots.as_slice() {
             let pos = e as u32;
             if pos == EMPTY || pos == TOMBSTONE {
                 continue;
             }
-            let mut i = ((e >> 32) as u32 as usize) & mask;
-            while dst[i] as u32 != EMPTY {
-                i = (i + 1) & mask;
-            }
-            dst[i] = e;
+            Self::place_entry(dst, e);
             live += 1;
         }
         self.slots = new_slots;

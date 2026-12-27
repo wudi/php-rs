@@ -153,13 +153,15 @@ fn equal_key_bytes(a: &[u8], b: &[u8]) -> bool {
         1 => a[0] == b[0],
         2 => a.first_chunk::<2>() == b.first_chunk::<2>(),
         3 => a.first_chunk::<2>() == b.first_chunk::<2>() && a[2] == b[2],
+        // Both loads are in bounds. Compare them independently so the
+        // second load need not wait for the first comparison.
         4..=8 => {
-            a.first_chunk::<4>() == b.first_chunk::<4>()
-                && a.last_chunk::<4>() == b.last_chunk::<4>()
+            (a.first_chunk::<4>() == b.first_chunk::<4>())
+                & (a.last_chunk::<4>() == b.last_chunk::<4>())
         }
         9..=16 => {
-            a.first_chunk::<8>() == b.first_chunk::<8>()
-                && a.last_chunk::<8>() == b.last_chunk::<8>()
+            (a.first_chunk::<8>() == b.first_chunk::<8>())
+                & (a.last_chunk::<8>() == b.last_chunk::<8>())
         }
         _ => a == b,
     }
@@ -1294,15 +1296,35 @@ impl ArrayBody {
             let pos = Self::last_string_position(buckets, key)?;
             return Some((pos, None, &buckets[pos]));
         }
-        for (slot, p) in ix.candidates(key.array_hash()) {
-            let bucket = &buckets[p as usize];
-            if let Some(stored) = bucket.key.string_key()
-                && (ZStr::ptr_eq(stored, key) || equal_key_bytes(stored, key))
-            {
-                return Some((p as usize, Some(slot), bucket));
-            }
+        let mut candidates = ix.candidates(key.array_hash());
+        let (slot, p) = candidates.next()?;
+        let bucket = &buckets[p as usize];
+        if Self::matches_string_key(bucket, key) {
+            return Some((p as usize, Some(slot), bucket));
         }
-        None
+        Self::resolve_tag_collision(buckets, key, candidates)
+    }
+
+    #[inline(always)]
+    fn matches_string_key(bucket: &Bucket, key: &ZStr) -> bool {
+        bucket
+            .key
+            .string_key()
+            .is_some_and(|stored| ZStr::ptr_eq(stored, key) || equal_key_bytes(stored, key))
+    }
+
+    /// Only a full 32-bit tag collision needs another key comparison.
+    /// Keep probing from the next slot, including past deleted entries.
+    #[cold]
+    fn resolve_tag_collision<'a>(
+        buckets: &'a [Bucket],
+        key: &ZStr,
+        mut candidates: impl Iterator<Item = (usize, u32)>,
+    ) -> Option<(usize, Option<usize>, &'a Bucket)> {
+        candidates.find_map(|(slot, p)| {
+            let bucket = &buckets[p as usize];
+            Self::matches_string_key(bucket, key).then_some((p as usize, Some(slot), bucket))
+        })
     }
 
     #[inline]
@@ -1423,10 +1445,7 @@ impl ArrayBody {
             self.ip = new_ip.unwrap_or(buckets.len()) as u32;
         }
         let mut ix = HashIndex::with_capacity(buckets.len().max(8));
-        for (p, b) in buckets.iter().enumerate() {
-            ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
-        }
-        // rehash closure above is never called because capacity suffices
+        ix.fill_from_buckets(&buckets);
         self.data = ArrayData::Hash(buckets, ix);
         self.storage_flags.set(self.storage_flags.get() | 0x80);
     }
@@ -1473,9 +1492,7 @@ impl ArrayBody {
                 } else {
                     ix.clear();
                 }
-                for (p, b) in buckets.iter().enumerate() {
-                    ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
-                }
+                ix.fill_from_buckets(buckets);
                 self.generation = self.generation.wrapping_add(1);
             }
         }
@@ -2129,6 +2146,39 @@ mod entry_read_tests {
             Some(Zval::Long(3))
         ));
         drop(reads);
+    }
+
+    #[test]
+    fn rebuilding_mixed_indices_preserves_colliding_keys_and_snapshot_positions() {
+        let _request = crate::RequestGuard::begin();
+        // The first probe wraps at the end of a 16-slot index.
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("field-{i}").as_bytes()))
+            .filter(|key| key.array_hash() & 15 == 15)
+            .take(8)
+            .collect();
+        let mut table = ZArray::from_list(vec![Zval::Long(10), Zval::Long(20)]);
+        for (i, key) in keys.iter().take(6).enumerate() {
+            table.set(Key::Str(key.clone()), Zval::Long(i as i64));
+        }
+        let snapshot = table.clone();
+        drop(table.remove(&Key::Int(0)));
+        drop(table.remove(&Key::Str(keys[1].clone())));
+        // The ninth insertion compacts the full bucket buffer.
+        for key in &keys[6..] {
+            table.set(Key::Str(key.clone()), Zval::Null);
+        }
+        assert_eq!(table.find_pos(&Key::Int(1)), Some(0));
+        assert_eq!(table.find_zstr_pos(&keys[1]), None);
+        for (pos, i) in [0, 2, 3, 4, 5, 6, 7].into_iter().enumerate() {
+            assert_eq!(table.find_zstr_pos(&keys[i]), Some(pos + 1));
+        }
+        for (i, key) in keys.iter().take(6).enumerate() {
+            assert_eq!(snapshot.find_zstr_pos(key), Some(i + 2));
+        }
+        drop(table);
+        drop(snapshot);
+        assert!(keys.iter().all(|key| key.rc_count() == 1));
     }
 
     #[test]

@@ -61,6 +61,16 @@ const fn init_heap_accounting() -> HeapAccounting {
     }
 }
 
+/// A small charge spans at most one page boundary. The occupied bytes
+/// on the last page are 1..=PAGE, including a full page at exact multiples.
+/// Removing the charge crosses a boundary if it empties that page.
+#[inline(always)]
+fn small_crosses_page(total: usize, charge: usize) -> bool {
+    const { assert!(MAX_SMALL <= PAGE) };
+    debug_assert!(charge <= MAX_SMALL);
+    total.wrapping_sub(1) % PAGE < charge
+}
+
 impl HeapAccounting {
     #[inline(always)]
     fn snapshot(&self) -> Model {
@@ -111,9 +121,8 @@ impl HeapAccounting {
             let before = self.values[SMALL_BYTES_I].get();
             let after = before.wrapping_add(ch);
             self.values[SMALL_BYTES_I].set(after);
-            let same_page = pages_for(after) == pages_for(before);
-            let peak_ok = ch != 0 && after <= self.fast_peak_small.get();
-            if same_page && peak_ok {
+            let peak_ok = ch != 0 && after != 0 && after <= self.fast_peak_small.get();
+            if peak_ok && !small_crosses_page(after, ch) {
                 return;
             }
             self.note_small_alloc_slow(before, after);
@@ -174,11 +183,9 @@ impl HeapAccounting {
             if ch <= before {
                 let after = before - ch;
                 self.values[SMALL_BYTES_I].set(after);
-                let pb = pages_for(before);
-                let pa = pages_for(after);
-                if pb != pa {
+                if small_crosses_page(before, ch) {
                     let free = self.values[FREE_PAGES_I].get();
-                    self.values[FREE_PAGES_I].set(free.wrapping_add(pb - pa));
+                    self.values[FREE_PAGES_I].set(free.wrapping_add(1));
                 }
             } else {
                 self.values[SMALL_BYTES_I].set(0);
@@ -905,6 +912,18 @@ fn paused() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_page_transitions_match_rounded_page_counts() {
+        for charge in [0, 1, 4, 8, 24, 128, MAX_SMALL / SMALL_SCALE, MAX_SMALL] {
+            for total in charge..=3 * PAGE {
+                assert_eq!(
+                    usize::from(small_crosses_page(total, charge)),
+                    pages_for(total) - pages_for(total - charge)
+                );
+            }
+        }
+    }
 
     #[test]
     fn request_reset_retires_owners_and_preserves_nested_pauses() {

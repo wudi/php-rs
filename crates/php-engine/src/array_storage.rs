@@ -117,6 +117,18 @@ impl ArraySlot<crate::array::Key> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    /// Position scans need only the tag. Avoid projecting holes to a
+    /// borrowed sentinel and then inspecting that sentinel a second time.
+    #[inline(always)]
+    pub(crate) fn is_undef(&self) -> bool {
+        match &self.0 {
+            Repr::Inline(value) => value.is_undef(),
+            Repr::Read(value) => value.is_undef(),
+            Repr::Hole => true,
+            Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn hole() -> Self {
         Self(Repr::Hole)

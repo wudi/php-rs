@@ -321,13 +321,7 @@ impl ObjectProps {
             [a, b] => Self::from_two(copy(a), copy(b)),
             [a, b, c] => Self::from_three(copy(a), copy(b), copy(c)),
             [a, b, c, d] => Self::from_four(copy(a), copy(b), copy(c), copy(d)),
-            many => {
-                let mut values = OwnedVec::with_capacity(many.len());
-                for value in many {
-                    values.push(copy(value));
-                }
-                Self::Heap(values)
-            }
+            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().map(copy))),
         }
     }
 
