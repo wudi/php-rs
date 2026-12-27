@@ -948,13 +948,17 @@ impl Drop for ZObject {
             self.props.get_mut().retire_slots();
             return;
         }
-        let extra =
-            self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
-        let ordinary = !extra && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
-        if ordinary && self.try_release_ordinary_properties() {
+        if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
+            && matches!(*self.extra.get_mut(), Extra::None)
+            && self
+                .dyn_props
+                .get_mut()
+                .as_ref()
+                .is_none_or(|table| table.has_only_scalars())
+            && self.try_release_ordinary_properties()
+        {
             return;
         }
-        let plan = PropertyRelease::inspect(self.props.get_mut(), extra);
 
         // Look up the thread-local store once. The borrow for the identity
         // check must end before weak notifications and nested destruction.
@@ -965,42 +969,25 @@ impl Drop for ZObject {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = self.release_contents(plan.compound, plan.references);
+            let defer_dtor = self.release_contents(0);
             if let Ok(mut s) = store.try_borrow_mut() {
                 s.release_handle(self, defer_dtor);
             }
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
-            self.release_contents(plan.compound, plan.references);
+            self.release_contents(0);
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct PropertyRelease {
-    compound: bool,
-    references: bool,
-}
-
-impl PropertyRelease {
+impl ObjectProps {
+    /// All owners have already been released in declaration order.
     #[inline]
-    fn inspect(slots: &[Zval], mut compound: bool) -> Self {
-        for value in slots {
-            match value {
-                Zval::Ref(_) => {
-                    return Self {
-                        compound: true,
-                        references: true,
-                    };
-                }
-                Zval::Obj(_) | Zval::Arr(_) => compound = true,
-                _ => {}
-            }
-        }
-        Self {
-            compound,
-            references: false,
+    fn discard_cleared(self) {
+        match self {
+            Self::Heap(mut values) => values.clamp_frame_len(0),
+            inline => std::mem::forget(inline),
         }
     }
 }
@@ -1020,27 +1007,16 @@ impl ZObject {
                     return true;
                 }
                 crate::vm::gc::remove_root(&self.gc_idx);
+                // The caller proved this table can only release strings.
+                drop(self.dyn_props.get_mut().take());
                 let props = self.props.get_mut();
-                // Keep the original indexes for typed property sources when
-                // a reference or a potentially reentrant owner stops the walk.
-                let (rest, compound) = crate::kernel::vec::reset_property_prefix(props);
-                if rest.is_empty() {
-                    match props {
-                        ObjectProps::Heap(values) => {
-                            values.clamp_frame_len(0);
-                            drop(std::mem::take(values));
-                        }
-                        inline => {
-                            // Only non-owning slots remain. Retire the tag
-                            // without running a second walk over those slots.
-                            std::mem::forget(std::mem::take(inline));
-                        }
-                    }
+                let first = crate::kernel::vec::reset_property_prefix(props);
+                if first == props.len() {
+                    std::mem::take(props).discard_cleared();
                     guard.recycle_handle(self.handle, false);
                 } else {
                     drop(guard);
-                    let plan = PropertyRelease::inspect(rest, compound);
-                    let defer = self.release_contents(plan.compound, plan.references);
+                    let defer = self.release_contents(first);
                     if let Ok(mut s) = store.try_borrow_mut() {
                         s.release_handle(self, defer);
                     }
@@ -1050,25 +1026,23 @@ impl ZObject {
             .unwrap_or(false)
     }
 
-    fn release_contents(&mut self, has_compound: bool, has_ref: bool) -> bool {
+    fn release_contents(&mut self, first: usize) -> bool {
         // Nested destruction must precede reuse of this handle. Observe
         // the queue itself across the release with one TLS lookup. Do not
         // hold a RefCell borrow while dropping values or notifying weak maps.
-        if (has_compound || self.flags.get() & oflags::HAS_WEAK != 0)
-            && let Ok(defer) = DTOR_QUEUE.try_with(|queue| {
-                let before = queue.borrow().len();
-                self.release_properties(has_ref);
-                queue.borrow().len() > before
-            })
-        {
+        if let Ok(defer) = DTOR_QUEUE.try_with(|queue| {
+            let before = queue.borrow().len();
+            self.release_properties(first);
+            queue.borrow().len() > before
+        }) {
             return defer;
         }
         // Class statics can outlive the destructor queue.
-        self.release_properties(has_ref);
+        self.release_properties(first);
         false
     }
 
-    fn release_properties(&mut self, has_ref: bool) {
+    fn release_properties(&mut self, first: usize) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
         let had_lazy = flags & oflags::HAD_LAZY != 0;
@@ -1086,31 +1060,19 @@ impl ZObject {
         if has_gc {
             crate::vm::gc::remove_root(&self.gc_idx);
         }
-        // `objects_store_del`: free_obj (releasing the properties, and
-        // with them nested objects) runs before the handle is put on the
-        // free list.
-        if has_ref {
-            for (v, info) in self.props.get_mut().iter().zip(&self.ce.slots) {
-                if let Zval::Ref(r) = v {
-                    release_property_source(r, info);
-                }
-            }
-        }
-        self.release_declared_properties();
+        // object_std_dtor destroys dynamic properties first, then removes
+        // each typed source immediately before releasing its declared slot.
         drop(self.dyn_props.get_mut().take());
+        let mut props = std::mem::take(self.props.get_mut());
+        crate::kernel::vec::reset_slot_owners::<false>(&mut props[first..], |offset, reference| {
+            if let Some(info) = self.ce.slots.get(first + offset) {
+                release_property_source(reference, info);
+            }
+        });
+        props.discard_cleared();
         let extra = self.extra.get_mut();
         if !matches!(*extra, Extra::None) {
             drop(std::mem::replace(extra, Extra::None));
-        }
-    }
-
-    #[inline]
-    fn release_declared_properties(&mut self) {
-        // Detach before nested destruction. The same guarded cleanup as
-        // frame retirement skips scalar defaults and unused trailing slots.
-        // Keep the allocation charged until the final owner is released.
-        if let ObjectProps::Heap(mut values) = std::mem::take(self.props.get_mut()) {
-            values.retire_slots();
         }
     }
 }

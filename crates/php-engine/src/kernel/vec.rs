@@ -22,8 +22,6 @@ use super::heap::{
 use super::stack::{alloc_frame_slots, free_frame_slots};
 
 const FLAG_PACKED: u8 = 1 << 0;
-/// Buffer was allocated via global `Layout` with `align > 8`.
-const FLAG_OVERALIGNED: u8 = 1 << 1;
 /// Only fresh stack reservations have a known Undef suffix. A shortening
 /// operation may leave moved or dropped bytes outside the live prefix.
 const FLAG_UNDEF_TAIL: u8 = 1 << 2;
@@ -218,12 +216,12 @@ impl<T> KernelVec<T> {
             return;
         }
         let initial_slab_alloc = (self.cap == 0 || self.bin == STACK_BIN) && align_of::<T>() <= 8;
-        let (new_ptr, new_bin, new_overaligned, initial_alloc_ticket) = if initial_slab_alloc {
+        let (new_ptr, new_bin, initial_alloc_ticket) = if initial_slab_alloc {
             let (raw, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0);
-            (raw.cast::<T>(), bin, false, Some(ticket))
+            (raw.cast::<T>(), bin, Some(ticket))
         } else if align_of::<T>() <= 8 {
             let (raw, bin, _, _) = unsafe { alloc_bytes_deferred(bytes) };
-            (raw.cast::<T>(), bin, false, None)
+            (raw.cast::<T>(), bin, None)
         } else {
             let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid layout");
             let _metadata = crate::mem::pause();
@@ -231,13 +229,12 @@ impl<T> KernelVec<T> {
             let Some(ptr) = NonNull::new(raw) else {
                 handle_alloc_error(layout);
             };
-            (ptr.cast::<T>(), LARGE_BIN, true, None)
+            (ptr.cast::<T>(), LARGE_BIN, None)
         };
 
         let old_ptr = self.ptr;
         let old_cap = self.cap;
         let old_bin = self.bin;
-        let old_overaligned = self.flags & FLAG_OVERALIGNED != 0;
 
         if self.len != 0 {
             unsafe {
@@ -249,11 +246,6 @@ impl<T> KernelVec<T> {
         self.cap = target_cap;
         self.bin = new_bin;
         self.flags &= !FLAG_UNDEF_TAIL;
-        if new_overaligned {
-            self.flags |= FLAG_OVERALIGNED;
-        } else {
-            self.flags &= !FLAG_OVERALIGNED;
-        }
 
         if old_cap != 0 {
             if old_bin == STACK_BIN {
@@ -268,7 +260,7 @@ impl<T> KernelVec<T> {
                 }
             } else {
                 unsafe {
-                    free_backing::<T>(old_ptr, old_bin, old_cap, old_overaligned);
+                    free_backing::<T>(old_ptr, old_bin, old_cap);
                 }
             }
         }
@@ -467,25 +459,18 @@ impl<T> KernelVec<T> {
         self.len = count;
     }
 
-    pub(crate) fn into_iter_owned(mut self) -> KernelIntoIter<T> {
-        let ptr = self.ptr;
-        let len = self.len;
-        let cap = self.cap;
-        let bin = self.bin;
-        let flags = self.flags;
-        self.ptr = NonNull::dangling();
-        self.len = 0;
-        self.cap = 0;
-        self.bin = UNALLOCATED_BIN;
-        self.flags = 0;
+    #[inline(always)]
+    pub(crate) fn into_iter_owned(self) -> KernelIntoIter<T> {
+        // Transfer the whole reservation, including the charge. The iterator
+        // owns every live element and will release the backing on unwind.
+        let mut source = std::mem::ManuallyDrop::new(self);
         KernelIntoIter {
-            ptr,
+            ptr: source.ptr,
             start: 0,
-            end: len,
-            cap,
-            bin,
-            flags,
-            allocation: std::mem::take(&mut self.allocation),
+            end: source.len,
+            cap: source.cap,
+            bin: source.bin,
+            allocation: std::mem::take(&mut source.allocation),
             _marker: PhantomData,
         }
     }
@@ -579,7 +564,7 @@ impl KernelVec<crate::zval::Zval> {
             } else {
                 trim_undef_tail(live)
             };
-            reset_slot_owners::<false>(live);
+            reset_slot_owners::<false>(live, |_, _| {});
         }
         self.len = 0;
     }
@@ -835,12 +820,12 @@ fn bump_zval_refcount(v: &Zval) {
 }
 
 #[inline]
-unsafe fn free_backing<T>(ptr: NonNull<T>, bin: u8, cap: usize, overaligned: bool) {
+unsafe fn free_backing<T>(ptr: NonNull<T>, bin: u8, cap: usize) {
     if size_of::<T>() == 0 || cap == 0 || bin == UNALLOCATED_BIN {
         return;
     }
     let bytes = cap * size_of::<T>();
-    if overaligned {
+    if align_of::<T>() > 8 {
         let layout = Layout::from_size_align(bytes, align_of::<T>()).expect("valid vector layout");
         unsafe { dealloc(ptr.as_ptr().cast::<u8>(), layout) };
     } else {
@@ -900,16 +885,17 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     } else {
         trim_undef_tail(slots)
     };
-    reset_slot_owners::<true>(live);
+    reset_slot_owners::<true>(live, |_, _| {});
 }
 
 /// Property cleanup holds the object store exclusively. Stop before a
 /// release can register a GC root or destroy a nested value. Strings,
 /// including their final owners, only release byte storage. A final scalar
 /// table likewise owns at most string keys, string values and bucket storage.
+/// Return the first unprocessed slot so reentrant cleanup can resume there.
 #[inline(always)]
-pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> (&mut [Zval], bool) {
-    let mut compound = false;
+pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> usize {
+    let len = live.len();
     while let Some(slot) = live.first_mut() {
         if let Zval::Str(text) = slot {
             release_slot_owner!(slot, text);
@@ -921,11 +907,9 @@ pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> (&mut [Zval], bool
                     if crate::array::ArrayHandle::strong_count(array) > 1
                         || array.has_only_scalars() =>
                 {
-                    compound = true;
                     release_slot_owner!(slot, array);
                 }
                 Zval::Obj(object) if object.is_buffered_and_shared() => {
-                    compound = true;
                     release_slot_owner!(slot, object);
                 }
                 _ => break,
@@ -933,13 +917,17 @@ pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> (&mut [Zval], bool
         }
         live = &mut live[1..];
     }
-    (live, compound)
+    len - live.len()
 }
 
 /// Clear in slot order, taking ownership before running any destructor.
+/// Give a property table its slot index before releasing a reference owner.
 /// On unwind, release every remaining owner and restore stack slots to Undef.
 #[inline(always)]
-fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
+pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
+    slots: &mut [Zval],
+    mut before_ref: impl FnMut(usize, &crate::zval::ZRef),
+) {
     struct Remaining<'a>(slice::IterMut<'a, Zval>);
 
     impl Drop for Remaining<'_> {
@@ -953,7 +941,7 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     // Heap buffers initialize each slot on growth. Only stack reservations
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
-    for slot in remaining.0.by_ref() {
+    for (index, slot) in remaining.0.by_ref().enumerate() {
         if let Zval::Str(text) = slot {
             release_slot_owner!(slot, text);
             continue;
@@ -969,10 +957,16 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
         match slot {
             Zval::Arr(array) => release_slot_owner!(slot, array),
             Zval::Obj(object) => release_slot_owner!(slot, object),
-            Zval::Ref(reference) => release_slot_owner!(slot, reference),
+            Zval::Ref(reference) => {
+                before_ref(index, reference);
+                release_slot_owner!(slot, reference);
+            }
             _ => drop_rare_slot(std::mem::take(slot)),
         }
     }
+    // Only an unwind can leave an unvisited suffix. Disarm the guard
+    // explicitly so normal frame returns need no second iterator walk.
+    std::mem::forget(remaining);
 }
 
 // Keep resource and indirect-property destruction out of each cleanup loop.
@@ -1021,7 +1015,7 @@ unsafe fn release_partial_stack_frame(ptr: NonNull<Zval>, start: usize, end: usi
 }
 
 impl<T> Drop for KernelVec<T> {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if self.bin == STACK_BIN {
             let len = self.len;
@@ -1062,14 +1056,17 @@ impl<T> KernelVec<T> {
     #[inline(always)]
     fn release_backing(&mut self) {
         debug_assert_ne!(self.bin, STACK_BIN);
-        let address = self.ptr.as_ptr() as usize;
-        let bytes = self.cap * size_of::<T>();
-        if size_of::<T>() == 0 || self.cap == 0 || self.bin == UNALLOCATED_BIN {
-            self.allocation.changed(address, bytes, 0, 0);
+        // Zero-capacity and zero-sized vectors never acquire a ticket. Every
+        // allocation keeps its element type, so alignment selects the same
+        // allocator here as in grow_for without a per-buffer flag.
+        if self.cap == 0 {
             return;
         }
-        if self.flags & FLAG_OVERALIGNED != 0 {
-            unsafe { free_backing(self.ptr, self.bin, self.cap, true) };
+        debug_assert_ne!(self.bin, UNALLOCATED_BIN);
+        let bytes = self.cap * size_of::<T>();
+        if align_of::<T>() > 8 {
+            let address = self.ptr.as_ptr() as usize;
+            unsafe { free_backing(self.ptr, self.bin, self.cap) };
             self.allocation.changed(address, bytes, 0, 0);
         } else {
             // SAFETY: all owners have been retired. The original capacity
@@ -1117,7 +1114,6 @@ pub(crate) struct KernelIntoIter<T> {
     end: usize,
     cap: usize,
     bin: u8,
-    flags: u8,
     allocation: SlabAllocation,
     _marker: PhantomData<T>,
 }
@@ -1154,6 +1150,7 @@ impl<T> DoubleEndedIterator for KernelIntoIter<T> {
 impl<T> ExactSizeIterator for KernelIntoIter<T> {}
 
 impl<T> Drop for KernelIntoIter<T> {
+    #[inline]
     fn drop(&mut self) {
         let rem = self.end - self.start;
         let ptr = self.ptr;
@@ -1177,7 +1174,7 @@ impl<T> Drop for KernelIntoIter<T> {
             len: 0,
             cap,
             bin,
-            flags: self.flags,
+            flags: 0,
             allocation: std::mem::take(&mut self.allocation),
             _marker: PhantomData,
         };
@@ -1474,6 +1471,30 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(values.as_slice(), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn over_aligned_buffers_keep_their_layout_across_growth_and_iteration() {
+        use std::rc::Rc;
+
+        #[repr(align(64))]
+        struct Aligned(Rc<u8>);
+
+        let _request = crate::RequestGuard::begin();
+        let owner = Rc::new(1);
+        let before = crate::mem::usage_now();
+        let mut values = KernelVec::with_capacity(1);
+        for _ in 0..17 {
+            values.push(Aligned(owner.clone()));
+            assert!(values.as_ptr().is_aligned());
+        }
+        let mut iter = values.into_iter_owned();
+        let first = iter.next().unwrap();
+        let last = iter.next_back().unwrap();
+        drop(iter);
+        assert_eq!(crate::mem::usage_now(), before);
+        assert_eq!(Rc::strong_count(&owner), 3);
+        assert!(Rc::ptr_eq(&first.0, &last.0));
     }
 
     #[test]

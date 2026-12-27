@@ -106,8 +106,10 @@ struct RequestHeap {
     bump_cur: [*mut u8; NUM_BINS],
     bump_end: [*mut u8; NUM_BINS],
     chunks: Vec<Chunk>,
-    /// Bytes still checked out of small bins, including values held by TLS owners.
-    small_live_bytes: usize,
+    /// Only the last outstanding slot matters for chunk retirement. Counting
+    /// slots avoids loading a bin size on reuse and free. PHP byte charges
+    /// belong to the individual allocation tickets.
+    live_slots: usize,
 }
 
 impl RequestHeap {
@@ -117,7 +119,7 @@ impl RequestHeap {
             bump_cur: [ptr::null_mut(); NUM_BINS],
             bump_end: [ptr::null_mut(); NUM_BINS],
             chunks: Vec::new(),
-            small_live_bytes: 0,
+            live_slots: 0,
         }
     }
 
@@ -128,14 +130,14 @@ impl RequestHeap {
             unsafe {
                 self.free_slots[bin] = (*slot).next;
             }
-            self.small_live_bytes += BIN_SIZES[bin];
+            self.live_slots += 1;
             return (slot as *mut u8, 0);
         }
         let cur = self.bump_cur[bin];
         if cur < self.bump_end[bin] {
             let slot_size = BIN_SIZES[bin];
             self.bump_cur[bin] = unsafe { cur.add(slot_size) };
-            self.small_live_bytes += slot_size;
+            self.live_slots += 1;
             return (cur, 0);
         }
         unsafe { self.refill_bin(bin) }
@@ -155,7 +157,7 @@ impl RequestHeap {
         // eagerly touching and linking every page in the slab up front.
         self.bump_cur[bin] = unsafe { base.add(slot_size) };
         self.bump_end[bin] = unsafe { base.add(need) };
-        self.small_live_bytes += slot_size;
+        self.live_slots += 1;
         (base, new_chunk_bytes)
     }
 
@@ -204,7 +206,7 @@ impl RequestHeap {
             (*slot).next = self.free_slots[bin];
         }
         self.free_slots[bin] = slot;
-        self.small_live_bytes = self.small_live_bytes.saturating_sub(BIN_SIZES[bin]);
+        self.live_slots -= 1;
     }
 }
 
@@ -214,7 +216,7 @@ impl Drop for RequestHeap {
         // A TLS cache can be initialized before the heap and then acquire
         // slab-backed values. Its destructor still needs their headers and
         // payloads after the heap's destructor runs.
-        if self.small_live_bytes != 0 {
+        if self.live_slots != 0 {
             for chunk in &self.chunks {
                 unsafe {
                     (*(chunk.ptr.as_ptr() as *mut ChunkHeader)).heap = ptr::null_mut();
@@ -222,7 +224,7 @@ impl Drop for RequestHeap {
             }
             RETIRED_CHUNKS.set(Some(RetiredChunks {
                 chunks: ManuallyDrop::new(std::mem::take(&mut self.chunks)),
-                live_bytes: self.small_live_bytes,
+                live_slots: self.live_slots,
             }));
         }
     }
@@ -230,7 +232,7 @@ impl Drop for RequestHeap {
 
 struct RetiredChunks {
     chunks: ManuallyDrop<Vec<Chunk>>,
-    live_bytes: usize,
+    live_slots: usize,
 }
 
 /// Keep the slab pointer beside the counters in destructor-free TLS. The
@@ -311,7 +313,7 @@ pub(crate) unsafe fn free_storage_and_unaccount_slab(
         // retired free may deallocate the chunk containing the header.
         let header = unsafe { *chunk_base.cast::<ChunkHeader>() };
         if header.heap.is_null() {
-            free_retired_bin(b);
+            free_retired_slot();
         } else {
             unsafe { (*header.heap).free_bin(ptr.as_ptr(), b) };
         }
@@ -394,7 +396,7 @@ pub(crate) unsafe fn free_storage(ptr: NonNull<u8>, bin: u8, cap: usize) {
         if !heap.is_null() {
             unsafe { (*heap).free_bin(ptr.as_ptr(), b) };
         } else {
-            free_retired_bin(b);
+            free_retired_slot();
         }
         return;
     }
@@ -403,10 +405,10 @@ pub(crate) unsafe fn free_storage(ptr: NonNull<u8>, bin: u8, cap: usize) {
 
 #[cold]
 #[inline(never)]
-fn free_retired_bin(bin: usize) {
+fn free_retired_slot() {
     let mut retired = RETIRED_CHUNKS.take().expect("live slab allocation");
-    retired.live_bytes -= BIN_SIZES[bin];
-    if retired.live_bytes == 0 {
+    retired.live_slots -= 1;
+    if retired.live_slots == 0 {
         drop(ManuallyDrop::into_inner(retired.chunks));
     } else {
         RETIRED_CHUNKS.set(Some(retired));
