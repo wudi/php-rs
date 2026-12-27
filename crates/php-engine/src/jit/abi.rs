@@ -2367,8 +2367,28 @@ pub(crate) struct FramedCallTarget {
     pub(crate) this_obj: *const ZObject,
     pub(crate) argv: *const *const Zval,
     pub(crate) out_ret: *mut Zval,
-    /// Bits 63..61: flags; bits 60..32: `argc`; low 32 bits: `caller_resume_ip`.
+    /// Bits 63..60 hold flags, 47..40 the temporary send mask, 39..32
+    /// the argument count and 31..0 the caller resume IP.
     pub(crate) argc_and_resume: usize,
+}
+
+impl FramedCallTarget {
+    #[inline]
+    fn argc(&self) -> usize {
+        (self.argc_and_resume >> 32) & 0xff
+    }
+
+    /// Called once per positional send after the last replay guard.
+    /// SAFETY: The emitter supplies a distinct writable caller slot for
+    /// each marked temporary. Other operands may alias and are read only.
+    #[inline]
+    unsafe fn take_argument(&self, index: usize, ptr: *const Zval) -> Zval {
+        if self.argc_and_resume & (1 << (40 + index)) != 0 {
+            std::mem::take(unsafe { &mut *ptr.cast_mut() })
+        } else {
+            crate::kernel::vec::clone_slot(unsafe { &*ptr })
+        }
+    }
 }
 
 #[cold]
@@ -2381,7 +2401,7 @@ unsafe fn jit_call_user_framed_must_complete(
 ) -> usize {
     let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
-    let argc = (target.argc_and_resume >> 32) & 0x0FFF_FFFF;
+    let argc = target.argc();
     let caller_resume_ip = target.argc_and_resume as u32;
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
@@ -2392,7 +2412,7 @@ unsafe fn jit_call_user_framed_must_complete(
         || vm.abandoning
         || vm.delayed_oom.is_some()
     {
-        return 2;
+        return METHOD_EXIT_FRAME_DONE;
     }
     let this = if target.this_obj.is_null() {
         None
@@ -2400,7 +2420,7 @@ unsafe fn jit_call_user_framed_must_complete(
         let slot = unsafe { &mut *(target.this_obj as *mut Zval) };
         match std::mem::take(slot) {
             Zval::Obj(o) => Some(o),
-            _ => return 2,
+            _ => return METHOD_EXIT_FRAME_DONE,
         }
     } else {
         let abi = ZvalAbi::get();
@@ -2419,30 +2439,18 @@ unsafe fn jit_call_user_framed_must_complete(
     let argv = unsafe { std::slice::from_raw_parts(target.argv, argc) };
     let args: Vec<Zval> = argv
         .iter()
-        .map(|&p| {
-            let v = unsafe { &*p };
-            if v.is_undef() { Zval::Null } else { v.clone() }
+        .enumerate()
+        .map(|(i, &p)| {
+            let v = unsafe { target.take_argument(i, p) };
+            if v.is_undef() { Zval::Null } else { v }
         })
         .collect();
     if fi < vm.frames.len() {
         vm.frames[fi].ip = caller_resume_ip;
     }
     match vm.invoke_call(call, args) {
-        Some(val) => {
-            if vm.exception.is_some()
-                || vm.exiting
-                || vm.bailout
-                || vm.abandoning
-                || vm.delayed_oom.is_some()
-                || vm.frames.len() != fi + 1
-            {
-                drop(val);
-                return 2;
-            }
-            unsafe { *target.out_ret = val };
-            1
-        }
-        None => 2,
+        Some(value) => unsafe { finish_direct_call(vm, fi, target, value) },
+        None => METHOD_EXIT_FRAME_DONE,
     }
 }
 
@@ -2451,8 +2459,8 @@ unsafe fn jit_call_user_framed_must_complete(
 ///
 /// Returns:
 /// - `0` = bailout before side effects (caller replays from `INIT`)
-/// - `1` = normal return (`*target.out_ret` written)
-/// - `2` = frame unwound / exception / exit / bailout (caller exits `METHOD_EXIT_FRAME_DONE`)
+/// - `METHOD_EXIT_RETURN` = normal return (`*target.out_ret` written)
+/// - `METHOD_EXIT_FRAME_DONE` = frame unwound / exception / exit / bailout
 pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     vm: *mut Vm<'_>,
     fi: usize,
@@ -2466,7 +2474,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let must_complete = target.argc_and_resume & FRAMED_CALL_MUST_COMPLETE != 0;
     let move_this = target.argc_and_resume & FRAMED_CALL_MOVE_THIS != 0;
     let is_ctor = target.argc_and_resume & FRAMED_CALL_IS_CTOR != 0;
-    let argc = (target.argc_and_resume >> 32) & 0x0FFF_FFFF;
+    let argc = target.argc();
     let caller_resume_ip = target.argc_and_resume as u32;
     if !vm.can_enter_direct_call()
         || vm.exiting
@@ -2488,16 +2496,26 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         return 0;
     }
     let argv = unsafe { std::slice::from_raw_parts(target.argv, argc) };
-    for &p in argv {
-        if matches!(
-            unsafe { &*p },
-            Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
-        ) {
+    // Ordinary sends have just passed emit_guard_user_arg. Only a
+    // nested call can commit the outer call without those guards. Keep
+    // the scan after NEW as well, since it allocates between guard and call.
+    let invalid = || {
+        argv.iter().any(|&p| {
+            matches!(
+                unsafe { &*p },
+                Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+            )
+        })
+    };
+    if must_complete || is_ctor {
+        if invalid() {
             if must_complete {
                 return unsafe { jit_call_user_framed_must_complete(vm, fi, target, func) };
             }
             return 0;
         }
+    } else {
+        debug_assert!(!invalid());
     }
     let mut this = if target.this_obj.is_null() {
         None
@@ -2536,7 +2554,8 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let mut slots = vm.slot_pool.frame_with_args(
         capacity,
         argv.iter()
-            .map(|&p| crate::kernel::vec::clone_slot(unsafe { &*p })),
+            .enumerate()
+            .map(|(i, &p)| unsafe { target.take_argument(i, p) }),
     );
     if extra {
         slots.swap(num_params, count);
@@ -2564,7 +2583,7 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
             argc,
         ) {
             super::FramelessCallOutcome::Skipped(()) => {}
-            super::FramelessCallOutcome::Unwound => return 2,
+            super::FramelessCallOutcome::Unwound => return METHOD_EXIT_FRAME_DONE,
             super::FramelessCallOutcome::Returned(value) => {
                 #[cfg(test)]
                 super::TEST_COMMITTED_ENTRIES.set(super::TEST_COMMITTED_ENTRIES.get() + 1);
@@ -2674,10 +2693,10 @@ unsafe fn finish_direct_call(
         || vm.delayed_oom.is_some()
         || vm.frames.len() != fi + 1
     {
-        return 2;
+        return METHOD_EXIT_FRAME_DONE;
     }
     unsafe { *target.out_ret = value };
-    1
+    METHOD_EXIT_RETURN
 }
 
 /// A compiled site fixes the literal name, caller scope and positional
@@ -4979,7 +4998,7 @@ pub(crate) struct FramelessMeta {
     pub(crate) scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
     pub(crate) num_slots: u32,
     pub(crate) fe_iter_tmps: Box<[u32]>,
-    pub(crate) consecutive_exits: std::cell::Cell<u32>,
+    pub(crate) exit_score: std::cell::Cell<u32>,
     /// Observation window used after the last unsuccessful frameless probe.
     pub(crate) retry_delay: std::cell::Cell<u16>,
 }
@@ -5300,7 +5319,10 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
         drop(ret_val);
         return METHOD_EXIT_FRAME_DONE;
     }
-    let _ = parent_meta;
+    // The child forced this activation to rebuild its frame too. Only
+    // count completed returns, just as for the innermost side exit.
+    let meta = unsafe { &*parent_meta };
+    meta.oa.jit().note_frameless_materialize(vm, meta);
     unsafe { *parent_out_ret = ret_val };
     METHOD_EXIT_RETURN
 }

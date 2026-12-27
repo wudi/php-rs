@@ -85,3 +85,33 @@ for ($i = 0; $i < 120; ++$i) {
     $child = NestedChild::forwarded($src);
 }
 var_dump($named, $base, $child, $src->value);
+
+// Force framed calls and inspect a temporary owner before and after unwinding.
+final class SendValue {
+    public bool $log = false;
+    function __destruct() { if ($this->log) echo "released\n"; }
+}
+final class SendOwner {
+    function inspect($throw, $arg, $dump) {
+        echo '';
+        if ($dump) {
+            debug_zval_dump($arg);
+            if ($throw) {
+                $arg->log = true;
+                unset($arg);
+                echo "after unset\n";
+                throw new LogicException('caught');
+            }
+        }
+    }
+    function make() { return new SendValue; }
+    function exercise($dump) {
+        $this->inspect(false, $this, $dump);
+        $this->inspect(true, $this->make(), $dump);
+    }
+}
+$owner = new SendOwner;
+for ($i = 0; $i < 160; ++$i) $owner->exercise(false);
+try { $owner->exercise(true); }
+catch (LogicException $e) { echo $e->getMessage(), "\n"; }
+debug_zval_dump($owner);

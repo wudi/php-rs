@@ -691,7 +691,7 @@ pub(crate) fn compile_frameless_method(
         scope,
         num_slots: oa_ref.num_slots,
         fe_iter_tmps: fe_iter_tmps.clone().into_boxed_slice(),
-        consecutive_exits: std::cell::Cell::new(0),
+        exit_score: std::cell::Cell::new(0),
         retry_delay: std::cell::Cell::new(0),
     });
     let meta_ptr = (&*meta as *const FramelessMeta) as usize;
@@ -5365,12 +5365,14 @@ fn emit_method_code(
             lbl_stub_drop,
             lbl_exit_frame_done_no_cleanup,
         );
-        // Only returns that stayed native reset the side-exit streak.
+        // Only returns that stayed native reduce the side-exit score.
         #[cfg(feature = "jit-profile")]
         a.region("return", None);
-        let offset = std::mem::offset_of!(FramelessMeta, consecutive_exits) as u32;
+        let offset = std::mem::offset_of!(FramelessMeta, exit_score) as u32;
         a.mov_imm64(MJ_SCR3, meta_ptr as u64);
-        a.mov_imm64(MJ_SCR0, 0);
+        a.ldr_w(MJ_SCR0, MJ_SCR3, offset);
+        a.cbz_w(MJ_SCR0, lbl_exit_return_no_cleanup);
+        a.sub_imm(MJ_SCR0, MJ_SCR0, 1);
         a.str_w(MJ_SCR0, MJ_SCR3, offset);
     }
     a.bind(lbl_exit_return_no_cleanup);
@@ -8572,6 +8574,16 @@ fn promote_nested_user_calls(
             i += 1;
             continue;
         }
+        // A temporary send transfers its slot exactly once, just as in
+        // analyze_virtual_user_calls. Keep repeated operands in the VM.
+        if args
+            .iter()
+            .enumerate()
+            .any(|(idx, arg)| matches!(arg, Operand::Tmp(_)) && args[idx + 1..].contains(arg))
+        {
+            i += 1;
+            continue;
+        }
         let inner = virtual_user_calls.remove(&nip).unwrap();
         virtual_user_calls.insert(
             i,
@@ -10755,7 +10767,11 @@ fn emit_virtual_user_call(
             }
             // Populate `argv[0..argc]` at `SP + OFF_FE_ITERS + 48` (64 bytes = 8 args)
             // and `FramedCallTarget` at `SP + OFF_FE_ITERS` (48 bytes).
+            let mut move_mask = 0u8;
             for (idx, &arg) in ucall.args.iter().enumerate() {
+                if matches!(arg, VirtualArg::Op(Operand::Tmp(_))) {
+                    move_mask |= 1 << idx;
+                }
                 emit_varg_ptr(a, arg, MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_FE_ITERS + 48 + (idx as u32) * 8);
             }
@@ -10780,8 +10796,10 @@ fn emit_virtual_user_call(
             a.str(MJ_SCR0, SP, OFF_FE_ITERS + 24);
             a.add_imm(MJ_SCR0, SP, OFF_SCRATCH_ZVAL as u16);
             a.str(MJ_SCR0, SP, OFF_FE_ITERS + 32);
-            let packed =
-                flags_bits | ((ucall.args.len() as u64) << 32) | ((ucall.do_ip + 1) as u64);
+            let packed = flags_bits
+                | ((move_mask as u64) << 40)
+                | ((ucall.args.len() as u64) << 32)
+                | ((ucall.do_ip + 1) as u64);
             a.mov_imm64(MJ_SCR0, packed);
             a.str(MJ_SCR0, SP, OFF_FE_ITERS + 40);
             emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
@@ -10801,22 +10819,23 @@ fn emit_virtual_user_call(
                     a.cbz(RET0, lbl_abort);
                 }
             }
-            a.str(RET0, SP, OFF_ARGV + 16);
-            for &arg in &ucall.args {
-                if let VirtualArg::Op(Operand::Tmp(t)) = arg {
-                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
-                    emit_store_undef(a, abi, MJ_SLOTS, t);
+            // The committed fallback can unwind before it takes the arguments.
+            // A successful call has already emptied every temporary send.
+            if ucall.nested_user_call.is_some() && move_mask != 0 {
+                let taken = a.label();
+                a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
+                a.cmp(RET0, MJ_SCR1);
+                a.b_cond(Cond::Eq, taken);
+                for &arg in &ucall.args {
+                    if let VirtualArg::Op(Operand::Tmp(t)) = arg {
+                        emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, t, lbl_stub_drop);
+                        emit_store_undef(a, abi, MJ_SLOTS, t);
+                    }
                 }
+                a.mov_imm64(RET0, METHOD_EXIT_FRAME_DONE as u64);
+                a.bind(taken);
             }
-            a.ldr(MJ_SCR0, SP, OFF_ARGV + 16);
-            a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
-            a.mov_imm64(MJ_SCR2, METHOD_EXIT_FRAME_DONE as u64);
-            a.cmp_imm(MJ_SCR0, 1);
-            let lbl_fd_ok = a.label();
-            a.b_cond(Cond::Eq, lbl_fd_ok);
-            a.mov(MJ_SCR1, MJ_SCR2);
-            a.bind(lbl_fd_ok);
-            a.str(MJ_SCR1, SP, OFF_ARGV + 8);
+            a.str(RET0, SP, OFF_ARGV + 8);
             a.b(lbl_post_call);
         }
         if is_dynamic_closure {

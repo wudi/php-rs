@@ -509,6 +509,9 @@ impl OpArrayJit {
         let _ = self.get_or_compile_frameless(vm, func, oa_ref, scope.cloned(), this_obj);
     }
 
+    // Each materialization adds one and each native return subtracts one
+    // (down to zero). Pause methods that spend most calls rebuilding frames
+    // even when they occasionally take a fast branch.
     const EXIT_THRESHOLD: u32 = 16;
 
     /// Recompile cold sites first. When the same code keeps materializing
@@ -522,10 +525,10 @@ impl OpArrayJit {
             if self.frameless_pause.get() != 0 || !std::ptr::eq(f.meta.as_ref(), meta) {
                 return;
             }
-            let exits = meta.consecutive_exits.get() + 1;
-            meta.consecutive_exits.set(exits);
+            let exits = meta.exit_score.get() + 1;
+            meta.exit_score.set(exits);
             if exits == 1 {
-                // A native return cleared the previous streak, including a
+                // Native returns cleared the previous exits, including a
                 // successful probe. Start the next pause at the minimum.
                 meta.retry_delay.set(0);
             }
@@ -639,8 +642,8 @@ impl OpArrayJit {
         let state = self.frameless_state.borrow();
         if let FramelessState::Compiled(f) = &*state {
             // Allow one isolated exit so a periodic slow call cannot defeat
-            // every probe. A native return clears the streak in generated code.
-            f.meta.consecutive_exits.set(Self::EXIT_THRESHOLD - 2);
+            // every probe. Native returns pay down the score in generated code.
+            f.meta.exit_score.set(Self::EXIT_THRESHOLD - 2);
             self.frameless_entry.set(f.entry as usize);
         }
     }
@@ -2959,7 +2962,7 @@ mod tests {
         let super::FramelessState::Compiled(f) = &*state else {
             panic!("missing inherited entry");
         };
-        assert_eq!(f.meta.consecutive_exits.get(), 0);
+        assert_eq!(f.meta.exit_score.get(), 0);
     }
 
     #[test]
@@ -3069,7 +3072,7 @@ mod tests {
             let super::FramelessState::Compiled(f) = &*state else {
                 panic!("missing frameless entry for {name}")
             };
-            assert_eq!(f.meta.consecutive_exits.get(), 0, "{name}");
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
             assert_ne!(oa.jit().frameless_entry.get(), 0, "{name}");
         }
     }
@@ -3248,6 +3251,31 @@ mod tests {
     }
 
     #[test]
+    fn frequent_side_exits_pause_even_with_native_returns() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function mixed_exits($slow) {
+                    if ($slow) echo '.';
+                    return $slow;
+                }
+                for ($i = 0; $i < 180; ++$i) {
+                    mixed_exits($i % 3 !== 0);
+                }
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), vec![b'.'; 120]);
+        let oa = vm.functions[b"mixed_exits".as_slice()].op_array().unwrap();
+        assert_ne!(oa.jit().frameless_pause.get(), 0);
+        assert_eq!(oa.jit().frameless_entry.get(), 0);
+    }
+
+    #[test]
     fn periodic_slow_calls_allow_frameless_recovery() {
         let _request = crate::RequestGuard::begin();
         let mut vm = crate::Vm::new();
@@ -3346,7 +3374,7 @@ mod tests {
         let super::FramelessState::Compiled(f) = &*state else {
             panic!("missing recovered entry")
         };
-        assert_eq!(f.meta.consecutive_exits.get(), 0);
+        assert_eq!(f.meta.exit_score.get(), 0);
         drop(state);
 
         // If only the framed tier can finish, each unsuccessful probe
