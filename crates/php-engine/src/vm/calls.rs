@@ -1124,35 +1124,22 @@ impl Vm<'_> {
 
     #[inline]
     pub(crate) fn try_fast_do_fcall_user(&mut self, fi: usize, op: &Op) -> bool {
-        if self.delayed_oom.is_some()
-            || self.exception.is_some()
-            || self.exc_handler_call
-            || self.error_handler_call
-            || self.safepoint.get() != 0
-            || crate::builtins::pcntl::interrupt_requested()
-            || self.frames.len() >= MAX_FRAMES
-        {
+        let Some(call) = self.frames.get(fi).and_then(|frame| frame.calls.last()) else {
             return false;
-        }
-        let ok = {
-            let Some(call) = self.frames[fi].calls.last() else {
-                return false;
-            };
-            !call.has_named
-                && call.named.is_none()
-                && call.magic_name.is_none()
-                && call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
-                && matches!(
-                    &call.func.body,
-                    FuncBody::User(oa)
-                        if oa.auto_globals.is_empty()
-                            // Leave an eligible omission to the normal return
-                            // shortcut. Otherwise keep the ordinary fused frame.
-                            && (oa.constant_return().is_none()
-                                || !self.can_return_constant(fi, op.result, call))
-                )
         };
-        if !ok {
+        // Builtins perform their own interrupt checks in op_do_fcall.
+        let FuncBody::User(oa) = &call.func.body else {
+            return false;
+        };
+        if !self.can_enter_direct_call()
+            || call.has_named
+            || call.named.is_some()
+            || call.magic_name.is_some()
+            || call.func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || !oa.auto_globals.is_empty()
+            // Leave an eligible omission to the normal return shortcut.
+            || (oa.constant_return().is_some() && self.can_return_constant(fi, op.result, call))
+        {
             return false;
         }
         if self.stack_limit != 0 && crate::vm::stack_position() <= self.stack_limit {

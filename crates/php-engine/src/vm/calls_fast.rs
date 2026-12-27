@@ -3644,7 +3644,10 @@ impl Vm<'_> {
     /// Keep the pending call intact until the operation has accepted them.
     pub(super) fn prepared_builtin_result(&self, call: &Call) -> Option<Zval> {
         let func = &call.func;
-        if call.has_named
+        // A handler that always needs its frame can skip the omission guards.
+        let builtin = func.fast_builtin();
+        if (builtin.is_none() && func.flags & acc::FAST_STRING_QUERY == 0)
+            || call.has_named
             || call.named.is_some()
             || call.closure.is_some()
             || call.this.is_some()
@@ -3662,8 +3665,8 @@ impl Vm<'_> {
             return None;
         }
         let args = &call.args;
-        if args.len() <= 5
-            && let Some(builtin) = func.fast_builtin()
+        if let Some(builtin) = builtin
+            && args.len() <= 5
             && self.bundled_function_semantics(func)
             && (!self.timer.armed() || !self.timer.expired())
         {

@@ -8,7 +8,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::kernel::rc::KernelRc;
-use crate::zval::{Ty, ZStr, Zval};
+use crate::zval::Zval;
 
 /// An owned immutable read. Sharing its storage never clones the PHP value.
 /// A replaced value remains alive until its last reader leaves.
@@ -195,9 +195,9 @@ impl ValueSlot {
         slot
     }
 
-    // The closure is private and only computes copies/scalar queries below.
-    // No borrow of the shared cell escapes, and no PHP callback is invoked.
-    fn inspect<R>(&self, f: impl FnOnce(&Zval) -> R) -> R {
+    /// Only compute copies or scalar queries. Do not reenter PHP while
+    /// the caller holds the argument storage borrow.
+    pub(crate) fn inspect<R>(&self, f: impl FnOnce(&Zval) -> R) -> R {
         match &self.0 {
             Repr::Inline(value) => f(value),
             Repr::Read(value) => f(value),
@@ -207,42 +207,6 @@ impl ValueSlot {
 
     pub(crate) fn to_value(&self) -> Zval {
         self.inspect(Zval::clone)
-    }
-
-    pub(crate) fn deref_value(&self) -> Zval {
-        self.inspect(Zval::deref)
-    }
-
-    /// Reading an identity should not register the argument as a GC root
-    /// through the release of a temporary object owner.
-    pub(crate) fn object_handle(&self) -> Option<u32> {
-        self.inspect(|value| match value {
-            Zval::Obj(object) => Some(object.handle()),
-            Zval::Ref(reference) => match &*reference.borrow() {
-                Zval::Obj(object) => Some(object.handle()),
-                _ => None,
-            },
-            _ => None,
-        })
-    }
-
-    pub(crate) fn string_value(&self) -> Option<ZStr> {
-        self.inspect(|value| match value {
-            Zval::Str(value) => Some(value.clone()),
-            Zval::Ref(reference) => match reference.get() {
-                Zval::Str(value) => Some(value),
-                _ => None,
-            },
-            _ => None,
-        })
-    }
-
-    pub(crate) fn is_undef(&self) -> bool {
-        self.inspect(Zval::is_undef)
-    }
-
-    pub(crate) fn value_type(&self) -> Ty {
-        self.inspect(Zval::ty)
     }
 
     pub(crate) fn replace(&mut self, value: Zval) -> DisplacedValue {
