@@ -658,24 +658,36 @@ impl Drop for ArrayBody {
             }
             return;
         }
-        if !self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
-            return;
+        if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
+            // Check the child itself, since several buckets can own the same
+            // table and the last release can still destroy it.
+            let needs_stack = |v: &Zval| matches!(v, Zval::Arr(a) if !a.body.is_leaf());
+            let deep = match &self.data {
+                ArrayData::Packed(slots) => slots.iter().any(|slot| needs_stack(slot)),
+                ArrayData::Hash(buckets, _) => buckets.iter().any(|b| needs_stack(&b.val)),
+            };
+            if deep {
+                self.drop_nested();
+                return;
+            }
         }
-        // A map of flat lists needs at most one more array drop frame.
-        // Check the child itself, since several buckets can own the same
-        // table and the last release can still destroy it.
-        let needs_stack = |v: &Zval| matches!(v, Zval::Arr(a) if !a.body.is_leaf());
-        let deep = match &self.data {
-            ArrayData::Packed(slots) => slots.iter().any(|slot| needs_stack(slot)),
-            ArrayData::Hash(buckets, _) => buckets.iter().any(|b| needs_stack(&b.val)),
-        };
-        if deep {
-            self.drop_nested();
+        if let ArrayData::Hash(buckets, _) = &mut self.data {
+            Self::drop_flat_buckets(buckets);
         }
     }
 }
 
 impl ArrayBody {
+    /// Keep the bucket allocation live through the last value and leave the
+    /// index in place until then. The iterator drops the suffix on unwind.
+    #[inline(never)]
+    fn drop_flat_buckets(buckets: &mut OwnedVec<Bucket>) {
+        for Bucket { key, val } in std::mem::take(buckets) {
+            drop(key);
+            val.release();
+        }
+    }
+
     /// Unwrap deep arrays iteratively in hash_destroy order. Finish each
     /// child's whole subtree before releasing the next bucket.
     #[inline(never)]

@@ -259,6 +259,10 @@ impl ZStr {
     pub(crate) fn is_refcounted(&self) -> bool {
         !self.0.is_immortal()
     }
+    #[inline(always)]
+    pub(crate) fn counted(&self) -> Option<crate::kernel::string::CountedString<'_>> {
+        self.0.counted()
+    }
     pub fn rc_count(&self) -> usize {
         self.0.rc_count()
     }

@@ -685,15 +685,15 @@ impl KernelVec<crate::array::Bucket> {
                 .iter()
                 .all(|b| b.val.is_hole() || scalar_slot(&b.val))
         );
-        let release_key = |key: Option<&crate::zval::ZStr>| {
-            if let Some(text) = key {
-                // SAFETY: visit each detached bucket once. A counted key
-                // owns one handle, even if other keys share its buffer.
-                drop(unsafe { ptr::read(text) });
+        let release_key = |key: Option<super::string::CountedString<'_>>| {
+            if let Some(key) = key {
+                // SAFETY: the detached bucket owns this count and will
+                // never run drop glue. Other keys retain their own counts.
+                unsafe { key.release() };
             }
         };
-        // Collect the key pointers before any final release can interrupt
-        // the tag scan. Release the handles in original bucket order.
+        // Read each tag once, before a final release can interrupt the
+        // group. The borrowed handles still release in bucket order.
         let (groups, tail) = buckets.as_chunks::<4>();
         for group in groups {
             let keys = group.each_ref().map(|b| b.key.counted_string_key());
@@ -711,7 +711,7 @@ impl KernelVec<crate::array::Bucket> {
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        let (groups, tail) = self.as_slice().as_chunks::<8>();
+        let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
             // SAFETY: the destination has room for every source bucket.
             // Keep the copied bytes outside its live prefix until each
@@ -724,9 +724,17 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            for bucket in group {
-                std::mem::forget(bucket.key.inline_key().clone());
-                out.len += 1;
+            let keys = group.each_ref().map(|b| b.key.counted_string_key());
+            if let [Some(a), Some(b), Some(c), Some(d)] = keys {
+                for key in [a, b, c, d] {
+                    key.retain();
+                    out.len += 1;
+                }
+            } else {
+                for bucket in group {
+                    std::mem::forget(bucket.key.inline_key().clone());
+                    out.len += 1;
+                }
             }
         }
         for bucket in tail {
@@ -1254,6 +1262,36 @@ impl Drop for KernelU64Buf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_bucket_groups_retain_each_count_even_for_shared_key_buffers() {
+        use crate::array::{Bucket, Key};
+        use crate::array_storage::ArraySlot;
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared key");
+        let mut buckets = KernelVec::with_capacity(9);
+        for i in 0..9 {
+            let key = match i {
+                5 => Key::Int(-1),
+                6 => Key::Str(ZStr::one_byte(b'x')),
+                7 => Key::Str(ZStr::interned(text.rc())),
+                _ => Key::Str(text.clone()),
+            };
+            buckets.push(Bucket {
+                key: ArraySlot::new(key),
+                val: ArraySlot::new(Zval::Long(i)),
+            });
+        }
+        assert_eq!(text.rc_count(), 8);
+        let mut copy = buckets.clone_hash_scalars(buckets.len());
+        assert_eq!(text.rc_count(), 15);
+        buckets.clear_keys_only_no_val_drop();
+        assert_eq!(text.rc_count(), 8);
+        copy.clear_keys_only_no_val_drop();
+        assert_eq!(text.rc_count(), 1);
+    }
 
     #[test]
     fn scalar_bucket_copy_releases_only_retained_keys_on_unwind() {

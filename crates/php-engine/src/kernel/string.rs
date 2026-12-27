@@ -170,26 +170,23 @@ const _: () = {
     assert!(std::mem::offset_of!(StringHandle, ptr) == 8);
 };
 
-impl Clone for StringHandle {
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        if !self.is_immortal() {
-            #[cfg(feature = "vm-profile")]
-            crate::vm_profile::count(|c| &c.string_clones);
-            let header = self.header();
-            header.rc.set(header.rc.get().wrapping_add(1));
-        }
-        Self {
-            flags: self.flags,
-            ptr: self.ptr,
-            _not_send: PhantomData,
-        }
-    }
-}
+/// A borrowed handle whose tag has already ruled out permanent storage.
+/// Groups of array keys can test the tags together before accessing counts.
+pub(crate) struct CountedString<'a>(&'a StringHandle);
 
-impl Drop for StringHandle {
+impl CountedString<'_> {
     #[inline(always)]
-    fn drop(&mut self) {
+    pub(super) fn retain(self) {
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.string_clones);
+        let header = self.0.header();
+        header.rc.set(header.rc.get().wrapping_add(1));
+    }
+
+    /// SAFETY: the caller must own and retire one handle without running
+    /// its drop glue again. The last release invalidates the header.
+    #[inline(always)]
+    pub(super) unsafe fn release(self) {
         // Keep the shared-owner decrement small enough to inline at drop sites.
         #[inline(never)]
         unsafe fn free_last(ptr: NonNull<PhpStringHeader>) {
@@ -208,24 +205,49 @@ impl Drop for StringHandle {
             unsafe { free_bytes(ptr.cast::<u8>(), bin, total_cap) };
         }
 
-        if !self.is_immortal() {
-            #[cfg(feature = "vm-profile")]
-            crate::vm_profile::count(|c| &c.string_drops);
-            let header = self.header();
-            let rc = header.rc.get();
-            if rc == 1 {
-                // Pass only the allocation pointer so dropping a detached
-                // string need not materialize a handle on the stack.
-                // SAFETY: immortal strings were excluded and rc is one.
-                unsafe { free_last(self.ptr) };
-            } else {
-                header.rc.set(rc - 1);
-            }
+        #[cfg(feature = "vm-profile")]
+        crate::vm_profile::count(|c| &c.string_drops);
+        let header = self.0.header();
+        let rc = header.rc.get();
+        if rc == 1 {
+            // SAFETY: immortal strings were excluded and rc is one.
+            unsafe { free_last(self.0.ptr) };
+        } else {
+            header.rc.set(rc - 1);
+        }
+    }
+}
+
+impl Clone for StringHandle {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        if let Some(counted) = self.counted() {
+            counted.retain();
+        }
+        Self {
+            flags: self.flags,
+            ptr: self.ptr,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for StringHandle {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(counted) = self.counted() {
+            // SAFETY: this is the sole release of the retiring handle.
+            unsafe { counted.release() };
         }
     }
 }
 
 impl StringHandle {
+    #[inline(always)]
+    pub(crate) fn counted(&self) -> Option<CountedString<'_>> {
+        (!self.is_immortal()).then_some(CountedString(self))
+    }
+
     #[inline(always)]
     pub(crate) fn is_immortal(&self) -> bool {
         // Constructors and from_bits only produce 0..=7. Testing the

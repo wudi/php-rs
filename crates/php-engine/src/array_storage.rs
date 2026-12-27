@@ -152,11 +152,11 @@ impl ArraySlot<crate::array::Key> {
         }
     }
 
-    /// A scalar table only needs to release keys that own a count.
+    /// Keep the tag check separate from accessing the string header.
     #[inline(always)]
-    pub(crate) fn counted_string_key(&self) -> Option<&crate::zval::ZStr> {
+    pub(crate) fn counted_string_key(&self) -> Option<crate::kernel::string::CountedString<'_>> {
         debug_assert!(matches!(self.0, Repr::Inline(_)));
-        self.inline_string_key().filter(|text| text.is_refcounted())
+        self.inline_string_key()?.counted()
     }
 
     /// Bulk copies are only valid before slot promotion. Validate the
@@ -171,6 +171,24 @@ impl ArraySlot<crate::array::Key> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    /// A flat bucket walk can release common payloads directly. A promoted
+    /// slot only releases its version, even when a read outlives the table.
+    #[inline(always)]
+    pub(crate) fn release(self) {
+        use crate::zval::Zval;
+        match self.0 {
+            Repr::Inline(Zval::Str(text)) => drop(text),
+            Repr::Inline(Zval::Arr(array)) => drop(array),
+            Repr::Inline(
+                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
+            )
+            | Repr::Hole
+            | Repr::Vacant => {}
+            Repr::Inline(other) => drop(other),
+            Repr::Read(version) => drop(version),
+        }
+    }
+
     /// The index normally points directly at a live inline value.
     #[inline(always)]
     pub(crate) fn indexed_value(&self) -> &crate::zval::Zval {

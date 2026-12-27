@@ -12,6 +12,7 @@
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, UnsafeCell};
+use std::collections::BinaryHeap;
 use std::ptr::{self, NonNull};
 
 use crate::zval::Zval;
@@ -152,16 +153,16 @@ impl VmStackHeader {
 
 struct VmStack {
     header: *mut VmStackHeader,
-    /// Out-of-order freed `(offset, count)` ranges waiting for top-of-stack to
-    /// drop down to them. Empty on the normal LIFO path.
-    holes: Vec<(usize, usize)>,
+    /// Freed reservations are disjoint. Only the highest offset can touch
+    /// the stack top, even when many frames return above a suspended one.
+    holes: BinaryHeap<(usize, usize)>,
 }
 
 impl VmStack {
     const fn new() -> Self {
         Self {
             header: ptr::null_mut(),
-            holes: Vec::new(),
+            holes: BinaryHeap::new(),
         }
     }
 
@@ -200,31 +201,22 @@ impl VmStack {
     #[cold]
     #[inline(never)]
     fn push_hole(&mut self, header: &mut VmStackHeader, off: usize, count: usize) {
-        let _pause = crate::mem::pause();
+        // Reordering existing entries allocates no request memory.
+        let _pause = (self.holes.len() == self.holes.capacity()).then(crate::mem::pause);
         self.holes.push((off, count));
         header.has_holes = true;
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn reclaim_holes(&mut self, header: &mut VmStackHeader) {
-        loop {
-            let mut found = None;
-            for (idx, &(off, count)) in self.holes.iter().enumerate() {
-                if off + count == header.sp {
-                    found = Some((idx, off));
-                    break;
-                }
+        while let Some(&(off, count)) = self.holes.peek() {
+            if off + count != header.sp {
+                return;
             }
-            match found {
-                Some((idx, off)) => {
-                    self.holes.swap_remove(idx);
-                    header.sp = off;
-                }
-                None => break,
-            }
+            self.holes.pop();
+            header.sp = off;
         }
-        header.has_holes = !self.holes.is_empty();
+        header.has_holes = false;
     }
 }
 
@@ -393,6 +385,30 @@ mod tests {
         drop(last);
         assert!(frame_slots_available(MAX_FRAME_SLOTS));
         while owners.pop().is_some() {}
+    }
+
+    #[test]
+    fn reclaim_only_adjacent_holes_in_descending_stack_order() {
+        let mut stack = VmStack::new();
+        let hdr = stack.init();
+        // SAFETY: each reservation is still Undef and released exactly once.
+        unsafe {
+            let frames = [2, 3, 4, 5, 6, 7, 8].map(|n| VmStackHeader::alloc_frame(hdr, n).unwrap());
+            for (i, n) in [(4, 6), (0, 2), (5, 7), (1, 3)] {
+                free_frame_slots(frames[i], n);
+            }
+            let extra = VmStackHeader::alloc_frame(hdr, 9).unwrap();
+            free_frame_slots(extra, 9);
+            assert_eq!((*hdr).sp, 35);
+            free_frame_slots(frames[6], 8);
+            assert_eq!((*hdr).sp, 14);
+            assert!((*hdr).has_holes);
+            free_frame_slots(frames[3], 5);
+            assert_eq!((*hdr).sp, 9);
+            free_frame_slots(frames[2], 4);
+            assert_eq!((*hdr).sp, 0);
+            assert!(!(*hdr).has_holes);
+        }
     }
 
     #[test]
