@@ -189,22 +189,27 @@ impl ArraySlot<crate::zval::Zval> {
         }
     }
 
-    /// A flat bucket walk can release common payloads directly. A promoted
-    /// slot only releases its version, even when a read outlives the table.
+    /// Release non-array owners in place. A promoted array can be handed
+    /// to the iterative destructor only when no read retains this version.
     #[inline(always)]
-    pub(crate) fn release(self) {
+    pub(crate) fn release_except_array(self) -> Option<crate::array::ArrayHandle> {
         use crate::zval::Zval;
         match self.0 {
             Repr::Inline(Zval::Str(text)) => drop(text),
-            Repr::Inline(Zval::Arr(array)) => drop(array),
+            Repr::Inline(Zval::Arr(array)) => return Some(array),
             Repr::Inline(
                 Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
             )
             | Repr::Hole
             | Repr::Vacant => {}
             Repr::Inline(other) => drop(other),
-            Repr::Read(version) => drop(version),
+            Repr::Read(version) => {
+                if let Some(Zval::Arr(array)) = Rc::into_inner(version) {
+                    return Some(array);
+                }
+            }
         }
+        None
     }
 
     /// The index normally points directly at a live inline value.

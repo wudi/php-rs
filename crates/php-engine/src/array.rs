@@ -466,7 +466,7 @@ impl ArrayBody {
     const NATIVE_ALIAS: u8 = 4;
     /// Conservative flag: set whenever a nested `Zval::Arr` or `Zval::Ref` may
     /// have been stored in this table, or a mutable value slot escaped.
-    /// Allows `ArrayBody::drop` to skip its Pass-1 nested-array scan in O(1).
+    /// Allows `ArrayBody::drop` to skip checking for deep children.
     const MAY_HAVE_NESTED_ARR: u8 = 8;
     /// Conservative flag: set whenever a non-scalar `Zval` (or promoted `Read`
     /// slot) may have been stored in this table. Allows scalar-only arrays to
@@ -704,92 +704,70 @@ impl Drop for ArrayBody {
             }
             return;
         }
-        if self.has_flag(Self::MAY_HAVE_NESTED_ARR) {
-            // Check the child itself, since several buckets can own the same
-            // table and the last release can still destroy it.
-            let needs_stack = |v: &Zval| matches!(v, Zval::Arr(a) if !a.body.is_leaf());
-            let deep = match &self.data {
-                ArrayData::Packed(slots) => slots.iter().any(|slot| needs_stack(slot)),
-                ArrayData::Hash(buckets, _) => buckets.iter().any(|b| needs_stack(&b.val)),
-            };
-            if deep {
-                self.drop_nested();
-                return;
-            }
-        }
-        if let ArrayData::Hash(buckets, _) = &mut self.data {
-            Self::drop_flat_buckets(buckets);
+        let nested = self.has_flag(Self::MAY_HAVE_NESTED_ARR);
+        let mut rest = match &mut self.data {
+            ArrayData::Packed(slots) if !nested || slots.is_empty() => return,
+            ArrayData::Packed(slots) => DropIter::Packed(std::mem::take(slots).into_iter()),
+            // Keep the index alive until the last bucket has been released.
+            ArrayData::Hash(buckets, _) => DropIter::Hash(std::mem::take(buckets).into_iter()),
+        };
+        if let Some(child) = rest.next_deep_child() {
+            rest.drop_nested(child);
         }
     }
 }
 
-impl ArrayBody {
-    /// Keep the bucket allocation live through the last value and leave the
-    /// index in place until then. The iterator drops the suffix on unwind.
-    #[inline(never)]
-    fn drop_flat_buckets(buckets: &mut OwnedVec<Bucket>) {
-        for Bucket { key, val } in std::mem::take(buckets) {
-            drop(key);
-            val.release();
+/// The unvisited suffix owns its allocation and drops it on unwind.
+enum DropIter {
+    Packed(crate::owned_vec::IntoIter<ArraySlot<Zval>>),
+    Hash(crate::owned_vec::IntoIter<Bucket>),
+}
+
+impl DropIter {
+    /// Release in bucket order, stopping only at a final, potentially
+    /// nested child. Recheck the count for every occurrence of an alias.
+    #[inline]
+    fn next_deep_child(&mut self) -> Option<ArrayHandle> {
+        let release = |slot: ArraySlot<Zval>| {
+            let child = slot.release_except_array()?;
+            (ArrayHandle::strong_count(&child) == 1 && !child.body.is_leaf()).then_some(child)
+        };
+        match self {
+            Self::Packed(slots) => slots.find_map(release),
+            Self::Hash(buckets) => buckets.find_map(|Bucket { key, val }| {
+                drop(key);
+                release(val)
+            }),
         }
     }
 
-    /// Unwrap deep arrays iteratively in hash_destroy order. Finish each
-    /// child's whole subtree before releasing the next bucket.
+    fn from_child(child: ArrayHandle) -> Option<Self> {
+        let array = ArrayHandle::try_unwrap(child).ok()?;
+        let mut body = array.body.into_body().ok()?;
+        let data = std::mem::take(&mut body.data);
+        drop(body);
+        Some(match data {
+            ArrayData::Packed(slots) => Self::Packed(slots.into_iter()),
+            ArrayData::Hash(buckets, _) => Self::Hash(buckets.into_iter()),
+        })
+    }
+
+    /// Start the traversal stack only at the first deep child. A worker's
+    /// TLS cache can release literals after the PHP heap has retired.
     #[inline(never)]
-    fn drop_nested(&mut self) {
-        use crate::zval::Zval as Z;
-
-        enum DropIter {
-            Packed(crate::owned_vec::IntoIter<ArraySlot<Zval>>),
-            Hash(crate::owned_vec::IntoIter<Bucket>),
+    fn drop_nested(self, first: ArrayHandle) {
+        let mut stack = smallvec::SmallVec::<[Self; 4]>::new();
+        stack.push(self);
+        if let Some(child) = Self::from_child(first) {
+            stack.push(child);
         }
-
-        impl DropIter {
-            fn from_data(data: ArrayData) -> Self {
-                match data {
-                    ArrayData::Packed(slots) => Self::Packed(slots.into_iter()),
-                    ArrayData::Hash(buckets, index) => {
-                        drop(index);
-                        Self::Hash(buckets.into_iter())
-                    }
+        while let Some(parent) = stack.last_mut() {
+            if let Some(child) = parent.next_deep_child() {
+                if let Some(child) = Self::from_child(child) {
+                    stack.push(child);
                 }
-            }
-
-            fn next_val(&mut self) -> Option<ArraySlot<Zval>> {
-                match self {
-                    Self::Packed(it) => it.next(),
-                    // key drops before the value, as the glue drops fields
-                    Self::Hash(it) => it.next().map(|Bucket { key: _, val }| val),
-                }
-            }
-        }
-
-        // A worker's TLS cache can release literals after the PHP heap has
-        // retired. Keep the traversal stack independent of that heap.
-        let mut stack = vec![DropIter::from_data(std::mem::take(&mut self.data))];
-        while let Some(top) = stack.last_mut() {
-            match top.next_val() {
-                Some(val) => match val.try_into_inner() {
-                    Err(version) => drop(version),
-                    Ok(value) => match value {
-                        Z::Arr(rc) => match ArrayHandle::try_unwrap(rc) {
-                            Ok(a) => match a.body.into_body() {
-                                Ok(mut body) => {
-                                    let data = std::mem::take(&mut body.data);
-                                    drop(body);
-                                    stack.push(DropIter::from_data(data));
-                                }
-                                Err(body) => drop(body),
-                            },
-                            Err(rc2) => drop(rc2), // shared: cannot recurse
-                        },
-                        v => drop(v),
-                    },
-                },
-                None => {
-                    let _ = stack.pop();
-                }
+            } else {
+                stack.pop();
             }
         }
     }
@@ -2684,6 +2662,31 @@ mod entry_read_tests {
         assert_eq!(leaf.refcount(), 2);
         drop(value);
         assert_eq!(leaf.refcount(), 1);
+    }
+
+    #[test]
+    fn final_repeated_child_resumes_each_packed_and_hash_suffix() {
+        let marker = ZStr::from_slice(b"held after child");
+        let mut child = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(marker.clone())]));
+        let leaf = ArrayHandle::downgrade(&child);
+        for level in 0..4096 {
+            let mut parent = ZArray::from_list(vec![
+                Zval::Arr(child.clone()),
+                Zval::Long(1),
+                Zval::Arr(child),
+                Zval::Str(marker.clone()),
+            ]);
+            if level % 2 == 0 {
+                parent.set(Key::from("suffix"), Zval::Str(marker.clone()));
+            }
+            parent.remove(&Key::Int(1));
+            drop(parent.read_entry_at(2).unwrap());
+            child = ArrayHandle::new(parent);
+        }
+        assert!(leaf.upgrade().is_some());
+        drop(child);
+        assert!(leaf.upgrade().is_none());
+        assert_eq!(marker.rc_count(), 1);
     }
 
     #[test]

@@ -562,7 +562,7 @@ impl KernelVec<crate::zval::Zval> {
             let live = if live.len() <= 16 {
                 live
             } else {
-                trim_undef_tail(live)
+                skip_undef_groups(live)
             };
             reset_slot_owners::<false>(live, |_, _| {});
         }
@@ -841,22 +841,15 @@ fn scalar_slot(slot: &Zval) -> bool {
     )
 }
 
-/// Inspect only initialized slots. A return can leave a long run of unused
-/// temporaries, so test four tags per loop and finish at the last live slot.
-/// Keep the scan shared by stack teardown and recycled heap buffers.
-#[inline(never)]
-fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
-    let mut rest = match &*slots {
-        [prefix @ .., Zval::Undef] => prefix,
-        _ => return slots,
-    };
+/// Skip whole groups of unused temporaries without revisiting the last
+/// partial group. The forward cleanup loop handles up to three extra tags.
+#[inline(always)]
+fn skip_undef_groups(slots: &mut [Zval]) -> &mut [Zval] {
+    let mut rest = &*slots;
     while let [prefix @ .., a, b, c, d] = rest {
         if !(a.is_undef() & b.is_undef() & c.is_undef() & d.is_undef()) {
             break;
         }
-        rest = prefix;
-    }
-    while let [prefix @ .., Zval::Undef] = rest {
         rest = prefix;
     }
     let used = rest.len();
@@ -883,7 +876,7 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = if slots.len() <= 8 {
         slots
     } else {
-        trim_undef_tail(slots)
+        skip_undef_groups(slots)
     };
     reset_slot_owners::<true>(live, |_, _| {});
 }
@@ -942,19 +935,20 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
     for (index, slot) in remaining.0.by_ref().enumerate() {
-        if let Zval::Str(text) = slot {
-            drop(take_slot_owner!(slot, text));
-            continue;
-        }
-        if scalar_slot(slot) {
+        // Permanent strings and scalars occupy adjacent tag ranges. Neither
+        // needs a payload load or a destructor. Counted interned views still
+        // own a handle and must go through the ordinary string release.
+        if scalar_slot(slot)
+            || (ON_STACK && matches!(slot, Zval::Str(text) if text.counted().is_none()))
+        {
             if ON_STACK {
-                // SAFETY: no scalar holds an owner. Assignment here would
-                // dispatch through Zval drop glue for an already checked tag.
+                // SAFETY: this slot carries no count or other owned resource.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
             continue;
         }
         match slot {
+            Zval::Str(text) => drop(take_slot_owner!(slot, text)),
             Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
             Zval::Obj(object) => {
                 let owner = take_slot_owner!(slot, object);
@@ -1630,7 +1624,8 @@ mod tests {
                         slots[1] = Zval::Str(owner.clone());
                         slots[2] = Zval::Bool(true);
                     }
-                    assert_eq!(trim_undef_tail(slots.as_mut_slice()).len(), used);
+                    let kept = skip_undef_groups(slots.as_mut_slice()).len();
+                    assert_eq!(kept, used + (count - used) % 4);
                     slots.clear_zvals_fast();
                     assert_eq!(owner.rc_count(), 1);
                     slots.resize_undef(count, true);
