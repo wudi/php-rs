@@ -865,13 +865,13 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
 
 // Move only the active payload. Clear its tag before dropping the
 // owner so the slot stays valid even when destruction unwinds.
-macro_rules! release_slot_owner {
+macro_rules! take_slot_owner {
     ($slot:ident, $owner:ident) => {{
         // SAFETY: the match borrows the initialized payload exclusively.
         // No operation can unwind between the move and the overwrite.
         let owner = unsafe { ptr::read($owner) };
         unsafe { ptr::write($slot, Zval::Undef) };
-        drop(owner);
+        owner
     }};
 }
 
@@ -898,7 +898,7 @@ pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> usize {
     let len = live.len();
     while let Some(slot) = live.first_mut() {
         if let Zval::Str(text) = slot {
-            release_slot_owner!(slot, text);
+            drop(take_slot_owner!(slot, text));
         } else if !scalar_slot(slot) {
             // No property slot is reused. A partial walk may leave scalars
             // intact for the general destructor, but must clear moved owners.
@@ -907,10 +907,10 @@ pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> usize {
                     if crate::array::ArrayHandle::strong_count(array) > 1
                         || array.has_only_scalars() =>
                 {
-                    release_slot_owner!(slot, array);
+                    drop(take_slot_owner!(slot, array));
                 }
                 Zval::Obj(object) if object.is_buffered_and_shared() => {
-                    release_slot_owner!(slot, object);
+                    take_slot_owner!(slot, object).drop_borrow();
                 }
                 _ => break,
             }
@@ -943,7 +943,7 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
     let mut remaining = Remaining(slots.iter_mut());
     for (index, slot) in remaining.0.by_ref().enumerate() {
         if let Zval::Str(text) = slot {
-            release_slot_owner!(slot, text);
+            drop(take_slot_owner!(slot, text));
             continue;
         }
         if scalar_slot(slot) {
@@ -955,11 +955,19 @@ pub(crate) fn reset_slot_owners<const ON_STACK: bool>(
             continue;
         }
         match slot {
-            Zval::Arr(array) => release_slot_owner!(slot, array),
-            Zval::Obj(object) => release_slot_owner!(slot, object),
+            Zval::Arr(array) => drop(take_slot_owner!(slot, array)),
+            Zval::Obj(object) => {
+                let owner = take_slot_owner!(slot, object);
+                // A buffered object needs no further root notification.
+                // The read-release helper rechecks the count for each slot
+                // and runs normal destruction on the last handle.
+                if owner.gc_idx.get() != 0 {
+                    owner.drop_borrow();
+                }
+            }
             Zval::Ref(reference) => {
                 before_ref(index, reference);
-                release_slot_owner!(slot, reference);
+                drop(take_slot_owner!(slot, reference));
             }
             _ => drop_rare_slot(std::mem::take(slot)),
         }
@@ -1037,7 +1045,7 @@ impl<T> Drop for KernelVec<T> {
         } else if self.cap != 0 {
             // A cleared property or bucket buffer has no live owners.
             // Skip the typed slice destructor and its unwind guard.
-            self.release_backing();
+            drop(self.heap_backing());
         }
     }
 }
@@ -1047,14 +1055,35 @@ impl<T> KernelVec<T> {
     #[inline(never)]
     fn drop_heap(&mut self) {
         let len = std::mem::take(&mut self.len);
-        let guard = HeapBacking(self);
+        let guard = self.heap_backing();
         // SAFETY: the guard owns the allocation until slice drop completes,
         // including when an element destructor unwinds.
-        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(guard.0.ptr.as_ptr(), len)) };
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(guard.ptr.as_ptr(), len)) };
     }
 
     #[inline(always)]
-    fn release_backing(&mut self) {
+    fn heap_backing(&mut self) -> HeapBacking<'_, T> {
+        HeapBacking {
+            ptr: self.ptr,
+            cap: self.cap,
+            bin: self.bin,
+            allocation: &self.allocation,
+        }
+    }
+}
+
+/// A vector and its consuming iterator own the same backing allocation.
+/// Borrow the ticket in place until the last element has been destroyed.
+struct HeapBacking<'a, T> {
+    ptr: NonNull<T>,
+    cap: usize,
+    bin: u8,
+    allocation: &'a SlabAllocation,
+}
+
+impl<T> Drop for HeapBacking<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
         debug_assert_ne!(self.bin, STACK_BIN);
         // Zero-capacity and zero-sized vectors never acquire a ticket. Every
         // allocation keeps its element type, so alignment selects the same
@@ -1071,17 +1100,8 @@ impl<T> KernelVec<T> {
         } else {
             // SAFETY: all owners have been retired. The original capacity
             // supplies both the ticket size and the large allocation layout.
-            unsafe { release_buffer(self.ptr.cast(), self.bin, bytes, &self.allocation) };
+            unsafe { release_buffer(self.ptr.cast(), self.bin, bytes, self.allocation) };
         }
-    }
-}
-
-struct HeapBacking<'a, T>(&'a mut KernelVec<T>);
-
-impl<T> Drop for HeapBacking<'_, T> {
-    #[inline]
-    fn drop(&mut self) {
-        self.0.release_backing();
     }
 }
 
@@ -1152,36 +1172,26 @@ impl<T> ExactSizeIterator for KernelIntoIter<T> {}
 impl<T> Drop for KernelIntoIter<T> {
     #[inline]
     fn drop(&mut self) {
-        let rem = self.end - self.start;
-        let ptr = self.ptr;
-        let start = self.start;
-        let cap = self.cap;
-        let bin = self.bin;
-        self.start = self.end;
-        self.cap = 0;
-        self.bin = UNALLOCATED_BIN;
-        if bin == STACK_BIN {
+        if self.bin == STACK_BIN {
             // next_back can consume part of the original live prefix.
             unsafe {
-                release_partial_stack_frame(ptr.cast(), start, start + rem, cap);
+                release_partial_stack_frame(self.ptr.cast(), self.start, self.end, self.cap);
             }
             return;
         }
-        // No elements remain in the vector itself. Its Drop releases the
-        // allocation after the unconsumed slice, including on unwind.
-        let _backing = KernelVec {
-            ptr,
-            len: 0,
-            cap,
-            bin,
-            flags: 0,
-            allocation: std::mem::take(&mut self.allocation),
-            _marker: PhantomData,
+        // Exhausted array walks can release storage directly. A partial
+        // walk still owns the middle slice, including on unwind.
+        let _backing = HeapBacking {
+            ptr: self.ptr,
+            cap: self.cap,
+            bin: self.bin,
+            allocation: &self.allocation,
         };
-        if rem != 0 {
+        if self.start != self.end && std::mem::needs_drop::<T>() {
+            // SAFETY: both iterator ends exclude all moved elements.
             unsafe {
-                let elems = slice::from_raw_parts_mut(ptr.as_ptr().add(start), rem);
-                ptr::drop_in_place(elems);
+                let first = self.ptr.as_ptr().add(self.start);
+                ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, self.end - self.start));
             }
         }
     }

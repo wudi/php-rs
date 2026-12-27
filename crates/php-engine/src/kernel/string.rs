@@ -156,6 +156,41 @@ const fn make_static_bytes() -> [StaticString<1>; 256] {
 
 static STATIC_BYTES: [StaticString<1>; 256] = make_static_bytes();
 
+/// Initialize a string span without a variable-size memcpy call for short
+/// inputs. Two fixed-width copies cover the span, possibly writing the same
+/// bytes twice in the middle. Neither copy reads beyond the source slice.
+///
+/// SAFETY: dst must be writable for src.len() bytes and disjoint from src.
+#[inline(always)]
+unsafe fn copy_span(src: &[u8], dst: *mut u8) {
+    let len = src.len();
+    // SAFETY: each width is at most len, and the last copy ends at len.
+    // The two destinations may overlap each other, never the source.
+    unsafe {
+        match len {
+            33.. => ptr::copy_nonoverlapping(src.as_ptr(), dst, len),
+            0 => {}
+            1..=3 => {
+                *dst = src[0];
+                *dst.add(len / 2) = src[len / 2];
+                *dst.add(len - 1) = src[len - 1];
+            }
+            4..=7 => {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, 4);
+                ptr::copy_nonoverlapping(src.as_ptr().add(len - 4), dst.add(len - 4), 4);
+            }
+            8..=15 => {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, 8);
+                ptr::copy_nonoverlapping(src.as_ptr().add(len - 8), dst.add(len - 8), 8);
+            }
+            16..=32 => {
+                ptr::copy_nonoverlapping(src.as_ptr(), dst, 16);
+                ptr::copy_nonoverlapping(src.as_ptr().add(len - 16), dst.add(len - 16), 16);
+            }
+        }
+    }
+}
+
 /// An opaque strong owner of shared PHP string bytes.
 #[repr(C)]
 pub struct StringHandle {
@@ -310,9 +345,7 @@ impl StringHandle {
                     _pad: [0; 6],
                 },
             );
-            if len != 0 {
-                ptr::copy_nonoverlapping(src.as_ptr(), raw.as_ptr().add(HEADER_SIZE), len);
-            }
+            copy_span(src, raw.as_ptr().add(HEADER_SIZE));
         }
         Self {
             flags,
@@ -362,7 +395,7 @@ impl StringHandle {
         // Publish the full length only after initializing the suffix.
         unsafe {
             let data = out.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            ptr::copy_nonoverlapping(right.as_ptr(), data.add(left.len()), right.len());
+            copy_span(right, data.add(left.len()));
             (*out.ptr.as_ptr()).len = len_u32;
         }
         out
@@ -394,8 +427,8 @@ impl StringHandle {
         // and neither `left` nor `right` borrows `self` (enforced by caller).
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            ptr::copy_nonoverlapping(left.as_ptr(), data, left.len());
-            ptr::copy_nonoverlapping(right.as_ptr(), data.add(left.len()), right.len());
+            copy_span(left, data);
+            copy_span(right, data.add(left.len()));
             (*self.ptr.as_ptr()).len = total as u32;
         }
         header.hash.set(0);
@@ -580,7 +613,7 @@ impl StringHandle {
         // reserved space for the suffix. Publish the length after the copy.
         unsafe {
             let data = self.ptr.as_ptr().cast::<u8>().add(HEADER_SIZE);
-            ptr::copy_nonoverlapping(suffix.as_ptr(), data.add(old_len), suffix.len());
+            copy_span(suffix, data.add(old_len));
             (*self.ptr.as_ptr()).len = len;
         }
     }
@@ -645,6 +678,22 @@ impl StringHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn span_copies_touch_only_the_requested_bytes() {
+        let src: Vec<u8> = (0..96).map(|i| (i * 71) as u8).collect();
+        for start in 1..=16 {
+            for len in 0..=64 {
+                let mut dst = [0xa5; 96];
+                let input = &src[17 - start..][..len];
+                // SAFETY: input and dst are separate, and start + len <= 80.
+                unsafe { copy_span(input, dst.as_mut_ptr().add(start)) };
+                assert_eq!(&dst[start..start + len], input);
+                assert!(dst[..start].iter().all(|&b| b == 0xa5));
+                assert!(dst[start + len..].iter().all(|&b| b == 0xa5));
+            }
+        }
+    }
 
     #[test]
     fn metadata_changes_preserve_counted_and_static_owners() {
