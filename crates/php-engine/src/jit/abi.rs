@@ -2108,6 +2108,100 @@ pub(crate) unsafe extern "C" fn jit_send_positional_framed(
     1
 }
 
+/// A fresh closure sent positionally. A fused INIT still resolves the
+/// actual target before any capture is read. No closure is shared by calls.
+pub(super) struct ClosureSend {
+    pub(super) init: bool,
+    pub(super) declaration: usize,
+    pub(super) func: crate::func::FuncRef,
+    pub(super) tmp: usize,
+    pub(super) captures: Box<[(usize, usize)]>,
+    pub(super) argument: usize,
+    pub(super) invoke: Option<Op>,
+}
+
+pub(super) extern "C" fn jit_send_closure(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ClosureSend,
+) -> SlowOpResult {
+    let ip = site.declaration;
+    if site.init {
+        let result = jit_begin_pending(vm, fi, ip - 1);
+        if result.status != 0 || result.next_ip != ip {
+            return result;
+        }
+    }
+    let frame = &vm.frames[fi];
+    // Reject undefined captures before allocation. The normal bind handler
+    // diagnoses explicit captures and can invoke an error handler.
+    if !frame.slots[site.tmp].is_undef()
+        || !frame.calls.last().is_some_and(|call| {
+            call.magic_name.is_none()
+                && !call.has_named
+                && call.args.len() == site.argument
+                && !call.func.arg_by_ref(site.argument)
+        })
+        || site.captures.iter().any(|&(src, _)| {
+            matches!(
+                frame.slots[src],
+                Zval::Undef | Zval::Indirect(_) | Zval::Ref(_)
+            )
+        })
+        || vm.timer.armed()
+        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        || vm.jit_has_pending_events()
+    {
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
+        return SlowOpResult { next_ip, status };
+    }
+
+    let closure = vm.create_closure_from_decl(fi, site.func.clone());
+    if vm.jit_has_pending_events() {
+        // Allocation committed. Publish the owner before handling an event,
+        // leaving the original BIND_LEXICAL and SEND available for resumption.
+        vm.frames[fi].slots[site.tmp] = Zval::Obj(closure);
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
+        return SlowOpResult { next_ip, status };
+    }
+    let state: &mut crate::vm::VmState = vm;
+    let frame = &mut state.frames[fi];
+    if !site.captures.is_empty() {
+        let extra = closure.extra.borrow();
+        let crate::object::Extra::Closure(data) = &*extra else {
+            unreachable!()
+        };
+        let mut statics = data.statics.borrow_mut();
+        for &(src, dst) in &site.captures {
+            // The declaration preallocated each bound static as Undef.
+            debug_assert!(statics[dst].is_undef());
+            statics[dst] = crate::kernel::vec::clone_slot(&frame.slots[src]);
+        }
+    }
+    let send = ip + 1 + site.captures.len();
+    frame
+        .calls
+        .last_mut()
+        .unwrap()
+        .push_positional(&mut state.slot_pool, Zval::Obj(closure));
+    #[cfg(test)]
+    super::TEST_CLOSURE_SENDS.set(super::TEST_CLOSURE_SENDS.get() + 1);
+    if vm.jit_has_pending_events() {
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, send, |_, _, _| true);
+        return SlowOpResult { next_ip, status };
+    }
+    if let Some(call) = &site.invoke {
+        return SlowOpResult {
+            next_ip: send + 2,
+            status: jit_do_fcall_framed(vm, fi, send + 1, call),
+        };
+    }
+    SlowOpResult {
+        next_ip: send + 1,
+        status: 0,
+    }
+}
+
 /// Complete the final positional SEND and its DO_FCALL in one bridge.
 /// A miss still owns the source. After a committed SEND, buffer growth
 /// can require an event check at the SEND before the call may run.
@@ -3138,6 +3232,32 @@ unsafe fn finish_direct_call(vm: &Vm<'_>, fi: usize, out: *mut Zval, value: Zval
     METHOD_EXIT_RETURN
 }
 
+/// A class owns the method table and its op arrays throughout the request.
+/// Cache the address of the publication cell so a pause, scope conflict or
+/// recompile takes effect on the very next dispatch. Class IDs fit in u32,
+/// leaving usize::MAX available for an empty line, including for class zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct MethodLink {
+    pub(super) class: usize,
+    index: usize,
+    pub(super) entry_slot: usize,
+    pub(super) layout: usize,
+}
+
+impl Default for MethodLink {
+    fn default() -> Self {
+        Self {
+            class: usize::MAX,
+            index: 0,
+            entry_slot: 0,
+            layout: 0,
+        }
+    }
+}
+
+pub(super) const METHOD_LINKS: usize = 8;
+
 /// A compiled site fixes the literal name, caller scope and positional
 /// sends. Linked class tables keep stable indices for the request. Never
 /// cache a receiver, a native entry or a private ancestor substitution.
@@ -3147,7 +3267,7 @@ pub(super) struct MethodSite {
     pub(super) scope: Option<ClassId>,
     pub(super) nargs: usize,
     pub(super) allow_framed: bool,
-    pub(super) entries: [std::cell::Cell<Option<(ClassId, u32)>>; 8],
+    pub(super) entries: [std::cell::Cell<MethodLink>; METHOD_LINKS],
 }
 
 /// Resolve a receiver outside the emitted arms. Return 1 for a native
@@ -3159,6 +3279,8 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
     site: &MethodSite,
     out: *mut [usize; 2],
 ) -> usize {
+    #[cfg(test)]
+    super::TEST_METHOD_RESOLUTIONS.set(super::TEST_METHOD_RESOLUTIONS.get() + 1);
     let vm = unsafe { &mut *vm };
     if vm.sandbox.is_some() || (vm.timer.armed() && vm.timer.expired()) {
         return 0;
@@ -3170,12 +3292,13 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
     }
     use crate::func::acc;
     let slot = &site.entries[ce.id as usize % site.entries.len()];
-    let cached = slot.get().filter(|(id, _)| *id == ce.id);
-    let (index, table_method) = if let Some((_, index)) = cached {
-        let Some((_, method)) = ce.methods.get_index(index as usize) else {
+    let link = slot.get();
+    let cached = link.class == ce.id as usize;
+    let (index, table_method) = if cached {
+        let Some((_, method)) = ce.methods.get_index(link.index) else {
             return 0;
         };
-        (index as usize, method)
+        (link.index, method)
     } else {
         let Some((index, _, method)) = ce.methods.get_full(&site.name) else {
             return 0;
@@ -3184,7 +3307,7 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
     };
     let is_public_direct = table_method.flags & (acc::PPP_MASK | acc::CHANGED) == acc::PUBLIC;
     let resolved;
-    let m = if cached.is_some() || is_public_direct {
+    let m = if cached || is_public_direct {
         table_method
     } else {
         let scope = site.scope.map(crate::class::class_by_id);
@@ -3210,19 +3333,22 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
     }
     // Mirror find_instance_method_in_frame: a scoped lookup can select
     // a different private method from the one in the receiver's table.
-    if cached.is_none()
-        && (is_public_direct
-            || (site.scope.is_some() && crate::func::FuncRef::ptr_eq(m, table_method)))
-        && let Ok(index) = u32::try_from(index)
-    {
-        slot.set(Some((ce.id, index)));
+    let cacheable = cached
+        || is_public_direct
+        || (site.scope.is_some() && crate::func::FuncRef::ptr_eq(m, table_method));
+    if !cached && cacheable {
+        slot.set(MethodLink {
+            class: ce.id as usize,
+            index,
+            ..Default::default()
+        });
         if is_public_direct && let Some((cache, id)) = site.cold_cache {
             // The caller's op array owns this native site and outlives
             // its code. Let the next compilation see receivers first
             // resolved by the native lookup, just as on a VM cache miss.
             let cache = unsafe { &*cache };
             if cache.get_named(id).is_none() {
-                cache.insert(id, ce.id, index as usize);
+                cache.insert(id, ce.id, index);
             }
         }
     }
@@ -3263,7 +3389,16 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
         }
         return 0;
     }
-    unsafe { out.write([entry, (num_params << 32) | callee_oa.num_slots as usize]) };
+    let layout = (num_params << 32) | callee_oa.num_slots as usize;
+    if cacheable {
+        slot.set(MethodLink {
+            class: ce.id as usize,
+            index,
+            entry_slot: callee_oa.jit().frameless_entry_ptr() as usize,
+            layout,
+        });
+    }
+    unsafe { out.write([entry, layout]) };
     1
 }
 

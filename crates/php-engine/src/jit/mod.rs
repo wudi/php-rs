@@ -99,6 +99,8 @@ use crate::zval::Zval;
 thread_local! {
     static TEST_COMPILED_LOOPS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
+    static TEST_METHOD_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
+    static TEST_CLOSURE_SENDS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_PENDING_FRAMES: Cell<usize> = const { Cell::new(0) };
@@ -2973,6 +2975,44 @@ mod tests {
         );
         assert_eq!(out, "!125:outer:ChildFrame!150");
         assert!(super::TEST_SHORT_CALLS.get() > before);
+    }
+
+    #[test]
+    fn late_receiver_uses_the_published_method_link() {
+        let before = super::TEST_METHOD_RESOLUTIONS.get();
+        let out = eval_php(
+            r#"<?php
+            class Early { function value($n) { return 1 + $n; } }
+            class Late { function value($n, $add = 5) { return $n + $add; } }
+            function invoke($obj, $n) { return $obj->value($n); }
+            $a = new Early;
+            $b = new Late;
+            for ($i = 0; $i < 160; ++$i) invoke($a, $i);
+            $sum = 0;
+            for ($i = 0; $i < 300; ++$i) $sum += invoke($b, $i);
+            echo $sum;
+            "#,
+        );
+        assert_eq!(out, "46350");
+        let resolutions = super::TEST_METHOD_RESOLUTIONS.get() - before;
+        assert!((1..20).contains(&resolutions), "{resolutions} resolutions");
+    }
+
+    #[test]
+    fn positional_closures_capture_before_later_arguments() {
+        let before = super::TEST_CLOSURE_SENDS.get();
+        let out = eval_php(
+            r#"<?php
+            function consume($callback, $value) { return $callback($value); }
+            function run($value) {
+                return consume(static fn($x) => $x + $value, ++$value);
+            }
+            for ($i = 0; $i < 150; ++$i) $result = run($i);
+            echo $result;
+            "#,
+        );
+        assert_eq!(out, "299");
+        assert!(super::TEST_CLOSURE_SENDS.get() - before > 100);
     }
 
     #[test]

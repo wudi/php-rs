@@ -1519,6 +1519,28 @@ fn emit_method_code(
 
         let op = &ops[ip];
 
+        if !mode.is_frameless()
+            && let Some(site) = closure_send(oa, ip, &jump_targets)
+        {
+            let next =
+                site.declaration + 2 + site.captures.len() + usize::from(site.invoke.is_some());
+            a.mov(ARG0, MJ_VM);
+            load_fi_or_depth(&mut a, ARG1);
+            a.mov_imm64(ARG2, pinned_tables.pin(site) as u64);
+            a.call_abs(CALL_TMP, super::abi::jit_send_closure as *const () as usize);
+            emit_framed_result(
+                &mut a,
+                next,
+                &op_labels,
+                lbl_dispatch_ip,
+                lbl_exit_interp,
+                lbl_exit_frame_done,
+            );
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next);
+            ip = next;
+            continue;
+        }
+
         match op.code {
             Opcode::Nop | Opcode::OpData => {
                 ip += 1;
@@ -6475,10 +6497,22 @@ fn analyze_virtual_builtin_calls(
 /// `InitStaticMethodCall`, `Init[Ns]FcallByName`, `InitDynamicCall` -> `0..=4` positional args -> `DoFcall`).
 type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
 
-/// Recognize the fallthrough edge of a strict null test followed by a
-/// second read of the same literal property. Nothing from the other edge
-/// is speculative, including the initialization of a missing value.
+/// Follow only the non-null edge of a getter. Both ?? and ??= jump
+/// over their entire fallback expression, including any writes or calls.
+/// A missing, null or indirect value must execute the original method.
 fn non_null_getter_verification(oa: &OpArray) -> Option<bool> {
+    if let [first, test, ..] = &*oa.ops
+        && first.code == Opcode::FetchObjIs
+        && first.op1.is_unused()
+        && matches!(first.op2, Operand::Const(_))
+        && matches!(first.result, Operand::Tmp(_))
+        && test.code == Opcode::Coalesce
+        && test.op1 == first.result
+        && matches!(test.result, Operand::Tmp(_))
+        && test.jmp > 1
+    {
+        return getter_return_verification(oa.ops.get(test.jmp as usize..)?, test.result);
+    }
     let [first, test, branch, second, tail @ ..] = &*oa.ops else {
         return None;
     };
@@ -6511,11 +6545,15 @@ fn non_null_getter_verification(oa: &OpArray) -> Option<bool> {
     {
         return None;
     }
+    getter_return_verification(tail, second.result)
+}
+
+fn getter_return_verification(tail: &[Op], result: Operand) -> Option<bool> {
     match tail {
-        [ret, ..] if ret.code == Opcode::Return && ret.op1 == second.result => Some(false),
+        [ret, ..] if ret.code == Opcode::Return && ret.op1 == result => Some(false),
         [verify, ret, ..]
             if verify.code == Opcode::VerifyReturnType
-                && verify.op1 == second.result
+                && verify.op1 == result
                 && matches!(verify.result, Operand::Tmp(_))
                 && ret.code == Opcode::Return
                 && ret.op1 == verify.result =>
@@ -10382,6 +10420,52 @@ fn emit_virtual_user_call(
                 allow_framed: lbl_framed_direct.is_some(),
                 entries: Default::default(),
             });
+            // Probe the same direct-mapped line as the resolver. The class
+            // guard dominates both loads through the publication cell. A
+            // paused entry must still be offered the framed calling path.
+            use super::abi::{METHOD_LINKS, MethodLink, MethodSite};
+            const {
+                assert!(METHOD_LINKS.is_power_of_two());
+                assert!(size_of::<MethodLink>() == 32);
+            }
+            let resolve = a.label();
+            let check_layout = a.label();
+            a.cmp_imm(MJ_TIMEOUT, crate::timer::POLL_INTERVAL as u16);
+            a.b_cond(Cond::Ls, resolve);
+            // Failed compiled arms leave the receiver class in SCR0.
+            if ucall.arms.is_empty() {
+                a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
+                a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
+                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+            }
+            a.and_mask(MJ_SCR1, MJ_SCR0, (METHOD_LINKS - 1) as u64, MJ_SCR3);
+            a.mov_imm64(
+                MJ_SCR2,
+                site as u64 + std::mem::offset_of!(MethodSite, entries) as u64,
+            );
+            a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 5);
+            a.ldr(
+                MJ_SCR1,
+                MJ_SCR3,
+                std::mem::offset_of!(MethodLink, class) as u32,
+            );
+            a.cmp(MJ_SCR0, MJ_SCR1);
+            a.b_cond(Cond::Ne, resolve);
+            a.ldr(
+                MJ_SCR1,
+                MJ_SCR3,
+                std::mem::offset_of!(MethodLink, entry_slot) as u32,
+            );
+            a.cbz(MJ_SCR1, resolve);
+            a.ldr(MJ_SCR1, MJ_SCR1, 0);
+            a.cbz(MJ_SCR1, resolve);
+            a.ldr(
+                MJ_SCR2,
+                MJ_SCR3,
+                std::mem::offset_of!(MethodLink, layout) as u32,
+            );
+            a.b(check_layout);
+            a.bind(resolve);
             a.mov(ARG0, MJ_VM);
             a.ldr(ARG1, SP, OFF_CALLEE_THIS);
             a.mov_imm64(ARG2, site as u64);
@@ -10400,8 +10484,9 @@ fn emit_virtual_user_call(
                 a.bind(lbl_mega_fl);
             }
             a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET);
-            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
             a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8);
+            a.bind(check_layout);
+            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
             if !may_have_extra {
                 // Keep the single cached arm's compact argument layout. A
                 // different target with fewer parameters needs the VM's
@@ -11901,6 +11986,72 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
         action: SlowAction::Exit,
     });
     label
+}
+
+/// Merge a closure declaration, its value captures and its positional
+/// SEND. An interior entry must still execute the original instructions.
+fn closure_send(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<super::abi::ClosureSend> {
+    use crate::compile::expr::{BIND_REF, SEND_ARGS};
+    let ops = &oa.ops;
+    let init = match ops[ip].code {
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName
+            if ops[ip].ext == 0 && ops[ip].jmp == 0 =>
+        {
+            true
+        }
+        Opcode::DeclareLambdaFunction => false,
+        _ => return None,
+    };
+    let declaration = ip + usize::from(init);
+    let decl = ops.get(declaration)?;
+    let (Opcode::DeclareLambdaFunction, Operand::Tmp(tmp)) = (decl.code, decl.result) else {
+        return None;
+    };
+    let func = oa.funcs.get(decl.ext as usize)?;
+    let body = func.op_array()?;
+    // A static initializer could consult the VM before the first capture.
+    if body.statics.iter().any(|s| !s.bound) {
+        return None;
+    }
+    let mut captures = Vec::new();
+    let mut p = declaration + 1;
+    while let Some(bind) = ops.get(p).filter(|op| op.code == Opcode::BindLexical) {
+        let Operand::Cv(src) = bind.op2 else {
+            return None;
+        };
+        let index = (bind.ext >> 2) as usize;
+        if bind.op1 != decl.result
+            || bind.ext & BIND_REF != 0
+            || index >= body.statics.len()
+            || captures.iter().any(|&(_, dst)| dst == index)
+        {
+            return None;
+        }
+        captures.push((src as usize, index));
+        p += 1;
+    }
+    let send = ops.get(p)?;
+    if send.code != Opcode::SendVal
+        || send.op1 != decl.result
+        || !send.op2.is_unused()
+        || targets[ip + 1..=p].contains(&true)
+    {
+        return None;
+    }
+    let argument = (send.ext & SEND_ARGS).checked_sub(1)? as usize;
+    let invoke = ops
+        .get(p + 1)
+        .filter(|next| next.code == Opcode::DoFcall && !targets[p + 1])
+        .cloned();
+    Some(super::abi::ClosureSend {
+        init,
+        declaration,
+        func: func.clone(),
+        tmp: tmp as usize,
+        captures: captures.into_boxed_slice(),
+        argument,
+        invoke,
+    })
 }
 
 fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
