@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::array::Key;
 use crate::class::{ClassEntry, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
-use crate::kernel::vec::clone_slot;
+use crate::kernel::vec::{clone_slot, drop_slot};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -992,21 +992,29 @@ impl Drop for ZObject {
 
 impl ZObject {
     fn release_contents(&mut self, has_compound: bool, has_ref: bool) -> bool {
+        // Nested destruction must precede reuse of this handle. Observe
+        // the queue itself across the release with one TLS lookup. Do not
+        // hold a RefCell borrow while dropping values or notifying weak maps.
+        if (has_compound || self.flags.get() & oflags::HAS_WEAK != 0)
+            && let Ok(defer) = DTOR_QUEUE.try_with(|queue| {
+                let before = queue.borrow().len();
+                self.release_properties(has_ref);
+                queue.borrow().len() > before
+            })
+        {
+            return defer;
+        }
+        // Class statics can outlive the destructor queue.
+        self.release_properties(has_ref);
+        false
+    }
+
+    fn release_properties(&mut self, has_ref: bool) {
         let flags = self.flags.get();
         let has_weak = flags & oflags::HAS_WEAK != 0;
         let had_lazy = flags & oflags::HAD_LAZY != 0;
         let has_gc = self.gc_idx.get() != 0;
-        // `object_std_dtor` first calls weakrefs_notify: the entry a
-        // WeakMap holds for this object dies here, releasing its value (whose
-        // destructor therefore runs now, not at the next map operation)
-        // class statics outlive the request and are dropped with the class
-        // registry; the destructor queue may already be gone by then
-        let queued =
-            if (has_weak || has_compound) && crate::safepoint::test(crate::safepoint::DTORS) {
-                DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0)
-            } else {
-                0
-            };
+        // object_std_dtor releases weak-map values before ordinary properties.
         if has_weak {
             crate::builtins::classobj::notify_freed(self);
         }
@@ -1029,18 +1037,14 @@ impl ZObject {
                 }
             }
         }
-        // Detach before releasing nested objects. This table is never
-        // reused, so let slice drop release the slots in declaration order
-        // without scanning for a frame's unused suffix or resetting slots.
-        drop(std::mem::take(self.props.get_mut()));
+        // Detach before nested destruction. The owning iterator releases
+        // the remaining slots in order on unwind and keeps the allocation
+        // charged through the last element. Inline tables drop in place.
+        if let ObjectProps::Heap(values) = std::mem::take(self.props.get_mut()) {
+            values.into_iter().for_each(drop_slot);
+        }
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));
-        // A value with a destructor is only queued here; PHP's `free_obj`
-        // runs that destructor (and frees its handle) before the object's own
-        // handle goes on the free list, so ours waits for the queue to drain.
-        (has_weak || has_compound)
-            && crate::safepoint::test(crate::safepoint::DTORS)
-            && DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued
     }
 }
 
@@ -1562,6 +1566,41 @@ mod tests {
             assert_eq!(child.refcount(), 2);
             assert_eq!(reference.refcount(), 2);
         }
+    }
+
+    #[test]
+    fn detached_properties_queue_children_in_order_before_handle_reuse() {
+        let _request = crate::RequestGuard::begin();
+        let queued = bare_object();
+        queued.set_flag(oflags::NATIVE_DTOR);
+        let first = bare_object();
+        let last = bare_object();
+        first.set_flag(oflags::NATIVE_DTOR);
+        last.set_flag(oflags::NATIVE_DTOR);
+        let expected = [queued.handle(), first.handle(), last.handle()];
+        drop(queued);
+        let parent = ZObj::new(
+            first.ce.clone(),
+            vec![
+                Zval::Obj(first),
+                Zval::Null,
+                Zval::Long(7),
+                Zval::new_arr(),
+                Zval::Obj(last),
+            ],
+            Extra::None,
+        );
+        let handle = parent.handle();
+        drop(parent.clone());
+        drop(parent);
+        assert_eq!(crate::vm::gc::status().3, 0);
+        let other = bare_object();
+        assert_ne!(other.handle(), handle);
+        let queue = take_dtor_queue();
+        assert_eq!(queue.iter().map(|o| o.handle).collect::<Vec<_>>(), expected);
+        drop(queue);
+        flush_deferred_handles();
+        assert_eq!(bare_object().handle(), handle);
     }
 
     #[test]

@@ -75,36 +75,32 @@ impl HashIndex {
         hash: u64,
         mut eq: impl FnMut(&u32) -> bool,
     ) -> Option<(usize, u32)> {
-        self.find_map(hash, |slot, pos| eq(&pos).then_some((slot, pos)))
+        self.candidates(hash).find(|&(_, pos)| eq(&pos))
     }
 
-    /// Keep the matching bucket available to reads without a second
-    /// checked access after the key comparison. A tag collision must
-    /// continue probing, even when the tag matches that of a tombstone.
+    /// Yield matching tags in probe order. Keep the key comparison in the
+    /// caller so a hit can return a borrowed bucket directly. Even a tag
+    /// matching the tombstone sentinel must continue down the chain.
     #[inline(always)]
-    pub(super) fn find_map<T>(
-        &self,
-        hash: u64,
-        mut candidate: impl FnMut(usize, u32) -> Option<T>,
-    ) -> Option<T> {
+    pub(super) fn candidates(&self, hash: u64) -> impl Iterator<Item = (usize, u32)> + '_ {
         let slice = self.slots.as_slice();
         let mask = slice.len() - 1;
         let tag = hash as u32;
         let mut i = (tag as usize) & mask;
-        loop {
-            let e = slice[i];
-            let pos = e as u32;
-            if pos == EMPTY {
-                return None;
+        std::iter::from_fn(move || {
+            loop {
+                let slot = i;
+                let e = slice[slot];
+                let pos = e as u32;
+                if pos == EMPTY {
+                    return None;
+                }
+                i = (slot + 1) & mask;
+                if (e >> 32) as u32 == tag && pos != TOMBSTONE {
+                    return Some((slot, pos));
+                }
             }
-            if (e >> 32) as u32 == tag
-                && pos != TOMBSTONE
-                && let Some(result) = candidate(i, pos)
-            {
-                return Some(result);
-            }
-            i = (i + 1) & mask;
-        }
+        })
     }
 
     #[inline]
@@ -220,7 +216,7 @@ mod tests {
         }
         index.remove(hash, |&pos| pos == 1);
         let mut tested = Vec::new();
-        let hit = index.find_map(hash, |slot, pos| {
+        let hit = index.candidates(hash).find_map(|(slot, pos)| {
             tested.push(pos);
             (pos == 3).then_some(slot)
         });

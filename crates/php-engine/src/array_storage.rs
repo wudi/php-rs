@@ -89,6 +89,21 @@ impl<T: ArrayPayload> ArraySlot<T> {
 }
 
 impl ArraySlot<crate::array::Key> {
+    /// Inspect the common inline string directly. A held read can promote
+    /// either kind of key without changing the hash index.
+    #[inline(always)]
+    pub(crate) fn string_key(&self) -> Option<&crate::zval::ZStr> {
+        use crate::array::Key;
+        match &self.0 {
+            Repr::Inline(Key::Str(s)) => Some(s),
+            Repr::Read(key) => match &**key {
+                Key::Str(s) => Some(s),
+                Key::Int(_) => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Scalar bucket copies and releases run only before any slot promotion.
     /// Match the inline payload directly, without following a read handle.
     #[inline(always)]

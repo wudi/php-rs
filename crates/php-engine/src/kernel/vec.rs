@@ -567,7 +567,7 @@ impl KernelVec<crate::zval::Zval> {
         } else if self.len != 0 {
             let live = trim_undef_tail(self.as_mut_slice());
             if let Some(first) = live.iter().position(|slot| !scalar_slot(slot)) {
-                reset_slot_owners(&mut live[first..], false);
+                reset_slot_owners::<false>(&mut live[first..]);
             }
         }
         self.len = 0;
@@ -706,11 +706,14 @@ impl KernelVec<crate::array::Bucket> {
         // consecutive buckets. Holes keep their offsets and have no owner.
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            let keys = group.each_ref().map(|b| b.key.inline_string_key().cloned());
+            // Validate the whole group first. No owning handle needs to
+            // survive the next slot's representation check on unwind.
+            let keys = group.each_ref().map(|b| b.key.inline_string_key());
+            let retained = keys.map(|key| key.cloned());
             // SAFETY: the destination has room for all source buckets.
             // Each retained key becomes the owner in its copied bucket.
             unsafe { ptr::copy_nonoverlapping(group.as_ptr(), out.ptr.as_ptr().add(out.len), 4) };
-            std::mem::forget(keys);
+            std::mem::forget(retained);
             out.len += 4;
         }
         for bucket in tail {
@@ -837,7 +840,7 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
                 // SAFETY: scalars have no destructor.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
-            _ => return reset_slot_owners(&mut live[i..], true),
+            _ => return reset_slot_owners::<true>(&mut live[i..]),
         }
     }
 }
@@ -845,7 +848,7 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
 /// Clear in slot order, taking ownership before running any destructor.
 /// On unwind, release every remaining owner and restore stack slots to Undef.
 #[inline(never)]
-fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
+fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     struct Remaining<'a>(slice::IterMut<'a, Zval>);
 
     impl Drop for Remaining<'_> {
@@ -861,18 +864,25 @@ fn reset_slot_owners(slots: &mut [Zval], on_stack: bool) {
     for slot in remaining.0.by_ref() {
         // Leave untouched slots clean. Heap storage is initialized on
         // reuse, so only stack scalars need to be replaced with Undef.
-        if slot.is_undef() || (!on_stack && scalar_slot(slot)) {
+        if slot.is_undef() || (!ON_STACK && scalar_slot(slot)) {
             continue;
         }
-        match std::mem::take(slot) {
-            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
-            Zval::Str(text) => drop(text),
-            Zval::Arr(array) => drop(array),
-            Zval::Obj(object) => drop(object),
-            Zval::Ref(reference) => drop(reference),
-            Zval::Resource(resource) => drop(resource),
-            Zval::Indirect(property) => drop(property),
-        }
+        drop_slot(std::mem::take(slot));
+    }
+}
+
+/// Release an already detached slot. Dispatch here so scalar elements in
+/// a span need no call to the general Zval destructor.
+#[inline(always)]
+pub(crate) fn drop_slot(slot: Zval) {
+    match slot {
+        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
+        Zval::Str(text) => drop(text),
+        Zval::Arr(array) => drop(array),
+        Zval::Obj(object) => drop(object),
+        Zval::Ref(reference) => drop(reference),
+        Zval::Resource(resource) => drop(resource),
+        Zval::Indirect(property) => drop(property),
     }
 }
 

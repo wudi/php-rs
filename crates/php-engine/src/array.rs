@@ -1288,17 +1288,15 @@ impl ArrayBody {
             let pos = Self::last_string_position(buckets, key)?;
             return Some((pos, None, &buckets[pos]));
         }
-        ix.find_map(key.array_hash(), |slot, p| {
+        for (slot, p) in ix.candidates(key.array_hash()) {
             let bucket = &buckets[p as usize];
-            let Key::Str(stored) = &*bucket.key else {
-                return None;
-            };
-            (ZStr::ptr_eq(stored, key) || equal_key_bytes(stored, key)).then_some((
-                p as usize,
-                Some(slot),
-                bucket,
-            ))
-        })
+            if let Some(stored) = bucket.key.string_key()
+                && (ZStr::ptr_eq(stored, key) || equal_key_bytes(stored, key))
+            {
+                return Some((p as usize, Some(slot), bucket));
+            }
+        }
+        None
     }
 
     #[inline]
@@ -2097,6 +2095,35 @@ const _: () = {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn string_probe_checks_promoted_keys_and_keeps_searching_after_tag_collisions() {
+        let mut table = ZArray::new();
+        let key = ZStr::from_slice(b"find\0me");
+        table.set(Key::Int(-1), Zval::Long(1));
+        table.set(Key::from("different"), Zval::Long(2));
+        table.set(Key::Str(key.clone()), Zval::Long(3));
+        let query = ZStr::from_slice(key.as_bytes());
+        // Force the same tag for an integer, a different string and the hit.
+        {
+            let mut body = table.body.borrow_mut();
+            let ArrayData::Hash(_, index) = &mut body.data else {
+                unreachable!()
+            };
+            index.clear();
+            for pos in 0..3 {
+                index.insert_unique(query.array_hash(), pos, |_| unreachable!());
+            }
+        }
+        assert_eq!(table.find_zstr_pos(&query), Some(2));
+        let reads = [0, 1, 2].map(|p| table.read_entry_at(p).unwrap());
+        assert_eq!(table.find_zstr_pos(&query), Some(2));
+        assert!(matches!(
+            table.query_zstr(&key, Zval::clone),
+            Some(Zval::Long(3))
+        ));
+        drop(reads);
+    }
 
     #[test]
     fn short_key_equality_checks_every_byte_and_the_length() {
