@@ -66,23 +66,12 @@ pub(crate) fn query_plain_dimension_isset(
     Some(found.unwrap_or(false))
 }
 
-/// Keep integer and string hits in the dimension handler. Other owners
-/// and references use the full dereferencing copy while the bucket is live.
-#[inline(always)]
-fn copy_dimension_value(value: &Zval) -> Zval {
-    match value {
-        Zval::Long(n) => Zval::Long(*n),
-        Zval::Str(text) => Zval::Str(text.clone()),
-        other => other.deref(),
-    }
-}
-
 #[inline(always)]
 pub(crate) fn query_plain_dimension_get(
     arr: &crate::array::ZArray,
     key: &Zval,
 ) -> Option<Option<Zval>> {
-    query_plain_dimension(arr, key, copy_dimension_value)
+    arr.read_dimension(key)
 }
 
 /// A successful lookup cannot emit a diagnostic or invoke PHP. A missing
@@ -112,12 +101,10 @@ impl DimensionRead {
         // A missing ordinary offset still reaches diagnostics with both inputs intact.
         if matches!(self, Self::Read | Self::Silent) {
             let found = match (container, key) {
-                (Zval::Arr(array), Zval::Long(index)) => {
-                    array.query_int(*index, copy_dimension_value)
-                }
-                (Zval::Arr(array), Zval::Str(name)) => {
-                    array.query_string_offset(name, copy_dimension_value)
-                }
+                (Zval::Arr(array), _) => match array.read_dimension(key) {
+                    Some(value) => value,
+                    None => return self.query_general(container, key),
+                },
                 (Zval::Str(string), Zval::Long(offset)) => {
                     string_byte(string, *offset).map(|byte| Zval::Str(ZStr::one_byte(byte)))
                 }
@@ -149,7 +136,7 @@ impl DimensionRead {
                     return query_plain_dimension_predicate(array, key, self == Self::Empty)
                         .map(Zval::Bool);
                 }
-                _ => query_plain_dimension(array, key, Zval::deref)?,
+                _ => array.read_dimension(key)?,
             },
             (Zval::Str(string), Zval::Long(offset)) => {
                 string_byte(string, *offset).map(|byte| match self {
@@ -8736,15 +8723,27 @@ pub(crate) fn query_plain_dimension<T>(
 
 #[inline]
 pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> {
-    match subject {
-        Zval::Arr(array) => match key {
-            Zval::Long(index) => Some(array.contains_int(*index)),
-            Zval::Str(name) => Some(array.contains_string_offset(name)),
-            Zval::Bool(value) => Some(array.contains_int(i64::from(*value))),
-            Zval::Ref(reference) => array_key_exists_fast(subject, &reference.borrow()),
-            _ => None,
-        },
-        Zval::Ref(reference) => array_key_exists_fast(&reference.borrow(), key),
+    let Zval::Arr(array) = subject else {
+        return indirect_key_exists(subject, key);
+    };
+    if let Zval::Str(name) = key {
+        return Some(array.contains_string_offset(name));
+    }
+    let index = match key {
+        Zval::Long(index) => *index,
+        Zval::Bool(value) => i64::from(*value),
+        _ => return indirect_key_exists(subject, key),
+    };
+    Some(array.contains_int(index))
+}
+
+// Keep reference guards off the direct probe. Resolve the subject first,
+// including when a non-array subject leaves the key entirely untouched.
+#[inline(never)]
+fn indirect_key_exists(subject: &Zval, key: &Zval) -> Option<bool> {
+    match (subject, key) {
+        (Zval::Ref(reference), _) => array_key_exists_fast(&reference.borrow(), key),
+        (Zval::Arr(_), Zval::Ref(reference)) => array_key_exists_fast(subject, &reference.borrow()),
         _ => None,
     }
 }

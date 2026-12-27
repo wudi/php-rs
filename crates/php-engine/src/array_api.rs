@@ -13,6 +13,17 @@ use crate::zval::{ZStr, Zval};
 
 impl ArrayBody {
     #[inline(always)]
+    fn get_string_offset(&self, key: &ZStr) -> Option<&Zval> {
+        if self.n_live == 0 {
+            return None;
+        }
+        match super::numeric_offset(key) {
+            Some(index) => self.get_int(index),
+            None => self.find_zstr_value(key),
+        }
+    }
+
+    #[inline(always)]
     fn note_read<T>(&self, read: &SlotRead<T>) {
         if read.is_shared() {
             self.set_flag(Self::MAY_HAVE_OWNED_VAL | Self::HAS_PROMOTED_SLOT);
@@ -410,11 +421,12 @@ impl ZArray {
         self.body.borrow().has_flag(ArrayBody::IMMUTABLE)
     }
 
-    /// Even a final release of this table can only free scalar buckets
-    /// and string keys. A leaf alone could still contain objects.
+    /// A final release can only free strings and table storage. A leaf
+    /// alone could still contain objects, resources or indirect properties.
     #[inline]
     pub(crate) fn has_only_scalars(&self) -> bool {
-        self.body.inline_without(ArrayBody::MAY_HAVE_OWNED_VAL)
+        self.body
+            .inline_without(ArrayBody::MAY_HAVE_COMPLEX_VAL | ArrayBody::HAS_PROMOTED_SLOT)
     }
 
     scalar_queries! {
@@ -1132,14 +1144,34 @@ impl ZArray {
         query: impl FnOnce(&Zval) -> R,
     ) -> Option<R> {
         let body = self.body.borrow();
-        if body.n_live == 0 {
-            return None;
-        }
-        let value = match super::numeric_offset(key) {
-            Some(index) => body.get_int(index)?,
-            None => body.find_zstr_value(key)?,
+        Some(query(body.get_string_offset(key)?))
+    }
+
+    /// Read a dimension under one borrow. An unsupported key needs the VM's
+    /// conversion path, while a supported key can be absent. Keep the copy
+    /// directly after the lookup so both key kinds share the same value path.
+    #[inline(always)]
+    pub(crate) fn read_dimension(&self, key: &Zval) -> Option<Option<Zval>> {
+        let body;
+        let value = match key {
+            Zval::Str(name) => {
+                body = self.body.borrow();
+                body.get_string_offset(name)
+            }
+            Zval::Long(index) => {
+                body = self.body.borrow();
+                body.get_int(*index)
+            }
+            _ => return None,
         };
-        Some(query(value))
+        let Some(value) = value else {
+            return Some(None);
+        };
+        Some(Some(match value {
+            Zval::Long(n) => Zval::Long(*n),
+            Zval::Str(text) => Zval::Str(text.clone()),
+            other => other.deref(),
+        }))
     }
 
     /// Collect explicit PHP copies/scalar projections without exporting
@@ -2011,6 +2043,37 @@ mod scalar_tests {
         ));
         assert_eq!((copy.ip(), copy.find_str_pos(b"first")), (2, Some(4)));
         assert_eq!(table.ip(), 0);
+    }
+
+    #[test]
+    fn dimension_read_distinguishes_missing_offsets_and_dereferences_promoted_slots() {
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"payload");
+        let reference = ZRef::new(Zval::Str(text.clone()));
+        let mut table = ZArray::from_list(vec![Zval::Ref(reference.clone()), Zval::Null]);
+        let read = |a: &ZArray| {
+            let entry = a.read_entry_at(0).unwrap();
+            for key in [Zval::Long(0), Zval::str("0")] {
+                let value = a.read_dimension(&key).unwrap().unwrap();
+                assert!(matches!(&value, Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+                assert_eq!(text.rc_count(), 3);
+            }
+            assert!(matches!(entry.value(), Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
+            assert!(matches!(
+                a.read_dimension(&Zval::str("1")),
+                Some(Some(Zval::Null))
+            ));
+            assert!(matches!(a.read_dimension(&Zval::str("00")), Some(None)));
+            assert!(a.read_dimension(&Zval::Bool(false)).is_none());
+        };
+        read(&table);
+        table.set(Key::from("name"), Zval::Long(42));
+        read(&table);
+        assert!(matches!(
+            table.read_dimension(&Zval::str("name")),
+            Some(Some(Zval::Long(42)))
+        ));
+        assert_eq!(text.rc_count(), 2);
     }
 
     #[test]

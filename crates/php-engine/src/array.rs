@@ -480,16 +480,24 @@ impl ArrayBody {
     /// require per-bucket separation during COW. An escaped mutable slot
     /// can acquire any of these value kinds.
     const MAY_HAVE_DIRECT_REFS: u8 = 64;
-    const VALUE_FLAGS: u8 =
-        Self::MAY_HAVE_DIRECT_REFS | Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL;
+    /// Strings own storage but releasing them cannot enter PHP or the
+    /// object store. Keep that distinction across copies and bulk appends.
+    const MAY_HAVE_COMPLEX_VAL: u8 = 128;
+    const VALUE_FLAGS: u8 = Self::MAY_HAVE_DIRECT_REFS
+        | Self::MAY_HAVE_NESTED_ARR
+        | Self::MAY_HAVE_OWNED_VAL
+        | Self::MAY_HAVE_COMPLEX_VAL;
 
     #[inline(always)]
     fn value_flags(v: &Zval) -> u8 {
         match v {
             Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => 0,
             Zval::Ref(_) => Self::VALUE_FLAGS,
-            Zval::Arr(_) => Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL,
-            _ => Self::MAY_HAVE_OWNED_VAL,
+            Zval::Str(_) => Self::MAY_HAVE_OWNED_VAL,
+            Zval::Arr(_) => {
+                Self::MAY_HAVE_NESTED_ARR | Self::MAY_HAVE_OWNED_VAL | Self::MAY_HAVE_COMPLEX_VAL
+            }
+            _ => Self::MAY_HAVE_OWNED_VAL | Self::MAY_HAVE_COMPLEX_VAL,
         }
     }
 
@@ -675,6 +683,24 @@ impl Drop for ArrayBody {
             match &mut self.data {
                 ArrayData::Packed(slots) => slots.clear_scalars_no_drop(),
                 ArrayData::Hash(buckets, _) => buckets.clear_keys_only_no_val_drop(),
+            }
+            return;
+        }
+        if !self.has_flag(Self::MAY_HAVE_COMPLEX_VAL | Self::HAS_PROMOTED_SLOT) {
+            // Keep the allocation alive through the last string release.
+            // A hash bucket always releases its key before its value.
+            match &mut self.data {
+                ArrayData::Packed(slots) => {
+                    for slot in std::mem::take(slots) {
+                        slot.release_plain();
+                    }
+                }
+                ArrayData::Hash(buckets, _) => {
+                    for Bucket { key, val } in std::mem::take(buckets) {
+                        drop(key);
+                        val.release_plain();
+                    }
+                }
             }
             return;
         }
@@ -3409,6 +3435,35 @@ mod escaping_bucket_tests {
         assert!(owner.try_remove_zstr_releasable(&key, |_| true));
         assert_eq!(owner.used(), 20);
         assert_eq!(snapshot.len(), 14);
+    }
+
+    #[test]
+    fn plain_string_tables_release_keys_values_and_copies_across_holes() {
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"shared");
+        for mixed in [false, true] {
+            let mut table = ZArray::from_list(vec![
+                Zval::Str(text.clone()),
+                Zval::Null,
+                Zval::Str(ZStr::one_byte(b'x')),
+                Zval::Str(ZStr::interned(text.rc())),
+            ]);
+            if mixed {
+                table.set(Key::Str(text.clone()), Zval::Str(text.clone()));
+            }
+            table.remove(&Key::Int(1));
+            assert!(table.has_only_scalars());
+            let copy = table.clone();
+            let owners = if mixed { 4 } else { 2 };
+            assert_eq!(text.rc_count(), 1 + 2 * owners);
+            let read = table.get_int(0).unwrap();
+            assert!(!table.has_only_scalars());
+            drop(copy);
+            assert_eq!(text.rc_count(), 1 + owners);
+            drop(read);
+            drop(table);
+            assert_eq!(text.rc_count(), 1);
+        }
     }
 
     #[test]

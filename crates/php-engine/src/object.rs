@@ -1031,7 +1031,7 @@ impl ZObject {
                             drop(std::mem::take(values));
                         }
                         inline => {
-                            // All inline slots are now Undef. Retire the tag
+                            // Only non-owning slots remain. Retire the tag
                             // without running a second walk over those slots.
                             std::mem::forget(std::mem::take(inline));
                         }

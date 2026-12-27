@@ -174,6 +174,21 @@ impl ArraySlot<crate::array::Key> {
 }
 
 impl ArraySlot<crate::zval::Zval> {
+    /// An unpromoted table with only strings, scalars and holes has
+    /// just one owning variant. Avoid general value drop glue in this walk.
+    #[inline(always)]
+    pub(crate) fn release_plain(self) {
+        use crate::zval::Zval;
+        match self.0 {
+            Repr::Inline(Zval::Str(text)) => drop(text),
+            Repr::Inline(
+                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_),
+            )
+            | Repr::Hole => {}
+            _ => unreachable!("expected an inline scalar or string"),
+        }
+    }
+
     /// A flat bucket walk can release common payloads directly. A promoted
     /// slot only releases its version, even when a read outlives the table.
     #[inline(always)]

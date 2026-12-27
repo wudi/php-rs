@@ -547,10 +547,14 @@ impl KernelVec<crate::zval::Zval> {
     #[inline(always)]
     pub(crate) fn clamp_frame_len(&mut self, used: usize) {
         if used < self.len {
-            // Frame retirement can omit only slots proven to be Undef.
-            // Unlike a pop, this leaves their initialized tags intact. Never
-            // restore a tail flag already cleared by an earlier move.
-            debug_assert!(self.as_mut_slice()[used..].iter().all(Zval::is_undef));
+            // Stack slots must already be Undef. Retired heap properties
+            // can also leave scalars because growth initializes every slot.
+            // Never restore a tail flag already cleared by an earlier move.
+            debug_assert!(if self.is_on_stack() {
+                self[used..].iter().all(Zval::is_undef)
+            } else {
+                self[used..].iter().all(scalar_slot)
+            });
             self.len = used;
         }
     }
@@ -902,17 +906,16 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
 /// Property cleanup holds the object store exclusively. Stop before a
 /// release can register a GC root or destroy a nested value. Strings,
 /// including their final owners, only release byte storage. A final scalar
-/// table likewise owns at most string keys and bucket storage.
+/// table likewise owns at most string keys, string values and bucket storage.
 #[inline(always)]
 pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> (&mut [Zval], bool) {
     let mut compound = false;
     while let Some(slot) = live.first_mut() {
         if let Zval::Str(text) = slot {
             release_slot_owner!(slot, text);
-        } else if scalar_slot(slot) {
-            // SAFETY: these variants have no owning payload.
-            unsafe { ptr::write(slot, Zval::Undef) };
-        } else {
+        } else if !scalar_slot(slot) {
+            // No property slot is reused. A partial walk may leave scalars
+            // intact for the general destructor, but must clear moved owners.
             match slot {
                 Zval::Arr(array)
                     if crate::array::ArrayHandle::strong_count(array) > 1
@@ -1035,8 +1038,12 @@ impl<T> Drop for KernelVec<T> {
                     release_partial_stack_frame(self.ptr.cast(), 0, len, cap);
                 }
             }
-        } else if self.len != 0 || self.cap != 0 {
+        } else if self.len != 0 && std::mem::needs_drop::<T>() {
             self.drop_heap();
+        } else if self.cap != 0 {
+            // A cleared property or bucket buffer has no live owners.
+            // Skip the typed slice destructor and its unwind guard.
+            self.release_backing();
         }
     }
 }
@@ -1045,52 +1052,48 @@ impl<T> KernelVec<T> {
     // Keep the heap destructor's unwind state off the VM stack return path.
     #[inline(never)]
     fn drop_heap(&mut self) {
-        debug_assert_ne!(self.bin, STACK_BIN);
-        let _guard = HeapBacking {
-            ptr: self.ptr,
-            bin: self.bin,
-            cap: self.cap,
-            allocation: std::mem::take(&mut self.allocation),
-            overaligned: self.flags & FLAG_OVERALIGNED != 0,
-        };
         let len = std::mem::take(&mut self.len);
+        let guard = HeapBacking(self);
         // SAFETY: the guard owns the allocation until slice drop completes,
         // including when an element destructor unwinds.
-        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), len)) };
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(guard.0.ptr.as_ptr(), len)) };
     }
-}
 
-struct HeapBacking<T> {
-    ptr: NonNull<T>,
-    bin: u8,
-    cap: usize,
-    allocation: SlabAllocation,
-    overaligned: bool,
-}
-
-impl<T> Drop for HeapBacking<T> {
-    fn drop(&mut self) {
+    #[inline(always)]
+    fn release_backing(&mut self) {
+        debug_assert_ne!(self.bin, STACK_BIN);
         let address = self.ptr.as_ptr() as usize;
         let bytes = self.cap * size_of::<T>();
         if size_of::<T>() == 0 || self.cap == 0 || self.bin == UNALLOCATED_BIN {
             self.allocation.changed(address, bytes, 0, 0);
             return;
         }
-        if self.overaligned {
+        if self.flags & FLAG_OVERALIGNED != 0 {
             unsafe { free_backing(self.ptr, self.bin, self.cap, true) };
             self.allocation.changed(address, bytes, 0, 0);
         } else {
-            let free_info = self.allocation.unpack_free(address, bytes);
-            unsafe {
-                free_storage_and_unaccount_slab(
-                    self.ptr.cast(),
-                    self.bin,
-                    bytes.next_multiple_of(8),
-                    free_info,
-                );
-            }
+            // SAFETY: all owners have been retired. The original capacity
+            // supplies both the ticket size and the large allocation layout.
+            unsafe { release_buffer(self.ptr.cast(), self.bin, bytes, &self.allocation) };
         }
     }
+}
+
+struct HeapBacking<'a, T>(&'a mut KernelVec<T>);
+
+impl<T> Drop for HeapBacking<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.release_backing();
+    }
+}
+
+/// Share slab retirement across element types, just like first_buffer.
+/// SAFETY: ptr is the exclusively owned backing allocation for this ticket.
+#[inline(never)]
+unsafe fn release_buffer(ptr: NonNull<u8>, bin: u8, bytes: usize, ticket: &SlabAllocation) {
+    let free_info = ticket.unpack_free(ptr.as_ptr() as usize, bytes);
+    unsafe { free_storage_and_unaccount_slab(ptr, bin, bytes.next_multiple_of(8), free_info) };
 }
 
 impl<T> Deref for KernelVec<T> {
@@ -1157,7 +1160,6 @@ impl<T> Drop for KernelIntoIter<T> {
         let start = self.start;
         let cap = self.cap;
         let bin = self.bin;
-        let overaligned = self.flags & FLAG_OVERALIGNED != 0;
         self.start = self.end;
         self.cap = 0;
         self.bin = UNALLOCATED_BIN;
@@ -1168,12 +1170,16 @@ impl<T> Drop for KernelIntoIter<T> {
             }
             return;
         }
-        let _guard = HeapBacking {
+        // No elements remain in the vector itself. Its Drop releases the
+        // allocation after the unconsumed slice, including on unwind.
+        let _backing = KernelVec {
             ptr,
-            bin,
+            len: 0,
             cap,
+            bin,
+            flags: self.flags,
             allocation: std::mem::take(&mut self.allocation),
-            overaligned,
+            _marker: PhantomData,
         };
         if rem != 0 {
             unsafe {
@@ -1376,6 +1382,48 @@ mod tests {
             assert!(drops.borrow().iter().copied().eq(1..count));
             drop(values);
             assert!(drops.borrow().iter().copied().eq((1..count).chain([0])));
+        }
+    }
+
+    #[test]
+    fn heap_release_keeps_the_buffer_charged_through_an_unwinding_suffix() {
+        use std::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Entry<'a>(usize, &'a Cell<usize>, &'a Cell<usize>);
+        impl Drop for Entry<'_> {
+            fn drop(&mut self) {
+                assert_eq!(self.1.get(), self.0);
+                self.1.set(self.0 + 1);
+                self.2.set(crate::mem::usage_now());
+                assert_ne!(self.0, 1);
+            }
+        }
+
+        let _request = crate::RequestGuard::begin();
+        for iter in [false, true] {
+            let next = Cell::new(0);
+            let usage = Cell::new(0);
+            let before = crate::mem::usage_now();
+            let mut values = KernelVec::with_capacity(64);
+            for index in 0..4 {
+                values.push(Entry(index, &next, &usage));
+            }
+            let charged = crate::mem::usage_now();
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    if iter {
+                        let mut entries = values.into_iter_owned();
+                        drop(entries.next());
+                    } else {
+                        drop(values);
+                    }
+                }))
+                .is_err()
+            );
+            assert_eq!(next.get(), 4);
+            assert_eq!(usage.get(), charged);
+            assert_eq!(crate::mem::usage_now(), before);
         }
     }
 
