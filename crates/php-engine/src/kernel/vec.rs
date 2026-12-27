@@ -714,15 +714,16 @@ impl KernelVec<crate::array::Bucket> {
         let mut out = Self::with_capacity(capacity.max(self.len));
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            // A counted string is necessarily inline. In a dense run this
-            // one tag test proves both that copying is valid and that every
-            // key needs a count. Mixed groups validate each remaining tag.
-            let dense = group.iter().fold(true, |all, bucket| {
-                all & bucket.key.counted_string_key().is_some()
-            });
-            // SAFETY: this allocation covers all source buckets. Copied
-            // bytes stay outside the live prefix until each key has been
-            // validated and retained, including if a later key panics.
+            // Validate the whole group before retaining its first key. Load
+            // the key tags before writing the copy, so a mixed group (including
+            // gaps left by unset) needs no second pass through Key::clone.
+            assert!(
+                group.iter().fold(true, |ok, b| ok & b.key.is_inline_key()),
+                "expected an unpromoted array key"
+            );
+            let keys = group.each_ref().map(|b| b.key.counted_string_key());
+            // SAFETY: the reservation covers all source buckets. Only the
+            // initialized prefix whose owners we retained is live on unwind.
             unsafe {
                 ptr::copy_nonoverlapping(
                     group.as_ptr(),
@@ -730,16 +731,11 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            if dense {
-                for bucket in group {
-                    bucket.key.counted_string_key().unwrap().retain();
-                    out.len += 1;
+            for key in keys {
+                if let Some(key) = key {
+                    key.retain();
                 }
-            } else {
-                for bucket in group {
-                    std::mem::forget(bucket.key.inline_key().clone());
-                    out.len += 1;
-                }
+                out.len += 1;
             }
         }
         for bucket in tail {
@@ -904,20 +900,6 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     reset_live_slots::<true>(live);
 }
 
-/// Permanent strings, like scalars, need no release. Test their inline
-/// flags before loading a reference count from the string header.
-#[inline(always)]
-fn reset_non_owning_slot<const ON_STACK: bool>(slot: &mut Zval) -> bool {
-    if scalar_slot(slot) || matches!(slot, Zval::Str(text) if !text.is_refcounted()) {
-        if ON_STACK {
-            // SAFETY: neither case owns a count or requires a destructor.
-            unsafe { ptr::write(slot, Zval::Undef) };
-        }
-        return true;
-    }
-    false
-}
-
 /// Heap property and argument buffers can retire a shared prefix just
 /// like stack frames. Only the stack must also overwrite scalar slots.
 #[inline(always)]
@@ -959,19 +941,30 @@ pub(crate) fn reset_shared_prefix<const RESET_SCALARS: bool>(
 
     // Keep the unprocessed suffix ready for guarded cleanup.
     while let Some(slot) = live.first_mut() {
-        if !reset_non_owning_slot::<RESET_SCALARS>(slot) {
-            match slot {
-                Zval::Str(text) if text.rc_count() > 1 => release_shared!(slot, text),
-                Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                    compound = true;
-                    release_shared!(slot, array)
+        // Dispatch each tag once. In particular a shared string can
+        // proceed directly from the permanent-storage test to its count.
+        match slot {
+            Zval::Str(text) => {
+                if text.is_refcounted() && text.rc_count() <= 1 {
+                    break;
                 }
-                Zval::Obj(object) if object.is_buffered_and_shared() => {
-                    compound = true;
-                    release_shared!(slot, object)
-                }
-                _ => break,
+                release_shared!(slot, text);
             }
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                if RESET_SCALARS {
+                    // SAFETY: these variants have no owning payload.
+                    unsafe { ptr::write(slot, Zval::Undef) };
+                }
+            }
+            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                compound = true;
+                release_shared!(slot, array);
+            }
+            Zval::Obj(object) if object.is_buffered_and_shared() => {
+                compound = true;
+                release_shared!(slot, object);
+            }
+            _ => break,
         }
         live = &mut live[1..];
     }
@@ -1034,24 +1027,25 @@ impl Drop for StackFreeGuard {
     }
 }
 
-/// SAFETY: the reservation is exclusively owned. Only start..end is live.
-/// A consumed iterator can leave moved values at either end.
-#[inline]
-unsafe fn reset_and_free_stack_slots(
-    ptr: NonNull<Zval>,
-    start: usize,
-    end: usize,
-    cap: usize,
-    undef_tail: bool,
-) {
+/// SAFETY: the reservation is exclusive, with a live prefix and an
+/// initialized Undef suffix. Keep moved ranges off the ordinary return path.
+#[inline(never)]
+unsafe fn release_stack_frame(ptr: NonNull<Zval>, len: usize, cap: usize) {
+    let _guard = StackFreeGuard { ptr, cap };
+    // SAFETY: the initialized live prefix contains exactly len slots.
+    reset_stack_values(unsafe { slice::from_raw_parts_mut(ptr.as_ptr(), len) });
+}
+
+/// SAFETY: only start..end is live. An iterator can move either end,
+/// and a shortened frame can leave an uninitialized suffix.
+#[inline(never)]
+unsafe fn release_partial_stack_frame(ptr: NonNull<Zval>, start: usize, end: usize, cap: usize) {
     let _guard = StackFreeGuard { ptr, cap };
     for i in 0..start {
         unsafe { ptr.as_ptr().add(i).write(Zval::Undef) };
     }
-    if !undef_tail {
-        for i in end..cap {
-            unsafe { ptr.as_ptr().add(i).write(Zval::Undef) };
-        }
+    for i in end..cap {
+        unsafe { ptr.as_ptr().add(i).write(Zval::Undef) };
     }
     // SAFETY: exclude the moved bytes at both ends from the slice.
     let live = unsafe { slice::from_raw_parts_mut(ptr.as_ptr().add(start), end - start) };
@@ -1067,14 +1061,14 @@ impl<T> Drop for KernelVec<T> {
             self.len = 0;
             self.cap = 0;
             self.bin = UNALLOCATED_BIN;
+            // SAFETY: STACK_BIN is exclusive to Zval buffers. An untouched
+            // tail is already Undef, even if the live length was clamped.
             unsafe {
-                reset_and_free_stack_slots(
-                    self.ptr.cast(),
-                    0,
-                    len,
-                    cap,
-                    self.flags & FLAG_UNDEF_TAIL != 0,
-                );
+                if len == cap || self.flags & FLAG_UNDEF_TAIL != 0 {
+                    release_stack_frame(self.ptr.cast(), len, cap);
+                } else {
+                    release_partial_stack_frame(self.ptr.cast(), 0, len, cap);
+                }
             }
         } else if self.len != 0 || self.cap != 0 {
             self.drop_heap();
@@ -1205,7 +1199,7 @@ impl<T> Drop for KernelIntoIter<T> {
         if bin == STACK_BIN {
             // next_back can consume part of the original live prefix.
             unsafe {
-                reset_and_free_stack_slots(ptr.cast(), start, start + rem, cap, false);
+                release_partial_stack_frame(ptr.cast(), start, start + rem, cap);
             }
             return;
         }
@@ -1523,6 +1517,29 @@ mod tests {
             assert!(reused.iter().all(Zval::is_undef));
             assert_eq!(owner.rc_count(), 1 + usize::from(moved.is_some()));
             drop(moved);
+            assert_eq!(owner.rc_count(), 1);
+        }
+    }
+
+    #[test]
+    fn partially_consumed_stack_iterators_clear_both_ends_and_release_only_live_owners() {
+        let _request = crate::RequestGuard::begin();
+        let owner = crate::zval::ZStr::from_slice(b"shared");
+        for live in 2..=12 {
+            let mut slots = KernelVec::try_stack_capacity(12).unwrap();
+            let base = slots.as_ptr();
+            for _ in 0..live {
+                slots.push(Zval::Str(owner.clone()));
+            }
+            let mut iter = slots.into_iter_owned();
+            let first = iter.next().unwrap();
+            let last = iter.next_back().unwrap();
+            drop(iter);
+            assert_eq!(owner.rc_count(), 3);
+            let reused = KernelVec::frame_slots_on_stack(12);
+            assert_eq!(reused.as_ptr(), base);
+            assert!(reused.iter().all(Zval::is_undef));
+            drop((first, last));
             assert_eq!(owner.rc_count(), 1);
         }
     }

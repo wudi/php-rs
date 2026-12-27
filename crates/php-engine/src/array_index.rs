@@ -85,7 +85,8 @@ impl HashIndex {
     }
 
     /// A string read normally hits its home slot or an empty slot.
-    /// Keep the probe loop out of those paths, including at inlined sites.
+    /// Continue from the loaded slot on collision without a separate call
+    /// or spilling the optional slot/position pair to the stack.
     #[inline(always)]
     pub(super) fn first_candidate(&self, hash: u64) -> Option<(usize, u32)> {
         let slots = self.slots.as_slice();
@@ -97,13 +98,8 @@ impl HashIndex {
         } else if pos == EMPTY {
             None
         } else {
-            self.probe_after(hash, slot)
+            self.candidates_from(hash, slot + 1).next()
         }
-    }
-
-    #[inline(never)]
-    fn probe_after(&self, hash: u64, slot: usize) -> Option<(usize, u32)> {
-        self.candidates_from(hash, slot + 1).next()
     }
 
     /// Yield matching tags in probe order. Even a tag matching the
@@ -392,6 +388,23 @@ mod tests {
         assert_eq!((index.live, index.used), (7, 7));
         for pos in 0..8 {
             assert_eq!(index.find(hash, |&p| p == pos), (pos != 1).then_some(pos));
+        }
+    }
+
+    #[test]
+    fn first_probe_agrees_with_full_walk_across_cluster_boundaries() {
+        for home in 0..16 {
+            let mut index = HashIndex::with_capacity(8);
+            let tags = [home, home + 16, home + 32, home + 48, home + 64];
+            for (pos, &tag) in tags.iter().cycle().take(10).enumerate() {
+                index.insert_unique(tag, pos as u32);
+            }
+            for remove in [0, 3, 1, 6, 9, 2, 7, 8, 4, 5] {
+                index.remove(tags[remove % tags.len()], |&p| p as usize == remove);
+                for tag in tags.into_iter().chain([home + 80, u64::from(u32::MAX)]) {
+                    assert_eq!(index.first_candidate(tag), index.candidates(tag).next());
+                }
+            }
         }
     }
 

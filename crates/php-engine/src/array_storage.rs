@@ -152,10 +152,15 @@ impl ArraySlot<crate::array::Key> {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn is_inline_key(&self) -> bool {
+        matches!(self.0, Repr::Inline(_))
+    }
+
     /// Keep the tag check separate from accessing the string header.
     #[inline(always)]
     pub(crate) fn counted_string_key(&self) -> Option<crate::kernel::string::CountedString<'_>> {
-        debug_assert!(matches!(self.0, Repr::Inline(_)));
+        debug_assert!(self.is_inline_key());
         self.inline_string_key()?.counted()
     }
 
