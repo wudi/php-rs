@@ -255,6 +255,10 @@ impl ZStr {
     pub fn ptr_eq(a: &ZStr, b: &ZStr) -> bool {
         StringHandle::ptr_eq(&a.0, &b.0)
     }
+    #[inline(always)]
+    pub(crate) fn is_refcounted(&self) -> bool {
+        !self.0.is_immortal()
+    }
     pub fn rc_count(&self) -> usize {
         self.0.rc_count()
     }

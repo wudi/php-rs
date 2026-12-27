@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::array::Key;
 use crate::class::{ClassEntry, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
-use crate::kernel::vec::clone_slot;
+use crate::kernel::vec::{clone_default_slot, clone_slot};
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -1143,7 +1143,7 @@ impl ZObj {
     // A copied property table can carry references directly into a new
     // object without going through ASSIGN_REF. This includes native clones.
     #[inline]
-    fn mark_shared_source(value: &Zval) {
+    pub(crate) fn mark_shared_source(value: &Zval) {
         if let Zval::Ref(r) = value {
             r.0.allocation.mark_shared_source();
         }
@@ -1172,10 +1172,7 @@ impl ZObj {
     pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
         let props = {
             let defaults = ce.defaults.borrow();
-            ObjectProps::map_slice(&defaults, |value| {
-                Self::mark_shared_source(value);
-                clone_slot(value)
-            })
+            ObjectProps::map_slice(&defaults, clone_default_slot)
         };
         Self::allocate(ce, props, Extra::None)
     }

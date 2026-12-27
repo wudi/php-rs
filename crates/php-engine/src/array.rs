@@ -3261,6 +3261,31 @@ mod escaping_bucket_tests {
     }
 
     #[test]
+    fn scalar_hash_copy_distinguishes_static_keys_from_counted_views() {
+        let _request = crate::RequestGuard::begin();
+        let owned = ZStr::from_slice(b"counted key");
+        let interned = ZStr::interned(owned.rc());
+        let keys = [ZStr::empty(), ZStr::one_byte(b'x'), owned, interned];
+        let mut table = ZArray::new();
+        table.set(Key::Str(keys[0].clone()), Zval::Null);
+        table.set(Key::Str(keys[1].clone()), Zval::Long(1));
+        table.set(Key::Int(-1), Zval::Long(2));
+        table.set(Key::Str(keys[3].clone()), Zval::Long(3));
+        let before = keys.each_ref().map(ZStr::rc_count);
+        let copy = table.clone();
+        assert_eq!(keys[0].rc_count(), before[0]);
+        assert_eq!(keys[1].rc_count(), before[1]);
+        assert_eq!(keys[2].rc_count(), before[2] + 1);
+        drop(table);
+        assert_eq!(keys.each_ref().map(ZStr::rc_count), before);
+        assert_eq!(copy.find_str_pos(b""), Some(0));
+        assert_eq!(copy.find_str_pos(b"x"), Some(1));
+        assert_eq!(copy.find_zstr_pos(&keys[2]), Some(3));
+        drop(copy);
+        assert_eq!(keys[2].rc_count(), 2);
+    }
+
+    #[test]
     fn scalar_hash_copy_keeps_key_owners_in_complete_groups_and_tails() {
         let _request = crate::RequestGuard::begin();
         let mut table = ZArray::new();

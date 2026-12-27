@@ -147,14 +147,18 @@ impl ArraySlot<crate::array::Key> {
         }
     }
 
-    /// Only scalar tables with no promoted slots use the bulk key walk.
-    /// Integer keys include the placeholders left by interior deletions.
+    /// A scalar table's bulk copy and release only need the keys that
+    /// own a count. Check this before moving or cloning a string so the
+    /// inline key tag and view flags can be tested together.
     #[inline(always)]
-    pub(crate) fn scalar_string_key(&self) -> Option<&crate::zval::ZStr> {
+    pub(crate) fn counted_string_key(&self) -> Option<&crate::zval::ZStr> {
         debug_assert!(self.is_inline());
-        match &self.0 {
-            Repr::Inline(crate::array::Key::Str(text)) => Some(text),
-            _ => None,
+        if let Repr::Inline(crate::array::Key::Str(text)) = &self.0
+            && text.is_refcounted()
+        {
+            Some(text)
+        } else {
+            None
         }
     }
 

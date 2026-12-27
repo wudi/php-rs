@@ -699,7 +699,7 @@ impl KernelVec<crate::array::Bucket> {
                 );
                 // Inspect the tag in place. Integer keys (including holes)
                 // have no owner to move out of the detached bucket.
-                if let Some(text) = b.key.scalar_string_key() {
+                if let Some(text) = b.key.counted_string_key() {
                     drop(ptr::read(text));
                 }
             }
@@ -732,7 +732,9 @@ impl KernelVec<crate::array::Bucket> {
             // Check all four tags before retaining anything. A single
             // branch protects the raw copy from duplicating an Rc slot.
             assert!(group.iter().fold(true, |ok, b| ok & b.key.is_inline()));
-            let retained = group.each_ref().map(|b| b.key.scalar_string_key().cloned());
+            let retained = group
+                .each_ref()
+                .map(|b| b.key.counted_string_key().cloned());
             std::mem::forget(retained);
             out.len += 4;
         }
@@ -774,7 +776,31 @@ impl KernelVec<crate::array::Bucket> {
 /// This keeps scalar tags and payloads together when filling a property table.
 #[inline(always)]
 pub(crate) fn clone_slot(value: &Zval) -> Zval {
+    copy_slot::<false>(value)
+}
+
+/// Scalar defaults require only a slot copy. Keep the full owner dispatch
+/// out of each of the unrolled inline property initializers.
+#[inline(always)]
+pub(crate) fn clone_default_slot(value: &Zval) -> Zval {
+    copy_slot::<true>(value)
+}
+
+#[inline(never)]
+fn retain_default(value: &Zval) {
+    crate::object::ZObj::mark_shared_source(value);
     bump_zval_refcount(value);
+}
+
+#[inline(always)]
+fn copy_slot<const DEFAULT: bool>(value: &Zval) -> Zval {
+    if DEFAULT {
+        if !scalar_slot(value) {
+            retain_default(value);
+        }
+    } else {
+        bump_zval_refcount(value);
+    }
     // SAFETY: every owning variant has just acquired one additional handle.
     // The source remains live and the returned value owns that handle.
     unsafe { ptr::read(value) }
@@ -837,6 +863,18 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
     &mut slots[..used]
 }
 
+// Move only the active payload. Clear its tag before dropping the
+// owner so the slot stays valid even when destruction unwinds.
+macro_rules! release_slot_owner {
+    ($slot:ident, $owner:ident) => {{
+        // SAFETY: the match borrows the initialized payload exclusively.
+        // No operation can unwind between the move and the overwrite.
+        let owner = unsafe { ptr::read($owner) };
+        unsafe { ptr::write($slot, Zval::Undef) };
+        drop(owner);
+    }};
+}
+
 /// A stack reservation must read as Undef on reuse. Non-final strings,
 /// arrays and already buffered objects can only decrement a count.
 /// Enter guarded cleanup before a release can run a destructor or retire
@@ -857,25 +895,12 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
                 // SAFETY: scalars have no destructor.
                 unsafe { ptr::write(slot, Zval::Undef) };
             }
-            Zval::Str(text) if text.rc_count() > 1 => {
-                // The other owner keeps the bytes alive, including when
-                // several parameters refer to the same string.
-                let Zval::Str(text) = std::mem::take(slot) else {
-                    unreachable!()
-                };
-                drop(text);
-            }
+            Zval::Str(text) if text.rc_count() > 1 => release_slot_owner!(slot, text),
             Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
-                let Zval::Arr(array) = std::mem::take(slot) else {
-                    unreachable!()
-                };
-                drop(array);
+                release_slot_owner!(slot, array)
             }
             Zval::Obj(object) if object.is_buffered_and_shared() => {
-                let Zval::Obj(object) = std::mem::take(slot) else {
-                    unreachable!()
-                };
-                drop(object);
+                release_slot_owner!(slot, object)
             }
             _ => return reset_slot_owners::<true>(&mut live[i..]),
         }
@@ -896,18 +921,6 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
         }
     }
 
-    // Move only the active payload. Clear its tag before dropping the
-    // owner so the slot stays valid even when destruction unwinds.
-    macro_rules! release {
-        ($slot:ident, $owner:ident) => {{
-            // SAFETY: the match borrows the initialized payload exclusively.
-            // No operation can unwind between the move and the overwrite.
-            let owner = unsafe { ptr::read($owner) };
-            unsafe { ptr::write($slot, Zval::Undef) };
-            drop(owner);
-        }};
-    }
-
     // Both callers already handled leading scalars.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
@@ -919,10 +932,10 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
                     unsafe { ptr::write(slot, Zval::Undef) };
                 }
             }
-            Zval::Str(text) => release!(slot, text),
-            Zval::Arr(array) => release!(slot, array),
-            Zval::Obj(object) => release!(slot, object),
-            Zval::Ref(reference) => release!(slot, reference),
+            Zval::Str(text) => release_slot_owner!(slot, text),
+            Zval::Arr(array) => release_slot_owner!(slot, array),
+            Zval::Obj(object) => release_slot_owner!(slot, object),
+            Zval::Ref(reference) => release_slot_owner!(slot, reference),
             Zval::Resource(_) | Zval::Indirect(_) => drop_rare_slot(std::mem::take(slot)),
         }
     }

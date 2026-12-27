@@ -228,7 +228,10 @@ impl Drop for StringHandle {
 impl StringHandle {
     #[inline(always)]
     pub(crate) fn is_immortal(&self) -> bool {
-        (self.flags as u8) & NO_RC_BIT != 0
+        // Constructors and from_bits only produce 0..=7. Testing the
+        // range lets a caller combine the inline string tag and the
+        // refcount check into one comparison, including for array keys.
+        self.flags.bits() >= NO_RC_BIT
     }
 
     #[inline(always)]
@@ -621,6 +624,23 @@ impl StringHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_changes_preserve_counted_and_static_owners() {
+        let mut counted = StringHandle::from_slice(b"owned");
+        let mut permanent = StringHandle::static_byte(b'x');
+        let permanent_count = permanent.rc_count();
+        for bits in 0..=3 {
+            counted.set_metadata(bits);
+            permanent.set_metadata(bits);
+            let copies = (counted.clone(), permanent.clone());
+            assert_eq!(counted.rc_count(), 2);
+            assert_eq!(permanent.rc_count(), permanent_count);
+            drop(copies);
+            assert_eq!(counted.rc_count(), 1);
+            assert_eq!(permanent.rc_count(), permanent_count);
+        }
+    }
 
     #[test]
     fn exclusive_writes_reuse_transferred_capacity() {
