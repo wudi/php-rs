@@ -2946,11 +2946,42 @@ pub(crate) extern "C" fn jit_static_return_matches(vm: &Vm<'_>, fi: usize, slot:
     ))
 }
 
+/// An omitted leaf cannot hide frame growth, a stack limit or an interrupt.
+pub(super) extern "C" fn jit_can_inline_leaf(vm: &Vm<'_>, slots: usize) -> usize {
+    usize::from(
+        vm.can_enter_direct_call()
+            && vm.frames.len() < vm.frames.capacity()
+            && vm.can_omit_prefix_frame()
+            && (slots == 0 || crate::kernel::stack::frame_slots_available(slots)),
+    )
+}
+
 /// A relative instance call owns its receiver on materialization. The
 /// caller keeps it alive on a native return, and an existing GC entry
 /// makes the omitted non-final release a no-op for the collector.
-pub(super) extern "C" fn jit_forwarded_receiver(obj: &ZObject, scope: ClassId) -> usize {
-    usize::from(obj.gc_idx.get() != 0 && (obj.ce.id == scope || obj.ce.instance_of_id(scope)))
+///
+/// Safety: the receiver must be the live object of a ZObj owned by the
+/// calling activation, as required by jit_note_obj_possible_root.
+pub(super) unsafe extern "C" fn jit_forwarded_receiver<const CONSTRUCTOR: bool>(
+    obj: &ZObject,
+    scope: ClassId,
+) -> usize {
+    if obj.ce.id != scope && !obj.ce.instance_of_id(scope) {
+        return 0;
+    }
+    if CONSTRUCTOR && obj.gc_idx.get() == 0 && obj.flags.get() & oflags::FREE_CALLED == 0 {
+        // A full buffer queues an owning overflow entry. Replaying INIT
+        // after that would queue it twice. Leave that transition to the VM.
+        let (_, _, threshold, roots) = crate::vm::gc::status();
+        if roots >= threshold.saturating_sub(1) {
+            return 0;
+        }
+        // INIT_STATIC_METHOD_CALL drops a temporary clone of $this after
+        // forwarding a constructor, before any SEND. The caller still owns
+        // the receiver. A forwarded call never owns NEW's failure cleanup.
+        unsafe { jit_note_obj_possible_root(obj) };
+    }
+    usize::from(obj.gc_idx.get() != 0)
 }
 
 /// Check `instanceof` for a `Zval::Obj` raw payload against a target `ClassId`.

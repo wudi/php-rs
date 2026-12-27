@@ -365,15 +365,8 @@ enum VirtualInterOp {
         args: Vec<VirtualArg>,
         dst_tmp: u32,
     },
-    /// 1-level monomorphic 0-arg leaf property getter producing `dst_tmp`
-    /// (e.g., `rtrim($compiledRoute->getStaticPrefix(), '/')`).
-    InlinedPropGetter {
-        obj_cv: Option<u32>, // None = $this, Some(cv) = local CV
-        ce_id: ClassId,
-        prop_slot: usize,
-        required_tag_mask: Option<u32>,
-        dst_tmp: u32,
-    },
+    /// A guarded leaf can also supply a positional argument.
+    Leaf(InlinedLeafCall, u32),
     /// Array element read `$arr[$k]` (`FetchDimR` / `FetchDimIs`) producing `dst_tmp`.
     FetchDimR {
         container: Operand,
@@ -438,11 +431,13 @@ enum InlinedLeafBody {
     /// `return $this->prop;` (plain declared instance property, no hooks).
     ThisPropRead {
         prop_slot: usize,
-        /// If `Some(mask)`, runtime value tag must have its bit set in `mask`.
+        /// Plain value tags accepted without conversion, or None for mixed.
         required_tag_mask: Option<u32>,
+        /// A resolved class or interface is an alternative to the plain tags.
+        return_class: Option<ClassId>,
     },
     /// `return <const>;` (inline-copyable literal, no side effects).
-    ConstReturn(Zval),
+    ConstReturn([u64; 2]),
 }
 
 #[derive(Clone)]
@@ -451,8 +446,9 @@ struct InlinedLeafArm {
     body: InlinedLeafBody,
 }
 
+#[derive(Clone)]
 struct InlinedLeafCall {
-    init_ip: usize,
+    max_slots: u32,
     do_ip: usize,
     receiver: UserCallReceiver,
     arms: Vec<InlinedLeafArm>,
@@ -463,7 +459,10 @@ enum UserCallReceiver {
     None,
     This,
     /// A non-static self:: or parent:: call keeps the runtime receiver.
-    Forwarded(ClassId),
+    Forwarded {
+        scope: ClassId,
+        constructor: bool,
+    },
     /// Named static dispatch to an ancestor's declaration.
     InheritedStatic(ClassId),
     Cv(u32),
@@ -518,7 +517,7 @@ impl VirtualUserCall {
         // guard can fail after earlier arguments have been evaluated.
         !matches!(
             self.receiver,
-            UserCallReceiver::Forwarded(_) | UserCallReceiver::InheritedStatic(_)
+            UserCallReceiver::Forwarded { .. } | UserCallReceiver::InheritedStatic(_)
         )
     }
 }
@@ -761,23 +760,16 @@ fn emit_method_code(
     let mut cold_sites = Vec::new();
     let jump_targets = collect_jump_targets(oa);
     let mut pinned_tables = PinnedTables::default();
+    // Analyze leaves first so both kinds of outer calls can reuse their PICs.
+    let inlined_leaf_calls = analyze_inlined_leaf_calls(vm, oa, &jump_targets, &mut cold_sites);
     let mut virtual_builtins = analyze_virtual_builtin_calls(
         vm,
         oa,
         scope_id,
         expected_this_ce,
+        &inlined_leaf_calls,
         &jump_targets,
         &mut pinned_tables,
-        &mut cold_sites,
-    );
-    // Pure 0-arg leaf getters/constant returns can be inlined in BOTH Framed
-    // and Frameless callers without risking unframed materialization.
-    let inlined_leaf_calls = analyze_inlined_leaf_calls(
-        abi,
-        oa,
-        mode,
-        &virtual_builtins,
-        &jump_targets,
         &mut cold_sites,
     );
     // Both Framed and Frameless callers can invoke frameless callees directly.
@@ -1371,22 +1363,30 @@ fn emit_method_code(
 
         // 1c. Inlined pure 0-arg leaf getters & constant returns (Framed + Frameless)!
         if let Some(leaf) = inlined_leaf_calls.get(&ip) {
-            emit_inlined_leaf_call(
-                &mut a,
-                abi,
-                ops,
-                leaf,
-                mode,
-                &mut slow_sites,
-                &mut pinned_consts,
-                &mut pinned_tables,
-                lbl_stub_clone,
-                lbl_stub_drop,
-            );
+            let call = &ops[leaf.do_ip];
+            let dst = match call.result {
+                Operand::Tmp(dst) if call.ext & crate::compile::stmt::RESULT_UNUSED == 0 => {
+                    Some(dst)
+                }
+                _ => None,
+            };
+            // A local can change class after compilation. Keep the direct
+            // call's runtime method lookup available on an inline cache miss.
             let next_ip = leaf.do_ip + 1;
-            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
-            ip = next_ip;
-            continue;
+            let fallback = virtual_user_calls.contains_key(&ip).then(|| a.label());
+            let slow = fallback.unwrap_or_else(|| make_slow(&mut a, &mut slow_sites, ip, next_ip));
+            if let Some(dst) = dst {
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+            }
+            emit_inlined_leaf_call::<false>(&mut a, abi, leaf, dst, slow, lbl_stub_clone);
+            if let Some(miss) = fallback {
+                a.b(op_labels[next_ip]);
+                a.bind(miss);
+            } else {
+                bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
+                ip = next_ip;
+                continue;
+            }
         }
 
         // 2. Direct Frameless JIT-to-JIT User Call (`InitMethodCall` / `InitStaticMethodCall` / `Init[Ns]FcallByName` ... `DoFcall`)!
@@ -5654,11 +5654,16 @@ fn positional_cast(
     .then_some((cv, dst))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "All call analyses share the same jump targets, cached leaves and request-local tables."
+)]
 fn analyze_virtual_builtin_calls(
     vm: &Vm<'_>,
     oa: &OpArray,
     scope_id: Option<ClassId>,
     expected_this_ce: Option<ClassId>,
+    inlined_leaf_calls: &HashMap<usize, InlinedLeafCall>,
     jump_targets: &[bool],
     pinned_tables: &mut PinnedTables,
     cold_sites: &mut Vec<u32>,
@@ -5846,62 +5851,17 @@ fn analyze_virtual_builtin_calls(
                         break;
                     }
                 }
-                // 1-level monomorphic 0-arg leaf property getter (e.g. `rtrim($compiledRoute->getStaticPrefix(), '/')`)!
                 Opcode::InitMethodCall
-                    if cur.ext != 0
-                        && p + 1 < max_end
-                        && !jump_targets[p + 1]
-                        && ops[p + 1].code == Opcode::DoFcall
-                        && let Operand::Tmp(dst) = ops[p + 1].result
+                    if let Some(leaf) = inlined_leaf_calls.get(&p)
+                        && leaf.do_ip < max_end
+                        && let Operand::Tmp(dst) = ops[leaf.do_ip].result
+                        && ops[leaf.do_ip].ext & crate::compile::stmt::RESULT_UNUSED == 0
                         && !produced_tmps.contains(&dst) =>
                 {
-                    let obj_cv = match cur.op1 {
-                        Operand::Unused => Some(None),
-                        Operand::Cv(cv) => Some(Some(cv)),
-                        _ => None,
-                    };
-                    let site = cur.ext & !METHOD_NAME_LOWERCASE;
-                    let entries = oa.method_cache.entries_at(site);
-                    if entries.is_empty() {
-                        cold_sites.push(p as u32);
-                    }
-                    if let Some(obj_cv) = obj_cv
-                        && entries.len() == 1
-                        && let (ce_id, method_idx) = entries[0]
-                        && let Some((prop_slot, required_tag_mask)) =
-                            crate::class::query_class_by_id(ce_id, |ce| {
-                                let (_, m) = ce.methods.get_index(method_idx)?;
-                                if m.flags & acc::STATIC != 0 {
-                                    return None;
-                                }
-                                let FuncBody::User(callee_oa) = &m.body else {
-                                    return None;
-                                };
-                                match classify_inlined_leaf(ZvalAbi::get(), Some(ce), m, callee_oa)?
-                                {
-                                    InlinedLeafBody::ThisPropRead {
-                                        prop_slot,
-                                        required_tag_mask,
-                                    } => Some((prop_slot, required_tag_mask)),
-                                    _ => None,
-                                }
-                            })
-                            .flatten()
-                    {
-                        produced_tmps.push(dst);
-                        inter_ops.push(VirtualInterOp::InlinedPropGetter {
-                            obj_cv,
-                            ce_id,
-                            prop_slot,
-                            required_tag_mask,
-                            dst_tmp: dst,
-                        });
-                        p += 2;
-                        continue;
-                    } else {
-                        ok = false;
-                        break;
-                    }
+                    produced_tmps.push(dst);
+                    inter_ops.push(VirtualInterOp::Leaf(leaf.clone(), dst));
+                    p = leaf.do_ip + 1;
+                    continue;
                 }
                 // The split projection already guards both resolved calls.
                 // Its sole output may feed a further by-value fast builtin.
@@ -6280,7 +6240,7 @@ type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
 
 /// Classify a 0-arg user method/function into an inlineable pure leaf body.
 fn classify_inlined_leaf(
-    abi: &ZvalAbi,
+    vm: &Vm<'_>,
     ce: Option<&crate::class::ClassEntry>,
     func: &FuncRef,
     oa: &OpArrayRef,
@@ -6289,26 +6249,43 @@ fn classify_inlined_leaf(
         || !oa.auto_globals.is_empty()
         || !oa.try_catch.is_empty()
         || func.hook.is_some()
+        || func.is_closure()
         || func.num_params() != 0
-        || func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::RETURN_REFERENCE)
+        || func.flags
+            & (acc::CTOR | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::RETURN_REFERENCE)
             != 0
     {
         return None;
     }
-    // Pattern 1: pure constant return (`Return(Const)` or `Return(Unused)`).
-    if let [op0] = &*oa.ops
-        && op0.code == Opcode::Return
-        && func.ret_type.is_none()
-    {
-        let val = match op0.op1 {
-            Operand::Unused => Zval::Null,
-            Operand::Const(ci) => oa.literals.get(ci as usize)?.clone(),
+    // The compiler can append a missing-return epilogue. Only the first
+    // reachable return matters. Never bypass a coercion or implicit verifier.
+    let literal = oa.constant_return().or_else(|| {
+        let [verify, ret, ..] = &*oa.ops else {
+            return None;
+        };
+        let Operand::Const(index) = verify.op1 else {
+            return None;
+        };
+        let value = oa.literals.get(index as usize)?;
+        (verify.code == Opcode::VerifyReturnType
+            && matches!(verify.result, Operand::Tmp(_))
+            && ret.code == Opcode::Return
+            && ret.op1 == verify.result
+            && crate::vm::calls::accepts_plain_value_cached(func.ret_type.as_ref()?, value, None))
+        .then_some(value)
+    });
+    // Embed only non-owning values. Strings need a real clone on every return.
+    let abi = ZvalAbi::get();
+    if let Some(value) = literal {
+        let words = match value {
+            Zval::Null => abi.raw_null,
+            Zval::Bool(true) => abi.raw_bool_true,
+            Zval::Bool(false) => abi.raw_bool_false,
+            Zval::Long(n) => [abi.raw_long_tag_word, *n as u64],
+            Zval::Double(n) => [abi.raw_double_tag_word, n.to_bits()],
             _ => return None,
         };
-        if is_inline_literal_copyable(&val) {
-            return Some(InlinedLeafBody::ConstReturn(val));
-        }
-        return None;
+        return Some(InlinedLeafBody::ConstReturn(words));
     }
     // Use the same successful return edge as the VM. A verifier produces
     // its own temporary and the compiler can append an unreachable epilogue.
@@ -6323,16 +6300,17 @@ fn classify_inlined_leaf(
     // Only reuse an ordinary property read resolved for this receiver and
     // declaring scope. This also handles shadowed private properties.
     let prop_slot = oa.property_cache.get(cache_slot, ce.id, func.scope)?;
+    let mut return_class = None;
     let required_tag_mask = if verify_ret {
         let ty = func.ret_type.as_ref()?;
-        if ty.mask & mask::MIXED != 0 {
+        if ty.is_mixed() {
             None
         } else {
-            if !ty.classes.is_empty() || ty.mask & mask::STATIC != 0 {
-                return None;
+            if !ty.classes.is_empty() {
+                return_class = Some(resolve_single_type_class_id(vm, func.scope, ty)?);
             }
             let tags = type_decl_fast_tag_mask(abi, ty);
-            if tags == 0 {
+            if tags == 0 && return_class.is_none() {
                 return None;
             }
             Some(tags)
@@ -6343,16 +6321,15 @@ fn classify_inlined_leaf(
     Some(InlinedLeafBody::ThisPropRead {
         prop_slot,
         required_tag_mask,
+        return_class,
     })
 }
 
 /// Pre-analyze 0-arg pure leaf calls (`InitMethodCall` / `InitStaticMethodCall` / `Init[Ns]FcallByName` + `DoFcall`)
 /// that can be inlined directly into BOTH Framed and Frameless JIT callers.
 fn analyze_inlined_leaf_calls(
-    abi: &ZvalAbi,
+    vm: &Vm<'_>,
     oa: &OpArray,
-    mode: EmitMode,
-    virtual_builtins: &HashMap<usize, VirtualBuiltinCall>,
     jump_targets: &[bool],
     cold_sites: &mut Vec<u32>,
 ) -> HashMap<usize, InlinedLeafCall> {
@@ -6360,10 +6337,6 @@ fn analyze_inlined_leaf_calls(
     let mut out = HashMap::new();
     let mut i = 0usize;
     while i + 1 < ops.len() {
-        if let Some(vb) = virtual_builtins.get(&i) {
-            i = vb.do_ip + 1;
-            continue;
-        }
         if ops[i + 1].code != Opcode::DoFcall || jump_targets[i + 1] {
             i += 1;
             continue;
@@ -6374,13 +6347,14 @@ fn analyze_inlined_leaf_calls(
             continue;
         }
         let op = &ops[i];
+        let mut max_slots = 0;
         let (receiver, arms): (UserCallReceiver, Vec<InlinedLeafArm>) = match op.code {
             Opcode::InitMethodCall if op.ext != 0 => {
                 let site = op.ext & !METHOD_NAME_LOWERCASE;
                 let recv = match op.op1 {
                     Operand::Unused => UserCallReceiver::This,
                     Operand::Cv(cv) => UserCallReceiver::Cv(cv),
-                    Operand::Tmp(t) if !mode.is_frameless() => UserCallReceiver::Tmp(t),
+                    // A temporary receiver must retire at a real return.
                     _ => {
                         i += 1;
                         continue;
@@ -6400,14 +6374,8 @@ fn analyze_inlined_leaf_calls(
                             return None;
                         }
                         if let FuncBody::User(callee_oa) = &m.body {
-                            let body = classify_inlined_leaf(abi, Some(ce), m, callee_oa)?;
-                            // Releasing a temporary receiver can invoke a destructor.
-                            // Keep that call on the normal frame cleanup path.
-                            if matches!(recv, UserCallReceiver::Tmp(_))
-                                && matches!(body, InlinedLeafBody::ThisPropRead { .. })
-                            {
-                                return None;
-                            }
+                            let body = classify_inlined_leaf(vm, Some(ce), m, callee_oa)?;
+                            max_slots = max_slots.max(callee_oa.num_slots);
                             Some(InlinedLeafArm {
                                 ce_id: Some(*ce_id),
                                 body,
@@ -6448,8 +6416,9 @@ fn analyze_inlined_leaf_calls(
                         && m.scope == Some(ce.id)
                         && let FuncBody::User(callee_oa) = &m.body
                         && let Some(body @ InlinedLeafBody::ConstReturn(_)) =
-                            classify_inlined_leaf(abi, None, m, callee_oa)
+                            classify_inlined_leaf(vm, None, m, callee_oa)
                     {
+                        max_slots = callee_oa.num_slots;
                         Some(InlinedLeafArm { ce_id: None, body })
                     } else {
                         None
@@ -6472,11 +6441,12 @@ fn analyze_inlined_leaf_calls(
                     continue;
                 };
                 let Some(body @ InlinedLeafBody::ConstReturn(_)) =
-                    classify_inlined_leaf(abi, None, &func, callee_oa)
+                    classify_inlined_leaf(vm, None, &func, callee_oa)
                 else {
                     i += 1;
                     continue;
                 };
+                max_slots = callee_oa.num_slots;
                 (
                     UserCallReceiver::None,
                     vec![InlinedLeafArm { ce_id: None, body }],
@@ -6490,7 +6460,7 @@ fn analyze_inlined_leaf_calls(
         out.insert(
             i,
             InlinedLeafCall {
-                init_ip: i,
+                max_slots,
                 do_ip: i + 1,
                 receiver,
                 arms,
@@ -6501,32 +6471,23 @@ fn analyze_inlined_leaf_calls(
     out
 }
 
-/// Emit an inlined 0-arg pure leaf call directly into the caller (Framed or Frameless).
-#[allow(clippy::too_many_arguments)]
-fn emit_inlined_leaf_call(
+/// The destination is already guarded by the caller. A miss in an argument
+/// expression unwinds speculative temporaries and replays the outer INIT.
+fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
     a: &mut Assembler,
     abi: &ZvalAbi,
-    ops: &[Op],
     leaf: &InlinedLeafCall,
-    _mode: EmitMode,
-    slow_sites: &mut Vec<SlowSite>,
-    pinned_consts: &mut Vec<Zval>,
-    _pinned_tables: &mut PinnedTables,
+    dst: Option<u32>,
+    slow_init: Label,
     lbl_stub_clone: Label,
-    lbl_stub_drop: Label,
 ) {
-    let slow_init = make_slow(a, slow_sites, leaf.init_ip, leaf.do_ip + 1);
-    let do_op = &ops[leaf.do_ip];
-    let result_unused =
-        do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
-
-    if !result_unused
-        && let Operand::Tmp(dst) = do_op.result
-        && leaf.receiver != UserCallReceiver::Tmp(dst)
-    {
-        emit_guard_scalar_slot(a, abi, MJ_SLOTS, dst, slow_init);
-    }
-
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, leaf.max_slots as u64);
+    a.call_abs(
+        CALL_TMP,
+        super::abi::jit_can_inline_leaf as *const () as usize,
+    );
+    a.cbz(RET0, slow_init);
     // Load receiver pointer into `SP + OFF_CV_OBJ` (if method call).
     match leaf.receiver {
         UserCallReceiver::None => {}
@@ -6534,22 +6495,21 @@ fn emit_inlined_leaf_call(
             a.cbz(MJ_THIS, slow_init);
             a.str(MJ_THIS, SP, OFF_CV_OBJ);
         }
-        UserCallReceiver::Cv(obj_cv) | UserCallReceiver::Tmp(obj_cv) => {
+        UserCallReceiver::Cv(obj_cv) => {
             a.ldrb_slot(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
             a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
             a.b_cond(Cond::Ne, slow_init);
             a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, obj_cv, MJ_SCR3);
             a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+            if SPECULATIVE {
+                // The enclosing call may still abort and replay from INIT.
+                // Do not publish a new GC root during speculation.
+                a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_gc_idx_off);
+                a.cbz_w(MJ_SCR1, slow_init);
+            }
             a.str(MJ_SCR0, SP, OFF_CV_OBJ);
         }
-        UserCallReceiver::Forwarded(_)
-        | UserCallReceiver::InheritedStatic(_)
-        | UserCallReceiver::DynamicClosureCv(_)
-        | UserCallReceiver::DynamicClosureTmp(_)
-        | UserCallReceiver::InitProps { .. }
-        | UserCallReceiver::NewObject { .. } => {
-            unreachable!()
-        }
+        _ => unreachable!(),
     }
 
     let lbl_done = a.label();
@@ -6571,55 +6531,17 @@ fn emit_inlined_leaf_call(
             a.b_cond(Cond::Ne, lbl_next);
         }
         match &arm.body {
-            InlinedLeafBody::ConstReturn(val) => {
-                if !result_unused && let Operand::Tmp(dst) = do_op.result {
-                    let raw = raw_zval_words(val);
-                    if !matches!(
-                        val,
-                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
-                    ) {
-                        pinned_consts.push(val.clone());
-                    }
+            InlinedLeafBody::ConstReturn(raw) => {
+                if let Some(dst) = dst {
                     a.mov_imm64(RET0, raw[0]);
                     a.mov_imm64(RET1, raw[1]);
-                    if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
-                        if recv_tmp == dst {
-                            a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                            a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-                            emit_drop_slot_already_guarded(
-                                a,
-                                abi,
-                                MJ_SLOTS,
-                                recv_tmp,
-                                lbl_stub_drop,
-                            );
-                            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-                            a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
-                        } else {
-                            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                            emit_drop_slot_already_guarded(
-                                a,
-                                abi,
-                                MJ_SLOTS,
-                                recv_tmp,
-                                lbl_stub_drop,
-                            );
-                            emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
-                        }
-                    }
-                    if leaf.receiver == UserCallReceiver::Tmp(dst)
-                        || !matches!(leaf.receiver, UserCallReceiver::Tmp(_))
-                    {
-                        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
-                    }
-                } else if let UserCallReceiver::Tmp(recv_tmp) = leaf.receiver {
-                    emit_drop_slot_already_guarded(a, abi, MJ_SLOTS, recv_tmp, lbl_stub_drop);
-                    emit_store_undef(a, abi, MJ_SLOTS, recv_tmp);
+                    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
                 }
             }
             InlinedLeafBody::ThisPropRead {
                 prop_slot,
                 required_tag_mask,
+                return_class,
             } => {
                 a.ldr(MJ_SCR1, SP, OFF_CV_OBJ);
                 a.ldr_w(MJ_SCR2, MJ_SCR1, abi.zobj_flags_off);
@@ -6642,14 +6564,58 @@ fn emit_inlined_leaf_call(
                 a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
                 // Check defined, non-ref, and optional return type tag mask.
                 a.uxtb(MJ_SCR3, RET0);
-                emit_guard_return_tag(a, abi, *required_tag_mask, slow_init);
-                if !result_unused && let Operand::Tmp(dst) = do_op.result {
+                if let Some(class) = return_class {
+                    let valid = a.label();
+                    if let Some(tags) = required_tag_mask
+                        && *tags != 0
+                    {
+                        a.branch_tag(MJ_SCR3, *tags, MJ_SCR4, InMask(valid));
+                    }
+                    a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
+                    a.b_cond(Cond::Ne, slow_init);
+                    a.ldr(MJ_SCR4, RET1, abi.zobj_rc_delta + abi.zobj_ce_off);
+                    a.ldr_w(MJ_SCR4, MJ_SCR4, abi.ce_rc_id_off);
+                    a.mov_imm64(MJ_SCR5, *class as u64);
+                    a.cmp_w(MJ_SCR4, MJ_SCR5);
+                    a.b_cond(Cond::Eq, valid);
+                    // A subtype or interface match needs the inheritance table.
+                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+                    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.mov(ARG0, RET1);
+                    a.mov_imm64(ARG1, *class as u64);
+                    a.call_abs(CALL_TMP, jit_instanceof_ce as *const () as usize);
+                    a.cbz(RET0, slow_init);
+                    a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+                    a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.uxtb(MJ_SCR3, RET0);
+                    a.bind(valid);
+                } else {
+                    emit_guard_return_tag(a, abi, *required_tag_mask, slow_init);
+                }
+                if let Some(dst) = dst {
+                    if SPECULATIVE {
+                        // An abort drops the speculative copy. For an object
+                        // that release must also be invisible to the collector.
+                        let plain = a.label();
+                        a.cmp_w_imm(MJ_SCR3, abi.tag_obj as u16);
+                        a.b_cond(Cond::Ne, plain);
+                        a.ldr_w(MJ_SCR4, RET1, abi.zobj_rc_delta + abi.zobj_gc_idx_off);
+                        a.cbz_w(MJ_SCR4, slow_init);
+                        a.bind(plain);
+                    }
                     let lbl_cloned = a.label();
                     a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_cloned));
                     a.bl(lbl_stub_clone);
                     a.bind(lbl_cloned);
-                    debug_assert!(!matches!(leaf.receiver, UserCallReceiver::Tmp(_)));
                     a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    // Discarding an owned result can notify the collector.
+                    a.branch_tag(
+                        MJ_SCR3,
+                        abi.scalar_tag_mask,
+                        MJ_SCR4,
+                        OutsideMask(slow_init),
+                    );
                 }
             }
         }
@@ -6659,6 +6625,19 @@ fn emit_inlined_leaf_call(
         }
     }
     a.bind(lbl_done);
+    if !SPECULATIVE && matches!(leaf.receiver, UserCallReceiver::Cv(_)) {
+        // A local receiver releases an owner. Implicit $this only ends a read.
+        let rooted = a.label();
+        a.ldr(ARG0, SP, OFF_CV_OBJ);
+        a.ldr_w(MJ_SCR1, ARG0, abi.zobj_gc_idx_off);
+        a.cbnz_w(MJ_SCR1, rooted);
+        a.ldr_w(MJ_SCR1, ARG0, abi.zobj_flags_off);
+        a.mov_imm64(MJ_SCR2, oflags::FREE_CALLED as u64);
+        a.tst_w(MJ_SCR1, MJ_SCR2);
+        a.b_cond(Cond::Ne, rooted);
+        a.call_abs(CALL_TMP, jit_note_obj_possible_root as *const () as usize);
+        a.bind(rooted);
+    }
 }
 
 /// Prove that the entire constructor just copies each required argument
@@ -6788,8 +6767,8 @@ pub(super) fn is_framed_direct_eligible(func: &FuncRef, oa: &OpArray) -> bool {
 }
 
 /// A literal self:: or parent:: can name an instance method without
-/// consulting the receiver's overrides. Only use declarations on the
-/// lookup class itself, with visibility proven by the lexical relationship.
+/// consulting the receiver's overrides. Constructors use the effective
+/// constructor of the lookup class, including inherited declarations.
 fn forwarded_instance_method(
     oa: &OpArray,
     ip: usize,
@@ -6810,15 +6789,27 @@ fn forwarded_instance_method(
         fetch_class::PARENT => lexical.parent.as_ref()?,
         _ => return None,
     };
-    let method = target.methods.get(&name.to_ascii_lowercase())?;
-    if target.is_trait()
-        || target.is_interface()
-        || method.flags & (acc::STATIC | acc::CTOR | acc::CHANGED) != 0
-        || method.scope != Some(target.id)
-        || (method.visibility() == acc::PRIVATE && target.id != scope)
-    {
+    if target.is_trait() || target.is_interface() || op.ext & crate::opcode::PARENT_HOOK != 0 {
         return None;
     }
+    let method = if name.eq_ignore_ascii_case(b"__construct") {
+        // Like INIT_STATIC_METHOD_CALL this is an ordinary forwarded call,
+        // not NEW. The original constructor frame retains failure ownership.
+        let ctor = target.magic.ctor.as_ref()?;
+        if ctor.flags & (acc::PRIVATE | acc::STATIC | acc::CHANGED) != 0 || ctor.hook.is_some() {
+            return None;
+        }
+        ctor
+    } else {
+        let method = target.methods.get(&name.to_ascii_lowercase())?;
+        if method.flags & (acc::STATIC | acc::CTOR | acc::CHANGED) != 0
+            || method.scope != Some(target.id)
+            || (method.visibility() == acc::PRIVATE && target.id != scope)
+        {
+            return None;
+        }
+        method
+    };
     let FuncBody::User(body) = &method.body else {
         return None;
     };
@@ -6853,7 +6844,9 @@ fn analyze_virtual_user_calls(
             i = vb.do_ip + 1;
             continue;
         }
-        if let Some(leaf) = inlined_leaf_calls.get(&i) {
+        if let Some(leaf) = inlined_leaf_calls.get(&i)
+            && (!matches!(leaf.receiver, UserCallReceiver::Cv(_)) || leaf.do_ip + 1 >= ops.len())
+        {
             i = leaf.do_ip + 1;
             continue;
         }
@@ -6971,7 +6964,11 @@ fn analyze_virtual_user_calls(
                     && let Some(scope) = scope_id
                     && let Some(item) = forwarded_instance_method(oa, i, scope, mode) =>
             {
-                (UserCallReceiver::Forwarded(scope), vec![item])
+                let constructor = item.1.flags & acc::CTOR != 0;
+                (
+                    UserCallReceiver::Forwarded { scope, constructor },
+                    vec![item],
+                )
             }
             Opcode::InitStaticMethodCall if op.jmp != 0 => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
@@ -7505,60 +7502,16 @@ fn analyze_virtual_user_calls(
                     }
                 }
                 Opcode::InitMethodCall
-                    if cur.ext != 0
-                        && p + 1 < max_end
-                        && !jump_targets[p + 1]
-                        && ops[p + 1].code == Opcode::DoFcall
-                        && let Operand::Tmp(dst) = ops[p + 1].result
+                    if let Some(leaf) = inlined_leaf_calls.get(&p)
+                        && leaf.do_ip < max_end
+                        && let Operand::Tmp(dst) = ops[leaf.do_ip].result
+                        && ops[leaf.do_ip].ext & crate::compile::stmt::RESULT_UNUSED == 0
                         && !produced_tmps.contains(&dst) =>
                 {
-                    let obj_cv = match cur.op1 {
-                        Operand::Unused => Some(None),
-                        Operand::Cv(cv) => Some(Some(cv)),
-                        _ => None,
-                    };
-                    let site = cur.ext & !METHOD_NAME_LOWERCASE;
-                    let entries = oa.method_cache.entries_at(site);
-                    if entries.is_empty() {
-                        cold_sites.push(p as u32);
-                    }
-                    if let Some(obj_cv) = obj_cv
-                        && entries.len() == 1
-                        && let (ce_id, method_idx) = entries[0]
-                        && let Some((prop_slot, required_tag_mask)) =
-                            crate::class::query_class_by_id(ce_id, |ce| {
-                                let (_, m) = ce.methods.get_index(method_idx)?;
-                                if m.flags & acc::STATIC != 0 {
-                                    return None;
-                                }
-                                let FuncBody::User(callee_oa) = &m.body else {
-                                    return None;
-                                };
-                                match classify_inlined_leaf(ZvalAbi::get(), Some(ce), m, callee_oa)?
-                                {
-                                    InlinedLeafBody::ThisPropRead {
-                                        prop_slot,
-                                        required_tag_mask,
-                                    } => Some((prop_slot, required_tag_mask)),
-                                    _ => None,
-                                }
-                            })
-                            .flatten()
-                    {
-                        produced_tmps.push(dst);
-                        inter_ops.push(VirtualInterOp::InlinedPropGetter {
-                            obj_cv,
-                            ce_id,
-                            prop_slot,
-                            required_tag_mask,
-                            dst_tmp: dst,
-                        });
-                        p += 2;
-                        continue;
-                    } else {
-                        ok = false;
-                        break;
-                    }
+                    produced_tmps.push(dst);
+                    inter_ops.push(VirtualInterOp::Leaf(leaf.clone(), dst));
+                    p = leaf.do_ip + 1;
+                    continue;
                 }
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
                     if let Some(inner_func) = oa.cached_function(p)
@@ -8449,37 +8402,8 @@ fn emit_virtual_inter_ops(
                 a.cbz(RET0, lbl_abort);
                 a.bind(done);
             }
-            VirtualInterOp::InlinedPropGetter {
-                obj_cv,
-                ce_id,
-                prop_slot,
-                required_tag_mask,
-                dst_tmp,
-            } => {
-                if let Some(cv) = *obj_cv {
-                    emit_resolve_cv_obj_props(a, abi, cv, *ce_id, lbl_abort);
-                    a.ldr(MJ_SCR1, SP, OFF_CV_PROPS);
-                } else {
-                    a.cbz(MJ_THIS_PROPS, lbl_abort);
-                    a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
-                    a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-                    a.mov_imm64(MJ_SCR1, *ce_id as u64);
-                    a.cmp_w(MJ_SCR0, MJ_SCR1);
-                    a.b_cond(Cond::Ne, lbl_abort);
-                    a.ldr_w(MJ_SCR0, MJ_THIS, abi.zobj_flags_off);
-                    a.mov_imm64(MJ_SCR1, BLOCKED_OBJ_FLAGS as u64);
-                    a.tst_w(MJ_SCR0, MJ_SCR1);
-                    a.b_cond(Cond::Ne, lbl_abort);
-                    a.mov(MJ_SCR1, MJ_THIS_PROPS);
-                }
-                a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
-                a.uxtb(MJ_SCR3, RET0);
-                emit_guard_return_tag(a, abi, *required_tag_mask, lbl_abort);
-                let lbl_store = a.label();
-                a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(lbl_store));
-                a.bl(lbl_stub_clone);
-                a.bind(lbl_store);
-                a.stp_slot(RET0, RET1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
+            VirtualInterOp::Leaf(leaf, dst) => {
+                emit_inlined_leaf_call::<true>(a, abi, leaf, Some(*dst), lbl_abort, lbl_stub_clone);
             }
             VirtualInterOp::FetchThis { dst_tmp } => {
                 a.cbz(MJ_THIS, lbl_abort);
@@ -9633,7 +9557,7 @@ fn emit_virtual_user_call(
         && matches!(
             ucall.receiver,
             UserCallReceiver::None
-                | UserCallReceiver::Forwarded(_)
+                | UserCallReceiver::Forwarded { .. }
                 | UserCallReceiver::This
                 | UserCallReceiver::Cv(_)
                 | UserCallReceiver::Tmp(_)
@@ -9759,16 +9683,18 @@ fn emit_virtual_user_call(
     match ucall.receiver {
         UserCallReceiver::None
         | UserCallReceiver::InheritedStatic(_)
-        | UserCallReceiver::Forwarded(_) => {
+        | UserCallReceiver::Forwarded { .. } => {
             let arm = ucall.arms[0];
-            if let UserCallReceiver::Forwarded(scope) = ucall.receiver {
+            if let UserCallReceiver::Forwarded { scope, constructor } = ucall.receiver {
                 a.cbz(MJ_THIS, slow_init);
                 a.mov(ARG0, MJ_THIS);
                 a.mov_imm64(ARG1, scope as u64);
-                a.call_abs(
-                    CALL_TMP,
-                    super::abi::jit_forwarded_receiver as *const () as usize,
-                );
+                let guard = if constructor {
+                    super::abi::jit_forwarded_receiver::<true> as *const ()
+                } else {
+                    super::abi::jit_forwarded_receiver::<false> as *const ()
+                };
+                a.call_abs(CALL_TMP, guard as usize);
                 a.cbz(RET0, slow_init);
                 a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
             } else {
@@ -12647,4 +12573,123 @@ fn type_mask_to_tag_mask(abi: &ZvalAbi, ty_mask: u32) -> u32 {
         m |= 1u32 << abi.tag_obj;
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_leaf_arguments_preserve_dispatch_and_verification() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            interface Item {}
+            class A implements Item {}
+            class B implements Item {}
+            class Box {
+                function __construct(public mixed $item) {}
+                function get(): ?Item { return $this->item; }
+                function ready(): bool { return true; }
+                static function emptyItem(): ?self { return null; }
+            }
+            class Other {
+                function __construct(public mixed $value) {}
+                function get(): ?Item { return $this->value; }
+                function ready(): bool { return false; }
+            }
+            class Late extends Box {
+                function get(): ?Item { echo "late:"; return new B; }
+            }
+            function kind(?Item $item) {
+                return $item === null ? 1 : ($item instanceof A ? 2 : 3);
+            }
+            function readBox($box) {
+                return kind($box->get()) + (int)$box->ready() + (int)(Box::emptyItem() !== null);
+            }
+            function readItem($box) { return $box->get(); }
+            $a = new Box(new A);
+            $b = new Other(new B);
+            $sum = 0;
+            for ($i = 0; $i < 200; ++$i) {
+                $box = $i % 2 ? $a : $b;
+                $sum += readBox($box);
+                if (readItem($box) !== $box->get()) echo "wrong";
+            }
+            echo $sum, ':';
+            $a->item = null;
+            echo readBox($a), ':', readBox(new Late(null)), ':';
+            $alias = &$a->item;
+            $alias = new B;
+            echo readBox($a), ':';
+            $alias = 1;
+            try { readBox($a); } catch (TypeError $e) { echo "type"; }
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"600:2:late:4:4:type");
+        let oa = vm.functions[b"readitem".as_slice()].op_array().unwrap();
+        let leaves =
+            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        assert!(
+            leaves
+                .values()
+                .any(|leaf| leaf.arms.iter().all(|arm| matches!(
+                    arm.body,
+                    InlinedLeafBody::ThisPropRead {
+                        return_class: Some(_),
+                        ..
+                    }
+                )))
+        );
+        let oa = vm.functions[b"readbox".as_slice()].op_array().unwrap();
+        let leaves =
+            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        assert!(leaves.values().any(|leaf| {
+            leaf.arms
+                .iter()
+                .any(|arm| matches!(arm.body, InlinedLeafBody::ConstReturn(_)))
+        }));
+    }
+
+    #[test]
+    fn inherited_constructor_keeps_called_scope_and_exception_ownership() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Base {
+                public $name;
+                protected function __construct(int $x) {
+                    $this->name = static::class . $x;
+                    if ($x < 0) throw new Exception($this->name);
+                }
+            }
+            class Middle extends Base {}
+            class Child extends Middle {
+                public function __construct($x) { parent::__construct($x); }
+            }
+            class Sub extends Child {}
+            for ($i = 0; $i < 100; ++$i) $o = new Child($i);
+            echo $o->name, ':', (new Sub(2))->name, ':';
+            try { new Sub(-1); } catch (Exception $e) { echo $e->getMessage(), ':'; }
+            class Hidden { private function __construct() {} }
+            class Exposed extends Hidden {
+                public function __construct() { parent::__construct(); }
+            }
+            for ($i = 0; $i < 64; ++$i) {
+                try { new Exposed(); } catch (Error $e) { if ($i === 63) echo "private"; }
+            }
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"Child99:Sub2:Sub-1:private");
+    }
 }
