@@ -256,10 +256,6 @@ impl ZStr {
         StringHandle::ptr_eq(&a.0, &b.0)
     }
     #[inline(always)]
-    pub(crate) fn is_refcounted(&self) -> bool {
-        !self.0.is_immortal()
-    }
-    #[inline(always)]
     pub(crate) fn counted(&self) -> Option<crate::kernel::string::CountedString<'_>> {
         self.0.counted()
     }

@@ -1421,8 +1421,9 @@ impl ArrayBody {
         hash: u64,
         slot: usize,
     ) -> Option<(usize, u32)> {
-        ix.candidates_from(hash, slot + 1)
-            .find(|&(_, p)| Self::matches_string_key(&buckets[p as usize], key, hash))
+        ix.find_from(hash, slot + 1, |p| {
+            Self::matches_string_key(&buckets[p as usize], key, hash)
+        })
     }
 
     #[inline]

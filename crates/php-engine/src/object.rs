@@ -951,23 +951,10 @@ impl Drop for ZObject {
         let extra =
             self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
         let ordinary = !extra && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
-        if ordinary
-            && matches!(self.props.get_mut(), ObjectProps::Heap(_))
-            && self.try_release_heap_properties()
-        {
+        if ordinary && self.try_release_ordinary_properties() {
             return;
         }
-        let props = self.props.get_mut();
-        let plan = PropertyRelease::inspect(props, extra, ordinary);
-        if ordinary && self.gc_idx.get() == 0 && !plan.compound {
-            props.retire_slots();
-            let _ = STORE.try_with(|store| {
-                if let Ok(mut store) = store.try_borrow_mut() {
-                    store.release_handle(self, false);
-                }
-            });
-            return;
-        }
+        let plan = PropertyRelease::inspect(self.props.get_mut(), extra);
 
         // Look up the thread-local store once. The borrow for the identity
         // check must end before weak notifications and nested destruction.
@@ -978,13 +965,7 @@ impl Drop for ZObject {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = if plan.plain {
-                crate::vm::gc::remove_root(&self.gc_idx);
-                self.release_declared_properties();
-                false
-            } else {
-                self.release_contents(plan.compound, plan.references)
-            };
+            let defer_dtor = self.release_contents(plan.compound, plan.references);
             if let Ok(mut s) = store.try_borrow_mut() {
                 s.release_handle(self, defer_dtor);
             }
@@ -999,45 +980,27 @@ impl Drop for ZObject {
 #[derive(Clone, Copy)]
 struct PropertyRelease {
     compound: bool,
-    plain: bool,
     references: bool,
 }
 
 impl PropertyRelease {
     #[inline]
-    fn inspect(mut slots: &[Zval], mut compound: bool, mut plain: bool) -> Self {
-        // Once a nested release needs queue tracking, only reference
-        // sources can affect cleanup of the remaining slots.
-        if !compound {
-            while let [value, rest @ ..] = slots {
-                match value {
-                    Zval::Ref(_) | Zval::Obj(_) => {
-                        compound = true;
-                        plain = false;
-                        break;
-                    }
-                    Zval::Arr(array) => {
-                        compound = true;
-                        plain = plain && array.has_only_scalars();
-                        if !plain {
-                            break;
-                        }
-                    }
-                    Zval::Resource(_) | Zval::Indirect(_) => {
-                        plain = false;
-                        if compound {
-                            break;
-                        }
-                    }
-                    _ => {}
+    fn inspect(slots: &[Zval], mut compound: bool) -> Self {
+        for value in slots {
+            match value {
+                Zval::Ref(_) => {
+                    return Self {
+                        compound: true,
+                        references: true,
+                    };
                 }
-                slots = rest;
+                Zval::Obj(_) | Zval::Arr(_) => compound = true,
+                _ => {}
             }
         }
         Self {
             compound,
-            plain,
-            references: slots.iter().any(|v| matches!(v, Zval::Ref(_))),
+            references: false,
         }
     }
 }
@@ -1047,7 +1010,7 @@ impl ZObject {
     /// defaults. In that case no release can reenter the store, so the
     /// identity check and handle retirement can share one exclusive borrow.
     #[inline]
-    fn try_release_heap_properties(&mut self) -> bool {
+    fn try_release_ordinary_properties(&mut self) -> bool {
         STORE
             .try_with(|store| {
                 let Ok(mut guard) = store.try_borrow_mut() else {
@@ -1057,19 +1020,26 @@ impl ZObject {
                     return true;
                 }
                 crate::vm::gc::remove_root(&self.gc_idx);
-                let ObjectProps::Heap(values) = self.props.get_mut() else {
-                    unreachable!()
-                };
-                // A final owner or reference stops the walk before its count
-                // changes. Keep the original indexes for typed property sources.
-                let (rest, compound) = crate::kernel::vec::reset_shared_prefix::<true>(values);
+                let props = self.props.get_mut();
+                // Keep the original indexes for typed property sources when
+                // a reference or a potentially reentrant owner stops the walk.
+                let (rest, compound) = crate::kernel::vec::reset_property_prefix(props);
                 if rest.is_empty() {
-                    values.clamp_frame_len(0);
-                    drop(std::mem::take(values));
+                    match props {
+                        ObjectProps::Heap(values) => {
+                            values.clamp_frame_len(0);
+                            drop(std::mem::take(values));
+                        }
+                        inline => {
+                            // All inline slots are now Undef. Retire the tag
+                            // without running a second walk over those slots.
+                            std::mem::forget(std::mem::take(inline));
+                        }
+                    }
                     guard.recycle_handle(self.handle, false);
                 } else {
                     drop(guard);
-                    let plan = PropertyRelease::inspect(rest, compound, false);
+                    let plan = PropertyRelease::inspect(rest, compound);
                     let defer = self.release_contents(plan.compound, plan.references);
                     if let Ok(mut s) = store.try_borrow_mut() {
                         s.release_handle(self, defer);

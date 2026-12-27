@@ -81,7 +81,7 @@ impl HashIndex {
         hash: u64,
         mut eq: impl FnMut(&u32) -> bool,
     ) -> Option<(usize, u32)> {
-        self.candidates(hash).find(|&(_, pos)| eq(&pos))
+        self.find_from(hash, hash as usize, |pos| eq(&pos))
     }
 
     /// A string read normally hits its home slot or an empty slot.
@@ -98,41 +98,31 @@ impl HashIndex {
         } else if pos == EMPTY {
             None
         } else {
-            self.candidates_from(hash, slot + 1).next()
+            self.find_from(hash, slot + 1, |_| true)
         }
     }
 
-    /// Yield matching tags in probe order. Even a tag matching the
-    /// tombstone sentinel must continue down the chain.
     #[inline(always)]
-    pub(super) fn candidates(&self, hash: u64) -> impl Iterator<Item = (usize, u32)> + '_ {
-        self.candidates_from(hash, hash as usize)
-    }
-
-    #[inline(always)]
-    pub(super) fn candidates_from(
+    pub(super) fn find_from(
         &self,
         hash: u64,
-        start: usize,
-    ) -> impl Iterator<Item = (usize, u32)> + '_ {
-        let slice = self.slots.as_slice();
-        let mask = slice.len() - 1;
-        let tag = hash as u32;
-        let mut i = start & mask;
-        std::iter::from_fn(move || {
-            loop {
-                let slot = i;
-                let e = slice[slot];
-                let pos = e as u32;
-                i = (slot + 1) & mask;
-                if ((e >> 32) as u32 == tag) & (pos < TOMBSTONE) {
-                    return Some((slot, pos));
-                }
-                if pos == EMPTY {
-                    return None;
-                }
+        mut probe: usize,
+        mut equal: impl FnMut(u32) -> bool,
+    ) -> Option<(usize, u32)> {
+        let slots = self.slots.as_slice();
+        let mask = slots.len() - 1;
+        loop {
+            let slot = probe & mask;
+            let entry = slots[slot];
+            let pos = entry as u32;
+            if ((entry >> 32) as u32 == hash as u32) & (pos < TOMBSTONE) && equal(pos) {
+                return Some((slot, pos));
             }
-        })
+            if pos == EMPTY {
+                return None;
+            }
+            probe = slot + 1;
+        }
     }
 
     /// A write must look past deleted entries for an existing key, but can
@@ -145,24 +135,25 @@ impl HashIndex {
     ) -> Result<u32, Vacancy> {
         let slots = self.slots.as_slice();
         let mask = slots.len() - 1;
-        let mut slot = hash as usize & mask;
-        let mut deleted = None;
+        let mut probe = hash as usize;
         loop {
+            let slot = probe & mask;
             let entry = slots[slot];
-            match entry as u32 {
-                EMPTY => {
-                    return Err(Vacancy {
-                        slot: deleted.unwrap_or(slot),
-                        hash,
-                    });
+            let pos = entry as u32;
+            if pos >= TOMBSTONE {
+                // The first deletion is the insertion point unless a
+                // later bucket contains the key. Stop tracking vacancies.
+                if pos == TOMBSTONE
+                    && let Some((_, found)) = self.find_from(hash, slot + 1, equal)
+                {
+                    return Ok(found);
                 }
-                TOMBSTONE => {
-                    deleted.get_or_insert(slot);
-                }
-                pos if (entry >> 32) as u32 == hash as u32 && equal(pos) => return Ok(pos),
-                _ => {}
+                return Err(Vacancy { slot, hash });
             }
-            slot = (slot + 1) & mask;
+            if (entry >> 32) as u32 == hash as u32 && equal(pos) {
+                return Ok(pos);
+            }
+            probe = slot + 1;
         }
     }
 
@@ -402,7 +393,18 @@ mod tests {
             for remove in [0, 3, 1, 6, 9, 2, 7, 8, 4, 5] {
                 index.remove(tags[remove % tags.len()], |&p| p as usize == remove);
                 for tag in tags.into_iter().chain([home + 80, u64::from(u32::MAX)]) {
-                    assert_eq!(index.first_candidate(tag), index.candidates(tag).next());
+                    // Follow probe order independently of the masked loop.
+                    let slots = index.slots.as_slice();
+                    let start = tag as usize % slots.len();
+                    let expected = slots
+                        .iter()
+                        .enumerate()
+                        .cycle()
+                        .skip(start)
+                        .take_while(|&(_, entry)| *entry as u32 != EMPTY)
+                        .find(|&(_, entry)| (*entry >> 32) == tag && (*entry as u32) < TOMBSTONE)
+                        .map(|(slot, entry)| (slot, *entry as u32));
+                    assert_eq!(index.first_candidate(tag), expected);
                 }
             }
         }
@@ -421,7 +423,7 @@ mod tests {
         index.remove_entry(1, 2);
         let (slot, pos) = index.first_candidate(tag).unwrap();
         assert_eq!((slot, pos), (0, 1));
-        assert_eq!(index.candidates_from(tag, slot + 1).next(), Some((2, 3)));
+        assert_eq!(index.find_from(tag, slot + 1, |_| true), Some((2, 3)));
         assert_eq!(index.first_candidate(7), None);
         index.remove_entry(2, 3);
         index.remove_entry(0, 1);
@@ -437,11 +439,11 @@ mod tests {
         }
         index.remove(hash, |&pos| pos == 1);
         let mut tested = Vec::new();
-        let hit = index.candidates(hash).find_map(|(slot, pos)| {
+        let hit = index.find_entry(hash, |&pos| {
             tested.push(pos);
-            (pos == 3).then_some(slot)
+            pos == 3
         });
-        assert_eq!(hit, Some(2));
+        assert_eq!(hit, Some((2, 3)));
         assert_eq!(tested, [0, 2, 3]);
     }
 
