@@ -31,13 +31,26 @@ impl<T> FrameControlBuffer<T> {
         self.values = Some(values);
     }
 
+    /// Completed calls leave an empty vector. Only an unwind needs to
+    /// release pending calls before the frame's cold fields and locals.
     #[inline(always)]
-    pub(crate) fn take_nonempty_payload(&mut self) -> Option<OwnedVec<T>> {
-        if self.values.as_ref().is_some_and(|v| v.capacity() > 0) {
-            self.values.take()
-        } else {
-            None
+    pub(crate) fn recycle_into(&mut self, pool: &mut Vec<OwnedVec<T>>) {
+        if let Some(values) = self
+            .values
+            .take_if(|v| v.capacity() != 0 && pool.len() < 32)
+        {
+            if values.is_empty() {
+                pool.push(values);
+            } else {
+                Self::clear_and_recycle(values, pool);
+            }
         }
+    }
+
+    #[inline(never)]
+    fn clear_and_recycle(mut values: OwnedVec<T>, pool: &mut Vec<OwnedVec<T>>) {
+        values.clear();
+        pool.push(values);
     }
 
     // Native fiber switches park and restore frame buffers.

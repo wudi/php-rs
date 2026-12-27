@@ -1514,7 +1514,8 @@ impl Vm<'_> {
 
     #[inline(always)]
     pub(crate) fn pop_or_recycle_frame_used(&mut self, fi: usize, used: usize) {
-        let frame = &mut self.frames[fi];
+        let state: &mut super::VmState = self;
+        let frame = &mut state.frames[fi];
         frame.release_borrowed_this();
         // The stack allocator must erase the extra slot on reuse too.
         let used = if frame.flags & fflags::EXTRA_SCALAR != 0 {
@@ -1524,11 +1525,11 @@ impl Vm<'_> {
         };
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::retire(frame, used);
-        // Direct calls often retire a stack reservation with no pending
-        // call buffer. Keep pool access and buffer cleanup off that path.
-        if frame.calls.capacity() == 0 && frame.cold.is_none() && frame.slots.is_on_stack() {
+        // A call buffer alone need not send a stack frame through the slow path.
+        frame.calls.recycle_into(&mut state.call_buf_pool);
+        if frame.cold.is_none() && frame.slots.is_on_stack() {
             frame.slots.clamp_frame_len(used);
-            self.frames.truncate(fi);
+            state.frames.truncate(fi);
             return;
         }
         self.recycle_frame_storage(fi, used);
@@ -1536,12 +1537,6 @@ impl Vm<'_> {
 
     #[inline(never)]
     fn recycle_frame_storage(&mut self, fi: usize, used: usize) {
-        if self.call_buf_pool.len() < 32
-            && let Some(mut buf) = self.frames[fi].calls.take_nonempty_payload()
-        {
-            buf.clear();
-            self.call_buf_pool.push(buf);
-        }
         if let Some(mut cold) = self.frames[fi].cold.take()
             && self.cold_frame_pool.len() < 32
             && cold.prev.is_none()

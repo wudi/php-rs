@@ -143,10 +143,21 @@ impl ShortMatch {
         if subject.len() > SHORT_SUBJECT || (pce.jit && options != PCRE2_NO_UTF_CHECK) {
             return None;
         }
-        // Include interior bytes so equal-length subjects with common
-        // prefixes and suffixes do not continually evict each other.
-        let hash = crate::array::hash_bytes(subject) as usize;
-        Some((hash ^ (Rc::as_ptr(pce) as usize >> 4)) % SHORT_MATCH_SLOTS)
+        // Fold every word, including an overlapping tail, into one
+        // multiplicative index. lookup() still verifies the full binary key.
+        let hash = if let Some(first) = subject.first_chunk::<8>() {
+            let mut word = u64::from_le_bytes(*first) ^ subject.len() as u64;
+            let mut rest = subject;
+            while rest.len() > 16 {
+                rest = &rest[8..];
+                word = word.rotate_left(23) ^ u64::from_le_bytes(*rest.first_chunk().unwrap());
+            }
+            word ^= u64::from_le_bytes(*rest.last_chunk().unwrap()).rotate_left(29);
+            word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - SHORT_MATCH_SLOTS.ilog2())
+        } else {
+            crate::array::hash_bytes(subject)
+        };
+        Some((hash as usize ^ (Rc::as_ptr(pce) as usize >> 4)) % SHORT_MATCH_SLOTS)
     }
 
     #[inline]

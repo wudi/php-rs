@@ -1301,11 +1301,23 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
         }
         _ => {}
     }
+    // Collect a small join during the length pass. Once the result no
+    // longer fits, finish measuring and use the ordinary exact allocation.
     let mut len = glue.len().checked_mul(n - 1)?;
+    let mut short = [0u8; 128];
+    let mut written = 0;
+    let mut separator: &[u8] = &[];
     pieces
         .try_for_each_entry(|_, value| {
             let Zval::Str(s) = value else { return Err(()) };
             len = len.checked_add(s.len()).ok_or(())?;
+            if len <= short.len() {
+                let start = written + separator.len();
+                short[written..start].copy_from_slice(separator);
+                written = start + s.len();
+                short[start..written].copy_from_slice(s);
+                separator = glue;
+            }
             Ok(())
         })
         .ok()?;
@@ -1317,6 +1329,10 @@ pub(crate) fn implode_strings(glue: &ZStr, pieces: &ZArray) -> Option<ZStr> {
             return Some(ZStr::interned_empty());
         }
         return None;
+    }
+    if len != 0 && len <= short.len() {
+        debug_assert_eq!(written, len);
+        return Some(ZStr::from_slice(&short[..len]));
     }
     let mut out = ZStr::with_capacity(len);
     let mut first = true;
