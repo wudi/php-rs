@@ -93,11 +93,9 @@ impl Call {
     /// Inspect the contiguous arguments before installing the internal frame.
     /// Stop at the first coercion: a callback may change later references.
     #[inline]
-    fn checked_builtin_prefix(&self, vm: &Vm) -> Option<usize> {
+    fn checked_positional_builtin_prefix(&self, vm: &Vm) -> Option<usize> {
+        debug_assert!(!self.has_named && self.named.is_none());
         let n = self.args.len();
-        if self.has_named || self.named.is_some() {
-            return None;
-        }
         if self.func.is_variadic() && n > self.func.num_params() {
             return self.plain_variadic_args().then_some(n);
         }
@@ -2711,10 +2709,11 @@ impl Vm<'_> {
                 }
                 return;
             }
-            // Plain positional signatures can install the internal frame
-            // directly. Resume type checks at the first coercion, with the
-            // frame visible to diagnostics and any PHP callbacks.
+            // A positional global builtin can install its frame directly
+            // even when its parameter parser needs the full argument list.
             if call.func.scope.is_none()
+                && !call.has_named
+                && call.named.is_none()
                 && call.this.is_none()
                 && call.called_scope.is_none()
                 && call.closure.is_none()
@@ -2725,9 +2724,9 @@ impl Vm<'_> {
                 && !self.bailout
                 && self.sandbox.is_none()
                 && self.bundled_function_semantics(&call.func)
-                && let Some(start) = call.checked_builtin_prefix(self)
             {
-                if start == call.args.len()
+                let checked = call.checked_positional_builtin_prefix(self);
+                if checked == Some(call.args.len())
                     && let Some(value) = self.checked_builtin_result(call)
                 {
                     // Unused results retire before the arguments. As in
@@ -2751,12 +2750,22 @@ impl Vm<'_> {
                 let init = self.builtin_frame_init(fi, call.func, call.args, call.dynamic, unused);
                 let idx = self.frames.len();
                 self.frames.push_with(init);
-                Self::fill_builtin_defaults(&mut self.frames[idx]);
-                if start != n {
+                if checked.is_some() {
+                    Self::fill_builtin_defaults(&mut self.frames[idx]);
+                }
+                if checked != Some(n) {
                     let frame = &self.frames[idx];
                     let strict = frame.flags & fflags::STRICT_CALLER != 0;
                     let func = frame.func.clone();
-                    if !self.coerce_builtin_args(&func, idx, start..n, strict, true) {
+                    let ok = if let Some(start) = checked {
+                        self.coerce_builtin_args(&func, idx, start..n, strict, true)
+                    } else {
+                        crate::builtins::pre_zpp_deprecation(self, &func, n);
+                        self.exception.is_none()
+                            && !self.bailout
+                            && self.prepare_builtin_args(&func, idx, None, strict, true)
+                    };
+                    if !ok {
                         self.frames.pop();
                         return;
                     }
@@ -3093,8 +3102,8 @@ impl Vm<'_> {
                     return Some(value);
                 }
                 let bundled = self.bundled_function_semantics(&func);
-                let checked = if bundled {
-                    call.checked_builtin_prefix(self)
+                let checked = if bundled && !call.has_named && call.named.is_none() {
+                    call.checked_positional_builtin_prefix(self)
                 } else {
                     None
                 };

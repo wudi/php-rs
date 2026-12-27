@@ -125,7 +125,7 @@ struct Globals {
     cache: FastIndexMap<Vec<u8>, Rc<Pce>>,
     /// Candidate positions in the compiled cache, without retaining PHP strings.
     recent: [usize; 64],
-    predicates: [Option<PredicateResult>; 16],
+    predicates: [Option<PredicateResult>; 32],
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     applied_limits: Option<(u32, u32, bool)>,
@@ -176,50 +176,45 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
 }
 
 pub(super) fn ini_long(vm: &Vm, name: &[u8], def: i64) -> i64 {
-    match vm.ini.get(name) {
-        Some(v) => {
-            // Short unsigned decimal INI values fit exactly. Leave signs,
-            // whitespace, exponents and numeric prefixes to PHP conversion.
-            let bytes = v.as_bytes();
-            if bytes.len() <= 18 {
-                let mut n = 0i64;
-                for &byte in bytes {
-                    if !byte.is_ascii_digit() {
-                        return to_long(&Zval::Str(v.clone()));
-                    }
-                    n = n * 10 + i64::from(byte - b'0');
-                }
-                return n;
+    vm.ini.get(name).map_or(def, ini_long_value)
+}
+
+fn ini_long_value(v: &ZStr) -> i64 {
+    // Short unsigned decimal INI values fit exactly. Leave signs,
+    // whitespace, exponents and numeric prefixes to PHP conversion.
+    let bytes = v.as_bytes();
+    if bytes.len() <= 18 {
+        let mut n = 0i64;
+        for &byte in bytes {
+            if !byte.is_ascii_digit() {
+                return to_long(&Zval::Str(v.clone()));
             }
-            to_long(&Zval::Str(v.clone()))
+            n = n * 10 + i64::from(byte - b'0');
         }
-        None => def,
+        return n;
     }
+    to_long(&Zval::Str(v.clone()))
 }
 
 fn ini_jit(vm: &Vm) -> bool {
-    if cfg!(target_os = "wasi") {
-        return false;
+    !cfg!(target_os = "wasi") && vm.ini.get(b"pcre.jit".as_slice()).is_none_or(ini_jit_value)
+}
+
+fn ini_jit_value(v: &ZStr) -> bool {
+    let b = v.as_bytes();
+    if b == b"1" {
+        return true;
     }
-    match vm.ini.get(b"pcre.jit".as_slice()) {
-        Some(v) => {
-            let b = v.as_bytes();
-            if b == b"1" {
-                return true;
-            }
-            !(b.is_empty()
-                || b == b"0"
-                || b.eq_ignore_ascii_case(b"off")
-                || b.eq_ignore_ascii_case(b"false")
-                || b.eq_ignore_ascii_case(b"no")
-                || b.eq_ignore_ascii_case(b"none"))
-                && (to_long(&Zval::Str(v.clone())) != 0
-                    || b.eq_ignore_ascii_case(b"on")
-                    || b.eq_ignore_ascii_case(b"true")
-                    || b.eq_ignore_ascii_case(b"yes"))
-        }
-        None => true,
-    }
+    !(b.is_empty()
+        || b == b"0"
+        || b.eq_ignore_ascii_case(b"off")
+        || b.eq_ignore_ascii_case(b"false")
+        || b.eq_ignore_ascii_case(b"no")
+        || b.eq_ignore_ascii_case(b"none"))
+        && (to_long(&Zval::Str(v.clone())) != 0
+            || b.eq_ignore_ascii_case(b"on")
+            || b.eq_ignore_ascii_case(b"true")
+            || b.eq_ignore_ascii_case(b"yes"))
 }
 
 /// The match context with the current INI limits applied.
@@ -231,13 +226,23 @@ fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
 fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
     const BACKTRACK: u32 = 1_000_000;
     const RECURSION: u32 = 100_000;
-    // Small override tables often contain only unrelated directives.
-    // Bound the scan by capacity, since deleted entries can leave a large
-    // table behind. Always compare against the thread's last applied limits.
-    let defaults = vm.ini.is_empty()
-        || (vm.ini.capacity() <= 7 && !vm.ini.keys().any(|key| key.starts_with(b"pcre.")));
-    let (bt, rl, jit) = if defaults {
+    // A small override table fits in one scan, even when it contains
+    // PCRE directives. Bound iteration by capacity, including deleted keys.
+    let (bt, rl, jit) = if vm.ini.is_empty() {
         (BACKTRACK, RECURSION, !cfg!(target_os = "wasi"))
+    } else if vm.ini.capacity() <= 7 {
+        let mut bt = BACKTRACK;
+        let mut rl = RECURSION;
+        let mut jit = !cfg!(target_os = "wasi");
+        for (key, value) in &vm.ini {
+            match key.as_bytes() {
+                b"pcre.backtrack_limit" => bt = ini_long_value(value) as u32,
+                b"pcre.recursion_limit" => rl = ini_long_value(value) as u32,
+                b"pcre.jit" if !cfg!(target_os = "wasi") => jit = ini_jit_value(value),
+                _ => {}
+            }
+        }
+        (bt, rl, jit)
     } else {
         (
             ini_long(vm, b"pcre.backtrack_limit", BACKTRACK.into()) as u32,
@@ -794,38 +799,43 @@ pub(crate) fn empty_match_set(vm: &Vm, regex: &ZStr, subject: &ZStr, flags: i64)
 }
 
 fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
-    let (pce, context) = cached_pattern(vm, regex)?;
-    if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
-        return None;
-    }
-    let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    let rc = Matcher::with_context(&pce, subject, context).first(0, options);
-    (rc == PCRE2_ERROR_NOMATCH).then_some(pce)
+    with_cached_pattern(vm, regex, |g, pce| {
+        if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
+            return None;
+        }
+        let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
+        let matched = g.test_pattern(&pce, regex, subject, options)?;
+        (!matched).then_some(pce)
+    })
 }
 
-/// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
-/// patterns with zero Frame/Arguments/ZArray allocation.
-pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
-    with_cached_pattern(vm, regex, |g, pce| {
+impl Globals {
+    /// Only the first match at offset zero is shared. A positive result
+    /// cannot supply captures or replace a callback. Errors must retry in
+    /// the framed handler so that it can publish the PCRE error.
+    fn test_pattern(
+        &mut self,
+        pce: &Rc<Pce>,
+        regex: &ZStr,
+        subject: &[u8],
+        options: u32,
+    ) -> Option<bool> {
         // The index only selects a candidate. Weak keeps the pattern's
         // address reserved, and the full subject comparison includes NULs.
         let cacheable = !pce.jit && subject.len() <= SHORT_SUBJECT;
-        let index =
-            (regex.len() ^ subject.len() ^ usize::from(subject.first().copied().unwrap_or(0)))
-                % g.predicates.len();
+        let index = (regex.len()
+            ^ subject.len()
+            ^ usize::from(subject.first().copied().unwrap_or(0))
+            ^ (usize::from(subject.last().copied().unwrap_or(0)) << 1))
+            % self.predicates.len();
         if cacheable
-            && let Some(entry) = &g.predicates[index]
-            && entry.pattern.as_ptr() == Rc::as_ptr(&pce)
+            && let Some(entry) = &self.predicates[index]
+            && entry.pattern.as_ptr() == Rc::as_ptr(pce)
             && &entry.bytes[..usize::from(entry.len)] == subject
         {
-            return Some(Zval::Long(entry.matched.into()));
+            return Some(entry.matched);
         }
-        let options = if pce.utf() && !subject.is_ascii() {
-            0
-        } else {
-            PCRE2_NO_UTF_CHECK
-        };
-        let rc = Matcher::with_context(&pce, subject, g.mctx).first(0, options);
+        let rc = Matcher::with_context(pce, subject, self.mctx).first(0, options);
         if rc < 0 && rc != PCRE2_ERROR_NOMATCH {
             return None;
         }
@@ -833,14 +843,28 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         if cacheable {
             let mut bytes = [0; SHORT_SUBJECT];
             bytes[..subject.len()].copy_from_slice(subject);
-            g.predicates[index] = Some(PredicateResult {
-                pattern: Rc::downgrade(&pce),
+            self.predicates[index] = Some(PredicateResult {
+                pattern: Rc::downgrade(pce),
                 bytes,
                 len: subject.len() as u8,
                 matched,
             });
         }
-        Some(Zval::Long(matched.into()))
+        Some(matched)
+    }
+}
+
+/// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
+/// patterns with zero Frame/Arguments/ZArray allocation.
+pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
+    with_cached_pattern(vm, regex, |g, pce| {
+        let options = if pce.utf() && !subject.is_ascii() {
+            0
+        } else {
+            PCRE2_NO_UTF_CHECK
+        };
+        g.test_pattern(&pce, regex, subject, options)
+            .map(|matched| Zval::Long(matched.into()))
     })
 }
 
