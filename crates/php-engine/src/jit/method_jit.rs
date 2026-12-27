@@ -1063,6 +1063,37 @@ fn emit_method_code(
             a.bind(miss);
         }
 
+        if ops[ip].code == Opcode::New
+            && let Some((plan, dst, next)) =
+                property_list_initializer(oa, scope_id, ip, &jump_targets)
+        {
+            // No argument can call PHP. Guard the whole expression before
+            // NEW, retaining the original instructions for every side exit.
+            let miss = a.label();
+            a.cbz(MJ_THIS, miss);
+            emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, miss);
+            for op in &ops[ip + 1..next - 2] {
+                if let Operand::Tmp(t) = op.result
+                    && op.code != Opcode::AddArrayElement
+                {
+                    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, t, MJ_SCR3);
+                    a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                    a.b_cond(Cond::Ne, miss);
+                }
+            }
+            a.mov(ARG0, MJ_VM);
+            a.mov(ARG1, MJ_THIS);
+            a.mov_imm64(ARG2, pinned_tables.pin(plan) as u64);
+            a.slot_addr(ARG3, MJ_SLOTS, dst);
+            a.call_abs(CALL_TMP, jit_new_property_list as *const () as usize);
+            a.cbz(RET0, miss);
+            let exit = make_dtor_exit(&mut a, &mut slow_sites, next);
+            a.cmp_imm(RET0, 2);
+            a.b_cond(Cond::Eq, exit);
+            a.b(op_labels[next]);
+            a.bind(miss);
+        }
+
         // 1. Virtualized builtin call span (`Init*Fcall* ... DoFcall`)!
         if let Some(vcall) = virtual_builtins.get(&ip) {
             if mode.is_frameless()
@@ -6214,6 +6245,26 @@ fn analyze_virtual_builtin_calls(
             continue;
         }
 
+        // A change of encoding updates the mbstring deprecation cache.
+        // Use the actual handler for known non-deprecated codecs, with a
+        // string guard below so no recursive array walk or coercion can run.
+        let dispatch = if matches!(
+            dispatch,
+            BuiltinDispatch::Fast(FastBuiltin::MbCheckEncoding)
+        ) && inter_ops.is_empty()
+            && let [
+                (_, VirtualArg::Op(Operand::Cv(_))),
+                (_, VirtualArg::Op(Operand::Const(k))),
+            ] = sends.as_slice()
+            && let Some(Zval::Str(codec)) = literals.get(*k as usize)
+            && (codec.eq_ignore_ascii_case(b"UTF-8")
+                || codec.eq_ignore_ascii_case(b"UTF8")
+                || codec.eq_ignore_ascii_case(b"ASCII"))
+        {
+            BuiltinDispatch::Direct(func.clone())
+        } else {
+            dispatch
+        };
         let args = sends.into_iter().map(|(_, a)| a).collect();
         out.insert(
             i,
@@ -6641,7 +6692,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
 }
 
 /// Prove that the entire constructor just copies each required argument
-/// into the corresponding public slot. No conversions, hooks, default-value
+/// into the corresponding declared slot. No conversions, hooks, default-value
 /// destruction or observable PHP calls may be skipped.
 fn simple_param_kind(ty: Option<&TypeDecl>) -> Option<u8> {
     let Some(t) = ty else {
@@ -6660,6 +6711,13 @@ fn simple_param_kind(ty: Option<&TypeDecl>) -> Option<u8> {
 }
 
 fn initializer_plan(ce: &Rc<ClassEntry>) -> Option<InitPropsPlan> {
+    initializer_plan_with(ce, simple_param_kind)
+}
+
+fn initializer_plan_with(
+    ce: &Rc<ClassEntry>,
+    param_kind: fn(Option<&TypeDecl>) -> Option<u8>,
+) -> Option<InitPropsPlan> {
     let ctor = ce.magic.ctor.as_ref()?;
     let FuncBody::User(oa) = &ctor.body else {
         return None;
@@ -6706,7 +6764,7 @@ fn initializer_plan(ce: &Rc<ClassEntry>) -> Option<InitPropsPlan> {
             return None;
         };
         let prop = ce.props.get(name)?;
-        let kind = simple_param_kind(param.ty.as_ref())?;
+        let kind = param_kind(param.ty.as_ref())?;
         if param.default.is_some()
             || param.by_ref
             || recv.code != Opcode::Recv
@@ -6753,6 +6811,159 @@ fn initializer_plan(ce: &Rc<ClassEntry>) -> Option<InitPropsPlan> {
         }
         _ => None,
     }
+}
+
+/// A single array argument built from consecutive declared property reads.
+/// No user code can observe the intermediate array or the constructor frame.
+struct PropertyListInitializer {
+    source: ClassId,
+    class: ClassId,
+    slot: usize,
+    frame_slots: usize,
+    reads: Box<[usize]>,
+}
+
+fn property_list_initializer(
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    ip: usize,
+    targets: &[bool],
+) -> Option<(PropertyListInitializer, u32, usize)> {
+    let new = &oa.ops[ip];
+    let (Operand::Const(_), Operand::Tmp(dst)) = (new.op1, new.result) else {
+        return None;
+    };
+    let next = new.jmp as usize;
+    let [pairs @ .., send, call] = oa.ops.get(ip + 1..next)? else {
+        return None;
+    };
+    let (pairs, []) = pairs.as_chunks::<2>() else {
+        return None;
+    };
+    if next >= oa.ops.len()
+        || !(1..=8).contains(&pairs.len())
+        || targets[ip + 1..next].contains(&true)
+        || send.code != Opcode::SendVal
+        || send.ext & crate::compile::expr::SEND_ARGS != 1
+        || !send.op2.is_unused()
+        || call.code != Opcode::DoFcall
+        || !call.result.is_unused()
+    {
+        return None;
+    }
+    let Operand::Tmp(array) = send.op1 else {
+        return None;
+    };
+    if array == dst {
+        return None;
+    }
+    let ce = oa.cached_class(ip)?;
+    let ctor = ce.magic.ctor.as_ref()?;
+    if ctor.params.len() != 1 {
+        return None;
+    }
+    let plan = initializer_plan_with(&ce, |ty| {
+        ty.is_none_or(|t| t.classes.is_empty() && t.mask == mask::ARRAY)
+            .then_some(0)
+    })?;
+    let source = scope?;
+    let reads = crate::class::query_class_by_id(source, |owner| {
+        if owner.flags & cflags::NONPLAIN_PROPS != 0 || owner.has_internal_property_handlers {
+            return None;
+        }
+        let mut reads = Vec::with_capacity(pairs.len());
+        for (i, [fetch, add]) in pairs.iter().enumerate() {
+            let (Operand::Const(name), Operand::Tmp(tmp)) = (fetch.op2, fetch.result) else {
+                return None;
+            };
+            let Zval::Str(name) = oa.literals.get(name as usize)? else {
+                return None;
+            };
+            let info = owner.props.get(name)?;
+            let expected = if i == 0 {
+                Opcode::InitArray
+            } else {
+                Opcode::AddArrayElement
+            };
+            if fetch.code != Opcode::FetchObjR
+                || !fetch.op1.is_unused()
+                || tmp == array
+                || tmp == dst
+                || info.ce != source
+                || info.is_static()
+                || info.is_virtual()
+                || info.has_hooks()
+                || info.flags & acc::DEPRECATED != 0
+                || add.code != expected
+                || add.ext != 0
+                || add.op1 != fetch.result
+                || !add.op2.is_unused()
+                || add.result != send.op1
+            {
+                return None;
+            }
+            reads.push(info.slot as usize);
+        }
+        Some(reads.into_boxed_slice())
+    })??;
+    Some((
+        PropertyListInitializer {
+            source,
+            class: ce.id,
+            slot: plan.slots[0] as usize,
+            frame_slots: ctor.op_array()?.num_slots as usize,
+            reads,
+        },
+        dst,
+        next,
+    ))
+}
+
+extern "C" fn jit_new_property_list(
+    vm: &Vm<'_>,
+    this: &ZObject,
+    plan: &PropertyListInitializer,
+    out: &mut Zval,
+) -> usize {
+    if this.ce.id != plan.source
+        || this.flags.get() & BLOCKED_OBJ_FLAGS != 0
+        || super::abi::jit_can_inline_leaf(vm, plan.frame_slots) == 0
+        || vm.abandoning
+        || !crate::mem::has_reference_headroom()
+    {
+        return 0;
+    }
+    let Ok(props) = this.props.try_borrow() else {
+        return 0;
+    };
+    for &slot in &plan.reads {
+        if this.slot_flag(slot) != 0
+            || !matches!(
+                props.get(slot),
+                Some(Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_))
+            )
+        {
+            return 0;
+        }
+    }
+    // Allocate in opcode order. A growing object store can consume the
+    // initial headroom. Recheck before INIT_ARRAY, whose packed storage
+    // and header need at most one small-allocation chunk and one slab.
+    let _infallible = crate::mem::infallible();
+    let object = ZObj::from_defaults_owned(crate::class::class_by_id(plan.class));
+    if crate::mem::overflow_pending() || !crate::mem::has_reference_headroom() {
+        return 0;
+    }
+    // Like INIT_ARRAY followed by up to seven appends, this allocates
+    // exactly one minimum-sized packed buffer before the array header.
+    let list =
+        crate::array::ZArray::from_exact_values(plan.reads.iter().map(|&slot| props[slot].clone()));
+    object.props.borrow_mut()[plan.slot] = Zval::arr(list);
+    // The array contains no collectable values. Only the extra constructor
+    // receiver would enqueue a possible root on return.
+    object.note_possible_root();
+    *out = Zval::Obj(object);
+    1 + usize::from(vm.safepoint.get() != 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9140,6 +9351,12 @@ fn emit_virtual_builtin_call(
             a.cbz(RET0, lbl_abort);
         }
         BuiltinDispatch::Direct(func_ref) => {
+            if func_ref.fast_builtin() == Some(FastBuiltin::MbCheckEncoding) {
+                emit_varg_ptr(a, vcall.args[0], MJ_SCR1);
+                a.ldrb(MJ_SCR0, MJ_SCR1, 0);
+                a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                a.b_cond(Cond::Hs, lbl_abort);
+            }
             let func_ptr = pinned_tables.pin(func_ref.clone()) as usize;
             for (idx, &arg) in vcall.args.iter().enumerate() {
                 emit_varg_ptr(a, arg, MJ_SCR0);
@@ -12578,6 +12795,75 @@ fn type_mask_to_tag_mask(abi: &ZvalAbi, ty_mask: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_property_arguments_preserve_values_and_fallbacks() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Values {
+                public function __construct(public array $items) {}
+            }
+            class Source {
+                public string $label = "left";
+                public mixed $item = 42;
+                function values() { return new Values([$this->label, $this->item, $this->label]); }
+            }
+            class Child extends Source {
+                public string $label { get { echo "get:"; return "right"; } }
+            }
+            $s = new Source;
+            for ($i = 0; $i < 256; ++$i) $v = $s->values();
+            echo implode(',', $v->items), ':';
+            $alias = &$s->item;
+            $alias = 7;
+            $v = $s->values();
+            $alias = 9;
+            echo $v->items[1], ':', $s->values()->items[1], ':';
+            $alias = new stdClass;
+            echo (int)($s->values()->items[1] === $alias), ':';
+            echo implode(',', (new Child)->values()->items), ':';
+            unset($s->label);
+            try { $s->values(); } catch (Error $e) { echo "uninitialized"; }
+        "#
+            ),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"left,42,left:7:9:1:get:get:right,42,right:uninitialized"
+        );
+        let source = &vm.classes[b"source".as_slice()];
+        let oa = source.methods[b"values".as_slice()].op_array().unwrap();
+        let (plan, _, _) =
+            property_list_initializer(oa, Some(source.id), 0, &collect_jump_targets(oa)).unwrap();
+        assert_eq!(&*plan.reads, &[0, 1, 0]);
+    }
+
+    #[cfg(feature = "ext-mbstring")]
+    #[test]
+    fn encoding_checks_preserve_codec_switches_and_argument_errors() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function flags($value) {
+                return (int)mb_check_encoding($value, 'UTF-8') * 2 + (int)mb_check_encoding($value, 'ASCII');
+            }
+            for ($i = 0; $i < 200; ++$i) $n = flags('x');
+            echo $n, ':', flags("é"), ':', flags("\xff"), ':', flags(["x","é"]), ':';
+            try { flags(new stdClass); } catch (TypeError $e) { echo 'type'; }
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"3:2:0:2:type");
+    }
 
     #[test]
     fn typed_leaf_arguments_preserve_dispatch_and_verification() {
