@@ -23,8 +23,10 @@ pub type BucketSplit = (Vec<(Key, Zval)>, Vec<(Key, Zval)>);
 
 #[derive(PartialEq, Eq, Hash, Debug)]
 pub enum Key {
-    Int(i64),
+    // As in Zval, keep the string flag range first. An inline string
+    // then needs one range check even inside ArraySlot's outer enum.
     Str(ZStr),
+    Int(i64),
 }
 
 impl Clone for Key {

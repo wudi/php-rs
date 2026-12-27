@@ -420,30 +420,31 @@ impl<T> KernelVec<T> {
         self.reserve(add);
         struct Guard<'a, T> {
             vec: &'a mut KernelVec<T>,
-            len: usize,
+            written: usize,
         }
         impl<T> Drop for Guard<'_, T> {
             #[inline(always)]
             fn drop(&mut self) {
-                self.vec.len = self.len;
+                self.vec.len += self.written;
             }
         }
-        let start = self.len;
-        let base = self.ptr.as_ptr();
+        // Count from zero like the source iterator. This lets a slice map
+        // prove the bound independently of the existing prefix length.
+        // SAFETY: reserve made room for add elements after the live prefix.
+        let base = unsafe { self.ptr.as_ptr().add(self.len) };
         let mut guard = Guard {
             vec: self,
-            len: start,
+            written: 0,
         };
-        let end = start + add;
         iter.for_each(|item| {
             // ExactSizeIterator is a safe trait. Bound even a misreported
             // length to the reservation, and publish only completed writes.
-            assert!(guard.len < end, "iterator exceeded its exact length");
-            // SAFETY: reserve made start..end writable before iteration.
+            assert!(guard.written < add, "iterator exceeded its exact length");
+            // SAFETY: the next slot is within the reserved suffix.
             unsafe {
-                base.add(guard.len).write(item);
+                base.add(guard.written).write(item);
             }
-            guard.len += 1;
+            guard.written += 1;
         });
     }
 
@@ -712,12 +713,10 @@ impl KernelVec<crate::array::Bucket> {
         let mut out = Self::with_capacity(capacity.max(self.len));
         let (groups, tail) = self.as_slice().as_chunks::<8>();
         for group in groups {
-            // Validate all eight slots before retaining anything. Cloning
-            // the inline key already skips integer and immortal owners.
-            let keys = group.each_ref().map(|b| b.key.inline_key());
-            let retained = keys.map(Clone::clone);
-            // SAFETY: the destination has room for the full source. The
-            // copied keys take over the retained counts before publication.
+            // SAFETY: the destination has room for every source bucket.
+            // Keep the copied bytes outside its live prefix until each
+            // inline key has acquired its own count. If validation panics,
+            // only the already retained prefix will be dropped.
             unsafe {
                 ptr::copy_nonoverlapping(
                     group.as_ptr(),
@@ -725,8 +724,10 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            std::mem::forget(retained);
-            out.len += group.len();
+            for bucket in group {
+                std::mem::forget(bucket.key.inline_key().clone());
+                out.len += 1;
+            }
         }
         for bucket in tail {
             let key = bucket.key.inline_key().clone();
@@ -790,7 +791,11 @@ fn retain_default(value: &Zval) {
 #[inline(always)]
 fn copy_slot<const DEFAULT: bool>(value: &Zval) -> Zval {
     if DEFAULT {
-        if !scalar_slot(value) {
+        // Array defaults share their table until a write. They only need
+        // one strong count, even if a nested element is a reference.
+        if let Zval::Arr(array) = value {
+            std::mem::forget(array.clone());
+        } else if !scalar_slot(value) {
             retain_default(value);
         }
     } else {
@@ -1249,6 +1254,36 @@ impl Drop for KernelU64Buf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_bucket_copy_releases_only_retained_keys_on_unwind() {
+        use crate::array::{Bucket, Key};
+        use crate::array_storage::ArraySlot;
+        use crate::zval::ZStr;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..19)
+            .map(|i| ZStr::from_slice(format!("key-{i}").as_bytes()))
+            .collect();
+        for stop in [0, 3, 7, 8, 15, 18] {
+            let mut buckets = KernelVec::with_capacity(keys.len());
+            for key in &keys {
+                buckets.push(Bucket {
+                    key: ArraySlot::new(Key::Str(key.clone())),
+                    val: ArraySlot::new(Zval::Null),
+                });
+            }
+            // Force the representation check to fail inside a group or tail.
+            let read = buckets[stop].key.read();
+            let result = catch_unwind(AssertUnwindSafe(|| buckets.clone_hash_scalars(keys.len())));
+            assert!(result.is_err());
+            assert!(keys.iter().all(|key| key.rc_count() == 2));
+            drop(read);
+            drop(buckets);
+            assert!(keys.iter().all(|key| key.rc_count() == 1));
+        }
+    }
 
     #[test]
     fn exact_first_buffer_matches_growth_charges_and_capacity() {

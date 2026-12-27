@@ -276,24 +276,28 @@ impl<T> Drop for KernelRc<T> {
         let s = inner.strong.get() - 1;
         inner.strong.set(s);
         if s == 0 {
-            self.drop_last();
+            // Transfer the implicit weak count to the destruction guard.
+            // Pass it by value so a slot release need not spill the strong
+            // handle just to pass its address to the final-release path.
+            let guard = KernelWeak {
+                ptr: self.ptr,
+                _marker: PhantomData,
+            };
+            // SAFETY: this owner just reduced the strong count to zero.
+            unsafe { Self::drop_last(guard) };
         }
     }
 }
 
 impl<T> KernelRc<T> {
-    // Keep shared releases independent of payload destruction and unwinding.
+    /// The guard must own the implicit weak count of a live payload
+    /// immediately after its last strong owner has decremented the count.
     #[inline(never)]
-    fn drop_last(&mut self) {
-        // Transfer the implicit weak count to a guard. It keeps the header
-        // alive until the payload is gone, including when its drop unwinds.
-        let _guard = KernelWeak {
-            ptr: self.ptr,
-            _marker: PhantomData,
-        };
+    unsafe fn drop_last(guard: KernelWeak<T>) {
         // SAFETY: only the last strong owner reaches this point. The strong
         // count is already zero, so weak handles cannot revive the value.
-        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*self.ptr.as_ptr()).value)) };
+        // The guard keeps the header alive even when payload drop unwinds.
+        unsafe { ptr::drop_in_place(ptr::addr_of_mut!((*guard.ptr.as_ptr()).value)) };
     }
 }
 
