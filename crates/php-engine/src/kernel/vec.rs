@@ -723,19 +723,23 @@ impl KernelVec<crate::array::Bucket> {
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        let (groups, tail) = self.as_slice().as_chunks::<4>();
+        let (groups, tail) = self.as_slice().as_chunks::<8>();
         for group in groups {
-            // Validate all four tags before duplicating any owners.
-            assert!(group.iter().fold(true, |ok, b| ok & b.key.is_inline()));
-            let keys = group.each_ref().map(|b| b.key.counted_string_key());
-            let retained = keys.map(|key| key.cloned());
+            // Validate all eight slots before retaining anything. Cloning
+            // the inline key already skips integer and immortal owners.
+            let keys = group.each_ref().map(|b| b.key.inline_key());
+            let retained = keys.map(Clone::clone);
             // SAFETY: the destination has room for the full source. The
             // copied keys take over the retained counts before publication.
             unsafe {
-                ptr::copy_nonoverlapping(group.as_ptr(), out.ptr.as_ptr().add(out.len), 4);
+                ptr::copy_nonoverlapping(
+                    group.as_ptr(),
+                    out.ptr.as_ptr().add(out.len),
+                    group.len(),
+                );
             }
             std::mem::forget(retained);
-            out.len += 4;
+            out.len += group.len();
         }
         for bucket in tail {
             let key = bucket.key.inline_key().clone();
@@ -898,7 +902,7 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
 /// Heap property and argument buffers can retire a shared prefix just
 /// like stack frames. Only the stack must also overwrite scalar slots.
 #[inline(always)]
-fn reset_live_slots<const ON_STACK: bool>(live: &mut [Zval]) {
+fn reset_live_slots<const ON_STACK: bool>(mut live: &mut [Zval]) {
     // A shared release cannot reenter PHP. Defer the tag store until after
     // the decrement so it cannot alias the count load used by the guard.
     // Keep the slot cleared on unwind as well.
@@ -920,10 +924,11 @@ fn reset_live_slots<const ON_STACK: bool>(live: &mut [Zval]) {
         }};
     }
 
-    for (i, slot) in live.iter_mut().enumerate() {
+    // Keep the unprocessed suffix ready for guarded cleanup. Reset the
+    // whole scalar tag range together, including already undefined slots.
+    while let Some(slot) = live.first_mut() {
         match slot {
-            Zval::Undef => continue,
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
                 if ON_STACK {
                     // SAFETY: scalars have no destructor.
                     unsafe { ptr::write(slot, Zval::Undef) };
@@ -936,8 +941,9 @@ fn reset_live_slots<const ON_STACK: bool>(live: &mut [Zval]) {
             Zval::Obj(object) if object.is_buffered_and_shared() => {
                 release_shared!(slot, object)
             }
-            _ => return reset_slot_owners::<ON_STACK>(&mut live[i..]),
+            _ => return reset_slot_owners::<ON_STACK>(live),
         }
+        live = &mut live[1..];
     }
 }
 
@@ -959,8 +965,7 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
         match slot {
-            Zval::Undef => {}
-            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
                 if ON_STACK {
                     // SAFETY: the scalar carries no owner.
                     unsafe { ptr::write(slot, Zval::Undef) };

@@ -1309,11 +1309,65 @@ impl ArrayBody {
         self.find_zstr_entry(key).map(|(pos, _, _)| pos)
     }
 
-    // Share the probe across projections without returning index metadata.
-    #[inline(never)]
+    #[inline(always)]
+    fn string_lookup_table(&self) -> Option<(&[Bucket], &HashIndex)> {
+        if self.storage_flags.get() & 1 != 0 {
+            return None;
+        }
+        let ArrayData::Hash(buckets, ix) = &self.data else {
+            return None;
+        };
+        Some((buckets, ix))
+    }
+
+    #[inline(always)]
     fn find_zstr_value(&self, key: &ZStr) -> Option<&Zval> {
-        let (_, _, bucket) = self.find_nonempty_zstr_entry(key)?;
-        Some(bucket.val.indexed_value())
+        let (buckets, ix) = self.string_lookup_table()?;
+        if self.has_duplicate_keys {
+            let pos = Self::last_string_position(buckets, key)?;
+            return Some(buckets[pos].val.indexed_value());
+        }
+        Self::find_hashed_value(buckets, ix, key, key.array_hash())
+    }
+
+    // Keep the common read probe independent of hash computation and
+    // byte comparisons. Only an inline key can match without following a
+    // promoted slot. Pass the candidate on so long keys need one probe too.
+    #[inline(never)]
+    fn find_hashed_value<'a>(
+        buckets: &'a [Bucket],
+        ix: &HashIndex,
+        key: &ZStr,
+        hash: u64,
+    ) -> Option<&'a Zval> {
+        let (_, pos) = ix.candidates(hash).next()?;
+        let bucket = &buckets[pos as usize];
+        if let Some(stored) = bucket.key.inline_string_key() {
+            let matched = if hash & EXACT_KEY != 0 {
+                stored.indexed_hash() == hash
+            } else {
+                ZStr::ptr_eq(stored, key)
+            };
+            if matched {
+                return Some(bucket.val.indexed_value());
+            }
+        }
+        Self::resolve_string_value(buckets, ix, key, hash, bucket)
+    }
+
+    #[inline(never)]
+    fn resolve_string_value<'a>(
+        buckets: &'a [Bucket],
+        ix: &HashIndex,
+        key: &ZStr,
+        hash: u64,
+        first: &'a Bucket,
+    ) -> Option<&'a Zval> {
+        if Self::matches_string_key(first, key, hash) {
+            return Some(first.val.indexed_value());
+        }
+        let (_, pos) = Self::resolve_tag_collision(buckets, ix, key, hash)?;
+        Some(buckets[pos as usize].val.indexed_value())
     }
 
     /// The index slot can be reused by an immediate unset. Duplicate
@@ -1330,12 +1384,7 @@ impl ArrayBody {
 
     #[inline(always)]
     fn find_nonempty_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>, &Bucket)> {
-        if self.storage_flags.get() & 1 != 0 {
-            return None;
-        }
-        let ArrayData::Hash(buckets, ix) = &self.data else {
-            return None;
-        };
+        let (buckets, ix) = self.string_lookup_table()?;
         if self.has_duplicate_keys {
             let pos = Self::last_string_position(buckets, key)?;
             return Some((pos, None, &buckets[pos]));
@@ -1393,12 +1442,7 @@ impl ArrayBody {
 
     #[inline]
     fn find_str_pos_with(&self, k: &[u8], hash: impl FnOnce() -> u64) -> Option<usize> {
-        if self.storage_flags.get() & 1 != 0 {
-            return None;
-        }
-        let ArrayData::Hash(buckets, ix) = &self.data else {
-            return None;
-        };
+        let (buckets, ix) = self.string_lookup_table()?;
         if self.has_duplicate_keys {
             return Self::last_string_position(buckets, k);
         }
@@ -2276,6 +2320,43 @@ mod entry_read_tests {
             Some(Zval::Long(3))
         ));
         drop(reads);
+    }
+
+    #[test]
+    fn indexed_value_reads_check_the_first_bucket_and_later_collisions() {
+        let _request = crate::RequestGuard::begin();
+        for bytes in [b"key\0".as_slice(), b"long\0key", b"longer than two words"] {
+            let key = ZStr::from_slice(bytes);
+            let other = ZStr::from_slice(b"unrelated");
+            let mut table = ZArray::new();
+            table.set(Key::Str(other), Zval::Long(1));
+            table.set(Key::Str(key.clone()), Zval::Long(2));
+            let query = ZStr::new(bytes.to_vec());
+            let check = |table: &ZArray| {
+                for name in [&key, &query] {
+                    assert!(matches!(
+                        table.query_zstr(name, Zval::clone),
+                        Some(Zval::Long(2))
+                    ));
+                }
+            };
+            check(&table);
+            {
+                let mut body = table.body.borrow_mut();
+                let ArrayData::Hash(_, index) = &mut body.data else {
+                    unreachable!()
+                };
+                index.clear();
+                index.insert_unique(key.array_hash(), 0);
+                index.insert_unique(key.array_hash(), 1);
+            }
+            check(&table);
+            let held = table.read_entry_at(1).unwrap();
+            check(&table);
+            drop(held);
+            table.set_hash_reset(true);
+            assert!(table.query_zstr(&query, Zval::clone).is_none());
+        }
     }
 
     #[test]
