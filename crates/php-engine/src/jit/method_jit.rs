@@ -33,27 +33,26 @@ use super::abi::{
     ClosurePic, FramelessMeta, InitPropsPlan, METHOD_EXIT_FRAME_DONE, METHOD_EXIT_RETURN,
     MethodExit, ObjDimPic, PendingReceiver, ZvalAbi, is_direct_jit_safe_builtin,
     jit_add_array_elem, jit_append_string, jit_append_string_tmp, jit_arr_is_nonempty,
-    jit_array_count, jit_array_key_exists, jit_array_pop_this_prop, jit_assertions_enabled,
-    jit_assign_dim, jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot,
-    jit_assign_static_prop, jit_binary_arith, jit_bind_lexical, jit_bind_static_closure,
-    jit_bind_static_frameless, jit_byte_table, jit_call_builtin_direct,
-    jit_call_user_framed_direct, jit_called_scope, jit_case_dispatch, jit_cast_plain,
-    jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim, jit_concat_zvals,
-    jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop, jit_ensure_vm_stack_hdr,
-    jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow, jit_explode_singleton,
-    jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
-    jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
-    jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
-    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_func_num_args,
-    jit_identical_longs, jit_init_array, jit_instanceof_ce, jit_instanceof_dynamic,
-    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
-    jit_note_obj_possible_root, jit_note_overflow_at, jit_prepare_closure_call_pic,
-    jit_prepare_method_call, jit_reference_matches, jit_reset_frameless_slots,
-    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_send_positional_framed,
-    jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw, jit_str_len1_truthy,
-    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
-    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
-    jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_array_count, jit_array_key_exists, jit_array_pop_this_prop, jit_assign_dim,
+    jit_assign_obj_dim_pic, jit_assign_obj_poly, jit_assign_ref_slot, jit_assign_static_prop,
+    jit_binary_arith, jit_bind_lexical, jit_bind_static_closure, jit_bind_static_frameless,
+    jit_byte_table, jit_call_builtin_direct, jit_call_user_framed_direct, jit_called_scope,
+    jit_case_dispatch, jit_cast_plain, jit_clone_plain_obj, jit_clone_this_obj, jit_coalesce_dim,
+    jit_concat_zvals, jit_declare_lambda_framed, jit_do_fcall_framed, jit_end_this_prop,
+    jit_ensure_vm_stack_hdr, jit_eval_fast_builtin, jit_eval_preg_match_matches, jit_exec_op_slow,
+    jit_explode_singleton, jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline,
+    jit_fe_free_framed, jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline,
+    jit_fetch_class_name, jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly,
+    jit_fetch_static_prop_r, jit_frameless_materialize, jit_free_vm_stack_slots_slow,
+    jit_func_num_args, jit_identical_longs, jit_init_array, jit_instanceof_ce,
+    jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
+    jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at,
+    jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
+    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
+    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw,
+    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
+    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
+    jit_unset_dim, jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
     jit_zval_drop_raw_frameless,
 };
 use super::arch::{
@@ -1970,9 +1969,12 @@ fn emit_method_code(
             Opcode::AssertCheck => {
                 let target = op.jmp as usize;
                 if target < ops.len() {
-                    a.mov(ARG0, MJ_VM);
-                    a.call_abs(CALL_TMP, jit_assertions_enabled as *const () as usize);
-                    a.cbz(RET0, op_labels[target]);
+                    // The request's boxed VmState stays put across fiber switches.
+                    // Reload zend.assertions on every check, including after ini_set.
+                    a.mov_imm64(MJ_SCR0, std::ptr::from_ref(&vm.assertions) as u64);
+                    a.ldr(MJ_SCR0, MJ_SCR0, 0);
+                    a.cmp_imm(MJ_SCR0, 1);
+                    a.b_cond(Cond::Ne, op_labels[target]);
                 } else {
                     emit_op_slow(
                         &mut a,
@@ -2286,6 +2288,8 @@ fn emit_method_code(
                     if let Operand::Tmp(t) = op.op1 {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
                     }
+                    let done = a.label();
+                    emit_identity_cast(&mut a, op.op1, op.ext, dst, None, done, lbl_stub_clone);
                     emit_operand_ptr(&mut a, op.op1, ARG0);
                     a.mov_imm64(ARG1, op.ext as u64);
                     a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
@@ -2299,6 +2303,7 @@ fn emit_method_code(
                     }
                     a.load_scratch(MJ_SCR0, MJ_SCR1);
                     a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
+                    a.bind(done);
                 } else {
                     emit_op_slow(
                         &mut a,
@@ -4302,7 +4307,23 @@ fn emit_method_code(
                             .and_then(super::abi::FirstFetch::new)
                             .map(|site| pinned_tables.pin(site));
                         a.mov_imm64(ARG5, first.map_or(0, |site| site as u64));
-                        a.call_abs(CALL_TMP, jit_fe_reset_r_framed as *const () as usize);
+                        let end = op.jmp as usize;
+                        if ops[end].code == Opcode::FeFree
+                            && ops[end].op1 == op.result
+                            && end + 1 < ops.len()
+                        {
+                            a.call_abs(
+                                CALL_TMP,
+                                jit_fe_reset_r_framed::<true> as *const () as usize,
+                            );
+                            a.cmp_imm(RET0, 4);
+                            a.b_cond(Cond::Eq, op_labels[end + 1]);
+                        } else {
+                            a.call_abs(
+                                CALL_TMP,
+                                jit_fe_reset_r_framed::<false> as *const () as usize,
+                            );
+                        }
                         if first.is_some() {
                             let regular = a.label();
                             a.cmp_imm(RET0, 3);
@@ -4375,11 +4396,35 @@ fn emit_method_code(
                         };
                         a.mov(ARG0, MJ_VM);
                         load_fi_or_depth(&mut a, ARG1);
-                        a.mov_imm64(ARG2, iter as u64);
-                        a.mov_imm64(ARG3, dst as u64);
-                        a.mov_imm64(ARG4, key_tmp as u64);
-                        a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
-                        a.call_abs(CALL_TMP, jit_fe_fetch_r as *const () as usize);
+                        if let Operand::Tmp(row) = op.op2
+                            && ip + 1 < ops.len()
+                            && let Some(fetch) = super::abi::FirstFetch::new(op)
+                            && let Some(list) = PackedList::analyze(vm, oa, scope_id, abi, ip + 1)
+                            && list.source == row
+                            && list.owner.is_none()
+                            && list.writes.len() <= super::abi::FetchList::LIMIT
+                            && !jump_targets[ip + 1..list.end].contains(&true)
+                        {
+                            let columns = list
+                                .writes
+                                .iter()
+                                .map(|w| (w.index, w.tmp, w.dst))
+                                .collect();
+                            let plan = pinned_tables.pin(super::abi::FetchList { fetch, columns });
+                            a.mov_imm64(ARG2, plan as u64);
+                            a.call_abs(
+                                CALL_TMP,
+                                super::abi::jit_fe_fetch_list as *const () as usize,
+                            );
+                            a.cmp_imm(RET0, 3);
+                            a.b_cond(Cond::Eq, op_labels[list.end]);
+                        } else {
+                            a.mov_imm64(ARG2, iter as u64);
+                            a.mov_imm64(ARG3, dst as u64);
+                            a.mov_imm64(ARG4, key_tmp as u64);
+                            a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
+                            a.call_abs(CALL_TMP, jit_fe_fetch_r as *const () as usize);
+                        }
                         a.cmp_imm(RET0, 2);
                         a.b_cond(Cond::Eq, slow);
                         a.cmp_imm(RET0, 1);
@@ -4406,9 +4451,7 @@ fn emit_method_code(
                     if mode.is_frameless() {
                         if let Some(fe_idx) = fe_iter_tmps.iter().position(|&t| t == iter) {
                             let fe_off = OFF_FE_ITERS + (fe_idx as u32) * FE_ITER_STRIDE;
-                            a.add_imm(ARG0, SP, fe_off as u16);
-                            a.slot_addr(ARG1, MJ_SLOTS, iter);
-                            a.call_abs(CALL_TMP, jit_fe_finish_inline as *const () as usize);
+                            emit_finish_iterator(&mut a, abi, fe_off, iter);
                         } else {
                             emit_op_slow(
                                 &mut a,
@@ -4455,6 +4498,35 @@ fn emit_method_code(
                 emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, cv, slow);
                 let idx = (op.ext & crate::compile::stmt::STATIC_IDX_MASK) as u64;
                 let bind_ref = u64::from(op.ext & crate::compile::stmt::STATIC_BIND_REF != 0);
+                if let Some((count, references)) =
+                    capture_run(oa, ip, cv, idx as usize, &jump_targets)
+                {
+                    for offset in 1..count {
+                        emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, cv + offset as u32, slow);
+                    }
+                    a.mov(ARG0, MJ_VM);
+                    load_fi_or_depth(&mut a, ARG1);
+                    a.slot_addr(ARG2, MJ_SLOTS, cv);
+                    a.mov_imm64(ARG3, idx);
+                    a.mov_imm64(ARG4, count as u64);
+                    a.mov_imm64(ARG5, references);
+                    let helper = if mode.is_frameless() {
+                        super::abi::jit_bind_captures::<true> as *const ()
+                    } else {
+                        super::abi::jit_bind_captures::<false> as *const ()
+                    };
+                    a.call_abs(CALL_TMP, helper as usize);
+                    a.cbz(RET0, slow);
+                    bind_fused_interior(
+                        &mut a,
+                        mode,
+                        &mut slow_sites,
+                        &op_labels,
+                        ip + 1..ip + count,
+                    );
+                    ip += count;
+                    continue;
+                }
                 if mode.is_frameless() {
                     a.mov(ARG0, MJ_VM);
                     a.mov_imm64(ARG1, idx);
@@ -6064,6 +6136,37 @@ fn collect_jump_targets(oa: &OpArray) -> Vec<bool> {
         }
     }
     jump_targets
+}
+
+/// Captures have consecutive static indices. Require consecutive local
+/// destinations too, so a single range can be filled without aliasing.
+/// Ordinary static initializers and independent entries end the run.
+fn capture_run(
+    oa: &OpArray,
+    ip: usize,
+    cv: u32,
+    start: usize,
+    targets: &[bool],
+) -> Option<(usize, u64)> {
+    use crate::compile::stmt::{STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK};
+    let mut count = 0;
+    let mut references = 0;
+    for op in oa.ops[ip..].iter().take(u64::BITS as usize) {
+        if op.code != Opcode::BindStatic
+            || (count != 0 && targets[ip + count])
+            || op.op1 != Operand::Cv(cv + count as u32)
+            || op.ext & !(STATIC_IDX_MASK | STATIC_BIND_REF | STATIC_BIND_IMPLICIT) != 0
+            || (op.ext & STATIC_IDX_MASK) as usize != start + count
+            || !oa.statics.get(start + count)?.bound
+        {
+            break;
+        }
+        if op.ext & STATIC_BIND_REF != 0 {
+            references |= 1 << count;
+        }
+        count += 1;
+    }
+    (count >= 2).then_some((count, references))
 }
 
 /// A positional send consumes its TMP. Slot allocation can therefore reuse
@@ -10046,6 +10149,7 @@ fn emit_split_first(
 fn emit_virtual_inter_ops(
     a: &mut Assembler,
     abi: &ZvalAbi,
+    vm: &Vm<'_>,
     literals: &[Zval],
     inter_ops: &[VirtualInterOp],
     lbl_abort: Label,
@@ -10104,6 +10208,15 @@ fn emit_virtual_inter_ops(
                 }
                 // Both abort and success release produced_tmps. The destination
                 // was checked to contain no owner before the first conversion.
+                emit_identity_cast(
+                    a,
+                    Operand::Cv(*cv),
+                    *kind,
+                    *dst_tmp,
+                    Some(vm),
+                    done,
+                    lbl_stub_clone,
+                );
                 a.slot_addr(ARG0, MJ_SLOTS, *cv);
                 a.mov_imm64(ARG1, *kind as u64);
                 a.slot_addr(ARG2, MJ_SLOTS, *dst_tmp);
@@ -10587,6 +10700,35 @@ fn emit_fe_fetch_inline(
     a.bind(done);
 }
 
+/// A by-value array iterator owns one handle. Retire a shared handle
+/// directly and reset all cursor fields for reuse. A final array owner or
+/// a split-string snapshot can require real cleanup in the bridge.
+fn emit_finish_iterator(a: &mut Assembler, abi: &ZvalAbi, offset: u32, iter: u32) {
+    let fallback = a.label();
+    let clear = a.label();
+    let done = a.label();
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, iter, MJ_SCR3);
+    a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, OutsideMask(fallback));
+    a.ldr(MJ_SCR0, SP, offset);
+    a.cbz(MJ_SCR0, clear);
+    a.ldr(MJ_SCR1, MJ_SCR0, 0);
+    a.cmp_imm(MJ_SCR1, 1);
+    a.b_cond(Cond::Ls, fallback);
+    a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
+    a.str(MJ_SCR1, MJ_SCR0, 0);
+    a.bind(clear);
+    let zero = a.store_operand(MJ_SCR0, 0);
+    a.stp(zero, zero, SP, offset as i32);
+    a.stp(zero, zero, SP, offset as i32 + 16);
+    emit_store_undef(a, abi, MJ_SLOTS, iter);
+    a.b(done);
+    a.bind(fallback);
+    a.add_imm(ARG0, SP, offset as u16);
+    a.slot_addr(ARG1, MJ_SLOTS, iter);
+    a.call_abs(CALL_TMP, jit_fe_finish_inline as *const () as usize);
+    a.bind(done);
+}
+
 /// Successful array fetches produce an owned integer or string key. Consume
 /// it after the value write, retaining the ordinary Assign entry for aliases,
 /// destructor exits, complex destinations and interpreter re-entry.
@@ -10830,6 +10972,7 @@ fn emit_virtual_builtin_call(
     emit_virtual_inter_ops(
         a,
         abi,
+        vm,
         literals,
         &vcall.inter_ops,
         lbl_abort,
@@ -11667,6 +11810,7 @@ fn emit_virtual_user_call(
         emit_virtual_inter_ops(
             a,
             abi,
+            vm,
             literals,
             &ucall.inter_ops,
             lbl_abort,
@@ -11955,6 +12099,7 @@ fn emit_virtual_user_call(
             emit_virtual_inter_ops(
                 a,
                 abi,
+                vm,
                 literals,
                 &ucall.inter_ops,
                 lbl_abort,
@@ -12024,6 +12169,7 @@ fn emit_virtual_user_call(
     emit_virtual_inter_ops(
         a,
         abi,
+        vm,
         literals,
         &ucall.inter_ops,
         lbl_abort_post_closure,
@@ -12411,6 +12557,7 @@ fn emit_virtual_user_call(
                 emit_virtual_inter_ops(
                     a,
                     abi,
+                    vm,
                     literals,
                     &ucall.inter_ops,
                     lbl_abort,
@@ -14759,6 +14906,53 @@ fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>) {
     a.bind(fallback);
     a.mov_imm64(CALL_TMP, jit_assign_ref_slot as *const () as u64);
     a.br(CALL_TMP);
+}
+
+/// An identity cast owns a copy of a local, but can consume a temporary
+/// in place. The ordinary cast handles conversions, references and NaNs.
+/// A speculative string copy must still observe earlier allocation failures.
+fn emit_identity_cast(
+    a: &mut Assembler,
+    source: Operand,
+    kind: u32,
+    dst: u32,
+    speculative: Option<&Vm<'_>>,
+    done: Label,
+    clone: Label,
+) {
+    use crate::compile::expr::{CAST_ARRAY, CAST_BOOL, CAST_LONG, CAST_STRING};
+    let (Operand::Cv(slot) | Operand::Tmp(slot)) = source else {
+        return;
+    };
+    let abi = ZvalAbi::get();
+    let (tag, miss) = match kind {
+        CAST_STRING => (abi.str_tag_limit, Cond::Hs),
+        CAST_ARRAY => (abi.tag_arr, Cond::Ne),
+        CAST_LONG => (abi.tag_long, Cond::Ne),
+        CAST_BOOL => (abi.tag_bool, Cond::Ne),
+        _ => return,
+    };
+    let convert = a.label();
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, tag as u16);
+    a.b_cond(miss, convert);
+    let owned = matches!(kind, CAST_STRING | CAST_ARRAY);
+    if owned && let Some(vm) = speculative {
+        a.mov_imm64(MJ_SCR0, vm.safepoint.as_ptr() as u64);
+        a.ldrb(MJ_SCR0, MJ_SCR0, 0);
+        a.cbnz_w(MJ_SCR0, convert);
+    }
+    if slot != dst {
+        a.ldp_slot(RET0, RET1, MJ_SLOTS, slot, MJ_SCR3);
+        if matches!(source, Operand::Tmp(_)) {
+            emit_store_undef(a, abi, MJ_SLOTS, slot);
+        } else if owned {
+            a.bl(clone);
+        }
+        a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+    }
+    a.b(done);
+    a.bind(convert);
 }
 
 fn emit_guard_scalar_slot(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, slow: Label) {

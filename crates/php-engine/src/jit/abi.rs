@@ -5236,6 +5236,55 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
     fetch_framed::<false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0)
 }
 
+/// Destructuring a fetched row into locals. Each column records the integer
+/// key, the intermediate FETCH_LIST_R temporary and the assignment target.
+pub(super) struct FetchList {
+    pub(super) fetch: FirstFetch,
+    pub(super) columns: Box<[(u32, u32, u32)]>,
+}
+
+impl FetchList {
+    pub(super) const LIMIT: usize = 8;
+}
+
+/// Commit FETCH exactly once. On a projection miss return 0 to continue at
+/// the first list read, with the original row and key still in their slots.
+/// Return 3 when the list assignments are complete. FREE still owns the row.
+pub(super) extern "C" fn jit_fe_fetch_list(vm: &mut Vm<'_>, fi: usize, plan: &FetchList) -> usize {
+    use crate::vm::execute::slot_is_safe_overwrite;
+    let f = &plan.fetch;
+    let result = fetch_framed::<false>(vm, fi, f.iter, f.dst, f.key, true);
+    if result != 0
+        || vm.jit_has_pending_events()
+        || vm.timer.armed()
+        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+    {
+        return result;
+    }
+    let slots = &mut vm.frames[fi].slots;
+    let Zval::Arr(row) = &slots[f.dst as usize] else {
+        return 0;
+    };
+    // Stage only values whose speculative release cannot enqueue a root
+    // or run user code. Preserve ordered writes and diagnostics on fallback.
+    let mut values = [const { Zval::Undef }; FetchList::LIMIT];
+    for (&(index, tmp, dst), value) in plan.columns.iter().zip(&mut values) {
+        if !slots[tmp as usize].is_undef() || !slot_is_safe_overwrite(&slots[dst as usize]) {
+            return 0;
+        }
+        let Some(Some(copy)) = row.query_int(i64::from(index), |v| {
+            (!v.is_undef() && slot_is_safe_overwrite(v)).then(|| v.clone())
+        }) else {
+            return 0;
+        };
+        *value = copy;
+    }
+    for (&(_, _, dst), value) in plan.columns.iter().zip(values) {
+        slots[dst as usize] = value;
+    }
+    3
+}
+
 /// A fused first step must not run PHP or commit an exhausted SPL cursor.
 /// The ordinary FETCH entry remains available on every miss.
 #[inline(always)]
@@ -5341,8 +5390,9 @@ fn fetch_framed<const INITIAL: bool>(
 }
 
 /// Reset a framed array iterator. Return 0 to fetch normally, 1 on
-/// exhaustion, 2 to replay RESET, or 3 after also committing FETCH.
-pub(super) unsafe extern "C" fn jit_fe_reset_r_framed(
+/// exhaustion, 2 to replay RESET, 3 after also committing FETCH, or 4
+/// when an empty array has no matching iterator or temporary to free.
+pub(super) unsafe extern "C" fn jit_fe_reset_r_framed<const MATCHING_FREE: bool>(
     vm: *mut Vm<'_>,
     fi: usize,
     src_slot: *mut Zval,
@@ -5360,6 +5410,15 @@ pub(super) unsafe extern "C" fn jit_fe_reset_r_framed(
                 return 2;
             }
             *slot = Zval::Undef;
+        }
+        if MATCHING_FREE {
+            let vm = unsafe { &*vm };
+            let frame = &vm.frames[fi];
+            if frame.slots[iter_tmp as usize].is_undef()
+                && !frame.iters().iter().any(|(id, _)| *id == iter_tmp)
+            {
+                return 4;
+            }
         }
         return 1;
     }
@@ -5426,6 +5485,64 @@ pub(crate) unsafe extern "C" fn jit_fe_free_framed(
     drop(popped);
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
         vm.run_dtors_safe();
+    }
+    1
+}
+
+/// Bind consecutive lexical captures under a single closure borrow. Validate
+/// the entire run before cloning so a missing capture can replay the first
+/// BIND_STATIC without undoing any refcounts or publishing a GC root.
+///
+/// # Safety
+/// The emitter supplies a distinct range of scalar local slots, and the
+/// active closure is pinned by its caller for the duration of the call.
+pub(super) unsafe extern "C" fn jit_bind_captures<const FRAMELESS: bool>(
+    vm: &Vm<'_>,
+    fi: usize,
+    dst: *mut Zval,
+    start: usize,
+    count: usize,
+    references: u64,
+) -> usize {
+    if vm.jit_has_pending_events()
+        || vm.timer.armed()
+        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+    {
+        return 0;
+    }
+    let obj = if FRAMELESS {
+        let Some(obj) = (unsafe { (vm.active_closure_obj as *const ZObject).as_ref() }) else {
+            return 0;
+        };
+        obj
+    } else {
+        let Some(obj) = vm.frames[fi].closure.as_ref() else {
+            return 0;
+        };
+        obj
+    };
+    let Ok(extra) = obj.extra.try_borrow() else {
+        return 0;
+    };
+    let crate::object::Extra::Closure(data) = &*extra else {
+        return 0;
+    };
+    let Ok(statics) = data.statics.try_borrow() else {
+        return 0;
+    };
+    let Some(values) = statics.get(start..start + count) else {
+        return 0;
+    };
+    if values
+        .iter()
+        .enumerate()
+        .any(|(i, value)| value.is_undef() || (references & (1 << i) != 0 && !value.is_ref()))
+    {
+        return 0;
+    }
+    let slots = unsafe { std::slice::from_raw_parts_mut(dst, count) };
+    for (slot, value) in slots.iter_mut().zip(values) {
+        *slot = value.clone();
     }
     1
 }
@@ -7157,12 +7274,6 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
     }
     unsafe { out.write(res) };
     1
-}
-
-/// Fast `AssertCheck`: returns `1` if `zend.assertions == 1`, `0` otherwise.
-pub(crate) unsafe extern "C" fn jit_assertions_enabled(vm: *const Vm<'_>) -> usize {
-    let vm = unsafe { &*vm };
-    usize::from(vm.assertions == 1)
 }
 
 /// Silence unused import warnings for items used by loop_jit / func_jit.
