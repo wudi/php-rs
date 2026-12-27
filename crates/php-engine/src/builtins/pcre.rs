@@ -110,11 +110,23 @@ impl Pce {
     }
 }
 
+// Boolean matches have no captures to publish. Keep short subjects inline
+// so a cache entry never affects PHP string ownership or copy-on-write.
+const SHORT_SUBJECT: usize = 32;
+
+struct PredicateResult {
+    pattern: std::rc::Weak<Pce>,
+    bytes: [u8; SHORT_SUBJECT],
+    len: u8,
+    matched: bool,
+}
+
 struct Globals {
     cache: FastIndexMap<Vec<u8>, Rc<Pce>>,
     /// Small pointer-identity MRU ring for `ZStr` regex patterns (cleared on
     /// request reset and cache eviction so `ZStr::ptr_eq` is always sound).
     mru: Vec<(ZStr, Rc<Pce>)>,
+    predicates: [Option<PredicateResult>; 16],
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     applied_limits: Option<(u32, u32, bool)>,
@@ -151,6 +163,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
             Globals {
                 cache: FastIndexMap::default(),
                 mru: Vec::with_capacity(16),
+                predicates: Default::default(),
                 cctx,
                 mctx,
                 applied_limits: None,
@@ -234,6 +247,8 @@ fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
     if g.applied_limits == Some((bt, rl, jit)) {
         return g.mctx;
     }
+    // Even an ordinary non-match can become a limit error.
+    g.predicates.fill_with(|| None);
     unsafe {
         pcre2_set_match_limit_8(g.mctx, bt);
         pcre2_set_depth_limit_8(g.mctx, rl);
@@ -549,6 +564,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         if g.cache.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
             g.mru.clear();
+            g.predicates.fill_with(|| None);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.cache.retain(|_, v| {
                 if num_clean > 0 && Rc::strong_count(v) == 1 {
@@ -674,13 +690,14 @@ fn lookup_cached_zstr(g: &mut Globals, regex: &ZStr) -> Option<Rc<Pce>> {
 }
 
 /// Check the locale, look up the pattern and apply live limits in one
-/// thread-local access. Release the borrow before using the match data.
+/// thread-local access. Only non-reentrant work may run under this borrow.
 #[inline]
-fn cached_pattern(
+fn with_cached_pattern<R>(
     vm: &Vm,
     regex: &ZStr,
     lookup: impl FnOnce(&mut Globals, &ZStr) -> Option<Rc<Pce>>,
-) -> Option<(Rc<Pce>, *mut pcre2_match_context_8)> {
+    use_pattern: impl FnOnce(&mut Globals, Rc<Pce>) -> Option<R>,
+) -> Option<R> {
     if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR {
         return None;
     }
@@ -691,8 +708,18 @@ fn cached_pattern(
         }
         let g = state.globals.as_mut()?;
         let pce = lookup(g, regex)?;
-        Some((pce, apply_match_limits(vm, g)))
+        apply_match_limits(vm, g);
+        use_pattern(g, pce)
     })
+}
+
+#[inline]
+fn cached_pattern(
+    vm: &Vm,
+    regex: &ZStr,
+    lookup: impl FnOnce(&mut Globals, &ZStr) -> Option<Rc<Pce>>,
+) -> Option<(Rc<Pce>, *mut pcre2_match_context_8)> {
+    with_cached_pattern(vm, regex, lookup, |g, pce| Some((pce, g.mctx)))
 }
 
 /// A cached replacement can return the original string on a clean miss.
@@ -712,21 +739,42 @@ pub(crate) fn replacement_misses(vm: &Vm, regex: &ZStr, subject: &ZStr) -> bool 
 /// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
 /// patterns with zero Frame/Arguments/ZArray allocation.
 pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
-    let (pce, context) = cached_pattern(vm, regex, lookup_cached_zstr)?;
-    let options = if pce.utf() && !subject.is_ascii() {
-        0
-    } else {
-        PCRE2_NO_UTF_CHECK
-    };
-    let mut m = Matcher::with_context(&pce, subject, context);
-    let rc = m.first(0, options);
-    if rc >= 0 {
-        Some(Zval::Long(1))
-    } else if rc == PCRE2_ERROR_NOMATCH {
-        Some(Zval::Long(0))
-    } else {
-        None
-    }
+    with_cached_pattern(vm, regex, lookup_cached_zstr, |g, pce| {
+        // The index only selects a candidate. Weak keeps the pattern's
+        // address reserved, and the full subject comparison includes NULs.
+        let cacheable = !pce.jit && subject.len() <= SHORT_SUBJECT;
+        let index =
+            (regex.len() ^ subject.len() ^ usize::from(subject.first().copied().unwrap_or(0)))
+                % g.predicates.len();
+        if cacheable
+            && let Some(entry) = &g.predicates[index]
+            && entry.pattern.as_ptr() == Rc::as_ptr(&pce)
+            && &entry.bytes[..usize::from(entry.len)] == subject
+        {
+            return Some(Zval::Long(entry.matched.into()));
+        }
+        let options = if pce.utf() && !subject.is_ascii() {
+            0
+        } else {
+            PCRE2_NO_UTF_CHECK
+        };
+        let rc = Matcher::with_context(&pce, subject, g.mctx).first(0, options);
+        if rc < 0 && rc != PCRE2_ERROR_NOMATCH {
+            return None;
+        }
+        let matched = rc >= 0;
+        if cacheable {
+            let mut bytes = [0; SHORT_SUBJECT];
+            bytes[..subject.len()].copy_from_slice(subject);
+            g.predicates[index] = Some(PredicateResult {
+                pattern: Rc::downgrade(&pce),
+                bytes,
+                len: subject.len() as u8,
+                matched,
+            });
+        }
+        Some(Zval::Long(matched.into()))
+    })
 }
 
 /// Frameless fast path for 3/4/5-arg `preg_match($regex, $subject, $matches [, $flags [, $offset]])`.
@@ -869,6 +917,7 @@ pub fn reset() {
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
             globals.mru.clear();
+            globals.predicates.fill_with(|| None);
         }
     });
 }

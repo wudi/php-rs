@@ -67,12 +67,41 @@ impl Frame {
 }
 
 impl Call {
+    /// A supplied variadic tail has no defaults to materialize. Reuse the
+    /// fixed signature checks, but recheck parser overrides at the actual
+    /// arity. Leave conversions and callable validation to the framed parser.
+    fn plain_variadic_args(&self) -> bool {
+        let func = &self.func;
+        let n = self.args.len();
+        let fixed = func.num_params();
+        debug_assert!(func.is_variadic() && n > fixed);
+        if !func.plain_builtin_arity(fixed) || crate::builtins::zpp_arity(func, n).is_some() {
+            return false;
+        }
+        self.args.iter().enumerate().all(|(i, value)| {
+            let param = &func.params[i.min(fixed)];
+            !matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+                && (i < fixed || !crate::builtins::zpp_path_arg(func, i + 1))
+                && crate::builtins::zpp_arg_override(func, i + 1, n).is_none()
+                && param
+                    .ty
+                    .as_ref()
+                    .is_none_or(|ty| ty.accepts_scalar(value.ty()))
+        })
+    }
+
     /// Inspect the contiguous arguments before installing the internal frame.
     /// Stop at the first coercion: a callback may change later references.
     #[inline]
     fn checked_builtin_prefix(&self, vm: &Vm) -> Option<usize> {
         let n = self.args.len();
-        if self.has_named || self.named.is_some() || !self.func.plain_builtin_arity(n) {
+        if self.has_named || self.named.is_some() {
+            return None;
+        }
+        if self.func.is_variadic() && n > self.func.num_params() {
+            return self.plain_variadic_args().then_some(n);
+        }
+        if !self.func.plain_builtin_arity(n) {
             return None;
         }
         for (i, (value, param)) in self.args.iter().zip(&self.func.params).enumerate() {
@@ -3094,9 +3123,10 @@ impl Vm<'_> {
     #[inline]
     fn fill_builtin_defaults(frame: &mut Frame) {
         let n = frame.num_args as usize;
-        frame
-            .args
-            .push_defaults(&frame.func.params[n..frame.func.num_params()]);
+        let fixed = frame.func.num_params();
+        if n < fixed {
+            frame.args.push_defaults(&frame.func.params[n..fixed]);
+        }
     }
 
     /// Both entry paths have installed the frame and completed ZPP. Keep

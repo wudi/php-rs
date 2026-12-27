@@ -313,12 +313,26 @@ fn array_merge_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn array_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let mut out = (*arr(args, 0)).clone();
-    for a in args.slice(1..).iter() {
-        if let Zval::Arr(a) = a.deref() {
-            for (k, v) in a.iter() {
-                out.set(k.clone(), v.clone());
+    let mut out = match args.copy_value(0) {
+        Some(Zval::Arr(first)) => {
+            // array.c:4300 can reuse a mutable temporary. With no entries
+            // to replace, the frame and this local are its only owners.
+            if ArrayHandle::strong_count(&first) == 2
+                && !first.is_immutable()
+                && (1..args.len())
+                    .all(|i| matches!(args.deref_value(i), Some(Zval::Arr(a)) if a.is_empty()))
+            {
+                return Zval::Arr(first);
             }
+            (*first).clone()
+        }
+        _ => (*arr(args, 0)).clone(),
+    };
+    // Only the destination changes. Read each source under one borrow and
+    // preserve numeric keys and reference wrappers when copying values.
+    for i in 1..args.len() {
+        if let Some(Zval::Arr(a)) = args.deref_value(i) {
+            a.for_each_entry(|k, v| out.set(k.clone(), v.clone()));
         }
     }
     Zval::arr(out)
