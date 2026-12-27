@@ -2172,6 +2172,29 @@ pub(crate) unsafe extern "C" fn jit_byte_table<const TRANSLATE: bool>(
     1
 }
 
+/// The search and replacement arguments are constant arrays of strings
+/// or a string replacement. A possible match needs the full ordered loop.
+pub(crate) extern "C" fn jit_replace_miss(
+    input: &Zval,
+    starts: &[u8; 256],
+    out: &mut std::mem::MaybeUninit<Zval>,
+    vm: &Vm<'_>,
+) -> usize {
+    let Zval::Str(s) = input else { return 0 };
+    if !vm.can_enter_direct_call()
+        || !vm.can_omit_prefix_frame()
+        || s.iter().any(|&b| starts[b as usize] != 0)
+    {
+        return 0;
+    }
+    out.write(Zval::Str(if s.is_empty() {
+        ZStr::interned_empty()
+    } else {
+        s.clone()
+    }));
+    1
+}
+
 /// Fast `Clone` of a plain object directly from `*const ZObject` (`clone $this`).
 pub(crate) unsafe extern "C" fn jit_clone_this_obj(
     this_ptr: *const ZObject,
@@ -2753,6 +2776,29 @@ pub(crate) unsafe extern "C" fn jit_fetch_static_prop_r(
     1
 }
 
+pub(crate) extern "C" fn jit_func_num_args(vm: &Vm<'_>, fi: usize) -> usize {
+    vm.frames[fi].num_args as usize
+}
+
+fn read_long(value: &Zval) -> Option<i64> {
+    match value {
+        Zval::Long(n) => Some(*n),
+        Zval::Ref(r) => match &*r.0.val.try_borrow().ok()? {
+            Zval::Long(n) => Some(*n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Both operands are locals. Return 2 without consuming either on a miss.
+pub(crate) extern "C" fn jit_identical_longs(a: &Zval, b: &Zval) -> usize {
+    match (read_long(a), read_long(b)) {
+        (Some(x), Some(y)) => usize::from(x == y),
+        _ => 2,
+    }
+}
+
 /// Handle boolean operands, mixed numbers and overflowing integer pairs
 /// using the same conversions as the interpreter.
 pub(crate) unsafe extern "C" fn jit_num_arith(
@@ -2760,6 +2806,7 @@ pub(crate) unsafe extern "C" fn jit_num_arith(
     b: *const Zval,
     kind: usize,
     out: *mut Zval,
+    cv_mask: usize,
 ) -> usize {
     use crate::opcode::Opcode;
     let code = match kind {
@@ -2768,8 +2815,20 @@ pub(crate) unsafe extern "C" fn jit_num_arith(
         2 => Opcode::Mul,
         _ => return 0,
     };
-    let Some(result) = crate::vm::ops::plain_numeric_result(code, unsafe { &*a }, unsafe { &*b })
-    else {
+    // Only CVs survive the operation. A reference in a temporary must
+    // take the VM path so its owner is released at the usual point.
+    let (a, b) = unsafe { (&*a, &*b) };
+    let local = |v: &Zval, bit| match v {
+        Zval::Ref(_) if cv_mask & bit != 0 => read_long(v).map(Zval::Long),
+        _ => None,
+    };
+    let left = local(a, 1);
+    let right = local(b, 2);
+    let Some(result) = crate::vm::ops::plain_numeric_result(
+        code,
+        left.as_ref().unwrap_or(a),
+        right.as_ref().unwrap_or(b),
+    ) else {
         return 0;
     };
     unsafe { out.write(result) };

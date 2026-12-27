@@ -34,3 +34,19 @@ $listeners = [
 for ($i = 0; $i < 140; ++$i) {
     dispatchListeners($listeners, $i, 'arg' . ($i % 11), (object) ['id' => $i]);
 }
+
+class BaseArity {}
+class Arity extends BaseArity {
+    public function inspect($item = null, $optional = 10) {
+        return [func_num_args(), $item instanceof self, $item instanceof parent, $item instanceof static];
+    }
+}
+class DerivedArity extends Arity {}
+function arities($receiver, $item) {
+    return [$receiver->inspect(), $receiver->inspect($item), $receiver->inspect($item, 0, 42)];
+}
+$receiver = new DerivedArity();
+for ($i = 0; $i < 300; ++$i) arities($receiver, $receiver);
+foreach ([new BaseArity(), new Arity(), $receiver, null] as $item) {
+    var_dump(arities($receiver, $item), $receiver->inspect(optional: 3));
+}

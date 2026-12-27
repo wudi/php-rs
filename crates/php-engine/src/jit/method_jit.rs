@@ -41,15 +41,16 @@ use super::abi::{
     jit_fe_fetch_r, jit_fe_fetch_r_inline, jit_fe_finish_inline, jit_fe_free_framed,
     jit_fe_free_inline, jit_fe_reset_r_framed, jit_fe_reset_r_inline, jit_fetch_class_name,
     jit_fetch_constant, jit_fetch_dim_r, jit_fetch_obj_r_poly, jit_fetch_static_prop_r,
-    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_init_array, jit_instanceof_ce,
-    jit_instanceof_dynamic, jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj,
-    jit_new_plain_obj, jit_note_obj_possible_root, jit_note_overflow_at, jit_num_arith,
-    jit_prepare_closure_call_pic, jit_prepare_method_call, jit_reference_matches,
-    jit_reset_frameless_slots, jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp,
-    jit_send_positional_framed, jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw,
-    jit_str_len1_truthy, jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256,
-    jit_strtolower, jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow,
-    jit_unset_dim, jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
+    jit_frameless_materialize, jit_free_vm_stack_slots_slow, jit_func_num_args,
+    jit_identical_longs, jit_init_array, jit_instanceof_ce, jit_instanceof_dynamic,
+    jit_is_callable_obj, jit_isset_dim, jit_new_initialized_obj, jit_new_plain_obj,
+    jit_note_obj_possible_root, jit_note_overflow_at, jit_num_arith, jit_prepare_closure_call_pic,
+    jit_prepare_method_call, jit_reference_matches, jit_reset_frameless_slots,
+    jit_resume_materialized_parent, jit_rope_op, jit_scalar_cmp, jit_send_positional_framed,
+    jit_static_return_matches, jit_step_ref_long, jit_str_eq_raw, jit_str_len1_truthy,
+    jit_str_starts_with, jit_strcspn_memchr, jit_strpos, jit_strspn_mask256, jit_strtolower,
+    jit_strtr_3arg, jit_substr, jit_substr_compare, jit_type_check_slow, jit_unset_dim,
+    jit_unset_obj_dim_pic, jit_zval_clone_raw, jit_zval_drop_raw_framed,
     jit_zval_drop_raw_frameless,
 };
 use super::arch::{
@@ -547,9 +548,10 @@ pub(crate) fn is_frameless_eligible(func: &FuncRef, oa: &OpArray) -> bool {
     if collect_fe_iter_tmps(oa).is_none() {
         return false;
     }
-    // Reject functions that inspect their own call frame (`func_num_args`, `func_get_args`, `debug_backtrace`).
+    // The dedicated FuncNumArgs opcode can use the packed call information.
+    // Other forms of frame inspection still require a real frame.
     for op in &oa.ops {
-        if matches!(op.code, Opcode::FuncNumArgs | Opcode::FuncGetArgs) {
+        if op.code == Opcode::FuncGetArgs {
             return false;
         }
         if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName)
@@ -2208,6 +2210,26 @@ fn emit_method_code(
                         lbl_exit_frame_done_no_cleanup,
                     );
                 }
+                ip += 1;
+            }
+
+            Opcode::FuncNumArgs if let Operand::Tmp(dst) = op.result => {
+                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
+                if mode.is_frameless() {
+                    // pack_frameless_call stores the supplied count in bits 32..48,
+                    // including an extra argument but excluding default values.
+                    load_fi_or_depth(&mut a, RET0);
+                    a.lsr_imm(RET0, RET0, 32);
+                    a.mov_imm64(MJ_SCR1, u16::MAX as u64);
+                    a.and(RET0, RET0, MJ_SCR1);
+                } else {
+                    a.mov(ARG0, MJ_VM);
+                    load_fi_or_depth(&mut a, ARG1);
+                    a.call_abs(CALL_TMP, jit_func_num_args as *const () as usize);
+                }
+                a.mov_imm64(RET1, abi.raw_long_tag_word);
+                a.stp_slot(RET1, RET0, MJ_SLOTS, dst, MJ_SCR3);
                 ip += 1;
             }
 
@@ -4191,6 +4213,8 @@ fn emit_method_code(
             | Opcode::Sub
             | Opcode::Mul
             | Opcode::Mod
+            | Opcode::Sl
+            | Opcode::Sr
             | Opcode::BwAnd
             | Opcode::BwOr
             | Opcode::BwXor => {
@@ -4256,6 +4280,17 @@ fn emit_method_code(
                             a.smod_checked(MJ_SCR0, MJ_SCR0, MJ_SCR1, MJ_SCR2, lbl_num_fallback);
                             a.mov(MJ_SCR2, MJ_SCR0);
                         }
+                        Opcode::Sl | Opcode::Sr => {
+                            // Native shifts mask the count. Leave negative and
+                            // oversized counts to PHP's shift handler.
+                            a.cmp_imm(MJ_SCR1, 64);
+                            a.b_cond(Cond::Hs, slow);
+                            if op.code == Opcode::Sl {
+                                a.lslv(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                            } else {
+                                a.asrv(MJ_SCR2, MJ_SCR0, MJ_SCR1);
+                            }
+                        }
                         Opcode::BwAnd => a.and(MJ_SCR2, MJ_SCR0, MJ_SCR1),
                         Opcode::BwOr => a.orr(MJ_SCR2, MJ_SCR0, MJ_SCR1),
                         _ => a.eor(MJ_SCR2, MJ_SCR0, MJ_SCR1),
@@ -4279,6 +4314,9 @@ fn emit_method_code(
                         emit_operand_ptr(&mut a, op.op2, ARG1);
                         a.mov_imm64(ARG2, fk);
                         a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                        let cv_mask = u64::from(matches!(op.op1, Operand::Cv(_)))
+                            | (u64::from(matches!(op.op2, Operand::Cv(_))) << 1);
+                        a.mov_imm64(ARG4, cv_mask);
                         a.call_abs(CALL_TMP, jit_num_arith as *const () as usize);
                         a.cbz(RET0, slow);
                         if let Operand::Tmp(t) = op.op1
@@ -4514,6 +4552,20 @@ fn emit_method_code(
                 // Even when RHS is unresolved, emit the 2-instruction non-object fast path FIRST
                 // (`$arr instanceof ArrayAccess` -> false in 2 insns, ZERO materialization!).
                 let cached_ce_id = oa.cached_class(ip).map(|ce| ce.id).or_else(|| {
+                    if op.op2.is_unused() {
+                        // The compiled scope is guarded at entry. Late static
+                        // binding still depends on the actual called class.
+                        return match op.ext {
+                            fetch_class::SELF => scope_id,
+                            fetch_class::PARENT => {
+                                crate::class::query_class_by_id(scope_id?, |ce| {
+                                    ce.parent.as_ref().map(|parent| parent.id)
+                                })
+                                .flatten()
+                            }
+                            _ => None,
+                        };
+                    }
                     if let Operand::Const(ci) = op.op2
                         && let Some(Zval::Str(cname)) = literals.get(ci as usize)
                     {
@@ -5445,19 +5497,23 @@ fn constant_byte_table(
     targets: &[bool],
 ) -> Option<(usize, Operand, [u8; 256])> {
     let ops = &oa.ops;
-    let first = ops.get(init + 1)?;
-    if !matches!(
-        first.code,
-        Opcode::SendVar | Opcode::SendVarEx | Opcode::SendVal
-    ) || !matches!(first.op1, Operand::Cv(_) | Operand::Const(_))
-        || !first.op2.is_unused()
-    {
-        return None;
-    }
-
-    let mut ip = init + 2;
+    let input_at = |ip: usize| {
+        let send = ops.get(ip)?;
+        (matches!(
+            send.code,
+            Opcode::SendVar | Opcode::SendVarEx | Opcode::SendVal
+        ) && matches!(send.op1, Operand::Cv(_) | Operand::Const(_))
+            && send.op2.is_unused())
+        .then_some(send.op1)
+    };
+    // str_replace takes its subject after both constant arguments.
+    let mut ip = if builtin == FastBuiltin::StrReplace {
+        init + 1
+    } else {
+        init + 2
+    };
     let mut temp = None;
-    let mut next_string = || {
+    let mut next_literal = || {
         let op = ops.get(ip)?;
         let value = if op.code == Opcode::FetchClassConstant
             && op.jmp != 0
@@ -5487,15 +5543,40 @@ fn constant_byte_table(
             return None;
         }
         ip += 1;
-        let Zval::Str(string) = value else {
-            return None;
-        };
-        Some(string)
+        Some(value)
     };
-    let from = next_string()?;
-    let table = match builtin {
-        FastBuiltin::Strtr => {
-            let to = next_string()?;
+    let from = next_literal()?;
+    let table = match (builtin, from) {
+        (FastBuiltin::StrReplace, Zval::Arr(terms)) => {
+            // If no search string can start, later substitutions cannot
+            // cascade. Conversions can run PHP, so require plain strings.
+            let mut table = [0; 256];
+            terms
+                .try_for_each_entry(|_, term| {
+                    let Zval::Str(term) = term else {
+                        return Err(());
+                    };
+                    if let Some(&first) = term.first() {
+                        table[first as usize] = 1;
+                    }
+                    Ok(())
+                })
+                .ok()?;
+            match next_literal()? {
+                Zval::Str(_) => {}
+                Zval::Arr(values) => values
+                    .try_for_each_entry(|_, value| {
+                        matches!(value, Zval::Str(_)).then_some(()).ok_or(())
+                    })
+                    .ok()?,
+                _ => return None,
+            }
+            table
+        }
+        (FastBuiltin::Strtr, Zval::Str(from)) => {
+            let Zval::Str(to) = next_literal()? else {
+                return None;
+            };
             // A single pair uses the byte-search path, which also copies
             // on a match when source and replacement are identical.
             if from.len().min(to.len()) < 2 {
@@ -5503,7 +5584,7 @@ fn constant_byte_table(
             }
             crate::builtins::string::translation_table(&from, &to)
         }
-        FastBuiltin::Strpbrk if !from.is_empty() => {
+        (FastBuiltin::Strpbrk, Zval::Str(from)) if !from.is_empty() => {
             let mut table = [0; 256];
             for &byte in from.as_bytes() {
                 table[byte as usize] = 1;
@@ -5512,6 +5593,15 @@ fn constant_byte_table(
         }
         _ => return None,
     };
+    let input = if builtin == FastBuiltin::StrReplace {
+        let subject = input_at(ip)?;
+        ip += 1;
+        subject
+    } else {
+        input_at(init + 1)?
+    };
+    // Require DO_FCALL immediately after the last argument. In particular,
+    // a fourth str_replace argument needs a write to the count variable.
     let call = ops.get(ip)?;
     // The result guard also protects the elided temporary, if any.
     if call.code != Opcode::DoFcall
@@ -5522,7 +5612,7 @@ fn constant_byte_table(
     {
         return None;
     }
-    Some((ip, first.op1, table))
+    Some((ip, input, table))
 }
 
 fn positional_cast(
@@ -5627,8 +5717,15 @@ fn analyze_virtual_builtin_calls(
         }
 
         if let BuiltinDispatch::Fast(builtin) = dispatch
-            && matches!(builtin, FastBuiltin::Strtr | FastBuiltin::Strpbrk)
-            && func.accepts_positional_values(if builtin == FastBuiltin::Strtr { 3 } else { 2 })
+            && matches!(
+                builtin,
+                FastBuiltin::Strtr | FastBuiltin::Strpbrk | FastBuiltin::StrReplace
+            )
+            && func.accepts_positional_values(if builtin == FastBuiltin::Strpbrk {
+                2
+            } else {
+                3
+            })
             && let Some((end, input, table)) =
                 constant_byte_table(oa, scope_id, builtin, i, jump_targets)
         {
@@ -9056,6 +9153,10 @@ fn emit_virtual_builtin_call(
                 let helper = match builtin {
                     FastBuiltin::Strtr => jit_byte_table::<true> as *const (),
                     FastBuiltin::Strpbrk => jit_byte_table::<false> as *const (),
+                    FastBuiltin::StrReplace => {
+                        a.mov(ARG3, MJ_VM);
+                        super::abi::jit_replace_miss as *const ()
+                    }
                     _ => unreachable!(),
                 };
                 a.call_abs(CALL_TMP, helper as usize);
@@ -12264,14 +12365,13 @@ fn emit_strict_identity(
     a.uxtb(MJ_SCR5, MJ_SCR2);
     a.uxtb(MJ_SCR4, MJ_SCR0);
 
-    a.cmp_w_imm(MJ_SCR4, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, slow);
-    a.cmp_w_imm(MJ_SCR4, abi.tag_ref as u16);
-    a.b_cond(Cond::Eq, slow);
-    a.cmp_w_imm(MJ_SCR5, abi.tag_undef as u16);
-    a.b_cond(Cond::Eq, slow);
-    a.cmp_w_imm(MJ_SCR5, abi.tag_ref as u16);
-    a.b_cond(Cond::Eq, slow);
+    let ref_pair = matches!((op1, op2), (Operand::Cv(_), Operand::Cv(_))).then(|| a.label());
+    for tag in [MJ_SCR4, MJ_SCR5] {
+        a.cmp_w_imm(tag, abi.tag_undef as u16);
+        a.b_cond(Cond::Eq, slow);
+        a.cmp_w_imm(tag, abi.tag_ref as u16);
+        a.b_cond(Cond::Eq, ref_pair.unwrap_or(slow));
+    }
 
     let lbl_op1_not_str = a.label();
     a.cmp_w_imm(MJ_SCR4, abi.str_tag_limit as u16);
@@ -12337,6 +12437,17 @@ fn emit_strict_identity(
     a.cmp(MJ_SCR1, MJ_SCR3);
     a.b_cond(Cond::Eq, lbl_eq);
     a.b(lbl_ne);
+
+    if let Some(label) = ref_pair {
+        a.bind(label);
+        emit_operand_ptr(a, op1, ARG0);
+        emit_operand_ptr(a, op2, ARG1);
+        a.call_abs(CALL_TMP, jit_identical_longs as *const () as usize);
+        a.cmp_imm(RET0, 2);
+        a.b_cond(Cond::Eq, slow);
+        a.cbnz(RET0, lbl_eq);
+        a.b(lbl_ne);
+    }
 }
 
 fn typecheck_fast_tag_mask(abi: &ZvalAbi, ext: u32) -> Option<u32> {

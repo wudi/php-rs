@@ -76,3 +76,29 @@ $copy = identical_pair($source);
 debug_zval_dump($source);
 $shared = unchanged($source);
 debug_zval_dump($source);
+
+class Replacements {
+    private const TERMS = ['', 'ab', 'b', "\0", "\xff"];
+    public static function normalize($s) {
+        return str_replace(self::TERMS, '.', $s);
+    }
+}
+function substitute($s) {
+    return str_replace(['a', 'b', 'cd'], ['b', 'xy'], $s);
+}
+function counted($s) {
+    $count = -1;
+    $result = str_replace(['a', 'b'], '!', $s, $count);
+    return [$result, $count];
+}
+for ($i = 0; $i < 300; ++$i) {
+    Replacements::normalize('xyz');
+    substitute('xyz');
+    counted('xyz');
+}
+foreach (['', 'xyz', 'a', 'abcd', "\0\xff", 123, ['xyz', 'abc'], new StringInput()] as $s) {
+    var_dump(Replacements::normalize($s), substitute($s), counted($s));
+}
+$source = str_repeat('z', 12);
+$copy = substitute($source);
+debug_zval_dump($source);
