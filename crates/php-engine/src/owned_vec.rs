@@ -205,9 +205,9 @@ impl OwnedVec<crate::array::Bucket> {
     }
 
     #[inline(always)]
-    pub(crate) fn clone_hash_scalars_memcpy(&self, capacity: usize) -> Self {
+    pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         Self {
-            values: self.values.clone_hash_scalars_memcpy(capacity),
+            values: self.values.clone_hash_scalars(capacity),
         }
     }
 

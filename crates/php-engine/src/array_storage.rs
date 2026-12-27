@@ -88,6 +88,19 @@ impl<T: ArrayPayload> ArraySlot<T> {
     }
 }
 
+impl ArraySlot<crate::array::Key> {
+    /// Scalar bucket copies and releases run only before any slot promotion.
+    /// Match the inline payload directly, without following a read handle.
+    #[inline(always)]
+    pub(crate) fn inline_string_key(&self) -> Option<&crate::zval::ZStr> {
+        match &self.0 {
+            Repr::Inline(crate::array::Key::Str(s)) => Some(s),
+            Repr::Inline(crate::array::Key::Int(_)) => None,
+            _ => unreachable!("expected an unpromoted array key"),
+        }
+    }
+}
+
 impl ArraySlot<crate::zval::Zval> {
     #[inline(always)]
     pub(crate) fn hole() -> Self {

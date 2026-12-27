@@ -483,7 +483,7 @@ impl ArrayBody {
                     let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
                         || !self.has_flag(Self::MAY_HAVE_NESTED_ARR);
                     let copy = if scalar_vals {
-                        buckets.clone_hash_scalars_memcpy(used + spare)
+                        buckets.clone_hash_scalars(used + spare)
                     } else if no_refs && !self.has_flag(Self::HAS_PROMOTED_SLOT) {
                         buckets.clone_hash_no_refs_memcpy(used + spare)
                     } else if no_refs {
@@ -2909,6 +2909,35 @@ mod escaping_bucket_tests {
         assert!(owner.try_remove_zstr_releasable(&key, |_| true));
         assert_eq!(owner.used(), 20);
         assert_eq!(snapshot.len(), 14);
+    }
+
+    #[test]
+    fn scalar_hash_copies_retain_live_keys_across_holes_and_promotion() {
+        let _request = crate::RequestGuard::begin();
+        let key = ZStr::from_slice(b"shared\0string");
+        let mut table = ZArray::new();
+        table.set(Key::from("deleted"), Zval::Null);
+        table.set(Key::Str(key.clone()), Zval::Long(17));
+        table.set(Key::Int(-4), Zval::Bool(false));
+        table.set(Key::from("x"), Zval::Double(1.5));
+        table.remove(&Key::from("deleted"));
+        assert!(!table.body.borrow().has_flag(ArrayBody::MAY_HAVE_OWNED_VAL));
+        for promoted in [false, true] {
+            let read = promoted.then(|| table.read_entry_at(1).unwrap());
+            let copy = table.clone();
+            assert_eq!(key.rc_count(), 3);
+            assert_eq!(copy.find_zstr_pos(&key), Some(1));
+            assert!(matches!(
+                copy.query(&Key::Int(-4), Zval::clone),
+                Some(Zval::Bool(false))
+            ));
+            assert_eq!((copy.len(), copy.used()), (3, 4));
+            drop(copy);
+            drop(read);
+            assert_eq!(key.rc_count(), 2);
+        }
+        drop(table);
+        assert_eq!(key.rc_count(), 1);
     }
 
     #[test]

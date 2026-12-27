@@ -2479,9 +2479,11 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
-    let mut slots = vm
-        .slot_pool
-        .frame_with_args(capacity, argv.iter().map(|&p| unsafe { &*p }.clone()));
+    let mut slots = vm.slot_pool.frame_with_args(
+        capacity,
+        argv.iter()
+            .map(|&p| crate::kernel::vec::clone_slot(unsafe { &*p })),
+    );
     if extra {
         slots.swap(num_params, count);
     }
@@ -4847,12 +4849,7 @@ pub(crate) unsafe extern "C" fn jit_reset_frameless_slots(
 ) -> usize {
     if count > 0 {
         let slice = unsafe { std::slice::from_raw_parts_mut(slots, count) };
-        for slot in slice {
-            if !matches!(slot, Zval::Undef) {
-                let old = std::mem::take(slot);
-                drop(old);
-            }
-        }
+        crate::kernel::vec::reset_stack_values(slice);
     }
     let vm = unsafe { &mut *vm };
     if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
@@ -4903,7 +4900,8 @@ unsafe fn push_materialized_frameless_frame(
     let src = unsafe { std::slice::from_raw_parts_mut(pkt.slots, n + extra_general) };
     for (dst, s) in frame_slots.iter_mut().zip(src[..n].iter_mut()) {
         if !matches!(s, Zval::Undef) {
-            *dst = std::mem::take(s);
+            // The new frame supplies the Undef left in the native slot.
+            std::mem::swap(dst, s);
         }
     }
     let closure_from_tmp = if meta.func.is_closure()
@@ -5290,20 +5288,7 @@ pub(crate) unsafe extern "C" fn jit_cast_plain<const SPECULATIVE: bool>(
                 let Ok(props) = o.props.try_borrow() else {
                     return 0;
                 };
-                let ce = &o.ce;
-                let mut arr = crate::array::ZArray::with_hash_capacity(ce.slots.len());
-                for info in &ce.slots {
-                    let pv = &props[info.slot as usize];
-                    if pv.is_undef() {
-                        continue;
-                    }
-                    let pv = match pv {
-                        Zval::Ref(r) if r.refcount() == 1 => r.get(),
-                        pv => pv.clone(),
-                    };
-                    arr.insert_unique_str_key(crate::vm::objects::mangle_prop_name(info), pv);
-                }
-                Zval::arr(arr)
+                Zval::arr(crate::vm::objects::declared_properties_array(&o.ce, &props))
             }
             _ => return 0,
         },

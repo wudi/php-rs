@@ -517,13 +517,17 @@ impl ZArray {
         Self::from_body(ArrayBody::with_capacity(n))
     }
 
-    pub(crate) fn with_hash_capacity(n: usize) -> Self {
-        Self::from_body(ArrayBody::with_hash_capacity(n))
-    }
-
-    #[inline]
-    pub(crate) fn insert_unique_str_key(&mut self, key: ZStr, val: Zval) {
-        self.body.borrow_mut().insert_unique_str_key(key, val);
+    /// Build an unpublished table of at most `capacity` distinct, nonnumeric
+    /// string keys. No storage borrow is needed while filling its buckets.
+    pub(crate) fn from_unique_str_keys(
+        capacity: usize,
+        entries: impl IntoIterator<Item = (ZStr, Zval)>,
+    ) -> Self {
+        let mut body = ArrayBody::with_hash_capacity(capacity);
+        for (key, value) in entries {
+            body.insert_unique_str_key(key, value);
+        }
+        Self::from_body(body)
     }
 
     pub fn from_list(values: Vec<Zval>) -> Self {
@@ -1891,13 +1895,17 @@ mod scalar_tests {
     #[test]
     fn reinsert_keeps_holes_and_replaces_the_key_owner() {
         let _request = crate::RequestGuard::begin();
-        let mut table = ZArray::with_hash_capacity(8);
         let old = ZStr::from_slice(b"non-interned key");
         let new = ZStr::from_slice(old.as_bytes());
-        table.insert_unique_str_key("first".into(), Zval::Null);
-        table.insert_unique_str_key(old.clone(), Zval::Long(42));
-        table.insert_unique_str_key("ref".into(), Zval::Ref(ZRef::new(Zval::Long(3))));
-        table.insert_unique_str_key("last".into(), Zval::Bool(true));
+        let mut table = ZArray::from_unique_str_keys(
+            8,
+            [
+                ("first".into(), Zval::Null),
+                (old.clone(), Zval::Long(42)),
+                ("ref".into(), Zval::Ref(ZRef::new(Zval::Long(3)))),
+                ("last".into(), Zval::Bool(true)),
+            ],
+        );
         assert!(table.try_reinsert_zstr(&"first".into()).is_none());
         assert!(table.try_reinsert_zstr(&"last".into()).is_none());
         assert!(table.try_reinsert_zstr(&"ref".into()).is_none());

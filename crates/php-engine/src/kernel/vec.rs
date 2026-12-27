@@ -42,6 +42,18 @@ pub(crate) struct KernelVec<T> {
 const UNALLOCATED_BIN: u8 = 0xFE;
 const STACK_BIN: u8 = 0xFD;
 
+/// Share the first allocation across element types. A fresh buffer has no
+/// prefix to move, previous charge to resize or stack reservation to release.
+#[inline(never)]
+fn first_buffer(bytes: usize, packed: bool) -> (NonNull<u8>, u8, SlabAllocation) {
+    let raw_flag = crate::mem::take_slab_raw();
+    // SAFETY: callers check the byte count and require at most 8-byte alignment.
+    let (raw, bin, _, epoch) = unsafe { alloc_bytes_and_charge_slab(bytes, packed, raw_flag) };
+    let ticket =
+        SlabAllocation::from_charged_epoch(epoch, packed, raw_flag, raw.as_ptr() as usize, bytes);
+    (raw, bin, ticket)
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<KernelVec<u64>>() == 32);
@@ -152,6 +164,19 @@ impl<T> KernelVec<T> {
     #[inline(always)]
     pub(crate) fn reserve_exact(&mut self, additional: usize) {
         if additional > self.capacity().saturating_sub(self.len) {
+            if size_of::<T>() != 0 && self.bin == UNALLOCATED_BIN && align_of::<T>() <= 8 {
+                debug_assert_eq!((self.len, self.cap), (0, 0));
+                let bytes = additional
+                    .checked_mul(size_of::<T>())
+                    .expect("allocation overflow");
+                assert!(bytes <= isize::MAX as usize, "allocation overflow");
+                let (ptr, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0);
+                self.ptr = ptr.cast();
+                self.bin = bin;
+                self.cap = additional;
+                self.allocation = ticket;
+                return;
+            }
             self.grow_for(additional, true);
         }
     }
@@ -193,16 +218,7 @@ impl<T> KernelVec<T> {
         }
         let initial_slab_alloc = (self.cap == 0 || self.bin == STACK_BIN) && align_of::<T>() <= 8;
         let (new_ptr, new_bin, new_overaligned, initial_alloc_ticket) = if initial_slab_alloc {
-            let packed = self.flags & FLAG_PACKED != 0;
-            let raw_flag = crate::mem::take_slab_raw();
-            let (raw, bin, _, ep) = unsafe { alloc_bytes_and_charge_slab(bytes, packed, raw_flag) };
-            let ticket = SlabAllocation::from_charged_epoch(
-                ep,
-                packed,
-                raw_flag,
-                raw.as_ptr() as usize,
-                bytes,
-            );
+            let (raw, bin, ticket) = first_buffer(bytes, self.flags & FLAG_PACKED != 0);
             (raw.cast::<T>(), bin, false, Some(ticket))
         } else if align_of::<T>() <= 8 {
             let (raw, bin, _, _) = unsafe { alloc_bytes_deferred(bytes) };
@@ -651,9 +667,7 @@ impl KernelVec<crate::array_storage::ArraySlot<crate::zval::Zval>> {
 }
 
 impl KernelVec<crate::array::Bucket> {
-    /// Drop only `bucket.key` for each bucket and set `len = 0`, skipping
-    /// `drop_glue::<ArraySlot<Zval>>` when the caller guarantees every `val`
-    /// is an inline scalar or hole.
+    /// Only inline string keys own storage in an unpromoted scalar table.
     #[inline]
     pub(crate) fn clear_keys_only_no_val_drop(&mut self) {
         let len = self.len;
@@ -676,32 +690,26 @@ impl KernelVec<crate::array::Bucket> {
                                 | Zval::Double(_)
                         )
                 );
-                ptr::drop_in_place(&mut b.key);
+                if b.key.inline_string_key().is_some() {
+                    ptr::drop_in_place(&mut b.key);
+                }
             }
         }
     }
 
-    /// Bulk-copy a scalar-valued bucket vector via a single `memcpy` followed
-    /// by a tight refcount bump for string keys. Caller guarantees every `key`
-    /// is `Repr::Inline` and every `val` is an inline scalar or hole.
+    /// Retain the key while copying its bucket, avoiding a second pass over
+    /// the destination. Every value must be an inline scalar or a hole.
     #[inline]
-    pub(crate) fn clone_hash_scalars_memcpy(&self, capacity: usize) -> Self {
-        debug_assert!(capacity >= self.len);
-        let mut out = Self::new();
-        out.reserve_exact(capacity);
-        let len = self.len;
-        if len > 0 {
-            let dst = out.ptr.as_ptr();
-            unsafe {
-                ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
-                for i in 0..len {
-                    let b = &*dst.add(i);
-                    if let crate::array::Key::Str(s) = &*b.key {
-                        std::mem::forget(s.clone());
-                    }
-                }
+    pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
+        let mut out = Self::with_capacity(capacity.max(self.len));
+        for (i, bucket) in self.as_slice().iter().enumerate() {
+            if let Some(key) = bucket.key.inline_string_key() {
+                std::mem::forget(key.clone());
             }
-            out.len = len;
+            // SAFETY: the fresh allocation has room for every source bucket.
+            // The retained string is the only possible owner in this copy.
+            unsafe { ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(i), 1) };
+            out.len = i + 1;
         }
         out
     }
@@ -721,7 +729,7 @@ impl KernelVec<crate::array::Bucket> {
                 ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
                 for i in 0..len {
                     let b = &*dst.add(i);
-                    if let crate::array::Key::Str(s) = &*b.key {
+                    if let Some(s) = b.key.inline_string_key() {
                         std::mem::forget(s.clone());
                     }
                     if !b.val.is_hole() {
@@ -733,6 +741,16 @@ impl KernelVec<crate::array::Bucket> {
         }
         out
     }
+}
+
+/// Copy a complete slot after obtaining the same owner as `Zval::clone`.
+/// This keeps scalar tags and payloads together when filling a property table.
+#[inline(always)]
+pub(crate) fn clone_slot(value: &Zval) -> Zval {
+    bump_zval_refcount(value);
+    // SAFETY: every owning variant has just acquired one additional handle.
+    // The source remains live and the returned value owns that handle.
+    unsafe { ptr::read(value) }
 }
 
 #[inline(always)]
@@ -795,7 +813,7 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
 /// A stack reservation must read as Undef on reuse. Process leading scalars
 /// without an unwind guard and transfer the remaining slice at the first owner.
 #[inline(always)]
-fn reset_stack_values(slots: &mut [Zval]) {
+pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     let live = trim_undef_tail(slots);
     for (i, slot) in live.iter_mut().enumerate() {
         match slot {
@@ -1122,6 +1140,41 @@ impl Drop for KernelU64Buf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_first_buffer_matches_growth_charges_and_capacity() {
+        let _request = crate::RequestGuard::begin();
+        let mut empty = KernelVec::<()>::with_capacity(7);
+        empty.push(());
+        assert_eq!(empty.capacity(), usize::MAX);
+        assert_eq!(empty.bin, UNALLOCATED_BIN);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                empty.reserve_exact(usize::MAX);
+            }))
+            .is_err()
+        );
+        for packed in [false, true] {
+            for count in [1, 5, 61, 384, 385, 2048, 2049] {
+                let allocate = |fresh| {
+                    let mut v = KernelVec::<u64>::new();
+                    v.set_packed_flag(packed);
+                    if fresh {
+                        v.reserve_exact(count);
+                    } else {
+                        v.grow_for(count, true);
+                    }
+                    assert_eq!(v.capacity(), count);
+                    (v.bin, crate::mem::usage_now())
+                };
+                let before = crate::mem::usage_now();
+                let first = allocate(true);
+                assert_eq!(crate::mem::usage_now(), before);
+                assert_eq!(first, allocate(false));
+                assert_eq!(crate::mem::usage_now(), before);
+            }
+        }
+    }
 
     #[test]
     fn truncation_retires_the_suffix_once_even_on_unwind() {

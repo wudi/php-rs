@@ -3944,19 +3944,7 @@ impl Vm<'_> {
                 .is_none_or(|c| c.prop_order.is_none())
         {
             let props = o.props.borrow();
-            let mut out = ZArray::with_hash_capacity(ce.slots.len());
-            for info in &ce.slots {
-                let v = &props[info.slot as usize];
-                if v.is_undef() {
-                    continue;
-                }
-                let v = match v {
-                    Zval::Ref(r) if r.refcount() == 1 => r.get(),
-                    v => v.clone(),
-                };
-                out.insert_unique_str_key(mangle_prop_name(info), v);
-            }
-            return out;
+            return declared_properties_array(ce, &props);
         }
         let ce = ce.clone();
         // a dynamic property builds the properties hash, and that path keeps
@@ -4353,6 +4341,22 @@ pub(crate) enum MethodLookup {
     NotFound,
     Inaccessible(FuncRef),
     Abstract(FuncRef),
+}
+
+/// Both cast paths have ruled out a custom property order and dynamic
+/// properties. Preserve the declared capacity even for uninitialized slots.
+pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArray {
+    ZArray::from_unique_str_keys(
+        ce.slots.len(),
+        ce.slots.iter().filter_map(|info| {
+            let value = &props[info.slot as usize];
+            if value.is_undef() {
+                return None;
+            }
+            let value = Vm::separate_clone_prop(value);
+            Some((mangle_prop_name(info), value))
+        }),
+    )
 }
 
 /// Mangled property name: "\0Class\0name" (private), "\0*\0name" (protected).

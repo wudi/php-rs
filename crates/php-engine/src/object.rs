@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::array::Key;
 use crate::class::{ClassEntry, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
+use crate::kernel::vec::clone_slot;
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -309,11 +310,13 @@ impl ObjectProps {
     pub(crate) fn from_slice(slice: &[Zval]) -> Self {
         match slice {
             [] => Self::Empty,
-            [a] => Self::One([a.clone()]),
-            [a, b] => Self::Two([a.clone(), b.clone()]),
-            [a, b, c] => Self::Three([a.clone(), b.clone(), c.clone()]),
-            [a, b, c, d] => Self::Four([a.clone(), b.clone(), c.clone(), d.clone()]),
-            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().cloned())),
+            [a] => Self::from_one(clone_slot(a)),
+            [a, b] => Self::from_two(clone_slot(a), clone_slot(b)),
+            [a, b, c] => Self::from_three(clone_slot(a), clone_slot(b), clone_slot(c)),
+            [a, b, c, d] => {
+                Self::from_four(clone_slot(a), clone_slot(b), clone_slot(c), clone_slot(d))
+            }
+            many => Self::Heap(OwnedVec::from_exact_iter(many.iter().map(clone_slot))),
         }
     }
 
@@ -711,6 +714,28 @@ pub(crate) fn set_store_gc_pending(v: bool) {
 }
 
 impl Store {
+    /// Recheck identity after any nested releases. An inert object from a
+    /// previous request must never retire a newer occupant of its handle.
+    #[inline]
+    fn release_handle(&mut self, object: &ZObject, defer_dtor: bool) {
+        let h = object.handle;
+        let Some(slot) = self.objects.get_mut(h as usize) else {
+            return;
+        };
+        if !slot
+            .as_ref()
+            .is_some_and(|w| std::ptr::eq(w.as_ptr(), object))
+        {
+            return;
+        }
+        *slot = None;
+        if defer_dtor || self.gc_pending {
+            let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
+        } else if !self.no_reuse {
+            self.free.push(h);
+        }
+    }
+
     /// A previous request's Vm can drop objects after `reset_store()` cleared
     /// `objects`, leaving their handles in `free`. Discard those instead of
     /// indexing an empty vec (object.rs:249).
@@ -911,80 +936,66 @@ impl Drop for ZObject {
             self.props.get_mut().retire_slots();
             return;
         }
-        let self_ptr = self as *const ZObject;
-        let has_weak = flags & oflags::HAS_WEAK != 0;
-        let had_lazy = flags & oflags::HAD_LAZY != 0;
-        let has_gc = self.gc_idx.get() != 0;
         let props = self.props.get_mut();
         let mut has_compound =
             self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
         let mut has_ref = false;
-        if !has_compound {
-            for v in props.iter() {
-                match v {
-                    Zval::Ref(_) => {
-                        has_compound = true;
-                        has_ref = true;
-                        break;
-                    }
-                    Zval::Obj(_) | Zval::Arr(_) => {
-                        has_compound = true;
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            for v in props.iter() {
-                if matches!(v, Zval::Ref(_)) {
+        for value in props.iter() {
+            match value {
+                Zval::Ref(_) => {
+                    has_compound = true;
                     has_ref = true;
                     break;
                 }
+                Zval::Obj(_) | Zval::Arr(_) => has_compound = true,
+                _ => {}
             }
         }
 
-        // Ultra-fast path: no weak observers, no lazy state, no GC root, and no
-        // compound children (so dropping `props` cannot re-enter STORE or queue
-        // any PHP destructors). Completes in a single STORE TLS lookup!
-        if !has_weak && !had_lazy && !has_gc && !has_compound {
+        if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
+            && self.gc_idx.get() == 0
+            && !has_compound
+        {
             props.retire_slots();
-            let h = self.handle;
-            let _ = STORE.try_with(|s| {
-                if let Ok(mut s) = s.try_borrow_mut() {
-                    let Some(slot) = s.objects.get_mut(h as usize) else {
-                        return;
-                    };
-                    if !slot.as_ref().is_some_and(|w| w.as_ptr() == self_ptr) {
-                        return;
-                    }
-                    *slot = None;
-                    if s.gc_pending {
-                        let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
-                    } else if !s.no_reuse {
-                        s.free.push(h);
-                    }
+            let _ = STORE.try_with(|store| {
+                if let Ok(mut store) = store.try_borrow_mut() {
+                    store.release_handle(self, false);
                 }
             });
             return;
         }
 
-        let registered = STORE
-            .try_with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .map(|s| {
-                        s.objects
-                            .get(self.handle as usize)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
-                    })
-                    .unwrap_or(true)
-            })
-            .unwrap_or(true);
-        if !registered {
-            // reset_store already dismantled this object. Its handle and GC
-            // index now belong to another request (including lazy/weak state).
-            return;
+        // Look up the thread-local store once. The borrow for the identity
+        // check must end before weak notifications and nested destruction.
+        let result = STORE.try_with(|store| {
+            if let Ok(s) = store.try_borrow()
+                && !s
+                    .objects
+                    .get(self.handle as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+            {
+                // reset_store already dismantled this object's request.
+                return;
+            }
+            let defer_dtor = self.release_contents(has_compound, has_ref);
+            if let Ok(mut s) = store.try_borrow_mut() {
+                s.release_handle(self, defer_dtor);
+            }
+        });
+        if result.is_err() {
+            // Class statics can outlive the thread-local object store.
+            self.release_contents(has_compound, has_ref);
         }
+    }
+}
+
+impl ZObject {
+    fn release_contents(&mut self, has_compound: bool, has_ref: bool) -> bool {
+        let flags = self.flags.get();
+        let has_weak = flags & oflags::HAS_WEAK != 0;
+        let had_lazy = flags & oflags::HAD_LAZY != 0;
+        let has_gc = self.gc_idx.get() != 0;
         // `object_std_dtor` first calls weakrefs_notify: the entry a
         // WeakMap holds for this object dies here, releasing its value (whose
         // destructor therefore runs now, not at the next map operation)
@@ -1018,39 +1029,20 @@ impl Drop for ZObject {
                 }
             }
         }
-        let mut props = std::mem::take(self.props.get_mut());
-        props.retire_slots();
-        drop(props);
+        // Detach before releasing nested objects. Only a heap table needs
+        // the vector cleanup pass. Inline slots drop in declaration order.
+        match std::mem::take(self.props.get_mut()) {
+            ObjectProps::Heap(mut slots) => slots.retire_slots(),
+            inline => drop(inline),
+        }
         drop(self.dyn_props.get_mut().take());
         drop(std::mem::replace(self.extra.get_mut(), Extra::None));
         // A value with a destructor is only queued here; PHP's `free_obj`
         // runs that destructor (and frees its handle) before the object's own
         // handle goes on the free list, so ours waits for the queue to drain.
-        let defer_dtor = (has_weak || has_compound)
+        (has_weak || has_compound)
             && crate::safepoint::test(crate::safepoint::DTORS)
-            && DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued;
-        let h = self.handle;
-        let _ = STORE.try_with(|s| {
-            if let Ok(mut s) = s.try_borrow_mut() {
-                let Some(slot) = s.objects.get_mut(h as usize) else {
-                    // reset_store() already cleared this request's store: the
-                    // handle is gone, so it must not re-enter the free list.
-                    return;
-                };
-                // A host may still hold an inert object from a finished
-                // request. It must not erase a new object reusing its handle.
-                if !slot.as_ref().is_some_and(|w| w.as_ptr() == self_ptr) {
-                    return;
-                }
-                *slot = None;
-                // A deferred collection also runs before this handle is reused.
-                if defer_dtor || s.gc_pending {
-                    let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
-                } else if !s.no_reuse {
-                    s.free.push(h);
-                }
-            }
-        });
+            && DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0) > queued
     }
 }
 
@@ -1124,34 +1116,16 @@ impl ZObj {
     pub(crate) fn from_defaults_owned(ce: Rc<ClassEntry>) -> ZObj {
         let props = {
             let defaults = ce.defaults.borrow();
-            match defaults.as_slice() {
-                [] => ObjectProps::empty(),
-                [a] => {
-                    Self::mark_shared_source(a);
-                    ObjectProps::from_one(a.clone())
-                }
-                [a, b] => {
-                    Self::mark_shared_source(a);
-                    Self::mark_shared_source(b);
-                    ObjectProps::from_two(a.clone(), b.clone())
-                }
-                [a, b, c] => {
-                    Self::mark_shared_source(a);
-                    Self::mark_shared_source(b);
-                    Self::mark_shared_source(c);
-                    ObjectProps::from_three(a.clone(), b.clone(), c.clone())
-                }
-                [a, b, c, d] => {
-                    Self::mark_shared_source(a);
-                    Self::mark_shared_source(b);
-                    Self::mark_shared_source(c);
-                    Self::mark_shared_source(d);
-                    ObjectProps::from_four(a.clone(), b.clone(), c.clone(), d.clone())
-                }
-                many => ObjectProps::Heap(OwnedVec::from_exact_iter(many.iter().map(|value| {
+            if defaults.len() <= 4 {
+                for value in defaults.iter() {
                     Self::mark_shared_source(value);
-                    value.clone()
-                }))),
+                }
+                ObjectProps::from_slice(&defaults)
+            } else {
+                ObjectProps::Heap(OwnedVec::from_exact_iter(defaults.iter().map(|value| {
+                    Self::mark_shared_source(value);
+                    clone_slot(value)
+                })))
             }
         };
         Self::allocate(ce, props, Extra::None)
@@ -1561,6 +1535,62 @@ mod tests {
             Vec::new(),
             Extra::None,
         )
+    }
+
+    #[test]
+    fn default_slots_retain_each_owner_and_mark_shared_sources() {
+        use crate::array::{ArrayHandle, ZArray};
+
+        let _request = crate::RequestGuard::begin();
+        for count in [4, 5, 12] {
+            let ce = ClassEntry::shared(ClassEntry::placeholder(0, "defaults".into()));
+            let text = ZStr::from_slice(b"owned default");
+            let array = ArrayHandle::new(ZArray::new());
+            let child = bare_object();
+            let reference = ZRef::new(Zval::Long(7));
+            let mut defaults = vec![
+                Zval::Str(text.clone()),
+                Zval::Arr(array.clone()),
+                Zval::Obj(child.clone()),
+                Zval::Ref(reference.clone()),
+            ];
+            defaults.resize(count, Zval::Undef);
+            ce.defaults.replace(defaults);
+            let object = ZObj::from_defaults(&ce);
+            assert_eq!(object.props.borrow().len(), count);
+            assert_eq!(text.rc_count(), 3);
+            assert_eq!(ArrayHandle::strong_count(&array), 3);
+            assert_eq!(child.refcount(), 3);
+            assert_eq!(reference.refcount(), 3);
+            assert!(reference.0.allocation.may_share_source());
+            object.props.borrow_mut()[0] = Zval::Null;
+            assert!(matches!(&ce.defaults.borrow()[0], Zval::Str(s) if ZStr::ptr_eq(s, &text)));
+            drop(object);
+            assert_eq!(text.rc_count(), 2);
+            assert_eq!(ArrayHandle::strong_count(&array), 2);
+            assert_eq!(child.refcount(), 2);
+            assert_eq!(reference.refcount(), 2);
+        }
+    }
+
+    #[test]
+    fn nested_releases_unregister_roots_before_reusing_handles() {
+        let _request = crate::RequestGuard::begin();
+        let child = bare_object();
+        let child_handle = child.handle();
+        drop(child.clone());
+        let parent = ZObj::new(child.ce.clone(), vec![Zval::Obj(child)], Extra::None);
+        let parent_handle = parent.handle();
+        drop(parent.clone());
+        assert_eq!(crate::vm::gc::status().3, 2);
+        drop(parent);
+        assert_eq!(crate::vm::gc::status().3, 0);
+        let first = bare_object();
+        let second = bare_object();
+        assert_eq!(
+            (first.handle(), second.handle()),
+            (parent_handle, child_handle)
+        );
     }
 
     #[cfg(feature = "heap-accounting-shadow")]
