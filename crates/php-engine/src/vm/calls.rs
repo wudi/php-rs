@@ -4471,6 +4471,51 @@ impl Vm<'_> {
         a
     }
 
+    /// A setter receives one already evaluated value. Keep a real nested
+    /// frame for backing-property recursion, RECV checks and backtraces,
+    /// but populate its argument slot without building a pending Call.
+    pub(super) fn call_set_hook(&mut self, o: &ZObj, setter: &FuncRef, value: Zval) -> Option<()> {
+        #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+        let direct = self.can_skip_dispatch_for_coverage();
+        #[cfg(not(any(feature = "ext-pcov", feature = "ext-xdebug")))]
+        let direct = true;
+        if direct
+            && let FuncBody::User(oa) = &setter.body
+            && setter.flags
+                & (acc::STATIC | acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD | acc::VARIADIC)
+                == 0
+            && setter.num_params() == 1
+            && setter.accepts_positional_values(1)
+            && !oa.is_generator
+            && oa.auto_globals.is_empty()
+            && self.can_enter_direct_call()
+            && !self.exiting
+            && !self.bailout
+            && !self.abandoning
+            && !crate::mem::overflow_pending()
+            && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
+        {
+            let fi = self.frames.len() - 1;
+            let scope = setter
+                .scope
+                .map(|sid| self.resolve_scope_ce(fi, sid, Some(o.ce())));
+            let mut slots = self.slot_pool.pending(oa.num_slots as usize);
+            slots.push(value.unref());
+            slots.resize_undef(oa.num_slots as usize);
+            let entry = setter.prepared_entry(1, &slots);
+            let mut frame =
+                Frame::with_slots_and_scope(setter.clone(), Some(oa.clone()), slots, scope);
+            frame.ip = entry;
+            frame.num_args = 1;
+            frame.this = Some(o.clone());
+            frame.called_scope = Some(o.ce().clone());
+            frame.call_line = self.frames[fi].line();
+            return self.execute_nested_frame(frame).map(drop);
+        }
+        self.call_method_func_args(o.clone(), setter.clone(), [value])
+            .map(drop)
+    }
+
     /// Call a method function on an object (destructors, magic methods).
     pub fn call_method_func(&mut self, o: ZObj, f: FuncRef, args: Vec<Zval>) -> Option<Zval> {
         self.call_method_func_args(o, f, args)

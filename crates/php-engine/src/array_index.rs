@@ -65,7 +65,16 @@ impl HashIndex {
     }
 
     #[inline]
-    pub(super) fn find(&self, hash: u64, mut eq: impl FnMut(&u32) -> bool) -> Option<u32> {
+    pub(super) fn find(&self, hash: u64, eq: impl FnMut(&u32) -> bool) -> Option<u32> {
+        self.find_entry(hash, eq).map(|(_, pos)| pos)
+    }
+
+    #[inline(always)]
+    pub(super) fn find_entry(
+        &self,
+        hash: u64,
+        mut eq: impl FnMut(&u32) -> bool,
+    ) -> Option<(usize, u32)> {
         let slice = self.slots.as_slice();
         let mask = slice.len() - 1;
         let tag = hash as u32;
@@ -77,7 +86,7 @@ impl HashIndex {
                 return None;
             }
             if pos != TOMBSTONE && (e >> 32) as u32 == tag && eq(&pos) {
-                return Some(pos);
+                return Some((i, pos));
             }
             i = (i + 1) & mask;
         }
@@ -115,23 +124,32 @@ impl HashIndex {
     }
 
     #[inline]
-    pub(super) fn remove(&mut self, hash: u64, mut equal: impl FnMut(&u32) -> bool) {
+    pub(super) fn remove(&mut self, hash: u64, equal: impl FnMut(&u32) -> bool) {
+        if let Some((slot, pos)) = self.find_entry(hash, equal) {
+            self.remove_entry(slot, pos);
+        }
+    }
+
+    /// A hole at the end of a probe chain can terminate misses immediately.
+    /// Interior holes must keep the chain reachable, including across wraparound.
+    #[inline]
+    pub(super) fn remove_entry(&mut self, slot: usize, pos: u32) {
         let slice = self.slots.as_mut_slice();
+        debug_assert_eq!(slice[slot] as u32, pos);
         let mask = slice.len() - 1;
-        let tag = hash as u32;
-        let mut i = (tag as usize) & mask;
-        loop {
-            let e = slice[i];
-            let pos = e as u32;
-            if pos == EMPTY {
-                return;
+        self.live -= 1;
+        if slice[(slot + 1) & mask] as u32 == EMPTY {
+            let mut i = slot;
+            loop {
+                slice[i] = EMPTY_ENTRY;
+                self.used -= 1;
+                i = i.wrapping_sub(1) & mask;
+                if slice[i] as u32 != TOMBSTONE {
+                    break;
+                }
             }
-            if pos != TOMBSTONE && (e >> 32) as u32 == tag && equal(&pos) {
-                slice[i] = TOMBSTONE_ENTRY;
-                self.live -= 1;
-                return;
-            }
-            i = (i + 1) & mask;
+        } else {
+            slice[slot] = TOMBSTONE_ENTRY;
         }
     }
 
@@ -158,5 +176,28 @@ impl HashIndex {
         self.slots = new_slots;
         self.live = live;
         self.used = live;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_wrapped_cluster_tail_reclaims_only_trailing_tombstones() {
+        let mut index = HashIndex::with_capacity(4);
+        for p in 0..4 {
+            index.insert_unique(7, p, |_| 7);
+        }
+        index.remove(7, |&p| p == 1);
+        index.remove(7, |&p| p == 2);
+        assert_eq!(index.find(7, |&p| p == 3), Some(3));
+        assert_eq!((index.live, index.used), (2, 4));
+        index.remove(7, |&p| p == 3);
+        assert_eq!((index.live, index.used), (1, 1));
+        assert_eq!(index.find(7, |_| true), Some(0));
+        index.insert_unique(7, 4, |_| 7);
+        assert_eq!(index.find(7, |&p| p == 4), Some(4));
+        assert_eq!((index.live, index.used), (2, 2));
     }
 }

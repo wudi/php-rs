@@ -472,11 +472,14 @@ impl ArrayBody {
                     }
                 }
                 ArrayData::Hash(buckets, ix) => {
-                    // Deleting a non-tail key leaves a hole. Reserve room for
-                    // reinsertion without growing the copy on its first push.
+                    // Repeated unset/append cycles leave holes and consume
+                    // successive tail slots. Keep a small amount of headroom
+                    // within the logical capacity to avoid moving the entire
+                    // copy again on the second insertion.
                     let used = buckets.len();
-                    let spare =
-                        usize::from(used > self.n_live as usize && used < self.bucket_capacity());
+                    let spare = (used - self.n_live as usize)
+                        .min(8)
+                        .min(self.bucket_capacity().saturating_sub(used));
                     let scalar_vals = !self.has_flag(Self::MAY_HAVE_OWNED_VAL);
                     let no_refs = self.has_flag(Self::NO_DIRECT_REFS)
                         || !self.has_flag(Self::MAY_HAVE_NESTED_ARR);
@@ -1261,6 +1264,13 @@ impl ArrayBody {
 
     #[inline]
     pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
+        self.find_zstr_entry(key).map(|(pos, _)| pos)
+    }
+
+    /// The index slot can be reused by an immediate unset. Duplicate
+    /// property names still resolve by reverse bucket order.
+    #[inline(always)]
+    fn find_zstr_entry(&self, key: &ZStr) -> Option<(usize, Option<usize>)> {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
@@ -1268,13 +1278,13 @@ impl ArrayBody {
             return None;
         };
         if self.has_duplicate_keys {
-            return Self::last_string_position(buckets, key);
+            return Self::last_string_position(buckets, key).map(|pos| (pos, None));
         }
-        ix.find(
+        ix.find_entry(
             key.array_hash(),
             |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if ZStr::ptr_eq(s, key) || equal_key_bytes(s, key)),
         )
-        .map(|p| p as usize)
+        .map(|(slot, p)| (p as usize, Some(slot)))
     }
 
     #[inline]
@@ -1633,11 +1643,23 @@ impl ArrayBody {
     }
 
     fn remove_at_displaced(&mut self, p: usize) -> crate::slot::DisplacedValue {
+        self.remove_at_indexed(p, None)
+    }
+
+    fn remove_at_indexed(
+        &mut self,
+        p: usize,
+        index_slot: Option<usize>,
+    ) -> crate::slot::DisplacedValue {
         let old = match &mut self.data {
             ArrayData::Packed(slots) => slots[p].remove(),
             ArrayData::Hash(buckets, ix) => {
-                let h = hash_key(&buckets[p].key);
-                ix.remove(h, |&q| q as usize == p);
+                if let Some(slot) = index_slot {
+                    ix.remove_entry(slot, p as u32);
+                } else {
+                    let h = hash_key(&buckets[p].key);
+                    ix.remove(h, |&q| q as usize == p);
+                }
                 let old = buckets[p].val.remove();
                 // PHP releases a deleted string key even when its bucket remains a
                 // hole. Retaining that owner until compaction changes refcounts/usage.
@@ -2803,6 +2825,44 @@ mod escaping_bucket_tests {
         drop(table);
         assert_eq!(during.query(|v| matches!(v, Zval::Long(2))), Some(true));
         assert!(before.query(|_| ()).is_none());
+    }
+
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[test]
+    fn checked_string_unset_preserves_cow_buckets_and_reinsertion_order() {
+        let mut table = ZArray::new();
+        for i in 0..20 {
+            table.set(Key::from(format!("key{i}").as_str()), Zval::Long(i));
+        }
+        for i in 0..6 {
+            table.remove(&Key::from(format!("key{i}").as_str()));
+        }
+        let mut owner = ArrayHandle::new(table);
+        let snapshot = owner.clone();
+        let key = ZStr::from_slice(b"key6");
+        assert!(owner.try_remove_zstr_releasable(&ZStr::from_slice(b"missing"), |_| panic!()));
+        assert!(!owner.try_remove_zstr_releasable(&key, |_| false));
+        assert!(ArrayHandle::ptr_eq(&owner, &snapshot));
+        assert!(owner.try_remove_zstr_releasable(&key, |v| matches!(v, Zval::Long(6))));
+        assert_eq!(snapshot.find_zstr_pos(&key), Some(6));
+        assert_eq!(owner.find_zstr_pos(&key), None);
+        assert_eq!(owner.find_str_pos(b"key7"), Some(7));
+        let capacity = || {
+            let body = owner.body.borrow();
+            let ArrayData::Hash(buckets, _) = &body.data else {
+                unreachable!()
+            };
+            buckets.capacity()
+        };
+        assert!(capacity() >= 22);
+        ArrayHandle::make_mut(&mut owner).set(Key::Str(key.clone()), Zval::Long(60));
+        assert_eq!(owner.find_zstr_pos(&key), Some(20));
+        assert!(owner.try_remove_zstr_releasable(&key, |_| true));
+        assert_eq!(owner.used(), 20);
+        assert_eq!(snapshot.len(), 14);
     }
 
     #[test]

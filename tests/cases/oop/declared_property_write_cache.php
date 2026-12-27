@@ -104,3 +104,45 @@ class HookedCounterSlot {
     }
 }
 var_dump(stepValue(new HookedCounterSlot));
+
+class BagSlot {
+    public int $writes = 0;
+    public int $value {
+        set {
+            ++$this->writes;
+            if ($value < 0) {
+                throw new DomainException('negative');
+            }
+            $this->value = $value + 1;
+        }
+    }
+    public function replace(int $input): int {
+        $this->value = $input;
+        return $this->value;
+    }
+}
+class OtherBagSlot extends BagSlot {
+    public int $value {
+        get => $this->value * 2;
+        set {
+            ++$this->writes;
+            $this->value = $value + 3;
+        }
+    }
+}
+$bags = [new BagSlot, new OtherBagSlot];
+$sum = 0;
+for ($i = 0; $i < 300; ++$i) {
+    $bag = $bags[$i % 2];
+    writeValue($bag, $i);
+    $sum += $bag->replace($i);
+}
+var_dump($sum, $bags[0]->writes, $bags[1]->writes);
+foreach ([-1, [], '24'] as $input) {
+    try {
+        writeValue($bags[0], $input);
+    } catch (Throwable $e) {
+        echo get_class($e), "\n";
+    }
+    var_dump($bags[0]->value, $bags[0]->writes);
+}

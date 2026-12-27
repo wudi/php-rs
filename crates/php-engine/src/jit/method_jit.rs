@@ -933,23 +933,23 @@ fn emit_method_code(
                 crate::class::query_class_by_id(sid, |ce| ce.has_internal_property_handlers)
                     .unwrap_or(true);
             if !scope_has_internal {
-                // Exact `this.ce.id == scope_id` skips `NONPLAIN_PROPS` because
-                // `resolve_this_prop_slot` already checked per-property `!has_hooks && !is_virtual`!
-                // Also allow a known subclass `expected_this_ce` (e.g., Symfony `JsonResponse`
-                // extending `Response`) when it has no internal handlers and adds no hooks/virtuals
-                // to any plain property declared on `scope_id`.
+                // A setter-only backing slot permits direct reads but not
+                // writes. An override that adds a getter invalidates those
+                // reads just as it would for a plain parent property.
                 let safe_subclass_ce = expected_this_ce.filter(|&eid| {
                     eid != sid
                         && crate::class::query_class_by_id(sid, |parent_ce| {
                             crate::class::query_class_by_id(eid, |child_ce| {
                                 !child_ce.has_internal_property_handlers
                                     && parent_ce.slots.iter().all(|p| {
-                                        p.has_hooks()
+                                        p.hooks[0].is_some()
                                             || p.is_virtual()
                                             || child_ce.slots.get(p.slot as usize).is_some_and(
                                                 |cp| {
                                                     cp.name == p.name
-                                                        && !cp.has_hooks()
+                                                        && cp.hooks[0].is_none()
+                                                        && (p.hooks[1].is_some()
+                                                            || cp.hooks[1].is_none())
                                                         && !cp.is_virtual()
                                                 },
                                             )

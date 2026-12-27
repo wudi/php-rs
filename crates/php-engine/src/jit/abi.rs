@@ -4299,55 +4299,32 @@ pub(crate) unsafe extern "C" fn jit_unset_dim(container: *mut Zval, key: *const 
     let Zval::Arr(owner) = (unsafe { &mut *container }) else {
         return 0;
     };
-    enum KeyRef<'a> {
-        Int(i64),
-        Str(&'a ZStr),
-    }
-    let kref = match unsafe { &*key } {
-        Zval::Long(i) => KeyRef::Int(*i),
+    let index = match unsafe { &*key } {
+        Zval::Long(i) => *i,
         Zval::Str(s) => match crate::array::numeric_key(s) {
-            Some(i) => KeyRef::Int(i),
-            None => KeyRef::Str(s),
+            Some(i) => i,
+            None => {
+                if !owner.try_remove_zstr_releasable(s, crate::vm::execute::can_release_slot) {
+                    return 0;
+                }
+                return 1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW));
+            }
         },
         _ => return 0,
     };
-    // Fast single-lookup path for uniquely-owned arrays (zero ZStr key clone!).
     if let Some(arr) = ArrayHandle::get_mut(owner) {
-        let ok = match kref {
-            KeyRef::Int(i) => {
-                arr.try_remove_int_releasable(i, crate::vm::execute::can_release_slot)
-            }
-            KeyRef::Str(s) => {
-                arr.try_remove_zstr_releasable(s, crate::vm::execute::can_release_slot)
-            }
-        };
-        if !ok {
+        if !arr.try_remove_int_releasable(index, crate::vm::execute::can_release_slot) {
             return 0;
         }
-        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-            2
-        } else {
-            1
-        };
+    } else if index != 0 || !owner.try_unset_shared_singleton() {
+        let k = Key::Int(index);
+        match owner.query(&k, crate::vm::execute::can_release_slot) {
+            Some(false) => return 0,
+            None => return 1,
+            Some(true) => {}
+        }
+        ArrayHandle::make_mut(owner).remove(&k);
     }
-    if matches!(kref, KeyRef::Int(0)) && owner.try_unset_shared_singleton() {
-        return if crate::safepoint::test(crate::safepoint::OVERFLOW) {
-            2
-        } else {
-            1
-        };
-    }
-    let k = match kref {
-        KeyRef::Int(i) => Key::Int(i),
-        KeyRef::Str(s) => Key::Str(s.clone()),
-    };
-    match owner.query(&k, crate::vm::execute::can_release_slot) {
-        Some(false) => return 0,
-        None => return 1, // key not present: no-op
-        Some(true) => {}
-    }
-    let arr = ArrayHandle::make_mut(owner);
-    arr.remove(&k);
     if crate::safepoint::test(crate::safepoint::OVERFLOW) {
         return 2;
     }

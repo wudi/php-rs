@@ -193,6 +193,37 @@ impl super::ArrayHandle {
         self.clone()
     }
 
+    /// Validate before separating. A nonempty COW copy preserves both
+    /// bucket offsets and the complete hash index. No PHP code runs between
+    /// this probe and the removal, including when detaching weak handles.
+    #[cfg(all(
+        not(target_os = "wasi"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[inline]
+    pub(crate) fn try_remove_zstr_releasable(
+        &mut self,
+        key: &ZStr,
+        can_release: impl FnOnce(&Zval) -> bool,
+    ) -> bool {
+        let (pos, slot) = {
+            let body = self.body.borrow();
+            let Some(entry) = body.find_zstr_entry(key) else {
+                return true;
+            };
+            if !can_release(body.val_slot(entry.0)) {
+                return false;
+            }
+            entry
+        };
+        let displaced = Self::make_mut(self)
+            .body
+            .borrow_mut()
+            .remove_at_indexed(pos, slot);
+        drop(displaced);
+        true
+    }
+
     /// Separate a shared packed table for unset($a[0]) without acquiring
     /// and immediately releasing its sole scalar. The original still owns
     /// that value. Keep the normal header/bucket charges and cursor history.
@@ -797,32 +828,6 @@ impl ZArray {
                 body.insert_missing(Key::Int(key), v);
                 None
             }
-        };
-        drop(displaced);
-        true
-    }
-
-    /// Single-lookup unset for a non-numeric string key on a uniquely-owned array.
-    /// Returns `true` if absent or removed, `false` if present and not releasable.
-    #[cfg(all(
-        not(target_os = "wasi"),
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
-    #[inline]
-    pub(crate) fn try_remove_zstr_releasable(
-        &mut self,
-        key: &ZStr,
-        can_release: impl FnOnce(&Zval) -> bool,
-    ) -> bool {
-        let displaced = {
-            let mut body = self.body.borrow_mut();
-            let Some(pos) = body.find_zstr_pos(key) else {
-                return true;
-            };
-            if !can_release(body.val_slot(pos)) {
-                return false;
-            }
-            Some(body.remove_at_displaced(pos))
         };
         drop(displaced);
         true

@@ -975,6 +975,22 @@ impl Vm<'_> {
                 self.read_property_magic(o, name, is, false, None)
             }
             PropLookup::Hooked(info) => {
+                // A backed setter without a getter has an ordinary read
+                // offset. Undefined slots still need the hooked diagnostics.
+                if let Some((fi, site)) = site
+                    && info.hooks[0].is_none()
+                    && !info.is_virtual()
+                    && cacheable_property_object(o)
+                    && let Some(value) = defined_property(o, info.slot as usize)
+                {
+                    self.frames[fi].oa.as_ref().unwrap().property_cache.insert(
+                        site,
+                        ce.id,
+                        scope.map(|s| s.id),
+                        info.slot,
+                    );
+                    return value;
+                }
                 // read_property returns the reference itself for a `&get` hook
                 self.read_hooked_property(o, &info, name, is)
             }
@@ -1223,6 +1239,30 @@ impl Vm<'_> {
         };
         if rhs.is_ref() {
             return Err(rhs);
+        }
+        // An offset-only ASSIGN_OBJ cache entry authorizes dispatch to
+        // the setter, never a direct store. Recursion depends on the live
+        // receiver and stack, even at a previously resolved site.
+        if accepted.mask == 0 && accepted.classes.is_none() {
+            let info = &o.ce().slots[slot];
+            let Some(setter) = &info.hooks[1] else {
+                return Err(rhs);
+            };
+            if self.in_property_hook(o, &info.name, true) {
+                return Err(rhs);
+            }
+            let o = o.clone();
+            let setter = setter.clone();
+            if self.call_set_hook(&o, &setter, rhs.clone()).is_some() {
+                o.drop_borrow();
+                if let Zval::Obj(obj) = rhs {
+                    obj.drop_borrow();
+                }
+            } else {
+                drop(rhs);
+                o.drop_borrow();
+            }
+            return Ok(());
         }
         let mut props = o.props.borrow_mut();
         let current = &mut props[slot];
@@ -1524,7 +1564,7 @@ impl Vm<'_> {
                 d.set(Key::Str(name.clone()), v.clone());
                 Some(v)
             }
-            PropLookup::Hooked(info) => self.write_hooked_property(o, &info, name, v, scope),
+            PropLookup::Hooked(info) => self.write_hooked_property(o, &info, name, v, scope, site),
             PropLookup::Wrong(info) => {
                 if let Some(s) = ce.magic.set.clone()
                     && !Self::guard_active(o, name, GUARD_SET)
@@ -3025,6 +3065,7 @@ impl Vm<'_> {
         name: &ZStr,
         v: Zval,
         scope: Option<&Rc<ClassEntry>>,
+        site: Option<(usize, u32)>,
     ) -> Option<Zval> {
         let in_hook = self.in_property_hook(o, name, true);
         // std_write_property checks the set visibility before it calls
@@ -3037,7 +3078,25 @@ impl Vm<'_> {
         // hook's own backing-store write is what initializes the object
         match (&info.hooks[1], in_hook) {
             (Some(s), false) => {
-                self.call_method_func_args(o.clone(), s.clone(), [v.clone()])?;
+                // Cache only the resolved declaration. The empty write
+                // mask makes all plain-store consumers reject this entry.
+                if let Some((fi, site)) = site
+                    && site != 0
+                    && !info.is_virtual()
+                    && cacheable_property_object(o)
+                    && o.ce()
+                        .slots
+                        .get(info.slot as usize)
+                        .is_some_and(|p| PropInfoRef::ptr_eq(p, info))
+                {
+                    self.frames[fi].oa.as_ref().unwrap().property_cache.insert(
+                        site,
+                        o.ce().id,
+                        scope.map(|s| s.id),
+                        info.slot,
+                    );
+                }
+                self.call_set_hook(o, s, v.clone())?;
                 Some(v)
             }
             _ => {
