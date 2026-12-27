@@ -2590,6 +2590,59 @@ impl Vm<'_> {
         true
     }
 
+    /// On a clean PCRE miss no callback runs. Require an ordinary, already
+    /// rooted closure so skipping callable resolution cannot omit a GC root
+    /// or a diagnostic. Let SEND create the count reference on the first call.
+    fn replacement_without_callback(&self, fi: usize, sends: &[Op]) -> Option<Zval> {
+        if !self.can_omit_prefix_frame() {
+            return None;
+        }
+        let frame = &self.frames[fi];
+        let literals = &frame.oa.as_ref()?.literals;
+        let read = |send: &Op| match send.op1 {
+            Operand::Cv(i) => Some(&frame.slots[i as usize]),
+            Operand::Const(i) => Some(&literals[i as usize]),
+            _ => None,
+        };
+        let (Zval::Str(pattern), Zval::Obj(callback), Zval::Str(subject)) =
+            (read(&sends[0])?, read(&sends[1])?, read(&sends[2])?)
+        else {
+            return None;
+        };
+        if callback.gc_idx.get() == 0
+            || !matches!(&*callback.extra.borrow(), crate::object::Extra::Closure(c)
+                if !c.fake && c.this.is_none())
+            || sends
+                .get(3)
+                .is_some_and(|s| !matches!(read(s), Some(Zval::Long(_))))
+            || sends
+                .get(5)
+                .is_some_and(|s| !matches!(read(s), Some(Zval::Long(_))))
+        {
+            return None;
+        }
+        let count = if let Some(send) = sends.get(4) {
+            let (Opcode::SendVarEx, Operand::Cv(_), Zval::Ref(r)) =
+                (send.code, send.op1, read(send)?)
+            else {
+                return None;
+            };
+            if r.has_sources() || !super::execute::slot_is_safe_overwrite(&r.borrow()) {
+                return None;
+            }
+            Some(r)
+        } else {
+            None
+        };
+        if !crate::builtins::pcre::replacement_misses(self, pattern, subject) {
+            return None;
+        }
+        if let Some(count) = count {
+            count.set(Zval::Long(0));
+        }
+        Some(Zval::Str(subject.clone()))
+    }
+
     // Keep builtin argument scratch space off the user function call path.
     #[inline(never)]
     fn try_direct_fused_builtin(
@@ -2604,6 +2657,14 @@ impl Vm<'_> {
         };
         let end = ip + site.len() - 1;
         let nargs = sends.len();
+        if (3..=6).contains(&nargs)
+            && func.name.as_bytes() == b"preg_replace_callback"
+            && self.bundled_function_semantics(func)
+            && let Some(value) = self.replacement_without_callback(fi, sends)
+        {
+            self.finish_direct_result(fi, end, call, value);
+            return true;
+        }
         // adjacent_call_end checked the argument order and restricted
         // sources to locals and constants. Only SEND_VAR_EX can supply
         // the writable output of this builtin.

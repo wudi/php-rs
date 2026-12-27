@@ -631,6 +631,23 @@ fn lookup_cached_zstr(regex: &ZStr) -> Option<Rc<Pce>> {
     })
 }
 
+/// A cached replacement can return the original string on a clean miss.
+/// Use the same UTF validation and match limits as replace_impl. Leave
+/// cache fills, named capture setup and error reporting to the full call.
+pub(crate) fn replacement_misses(vm: &Vm, regex: &ZStr, subject: &ZStr) -> bool {
+    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR || ctype_string().is_some() {
+        return false;
+    }
+    let Some(pce) = with_g(|g| g.cache.get(regex.as_bytes()).cloned()) else {
+        return false;
+    };
+    if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
+        return false;
+    }
+    let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
+    Matcher::new(vm, &pce, subject).first(0, options) == PCRE2_ERROR_NOMATCH
+}
+
 /// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
 /// patterns with zero Frame/Arguments/ZArray allocation.
 pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {

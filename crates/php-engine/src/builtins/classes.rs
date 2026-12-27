@@ -2393,6 +2393,9 @@ pub fn native_iterate(
 /// Iterator method is overridden; otherwise the VM has to call them.
 fn iterator_overridden(it: &ZObj) -> bool {
     let ce = it.ce();
+    if ce.is_internal() {
+        return false;
+    }
     // only a method *this* class declares counts: inherited internal ones
     // (RecursiveArrayIterator) keep the native get_iterator
     ["rewind", "valid", "key", "current", "next"]

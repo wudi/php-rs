@@ -3847,7 +3847,7 @@ fn emit_method_code(
             }
 
             Opcode::FeFetchR => {
-                if let (Operand::Tmp(iter), Operand::Cv(dst_cv)) = (op.op1, op.op2)
+                if let (Operand::Tmp(iter), Operand::Cv(dst) | Operand::Tmp(dst)) = (op.op1, op.op2)
                     && (op.result.is_unused() || matches!(op.result, Operand::Tmp(_)))
                     && (op.jmp as usize) < ops.len()
                 {
@@ -3860,7 +3860,8 @@ fn emit_method_code(
                                 &mut a,
                                 abi,
                                 fe_off,
-                                dst_cv,
+                                dst,
+                                matches!(op.op2, Operand::Tmp(_)),
                                 op.result,
                                 op_labels[op.jmp as usize],
                                 slow,
@@ -3892,8 +3893,9 @@ fn emit_method_code(
                         a.mov(ARG0, MJ_VM);
                         load_fi_or_depth(&mut a, ARG1);
                         a.mov_imm64(ARG2, iter as u64);
-                        a.mov_imm64(ARG3, dst_cv as u64);
+                        a.mov_imm64(ARG3, dst as u64);
                         a.mov_imm64(ARG4, key_tmp as u64);
+                        a.mov_imm64(ARG5, u64::from(matches!(op.op2, Operand::Tmp(_))));
                         a.call_abs(CALL_TMP, jit_fe_fetch_r as *const () as usize);
                         a.cmp_imm(RET0, 2);
                         a.b_cond(Cond::Eq, slow);
@@ -8512,6 +8514,7 @@ fn emit_fe_fetch_inline(
     abi: &ZvalAbi,
     fe_off: u32,
     dst: u32,
+    dst_is_tmp: bool,
     key: Operand,
     end: Label,
     slow: Label,
@@ -8539,7 +8542,7 @@ fn emit_fe_fetch_inline(
         a.lsr_imm(MJ_SCR5, MJ_SCR4, 63);
         a.cbnz(MJ_SCR5, hash);
         let allow_read = key.is_unused();
-        let allow_ref = abi.zref_fast_layout && key.is_unused();
+        let allow_ref = !dst_is_tmp && abi.zref_fast_layout && key.is_unused();
         emit_fe_scan(a, abi, 4, allow_read, allow_ref, exhausted, fallback);
         if matches!(key, Operand::Tmp(_)) {
             a.mov_imm64(RET0, abi.raw_long_tag_word);
@@ -8601,6 +8604,7 @@ fn emit_fe_fetch_inline(
     } else {
         a.mov_imm64(ARG2, 0);
     }
+    a.mov_imm64(ARG3, u64::from(dst_is_tmp));
     a.call_abs(CALL_TMP, jit_fe_fetch_r_inline as *const () as usize);
     a.cmp_imm(RET0, 2);
     a.b_cond(Cond::Eq, slow);

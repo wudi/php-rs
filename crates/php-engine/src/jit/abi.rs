@@ -3632,12 +3632,13 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
     vm: *mut Vm<'_>,
     fi: usize,
     iter_tmp: u32,
-    dst_cv: u32,
+    dst: u32,
     key_tmp: u32, // `u32::MAX` if key unused
+    dst_is_tmp: usize,
 ) -> usize {
     let vm = unsafe { &mut *vm };
     let frame = &mut vm.frames[fi];
-    if !crate::vm::execute::can_release_slot(&frame.slots[dst_cv as usize]) {
+    if !crate::vm::execute::can_release_slot(&frame.slots[dst as usize]) {
         return 2;
     }
     if key_tmp != u32::MAX
@@ -3654,13 +3655,22 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
     if *id != iter_tmp {
         return 2;
     }
+    // Destructuring reads the original element from a temporary. Only
+    // assignment to a CV dereferences the element at FE_FETCH_R.
+    let fetched = |value: Zval| {
+        if dst_is_tmp != 0 {
+            value
+        } else {
+            value.unref()
+        }
+    };
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
             let Some((next, key, value)) = arr.next_valid_entry(*pos, key_tmp != u32::MAX) else {
                 return 1;
             };
             *pos = next;
-            frame.slots[dst_cv as usize] = value.unref();
+            frame.slots[dst as usize] = fetched(value);
             if key_tmp != u32::MAX {
                 frame.slots[key_tmp as usize] = key;
             }
@@ -3678,11 +3688,16 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
                 let Some((key, value)) = entry else {
                     return 1;
                 };
-                frame.slots[dst_cv as usize] = value.unref();
+                frame.slots[dst as usize] = fetched(value);
                 if key_tmp != u32::MAX {
                     frame.slots[key_tmp as usize] = key;
                 }
                 return 0;
+            }
+            // A non-array backing store may run PHP. Keep the cursor
+            // untouched for the interpreter when destructuring its rows.
+            if dst_is_tmp != 0 {
+                return 2;
             }
             let obj = obj.clone();
             let was_first = *first;
@@ -3703,7 +3718,7 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
                 return 1;
             };
             let frame = &mut vm.frames[fi];
-            frame.slots[dst_cv as usize] = value.unref();
+            frame.slots[dst as usize] = fetched(value);
             if key_tmp != u32::MAX {
                 frame.slots[key_tmp as usize] = key.to_zval();
             }
@@ -3754,24 +3769,37 @@ pub(crate) unsafe extern "C" fn jit_fe_reset_r_framed(
     0
 }
 
-/// Fast `FeFree` for Framed mode when the top iterator is `FeIter::Arr`.
-/// Returns `1` on hit, `0` on miss (run slow path).
+/// Release the top array iterator or a shared, already rooted object.
+/// Final object releases can run PHP and need the ordinary opcode boundary.
 pub(crate) unsafe extern "C" fn jit_fe_free_framed(
     vm: *mut Vm<'_>,
     fi: usize,
     iter_tmp: u32,
 ) -> usize {
+    use crate::vm::iter::FeIter;
+
     let vm = unsafe { &mut *vm };
     let frame = &mut vm.frames[fi];
-    let matched = frame
-        .cold
-        .as_deref()
-        .and_then(|c| c.iters.last())
-        .is_some_and(|(id, it)| {
-            *id == iter_tmp && matches!(it, crate::vm::iter::FeIter::Arr { .. })
-        });
-    if !matched {
-        return 0;
+    let iters = frame.iters();
+    match iters.last() {
+        Some((id, it)) if *id == iter_tmp => match it {
+            FeIter::Arr { .. } => {}
+            FeIter::SplArr {
+                obj, by_ref: false, ..
+            }
+            | FeIter::Gen { obj, .. }
+                if obj.gc_idx.get() != 0
+                    && obj.refcount() > 1
+                    && frame.slots[iter_tmp as usize].is_undef() => {}
+            _ => return 0,
+        },
+        // Empty arrays jump to FE_FREE without installing an iterator.
+        _ => {
+            return usize::from(
+                frame.slots[iter_tmp as usize].is_undef()
+                    && !iters.iter().any(|(id, _)| *id == iter_tmp),
+            );
+        }
     }
     let popped = frame.cold.as_deref_mut().and_then(|c| c.iters.pop());
     frame.slots[iter_tmp as usize] = Zval::Undef;
@@ -4050,6 +4078,7 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
     fe: *mut JitFeIter,
     dst_val: *mut Zval,
     dst_key: *mut Zval,
+    dst_is_tmp: usize,
 ) -> usize {
     let fe = unsafe { &mut *fe };
     if fe.arr_ptr == 0 {
@@ -4069,7 +4098,11 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r_inline(
         return 1;
     };
     fe.pos = next;
-    *dst = value.unref();
+    *dst = if dst_is_tmp != 0 {
+        value
+    } else {
+        value.unref()
+    };
     if !dst_key.is_null() {
         unsafe { *dst_key = key };
     }
