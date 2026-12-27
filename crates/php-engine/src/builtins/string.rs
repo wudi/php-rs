@@ -2797,14 +2797,30 @@ fn visit_strtr_candidates(
 
 const STRTR_LARGE_MAP: usize = 32;
 
+/// Check four independent table entries per branch in unchanged spans.
+/// Return the exact byte position for the caller's prefix copy.
+#[inline]
+fn first_translation(bytes: &[u8], changed: impl Fn(u8) -> bool) -> Option<usize> {
+    let (groups, tail) = bytes.as_chunks::<4>();
+    for (i, &[a, b, c, d]) in groups.iter().enumerate() {
+        let hits = [changed(a), changed(b), changed(c), changed(d)];
+        if hits[0] | hits[1] | hits[2] | hits[3] {
+            return Some(i * 4 + hits.into_iter().position(|hit| hit).unwrap());
+        }
+    }
+    tail.iter()
+        .copied()
+        .position(changed)
+        .map(|i| groups.len() * 4 + i)
+}
+
 // Only plain string replacements can be evaluated without callbacks or
-// conversion diagnostics. Match each input byte once, even if a replacement
-// itself contains a key.
+// conversion diagnostics. Index rules by their live order, ignoring holes.
 fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
-    if !(2..=8).contains(&map.len()) {
+    if !(2..STRTR_LARGE_MAP).contains(&map.len()) {
         return None;
     }
-    let mut keys = [0u8; 8];
+    let mut keys = [0u8; STRTR_LARGE_MAP];
     let mut count = 0;
     map.try_for_each_entry(|k, v| {
         let (Key::Str(key), Zval::Str(_)) = (k, v) else {
@@ -2819,17 +2835,30 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
     })
     .ok()?;
     let src = input.as_bytes();
-    let active = &keys[..count];
-    let find = |bytes: &[u8]| match active {
+    let keys = &keys[..count];
+    // Two or three keys have a vectorized search. Build the direct index
+    // lazily so a miss or a single hit on these maps needs no table.
+    let index = std::cell::OnceCell::new();
+    let rules = || {
+        index.get_or_init(|| {
+            let mut table = [0u8; 256];
+            for (i, &key) in keys.iter().enumerate() {
+                table[usize::from(key)] = (i + 1) as u8;
+            }
+            table
+        })
+    };
+    let find = |bytes: &[u8]| match keys {
         [a, b] => memchr::memchr2(*a, *b, bytes),
         [a, b, c] => memchr::memchr3(*a, *b, *c, bytes),
-        _ => bytes.iter().position(|b| active.contains(b)),
+        _ => {
+            let table = rules();
+            first_translation(bytes, |b| table[usize::from(b)] != 0)
+        }
     };
     let Some(first) = find(src) else {
         return Some(Zval::Str(input.clone()));
     };
-    // With a single hit the final length is known. Borrow just that rule
-    // and write the result directly into its PHP string allocation.
     let Some(next) = find(&src[first + 1..]) else {
         return map.query_str(&src[first..=first], |value| {
             let Zval::Str(rep) = value else {
@@ -2838,40 +2867,54 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
             replace_substring(src, rep, first as i64, Some(1))
         });
     };
+    translate_multiple(src, map, rules(), first, first + 1 + next)
+}
 
-    let mut vals: [Option<ZStr>; 8] = [const { None }; 8];
-    let mut idx = 0;
+// Keep the replacement handles and the output allocation off the miss path.
+// Only measure and copy original input spans, never rescan replacement bytes.
+#[inline(never)]
+fn translate_multiple(
+    src: &[u8],
+    map: &ZArray,
+    index: &[u8; 256],
+    first: usize,
+    second: usize,
+) -> Option<Zval> {
+    let mut values: [Option<ZStr>; STRTR_LARGE_MAP] = [const { None }; STRTR_LARGE_MAP];
+    let mut i = 0;
     map.for_each_entry(|_, v| {
         let Zval::Str(s) = v else { unreachable!() };
-        vals[idx] = Some(s.clone());
-        idx += 1;
+        i += 1;
+        values[i] = Some(s.clone());
     });
-    let mut out = ByteBuffer::with_capacity(src.len() + 8);
+    let hits = std::iter::once(first)
+        .chain(second..src.len())
+        .filter_map(|pos| {
+            values[usize::from(index[usize::from(src[pos])])]
+                .as_ref()
+                .map(|v| (pos, v))
+        });
+    let len = hits
+        .clone()
+        .try_fold(src.len(), |len, (_, v)| (len - 1).checked_add(v.len()))?;
+    if !crate::mem::has_string_result_headroom(len) {
+        return None;
+    }
+    if len == 0 {
+        return Some(Zval::Str(ZStr::from_slice(&[])));
+    }
+    let mut out = ZStr::with_capacity(len);
     let mut copied = 0;
-    // Skip the already searched gap. For dense hits, scan the remaining
-    // bytes once instead of restarting a substring search at each byte.
-    let second = first + 1 + next;
-    for pos in std::iter::once(first).chain(second..src.len()) {
-        let Some(kidx) = active.iter().position(|&b| b == src[pos]) else {
-            continue;
-        };
-        if pos > copied {
-            out.extend_from_slice(&src[copied..pos]);
-        }
-        out.extend_from_slice(vals[kidx].as_ref().unwrap());
-        if crate::mem::overflow_pending() {
-            return Some(Zval::Null);
-        }
+    for (pos, replacement) in hits {
+        out.extend_from_slice(&src[copied..pos]);
+        out.extend_from_slice(replacement);
         copied = pos + 1;
     }
     out.extend_from_slice(&src[copied..]);
-    if crate::mem::overflow_pending() {
-        return Some(Zval::Null);
-    }
-    Some(Zval::Str(ZStr::from_buffer(out)))
+    Some(Zval::Str(out))
 }
 
-/// A short, unchanged string needs neither a builtin frame nor a rule index.
+/// A short, unchanged string can skip the builtin frame and rule snapshots.
 /// Bound the speculative scan even when the table contains deleted buckets.
 /// Leave empty inputs and the single-rule conversion to their dedicated paths.
 pub(crate) fn fast_strtr_map(input: &ZStr, map: &ZArray) -> Option<Zval> {
@@ -3078,7 +3121,7 @@ pub(crate) fn translation_table(from: &[u8], to: &[u8]) -> [u8; 256] {
 
 pub(crate) fn translate_bytes(input: &ZStr, map: &[u8; 256]) -> Zval {
     let bytes = input.as_bytes();
-    let Some(first) = bytes.iter().position(|&b| map[b as usize] != b) else {
+    let Some(first) = first_translation(bytes, |b| map[b as usize] != b) else {
         return Zval::Str(input.clone());
     };
     Zval::Str(ZStr::from_mapped_bytes(bytes, first, map))

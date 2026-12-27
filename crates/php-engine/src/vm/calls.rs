@@ -114,10 +114,8 @@ impl Call {
             // An exact builtin arm also satisfies a union with named classes.
             // Only unmatched objects need class resolution. References still
             // need the type of their current target.
-            if ty.is_mixed()
-                || ty.mask & super::typecheck::plain_type_mask(value) != 0
-                || (value.is_ref() && ty.accepts_scalar(value.ty()))
-            {
+            let accepted = crate::types::mask::MIXED | super::typecheck::plain_type_mask(value);
+            if ty.mask & accepted != 0 || (value.is_ref() && ty.accepts_scalar(value.ty())) {
                 continue;
             }
             if ty.mask & crate::types::mask::CALLABLE != 0
@@ -5293,26 +5291,34 @@ impl Vm<'_> {
         if array.len() != 2 {
             return None;
         }
-        // Materialize only the lookup bytes. Keeping a PHP string owner
-        // across the receiver probe would add a retain and release per call.
-        let mut buffer = [0; 64];
-        let len = array.query_int(1, |v| {
-            let Zval::Str(name) = v else { return None };
-            let dst = buffer.get_mut(..name.len())?;
-            if find_double_colon(name).is_some() {
-                return None;
-            }
-            dst.copy_from_slice(name);
-            dst.make_ascii_lowercase();
-            Some(dst.len())
-        })??;
         array.query_int(0, |v| {
             let Zval::Obj(receiver) = v else { return None };
             let ce = receiver.ce();
             if receiver.gc_idx.get() == 0 || ce.has_internal_handlers {
                 return None;
             }
-            let method = ce.methods.get(&buffer[..len])?;
+            // Both queries are read-only. Look up lowercase names directly
+            // while the bucket is borrowed. Qualified names still go through
+            // the full callable parser, including its deprecations.
+            let method = array.query_int(1, |v| {
+                let Zval::Str(name) = v else { return None };
+                let bytes = name.as_bytes();
+                if bytes.len() > 64 {
+                    return None;
+                }
+                if !bytes.iter().any(|b| b.is_ascii_uppercase() || *b == b':') {
+                    return ce.methods.get(bytes);
+                }
+                let mut buffer = [0; 64];
+                let lower = &mut buffer[..bytes.len()];
+                for (dst, &byte) in lower.iter_mut().zip(bytes) {
+                    if byte == b':' {
+                        return None;
+                    }
+                    *dst = byte.to_ascii_lowercase();
+                }
+                ce.methods.get(&*lower)
+            })??;
             // CHANGED can select a different private method in the caller.
             // The pending builtin's caller is still the top frame here.
             (method.flags & (acc::ABSTRACT | acc::CHANGED) == 0

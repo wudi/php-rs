@@ -120,9 +120,8 @@ type MatchLimits = (u32, u32, bool);
 /// successful subject proves membership of each of its bytes. A permutation
 /// or combination of those bytes follows the same successful path at a
 /// previously matched length. Leave all other searches to PCRE2.
-#[derive(Default)]
 struct ByteClass {
-    members: [Cell<u64>; 4],
+    members: [Cell<bool>; 256],
     lengths: Cell<u64>,
     limits: Cell<Option<MatchLimits>>,
 }
@@ -158,16 +157,25 @@ impl ByteClass {
             };
         }
         let _metadata = crate::mem::pause();
-        Some(Box::default())
+        Some(Box::new(Self {
+            members: [const { Cell::new(false) }; 256],
+            lengths: Cell::new(0),
+            limits: Cell::new(None),
+        }))
     }
 
     #[inline]
     fn accepts(&self, subject: &[u8], limits: Option<MatchLimits>) -> bool {
-        self.limits.get() == limits
-            && self.lengths.get() & (1 << subject.len()) != 0
-            && subject
-                .iter()
-                .all(|&b| self.members[usize::from(b >> 6)].get() & (1 << (b & 63)) != 0)
+        if self.limits.get() != limits || self.lengths.get() & (1 << subject.len()) == 0 {
+            return false;
+        }
+        // Independent table loads avoid a variable shift and branch per byte.
+        let known = |b: u8| self.members[usize::from(b)].get();
+        let (groups, tail) = subject.as_chunks::<4>();
+        groups
+            .iter()
+            .all(|&[a, b, c, d]| known(a) & known(b) & known(c) & known(d))
+            && tail.iter().copied().all(known)
     }
 
     fn remember(&self, subject: &[u8], limits: Option<MatchLimits>) {
@@ -176,8 +184,7 @@ impl ByteClass {
             self.lengths.set(0);
         }
         for &b in subject {
-            let word = &self.members[usize::from(b >> 6)];
-            word.set(word.get() | (1 << (b & 63)));
+            self.members[usize::from(b)].set(true);
         }
         self.lengths.set(self.lengths.get() | (1 << subject.len()));
     }
@@ -298,18 +305,28 @@ impl ShortMatch {
     }
 }
 
-struct Globals {
-    cache: FastIndexMap<Vec<u8>, Rc<Pce>>,
+// Keep the immutable compiled entry borrowed while updating match state.
+// Only a caller that outlives the thread-local borrow needs another owner.
+struct PatternCache {
+    entries: FastIndexMap<Vec<u8>, Rc<Pce>>,
     /// Candidate positions in the compiled cache, without retaining PHP strings.
     recent: [usize; 64],
+}
+
+struct MatchState {
     short_matches: Box<[Option<ShortMatch>]>,
     subject_tails: Box<[[u8; CACHED_SUBJECT - 8]]>,
     // Each pair shares one most-recently-used bit. No PHP owners are held.
     recent_way: [u8; SHORT_MATCH_SLOTS / 2],
-    cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     applied_limits: Option<MatchLimits>,
     jit_stack: *mut pcre2_jit_stack_8,
+}
+
+struct Globals {
+    patterns: PatternCache,
+    matches: MatchState,
+    cctx: *mut pcre2_compile_context_8,
     /// `char_tables`: locale name -> `pcre2_maketables()`. Never freed: a
     /// compiled code keeps the pointer (`re->tables`) for its whole life.
     tables: Vec<(Vec<u8>, *const u8)>,
@@ -341,23 +358,27 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                 std::ptr::null_mut(),
             );
             Globals {
-                cache: FastIndexMap::default(),
-                recent: [usize::MAX; 64],
-                recent_way: [0; SHORT_MATCH_SLOTS / 2],
-                short_matches: {
-                    let _metadata = crate::mem::pause();
-                    std::iter::repeat_with(|| None)
-                        .take(SHORT_MATCH_SLOTS)
-                        .collect()
+                patterns: PatternCache {
+                    entries: FastIndexMap::default(),
+                    recent: [usize::MAX; 64],
                 },
-                subject_tails: {
-                    let _metadata = crate::mem::pause();
-                    vec![[0; CACHED_SUBJECT - 8]; SHORT_MATCH_SLOTS].into_boxed_slice()
+                matches: MatchState {
+                    recent_way: [0; SHORT_MATCH_SLOTS / 2],
+                    short_matches: {
+                        let _metadata = crate::mem::pause();
+                        std::iter::repeat_with(|| None)
+                            .take(SHORT_MATCH_SLOTS)
+                            .collect()
+                    },
+                    subject_tails: {
+                        let _metadata = crate::mem::pause();
+                        vec![[0; CACHED_SUBJECT - 8]; SHORT_MATCH_SLOTS].into_boxed_slice()
+                    },
+                    mctx,
+                    applied_limits: None,
+                    jit_stack,
                 },
                 cctx,
-                mctx,
-                applied_limits: None,
-                jit_stack,
                 tables: Vec::new(),
             }
         });
@@ -409,21 +430,32 @@ fn ini_jit_value(v: &ZStr) -> bool {
 
 /// The match context with the current INI limits applied.
 fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
-    with_g(|g| apply_match_limits(vm, g))
+    with_g(|g| apply_match_limits(vm, &mut g.matches))
 }
 
 #[inline]
-fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
-    const BACKTRACK: u32 = 1_000_000;
-    const RECURSION: u32 = 100_000;
+fn apply_match_limits(vm: &Vm, g: &mut MatchState) -> *mut pcre2_match_context_8 {
+    // The thread can serve several VMs, including nested calls. Even an
+    // empty override table must be compared with the last applied settings.
+    let limits = if vm.ini.is_empty() {
+        DEFAULT_LIMITS
+    } else {
+        configured_limits(vm)
+    };
+    if g.applied_limits != Some(limits) {
+        update_match_limits(g, limits);
+    }
+    g.mctx
+}
+
+const DEFAULT_LIMITS: MatchLimits = (1_000_000, 100_000, !cfg!(target_os = "wasi"));
+
+#[inline(never)]
+fn configured_limits(vm: &Vm) -> MatchLimits {
     // A small override table fits in one scan, even when it contains
     // PCRE directives. Bound iteration by capacity, including deleted keys.
-    let (bt, rl, jit) = if vm.ini.is_empty() {
-        (BACKTRACK, RECURSION, !cfg!(target_os = "wasi"))
-    } else if vm.ini.capacity() <= 14 {
-        let mut bt = BACKTRACK;
-        let mut rl = RECURSION;
-        let mut jit = !cfg!(target_os = "wasi");
+    if vm.ini.capacity() <= 14 {
+        let (mut bt, mut rl, mut jit) = DEFAULT_LIMITS;
         for (key, value) in &vm.ini {
             match key.as_bytes() {
                 b"pcre.backtrack_limit" => bt = ini_long_value(value) as u32,
@@ -435,16 +467,15 @@ fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
         (bt, rl, jit)
     } else {
         (
-            ini_long(vm, b"pcre.backtrack_limit", BACKTRACK.into()) as u32,
-            ini_long(vm, b"pcre.recursion_limit", RECURSION.into()) as u32,
+            ini_long(vm, b"pcre.backtrack_limit", DEFAULT_LIMITS.0.into()) as u32,
+            ini_long(vm, b"pcre.recursion_limit", DEFAULT_LIMITS.1.into()) as u32,
             ini_jit(vm),
         )
-    };
-    // This thread can serve several VMs. Compare the live settings
-    // on every match, including after nested calls.
-    if g.applied_limits == Some((bt, rl, jit)) {
-        return g.mctx;
     }
+}
+
+#[inline(never)]
+fn update_match_limits(g: &mut MatchState, (bt, rl, jit): MatchLimits) {
     // Even an ordinary non-match can become a limit error.
     g.short_matches.fill_with(|| None);
     unsafe {
@@ -457,7 +488,6 @@ fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
         }
     }
     g.applied_limits = Some((bt, rl, jit));
-    g.mctx
 }
 
 fn fwarn(vm: &mut Vm, msg: &[u8]) {
@@ -527,7 +557,13 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         let mut state = state.borrow_mut();
         match &state.ctype {
             Some(locale) => (Some(locale.clone()), None),
-            None => (None, state.globals.as_mut().and_then(|g| g.lookup(regex))),
+            None => (
+                None,
+                state
+                    .globals
+                    .as_mut()
+                    .and_then(|g| g.patterns.lookup(regex).cloned()),
+            ),
         }
     });
     if cached.is_some() {
@@ -542,7 +578,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         None => regex.to_vec(),
     };
     if ctype.is_some()
-        && let Some(p) = with_g(|g| g.cache.get(&key).cloned())
+        && let Some(p) = with_g(|g| g.patterns.entries.get(&key).cloned())
     {
         return Some(p);
     }
@@ -758,12 +794,12 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
         cached_md: Cell::default(),
     });
     with_g(|g| {
-        if g.cache.len() >= PCRE_CACHE_SIZE {
+        if g.patterns.entries.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
-            g.recent.fill(usize::MAX);
-            g.short_matches.fill_with(|| None);
+            g.patterns.recent.fill(usize::MAX);
+            g.matches.short_matches.fill_with(|| None);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
-            g.cache.retain(|_, v| {
+            g.patterns.entries.retain(|_, v| {
                 if num_clean > 0 && Rc::strong_count(v) == 1 {
                     num_clean -= 1;
                     false
@@ -772,7 +808,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
                 }
             });
         }
-        g.cache.insert(key, pce.clone());
+        g.patterns.entries.insert(key, pce.clone());
     });
     Some(pce)
 }
@@ -909,7 +945,7 @@ struct MatchSlot {
     check_utf: bool,
 }
 
-impl Globals {
+impl MatchState {
     /// Probe the recent way first. On a miss return the older slot for
     /// replacement, so a stream of new subjects cannot evict a hot neighbor.
     #[inline]
@@ -980,22 +1016,24 @@ impl Globals {
         entry.check_utf = slot.check_utf;
         entry.result = result;
     }
+}
 
+impl PatternCache {
     /// Pattern delimiters and prefixes often repeat. Use an interior byte
     /// and length to select a candidate, then verify the entire binary key.
     /// Insertions keep indices stable. Eviction clears them before retain.
     #[inline]
-    fn lookup(&mut self, regex: &[u8]) -> Option<Rc<Pce>> {
+    fn lookup(&mut self, regex: &[u8]) -> Option<&Rc<Pce>> {
         let middle = regex.get(regex.len() / 2).copied().unwrap_or(0);
         let slot = (regex.len() ^ usize::from(middle)) % self.recent.len();
-        if let Some((key, pce)) = self.cache.get_index(self.recent[slot])
+        if let Some((key, pce)) = self.entries.get_index(self.recent[slot])
             && key.as_slice() == regex
         {
-            return Some(pce.clone());
+            return Some(pce);
         }
-        let (index, _, pce) = self.cache.get_full(regex)?;
+        let (index, _, pce) = self.entries.get_full(regex)?;
         self.recent[slot] = index;
-        Some(pce.clone())
+        Some(pce)
     }
 }
 
@@ -1005,7 +1043,7 @@ impl Globals {
 fn with_cached_pattern<R>(
     vm: &Vm,
     regex: &ZStr,
-    use_pattern: impl FnOnce(&mut Globals, Rc<Pce>) -> Option<R>,
+    use_pattern: impl FnOnce(&mut MatchState, &Rc<Pce>) -> Option<R>,
 ) -> Option<R> {
     if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR {
         return None;
@@ -1016,9 +1054,9 @@ fn with_cached_pattern<R>(
             return None;
         }
         let g = state.globals.as_mut()?;
-        let pce = g.lookup(regex)?;
-        apply_match_limits(vm, g);
-        use_pattern(g, pce)
+        let pce = g.patterns.lookup(regex)?;
+        apply_match_limits(vm, &mut g.matches);
+        use_pattern(&mut g.matches, pce)
     })
 }
 
@@ -1042,7 +1080,7 @@ impl ReplacementSpans {
                 return None;
             }
             let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-            let (index, cached) = g.probe_match(&pce, subject, options, 0, |r| *r);
+            let (index, cached) = g.probe_match(pce, subject, options, 0, |r| *r);
             let mut run = Self::default();
             match cached {
                 Some(ShortResult::Miss) => return Some(run),
@@ -1058,7 +1096,7 @@ impl ReplacementSpans {
                 }
                 _ => {}
             }
-            let mut matcher = Matcher::with_context(&pce, subject, g.mctx);
+            let mut matcher = Matcher::with_context(pce, subject, g.mctx);
             let mut rc = matcher.first(0, options);
             let mut end = 0;
             let mut marked = false;
@@ -1097,7 +1135,7 @@ impl ReplacementSpans {
                         len: run.len as u8,
                     }
                 };
-                g.store_match(i, &pce, subject, result);
+                g.store_match(i, pce, subject, result);
             }
             Some(run)
         })
@@ -1183,27 +1221,28 @@ pub(crate) fn empty_match_set(vm: &Vm, regex: &ZStr, subject: &ZStr, flags: i64)
     if flags & !(PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL) != PREG_SET_ORDER {
         return false;
     }
-    let Some(pce) = cached_miss(vm, regex, subject) else {
+    let Some(utf) = cached_miss(vm, regex, subject) else {
         return false;
     };
-    if pce.utf() {
+    if utf {
         remember_valid_utf8(subject);
     }
     true
 }
 
-fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
+/// A caller that publishes offsets needs the UTF mode of a confirmed miss.
+fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<bool> {
     with_cached_pattern(vm, regex, |g, pce| {
         if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
             return None;
         }
         let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-        let matched = g.test_pattern::<true>(&pce, subject, options)?;
-        (!matched).then_some(pce)
+        let matched = g.test_pattern::<true>(pce, subject, options)?;
+        (!matched).then_some(pce.utf())
     })
 }
 
-impl Globals {
+impl MatchState {
     /// Errors retry in the framed handler so it can publish the PCRE error.
     fn test_pattern<const KEEP_CAPTURES: bool>(
         &mut self,
@@ -1278,7 +1317,7 @@ pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        g.test_pattern::<false>(&pce, subject, options)
+        g.test_pattern::<false>(pce, subject, options)
             .map(|matched| Zval::Long(matched.into()))
     })
 }
@@ -1303,8 +1342,8 @@ pub(crate) fn fast_preg_match_matches(
         } else {
             PCRE2_NO_UTF_CHECK
         };
-        let (index, cached) = g.probe_match(&pce, subject, options, start_offset as usize, |r| *r);
-        Some((pce, g.mctx, options, index, cached))
+        let (index, cached) = g.probe_match(pce, subject, options, start_offset as usize, |r| *r);
+        Some((pce.clone(), g.mctx, options, index, cached))
     })?;
     // Release the thread-local borrow before allocating PHP values. A
     // predicate hit without offsets still needs a real capture match.
@@ -1332,7 +1371,7 @@ pub(crate) fn fast_preg_match_matches(
     let rc = m.first(start_offset as usize, options);
     let remember = |result| {
         if let Some(i) = index {
-            with_g(|g| g.store_match(i, &pce, subject, result));
+            with_g(|g| g.matches.store_match(i, &pce, subject, result));
         }
     };
     if rc == PCRE2_ERROR_NOMATCH {
@@ -1371,6 +1410,7 @@ impl<'a> Matcher<'a> {
         options: u32,
     ) -> (Self, i32, Option<ShortCaptures>) {
         with_g(|g| {
+            let g = &mut g.matches;
             let context = apply_match_limits(vm, g);
             let (index, first) = g.probe_match(pce, subject, options, start, |r| *r);
             let mut matcher = Self::with_context(pce, subject, context);
@@ -1478,8 +1518,8 @@ pub fn reset() {
     VALID_UTF8.with(|v| v.borrow_mut().clear());
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
-            globals.recent.fill(usize::MAX);
-            globals.short_matches.fill_with(|| None);
+            globals.patterns.recent.fill(usize::MAX);
+            globals.matches.short_matches.fill_with(|| None);
         }
     });
 }
