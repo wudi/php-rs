@@ -3339,31 +3339,16 @@ impl Vm<'_> {
 
     // ---- methods ------------------------------------------------------------------------------------
 
-    /// `std_get_method`: returns the function to call (possibly the
-    /// `__call` trampoline: Err(Some(__call))) or raises an Error.
-    pub(crate) fn find_method(
+    /// Apply instance visibility and private ancestor selection to an
+    /// entry already found under its lowercase method name.
+    pub(crate) fn resolve_known_method(
         &mut self,
         obj_ce: &Rc<ClassEntry>,
-        name: &[u8],
+        lc: &[u8],
+        method: &FuncRef,
         scope: Option<&Rc<ClassEntry>>,
     ) -> MethodLookup {
-        self.find_method_ex(obj_ce, name, scope, false)
-    }
-
-    /// `late_static` is `std_get_static_method`: `static::` does not
-    /// substitute the calling scope's private method the way an instance
-    /// call does (`get_parent_private_method` lives only in
-    /// `std_get_method`).
-    pub(crate) fn find_method_ex(
-        &mut self,
-        obj_ce: &Rc<ClassEntry>,
-        name: &[u8],
-        scope: Option<&Rc<ClassEntry>>,
-        late_static: bool,
-    ) -> MethodLookup {
-        let mut buffer = [0; 64];
-        let lc = super::lowercase_lookup_name(name, &mut buffer);
-        self.find_method_lowercase(obj_ce, &lc, scope, late_static)
+        self.find_method_with_scope(obj_ce, lc, Some(method), false, |_| scope.cloned())
     }
 
     pub(super) fn find_method_lowercase(

@@ -2390,11 +2390,6 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
         || vm.exiting
         || vm.bailout
         || vm.abandoning
-        || vm.delayed_oom.is_some()
-        || vm.exception.is_some()
-        || vm.safepoint.get() != 0
-        || crate::builtins::pcntl::interrupt_requested()
-        || vm.frames.len() >= 50_000
         || vm.frames.len() != fi + 1
         || (vm.stack_limit != 0 && crate::vm::stack_position() <= vm.stack_limit)
     {
@@ -2461,11 +2456,9 @@ pub(crate) unsafe extern "C" fn jit_call_user_framed_direct(
     let extra = argc > num_params;
     let count = oa.num_slots as usize;
     let capacity = count + usize::from(extra);
-    let mut slots = vm.slot_pool.pending(capacity);
-    for &p in argv {
-        slots.push(unsafe { &*p }.clone());
-    }
-    slots.resize_undef(capacity);
+    let mut slots = vm
+        .slot_pool
+        .frame_with_args(capacity, argv.iter().map(|&p| unsafe { &*p }.clone()));
     if extra {
         slots.swap(num_params, count);
     }
@@ -2600,7 +2593,7 @@ pub(crate) unsafe extern "C" fn jit_prepare_method_call(
             .checked_sub(1)
             .map(|id| crate::class::class_by_id(id as ClassId));
         let crate::vm::objects::MethodLookup::Found(method) =
-            vm.find_method(ce, name, scope.as_ref())
+            vm.resolve_known_method(ce, name, m, scope.as_ref())
         else {
             return 0;
         };
@@ -3155,7 +3148,7 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
         }
         return 0;
     };
-    if !func.plain_builtin_arity(argc) {
+    if func.is_variadic() || !func.plain_builtin_arity(argc) {
         if must_complete {
             return unsafe { jit_call_builtin_must_complete(vm, func, argc, arg_ptrs, out) };
         }

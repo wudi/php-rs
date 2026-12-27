@@ -478,14 +478,17 @@ impl FuncRef {
     #[inline(never)]
     fn has_plain_builtin_params(&self, count: usize) -> bool {
         use crate::builtins::{zpp_arg_override, zpp_arity, zpp_path_arg, zpp_skipped};
+        // A variadic declaration with no supplied tail uses just its fixed
+        // parameters. The variadic descriptor is never a default argument.
+        let fixed = self.num_params();
         self.scope.is_none()
-            && self.flags & (acc::CUSTOM_ARGUMENT_CHECK | acc::USER_ARG_INFO | acc::VARIADIC) == 0
-            && (self.required as usize..=self.params.len()).contains(&count)
+            && self.flags & (acc::CUSTOM_ARGUMENT_CHECK | acc::USER_ARG_INFO) == 0
+            && (self.required as usize..=fixed).contains(&count)
             && !zpp_skipped(self)
             && zpp_arity(self, count).is_none()
             && (1..=count)
                 .all(|i| !zpp_path_arg(self, i) && zpp_arg_override(self, i, count).is_none())
-            && self.params[count..].iter().all(|p| {
+            && self.params[count..fixed].iter().all(|p| {
                 matches!(
                     p.default,
                     Some(CExpr::Lit(

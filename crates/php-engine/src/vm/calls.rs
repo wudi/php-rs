@@ -82,7 +82,14 @@ impl Call {
             self.args
                 .iter()
                 .zip(&self.func.params)
-                .take_while(|(v, p)| p.ty.as_ref().is_none_or(|t| t.accepts_scalar(v.ty())))
+                .take_while(|(v, p)| {
+                    p.ty.as_ref().is_none_or(|t| {
+                        t.accepts_scalar(v.ty())
+                            || (t.mask & crate::types::mask::CALLABLE != 0
+                                && matches!(v, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure"
+                                    || o.ce().magic.invoke.is_some()))
+                    })
+                })
                 .count(),
         )
     }
@@ -605,16 +612,17 @@ impl Vm<'_> {
                     self.plain_error("Array callback must have exactly two elements");
                     return None;
                 }
-                let (Some(target), Some(m)) = (a.get_int(0), a.get_int(1)) else {
+                let (Some(target), Some(m)) =
+                    (a.query_int(0, Zval::deref), a.query_int(1, Zval::deref))
+                else {
                     self.plain_error("Array callback has to contain indices 0 and 1");
                     return None;
                 };
-                let target = target.deref();
                 if !matches!(target, Zval::Obj(_) | Zval::Str(_)) {
                     self.plain_error("First array member is not a valid class name or object");
                     return None;
                 }
-                let Zval::Str(mname) = m.deref() else {
+                let Zval::Str(mname) = m else {
                     self.plain_error("Second array member is not a valid method");
                     return None;
                 };
@@ -2960,7 +2968,7 @@ impl Vm<'_> {
                 let ok = if let Some(start) = checked {
                     let frame = &mut self.frames[idx];
                     let n = frame.num_args as usize;
-                    for param in &func.params[n..] {
+                    for param in &func.params[n..func.num_params()] {
                         let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
                             unreachable!("plain builtin defaults are literals");
                         };
@@ -4351,11 +4359,9 @@ impl Vm<'_> {
             let extra = N > func.num_params();
             let count = oa.num_slots as usize;
             let capacity = count + usize::from(extra);
-            let mut slots = self.slot_pool.pending(capacity);
-            for value in args {
-                slots.push(value.unref());
-            }
-            slots.resize_undef(capacity);
+            let mut slots = self
+                .slot_pool
+                .frame_with_args(capacity, args.into_iter().map(Zval::unref));
             if extra {
                 slots.swap(func.num_params(), count);
             }
@@ -4630,9 +4636,8 @@ impl Vm<'_> {
     ) -> bool {
         let suppress = check == CallableCheck::Quiet;
         let scope = self.scope_of(fi);
-        let name = callable_name(v);
         if let Some(n) = name_out {
-            *n = name;
+            *n = callable_name(v);
         }
         match v {
             Zval::Str(s) => {
@@ -4853,8 +4858,9 @@ impl Vm<'_> {
         scope: Option<&Rc<ClassEntry>>,
         obj: Option<&ZObj>,
     ) -> bool {
-        let lc = m.to_ascii_lowercase();
-        match ce.methods.get(lc.as_slice()).cloned() {
+        let mut buffer = [0; 64];
+        let lc = super::lowercase_lookup_name(m, &mut buffer);
+        match ce.methods.get(lc.as_ref()) {
             Some(f) => {
                 if f.is_abstract() {
                     return false;
@@ -4867,12 +4873,10 @@ impl Vm<'_> {
                         _ => return false,
                     }
                 }
-                match self.find_method(ce, m, scope) {
-                    MethodLookup::Found(_) => true,
-                    MethodLookup::Magic(_) => true,
-                    // an inaccessible method is not callable from here
-                    _ => false,
-                }
+                matches!(
+                    self.resolve_known_method(ce, &lc, f, scope),
+                    MethodLookup::Found(_) | MethodLookup::Magic(_)
+                )
             }
             None => match obj {
                 // the object handlers answer before `__call` does

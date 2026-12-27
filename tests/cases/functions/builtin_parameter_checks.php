@@ -53,3 +53,36 @@ try {
     echo $e->getMessage(), "\n";
 }
 var_dump(hash_equals('a', 'a'), hash_equals('b', 'a'));
+
+// Alternate fixed and variadic calls, then change the callback and scope.
+class CallbackArgument {
+    public function __invoke($value) { return $value + 1; }
+    private function encodeMatch(array $match): string { return rawurlencode($match[0]); }
+    public function encode(string $text): string {
+        return preg_replace_callback('/[ &]/', [$this, 'ENCODEMatch'], $text);
+    }
+}
+$callback = new CallbackArgument;
+$suffix = '!';
+$append = function ($value) use ($suffix) { return $value . $suffix; };
+for ($i = 0; $i < 160; ++$i) {
+    $encoded = $callback->encode('tea & coffee');
+    $mapped = array_map($append, ['key' => 'value']);
+    $filtered = array_filter([0, 1], fn($n) => $n > 0);
+}
+var_dump($encoded, $mapped, $filtered, array_map($callback, [1, 2]));
+var_dump(array_map(null, [1], [2, 3]), array_map(null, ['key' => 'a']));
+var_dump(array_map(array: ['abc'], callback: 'strlen'));
+var_dump(is_callable([$callback, 'encodeMatch'], false, $name), $name);
+foreach ([[$callback, 'encodeMatch'], new stdClass] as $invalid) {
+    try {
+        array_map($invalid, []);
+    } catch (TypeError $e) {
+        echo $e->getMessage(), "\n";
+    }
+}
+try {
+    array_map($append, 'bad');
+} catch (TypeError $e) {
+    echo $e->getMessage(), "\n";
+}

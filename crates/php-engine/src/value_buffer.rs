@@ -197,6 +197,24 @@ pub(crate) struct SlotPool {
 }
 
 impl SlotPool {
+    /// Direct calls already know the complete argument list. Initialize
+    /// the frame length once and fill its parameter prefix in place.
+    #[inline(always)]
+    pub(crate) fn frame_with_args(
+        &mut self,
+        count: usize,
+        args: impl ExactSizeIterator<Item = Zval>,
+    ) -> ValueBuffer {
+        let mut slots = self.pending(count);
+        slots.resize_undef(count);
+        for (dst, value) in slots[..args.len()].iter_mut().zip(args) {
+            // Each fresh slot is visited once and owns no value to release.
+            debug_assert!(dst.is_undef());
+            std::mem::forget(std::mem::replace(dst, value));
+        }
+        slots
+    }
+
     /// Reserve the final frame while evaluating the remaining arguments.
     /// A nested call gets a disjoint reservation, including across suspension.
     #[inline(always)]
