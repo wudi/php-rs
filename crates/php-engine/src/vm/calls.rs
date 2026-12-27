@@ -2815,6 +2815,13 @@ impl Vm<'_> {
                 out.set(Zval::new_arr());
                 Some(Zval::Long(0))
             }
+            [
+                Zval::Str(pattern),
+                Zval::Str(replacement),
+                Zval::Str(subject),
+            ] if std::ptr::fn_addr_eq(handler, pcre::preg_replace as BuiltinFn) && can_omit() => {
+                pcre::cached_literal_replace(self, pattern, replacement, subject)
+            }
             [Zval::Str(pattern), callback, Zval::Str(subject), tail @ ..]
                 if std::ptr::fn_addr_eq(handler, pcre::preg_replace_callback as BuiltinFn)
                     && can_omit() =>
@@ -3073,7 +3080,7 @@ impl Vm<'_> {
                     self.error_handler_call = false;
                 }
                 if nested {
-                    return self.execute_nested_frame(f);
+                    return self.execute_nested_frame(|| f);
                 }
                 self.frames.push(f);
                 None
@@ -4509,11 +4516,16 @@ impl Vm<'_> {
         self.invoke_call_args(call, args)
     }
 
+    /// Reserve the frame stack entry before constructing a direct callback
+    /// or setter. The initializer must not borrow the VM across stack growth.
     #[inline(always)]
-    fn execute_nested_frame(&mut self, mut frame: Frame) -> Option<Zval> {
-        frame.flags |= fflags::NESTED;
+    fn execute_nested_frame(&mut self, init: impl FnOnce() -> Frame) -> Option<Zval> {
         let base = self.frames.len();
-        self.frames.push(frame);
+        self.frames.push_with(|| {
+            let mut frame = init();
+            frame.flags |= fflags::NESTED;
+            frame
+        });
         self.execute(base);
         if self.exception.is_some() {
             // Most interrupted returns release the result here. A fiber
@@ -4655,26 +4667,32 @@ impl Vm<'_> {
                 slots.swap(func.num_params(), count);
             }
             let entry = func.prepared_entry(N as u32, &slots);
-            let mut frame =
-                Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
-            frame.ip = entry;
-            frame.num_args = N as u32;
-            if extra {
-                if Call::extra_scalar(&frame.slots, count) {
-                    frame.flags |= fflags::EXTRA_SCALAR;
-                } else {
-                    // Keep owning extras in Arguments so they retire in the
-                    // same order as in do_call, after the receiver.
-                    frame.args.push(frame.slots.pop().unwrap());
+            let line = self.frames[fi].line();
+            let build = || {
+                let mut frame =
+                    Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope);
+                frame.ip = entry;
+                frame.num_args = N as u32;
+                if extra {
+                    if Call::extra_scalar(&frame.slots, count) {
+                        frame.flags |= fflags::EXTRA_SCALAR;
+                    } else {
+                        // Keep owning extras in Arguments so they retire in the
+                        // same order as in do_call, after the receiver.
+                        frame.args.push(frame.slots.pop().unwrap());
+                    }
                 }
-            }
-            frame.this = call.this.clone();
-            frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());
+                frame.this = call.this.clone();
+                frame.called_scope = call.called_scope.clone().or_else(|| frame.scope.clone());
+                frame.call_line = line;
+                frame
+            };
             if let Some(closure) = &call.closure {
+                let mut frame = build();
                 self.setup_closure_frame(&mut frame, closure.clone());
+                return self.execute_nested_frame(|| frame);
             }
-            frame.call_line = self.frames[fi].line();
-            return self.execute_nested_frame(frame);
+            return self.execute_nested_frame(build);
         }
         // The builtin owns the resolved call. Exact unary scalar callbacks
         // need neither a cloned Call nor a heap argument buffer per row.
@@ -4808,18 +4826,24 @@ impl Vm<'_> {
             let scope = setter
                 .scope
                 .map(|sid| self.resolve_scope_ce(fi, sid, Some(o.ce())));
-            let mut slots = self.slot_pool.pending(oa.num_slots as usize);
-            slots.push(value.unref());
-            slots.resize_undef(oa.num_slots as usize);
+            let slots = self.slot_pool.frame_with_args(
+                oa.num_slots as usize,
+                std::iter::once(value).map(Zval::unref),
+            );
             let entry = setter.prepared_entry(1, &slots);
-            let mut frame =
-                Frame::with_slots_and_scope(setter.clone(), Some(oa.clone()), slots, scope);
-            frame.ip = entry;
-            frame.num_args = 1;
-            frame.this = Some(o.clone());
-            frame.called_scope = Some(o.ce().clone());
-            frame.call_line = self.frames[fi].line();
-            return self.execute_nested_frame(frame).map(drop);
+            let line = self.frames[fi].line();
+            return self
+                .execute_nested_frame(|| {
+                    let mut frame =
+                        Frame::with_slots_and_scope(setter.clone(), Some(oa.clone()), slots, scope);
+                    frame.ip = entry;
+                    frame.num_args = 1;
+                    frame.this = Some(o.clone());
+                    frame.called_scope = Some(o.ce().clone());
+                    frame.call_line = line;
+                    frame
+                })
+                .map(drop);
         }
         self.call_method_func_args(o.clone(), setter.clone(), [value])
             .map(drop)

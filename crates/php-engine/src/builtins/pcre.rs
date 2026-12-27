@@ -123,9 +123,8 @@ struct PredicateResult {
 
 struct Globals {
     cache: FastIndexMap<Vec<u8>, Rc<Pce>>,
-    /// Small pointer-identity MRU ring for `ZStr` regex patterns (cleared on
-    /// request reset and cache eviction so `ZStr::ptr_eq` is always sound).
-    mru: Vec<(ZStr, Rc<Pce>)>,
+    /// Candidate positions in the compiled cache, without retaining PHP strings.
+    recent: [usize; 64],
     predicates: [Option<PredicateResult>; 16],
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
@@ -139,6 +138,7 @@ struct Globals {
 struct ThreadState {
     // setlocale can run before the first PCRE call. Keep the native
     // contexts lazy while sharing a single thread-local lookup.
+    // LC_CTYPE is absent for the C locale (string.c:5054).
     ctype: Option<Vec<u8>>,
     globals: Option<Globals>,
 }
@@ -162,7 +162,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
             );
             Globals {
                 cache: FastIndexMap::default(),
-                mru: Vec::with_capacity(16),
+                recent: [usize::MAX; 64],
                 predicates: Default::default(),
                 cctx,
                 mctx,
@@ -301,13 +301,6 @@ fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
-/// `BG(ctype_string)`: the current `LC_CTYPE` name, `None` for the C locale
-/// (string.c:5054, "C locale is represented as NULL"). A `setlocale(LC_CTYPE)`
-/// only sets it; `reset_lc_ctype_locale()` at startup does not (main.c:2297).
-fn ctype_string() -> Option<Vec<u8>> {
-    G.with(|g| g.borrow().ctype.clone())
-}
-
 /// `try_setlocale`'s bookkeeping for LC_CTYPE/LC_ALL (string.c:5044).
 pub(crate) fn set_ctype_string(retval: &[u8]) {
     G.with(|g| {
@@ -335,11 +328,15 @@ fn char_tables(locale: &[u8]) -> *const u8 {
 pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     // a locale-aware pattern is cached under `LC_CTYPE . regex`, so switching
     // locale recompiles it against that locale's character tables
-    let ctype = ctype_string();
-    if ctype.is_none()
-        && let Some(p) = with_g(|g| g.cache.get(regex).cloned())
-    {
-        return Some(p);
+    let (ctype, cached) = G.with(|state| {
+        let mut state = state.borrow_mut();
+        match &state.ctype {
+            Some(locale) => (Some(locale.clone()), None),
+            None => (None, state.globals.as_mut().and_then(|g| g.lookup(regex))),
+        }
+    });
+    if cached.is_some() {
+        return cached;
     }
     let key: Vec<u8> = match &ctype {
         Some(c) => {
@@ -566,7 +563,7 @@ pub fn get_compiled(vm: &mut Vm, regex: &[u8]) -> Option<Rc<Pce>> {
     with_g(|g| {
         if g.cache.len() >= PCRE_CACHE_SIZE {
             // pcre_clean_cache: drop the oldest entries not in use
-            g.mru.clear();
+            g.recent.fill(usize::MAX);
             g.predicates.fill_with(|| None);
             let mut num_clean = PCRE_CACHE_SIZE / 8;
             g.cache.retain(|_, v| {
@@ -677,19 +674,23 @@ struct Matcher<'a> {
     subject: &'a [u8],
 }
 
-#[inline]
-fn lookup_cached_zstr(g: &mut Globals, regex: &ZStr) -> Option<Rc<Pce>> {
-    for (k, pce) in &g.mru {
-        if ZStr::ptr_eq(k, regex) {
+impl Globals {
+    /// Pattern delimiters and prefixes often repeat. Use an interior byte
+    /// and length to select a candidate, then verify the entire binary key.
+    /// Insertions keep indices stable. Eviction clears them before retain.
+    #[inline]
+    fn lookup(&mut self, regex: &[u8]) -> Option<Rc<Pce>> {
+        let middle = regex.get(regex.len() / 2).copied().unwrap_or(0);
+        let slot = (regex.len() ^ usize::from(middle)) % self.recent.len();
+        if let Some((key, pce)) = self.cache.get_index(self.recent[slot])
+            && key.as_slice() == regex
+        {
             return Some(pce.clone());
         }
+        let (index, _, pce) = self.cache.get_full(regex)?;
+        self.recent[slot] = index;
+        Some(pce.clone())
     }
-    let pce = g.cache.get(regex.as_bytes()).cloned()?;
-    if g.mru.len() >= 16 {
-        g.mru.remove(0);
-    }
-    g.mru.push((regex.clone(), pce.clone()));
-    Some(pce)
 }
 
 /// Check the locale, look up the pattern and apply live limits in one
@@ -698,7 +699,6 @@ fn lookup_cached_zstr(g: &mut Globals, regex: &ZStr) -> Option<Rc<Pce>> {
 fn with_cached_pattern<R>(
     vm: &Vm,
     regex: &ZStr,
-    lookup: impl FnOnce(&mut Globals, &ZStr) -> Option<Rc<Pce>>,
     use_pattern: impl FnOnce(&mut Globals, Rc<Pce>) -> Option<R>,
 ) -> Option<R> {
     if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR {
@@ -710,19 +710,65 @@ fn with_cached_pattern<R>(
             return None;
         }
         let g = state.globals.as_mut()?;
-        let pce = lookup(g, regex)?;
+        let pce = g.lookup(regex)?;
         apply_match_limits(vm, g);
         use_pattern(g, pce)
     })
 }
 
 #[inline]
-fn cached_pattern(
+fn cached_pattern(vm: &Vm, regex: &ZStr) -> Option<(Rc<Pce>, *mut pcre2_match_context_8)> {
+    with_cached_pattern(vm, regex, |g, pce| Some((pce, g.mctx)))
+}
+
+/// A literal replacement needs only the whole-match offsets. Collect a
+/// bounded run before allocating so a retry, a match error or a large
+/// result can still enter the framed handler with no PHP-visible changes.
+pub(crate) fn cached_literal_replace(
     vm: &Vm,
     regex: &ZStr,
-    lookup: impl FnOnce(&mut Globals, &ZStr) -> Option<Rc<Pce>>,
-) -> Option<(Rc<Pce>, *mut pcre2_match_context_8)> {
-    with_cached_pattern(vm, regex, lookup, |g, pce| Some((pce, g.mctx)))
+    replacement: &ZStr,
+    subject: &ZStr,
+) -> Option<Zval> {
+    let (pce, context) = cached_pattern(vm, regex)?;
+    let mut matcher = Matcher::with_context(&pce, subject, context);
+    let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
+    let mut rc = matcher.first(0, options);
+    if rc == PCRE2_ERROR_NOMATCH {
+        return Some(Zval::Str(subject.clone()));
+    }
+    if rc <= 0 || memchr::memchr2(b'\\', b'$', replacement).is_some() {
+        return None;
+    }
+    let mut spans = [(0, 0); 8];
+    let mut count = 0;
+    let mut end = 0;
+    let mut len = subject.len();
+    while rc > 0 {
+        let ov = matcher.md.ov(rc);
+        // Empty matches require the anchored nonempty retry. Leave unusual
+        // spans (including reversed offsets from \K) to replace_impl too.
+        if ov[0] < end || ov[1] <= ov[0] || ov[1] > subject.len() {
+            return None;
+        }
+        *spans.get_mut(count)? = (ov[0], ov[1]);
+        count += 1;
+        len = (len - (ov[1] - ov[0])).checked_add(replacement.len())?;
+        end = ov[1];
+        rc = matcher.next(end);
+    }
+    if rc != PCRE2_ERROR_NOMATCH || !crate::mem::has_string_result_headroom(len) {
+        return None;
+    }
+    let mut out = ZStr::with_capacity(len);
+    let mut copied = 0;
+    for &(start, end) in &spans[..count] {
+        out.extend_from_slice(&subject[copied..start]);
+        out.extend_from_slice(replacement);
+        copied = end;
+    }
+    out.extend_from_slice(&subject[copied..]);
+    Some(Zval::Str(out))
 }
 
 /// A cached replacement can return the original string on a clean miss.
@@ -748,10 +794,10 @@ pub(crate) fn empty_match_set(vm: &Vm, regex: &ZStr, subject: &ZStr, flags: i64)
 }
 
 fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
-    let (pce, context) = cached_pattern(vm, regex, |g, regex| {
-        let pce = g.cache.get(regex.as_bytes())?;
-        (pce.name_count == 0 || pce.subpats_table.borrow().is_some()).then(|| pce.clone())
-    })?;
+    let (pce, context) = cached_pattern(vm, regex)?;
+    if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
+        return None;
+    }
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
     let rc = Matcher::with_context(&pce, subject, context).first(0, options);
     (rc == PCRE2_ERROR_NOMATCH).then_some(pce)
@@ -760,7 +806,7 @@ fn cached_miss(vm: &Vm, regex: &ZStr, subject: &ZStr) -> Option<Rc<Pce>> {
 /// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
 /// patterns with zero Frame/Arguments/ZArray allocation.
 pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
-    with_cached_pattern(vm, regex, lookup_cached_zstr, |g, pce| {
+    with_cached_pattern(vm, regex, |g, pce| {
         // The index only selects a candidate. Weak keeps the pattern's
         // address reserved, and the full subject comparison includes NULs.
         let cacheable = !pce.jit && subject.len() <= SHORT_SUBJECT;
@@ -812,7 +858,7 @@ pub(crate) fn fast_preg_match_matches(
     {
         return None;
     }
-    let (pce, context) = cached_pattern(vm, regex, lookup_cached_zstr)?;
+    let (pce, context) = cached_pattern(vm, regex)?;
     let options = if pce.utf() && !subject.is_ascii() {
         0
     } else {
@@ -937,7 +983,7 @@ pub fn reset() {
     VALID_UTF8.with(|v| v.borrow_mut().clear());
     G.with(|g| {
         if let Some(globals) = &mut g.borrow_mut().globals {
-            globals.mru.clear();
+            globals.recent.fill(usize::MAX);
             globals.predicates.fill_with(|| None);
         }
     });
@@ -1681,7 +1727,7 @@ fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zva
     ret
 }
 
-fn preg_replace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+pub(crate) fn preg_replace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     preg_replace_common(vm, args, false)
 }
 fn preg_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
