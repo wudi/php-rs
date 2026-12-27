@@ -3551,6 +3551,23 @@ impl Vm<'_> {
         }
     }
 
+    /// The function owns its arginfo throughout evaluation. Copy only the
+    /// resulting value, including for a named argument gap. Internal defaults
+    /// are evaluated silently (for example SUNFUNCS_RET_STRING).
+    fn builtin_default(&mut self, default: &crate::constexpr::CExpr) -> Option<Zval> {
+        use crate::constexpr::CExpr;
+        match default {
+            CExpr::Lit(value) => Some(value.clone()),
+            CExpr::Array(items, _) if items.is_empty() => Some(Zval::new_arr()),
+            _ => {
+                let saved = std::mem::replace(&mut self.const_eval_silent, true);
+                let value = self.eval_const_expr(default, None, None);
+                self.const_eval_silent = saved;
+                value
+            }
+        }
+    }
+
     /// ZPP for builtins: argument count, named-arg defaults, type coercion.
     /// Coerces the args of frame `idx` in place (no per-call clone).
     fn prepare_builtin_args(
@@ -3644,14 +3661,7 @@ impl Vm<'_> {
                     break;
                 }
                 Some(d) => {
-                    let d = d.clone();
-                    // a builtin's default is baked into its arginfo at
-                    // compile time in C, so evaluating it warns nothing
-                    // (date_sunrise's SUNFUNCS_RET_STRING default)
-                    let saved = std::mem::replace(&mut self.const_eval_silent, true);
-                    let v = self.eval_const_expr(&d, None, None);
-                    self.const_eval_silent = saved;
-                    let Some(v) = v else {
+                    let Some(v) = self.builtin_default(d) else {
                         return false;
                     };
                     self.frames[idx].args.push(v);
@@ -3686,11 +3696,7 @@ impl Vm<'_> {
                 }
                 match &p.default {
                     Some(d) => {
-                        let d = d.clone();
-                        let saved = std::mem::replace(&mut self.const_eval_silent, true);
-                        let v = self.eval_const_expr(&d, None, None);
-                        self.const_eval_silent = saved;
-                        let Some(v) = v else {
+                        let Some(v) = self.builtin_default(d) else {
                             return false;
                         };
                         drop(self.frames[idx].args.replace(i, v));

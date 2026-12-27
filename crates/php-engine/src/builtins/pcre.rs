@@ -231,9 +231,12 @@ fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
 fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
     const BACKTRACK: u32 = 1_000_000;
     const RECURSION: u32 = 100_000;
-    // The INI table stores overrides only. Avoid hashing all three keys
-    // when it is empty, but still restore the thread's context if needed.
-    let (bt, rl, jit) = if vm.ini.is_empty() {
+    // Small override tables often contain only unrelated directives.
+    // Bound the scan by capacity, since deleted entries can leave a large
+    // table behind. Always compare against the thread's last applied limits.
+    let defaults = vm.ini.is_empty()
+        || (vm.ini.capacity() <= 7 && !vm.ini.keys().any(|key| key.starts_with(b"pcre.")));
+    let (bt, rl, jit) = if defaults {
         (BACKTRACK, RECURSION, !cfg!(target_os = "wasi"))
     } else {
         (
@@ -1363,10 +1366,23 @@ enum Repl<'a> {
     Func(&'a crate::vm::Call, i64),
 }
 
-fn append_replacement(out: &mut ByteBuffer, piece: &[u8], replacement: &[u8]) -> Option<()> {
+fn append_replacement(
+    out: &mut ByteBuffer,
+    piece: &[u8],
+    replacement: &[u8],
+    tail_len: usize,
+) -> Option<()> {
     let required = out.len() + piece.len() + replacement.len();
-    if required >= out.capacity() {
-        let capacity = required.saturating_mul(2);
+    if out.capacity() == 0 || required > out.capacity() {
+        // Include a short unchanged tail in the initial allocation. When
+        // no later match changes the length this also avoids a final resize.
+        // Don't reserve a large subject that might shrink substantially.
+        let projected = required.saturating_add(tail_len);
+        let capacity = if out.capacity() == 0 && projected <= 256 {
+            projected
+        } else {
+            required.saturating_mul(2)
+        };
         if out.capacity() == 0 && crate::mem::demand_string_bytes(capacity) {
             return None;
         }
@@ -1430,7 +1446,7 @@ fn replace_impl(
                 match repl {
                     Repl::Str(r) if literal_replacement => {
                         let out = result.get_or_insert_with(ByteBuffer::new);
-                        append_replacement(out, piece_bytes, r)?;
+                        append_replacement(out, piece_bytes, r, slen - ov[1])?;
                     }
                     Repl::Str(r) => {
                         let out = result.get_or_insert_with(ByteBuffer::new);
@@ -1486,7 +1502,7 @@ fn replace_impl(
                         match r {
                             Some(st) if vm.exception.is_none() => {
                                 let out = result.get_or_insert_with(ByteBuffer::new);
-                                append_replacement(out, piece_bytes, &st)?;
+                                append_replacement(out, piece_bytes, &st, slen - ov[1])?;
                             }
                             _ => {
                                 handle_exec_error(vm, count);
@@ -1529,11 +1545,17 @@ fn replace_impl(
             return match result {
                 None => Some(subject.clone()),
                 Some(mut r) => {
-                    r.extend_from_slice(&s[last_end..]);
+                    let tail = &s[last_end..];
+                    if tail.len() > r.capacity() - r.len() {
+                        r.reserve_exact(tail.len());
+                    }
+                    r.extend_from_slice(tail);
                     if crate::mem::overflow_pending() {
                         return None;
                     }
-                    r.shrink_to_fit();
+                    if r.len() != r.capacity() {
+                        r.shrink_to_fit();
+                    }
                     Some(ZStr::from_buffer(r))
                 }
             };
