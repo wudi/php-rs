@@ -8102,7 +8102,15 @@ fn analyze_virtual_user_calls(
         let mut final_arms = Vec::new();
         let mut array_predicate = None;
         let mut short_call = None;
-        let monomorphic = arms.len() == 1 && megamorphic_method.is_none();
+        use super::abi::ShortReceiver;
+        let short_receiver = match receiver {
+            UserCallReceiver::None => Some(ShortReceiver::None),
+            UserCallReceiver::This if megamorphic_method.is_none() => Some(ShortReceiver::This),
+            UserCallReceiver::Cv(i) => Some(ShortReceiver::Local(i)),
+            UserCallReceiver::Tmp(i) => Some(ShortReceiver::Temporary(i)),
+            _ => None,
+        };
+        let single_arm = arms.len() == 1;
         for (ce_id, callee_func, callee_oa) in arms {
             let num_params = callee_func.num_params();
             if num_params <= callee_oa.num_slots as usize
@@ -8136,8 +8144,8 @@ fn analyze_virtual_user_calls(
                     );
                 }
                 let (func_ptr, oa_ptr) = if !mode.is_frameless()
-                    && monomorphic
-                    && matches!(receiver, UserCallReceiver::This | UserCallReceiver::None)
+                    && single_arm
+                    && let Some(receiver) = short_receiver
                     && args.len() <= 2
                     && args.len() <= num_params
                 {
@@ -8146,7 +8154,7 @@ fn analyze_virtual_user_calls(
                         entry: callee_func.positional_entry(args.len() as u32),
                         resume: (end + 1) as u32,
                         line: ops[end].line,
-                        implicit_this: receiver == UserCallReceiver::This,
+                        receiver,
                         moves: temporary_send_mask(&args),
                         func: callee_func.clone(),
                         oa: callee_oa.clone(),
@@ -10082,6 +10090,14 @@ fn temporary_send_mask(args: &[VirtualArg]) -> u8 {
 /// packet can represent a committed call with temporaries to clean up.
 fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, line: u32) -> u8 {
     if let Some(site) = ucall.short_call {
+        // A receiver outside the compiled arm can resolve to a different
+        // framed target. Only that path supplied a FuncRef in the packet.
+        let dynamic = ucall.megamorphic_method.as_ref().map(|_| {
+            let label = a.label();
+            a.ldr(MJ_SCR0, SP, OFF_FE_ITERS);
+            a.cbnz(MJ_SCR0, label);
+            label
+        });
         emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
@@ -10101,9 +10117,19 @@ fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, l
             _ => unreachable!(),
         };
         a.call_abs(CALL_TMP, bridge as usize);
+        if let Some(dynamic) = dynamic {
+            let done = a.label();
+            a.b(done);
+            a.bind(dynamic);
+            emit_framed_packet(a, abi, ucall, line);
+            a.bind(done);
+        }
         return 0;
     }
+    emit_framed_packet(a, abi, ucall, line)
+}
 
+fn emit_framed_packet(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, line: u32) -> u8 {
     // Framed callers have no inline iterators. The packet and its
     // argument pointers fit entirely below the saved called scope.
     use super::abi::FramedCallTarget;
@@ -10580,6 +10606,16 @@ fn emit_virtual_user_call(
                     a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
                     a.ldr(MJ_SCR1, MJ_SCR1, 0);
                     if let Some(lbl_fd) = lbl_framed_direct
+                        && ucall.short_call.is_some()
+                    {
+                        let native = a.label();
+                        a.cbnz(MJ_SCR1, native);
+                        // A zero entry also marks the fixed target. A PIC
+                        // miss writes the actual function and op array here.
+                        a.str(MJ_SCR1, SP, OFF_FE_ITERS);
+                        a.b(lbl_fd);
+                        a.bind(native);
+                    } else if let Some(lbl_fd) = lbl_framed_direct
                         && arm.func_ptr != 0
                     {
                         let lbl_has_fl = a.label();

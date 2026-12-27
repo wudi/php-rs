@@ -1949,6 +1949,57 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
     }
 }
 
+/// Enter an already compiled child after the VM has installed a pending
+/// user call. Its real frame carries the return operand and called scope.
+/// Leave cold entries, observers and event handling to Vm::execute.
+#[inline]
+fn run_pending_frame(vm: &mut Vm<'_>, fi: usize) {
+    if vm.jit_materialization_depth >= super::MAX_MATERIALIZATION_DEPTH
+        || vm.jit_has_pending_events()
+        || vm.timer.armed()
+        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        || vm.const_expr_loc.is_some()
+    {
+        return;
+    }
+    #[cfg(any(feature = "ext-pcov", feature = "ext-xdebug"))]
+    if !vm.can_skip_dispatch_for_coverage() {
+        return;
+    }
+    let frame = &vm.frames[fi];
+    let Some(oa) = &frame.oa else { return };
+    if oa.is_generator || frame.func.returns_ref() || frame.flags & crate::vm::fflags::CTOR != 0 {
+        return;
+    }
+    let Some(entry) = oa
+        .jit()
+        .fast_method_entry(frame.scope.as_ref().map(|ce| ce.id))
+    else {
+        return;
+    };
+    // Keep the code alive across reentry and match the execution depth
+    // seen by nested calls, including destructors run during frame teardown.
+    let oa = oa.clone();
+    let start = frame.ip as usize;
+    let mut countdown = crate::timer::POLL_INTERVAL;
+    vm.depth += 1;
+    match oa
+        .jit()
+        .run_compiled_method(vm, fi, entry, start, &mut countdown)
+    {
+        Some(super::MethodRunOutcome::Returned(output)) => {
+            #[cfg(test)]
+            super::TEST_PENDING_FRAMES.set(super::TEST_PENDING_FRAMES.get() + 1);
+            vm.leave_frame(fi, output.value);
+        }
+        Some(super::MethodRunOutcome::ResumeAt(ip)) if vm.frames.len() > fi => {
+            vm.frames[fi].ip = ip as u32;
+        }
+        _ => {}
+    }
+    vm.depth -= 1;
+}
+
 /// Direct `Opcode::DoFcall` for Framed Method JIT, bypassing `jit_exec_op_slow`
 /// (`oa.clone()` + `DispatchCursor` + `match op.code`).
 /// Returns `0` (continue JIT at `ip + 1`), `1` (exit to interpreter at `frame.ip`),
@@ -1966,14 +2017,20 @@ pub(super) extern "C" fn jit_do_fcall_framed(
     }
     debug_assert_eq!(op.code, crate::opcode::Opcode::DoFcall);
     vm.frames[fi].ip = ip as u32 + 1;
-    if !vm.try_fast_do_fcall_user(fi, op) {
+    let user = vm.try_fast_do_fcall_user(fi, op);
+    if !user {
         vm.op_do_fcall(fi, op);
     }
     if vm.frames.len() > depth {
         if vm.depth >= 24 {
             return 2;
         }
-        vm.execute(depth);
+        if user && vm.frames.len() == depth + 1 {
+            run_pending_frame(vm, depth);
+        }
+        if vm.frames.len() > depth {
+            vm.execute(depth);
+        }
         if vm.frames.len() != depth {
             return 2;
         }
@@ -2683,8 +2740,16 @@ fn can_push_direct_frame(vm: &Vm<'_>, fi: usize) -> bool {
         && (vm.stack_limit == 0 || crate::vm::stack_position() > vm.stack_limit)
 }
 
-/// Immutable part of a monomorphic call. The scope is lexical, while an
-/// implicit receiver still supplies the called class on every invocation.
+#[derive(Clone, Copy)]
+pub(super) enum ShortReceiver {
+    None,
+    This,
+    Local(u32),
+    Temporary(u32),
+}
+
+/// The guarded target fixes lexical scope. The live receiver still supplies
+/// the called class, including for inherited methods.
 pub(super) struct ShortCall {
     pub(super) func: crate::func::FuncRef,
     pub(super) oa: crate::opcode::OpArrayRef,
@@ -2692,7 +2757,7 @@ pub(super) struct ShortCall {
     pub(super) entry: u32,
     pub(super) resume: u32,
     pub(super) line: u32,
-    pub(super) implicit_this: bool,
+    pub(super) receiver: ShortReceiver,
     pub(super) moves: u8,
 }
 
@@ -2713,13 +2778,32 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
     if !can_push_direct_frame(vm, fi) {
         return 0;
     }
-    let this = if site.implicit_this {
-        let Some(receiver) = vm.frames[fi].this.as_ref() else {
-            return 0;
-        };
-        Some(receiver.clone())
-    } else {
-        None
+    let this = match site.receiver {
+        ShortReceiver::None => None,
+        ShortReceiver::This => {
+            let Some(receiver) = vm.frames[fi].this.as_ref() else {
+                return 0;
+            };
+            Some(receiver.clone())
+        }
+        ShortReceiver::Local(i) => {
+            let Zval::Obj(receiver) = &vm.frames[fi].slots[i as usize] else {
+                return 0;
+            };
+            Some(receiver.clone())
+        }
+        ShortReceiver::Temporary(i) => {
+            // All guards have passed. Transfer this owner exactly once, even
+            // when the return value will reuse the receiver's slot.
+            let slot = &mut vm.frames[fi].slots[i as usize];
+            if !matches!(slot, Zval::Obj(_)) {
+                return 0;
+            }
+            let Zval::Obj(receiver) = std::mem::take(slot) else {
+                unreachable!()
+            };
+            Some(receiver)
+        }
     };
     let oa = &site.oa;
     oa.jit()
@@ -2745,7 +2829,7 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
         this,
         entry: site.entry,
         argc: N as u32,
-        implicit_this: site.implicit_this,
+        implicit_this: matches!(site.receiver, ShortReceiver::This),
         is_ctor: false,
         line: site.line,
     }

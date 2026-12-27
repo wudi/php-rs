@@ -101,6 +101,7 @@ thread_local! {
     static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static TEST_PENDING_FRAMES: Cell<usize> = const { Cell::new(0) };
     static TEST_PENDING_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_SCALAR_CALLBACKS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_METHODS: Cell<usize> = const { Cell::new(0) };
@@ -2937,6 +2938,34 @@ mod tests {
         );
         assert_eq!(out, "!125:outer:ChildFrame!150");
         assert!(super::TEST_SHORT_CALLS.get() > before);
+    }
+
+    #[test]
+    fn explicit_receivers_and_pending_arguments_enter_compiled_frames() {
+        let short = super::TEST_SHORT_CALLS.get();
+        let pending = super::TEST_PENDING_FRAMES.get();
+        let out = eval_php(
+            r#"<?php
+            class Target {
+                function run($self, $n) {
+                    static $hits = 0;
+                    if ($this !== $self) throw new Exception('receiver');
+                    return ++$hits + $n;
+                }
+            }
+            function direct($obj, $n) { return $obj->run($obj, $n); }
+            function deferred($obj, $n) { return $obj->run($obj, [1, $n][1]); }
+            $obj = new Target;
+            for ($i = 0; $i < 150; ++$i) {
+                $a = direct($obj, 3);
+                $b = deferred($obj, 5);
+            }
+            echo $a, ':', $b;
+            "#,
+        );
+        assert_eq!(out, "302:305");
+        assert!(super::TEST_SHORT_CALLS.get() > short);
+        assert!(super::TEST_PENDING_FRAMES.get() > pending);
     }
 
     #[test]
