@@ -107,6 +107,8 @@ mod target {
     pub(crate) const MJ_FI: Option<Reg> = Some(Reg::X24);
     pub(crate) const MJ_OUT_RET: Option<Reg> = Some(Reg::X25);
     pub(crate) const MJ_LITS: Option<Reg> = Some(Reg::X26);
+    pub(crate) const MJ_STACK_HDR: Option<Reg> = Some(Reg::X27);
+    pub(crate) const MJ_SAVED_SP: Option<Reg> = Some(Reg::X28);
     pub(crate) const MJ_SCR0: Reg = Reg::X9;
     pub(crate) const MJ_SCR1: Reg = Reg::X10;
     pub(crate) const MJ_SCR2: Reg = Reg::X11;
@@ -194,6 +196,8 @@ mod target {
     pub(crate) const MJ_FI: Option<Reg> = None;
     pub(crate) const MJ_OUT_RET: Option<Reg> = None;
     pub(crate) const MJ_LITS: Option<Reg> = None;
+    pub(crate) const MJ_STACK_HDR: Option<Reg> = None;
+    pub(crate) const MJ_SAVED_SP: Option<Reg> = None;
     pub(crate) const MJ_SCR0: Reg = Reg::Rax;
     pub(crate) const MJ_SCR1: Reg = Reg::Rcx;
     pub(crate) const MJ_SCR2: Reg = Reg::Rdx;

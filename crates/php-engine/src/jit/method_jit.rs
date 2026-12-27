@@ -56,8 +56,9 @@ use super::abi::{
 };
 use super::arch::{
     ARG0, ARG1, ARG2, ARG3, ARG4, ARG5, Assembler, CALL_TMP, Cond, Label, MJ_FI, MJ_LITS,
-    MJ_OUT_RET, MJ_SAVE_BYTES, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5, MJ_SLOTS,
-    MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, RET0, RET1, Reg, SP, align_frame_size,
+    MJ_OUT_RET, MJ_SAVE_BYTES, MJ_SAVED_SP, MJ_SCR0, MJ_SCR1, MJ_SCR2, MJ_SCR3, MJ_SCR4, MJ_SCR5,
+    MJ_SLOTS, MJ_STACK_HDR, MJ_THIS, MJ_THIS_PROPS, MJ_TIMEOUT, MJ_VM, RET0, RET1, Reg, SP,
+    align_frame_size,
 };
 use super::memory::emit_code;
 use crate::class::{ClassEntry, ClassId, cflags};
@@ -870,6 +871,7 @@ fn emit_method_code(
     let lbl_exit_interp = a.label();
     let lbl_exit_frame_done = a.label();
     let lbl_exit_return = a.label();
+    let lbl_resume_parent = a.label();
     let lbl_exit_return_no_cleanup = a.label();
     let lbl_exit_frame_done_no_cleanup = a.label();
 
@@ -899,7 +901,7 @@ fn emit_method_code(
             store_lits(&mut a, MJ_SCR0);
             if has_native_calls {
                 a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
-                a.str(RET0, SP, OFF_STACK_HDR);
+                store_stack_header(&mut a, RET0);
             }
             if virtual_user_calls
                 .values()
@@ -940,7 +942,7 @@ fn emit_method_code(
                 // Locate 256 KiB aligned `VmStackHeader` in 1 bitwise AND — ZERO C call, ZERO TLS!
                 a.mov_imm64(MJ_SCR0, !(256 * 1024 - 1) as u64);
                 a.and(MJ_SCR0, MJ_SLOTS, MJ_SCR0);
-                a.str(MJ_SCR0, SP, OFF_STACK_HDR);
+                store_stack_header(&mut a, MJ_SCR0);
                 // These fields describe this activation, including the closure
                 // that entered it. Only prev and call_ip vary between children.
                 if func.is_closure() {
@@ -1169,8 +1171,7 @@ fn emit_method_code(
                 lbl_stub_drop,
                 lbl_exit_interp,
                 lbl_exit_frame_done,
-                lbl_exit_return_no_cleanup,
-                lbl_exit_frame_done_no_cleanup,
+                lbl_resume_parent,
             );
             let next_ip = vcall.do_ip + 1;
             bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next_ip);
@@ -1487,8 +1488,7 @@ fn emit_method_code(
                 lbl_stub_drop,
                 lbl_exit_interp,
                 lbl_exit_frame_done,
-                lbl_exit_return_no_cleanup,
-                lbl_exit_frame_done_no_cleanup,
+                lbl_resume_parent,
                 None,
             );
             let next_ip = ucall.do_ip + 1;
@@ -5247,6 +5247,28 @@ fn emit_method_code(
         a.cmp_imm(RET1, 2);
         a.b_cond(Cond::Eq, lbl_exit_frame_done);
         a.b(lbl_exit_interp);
+    }
+
+    // Every materialized parent has the same shadow-link layout. Keep
+    // child release and recovery out of the individual call sequences.
+    a.bind(lbl_resume_parent);
+    if mode.is_frameless() && has_native_calls {
+        #[cfg(feature = "jit-profile")]
+        a.region("slow", None);
+        a.mov(ARG0, MJ_VM);
+        a.ldr(ARG1, SP, OFF_ARGV + 8);
+        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
+        a.add_imm(ARG3, SP, OFF_FL_LINK as u16);
+        a.ldr(ARG4, SP, OFF_CALLEE_SLOTS);
+        a.ldr(ARG5, SP, OFF_ARGV);
+        a.call_abs(
+            CALL_TMP,
+            jit_resume_materialized_parent as *const () as usize,
+        );
+        a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
+        a.cmp(RET0, MJ_SCR1);
+        a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
+        a.b(lbl_exit_frame_done_no_cleanup);
     }
 
     // A framed dispatch receives the next IP in RET0. Frameless exits
@@ -9550,8 +9572,7 @@ fn emit_virtual_builtin_call(
     lbl_stub_drop: Label,
     lbl_exit_interp: Label,
     lbl_exit_frame_done: Label,
-    lbl_exit_return_no_cleanup: Label,
-    lbl_exit_frame_done_no_cleanup: Label,
+    lbl_resume_parent: Label,
 ) {
     let slow_init = make_slow(a, slow_sites, vcall.init_ip, vcall.do_ip + 1);
     let do_op = &ops[vcall.do_ip];
@@ -9629,8 +9650,7 @@ fn emit_virtual_builtin_call(
             lbl_stub_drop,
             lbl_exit_interp,
             lbl_exit_frame_done,
-            lbl_exit_return_no_cleanup,
-            lbl_exit_frame_done_no_cleanup,
+            lbl_resume_parent,
             Some(lbl_abort),
         );
     }
@@ -10158,8 +10178,7 @@ fn emit_virtual_user_call(
     lbl_stub_drop: Label,
     lbl_exit_interp: Label,
     lbl_exit_frame_done: Label,
-    lbl_exit_return_no_cleanup: Label,
-    lbl_exit_frame_done_no_cleanup: Label,
+    lbl_resume_parent: Label,
     override_slow_init: Option<Label>,
 ) {
     let slow_init = override_slow_init
@@ -10202,11 +10221,11 @@ fn emit_virtual_user_call(
         emit_guard_scalar_slot(a, abi, MJ_SLOTS, t, slow_init);
     }
 
-    a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
-    a.cbz(MJ_SCR0, slow_init);
+    let hdr = stack_header(a, MJ_SCR0);
+    a.cbz(hdr, slow_init);
     // Bound nested frameless native C-stack depth to prevent native stack overflow on recursion.
     if mode.is_frameless() {
-        a.ldr_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.ldr_w(MJ_SCR1, hdr, VM_STACK_FRAMELESS_DEPTH_OFFSET);
         a.cmp_w_imm(MJ_SCR1, 64);
         a.b_cond(Cond::Hs, slow_init);
     }
@@ -10361,8 +10380,7 @@ fn emit_virtual_user_call(
             lbl_stub_drop,
             lbl_exit_interp,
             lbl_exit_frame_done,
-            lbl_exit_return_no_cleanup,
-            lbl_exit_frame_done_no_cleanup,
+            lbl_resume_parent,
             Some(inner_miss),
         );
         if mode.is_frameless() {
@@ -10643,8 +10661,8 @@ fn emit_virtual_user_call(
                 a.ldr(MJ_SCR1, MJ_SCR3, 0);
                 a.str(MJ_SCR1, SP, OFF_PREV_CLOSURE);
                 a.str(MJ_SCR0, MJ_SCR3, 0);
-                a.ldr(MJ_SCR1, SP, OFF_STACK_HDR);
-                a.str(MJ_SCR0, MJ_SCR1, VM_STACK_ACTIVE_CLOSURE_OFFSET);
+                let hdr = stack_header(a, MJ_SCR1);
+                a.str(MJ_SCR0, hdr, VM_STACK_ACTIVE_CLOSURE_OFFSET);
                 if matches!(ucall.receiver, UserCallReceiver::DynamicClosureCv(_)) {
                     let lbl_rooted = a.label();
                     a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_gc_idx_off);
@@ -10784,13 +10802,13 @@ fn emit_virtual_user_call(
         emit_guard_user_arg(a, abi, literals, arg, lbl_abort_post_closure);
     }
 
-    // 7-instruction native `VmStack` bump allocation!
-    // `hdr = [SP + OFF_STACK_HDR]`, `callee_num_slots = [SP + OFF_ARGV]`
-    a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
-    a.ldr(MJ_SCR1, MJ_SCR0, 0); // old_sp
+    // No nested argument evaluation remains once the reservation starts.
+    let hdr = stack_header(a, MJ_SCR0);
+    let old_sp = MJ_SAVED_SP.unwrap_or(MJ_SCR1);
+    a.ldr(old_sp, hdr, 0);
     a.ldr(MJ_SCR2, SP, OFF_ARGV); // callee_num_slots
-    a.add(MJ_SCR3, MJ_SCR1, MJ_SCR2); // new_sp = old_sp + callee_num_slots
-    a.ldr(MJ_SCR4, MJ_SCR0, 8); // cap
+    a.add(MJ_SCR3, old_sp, MJ_SCR2); // new_sp = old_sp + callee_num_slots
+    a.ldr(MJ_SCR4, hdr, 8); // cap
     a.cmp(MJ_SCR3, MJ_SCR4);
     a.b_cond(Cond::Hi, lbl_abort_post_closure);
     // Check the entry, depth and contiguous stack capacity even on a
@@ -10828,17 +10846,19 @@ fn emit_virtual_user_call(
         a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
         a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
         a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
-        // Reload `hdr`, `old_sp`, `new_sp` after C call
-        a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
-        a.ldr(MJ_SCR1, MJ_SCR0, 0);
+        // Re-read the current stack position after allocating the receiver.
+        let hdr = stack_header(a, MJ_SCR0);
+        a.ldr(old_sp, hdr, 0);
         a.ldr(MJ_SCR2, SP, OFF_ARGV);
-        a.add(MJ_SCR3, MJ_SCR1, MJ_SCR2);
+        a.add(MJ_SCR3, old_sp, MJ_SCR2);
     }
-    a.str(MJ_SCR3, MJ_SCR0, 0); // commit `hdr.sp = new_sp`
-    a.str(MJ_SCR1, SP, OFF_SAVED_SP); // save `old_sp`
+    a.str(MJ_SCR3, hdr, 0);
+    if MJ_SAVED_SP.is_none() {
+        a.str(old_sp, SP, OFF_SAVED_SP);
+    }
     // `callee_slots = hdr + 64 + old_sp * 16`
-    a.add_imm(MJ_SCR0, MJ_SCR0, VM_STACK_SLOTS_OFFSET as u16);
-    a.add_lsl(MJ_SCR0, MJ_SCR0, MJ_SCR1, 4);
+    a.add_imm(MJ_SCR0, hdr, VM_STACK_SLOTS_OFFSET as u16);
+    a.add_lsl(MJ_SCR0, MJ_SCR0, old_sp, 4);
     a.str(MJ_SCR0, SP, OFF_CALLEE_SLOTS);
 
     // Surplus arguments end at the allocation boundary. Compute their
@@ -10892,18 +10912,18 @@ fn emit_virtual_user_call(
     };
     if mode.is_frameless() {
         // Publish the parent only after all replay guards and sends.
-        a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
-        a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
+        let hdr = stack_header(a, MJ_SCR0);
+        a.ldr(MJ_SCR1, hdr, VM_STACK_FRAMELESS_TOP_OFFSET);
         a.str(MJ_SCR1, SP, OFF_FL_LINK);
         a.mov_imm64(MJ_SCR1, ucall.do_ip as u64);
         a.str(MJ_SCR1, SP, OFF_FL_LINK + 24);
 
         // Push link & increment frameless_depth
         a.add_imm(MJ_SCR1, SP, OFF_FL_LINK as u16);
-        a.str(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
-        a.ldr_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.str(MJ_SCR1, hdr, VM_STACK_FRAMELESS_TOP_OFFSET);
+        a.ldr_w(MJ_SCR1, hdr, VM_STACK_FRAMELESS_DEPTH_OFFSET);
         a.add_imm(MJ_SCR1, MJ_SCR1, 1);
-        a.str_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.str_w(MJ_SCR1, hdr, VM_STACK_FRAMELESS_DEPTH_OFFSET);
     }
 
     // Pass the caller continuation so materialization can publish its call site.
@@ -10932,18 +10952,23 @@ fn emit_virtual_user_call(
     a.mov(MJ_TIMEOUT, RET1);
     a.str(RET0, SP, OFF_ARGV + 8);
 
-    // Unlink `FramelessLink` on the fast (non-materialized) path!
+    // A materialized parent no longer owns the link. Ordinary calls
+    // can go straight to recovery. Closures and surplus sends must first
+    // restore the active closure and finish releasing extra arguments.
+    let deferred_resume =
+        (mode.is_frameless() && (is_dynamic_closure || may_have_extra)).then(|| a.label());
     if mode.is_frameless() {
-        a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40); // materialized
-        let lbl_was_mat = a.label();
-        a.cbnz(MJ_SCR1, lbl_was_mat);
-        a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
+        a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
+        a.cbnz(MJ_SCR1, deferred_resume.unwrap_or(lbl_resume_parent));
+        let hdr = stack_header(a, MJ_SCR0);
         a.ldr(MJ_SCR1, SP, OFF_FL_LINK); // prev
-        a.str(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
-        a.ldr_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        a.str(MJ_SCR1, hdr, VM_STACK_FRAMELESS_TOP_OFFSET);
+        a.ldr_w(MJ_SCR1, hdr, VM_STACK_FRAMELESS_DEPTH_OFFSET);
         a.sub_imm(MJ_SCR1, MJ_SCR1, 1);
-        a.str_w(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_DEPTH_OFFSET);
-        a.bind(lbl_was_mat);
+        a.str_w(MJ_SCR1, hdr, VM_STACK_FRAMELESS_DEPTH_OFFSET);
+        if let Some(label) = deferred_resume {
+            a.bind(label);
+        }
     }
 
     // Restore `vm.active_closure_obj` and `hdr.active_closure` inline!
@@ -10952,8 +10977,8 @@ fn emit_virtual_user_call(
         a.ldr(MJ_SCR0, SP, OFF_PREV_CLOSURE);
         a.mov_imm64(MJ_SCR1, active_closure_ptr as u64);
         a.str(MJ_SCR0, MJ_SCR1, 0);
-        a.ldr(MJ_SCR1, SP, OFF_STACK_HDR);
-        a.str(MJ_SCR0, MJ_SCR1, VM_STACK_ACTIVE_CLOSURE_OFFSET);
+        let hdr = stack_header(a, MJ_SCR1);
+        a.str(MJ_SCR0, hdr, VM_STACK_ACTIVE_CLOSURE_OFFSET);
     }
 
     // Drop any surplus arguments stored in `[callee_num_slots .. alloc_slots)` before popping VmStack.
@@ -11000,55 +11025,25 @@ fn emit_virtual_user_call(
         a.bind(lbl_extra_done);
     }
 
-    // Pop `VmStack` in 2 instructions (checking `hdr.has_holes == 0` and not materialized!).
-    // If this frameless caller was materialized, its new `Frame.slots` sit ABOVE
-    // `callee_slots` on `VmStack`, so `callee_slots` must be freed via the hole path.
-    a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
-    a.ldrb(MJ_SCR1, MJ_SCR0, VM_STACK_HAS_HOLES_OFFSET);
+    if deferred_resume.is_some() {
+        a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
+        a.cbnz(MJ_SCR1, lbl_resume_parent);
+    }
+    // The child is still the top reservation unless there are holes.
+    let hdr = stack_header(a, MJ_SCR0);
+    a.ldrb(MJ_SCR1, hdr, VM_STACK_HAS_HOLES_OFFSET);
     let lbl_pop_slow = a.label();
     a.cbnz_w(MJ_SCR1, lbl_pop_slow);
-    if mode.is_frameless() {
-        a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
-        a.cbnz(MJ_SCR1, lbl_pop_slow);
-    }
-    a.ldr(MJ_SCR2, SP, OFF_SAVED_SP);
-    a.str(MJ_SCR2, MJ_SCR0, 0);
+    let saved = MJ_SAVED_SP.unwrap_or_else(|| {
+        a.ldr(MJ_SCR2, SP, OFF_SAVED_SP);
+        MJ_SCR2
+    });
+    a.str(saved, hdr, 0);
     a.b(lbl_post_call);
     a.bind(lbl_pop_slow);
     a.ldr(ARG0, SP, OFF_CALLEE_SLOTS);
-    a.ldr(ARG1, SP, OFF_ARGV); // callee_num_slots
+    a.ldr(ARG1, SP, OFF_ARGV);
     a.call_abs(CALL_TMP, jit_free_vm_stack_slots_slow as *const () as usize);
-
-    // If this Frameless caller was lazily materialized while its child ran,
-    // resume execution of the materialized parent frame in `Vm::execute` and
-    // exit without running frameless slot cleanup (slots were already moved).
-    if let EmitMode::Frameless { meta_ptr, .. } = mode {
-        a.ldr(MJ_SCR0, SP, OFF_FL_LINK + 40);
-        let lbl_not_mat = a.label();
-        a.cbz(MJ_SCR0, lbl_not_mat);
-        let ret_dst = if result_unused {
-            usize::MAX
-        } else if let Operand::Tmp(dst) = do_op.result {
-            dst as usize
-        } else {
-            usize::MAX
-        };
-        a.mov(ARG0, MJ_VM);
-        a.ldr(ARG1, SP, OFF_ARGV + 8); // child_status
-        a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16); // child_ret_ptr
-        a.mov_imm64(ARG3, ret_dst as u64);
-        load_out_ret(a, ARG4);
-        a.mov_imm64(ARG5, meta_ptr as u64);
-        a.call_abs(
-            CALL_TMP,
-            jit_resume_materialized_parent as *const () as usize,
-        );
-        a.mov_imm64(MJ_SCR1, METHOD_EXIT_RETURN as u64);
-        a.cmp(RET0, MJ_SCR1);
-        a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
-        a.b(lbl_exit_frame_done_no_cleanup);
-        a.bind(lbl_not_mat);
-    }
 
     a.bind(lbl_post_call);
     // A framed caller can reenter PHP while releasing the receiver. Clear
@@ -11206,8 +11201,8 @@ fn emit_virtual_user_call(
             a.ldr(MJ_SCR0, SP, OFF_PREV_CLOSURE);
             a.mov_imm64(MJ_SCR1, active_closure_ptr as u64);
             a.str(MJ_SCR0, MJ_SCR1, 0);
-            a.ldr(MJ_SCR1, SP, OFF_STACK_HDR);
-            a.str(MJ_SCR0, MJ_SCR1, VM_STACK_ACTIVE_CLOSURE_OFFSET);
+            let hdr = stack_header(a, MJ_SCR1);
+            a.str(MJ_SCR0, hdr, VM_STACK_ACTIVE_CLOSURE_OFFSET);
         }
         if !ucall.produced_tmps.is_empty()
             || (ucall.nested_user_call.is_some()
@@ -11718,6 +11713,24 @@ fn emit_materialize_packet(a: &mut Assembler, num_fe_iters: usize) {
     a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
     load_fi_or_depth(a, MJ_SCR0);
     a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
+}
+
+// AArch64 already saves two more registers in the method prologue.
+// Keep the segment base for the activation and the old stack position
+// from reservation to pop. Other targets use the existing spill slots.
+fn store_stack_header(a: &mut Assembler, src: Reg) {
+    if let Some(reg) = MJ_STACK_HDR {
+        a.mov(reg, src);
+    } else {
+        a.str(src, SP, OFF_STACK_HDR);
+    }
+}
+
+fn stack_header(a: &mut Assembler, scratch: Reg) -> Reg {
+    MJ_STACK_HDR.unwrap_or_else(|| {
+        a.ldr(scratch, SP, OFF_STACK_HDR);
+        scratch
+    })
 }
 
 fn store_fi_or_depth(a: &mut Assembler, src: Reg) {

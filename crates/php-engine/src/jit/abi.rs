@@ -2811,16 +2811,20 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
     let args = [first, second];
-    let slots = vm.slot_pool.frame_with_args(
-        oa.num_slots as usize,
-        (0..N).map(|i| {
-            if site.moves & (1 << i) != 0 {
-                std::mem::take(unsafe { &mut *args[i].cast_mut() })
-            } else {
-                crate::kernel::vec::clone_slot(unsafe { &*args[i] })
-            }
-        }),
-    );
+    let count = oa.num_slots as usize;
+    let mut slots = vm.slot_pool.pending(count);
+    slots.resize_undef(count);
+    // The fixed prefix is fresh Undef storage. Swap a moved argument
+    // directly into its slot, leaving the original temporary empty.
+    for (i, dst) in slots[..N].iter_mut().enumerate() {
+        debug_assert!(dst.is_undef());
+        if site.moves & (1 << i) != 0 {
+            std::mem::swap(dst, unsafe { &mut *args[i].cast_mut() });
+        } else {
+            let value = crate::kernel::vec::clone_slot(unsafe { &*args[i] });
+            std::mem::forget(std::mem::replace(dst, value));
+        }
+    }
     vm.frames[fi].ip = site.resume;
     DirectFrame {
         func: &site.func,
@@ -3030,25 +3034,30 @@ impl DirectFrame<'_> {
             .map(|o| o.ce().clone())
             .or_else(|| scope.clone());
 
-        let child_fi = vm.frames.len();
-        // Keep extra-argument storage out of the initializer so ordinary calls
-        // can construct the frame directly in the reserved vector slot.
+        // Finish the frame in the initializer. Publishing an empty receiver
+        // and assigning it through a second vector lookup would require
+        // checking the old owners again after possible buffer growth.
         vm.frames.push_with(|| {
-            crate::vm::Frame::with_slots_and_scope(func.clone(), Some(oa.clone()), slots, scope)
+            let mut frame = crate::vm::Frame::with_slots_and_scope(
+                func.clone(),
+                Some(oa.clone()),
+                slots,
+                scope,
+            );
+            frame.ip = entry;
+            frame.num_args = argc;
+            frame.this = this;
+            frame.called_scope = called_scope;
+            frame.flags |= crate::vm::fflags::NESTED;
+            if implicit_this {
+                frame.flags |= crate::vm::fflags::BORROWED_THIS;
+            }
+            if is_ctor {
+                frame.flags |= crate::vm::fflags::CTOR;
+            }
+            frame.call_line = line;
+            frame
         });
-        let frame = &mut vm.frames[child_fi];
-        frame.ip = entry;
-        frame.num_args = argc;
-        frame.this = this;
-        frame.called_scope = called_scope;
-        frame.flags |= crate::vm::fflags::NESTED;
-        if implicit_this {
-            frame.flags |= crate::vm::fflags::BORROWED_THIS;
-        }
-        if is_ctor {
-            frame.flags |= crate::vm::fflags::CTOR;
-        }
-        frame.call_line = line;
     }
 }
 
@@ -5938,10 +5947,15 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
     vm: *mut Vm<'_>,
     child_status: usize,
     child_ret_ptr: *mut Zval,
-    ret_dst_or_unused: usize,
-    parent_out_ret: *mut Zval,
-    parent_meta: *const FramelessMeta,
+    link: &FramelessLink,
+    child_slots: *mut Zval,
+    child_count: usize,
 ) -> usize {
+    // Materialization can put the parent's new slots above the child.
+    // Release the reservation through the hole-aware allocator first.
+    unsafe { jit_free_vm_stack_slots_slow(child_slots, child_count) };
+    let meta = unsafe { &*link.meta };
+    let parent_out_ret = unsafe { (*link.pkt).out_ret };
     let vm = unsafe { &mut *vm };
     let child_ret = unsafe { std::mem::take(&mut *child_ret_ptr) };
     if vm.frames.is_empty() {
@@ -5956,8 +5970,13 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
         && !vm.abandoning
         && vm.delayed_oom.is_none()
     {
-        if ret_dst_or_unused != usize::MAX {
-            vm.frames[parent_fi].slots[ret_dst_or_unused] = child_ret;
+        // The link records the exact call instruction, even for a nested
+        // argument. Only a used temporary receives the child's result.
+        let call = &meta.oa.ops[link.call_ip];
+        if let Operand::Tmp(dst) = call.result
+            && call.ext & crate::compile::stmt::RESULT_UNUSED == 0
+        {
+            vm.frames[parent_fi].slots[dst as usize] = child_ret;
         } else {
             drop(child_ret);
         }
@@ -5984,7 +6003,6 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
     }
     // The child forced this activation to rebuild its frame too. Only
     // count completed returns, just as for the innermost side exit.
-    let meta = unsafe { &*parent_meta };
     meta.oa.jit().note_frameless_materialize(vm, meta);
     unsafe { *parent_out_ret = ret_val };
     METHOD_EXIT_RETURN
