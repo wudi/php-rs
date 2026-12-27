@@ -1378,7 +1378,16 @@ impl Vm<'_> {
             not(target_os = "wasi"),
             any(target_arch = "aarch64", target_arch = "x86_64")
         ))]
-        if can_frameless_pending {
+        if can_frameless_pending && !call.is_ctor && !call.dynamic && call.closure.is_none() {
+            // A call with no SEND has no reservation yet. Keep the logical
+            // argument count at zero until either entry takes the locals.
+            if n == 0
+                && call.args.capacity() == 0
+                && !oa.is_generator
+                && let Some(values) = ArgumentValues::try_stack_capacity(num_slots)
+            {
+                call.args = crate::value_buffer::ValueBuffer::from_values(values);
+            }
             match oa
                 .jit()
                 .try_call_pending(self, &mut call, &oa, scope.as_ref())
@@ -1402,7 +1411,12 @@ impl Vm<'_> {
         let called_scope = call.called_scope.take();
         let mut extra_args = None;
         let mut extra_scalar = false;
-        let slots = if n <= nparams {
+        let slots = if n == 0 && call.args.is_on_stack() && call.args.capacity() == num_slots {
+            // take_frame_slots normally allocates fresh storage for an
+            // empty prefix. Reuse the reservation on a compiled entry miss.
+            call.args.resize_undef(num_slots);
+            call.args
+        } else if n <= nparams {
             call.args.take_frame_slots(num_slots)
         } else if !oa.is_generator && call.has_extra_scalar(nparams) {
             extra_scalar = true;
