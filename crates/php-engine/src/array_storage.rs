@@ -130,14 +130,14 @@ impl ArraySlot<crate::array::Key> {
     /// The index also covers keys promoted by a held read.
     #[inline(always)]
     pub(crate) fn string_key(&self) -> Option<&crate::zval::ZStr> {
-        let key = match &self.0 {
-            Repr::Inline(key) => key,
-            Repr::Read(key) => key.as_ref(),
-            _ => return None,
-        };
-        match key {
-            crate::array::Key::Str(s) => Some(s),
-            crate::array::Key::Int(_) => None,
+        use crate::array::Key;
+        match &self.0 {
+            Repr::Inline(Key::Str(s)) => Some(s),
+            Repr::Read(key) => match key.as_ref() {
+                Key::Str(s) => Some(s),
+                Key::Int(_) => None,
+            },
+            _ => None,
         }
     }
 

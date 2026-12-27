@@ -192,19 +192,20 @@ impl Drop for StringHandle {
     fn drop(&mut self) {
         // Keep the shared-owner decrement small enough to inline at drop sites.
         #[inline(never)]
-        fn free_last(string: &StringHandle) {
-            let header = string.header();
+        unsafe fn free_last(ptr: NonNull<PhpStringHeader>) {
+            // SAFETY: the last non-static owner still holds the allocation.
+            let header = unsafe { ptr.as_ref() };
             if header.bin == BUFFER_BIN {
                 // SAFETY: from_buffer stored the Box pointer with the header
                 // at offset zero. This is its last strong owner.
-                unsafe { drop(Box::from_raw(string.ptr.cast::<BufferedString>().as_ptr())) };
+                unsafe { drop(Box::from_raw(ptr.cast::<BufferedString>().as_ptr())) };
                 return;
             }
             let total_cap = HEADER_SIZE + header.cap as usize;
             let bin = header.bin;
             // SAFETY: the last owner releases the original header and payload
             // together, using the allocation's recorded bin and capacity.
-            unsafe { free_bytes(string.ptr.cast::<u8>(), bin, total_cap) };
+            unsafe { free_bytes(ptr.cast::<u8>(), bin, total_cap) };
         }
 
         if !self.is_immortal() {
@@ -213,7 +214,10 @@ impl Drop for StringHandle {
             let header = self.header();
             let rc = header.rc.get();
             if rc == 1 {
-                free_last(self);
+                // Pass only the allocation pointer so dropping a detached
+                // string need not materialize a handle on the stack.
+                // SAFETY: immortal strings were excluded and rc is one.
+                unsafe { free_last(self.ptr) };
             } else {
                 header.rc.set(rc - 1);
             }

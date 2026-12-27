@@ -1351,7 +1351,23 @@ impl ArrayBody {
         if hash & EXACT_KEY != 0 {
             return stored.array_hash() == hash;
         }
-        equal_key_bytes(stored, key)
+        // A non-exact query has at least eight bytes. Keep the variable
+        // length comparison out of the pointer and exact-word hit paths.
+        Self::matches_long_key(stored, key)
+    }
+
+    #[inline(never)]
+    fn matches_long_key(stored: &ZStr, key: &ZStr) -> bool {
+        let (a, b) = (stored.as_bytes(), key.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        if b.len() <= 16 {
+            debug_assert!(b.len() >= 8);
+            return (a.first_chunk::<8>() == b.first_chunk::<8>())
+                & (a.last_chunk::<8>() == b.last_chunk::<8>());
+        }
+        a == b
     }
 
     /// Only a full 32-bit tag collision needs another key comparison.
@@ -1516,19 +1532,61 @@ impl ArrayBody {
         }
     }
 
+    /// Keep a vacant index slot only when insertion cannot compact the
+    /// buckets. Sorting and duplicate property names have special lookup rules.
+    #[inline]
+    fn probe_string_write(&self, key: &ZStr) -> Result<usize, Option<index::Vacancy>> {
+        if let ArrayData::Hash(buckets, index) = &self.data
+            && !self.has_duplicate_keys
+            && self.storage_flags.get() & 1 == 0
+            && buckets.len() < self.bucket_capacity()
+        {
+            let hash = key.array_hash();
+            return index
+                .find_or_vacant(hash, |p| {
+                    Self::matches_string_key(&buckets[p as usize], key, hash)
+                })
+                .map(|p| p as usize)
+                .map_err(Some);
+        }
+        self.find_zstr_pos(key).ok_or(None)
+    }
+
+    /// Called under the same exclusive borrow as the probe. Growing the
+    /// bucket vector alone leaves the index and existing positions intact.
+    #[inline]
+    fn insert_probed(&mut self, key: Key, value: Zval, vacant: Option<index::Vacancy>) -> usize {
+        let Some(vacant) = vacant else {
+            return self.insert_missing(key, value);
+        };
+        self.storage_flags.set(self.storage_flags.get() | 0x80);
+        self.note_val(&value);
+        self.append_hash_bucket(key, value, |ix, pos| ix.insert_vacant(vacant, pos))
+    }
+
     fn hash_insert_new(&mut self, key: Key, val: Zval) -> usize {
         self.note_val(&val);
         self.maybe_compact();
+        let hash = hash_key(&key);
+        self.append_hash_bucket(key, val, |ix, pos| ix.insert_unique(hash, pos))
+    }
+
+    #[inline]
+    fn append_hash_bucket(
+        &mut self,
+        key: Key,
+        val: Zval,
+        insert: impl FnOnce(&mut HashIndex, u32),
+    ) -> usize {
         let ArrayData::Hash(buckets, ix) = &mut self.data else {
-            unreachable!("hash_insert_new called on packed array");
+            unreachable!("hash insertion requires mixed storage");
         };
         let p = buckets.len();
-        let h = hash_key(&key);
         buckets.push(Bucket {
             key: ArraySlot::new(key),
             val: ArraySlot::new(val),
         });
-        ix.insert_unique(h, p as u32, |&q| hash_key(&buckets[q as usize].key));
+        insert(ix, p as u32);
         self.n_live += 1;
         p
     }
@@ -1676,8 +1734,7 @@ impl ArrayBody {
     }
 
     pub fn remove(&mut self, k: &Key) -> Option<Zval> {
-        let p = self.find_pos(k)?;
-        Some(self.remove_at(p))
+        Some(self.remove_displaced(k)?.into_value())
     }
 
     pub fn remove_at(&mut self, p: usize) -> Zval {
@@ -1685,8 +1742,14 @@ impl ArrayBody {
     }
 
     fn remove_displaced(&mut self, key: &Key) -> Option<crate::slot::DisplacedValue> {
-        let position = self.find_pos(key)?;
-        Some(self.remove_at_displaced(position))
+        let (position, slot) = match key {
+            Key::Str(name) => {
+                let (pos, slot, _) = self.find_zstr_entry(name)?;
+                (pos, slot)
+            }
+            Key::Int(index) => (self.find_int_pos(*index)?, None),
+        };
+        Some(self.remove_at_indexed(position, slot))
     }
 
     fn remove_at_displaced(&mut self, p: usize) -> crate::slot::DisplacedValue {
@@ -2201,7 +2264,7 @@ mod entry_read_tests {
             };
             index.clear();
             for pos in 0..4 {
-                index.insert_unique(query.array_hash(), pos, |_| unreachable!());
+                index.insert_unique(query.array_hash(), pos);
             }
         }
         assert_eq!(table.find_zstr_pos(&query), Some(3));

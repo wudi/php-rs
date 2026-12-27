@@ -104,7 +104,7 @@ impl DimensionRead {
         {
             let found = match key {
                 Zval::Long(index) => array.query_int(*index, Zval::deref),
-                Zval::Str(name) => query_string_dimension(array, name, Zval::deref),
+                Zval::Str(name) => array.query_string_offset(name, Zval::deref),
                 _ => return self.query_general(container, key),
             };
             return found.or_else(|| (self == Self::Silent).then_some(Zval::Null));
@@ -3446,16 +3446,44 @@ impl Vm<'_> {
                                                                     Zval::Undef,
                                                                 );
                                                             }
-                                                            write_slot_fast(
-                                                                &mut slots[dst2 as usize],
+                                                            ip = store_dimension(
+                                                                slots,
+                                                                ops,
+                                                                ip + 1,
+                                                                dst2,
                                                                 val,
                                                             );
-                                                            ip += 2;
                                                             continue;
                                                         }
                                                     }
                                                 }
                                             }
+                                        } else if next.code == Opcode::ArrayKeyExists
+                                            && next.op2 == op.result
+                                            && slots[dst as usize].is_undef()
+                                            && let Operand::Tmp(result) = next.result
+                                            && slot_is_safe_overwrite(&slots[result as usize])
+                                            && can_batch_event_check!()
+                                            && let Some(key) = (match next.op1 {
+                                                Operand::Const(i) => Some(&literals[i as usize]),
+                                                Operand::Cv(i) => Some(&slots[i as usize]),
+                                                _ => None,
+                                            })
+                                            && let Some(found) = {
+                                                let props = o.props.borrow();
+                                                match &props[slot] {
+                                                    array @ Zval::Arr(_) => {
+                                                        array_key_exists_fast(array, key)
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                        {
+                                            // The property retains the array. The temporary
+                                            // would only acquire and release a second owner.
+                                            timeout_countdown -= 1;
+                                            ip = store_predicate(slots, ops, ip + 1, result, found);
+                                            continue;
                                         } else if matches!(
                                             next.code,
                                             Opcode::Strlen | Opcode::Count
@@ -4166,8 +4194,7 @@ impl Vm<'_> {
                                 {
                                     write_slot_fast(&mut slots[i as usize], Zval::Undef);
                                 }
-                                write_slot_fast(&mut slots[dst as usize], Zval::Bool(found));
-                                ip += 1;
+                                ip = store_predicate(slots, ops, ip, dst, found);
                                 continue;
                             }
                             Opcode::TypeCheck => {
@@ -8540,10 +8567,7 @@ impl Vm<'_> {
         match c {
             Zval::Arr(a) => {
                 if let Zval::Str(name) = d {
-                    let hit = match crate::array::numeric_key(name) {
-                        Some(index) => a.query_int(index, Zval::deref),
-                        None => a.query_zstr(name, Zval::deref),
-                    };
+                    let hit = a.query_string_offset(name, Zval::deref);
                     return match hit {
                         Some(v) => {
                             if empty {
@@ -8678,21 +8702,9 @@ pub(crate) fn query_plain_dimension<T>(
 ) -> Option<Option<T>> {
     Some(match key {
         Zval::Long(index) => array.query_int(*index, query),
-        Zval::Str(name) => query_string_dimension(array, name, query),
+        Zval::Str(name) => array.query_string_offset(name, query),
         _ => return None,
     })
-}
-
-#[inline]
-fn query_string_dimension<T>(
-    array: &crate::array::ZArray,
-    name: &ZStr,
-    query: impl FnOnce(&Zval) -> T,
-) -> Option<T> {
-    match crate::array::numeric_key(name) {
-        Some(index) => array.query_int(index, query),
-        None => array.query_zstr(name, query),
-    }
 }
 
 #[inline]
@@ -8700,10 +8712,7 @@ pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> 
     match subject {
         Zval::Arr(array) => match key {
             Zval::Long(index) => Some(array.query_int(*index, |_| ()).is_some()),
-            Zval::Str(name) => Some(match crate::array::numeric_key(name) {
-                Some(index) => array.query_int(index, |_| ()).is_some(),
-                None => array.find_zstr_pos(name).is_some(),
-            }),
+            Zval::Str(name) => Some(array.query_string_offset(name, |_| ()).is_some()),
             Zval::Bool(value) => Some(array.query_int(i64::from(*value), |_| ()).is_some()),
             Zval::Ref(reference) => array_key_exists_fast(subject, &reference.borrow()),
             _ => None,

@@ -468,6 +468,7 @@ impl ZArray {
     pub fn find_str_pos(&self, key: &[u8]) -> Option<usize> {
         self.body.borrow().find_str_pos(key)
     }
+    #[cfg(test)]
     pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
         self.body.borrow().find_zstr_pos(key)
     }
@@ -850,7 +851,7 @@ impl ZArray {
 
     /// Read a plain value, unset its string key, then append it under the
     /// same bytes. Only an interior bucket with spare space can move without
-    /// shrinking, compacting, growing or changing the internal cursor.
+    /// shrinking, compacting or growing the table.
     #[cfg(all(
         not(target_os = "wasi"),
         any(target_arch = "aarch64", target_arch = "x86_64")
@@ -874,7 +875,7 @@ impl ZArray {
             return None;
         };
         let end = buckets.len();
-        if pos == body.ip as usize || pos + 1 == end || end >= limit || end == buckets.capacity() {
+        if pos + 1 == end || end >= limit || end == buckets.capacity() {
             return None;
         }
         let bucket = &mut buckets[pos];
@@ -893,6 +894,11 @@ impl ZArray {
             val,
         });
         index.relocate(slot, pos as u32, end as u32);
+        if body.ip as usize == pos {
+            // Unsetting the current bucket advances past any following
+            // holes. The appended bucket is also the old end position.
+            body.ip = body.valid_pos(pos + 1) as u32;
+        }
         Some(value)
     }
 
@@ -912,17 +918,20 @@ impl ZArray {
     ) -> bool {
         let displaced = {
             let mut body = self.body.borrow_mut();
-            if let Some(pos) = body.find_zstr_pos(key) {
-                if !can_release(body.val_slot(pos)) {
-                    return false;
+            match body.probe_string_write(key) {
+                Ok(pos) => {
+                    if !can_release(body.val_slot(pos)) {
+                        return false;
+                    }
+                    let v = val();
+                    body.note_val(&v);
+                    Some(body.val_slot_mut_known(pos).displace(v))
                 }
-                let v = val();
-                body.note_val(&v);
-                Some(body.val_slot_mut_known(pos).displace(v))
-            } else {
-                let v = val();
-                body.insert_missing(Key::Str(key.clone()), v);
-                None
+                Err(vacant) => {
+                    let v = val();
+                    body.insert_probed(Key::Str(key.clone()), v, vacant);
+                    None
+                }
             }
         };
         drop(displaced);
@@ -1079,6 +1088,25 @@ impl ZArray {
             return None;
         }
         let value = body.find_zstr_value(key)?;
+        Some(query(value))
+    }
+
+    /// A string dimension, unlike a property name, can denote an integer.
+    /// Check the table first so empty reads need no string data at all.
+    #[inline(always)]
+    pub(crate) fn query_string_offset<R>(
+        &self,
+        key: &ZStr,
+        query: impl FnOnce(&Zval) -> R,
+    ) -> Option<R> {
+        let body = self.body.borrow();
+        if body.n_live == 0 {
+            return None;
+        }
+        let value = match super::numeric_key(key) {
+            Some(index) => body.get_int(index)?,
+            None => body.find_zstr_value(key)?,
+        };
         Some(query(value))
     }
 
@@ -1742,12 +1770,20 @@ impl ZArray {
     /// a temporary Rust Rc. Displaced ownership leaves the borrow first.
     pub(crate) fn native_replace(&self, key: Key, value: Zval) -> crate::slot::DisplacedValue {
         let mut body = self.body.borrow_mut();
-        if let Some(position) = body.find_pos(&key) {
-            body.note_val(&value);
-            return body.val_slot_mut_known(position).displace(value);
+        let probe = match &key {
+            Key::Str(name) => body.probe_string_write(name),
+            Key::Int(index) => body.find_int_pos(*index).ok_or(None),
+        };
+        match probe {
+            Ok(position) => {
+                body.note_val(&value);
+                body.val_slot_mut_known(position).displace(value)
+            }
+            Err(vacant) => {
+                body.insert_probed(key, value, vacant);
+                crate::slot::DisplacedValue::from_value(Zval::Null)
+            }
         }
-        body.insert_missing(key, value);
-        crate::slot::DisplacedValue::from_value(Zval::Null)
     }
 
     /// The producer may only copy or move an operand. It runs after the
@@ -1922,7 +1958,6 @@ mod scalar_tests {
                 ("last".into(), Zval::Bool(true)),
             ],
         );
-        assert!(table.try_reinsert_zstr(&"first".into()).is_none());
         assert!(table.try_reinsert_zstr(&"last".into()).is_none());
         assert!(table.try_reinsert_zstr(&"ref".into()).is_none());
         assert!(matches!(
@@ -1937,6 +1972,15 @@ mod scalar_tests {
         );
         assert!(matches!(table.remove(&Key::Str(old)), Some(Zval::Long(42))));
         assert_eq!(table.find_zstr_pos(&new), None);
+        // Inspecting the last key above promoted it. Separate before
+        // moving the cursor's bucket across the hole left at position one.
+        let mut copy = table.clone();
+        assert!(matches!(
+            copy.try_reinsert_zstr(&"first".into()),
+            Some(Zval::Null)
+        ));
+        assert_eq!((copy.ip(), copy.find_str_pos(b"first")), (2, Some(4)));
+        assert_eq!(table.ip(), 0);
     }
 
     #[test]

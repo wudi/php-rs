@@ -692,9 +692,11 @@ impl KernelVec<crate::array::Bucket> {
                                 | Zval::Double(_)
                         )
                 );
-                // Move just the inline key out of the detached bucket.
-                // Key drop handles integers and immortal strings directly.
-                drop(ptr::read(b.key.inline_key()));
+                // Inspect the tag in place. Integer keys (including holes)
+                // have no owner to move out of the detached bucket.
+                if let crate::array::Key::Str(text) = b.key.inline_key() {
+                    drop(ptr::read(text));
+                }
             }
         };
         // As in clone_hash_scalars, expose several independent string
@@ -871,33 +873,35 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
         }
     }
 
+    // Move only the active payload. Clear its tag before dropping the
+    // owner so the slot stays valid even when destruction unwinds.
+    macro_rules! release {
+        ($slot:ident, $owner:ident) => {{
+            // SAFETY: the match borrows the initialized payload exclusively.
+            // No operation can unwind between the move and the overwrite.
+            let owner = unsafe { ptr::read($owner) };
+            unsafe { ptr::write($slot, Zval::Undef) };
+            drop(owner);
+        }};
+    }
+
     // Both callers already handled leading scalars.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
-        // Leave untouched slots clean. Heap storage is initialized on
-        // reuse, so only stack scalars need to be replaced with Undef.
-        if scalar_slot(slot) {
-            if ON_STACK && !slot.is_undef() {
-                // SAFETY: the scalar carries no owner.
-                unsafe { ptr::write(slot, Zval::Undef) };
+        match slot {
+            Zval::Undef => {}
+            Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
+                if ON_STACK {
+                    // SAFETY: the scalar carries no owner.
+                    unsafe { ptr::write(slot, Zval::Undef) };
+                }
             }
-            continue;
+            Zval::Str(text) => release!(slot, text),
+            Zval::Arr(array) => release!(slot, array),
+            Zval::Obj(object) => release!(slot, object),
+            Zval::Ref(reference) => release!(slot, reference),
+            Zval::Resource(_) | Zval::Indirect(_) => drop_rare_slot(std::mem::take(slot)),
         }
-        drop_slot(std::mem::take(slot));
-    }
-}
-
-/// Release an already detached slot. Dispatch here so scalar elements in
-/// a span need no call to the general Zval destructor.
-#[inline(always)]
-pub(crate) fn drop_slot(slot: Zval) {
-    match slot {
-        Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {}
-        Zval::Str(text) => drop(text),
-        Zval::Arr(array) => drop(array),
-        Zval::Obj(object) => drop(object),
-        Zval::Ref(reference) => drop(reference),
-        other => drop_rare_slot(other),
     }
 }
 

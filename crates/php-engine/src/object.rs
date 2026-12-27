@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::array::Key;
 use crate::class::{ClassEntry, PropInfoRef};
 use crate::kernel::rc::{KernelRc, KernelWeak};
-use crate::kernel::vec::{clone_slot, drop_slot};
+use crate::kernel::vec::clone_slot;
 use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -1077,13 +1077,11 @@ impl ZObject {
 
     #[inline]
     fn release_declared_properties(&mut self) {
-        // Detach before nested destruction. The owning iterator releases
-        // the remaining slots in order on unwind and keeps the allocation
-        // charged through the last element. Inline tables drop in place.
-        if let ObjectProps::Heap(values) = std::mem::take(self.props.get_mut()) {
-            for value in values {
-                drop_slot(value);
-            }
+        // Detach before nested destruction. The same guarded cleanup as
+        // frame retirement skips scalar defaults and unused trailing slots.
+        // Keep the allocation charged until the final owner is released.
+        if let ObjectProps::Heap(mut values) = std::mem::take(self.props.get_mut()) {
+            values.retire_slots();
         }
     }
 }

@@ -26,6 +26,12 @@ pub(super) struct HashIndex {
     used: u32,
 }
 
+/// Valid only until the next mutation of this index.
+pub(super) struct Vacancy {
+    slot: usize,
+    hash: u64,
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<HashIndex>() == 24);
 
@@ -103,10 +109,61 @@ impl HashIndex {
         })
     }
 
+    /// A write must look past deleted entries for an existing key, but can
+    /// reuse the first deletion if it reaches the end of the probe chain.
     #[inline]
-    pub(super) fn insert_unique(&mut self, hash: u64, value: u32, _hasher: impl Fn(&u32) -> u64) {
+    pub(super) fn find_or_vacant(
+        &self,
+        hash: u64,
+        mut equal: impl FnMut(u32) -> bool,
+    ) -> Result<u32, Vacancy> {
+        let slots = self.slots.as_slice();
+        let mask = slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        let mut deleted = None;
+        loop {
+            let entry = slots[slot];
+            match entry as u32 {
+                EMPTY => {
+                    return Err(Vacancy {
+                        slot: deleted.unwrap_or(slot),
+                        hash,
+                    });
+                }
+                TOMBSTONE => {
+                    deleted.get_or_insert(slot);
+                }
+                pos if (entry >> 32) as u32 == hash as u32 && equal(pos) => return Ok(pos),
+                _ => {}
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert_vacant(&mut self, vacant: Vacancy, value: u32) {
+        // Growth replaces the slots. Apply the usual threshold even when
+        // the vacancy itself was a tombstone.
+        if self.needs_rehash() {
+            self.insert_unique(vacant.hash, value);
+            return;
+        }
+        let entry = &mut self.slots.as_mut_slice()[vacant.slot];
+        debug_assert!(*entry as u32 >= TOMBSTONE);
+        self.used += u32::from(*entry as u32 == EMPTY);
+        self.live += 1;
+        *entry = pack(vacant.hash, value);
+    }
+
+    #[inline]
+    fn needs_rehash(&self) -> bool {
+        self.used as usize >= self.slots.len() / 4 * 3
+    }
+
+    #[inline]
+    pub(super) fn insert_unique(&mut self, hash: u64, value: u32) {
         let cap = self.slots.len();
-        if (self.used as usize + 1) * 4 > cap * 3 {
+        if self.needs_rehash() {
             let new_cap = if (self.live as usize + 1) * 2 <= cap {
                 cap
             } else {
@@ -241,11 +298,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn write_probe_finds_existing_keys_past_holes_and_survives_growth() {
+        let mut index = HashIndex::with_capacity(4);
+        let hash = u64::from(u32::MAX);
+        for pos in 0..5 {
+            index.insert_unique(hash, pos);
+        }
+        index.remove(hash, |&pos| pos == 1);
+        assert_eq!(index.find_or_vacant(hash, |pos| pos == 4).ok(), Some(4));
+        let vacancy = index.find_or_vacant(hash, |_| false).unwrap_err();
+        assert_eq!(vacancy.slot, 0);
+        index.insert_vacant(vacancy, 5);
+        assert_eq!((index.live, index.used), (5, 5));
+        for pos in 6..8 {
+            let vacancy = index.find_or_vacant(hash, |_| false).unwrap_err();
+            index.insert_vacant(vacancy, pos);
+        }
+        assert_eq!(index.slot_count(), 16);
+        assert_eq!((index.live, index.used), (7, 7));
+        for pos in 0..8 {
+            assert_eq!(index.find(hash, |&p| p == pos), (pos != 1).then_some(pos));
+        }
+    }
+
+    #[test]
     fn projected_lookup_skips_deleted_slots_and_rejected_candidates() {
         let mut index = HashIndex::with_capacity(4);
         let hash = u64::from(u32::MAX);
         for pos in 0..4 {
-            index.insert_unique(hash, pos, |_| hash);
+            index.insert_unique(hash, pos);
         }
         index.remove(hash, |&pos| pos == 1);
         let mut tested = Vec::new();
@@ -261,7 +342,7 @@ mod tests {
     fn removing_wrapped_cluster_tail_reclaims_only_trailing_tombstones() {
         let mut index = HashIndex::with_capacity(4);
         for p in 0..4 {
-            index.insert_unique(7, p, |_| 7);
+            index.insert_unique(7, p);
         }
         index.remove(7, |&p| p == 1);
         index.remove(7, |&p| p == 2);
@@ -270,7 +351,7 @@ mod tests {
         index.remove(7, |&p| p == 3);
         assert_eq!((index.live, index.used), (1, 1));
         assert_eq!(index.find(7, |_| true), Some(0));
-        index.insert_unique(7, 4, |_| 7);
+        index.insert_unique(7, 4);
         assert_eq!(index.find(7, |&p| p == 4), Some(4));
         assert_eq!((index.live, index.used), (2, 2));
     }
