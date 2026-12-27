@@ -84,23 +84,51 @@ impl HashIndex {
         self.candidates(hash).find(|&(_, pos)| eq(&pos))
     }
 
-    /// Yield matching tags in probe order. Keep the key comparison in the
-    /// caller so a hit can return a borrowed bucket directly. Even a tag
-    /// matching the tombstone sentinel must continue down the chain.
+    /// A string read normally hits its home slot or an empty slot.
+    /// Keep the probe loop out of those paths, including at inlined sites.
+    #[inline(always)]
+    pub(super) fn first_candidate(&self, hash: u64) -> Option<(usize, u32)> {
+        let slots = self.slots.as_slice();
+        let slot = hash as usize & (slots.len() - 1);
+        let entry = slots[slot];
+        let pos = entry as u32;
+        if ((entry >> 32) as u32 == hash as u32) & (pos < TOMBSTONE) {
+            Some((slot, pos))
+        } else if pos == EMPTY {
+            None
+        } else {
+            self.probe_after(hash, slot)
+        }
+    }
+
+    #[inline(never)]
+    fn probe_after(&self, hash: u64, slot: usize) -> Option<(usize, u32)> {
+        self.candidates_from(hash, slot + 1).next()
+    }
+
+    /// Yield matching tags in probe order. Even a tag matching the
+    /// tombstone sentinel must continue down the chain.
     #[inline(always)]
     pub(super) fn candidates(&self, hash: u64) -> impl Iterator<Item = (usize, u32)> + '_ {
+        self.candidates_from(hash, hash as usize)
+    }
+
+    #[inline(always)]
+    pub(super) fn candidates_from(
+        &self,
+        hash: u64,
+        start: usize,
+    ) -> impl Iterator<Item = (usize, u32)> + '_ {
         let slice = self.slots.as_slice();
         let mask = slice.len() - 1;
         let tag = hash as u32;
-        let mut i = (tag as usize) & mask;
+        let mut i = start & mask;
         std::iter::from_fn(move || {
             loop {
                 let slot = i;
                 let e = slice[slot];
                 let pos = e as u32;
                 i = (slot + 1) & mask;
-                // Test a live tag first. A direct hit does not need a
-                // separate branch for either sentinel, even for tag MAX.
                 if ((e >> 32) as u32 == tag) & (pos < TOMBSTONE) {
                     return Some((slot, pos));
                 }
@@ -365,6 +393,26 @@ mod tests {
         for pos in 0..8 {
             assert_eq!(index.find(hash, |&p| p == pos), (pos != 1).then_some(pos));
         }
+    }
+
+    #[test]
+    fn first_candidate_and_continuation_cross_wrapped_deletions() {
+        let mut index = HashIndex::with_capacity(4);
+        let tag = u64::from(u32::MAX);
+        index.insert_unique(7, 0);
+        index.insert_unique(tag, 1);
+        index.insert_unique(15, 2);
+        index.insert_unique(tag, 3);
+        assert_eq!(index.first_candidate(7), Some((7, 0)));
+        index.remove_entry(7, 0);
+        index.remove_entry(1, 2);
+        let (slot, pos) = index.first_candidate(tag).unwrap();
+        assert_eq!((slot, pos), (0, 1));
+        assert_eq!(index.candidates_from(tag, slot + 1).next(), Some((2, 3)));
+        assert_eq!(index.first_candidate(7), None);
+        index.remove_entry(2, 3);
+        index.remove_entry(0, 1);
+        assert_eq!(index.first_candidate(tag), None);
     }
 
     #[test]

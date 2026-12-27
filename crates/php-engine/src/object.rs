@@ -719,21 +719,26 @@ pub(crate) fn set_store_gc_pending(v: bool) {
 }
 
 impl Store {
+    #[inline]
+    fn owns_handle(&self, object: &ZObject) -> bool {
+        self.objects
+            .get(object.handle as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), object))
+    }
+
     /// Recheck identity after any nested releases. An inert object from a
     /// previous request must never retire a newer occupant of its handle.
     #[inline]
     fn release_handle(&mut self, object: &ZObject, defer_dtor: bool) {
-        let h = object.handle;
-        let Some(slot) = self.objects.get_mut(h as usize) else {
-            return;
-        };
-        if !slot
-            .as_ref()
-            .is_some_and(|w| std::ptr::eq(w.as_ptr(), object))
-        {
-            return;
+        if self.owns_handle(object) {
+            self.recycle_handle(object.handle, defer_dtor);
         }
-        *slot = None;
+    }
+
+    #[inline]
+    fn recycle_handle(&mut self, h: u32, defer_dtor: bool) {
+        self.objects[h as usize] = None;
         if defer_dtor || self.gc_pending {
             let _ = DEFERRED_HANDLES.try_with(|d| d.borrow_mut().push(h));
         } else if !self.no_reuse {
@@ -943,16 +948,18 @@ impl Drop for ZObject {
             self.props.get_mut().retire_slots();
             return;
         }
-        let props = self.props.get_mut();
         let extra =
             self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
         let ordinary = !extra && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
-        let rooted_heap =
-            ordinary && self.gc_idx.get() != 0 && matches!(props, ObjectProps::Heap(_));
-        // Rooted property buffers can release their non-final owners while
-        // walking the slots, once the store identity has been checked.
-        let plan = (!rooted_heap).then(|| PropertyRelease::inspect(props, extra, ordinary));
-        if ordinary && self.gc_idx.get() == 0 && plan.is_some_and(|p| !p.compound) {
+        if ordinary
+            && matches!(self.props.get_mut(), ObjectProps::Heap(_))
+            && self.try_release_heap_properties()
+        {
+            return;
+        }
+        let props = self.props.get_mut();
+        let plan = PropertyRelease::inspect(props, extra, ordinary);
+        if ordinary && self.gc_idx.get() == 0 && !plan.compound {
             props.retire_slots();
             let _ = STORE.try_with(|store| {
                 if let Ok(mut store) = store.try_borrow_mut() {
@@ -966,23 +973,17 @@ impl Drop for ZObject {
         // check must end before weak notifications and nested destruction.
         let result = STORE.try_with(|store| {
             if let Ok(s) = store.try_borrow()
-                && !s
-                    .objects
-                    .get(self.handle as usize)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|w| std::ptr::eq(w.as_ptr(), self))
+                && !s.owns_handle(self)
             {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = match plan {
-                Some(plan) if plan.plain => {
-                    crate::vm::gc::remove_root(&self.gc_idx);
-                    self.release_declared_properties();
-                    false
-                }
-                Some(plan) => self.release_contents(plan.compound, plan.references),
-                None => self.release_rooted_heap(),
+            let defer_dtor = if plan.plain {
+                crate::vm::gc::remove_root(&self.gc_idx);
+                self.release_declared_properties();
+                false
+            } else {
+                self.release_contents(plan.compound, plan.references)
             };
             if let Ok(mut s) = store.try_borrow_mut() {
                 s.release_handle(self, defer_dtor);
@@ -990,8 +991,6 @@ impl Drop for ZObject {
         });
         if result.is_err() {
             // Class statics can outlive the thread-local object store.
-            let plan = plan
-                .unwrap_or_else(|| PropertyRelease::inspect(self.props.get_mut(), false, false));
             self.release_contents(plan.compound, plan.references);
         }
     }
@@ -1044,23 +1043,41 @@ impl PropertyRelease {
 }
 
 impl ZObject {
+    /// Ordinary property buffers often contain only scalars and shared
+    /// defaults. In that case no release can reenter the store, so the
+    /// identity check and handle retirement can share one exclusive borrow.
     #[inline]
-    fn release_rooted_heap(&mut self) -> bool {
-        crate::vm::gc::remove_root(&self.gc_idx);
-        let ObjectProps::Heap(values) = self.props.get_mut() else {
-            unreachable!()
-        };
-        // Each successful release leaves Undef in the original slot. A
-        // reference or a final owner stops the walk before its count changes,
-        // so the suffix retains its original declaration indexes.
-        let (rest, compound) = crate::kernel::vec::reset_shared_prefix::<true>(values);
-        if rest.is_empty() {
-            values.clamp_frame_len(0);
-            drop(std::mem::take(values));
-            return false;
-        }
-        let plan = PropertyRelease::inspect(rest, compound, false);
-        self.release_contents(plan.compound, plan.references)
+    fn try_release_heap_properties(&mut self) -> bool {
+        STORE
+            .try_with(|store| {
+                let Ok(mut guard) = store.try_borrow_mut() else {
+                    return false;
+                };
+                if !guard.owns_handle(self) {
+                    return true;
+                }
+                crate::vm::gc::remove_root(&self.gc_idx);
+                let ObjectProps::Heap(values) = self.props.get_mut() else {
+                    unreachable!()
+                };
+                // A final owner or reference stops the walk before its count
+                // changes. Keep the original indexes for typed property sources.
+                let (rest, compound) = crate::kernel::vec::reset_shared_prefix::<true>(values);
+                if rest.is_empty() {
+                    values.clamp_frame_len(0);
+                    drop(std::mem::take(values));
+                    guard.recycle_handle(self.handle, false);
+                } else {
+                    drop(guard);
+                    let plan = PropertyRelease::inspect(rest, compound, false);
+                    let defer = self.release_contents(plan.compound, plan.references);
+                    if let Ok(mut s) = store.try_borrow_mut() {
+                        s.release_handle(self, defer);
+                    }
+                }
+                true
+            })
+            .unwrap_or(false)
     }
 
     fn release_contents(&mut self, has_compound: bool, has_ref: bool) -> bool {
@@ -1724,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn rooted_heap_rechecks_repeated_owners_and_retires_the_buffer() {
+    fn heap_properties_recheck_repeated_owners_and_retire_the_buffer() {
         use crate::array::{ArrayHandle, ZArray};
 
         let _request = crate::RequestGuard::begin();
@@ -1734,7 +1751,7 @@ mod tests {
         drop(child.clone());
         let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
         let roots = crate::vm::gc::status().3;
-        for final_array in [false, true] {
+        for (rooted, final_array) in [(false, false), (false, true), (true, false), (true, true)] {
             let items = if final_array {
                 ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]))
             } else {
@@ -1754,8 +1771,10 @@ mod tests {
                 Extra::None,
             );
             let handle = parent.handle();
-            drop(parent.clone());
-            assert_eq!(crate::vm::gc::status().3, roots + 1);
+            if rooted {
+                drop(parent.clone());
+            }
+            assert_eq!(crate::vm::gc::status().3, roots + usize::from(rooted));
             drop(parent);
             assert_eq!(crate::vm::gc::status().3, roots);
             assert_eq!(child.refcount(), 1);

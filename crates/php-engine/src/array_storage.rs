@@ -159,13 +159,6 @@ impl ArraySlot<crate::array::Key> {
         self.inline_string_key()?.counted()
     }
 
-    /// Bulk copies are only valid before slot promotion. Validate the
-    /// representation separately from retaining the key's PHP owner.
-    #[inline(always)]
-    pub(crate) fn is_inline_key(&self) -> bool {
-        matches!(self.0, Repr::Inline(_))
-    }
-
     #[inline(always)]
     pub(crate) fn inline_key(&self) -> &crate::array::Key {
         let Repr::Inline(key) = &self.0 else {

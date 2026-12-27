@@ -1352,52 +1352,8 @@ impl ArrayBody {
 
     #[inline(always)]
     fn find_zstr_value(&self, key: &ZStr) -> Option<&Zval> {
-        let (buckets, ix) = self.string_lookup_table()?;
-        if self.has_duplicate_keys {
-            let pos = Self::last_string_position(buckets, key)?;
-            return Some(buckets[pos].val.indexed_value());
-        }
-        Self::find_hashed_value(buckets, ix, key, key.array_hash())
-    }
-
-    // Keep the common read probe independent of hash computation and
-    // byte comparisons. Only an inline key can match without following a
-    // promoted slot. Pass the candidate on so long keys need one probe too.
-    #[inline(never)]
-    fn find_hashed_value<'a>(
-        buckets: &'a [Bucket],
-        ix: &HashIndex,
-        key: &ZStr,
-        hash: u64,
-    ) -> Option<&'a Zval> {
-        let (_, pos) = ix.candidates(hash).next()?;
-        let bucket = &buckets[pos as usize];
-        if let Some(stored) = bucket.key.inline_string_key() {
-            let matched = if hash & EXACT_KEY != 0 {
-                stored.cached_array_hash() == hash
-            } else {
-                ZStr::ptr_eq(stored, key)
-            };
-            if matched {
-                return Some(bucket.val.indexed_value());
-            }
-        }
-        Self::resolve_string_value(buckets, ix, key, hash, bucket)
-    }
-
-    #[inline(never)]
-    fn resolve_string_value<'a>(
-        buckets: &'a [Bucket],
-        ix: &HashIndex,
-        key: &ZStr,
-        hash: u64,
-        first: &'a Bucket,
-    ) -> Option<&'a Zval> {
-        if Self::matches_string_key(first, key, hash) {
-            return Some(first.val.indexed_value());
-        }
-        let (_, pos) = Self::resolve_tag_collision(buckets, ix, key, hash)?;
-        Some(buckets[pos as usize].val.indexed_value())
+        let (_, _, bucket) = self.find_nonempty_zstr_entry(key)?;
+        Some(bucket.val.indexed_value())
     }
 
     /// The index slot can be reused by an immediate unset. Duplicate
@@ -1420,12 +1376,12 @@ impl ArrayBody {
             return Some((pos, None, &buckets[pos]));
         }
         let hash = key.array_hash();
-        let (slot, p) = ix.candidates(hash).next()?;
+        let (slot, p) = ix.first_candidate(hash)?;
         let bucket = &buckets[p as usize];
         if Self::matches_string_key(bucket, key, hash) {
             return Some((p as usize, Some(slot), bucket));
         }
-        let (slot, p) = Self::resolve_tag_collision(buckets, ix, key, hash)?;
+        let (slot, p) = Self::resolve_tag_collision(buckets, ix, key, hash, slot)?;
         Some((p as usize, Some(slot), &buckets[p as usize]))
     }
 
@@ -1457,16 +1413,15 @@ impl ArrayBody {
     }
 
     /// Only a full 32-bit tag collision needs another key comparison.
-    /// Recreate the iterator here to keep its state off the common path.
     #[cold]
     fn resolve_tag_collision(
         buckets: &[Bucket],
         ix: &HashIndex,
         key: &ZStr,
         hash: u64,
+        slot: usize,
     ) -> Option<(usize, u32)> {
-        ix.candidates(hash)
-            .skip(1)
+        ix.candidates_from(hash, slot + 1)
             .find(|&(_, p)| Self::matches_string_key(&buckets[p as usize], key, hash))
     }
 

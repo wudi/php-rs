@@ -712,20 +712,17 @@ impl KernelVec<crate::array::Bucket> {
     #[inline]
     pub(crate) fn clone_hash_scalars(&self, capacity: usize) -> Self {
         let mut out = Self::with_capacity(capacity.max(self.len));
-        let (groups, tail) = self.as_slice().as_chunks::<8>();
+        let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            // Validate all tags together. The retain loop then needs only
-            // the counted-string test, also for holes and integer keys.
-            assert!(
-                group
-                    .iter()
-                    .fold(true, |valid, b| valid & b.key.is_inline_key()),
-                "expected unpromoted array keys"
-            );
-            // SAFETY: the destination has room for every source bucket.
-            // Keep the copied bytes outside its live prefix until each
-            // inline key has acquired its own count. If validation panics,
-            // only the already retained prefix will be dropped.
+            // A counted string is necessarily inline. In a dense run this
+            // one tag test proves both that copying is valid and that every
+            // key needs a count. Mixed groups validate each remaining tag.
+            let dense = group.iter().fold(true, |all, bucket| {
+                all & bucket.key.counted_string_key().is_some()
+            });
+            // SAFETY: this allocation covers all source buckets. Copied
+            // bytes stay outside the live prefix until each key has been
+            // validated and retained, including if a later key panics.
             unsafe {
                 ptr::copy_nonoverlapping(
                     group.as_ptr(),
@@ -733,11 +730,16 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            for bucket in group {
-                if let Some(key) = bucket.key.counted_string_key() {
-                    key.retain();
+            if dense {
+                for bucket in group {
+                    bucket.key.counted_string_key().unwrap().retain();
+                    out.len += 1;
                 }
-                out.len += 1;
+            } else {
+                for bucket in group {
+                    std::mem::forget(bucket.key.inline_key().clone());
+                    out.len += 1;
+                }
             }
         }
         for bucket in tail {
@@ -1336,7 +1338,7 @@ mod tests {
         let keys: Vec<_> = (0..19)
             .map(|i| ZStr::from_slice(format!("key-{i}").as_bytes()))
             .collect();
-        for stop in [0, 3, 7, 8, 15, 18] {
+        for stop in 0..keys.len() {
             let mut buckets = KernelVec::with_capacity(keys.len());
             for key in &keys {
                 buckets.push(Bucket {

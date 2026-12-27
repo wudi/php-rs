@@ -208,12 +208,11 @@ impl CountedString<'_> {
         #[cfg(feature = "vm-profile")]
         crate::vm_profile::count(|c| &c.string_drops);
         let header = self.0.header();
-        let rc = header.rc.get();
-        if rc == 1 {
-            // SAFETY: immortal strings were excluded and rc is one.
+        let remaining = header.rc.get() - 1;
+        header.rc.set(remaining);
+        if remaining == 0 {
+            // SAFETY: this consumed the last count of a non-static string.
             unsafe { free_last(self.0.ptr) };
-        } else {
-            header.rc.set(rc - 1);
         }
     }
 }
