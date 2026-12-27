@@ -2729,72 +2729,74 @@ const STRTR_LARGE_MAP: usize = 32;
 // conversion diagnostics. Match each input byte once, even if a replacement
 // itself contains a key.
 fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
-    let n = map.len();
-    if (2..=8).contains(&n) {
-        let mut keys = [0u8; 8];
-        let mut count = 0usize;
-        let all_1byte_str = map
-            .try_for_each_entry(|k, v| {
-                let Key::Str(ks) = k else {
-                    return Err(());
-                };
-                if ks.len() != 1 || !matches!(v, Zval::Str(_)) {
-                    return Err(());
-                }
-                keys[count] = ks.as_bytes()[0];
-                count += 1;
-                Ok(())
-            })
-            .is_ok();
-        if all_1byte_str {
-            let src = input.as_bytes();
-            let active = &keys[..count];
-            let first = match active {
-                [a, b] => memchr::memchr2(*a, *b, src),
-                [a, b, c] => memchr::memchr3(*a, *b, *c, src),
-                _ => src.iter().position(|b| active.contains(b)),
-            };
-            let Some(mut pos) = first else {
-                return Some(Zval::Str(input.clone()));
-            };
-            let mut vals: [Option<ZStr>; 8] = [const { None }; 8];
-            let mut idx = 0usize;
-            let _ = map.try_for_each_entry(|_, v| -> Result<(), ()> {
-                if let Zval::Str(s) = v {
-                    vals[idx] = Some(s.clone());
-                }
-                idx += 1;
-                Ok(())
-            });
-            let mut out = ByteBuffer::with_capacity(src.len() + 8);
-            let mut copied = 0usize;
-            while pos < src.len() {
-                if let Some(kidx) = active.iter().position(|&b| b == src[pos]) {
-                    if pos > copied {
-                        out.extend_from_slice(&src[copied..pos]);
-                    }
-                    if let Some(ref rep) = vals[kidx] {
-                        out.extend_from_slice(rep.as_bytes());
-                    }
-                    if crate::mem::overflow_pending() {
-                        return Some(Zval::Null);
-                    }
-                    pos += 1;
-                    copied = pos;
-                } else {
-                    pos += 1;
-                }
-            }
-            if copied < src.len() {
-                out.extend_from_slice(&src[copied..]);
-            }
-            if crate::mem::overflow_pending() {
-                return Some(Zval::Null);
-            }
-            return Some(Zval::Str(ZStr::from_buffer(out)));
-        }
+    if !(2..=8).contains(&map.len()) {
+        return None;
     }
-    None
+    let mut keys = [0u8; 8];
+    let mut count = 0;
+    map.try_for_each_entry(|k, v| {
+        let (Key::Str(key), Zval::Str(_)) = (k, v) else {
+            return Err(());
+        };
+        let [byte] = key.as_bytes() else {
+            return Err(());
+        };
+        keys[count] = *byte;
+        count += 1;
+        Ok(())
+    })
+    .ok()?;
+    let src = input.as_bytes();
+    let active = &keys[..count];
+    let find = |bytes: &[u8]| match active {
+        [a, b] => memchr::memchr2(*a, *b, bytes),
+        [a, b, c] => memchr::memchr3(*a, *b, *c, bytes),
+        _ => bytes.iter().position(|b| active.contains(b)),
+    };
+    let Some(first) = find(src) else {
+        return Some(Zval::Str(input.clone()));
+    };
+    // With a single hit the final length is known. Borrow just that rule
+    // and write the result directly into its PHP string allocation.
+    let Some(next) = find(&src[first + 1..]) else {
+        return map.query_str(&src[first..=first], |value| {
+            let Zval::Str(rep) = value else {
+                unreachable!()
+            };
+            replace_substring(src, rep, first as i64, Some(1))
+        });
+    };
+
+    let mut vals: [Option<ZStr>; 8] = [const { None }; 8];
+    let mut idx = 0;
+    map.for_each_entry(|_, v| {
+        let Zval::Str(s) = v else { unreachable!() };
+        vals[idx] = Some(s.clone());
+        idx += 1;
+    });
+    let mut out = ByteBuffer::with_capacity(src.len() + 8);
+    let mut copied = 0;
+    // Skip the already searched gap. For dense hits, scan the remaining
+    // bytes once instead of restarting a substring search at each byte.
+    let second = first + 1 + next;
+    for pos in std::iter::once(first).chain(second..src.len()) {
+        let Some(kidx) = active.iter().position(|&b| b == src[pos]) else {
+            continue;
+        };
+        if pos > copied {
+            out.extend_from_slice(&src[copied..pos]);
+        }
+        out.extend_from_slice(vals[kidx].as_ref().unwrap());
+        if crate::mem::overflow_pending() {
+            return Some(Zval::Null);
+        }
+        copied = pos + 1;
+    }
+    out.extend_from_slice(&src[copied..]);
+    if crate::mem::overflow_pending() {
+        return Some(Zval::Null);
+    }
+    Some(Zval::Str(ZStr::from_buffer(out)))
 }
 
 /// A short, unchanged string needs neither a builtin frame nor a rule index.

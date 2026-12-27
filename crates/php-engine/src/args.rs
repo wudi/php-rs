@@ -240,6 +240,39 @@ impl Arguments {
         self.inspect(index, |v| !v.is_undef()).unwrap_or(false)
     }
 
+    /// Inspect a contiguous prefix under one borrow. The predicate must
+    /// neither reenter PHP nor retain a slot across a later coercion.
+    #[inline]
+    pub(crate) fn matching_prefix(
+        &self,
+        limit: usize,
+        mut accepts: impl FnMut(&Zval) -> bool,
+    ) -> usize {
+        let Some(storage) = &self.storage else {
+            return 0;
+        };
+        let storage = storage.borrow();
+        let end = storage
+            .backing
+            .len()
+            .min(self.end)
+            .min(self.start.saturating_add(limit));
+        if end <= self.start {
+            return 0;
+        }
+        if storage.slots.is_empty() {
+            storage.backing[self.start..end]
+                .iter()
+                .take_while(|v| accepts(v))
+                .count()
+        } else {
+            storage.slots[self.start..end]
+                .iter()
+                .take_while(|slot| slot.inspect(&mut accepts))
+                .count()
+        }
+    }
+
     pub fn value_type(&self, index: usize) -> Option<Ty> {
         self.inspect(index, Zval::ty)
     }
@@ -697,6 +730,22 @@ mod tests {
         assert!(!args.clear_for_pool());
         drop(identity);
         assert!(args.clear_for_pool());
+    }
+
+    #[test]
+    fn matching_prefix_stops_at_holes_and_view_boundaries() {
+        let _request = crate::RequestGuard::begin();
+        let mut args = Arguments::from([Zval::Undef, Zval::Long(1), Zval::Long(2), Zval::Undef]);
+        let view = args.slice(1..);
+        let defined = |v: &Zval| !v.is_undef();
+        assert_eq!(view.matching_prefix(1, defined), 1);
+        assert_eq!(view.matching_prefix(3, defined), 2);
+        let read = view.at(0);
+        assert_eq!(view.matching_prefix(3, defined), 2);
+        assert_eq!(view.slice(..1).matching_prefix(3, defined), 1);
+        args.truncate(1);
+        assert_eq!(view.matching_prefix(3, defined), 0);
+        assert!(matches!(*read, Zval::Long(1)));
     }
 
     #[test]

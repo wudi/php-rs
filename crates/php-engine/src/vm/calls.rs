@@ -1418,11 +1418,7 @@ impl Vm<'_> {
             for i in 0..nparams {
                 s[i] = args.next().unwrap();
             }
-            let mut extra = crate::args::Arguments::new();
-            for v in args {
-                extra.push(v);
-            }
-            extra_args = Some(extra);
+            extra_args = Some(ArgumentValues::from_exact_iter(args).into());
             s
         };
         let implicit_this = call.implicit_this && !oa.is_generator;
@@ -3077,9 +3073,7 @@ impl Vm<'_> {
                     for i in 0..n.min(nparams) {
                         f.slots[i] = args.next().unwrap();
                     }
-                    for v in args {
-                        f.args.push(v);
-                    }
+                    f.args = ArgumentValues::from_exact_iter(args).into();
                     f
                 };
                 f.num_args = n as u32;
@@ -3589,6 +3583,24 @@ impl Vm<'_> {
         }
     }
 
+    /// Flag defaults use bitwise OR on registered integers. Read the live
+    /// entries without creating intermediate PHP values. Any other operand
+    /// needs normal evaluation, including lazy constant resolution.
+    fn builtin_flags(&self, expr: &crate::constexpr::CExpr) -> Option<i64> {
+        use crate::constexpr::CExpr;
+        match expr {
+            CExpr::Binary(php_ast::BinOp::BitOr, left, right, _) => {
+                Some(self.builtin_flags(left)? | self.builtin_flags(right)?)
+            }
+            CExpr::Lit(Zval::Long(value)) => Some(*value),
+            CExpr::Const { name, .. } => match self.find_constant_entry(name)?.value {
+                Zval::Long(value) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The function owns its arginfo throughout evaluation. Copy only the
     /// resulting value, including for a named argument gap. Internal defaults
     /// are evaluated silently (for example SUNFUNCS_RET_STRING).
@@ -3597,6 +3609,18 @@ impl Vm<'_> {
         match default {
             CExpr::Lit(value) => Some(value.clone()),
             CExpr::Array(items, _) if items.is_empty() => Some(Zval::new_arr()),
+            // Internal defaults suppress constant deprecations. A registered
+            // value is already resolved, including request-local overrides.
+            // Leave lazy registration and missing names to the evaluator.
+            CExpr::Const { name, .. } if let Some(entry) = self.find_constant_entry(name) => {
+                Some(entry.value.clone())
+            }
+            CExpr::Binary(php_ast::BinOp::BitOr, ..)
+                if self.exception.is_none()
+                    && let Some(flags) = self.builtin_flags(default) =>
+            {
+                Some(Zval::Long(flags))
+            }
             _ => {
                 let saved = std::mem::replace(&mut self.const_eval_silent, true);
                 let value = self.eval_const_expr(default, None, None);
@@ -3718,7 +3742,13 @@ impl Vm<'_> {
                 }
             }
         }
-        for (i, p) in func.params.iter().enumerate().take(n.min(nparams)) {
+        // A hole may evaluate a default that reenters PHP. After the first
+        // one, inspect the remaining slots individually as before.
+        let supplied = n.min(nparams);
+        let defined = self.frames[idx]
+            .args
+            .matching_prefix(supplied, |v| !v.is_undef());
+        for (i, p) in func.params.iter().enumerate().take(supplied).skip(defined) {
             if !self.frames[idx].args.is_defined(i) {
                 if crate::builtins::zpp_unknown_default(p) {
                     self.throw_error(
@@ -4017,15 +4047,23 @@ impl Vm<'_> {
                 return;
             }
         }
-        if op.code == Opcode::RecvVariadic
-            && frame.func.params[i].ty.is_none()
-            && frame.named_extra().is_none()
-        {
-            // Keep the original arguments for func_get_args and backtraces.
-            // No coercion or named-key insertion can invoke PHP here.
-            let values = frame.args.to_packed_array();
-            self.frames[fi].slots[i] = Zval::arr(values);
-            return;
+        if op.code == Opcode::RecvVariadic && frame.named_extra().is_none() {
+            let param = &frame.func.params[i];
+            // Exact positional values need no coercion snapshot. Copy their
+            // handles straight into the array, retaining the frame arguments
+            // for func_get_args and backtraces. A miss leaves every slot intact.
+            if param.ty.as_ref().is_none_or(|ty| {
+                let cache = frame.oa.as_ref().unwrap().param_ce_cache.get(i);
+                let count = frame.args.len();
+                !param.by_ref
+                    && frame.args.matching_prefix(count, |value| {
+                        accepts_plain_value_cached(ty, value, cache)
+                    }) == count
+            }) {
+                let values = frame.args.to_packed_array();
+                self.frames[fi].slots[i] = Zval::arr(values);
+                return;
+            }
         }
         let func = frame.func.clone();
         let strict_caller = fi > 0
