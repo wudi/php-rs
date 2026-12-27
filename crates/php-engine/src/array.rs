@@ -1522,18 +1522,7 @@ impl ArrayBody {
                 self.generation = self.generation.wrapping_add(1);
             }
             ArrayData::Hash(buckets, ix) => {
-                self.ip = buckets[..ip.min(buckets.len())]
-                    .iter()
-                    .filter(|b| !b.val.is_undef())
-                    .count() as u32;
-                buckets.retain(|b| !b.val.is_undef());
-                let target = buckets.len().max(8);
-                if ix.slot_count() > target.saturating_mul(8) {
-                    *ix = HashIndex::with_capacity(target);
-                } else {
-                    ix.clear();
-                }
-                ix.fill_from_buckets(buckets);
+                self.ip = ix.compact(buckets, ip);
                 self.generation = self.generation.wrapping_add(1);
             }
         }
@@ -2660,6 +2649,44 @@ mod bucket_token_tests {
         drop(table.remove(&Key::from("x")));
         assert!(table.query_bucket(&token, |_| ()).is_none());
         assert!(table.update_bucket(&token, |_| ()).is_none());
+    }
+
+    #[test]
+    fn mixed_compaction_rebuilds_wrapped_probes_and_maps_the_cursor() {
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("key-{i}").as_bytes()))
+            .filter(|key| key.array_hash() & 127 == 127)
+            .take(12)
+            .collect();
+        for capacity in [16, 64] {
+            for ip in 0..=13 {
+                let mut body = ArrayBody::from_unique_str_keys(
+                    capacity,
+                    keys.iter()
+                        .enumerate()
+                        .map(|(i, k)| (k.clone(), Zval::Long(i as i64))),
+                );
+                let keep = [1, 4, 5, 9, 11];
+                for (i, key) in keys.iter().enumerate() {
+                    if !keep.contains(&i) {
+                        drop(body.remove(&Key::Str(key.clone())));
+                    }
+                }
+                body.set_ip(ip);
+                body.compact();
+                assert_eq!(body.ip(), keep.iter().filter(|&&i| i < ip).count());
+                let ArrayData::Hash(_, index) = &body.data else {
+                    unreachable!()
+                };
+                assert_eq!(index.slot_count(), if capacity == 16 { 32 } else { 16 });
+                for (i, key) in keys.iter().enumerate() {
+                    assert_eq!(body.find_zstr_pos(key), keep.iter().position(|&p| p == i));
+                }
+                body.set(Key::Int(-1), Zval::Bool(true));
+                assert_eq!(body.find_int_pos(-1), Some(keep.len()));
+            }
+        }
     }
 
     #[test]

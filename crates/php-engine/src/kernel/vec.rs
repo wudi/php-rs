@@ -573,9 +573,7 @@ impl KernelVec<crate::zval::Zval> {
             } else {
                 trim_undef_tail(live)
             };
-            if let Some(first) = live.iter().position(|slot| !scalar_slot(slot)) {
-                reset_slot_owners::<false>(&mut live[first..]);
-            }
+            reset_live_slots::<false>(live);
         }
         self.len = 0;
     }
@@ -887,6 +885,20 @@ macro_rules! release_slot_owner {
 /// an allocation.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
+    // A short frame fits in two groups of four tags. Walk it once in
+    // release order instead of scanning backwards before that walk.
+    let live = if slots.len() <= 8 {
+        slots
+    } else {
+        trim_undef_tail(slots)
+    };
+    reset_live_slots::<true>(live);
+}
+
+/// Heap property and argument buffers can retire a shared prefix just
+/// like stack frames. Only the stack must also overwrite scalar slots.
+#[inline(always)]
+fn reset_live_slots<const ON_STACK: bool>(live: &mut [Zval]) {
     // A shared release cannot reenter PHP. Defer the tag store until after
     // the decrement so it cannot alias the count load used by the guard.
     // Keep the slot cleared on unwind as well.
@@ -908,19 +920,14 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
         }};
     }
 
-    // A short frame fits in two groups of four tags. Walk it once in
-    // release order instead of scanning backwards before that walk.
-    let live = if slots.len() <= 8 {
-        slots
-    } else {
-        trim_undef_tail(slots)
-    };
     for (i, slot) in live.iter_mut().enumerate() {
         match slot {
             Zval::Undef => continue,
             Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
-                // SAFETY: scalars have no destructor.
-                unsafe { ptr::write(slot, Zval::Undef) };
+                if ON_STACK {
+                    // SAFETY: scalars have no destructor.
+                    unsafe { ptr::write(slot, Zval::Undef) };
+                }
             }
             Zval::Str(text) if text.rc_count() > 1 => release_shared!(slot, text),
             Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
@@ -929,7 +936,7 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
             Zval::Obj(object) if object.is_buffered_and_shared() => {
                 release_shared!(slot, object)
             }
-            _ => return reset_slot_owners::<true>(&mut live[i..]),
+            _ => return reset_slot_owners::<ON_STACK>(&mut live[i..]),
         }
     }
 }
@@ -1508,6 +1515,29 @@ mod tests {
             assert_eq!(slots.len(), 0);
             assert_eq!(slots.as_ptr(), base);
         }
+    }
+
+    #[test]
+    fn heap_cleanup_rechecks_shared_owners_and_releases_the_suffix() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"payload");
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+        let weak = ArrayHandle::downgrade(&array);
+        let mut slots = KernelVec::with_capacity(32);
+        slots.push(Zval::Str(text.clone()));
+        slots.push(Zval::Arr(array.clone()));
+        slots.push(Zval::Long(42));
+        slots.push(Zval::Arr(array));
+        slots.push(Zval::Str(text.clone()));
+        slots.resize_undef(32, true);
+        slots.clear_zvals_fast();
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(text.rc_count(), 1);
+        slots.resize_undef(32, true);
+        assert!(slots.iter().all(Zval::is_undef));
     }
 
     #[test]

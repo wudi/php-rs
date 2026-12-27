@@ -221,6 +221,50 @@ impl HashIndex {
         self.used = self.live;
     }
 
+    /// Rebuild probe chains as the buckets move. The next retained
+    /// position is also the number of live entries before the old cursor.
+    pub(super) fn compact(
+        &mut self,
+        buckets: &mut crate::owned_vec::OwnedVec<super::Bucket>,
+        ip: usize,
+    ) -> u32 {
+        let mut old_pos = 0;
+        let mut new_ip = 0;
+        let mut kept = 0;
+        let previous = self.live;
+        let shrink = self.slot_count() > (previous as usize).max(8).saturating_mul(8);
+        if !shrink {
+            self.clear();
+        }
+        let slots = self.slots.as_mut_slice();
+        buckets.retain(|bucket| {
+            let before_cursor = old_pos < ip;
+            old_pos += 1;
+            if bucket.val.is_undef() {
+                return false;
+            }
+            new_ip += u32::from(before_cursor);
+            // Retention cannot increase the previous index load.
+            debug_assert!(kept < previous);
+            if !shrink {
+                Self::place_entry(slots, pack(super::hash_key(&bucket.key), kept));
+            }
+            kept += 1;
+            true
+        });
+        self.live = kept;
+        self.used = kept;
+
+        // Shrink only after releasing the removed buckets, using the
+        // actual retained length even for temporarily undefined values.
+        let target = buckets.len().max(8);
+        if self.slot_count() > target.saturating_mul(8) {
+            *self = Self::with_capacity(target);
+            self.fill_from_buckets(buckets);
+        }
+        new_ip
+    }
+
     #[inline(always)]
     fn place_entry(slots: &mut [u64], entry: u64) {
         let mask = slots.len() - 1;
