@@ -6047,6 +6047,23 @@ pub(super) struct PropertyReadSite {
     pub(super) entries: [std::cell::Cell<Option<(ClassId, u32)>>; 4],
 }
 
+/// Only unresolved local receivers in frameless code need to sample
+/// successful reads. The old activation and its pinned site stay live when
+/// a replacement entry is published for subsequent calls.
+pub(super) extern "C" fn jit_fetch_obj_r_cold(
+    vm: &mut Vm<'_>,
+    receiver: &Zval,
+    site: &PropertyReadSite,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    meta: &FramelessMeta,
+) -> usize {
+    let hit = jit_fetch_obj_r_poly(vm, receiver, site, out, &meta.oa.property_cache);
+    if hit != 0 {
+        meta.oa.jit().note_frameless_property_hit(vm, meta);
+    }
+    hit
+}
+
 /// A temporary receiver has no interpreter property cache. It can share
 /// the lookup used for receivers outside a compiled class guard.
 pub(super) extern "C" fn jit_fetch_obj_r_poly(

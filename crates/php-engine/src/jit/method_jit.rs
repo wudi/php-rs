@@ -217,25 +217,32 @@ const OFF_OUT_RET: u32 = MJ_SAVE_BYTES + 8;
 const OFF_LITS: u32 = MJ_SAVE_BYTES + 16;
 const OFF_SCRATCH_ZVAL: u32 = MJ_SAVE_BYTES + 24; // 16 bytes
 const OFF_ARGV: u32 = MJ_SAVE_BYTES + 40; // 5 * 8 = 40 bytes
-const OFF_CV_OBJ: u32 = MJ_SAVE_BYTES + 80;
-const OFF_CV_PROPS: u32 = MJ_SAVE_BYTES + 88;
-const OFF_STACK_HDR: u32 = MJ_SAVE_BYTES + 96;
-const OFF_SAVED_SP: u32 = MJ_SAVE_BYTES + 104;
-const OFF_CALLEE_SLOTS: u32 = MJ_SAVE_BYTES + 112;
-const OFF_CALLEE_THIS: u32 = MJ_SAVE_BYTES + 120;
-const OFF_CALLEE_ENTRY: u32 = MJ_SAVE_BYTES + 128;
-const OFF_MAT_PKT: u32 = MJ_SAVE_BYTES + 136; // MaterializePacket or ClosureCallTarget
-// Only framed code saves a previous closure. Frameless code uses this word for the caller IP.
+// Before reserving child slots, a builtin or property initializer can
+// use these eight words for argument pointers. The resolved target has
+// already been copied out, and no property lookup spans a call.
+const OFF_ARG_PTRS: u32 = MJ_SAVE_BYTES + 80;
+const OFF_CALL_TARGET: u32 = OFF_ARG_PTRS; // Method or closure lookup result
+const OFF_CV_OBJ: u32 = MJ_SAVE_BYTES + 112;
+const OFF_CV_PROPS: u32 = MJ_SAVE_BYTES + 120;
+const OFF_SAVED_SP: u32 = MJ_SAVE_BYTES + 128;
+const OFF_CALLEE_SLOTS: u32 = MJ_SAVE_BYTES + 136;
+const OFF_CALLEE_THIS: u32 = MJ_SAVE_BYTES + 144;
+const OFF_CALLEE_ENTRY: u32 = MJ_SAVE_BYTES + 152;
+const OFF_STACK_HDR: u32 = MJ_SAVE_BYTES + 160;
 const OFF_PREV_CLOSURE: u32 = MJ_SAVE_BYTES + 168;
+const _: () = assert!(OFF_ARG_PTRS + 8 * 8 <= OFF_CALLEE_THIS);
 const MAX_INLINE_FE_ITERS: usize = 4;
 const FE_ITER_STRIDE: u32 = 32;
 const OFF_FE_ITERS: u32 = MJ_SAVE_BYTES + 176; // 4 * 32 = 128 bytes
-const OFF_SELF_CLOSURE: u32 = MJ_SAVE_BYTES + 304; // 8 bytes (Frameless closure self-object)
-// Framed callers have no shadow link and never save a closure here.
-const OFF_CALLED_SCOPE: u32 = OFF_SELF_CLOSURE;
+const OFF_CALLED_SCOPE: u32 = MJ_SAVE_BYTES + 304;
 const OFF_PARENT_MAT_PKT: u32 = MJ_SAVE_BYTES + 312; // 40 bytes (MaterializePacket for shadow link)
 const OFF_FL_LINK: u32 = MJ_SAVE_BYTES + 352; // 48 bytes (FramelessLink: 6 words)
 const FRAME_RAW_END: u32 = MJ_SAVE_BYTES + 400;
+const _: () = {
+    assert!(OFF_CALL_TARGET + size_of::<super::abi::ClosureCallTarget>() as u32 <= OFF_CV_OBJ);
+    assert!(OFF_PARENT_MAT_PKT + size_of::<super::abi::MaterializePacket>() as u32 <= OFF_FL_LINK);
+    assert!(OFF_FL_LINK + size_of::<super::abi::FramelessLink>() as u32 <= FRAME_RAW_END);
+};
 
 const BLOCKED_OBJ_FLAGS: u32 =
     oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
@@ -260,8 +267,13 @@ impl EmitMode {
 struct SlowSite {
     label: Label,
     ip: usize,
-    expected_next: usize,
-    exit_only: bool,
+    action: SlowAction,
+}
+
+enum SlowAction {
+    Execute { expected_next: usize },
+    Resume,
+    Exit,
 }
 
 impl SlowSite {
@@ -269,8 +281,7 @@ impl SlowSite {
         Self {
             label,
             ip,
-            expected_next: ip + 1,
-            exit_only: false,
+            action: SlowAction::Resume,
         }
     }
 }
@@ -862,6 +873,11 @@ fn emit_method_code(
     let lbl_exit_return_no_cleanup = a.label();
     let lbl_exit_frame_done_no_cleanup = a.label();
 
+    let has_native_calls = !virtual_user_calls.is_empty()
+        || virtual_builtins
+            .values()
+            .any(|v| v.nested_user_call.is_some());
+
     // ---- Prologue ----------------------------------------------------------
     a.emit_func_prologue(frame_size);
     match mode {
@@ -881,11 +897,7 @@ fn emit_method_code(
             a.str(MJ_SCR2, SP, OFF_SAVED_SP);
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
-            if !virtual_user_calls.is_empty()
-                || virtual_builtins
-                    .values()
-                    .any(|v| v.nested_user_call.is_some())
-            {
+            if has_native_calls {
                 a.call_abs(CALL_TMP, jit_ensure_vm_stack_hdr as *const () as usize);
                 a.str(RET0, SP, OFF_STACK_HDR);
             }
@@ -909,7 +921,11 @@ fn emit_method_code(
                 a.str(RET0, SP, OFF_CALLED_SCOPE);
             }
         }
-        EmitMode::Frameless { num_fe_iters, .. } => {
+        EmitMode::Frameless {
+            meta_ptr,
+            num_fe_iters,
+            ..
+        } => {
             // (vm, slots, this_obj, timeout, call_info, out_ret)
             a.mov(MJ_VM, ARG0);
             a.mov(MJ_SLOTS, ARG1);
@@ -920,22 +936,27 @@ fn emit_method_code(
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
             // Only nested native calls read the header and shadow link.
-            if !virtual_user_calls.is_empty()
-                || virtual_builtins
-                    .values()
-                    .any(|v| v.nested_user_call.is_some())
-            {
+            if has_native_calls {
                 // Locate 256 KiB aligned `VmStackHeader` in 1 bitwise AND — ZERO C call, ZERO TLS!
                 a.mov_imm64(MJ_SCR0, !(256 * 1024 - 1) as u64);
                 a.and(MJ_SCR0, MJ_SLOTS, MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_STACK_HDR);
+                // These fields describe this activation, including the closure
+                // that entered it. Only prev and call_ip vary between children.
                 if func.is_closure() {
                     a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_ACTIVE_CLOSURE_OFFSET);
-                    a.str(MJ_SCR1, SP, OFF_SELF_CLOSURE);
                 } else {
                     a.mov_imm64(MJ_SCR1, 0);
-                    a.str(MJ_SCR1, SP, OFF_SELF_CLOSURE);
                 }
+                a.str(MJ_SCR1, SP, OFF_FL_LINK + 32);
+                a.mov_imm64(MJ_SCR1, meta_ptr as u64);
+                a.str(MJ_SCR1, SP, OFF_FL_LINK + 8);
+                a.add_imm(MJ_SCR1, SP, OFF_PARENT_MAT_PKT as u16);
+                a.str(MJ_SCR1, SP, OFF_FL_LINK + 16);
+                // Materialization always exits through the no-cleanup epilogue.
+                a.mov_imm64(MJ_SCR1, 0);
+                a.str(MJ_SCR1, SP, OFF_FL_LINK + 40);
+                emit_materialize_packet(&mut a, num_fe_iters);
             }
             // Zero active on-stack `JitFeIter` slots (`arr_ptr = 0, pos = 0, packed_ptr = 0, packed_len = 0`).
             if num_fe_iters > 0 {
@@ -1498,8 +1519,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1530,8 +1549,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1559,8 +1576,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1584,8 +1599,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1699,8 +1712,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1722,8 +1733,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1759,8 +1768,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1821,8 +1828,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1876,8 +1881,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -1921,8 +1924,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2014,8 +2015,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2058,8 +2057,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2130,8 +2127,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2153,8 +2148,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2306,8 +2299,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2440,8 +2431,6 @@ fn emit_method_code(
                             lbl_dispatch_ip,
                             lbl_exit_interp,
                             lbl_exit_frame_done,
-                            lbl_exit_return_no_cleanup,
-                            lbl_exit_frame_done_no_cleanup,
                         );
                     }
                 } else {
@@ -2454,8 +2443,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2487,8 +2474,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2582,8 +2567,17 @@ fn emit_method_code(
                         a.slot_addr(ARG1, MJ_SLOTS, obj_idx);
                         a.mov_imm64(ARG2, site as u64);
                         a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-                        a.mov_imm64(ARG4, std::ptr::from_ref(&oa.property_cache) as u64);
-                        a.call_abs(CALL_TMP, jit_fetch_obj_r_poly as *const () as usize);
+                        let helper = if let EmitMode::Frameless { meta_ptr, .. } = mode
+                            && !temporary
+                            && cached.is_none()
+                        {
+                            a.mov_imm64(ARG4, meta_ptr as u64);
+                            super::abi::jit_fetch_obj_r_cold as *const ()
+                        } else {
+                            a.mov_imm64(ARG4, std::ptr::from_ref(&oa.property_cache) as u64);
+                            jit_fetch_obj_r_poly as *const ()
+                        };
+                        a.call_abs(CALL_TMP, helper as usize);
                         a.cbz(RET0, slow);
                         if temporary {
                             emit_drop_slot_already_guarded(
@@ -2619,8 +2613,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2650,8 +2642,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -2698,8 +2688,6 @@ fn emit_method_code(
                             lbl_dispatch_ip,
                             lbl_exit_interp,
                             lbl_exit_frame_done,
-                            lbl_exit_return_no_cleanup,
-                            lbl_exit_frame_done_no_cleanup,
                         );
                     }
                     ip = next_ip;
@@ -2713,8 +2701,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                     ip += 1;
                 }
@@ -3286,8 +3272,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 if rhs.is_some() {
@@ -3501,8 +3485,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3547,8 +3529,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3592,8 +3572,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3657,8 +3635,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3712,8 +3688,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3763,8 +3737,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3857,8 +3829,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -3915,8 +3885,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                     ip += 2;
                     a.bind(op_labels[ip - 1]);
@@ -3958,8 +3926,6 @@ fn emit_method_code(
                                 lbl_dispatch_ip,
                                 lbl_exit_interp,
                                 lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
                             );
                         }
                     } else {
@@ -3986,8 +3952,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4027,8 +3991,6 @@ fn emit_method_code(
                                 lbl_dispatch_ip,
                                 lbl_exit_interp,
                                 lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
                             );
                         }
                     } else {
@@ -4060,8 +4022,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4085,8 +4045,6 @@ fn emit_method_code(
                                 lbl_dispatch_ip,
                                 lbl_exit_interp,
                                 lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
                             );
                         }
                     } else {
@@ -4107,8 +4065,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4256,8 +4212,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4336,8 +4290,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4485,8 +4437,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4540,8 +4490,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4639,8 +4587,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4681,8 +4627,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4838,8 +4782,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -4966,8 +4908,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                     ip += 1;
                 }
@@ -5030,8 +4970,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -5110,8 +5048,6 @@ fn emit_method_code(
                             lbl_dispatch_ip,
                             lbl_exit_interp,
                             lbl_exit_frame_done,
-                            lbl_exit_return_no_cleanup,
-                            lbl_exit_frame_done_no_cleanup,
                         );
                         continue;
                     } else if op.op1 != op.result {
@@ -5136,8 +5072,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 }
                 ip += 1;
@@ -5163,8 +5097,6 @@ fn emit_method_code(
                         lbl_dispatch_ip,
                         lbl_exit_interp,
                         lbl_exit_frame_done,
-                        lbl_exit_return_no_cleanup,
-                        lbl_exit_frame_done_no_cleanup,
                     );
                 } else {
                     match op.op1 {
@@ -5198,8 +5130,6 @@ fn emit_method_code(
                                 lbl_dispatch_ip,
                                 lbl_exit_interp,
                                 lbl_exit_frame_done,
-                                lbl_exit_return_no_cleanup,
-                                lbl_exit_frame_done_no_cleanup,
                             );
                         }
                     }
@@ -5246,8 +5176,6 @@ fn emit_method_code(
                     lbl_dispatch_ip,
                     lbl_exit_interp,
                     lbl_exit_frame_done,
-                    lbl_exit_return_no_cleanup,
-                    lbl_exit_frame_done_no_cleanup,
                 );
                 ip += 1;
             }
@@ -5270,47 +5198,83 @@ fn emit_method_code(
     }
 
     // ---- Out-of-line Slow-Path Stubs ---------------------------------------
+    let mut resume = None;
     for site in &slow_sites {
         a.bind(site.label);
         #[cfg(feature = "jit-profile")]
         a.region("slow", Some(site.ip));
-        if site.exit_only && !mode.is_frameless() {
+        if mode.is_frameless() {
+            a.mov_imm64(ARG2, site.ip as u64);
+            a.b(lbl_dispatch_ip);
+            continue;
+        }
+        if matches!(site.action, SlowAction::Exit) {
             a.mov_imm64(RET0, site.ip as u64);
             a.b(lbl_exit_interp);
-        } else if !mode.is_frameless()
-            && let Some((handler, next)) = framed_handler(ops, site.ip)
-        {
-            emit_framed_handler(
-                &mut a,
-                handler,
-                site.ip,
-                next,
-                &op_labels,
-                lbl_dispatch_ip,
-                lbl_exit_interp,
-                lbl_exit_frame_done,
-            );
-        } else {
-            emit_op_slow(
-                &mut a,
-                mode,
-                site.ip,
-                site.expected_next,
-                &op_labels,
-                lbl_dispatch_ip,
-                lbl_exit_interp,
-                lbl_exit_frame_done,
-                lbl_exit_return_no_cleanup,
-                lbl_exit_frame_done_no_cleanup,
-            );
+            continue;
         }
+        let (handler, next) = if let Some(handler) = framed_handler(ops, site.ip) {
+            handler
+        } else if let SlowAction::Execute { expected_next } = site.action {
+            (jit_exec_op_slow as *const () as usize, expected_next)
+        } else {
+            // Only interpreter re-entry reaches a fused interior. Share a
+            // generic bridge and dispatch its actual next IP through the table.
+            a.mov_imm64(ARG2, site.ip as u64);
+            let label = *resume.get_or_insert_with(|| a.label());
+            a.b(label);
+            continue;
+        };
+        emit_framed_handler(
+            &mut a,
+            handler,
+            site.ip,
+            next,
+            &op_labels,
+            lbl_dispatch_ip,
+            lbl_exit_interp,
+            lbl_exit_frame_done,
+        );
+    }
+    if let Some(label) = resume {
+        a.bind(label);
+        #[cfg(feature = "jit-profile")]
+        a.region("slow", None);
+        a.mov(ARG0, MJ_VM);
+        load_fi_or_depth(&mut a, ARG1);
+        a.call_abs(CALL_TMP, jit_exec_op_slow as *const () as usize);
+        a.cbz(RET1, lbl_dispatch_ip);
+        a.cmp_imm(RET1, 2);
+        a.b_cond(Cond::Eq, lbl_exit_frame_done);
+        a.b(lbl_exit_interp);
     }
 
-    // ---- O(1) Native IP Dispatch Table Jump (Framed mode) ------------------
+    // A framed dispatch receives the next IP in RET0. Frameless exits
+    // supply the exact resume IP in ARG2 and share one materialization
+    // packet builder. Keep ARG2 live until the bridge call on both ABIs.
     a.bind(lbl_dispatch_ip);
-    #[cfg(feature = "jit-profile")]
-    a.region("dispatch", None);
-    if !mode.is_frameless() {
+    if let EmitMode::Frameless {
+        meta_ptr,
+        num_fe_iters,
+        ..
+    } = mode
+    {
+        #[cfg(feature = "jit-profile")]
+        a.region("slow", None);
+        if !has_native_calls {
+            emit_materialize_packet(&mut a, num_fe_iters);
+        }
+        a.mov(ARG0, MJ_VM);
+        a.mov_imm64(ARG1, meta_ptr as u64);
+        a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
+        a.call_abs(CALL_TMP, jit_frameless_materialize as *const () as usize);
+        a.mov_imm64(MJ_SCR3, METHOD_EXIT_RETURN as u64);
+        a.cmp(RET0, MJ_SCR3);
+        a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
+        a.b(lbl_exit_frame_done_no_cleanup);
+    } else {
+        #[cfg(feature = "jit-profile")]
+        a.region("dispatch", None);
         a.mov_imm64(MJ_SCR3, framed_meta_ptr as u64);
         a.ldr(MJ_SCR1, MJ_SCR3, 16);
         a.cmp(RET0, MJ_SCR1);
@@ -8856,9 +8820,6 @@ fn emit_varg_ptr(a: &mut Assembler, arg: VirtualArg, dst: Reg) {
 /// Top-level and nested calls share the same borrowed argument layout.
 /// Callers guard property access and keep all inputs live through the call.
 fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg], abort: Label) {
-    // OFF_ARGV holds the outer user call's slot count and extra-argument
-    // layout. Its shadow link is not published until after argument evaluation.
-    const _: () = assert!(OFF_PARENT_MAT_PKT + 5 * 8 <= OFF_FL_LINK);
     debug_assert!((1..=5).contains(&args.len()));
     let projected = args.iter().enumerate().find_map(|(index, arg)| match arg {
         VirtualArg::ThisDim { key, .. } => Some((index, *key)),
@@ -8883,7 +8844,7 @@ fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg
     }
     for (idx, &arg) in args.iter().enumerate() {
         emit_varg_ptr(a, arg, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + (idx as u32) * 8);
+        a.str(MJ_SCR0, SP, OFF_ARG_PTRS + (idx as u32) * 8);
     }
     let (helper, layout) = if let Some((index, key)) = projected {
         emit_operand_ptr(a, key, ARG5);
@@ -8897,7 +8858,7 @@ fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg
     a.mov(ARG0, MJ_VM);
     a.mov_imm64(ARG1, (builtin as u8) as u64);
     a.mov_imm64(ARG2, layout as u64);
-    a.add_imm(ARG3, SP, OFF_PARENT_MAT_PKT as u16);
+    a.add_imm(ARG3, SP, OFF_ARG_PTRS as u16);
     // The helper writes the result only on success. Abort never reads it.
     a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
     a.call_abs(CALL_TMP, helper as usize);
@@ -9094,12 +9055,12 @@ fn emit_virtual_inter_ops(
                 }
                 for (i, &arg) in args.iter().enumerate() {
                     emit_operand_ptr(a, arg, MJ_SCR0);
-                    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 8 * i as u32);
+                    a.str(MJ_SCR0, SP, OFF_ARG_PTRS + 8 * i as u32);
                 }
                 let plan_ptr = pinned_tables.pin(*plan) as usize;
                 a.mov(ARG0, MJ_VM);
                 a.mov_imm64(ARG1, plan_ptr as u64);
-                a.add_imm(ARG2, SP, OFF_PARENT_MAT_PKT as u16);
+                a.add_imm(ARG2, SP, OFF_ARG_PTRS as u16);
                 a.slot_addr(ARG3, MJ_SLOTS, *dst_tmp);
                 a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
                 a.cmp_imm(RET0, 1);
@@ -10308,23 +10269,23 @@ fn emit_virtual_user_call(
             a.mov(ARG0, MJ_VM);
             a.ldr(ARG1, SP, OFF_CALLEE_THIS);
             a.mov_imm64(ARG2, site as u64);
-            a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
+            a.add_imm(ARG3, SP, OFF_CALL_TARGET as u16);
             a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
             a.cbz(RET0, slow_init);
             if let Some(lbl_fd) = lbl_framed_direct {
                 let lbl_mega_fl = a.label();
                 a.cmp_imm(RET0, 2);
                 a.b_cond(Cond::Ne, lbl_mega_fl);
-                a.ldr(MJ_SCR0, SP, OFF_MAT_PKT);
+                a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET);
                 a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 8);
+                a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET + 8);
                 a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
                 a.b(lbl_fd);
                 a.bind(lbl_mega_fl);
             }
-            a.ldr(MJ_SCR1, SP, OFF_MAT_PKT);
+            a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET);
             a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-            a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8);
+            a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8);
             if !may_have_extra {
                 // Keep the single cached arm's compact argument layout. A
                 // different target with fewer parameters needs the VM's
@@ -10703,20 +10664,20 @@ fn emit_virtual_user_call(
             a.mov(ARG1, MJ_SCR0);
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG2, ucall.args.len() as u64);
-            a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
+            a.add_imm(ARG3, SP, OFF_CALL_TARGET as u16);
             a.mov_imm64(ARG4, pic_ptr as u64);
             a.call_abs(CALL_TMP, jit_prepare_closure_call_pic as *const () as usize);
             a.cbz(RET0, slow_init);
-            a.ldr(MJ_SCR1, SP, OFF_MAT_PKT); // entry
+            a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET); // entry
             a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-            a.ldr(MJ_SCR2, SP, OFF_MAT_PKT + 8); // slots_and_params
+            a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8); // slots_and_params
             if !may_have_extra {
                 a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
                 a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
             }
-            a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 16); // this_obj
+            a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET + 16); // this_obj
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
-            a.ldr(MJ_SCR0, SP, OFF_MAT_PKT + 24); // prev_closure_obj
+            a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET + 24); // prev_closure_obj
             a.str(MJ_SCR0, SP, OFF_PREV_CLOSURE);
             a.bind(lbl_pic_hit);
         }
@@ -10731,17 +10692,14 @@ fn emit_virtual_user_call(
                 pinned_tables,
                 lbl_stub_clone,
             );
-            // This leaf never links a child frame. Its outgoing packet and
-            // link space can hold eight borrowed pointers until the call returns.
-            const _: () = assert!(OFF_PARENT_MAT_PKT + 8 * 8 <= FRAME_RAW_END);
             for (i, &arg) in ucall.args.iter().enumerate() {
                 emit_varg_ptr(a, arg, MJ_SCR0);
-                a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 8 * i as u32);
+                a.str(MJ_SCR0, SP, OFF_ARG_PTRS + 8 * i as u32);
             }
             let plan_ptr = pinned_tables.pin(plan) as usize;
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG1, plan_ptr as u64);
-            a.add_imm(ARG2, SP, OFF_PARENT_MAT_PKT as u16);
+            a.add_imm(ARG2, SP, OFF_ARG_PTRS as u16);
             a.slot_addr(ARG3, MJ_SLOTS, dst_tmp);
             a.call_abs(CALL_TMP, jit_new_initialized_obj as *const () as usize);
             if !ucall.produced_tmps.is_empty() {
@@ -10932,42 +10890,13 @@ fn emit_virtual_user_call(
         UserCallReceiver::Tmp(slot) | UserCallReceiver::DynamicClosureTmp(slot) => Some(slot),
         _ => None,
     };
-    // If caller is Frameless, link our shadow `FramelessLink` onto `VmStackHeader::frameless_top`
-    // so any nested materialization reconstructs the full PHP call stack outermost-to-innermost.
-    if let EmitMode::Frameless {
-        meta_ptr,
-        num_fe_iters,
-        ..
-    } = mode
-    {
-        // Populate `OFF_PARENT_MAT_PKT` (MaterializePacket: slots, this_obj, fe_iters, out_ret, call_info)
-        a.str(MJ_SLOTS, SP, OFF_PARENT_MAT_PKT);
-        a.str(MJ_THIS, SP, OFF_PARENT_MAT_PKT + 8);
-        if num_fe_iters > 0 {
-            a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
-        } else {
-            a.mov_imm64(MJ_SCR0, 0);
-        }
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 16);
-        load_out_ret(a, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
-        load_fi_or_depth(a, MJ_SCR0);
-        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
-
-        // Populate `OFF_FL_LINK` (FramelessLink: prev, meta, pkt, call_ip, closure_obj, materialized)
+    if mode.is_frameless() {
+        // Publish the parent only after all replay guards and sends.
         a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
         a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_FRAMELESS_TOP_OFFSET);
-        a.str(MJ_SCR1, SP, OFF_FL_LINK); // prev
-        a.mov_imm64(MJ_SCR1, meta_ptr as u64);
-        a.str(MJ_SCR1, SP, OFF_FL_LINK + 8); // meta
-        a.add_imm(MJ_SCR1, SP, OFF_PARENT_MAT_PKT as u16);
-        a.str(MJ_SCR1, SP, OFF_FL_LINK + 16); // pkt
+        a.str(MJ_SCR1, SP, OFF_FL_LINK);
         a.mov_imm64(MJ_SCR1, ucall.do_ip as u64);
-        a.str(MJ_SCR1, SP, OFF_FL_LINK + 24); // call_ip
-        a.ldr(MJ_SCR1, SP, OFF_SELF_CLOSURE);
-        a.str(MJ_SCR1, SP, OFF_FL_LINK + 32); // closure_obj
-        a.mov_imm64(MJ_SCR1, 0);
-        a.str(MJ_SCR1, SP, OFF_FL_LINK + 40); // materialized = 0
+        a.str(MJ_SCR1, SP, OFF_FL_LINK + 24);
 
         // Push link & increment frameless_depth
         a.add_imm(MJ_SCR1, SP, OFF_FL_LINK as u16);
@@ -11077,7 +11006,6 @@ fn emit_virtual_user_call(
     a.ldr(MJ_SCR0, SP, OFF_STACK_HDR);
     a.ldrb(MJ_SCR1, MJ_SCR0, VM_STACK_HAS_HOLES_OFFSET);
     let lbl_pop_slow = a.label();
-    let lbl_pop_done = a.label();
     a.cbnz_w(MJ_SCR1, lbl_pop_slow);
     if mode.is_frameless() {
         a.ldr(MJ_SCR1, SP, OFF_FL_LINK + 40);
@@ -11085,12 +11013,11 @@ fn emit_virtual_user_call(
     }
     a.ldr(MJ_SCR2, SP, OFF_SAVED_SP);
     a.str(MJ_SCR2, MJ_SCR0, 0);
-    a.b(lbl_pop_done);
+    a.b(lbl_post_call);
     a.bind(lbl_pop_slow);
     a.ldr(ARG0, SP, OFF_CALLEE_SLOTS);
     a.ldr(ARG1, SP, OFF_ARGV); // callee_num_slots
     a.call_abs(CALL_TMP, jit_free_vm_stack_slots_slow as *const () as usize);
-    a.bind(lbl_pop_done);
 
     // If this Frameless caller was lazily materialized while its child ran,
     // resume execution of the materialized parent frame in `Vm::execute` and
@@ -11778,6 +11705,21 @@ fn emit_called_class(
     a.bind(done);
 }
 
+fn emit_materialize_packet(a: &mut Assembler, num_fe_iters: usize) {
+    a.str(MJ_SLOTS, SP, OFF_PARENT_MAT_PKT);
+    a.str(MJ_THIS, SP, OFF_PARENT_MAT_PKT + 8);
+    if num_fe_iters > 0 {
+        a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
+    } else {
+        a.mov_imm64(MJ_SCR0, 0);
+    }
+    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 16);
+    load_out_ret(a, MJ_SCR0);
+    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
+    load_fi_or_depth(a, MJ_SCR0);
+    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
+}
+
 fn store_fi_or_depth(a: &mut Assembler, src: Reg) {
     if let Some(r) = MJ_FI {
         a.mov(r, src);
@@ -11836,8 +11778,7 @@ fn make_slow(
     slow_sites.push(SlowSite {
         label,
         ip,
-        expected_next,
-        exit_only: false,
+        action: SlowAction::Execute { expected_next },
     });
     label
 }
@@ -11847,8 +11788,7 @@ fn make_dtor_exit(a: &mut Assembler, slow_sites: &mut Vec<SlowSite>, next_ip: us
     slow_sites.push(SlowSite {
         label,
         ip: next_ip,
-        expected_next: next_ip,
-        exit_only: true,
+        action: SlowAction::Exit,
     });
     label
 }
@@ -12002,8 +11942,6 @@ fn emit_op_slow(
     lbl_dispatch_ip: Label,
     lbl_exit_interp: Label,
     lbl_exit_frame_done: Label,
-    lbl_exit_return_no_cleanup: Label,
-    lbl_exit_frame_done_no_cleanup: Label,
 ) {
     #[cfg(feature = "jit-profile")]
     a.region("slow", Some(ip));
@@ -12018,33 +11956,9 @@ fn emit_op_slow(
             lbl_exit_interp,
             lbl_exit_frame_done,
         ),
-        EmitMode::Frameless {
-            meta_ptr,
-            num_fe_iters,
-            ..
-        } => {
-            // Materialize the slow opcode with the caller positioned after its call.
-            a.str(MJ_SLOTS, SP, OFF_MAT_PKT);
-            a.str(MJ_THIS, SP, OFF_MAT_PKT + 8);
-            if num_fe_iters > 0 {
-                a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
-            } else {
-                a.mov_imm64(MJ_SCR0, 0);
-            }
-            a.str(MJ_SCR0, SP, OFF_MAT_PKT + 16);
-            load_out_ret(a, MJ_SCR0);
-            a.str(MJ_SCR0, SP, OFF_MAT_PKT + 24);
-            load_fi_or_depth(a, MJ_SCR0);
-            a.str(MJ_SCR0, SP, OFF_MAT_PKT + 32);
-            a.mov(ARG0, MJ_VM);
-            a.mov_imm64(ARG1, meta_ptr as u64);
+        EmitMode::Frameless { .. } => {
             a.mov_imm64(ARG2, ip as u64);
-            a.add_imm(ARG3, SP, OFF_MAT_PKT as u16);
-            a.call_abs(CALL_TMP, jit_frameless_materialize as *const () as usize);
-            a.mov_imm64(MJ_SCR3, METHOD_EXIT_RETURN as u64);
-            a.cmp(RET0, MJ_SCR3);
-            a.b_cond(Cond::Eq, lbl_exit_return_no_cleanup);
-            a.b(lbl_exit_frame_done_no_cleanup);
+            a.b(lbl_dispatch_ip);
         }
     }
 }

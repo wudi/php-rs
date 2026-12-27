@@ -517,6 +517,42 @@ impl OpArrayJit {
     const EXIT_COST: u32 = 2;
     const EXIT_THRESHOLD: u32 = 16 * Self::EXIT_COST;
 
+    /// Direct native callers bypass the VM entry poll. A newly resolved
+    /// property can keep succeeding indefinitely without a materialization.
+    fn note_frameless_property_hit(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
+        if self.frameless_recompiles.get() >= 2
+            || self.frameless_pause.get() != 0
+            || self.has_compiled_loop.get()
+        {
+            return;
+        }
+        let state = self.frameless_state.borrow();
+        if let FramelessState::Compiled(f) = &*state
+            && std::ptr::eq(f.meta.as_ref(), meta)
+            && f.cold_sites.should_refresh(&meta.oa, &self.frameless_hits)
+        {
+            drop(state);
+            self.refresh_frameless(vm, meta);
+        }
+    }
+
+    fn refresh_frameless(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
+        self.frameless_recompiles
+            .set(self.frameless_recompiles.get() + 1);
+        self.frameless_hits.set(0);
+        if let Some(f) =
+            method_jit::compile_frameless_method(vm, &meta.func, &meta.oa, meta.scope.clone(), None)
+        {
+            // Nested compilation can invalidate a shared trait's scope.
+            if self.compiled_scope.get() == Self::encode_scope(meta.scope.as_ref().map(|ce| ce.id))
+            {
+                self.replace_frameless_state(FramelessState::Compiled(f));
+            }
+        } else {
+            self.replace_frameless_state(FramelessState::Unsupported);
+        }
+    }
+
     /// Recompile cold sites first. When the same code keeps materializing
     /// frames, keep it alive but route new calls through the framed tier.
     pub(crate) fn note_frameless_materialize(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
@@ -549,20 +585,7 @@ impl OpArrayJit {
             }
         };
         if refresh {
-            self.frameless_recompiles
-                .set(self.frameless_recompiles.get() + 1);
-            self.frameless_hits.set(0);
-            if let Some(f) = method_jit::compile_frameless_method(
-                vm,
-                &meta.func,
-                &meta.oa,
-                meta.scope.clone(),
-                None,
-            ) {
-                self.replace_frameless_state(FramelessState::Compiled(f));
-            } else {
-                self.replace_frameless_state(FramelessState::Unsupported);
-            }
+            self.refresh_frameless(vm, meta);
             return;
         }
         // Some calls only succeed in the framed tier. Increase the delay
@@ -3355,6 +3378,39 @@ mod tests {
             "guarded integer continuation",
         );
         assert_eq!(out, "126:seen:-1;99:7");
+    }
+
+    #[test]
+    fn successful_property_reads_refresh_a_cold_frameless_loop() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class Point { public int $x = 3; }
+                function total($items) {
+                    $sum = 0;
+                    foreach ($items as $item) $sum += $item->x;
+                    return $sum;
+                }
+                for ($i = 0; $i < 20; ++$i) total([]);
+                $items = array_fill(0, 128, new Point);
+                echo total($items), ':', total($items);
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"384:384");
+        let oa = vm.functions[b"total".as_slice()].op_array().unwrap();
+        let jit = oa.jit();
+        assert_eq!(jit.frameless_recompiles.get(), 1);
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing refreshed entry")
+        };
+        assert_eq!(f.meta.exit_score.get(), 0);
+        assert!(!f.cold_sites.ready(oa));
     }
 
     #[test]
