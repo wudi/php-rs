@@ -77,6 +77,14 @@ impl<T> FrameControlBuffer<T> {
         self.values.as_mut()?.pop()
     }
 
+    /// Retire a completed call in place without moving its argument buffer.
+    #[inline]
+    pub(crate) fn drop_last(&mut self) {
+        if let Some(values) = &mut self.values {
+            values.truncate(values.len().saturating_sub(1));
+        }
+    }
+
     #[inline(always)]
     pub fn remove(&mut self, index: usize) -> T {
         self.values

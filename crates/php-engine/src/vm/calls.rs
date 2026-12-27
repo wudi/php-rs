@@ -80,7 +80,14 @@ impl Call {
                 return None;
             }
             let Some(ty) = &param.ty else { continue };
-            if ty.accepts_scalar(value.ty()) {
+            // Test the value tag directly, without converting it to Ty and
+            // dispatching on that tag a second time. References still need
+            // the type of their current target.
+            if ty.classes.is_empty()
+                && (ty.is_mixed()
+                    || ty.mask & super::typecheck::plain_type_mask(value) != 0
+                    || (value.is_ref() && ty.accepts_scalar(value.ty())))
+            {
                 continue;
             }
             if ty.mask & crate::types::mask::CALLABLE != 0
@@ -832,11 +839,12 @@ impl Vm<'_> {
             || crate::builtins::spl_directory::get_method_check(self, o)
     }
 
-    fn literal_method_call_for(&mut self, fi: usize, o: ZObj, op: &Op) -> Option<Call> {
+    #[inline]
+    fn init_literal_method_call(&mut self, fi: usize, o: ZObj, op: &Op) {
         let ce = o.ce();
         if ce.has_internal_handlers && self.invalid_method_receiver(&o) {
             o.drop_borrow();
-            return None;
+            return;
         }
         let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
         let frame = &self.frames[fi];
@@ -845,18 +853,38 @@ impl Vm<'_> {
         if let Some(index) = oa.method_cache.get_scoped(cache_slot, ce.id, caller_scope)
             && let Some((_, function)) = ce.methods.get_index(index)
         {
-            let mut c = Call::new(function.clone());
-            c.called_scope = Some(ce.clone());
-            c.this = Some(o);
-            return Some(c);
+            // A cache hit keeps the original receiver. Build the pending
+            // call in its final slot, after any call-buffer growth.
+            let func = function.clone();
+            self.push_call_with(fi, || {
+                let mut call = Call::new(func);
+                call.implicit_this = op.op1.is_unused();
+                call.called_scope = Some(o.ce().clone());
+                call.this = Some(o);
+                call
+            });
+            return;
         }
+        self.init_uncached_literal_method(fi, o, op);
+    }
+
+    #[inline(never)]
+    fn init_uncached_literal_method(&mut self, fi: usize, o: ZObj, op: &Op) {
         let Some(name) = self.read_method_name(fi, op.op2) else {
             o.drop_borrow();
-            return None;
+            return;
         };
         let call = self.resolve_instance_call(fi, &o, &name, op.ext);
         o.drop_borrow();
-        call
+        if let Some(mut c) = call {
+            // A handler may forward the call to a different object.
+            c.implicit_this = op.op1.is_unused()
+                && c.this
+                    .as_ref()
+                    .zip(self.frames[fi].this.as_ref())
+                    .is_some_and(|(target, caller)| ZObj::ptr_eq(target, caller));
+            self.push_call(fi, c);
+        }
     }
 
     fn instance_call(f: FuncRef, o: &ZObj, ce: Rc<ClassEntry>, wants_this: bool) -> Call {
@@ -1510,14 +1538,7 @@ impl Vm<'_> {
             }
         };
         if op.ext != 0 {
-            if let Some(mut c) = self.literal_method_call_for(fi, o, op) {
-                c.implicit_this = op.op1.is_unused()
-                    && c.this
-                        .as_ref()
-                        .zip(self.frames[fi].this.as_ref())
-                        .is_some_and(|(target, caller)| ZObj::ptr_eq(target, caller));
-                self.push_call(fi, c);
-            }
+            self.init_literal_method_call(fi, o, op);
             return;
         }
         let Some(name) = self.read_method_name(fi, op.op2) else {
@@ -2651,7 +2672,7 @@ impl Vm<'_> {
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
         {
             if let Some(value) = self.prepared_builtin_result(call) {
-                drop(self.frames[fi].calls.pop());
+                self.frames[fi].calls.drop_last();
                 if let Some(value) = self.guard_builtin_oom(value) {
                     self.set(fi, op.result, if unused { Zval::Undef } else { value });
                 } else {

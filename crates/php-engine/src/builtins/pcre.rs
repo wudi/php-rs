@@ -124,14 +124,23 @@ struct Globals {
     tables: Vec<(Vec<u8>, *const u8)>,
 }
 
+struct ThreadState {
+    // setlocale can run before the first PCRE call. Keep the native
+    // contexts lazy while sharing a single thread-local lookup.
+    ctype: Option<Vec<u8>>,
+    globals: Option<Globals>,
+}
+
 thread_local! {
-    static G: RefCell<Option<Globals>> = const { RefCell::new(None) };
+    static G: RefCell<ThreadState> = const {
+        RefCell::new(ThreadState { ctype: None, globals: None })
+    };
 }
 
 fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
     G.with(|g| {
         let mut g = g.borrow_mut();
-        let g = g.get_or_insert_with(|| unsafe {
+        let g = g.globals.get_or_insert_with(|| unsafe {
             let cctx = pcre2_compile_context_create_8(std::ptr::null_mut());
             let mctx = pcre2_match_context_create_8(std::ptr::null_mut());
             let jit_stack = pcre2_jit_stack_create_8(
@@ -202,6 +211,11 @@ fn ini_jit(vm: &Vm) -> bool {
 
 /// The match context with the current INI limits applied.
 fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
+    with_g(|g| apply_match_limits(vm, g))
+}
+
+#[inline]
+fn apply_match_limits(vm: &Vm, g: &mut Globals) -> *mut pcre2_match_context_8 {
     const BACKTRACK: u32 = 1_000_000;
     const RECURSION: u32 = 100_000;
     // The INI table stores overrides only. Avoid hashing all three keys
@@ -215,12 +229,12 @@ fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
             ini_jit(vm),
         )
     };
-    with_g(|g| unsafe {
-        // This thread can serve several VMs. Compare the live settings
-        // on every match, including after nested calls.
-        if g.applied_limits == Some((bt, rl, jit)) {
-            return g.mctx;
-        }
+    // This thread can serve several VMs. Compare the live settings
+    // on every match, including after nested calls.
+    if g.applied_limits == Some((bt, rl, jit)) {
+        return g.mctx;
+    }
+    unsafe {
         pcre2_set_match_limit_8(g.mctx, bt);
         pcre2_set_depth_limit_8(g.mctx, rl);
         if jit && !g.jit_stack.is_null() {
@@ -228,9 +242,9 @@ fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
         } else {
             pcre2_jit_stack_assign_8(g.mctx, None, std::ptr::null_mut());
         }
-        g.applied_limits = Some((bt, rl, jit));
-        g.mctx
-    })
+    }
+    g.applied_limits = Some((bt, rl, jit));
+    g.mctx
 }
 
 fn fwarn(vm: &mut Vm, msg: &[u8]) {
@@ -273,19 +287,13 @@ fn is_space(c: u8) -> bool {
 /// (string.c:5054, "C locale is represented as NULL"). A `setlocale(LC_CTYPE)`
 /// only sets it; `reset_lc_ctype_locale()` at startup does not (main.c:2297).
 fn ctype_string() -> Option<Vec<u8>> {
-    CURRENT_CTYPE.with(|c| c.borrow().clone())
-}
-
-thread_local! {
-    /// Mirrors `BG(ctype_string)`: written by `setlocale()` for LC_CTYPE/LC_ALL.
-    static CURRENT_CTYPE: std::cell::RefCell<Option<Vec<u8>>> =
-        const { std::cell::RefCell::new(None) };
+    G.with(|g| g.borrow().ctype.clone())
 }
 
 /// `try_setlocale`'s bookkeeping for LC_CTYPE/LC_ALL (string.c:5044).
 pub(crate) fn set_ctype_string(retval: &[u8]) {
-    CURRENT_CTYPE.with(|c| {
-        *c.borrow_mut() = if retval == b"C" {
+    G.with(|g| {
+        g.borrow_mut().ctype = if retval == b"C" {
             None
         } else {
             Some(retval.to_vec())
@@ -651,19 +659,39 @@ struct Matcher<'a> {
 }
 
 #[inline]
-fn lookup_cached_zstr(regex: &ZStr) -> Option<Rc<Pce>> {
-    with_g(|g| {
-        for (k, pce) in &g.mru {
-            if ZStr::ptr_eq(k, regex) {
-                return Some(pce.clone());
-            }
+fn lookup_cached_zstr(g: &mut Globals, regex: &ZStr) -> Option<Rc<Pce>> {
+    for (k, pce) in &g.mru {
+        if ZStr::ptr_eq(k, regex) {
+            return Some(pce.clone());
         }
-        let pce = g.cache.get(regex.as_bytes()).cloned()?;
-        if g.mru.len() >= 16 {
-            g.mru.remove(0);
+    }
+    let pce = g.cache.get(regex.as_bytes()).cloned()?;
+    if g.mru.len() >= 16 {
+        g.mru.remove(0);
+    }
+    g.mru.push((regex.clone(), pce.clone()));
+    Some(pce)
+}
+
+/// Check the locale, look up the pattern and apply live limits in one
+/// thread-local access. Release the borrow before using the match data.
+#[inline]
+fn cached_pattern(
+    vm: &Vm,
+    regex: &ZStr,
+    lookup: impl FnOnce(&mut Globals, &ZStr) -> Option<Rc<Pce>>,
+) -> Option<(Rc<Pce>, *mut pcre2_match_context_8)> {
+    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR {
+        return None;
+    }
+    G.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.ctype.is_some() {
+            return None;
         }
-        g.mru.push((regex.clone(), pce.clone()));
-        Some(pce)
+        let g = state.globals.as_mut()?;
+        let pce = lookup(g, regex)?;
+        Some((pce, apply_match_limits(vm, g)))
     })
 }
 
@@ -671,32 +699,26 @@ fn lookup_cached_zstr(regex: &ZStr) -> Option<Rc<Pce>> {
 /// Use the same UTF validation and match limits as replace_impl. Leave
 /// cache fills, named capture setup and error reporting to the full call.
 pub(crate) fn replacement_misses(vm: &Vm, regex: &ZStr, subject: &ZStr) -> bool {
-    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR || ctype_string().is_some() {
-        return false;
-    }
-    let Some(pce) = with_g(|g| g.cache.get(regex.as_bytes()).cloned()) else {
+    let Some((pce, context)) = cached_pattern(vm, regex, |g, regex| {
+        let pce = g.cache.get(regex.as_bytes())?;
+        (pce.name_count == 0 || pce.subpats_table.borrow().is_some()).then(|| pce.clone())
+    }) else {
         return false;
     };
-    if pce.name_count != 0 && pce.subpats_table.borrow().is_none() {
-        return false;
-    }
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    Matcher::new(vm, &pce, subject).first(0, options) == PCRE2_ERROR_NOMATCH
+    Matcher::with_context(&pce, subject, context).first(0, options) == PCRE2_ERROR_NOMATCH
 }
 
 /// Fast 2-argument `preg_match(string $pattern, string $subject)` for already-cached
 /// patterns with zero Frame/Arguments/ZArray allocation.
 pub(crate) fn fast_preg_match_2(vm: &Vm, regex: &ZStr, subject: &[u8]) -> Option<Zval> {
-    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR || ctype_string().is_some() {
-        return None;
-    }
-    let pce = lookup_cached_zstr(regex)?;
+    let (pce, context) = cached_pattern(vm, regex, lookup_cached_zstr)?;
     let options = if pce.utf() && !subject.is_ascii() {
         0
     } else {
         PCRE2_NO_UTF_CHECK
     };
-    let mut m = Matcher::new(vm, &pce, subject);
+    let mut m = Matcher::with_context(&pce, subject, context);
     let rc = m.first(0, options);
     if rc >= 0 {
         Some(Zval::Long(1))
@@ -717,21 +739,17 @@ pub(crate) fn fast_preg_match_matches(
     start_offset: i64,
 ) -> Option<(Zval, ZArray)> {
     const ALLOWED_FLAGS: i64 = PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL;
-    if vm.ext.preg_last_error != PHP_PCRE_NO_ERROR
-        || ctype_string().is_some()
-        || (flags & !ALLOWED_FLAGS) != 0
-        || start_offset < 0
-        || (start_offset as usize) > subject.len()
+    if (flags & !ALLOWED_FLAGS) != 0 || start_offset < 0 || (start_offset as usize) > subject.len()
     {
         return None;
     }
-    let pce = lookup_cached_zstr(regex)?;
+    let (pce, context) = cached_pattern(vm, regex, lookup_cached_zstr)?;
     let options = if pce.utf() && !subject.is_ascii() {
         0
     } else {
         PCRE2_NO_UTF_CHECK
     };
-    let mut m = Matcher::new(vm, &pce, subject);
+    let mut m = Matcher::with_context(&pce, subject, context);
     let rc = m.first(start_offset as usize, options);
     if rc == PCRE2_ERROR_NOMATCH {
         return Some((Zval::Long(0), ZArray::new()));
@@ -764,10 +782,17 @@ pub(crate) fn fast_preg_match_matches(
 
 impl<'a> Matcher<'a> {
     fn new(vm: &Vm, pce: &'a Pce, subject: &'a [u8]) -> Matcher<'a> {
+        Self::with_context(pce, subject, mctx(vm))
+    }
+    fn with_context(
+        pce: &'a Pce,
+        subject: &'a [u8],
+        mctx: *mut pcre2_match_context_8,
+    ) -> Matcher<'a> {
         Matcher {
             pce,
             md: MatchData::new(pce),
-            mctx: mctx(vm),
+            mctx,
             subject,
         }
     }
@@ -842,7 +867,7 @@ thread_local! {
 pub fn reset() {
     VALID_UTF8.with(|v| v.borrow_mut().clear());
     G.with(|g| {
-        if let Some(globals) = &mut *g.borrow_mut() {
+        if let Some(globals) = &mut g.borrow_mut().globals {
             globals.mru.clear();
         }
     });
