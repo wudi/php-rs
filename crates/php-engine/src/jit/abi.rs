@@ -1455,7 +1455,34 @@ macro_rules! framed_op {
     };
 }
 
-framed_op!(jit_reset_iterator, op_fe_reset);
+/// A reset can run arbitrary PHP, including IteratorAggregate::getIterator.
+/// Finish that opcode before consuming the first item of a native cursor.
+pub(super) extern "C" fn jit_reset_iterator(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |vm, fi, cursor| {
+        vm.op_fe_reset(fi, cursor.op);
+        true
+    });
+    if status == 0
+        && next_ip == ip + 1
+        && !vm.jit_has_pending_events()
+        && !vm.timer.armed()
+        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && vm.const_expr_loc.is_none()
+        && !vm.main_finished
+        && let Some(oa) = &vm.frames[fi].oa
+        && let Some(fetch) = oa.ops.get(next_ip)
+        && fetch.code == crate::opcode::Opcode::FeFetchR
+        && fetch.op1 == oa.ops[ip].result
+        && let Some(first) = FirstFetch::new(fetch)
+        && first.fetch(vm, fi)
+    {
+        return SlowOpResult {
+            next_ip: next_ip + 1,
+            status: 0,
+        };
+    }
+    SlowOpResult { next_ip, status }
+}
 framed_op!(jit_fetch_iterator, op_fe_fetch);
 framed_op!(jit_begin_method, op_init_method_call);
 framed_op!(jit_begin_static, op_init_static_method_call);
@@ -2245,6 +2272,36 @@ pub(crate) unsafe extern "C" fn jit_send_positional_framed(
     1
 }
 
+/// The final positional argument following a closure, optionally passed
+/// through an already resolved unary builtin.
+pub(super) struct ClosureTail {
+    pub(super) cv: u32,
+    pub(super) transform: Option<(crate::func::FastBuiltin, u32)>,
+}
+
+impl ClosureTail {
+    fn argument(&self, vm: &Vm<'_>, fi: usize, index: usize) -> Option<Zval> {
+        let frame = &vm.frames[fi];
+        let value = &frame.slots[self.cv as usize];
+        if frame.calls.last()?.func.arg_by_ref(index)
+            || matches!(value, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_))
+        {
+            return None;
+        }
+        if let Some((builtin, tmp)) = self.transform {
+            if vm.sandbox.is_some()
+                || !frame.slots[tmp as usize].is_undef()
+                || !crate::mem::has_reference_headroom()
+            {
+                return None;
+            }
+            vm.eval_fast_fused_builtin(builtin, &[value])
+        } else {
+            Some(crate::kernel::vec::clone_slot(value))
+        }
+    }
+}
+
 /// A fresh closure sent positionally. A fused INIT still resolves the
 /// actual target before any capture is read. No closure is shared by calls.
 pub(super) struct ClosureSend {
@@ -2254,7 +2311,8 @@ pub(super) struct ClosureSend {
     pub(super) tmp: usize,
     pub(super) captures: Box<[(usize, usize)]>,
     pub(super) argument: usize,
-    pub(super) invoke: Option<Op>,
+    pub(super) invoke: Option<(usize, Op)>,
+    pub(super) tail: Option<ClosureTail>,
 }
 
 pub(super) extern "C" fn jit_send_closure(
@@ -2327,10 +2385,32 @@ pub(super) extern "C" fn jit_send_closure(
         let (next_ip, status) = vm.exec_single_op_for_jit(fi, send, |_, _, _| true);
         return SlowOpResult { next_ip, status };
     }
-    if let Some(call) = &site.invoke {
+    if let Some((call_ip, call)) = &site.invoke {
+        if let Some(tail) = &site.tail {
+            // The closure is already owned by the pending call. A guard
+            // failure resumes at the following argument, never at DECLARE.
+            let Some(value) = tail.argument(vm, fi, site.argument + 1) else {
+                return SlowOpResult {
+                    next_ip: send + 1,
+                    status: 0,
+                };
+            };
+            let state: &mut crate::vm::VmState = vm;
+            state.frames[fi]
+                .calls
+                .last_mut()
+                .unwrap()
+                .push_positional(&mut state.slot_pool, value);
+            #[cfg(test)]
+            super::TEST_CLOSURE_TAILS.set(super::TEST_CLOSURE_TAILS.get() + 1);
+            if vm.jit_has_pending_events() {
+                let (next_ip, status) = vm.exec_single_op_for_jit(fi, call_ip - 1, |_, _, _| true);
+                return SlowOpResult { next_ip, status };
+            }
+        }
         return SlowOpResult {
-            next_ip: send + 2,
-            status: jit_do_fcall_framed(vm, fi, send + 1, call),
+            next_ip: call_ip + 1,
+            status: jit_do_fcall_framed(vm, fi, *call_ip, call),
         };
     }
     SlowOpResult {
@@ -4823,6 +4903,45 @@ unsafe fn assign_array_dim(
     1
 }
 
+/// Decoded destinations for an immediately following by-value fetch.
+/// Keep the actual cursor in FrameCold across all calls and side exits.
+pub(super) struct FirstFetch {
+    iter: u32,
+    dst: u32,
+    key: u32,
+    temporary: bool,
+}
+
+impl FirstFetch {
+    pub(super) fn new(fetch: &Op) -> Option<Self> {
+        let (Operand::Tmp(iter), Operand::Cv(dst) | Operand::Tmp(dst)) = (fetch.op1, fetch.op2)
+        else {
+            return None;
+        };
+        let key = match fetch.result {
+            Operand::Unused => u32::MAX,
+            Operand::Tmp(k) if k != iter && k != dst => k,
+            _ => return None,
+        };
+        (iter != dst).then_some(Self {
+            iter,
+            dst,
+            key,
+            temporary: matches!(fetch.op2, Operand::Tmp(_)),
+        })
+    }
+
+    #[inline]
+    fn fetch(&self, vm: &mut Vm<'_>, fi: usize) -> bool {
+        let hit = fetch_framed::<true>(vm, fi, self.iter, self.dst, self.key, self.temporary) == 0;
+        #[cfg(test)]
+        if hit {
+            super::TEST_FIRST_FETCHES.set(super::TEST_FIRST_FETCHES.get() + 1);
+        }
+        hit
+    }
+}
+
 /// Fast `FeFetchR` on by-value arrays and native SPL array iterators.
 /// Returns: `0` = fetched next item (continue at `ip + 1`), `1` = exhausted (jump to `op.jmp`),
 /// `2` = miss (run slow path).
@@ -4835,6 +4954,20 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
     dst_is_tmp: usize,
 ) -> usize {
     let vm = unsafe { &mut *vm };
+    fetch_framed::<false>(vm, fi, iter_tmp, dst, key_tmp, dst_is_tmp != 0)
+}
+
+/// A fused first step must not run PHP or commit an exhausted SPL cursor.
+/// The ordinary FETCH entry remains available on every miss.
+#[inline(always)]
+fn fetch_framed<const INITIAL: bool>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    iter_tmp: u32,
+    dst: u32,
+    key_tmp: u32,
+    dst_is_tmp: bool,
+) -> usize {
     let frame = &mut vm.frames[fi];
     if !crate::vm::execute::can_release_slot(&frame.slots[dst as usize]) {
         return 2;
@@ -4856,11 +4989,7 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
     // Destructuring reads the original element from a temporary. Only
     // assignment to a CV dereferences the element at FE_FETCH_R.
     let fetched = |value: Zval| {
-        if dst_is_tmp != 0 {
-            value
-        } else {
-            value.unref()
-        }
+        if dst_is_tmp { value } else { value.unref() }
     };
     match iter {
         crate::vm::iter::FeIter::Arr { arr, pos } => {
@@ -4880,10 +5009,16 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
             first,
             ..
         } => {
+            if INITIAL && !*first {
+                return 2;
+            }
             if let Some(entry) =
                 crate::builtins::spl_array::try_fetch_array(obj, first, key_tmp != u32::MAX)
             {
                 let Some((key, value)) = entry else {
+                    if INITIAL {
+                        *first = true;
+                    }
                     return 1;
                 };
                 frame.slots[dst as usize] = fetched(value);
@@ -4894,7 +5029,7 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
             }
             // A non-array backing store may run PHP. Keep the cursor
             // untouched for the interpreter when destructuring its rows.
-            if dst_is_tmp != 0 {
+            if INITIAL || dst_is_tmp {
                 return 2;
             }
             let obj = obj.clone();
@@ -4926,15 +5061,15 @@ pub(crate) unsafe extern "C" fn jit_fe_fetch_r(
     }
 }
 
-/// Fast `FeResetR` for Framed mode on a plain `Zval::Arr`.
-/// Returns: `0` = started (fall through to `ip + 1`), `1` = empty array (jump to `op.jmp`),
-/// `2` = miss (run slow path).
-pub(crate) unsafe extern "C" fn jit_fe_reset_r_framed(
+/// Reset a framed array iterator. Return 0 to fetch normally, 1 on
+/// exhaustion, 2 to replay RESET, or 3 after also committing FETCH.
+pub(super) unsafe extern "C" fn jit_fe_reset_r_framed(
     vm: *mut Vm<'_>,
     fi: usize,
     src_slot: *mut Zval,
     is_tmp: usize,
     iter_tmp: u32,
+    first: Option<&FirstFetch>,
 ) -> usize {
     let slot = unsafe { &mut *src_slot };
     let Zval::Arr(arr) = slot else {
@@ -4964,6 +5099,14 @@ pub(crate) unsafe extern "C" fn jit_fe_reset_r_framed(
         crate::vm::iter::FeIter::Arr { arr: owned, pos: 0 },
     ));
     vm.frames[fi].slots[iter_tmp as usize] = Zval::Long(0);
+    if let Some(first) = first
+        && !vm.jit_has_pending_events()
+        && !vm.timer.armed()
+        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && first.fetch(vm, fi)
+    {
+        return 3;
+    }
     0
 }
 
@@ -5541,6 +5684,41 @@ pub(super) unsafe extern "C" fn jit_array_prefix<const KEYED: bool>(
     #[cfg(test)]
     super::TEST_ARRAY_PREFIXES.set(super::TEST_ARRAY_PREFIXES.get() + 1);
     1 + usize::from(crate::safepoint::test(crate::safepoint::OVERFLOW))
+}
+
+/// Build a packed positional argument. Validate every element before
+/// moving temporary owners so a miss can replay the full expression.
+///
+/// # Safety
+/// The emitter supplies count readable pointers and a disjoint scalar TMP.
+/// Each set bit denotes a unique writable temporary produced by this plan.
+pub(super) unsafe extern "C" fn jit_packed_argument(
+    args: *const *mut Zval,
+    count: usize,
+    out: *mut Zval,
+    moves: usize,
+) -> usize {
+    let inputs = unsafe { std::slice::from_raw_parts(args, count) };
+    if !crate::mem::has_reference_headroom()
+        || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        || inputs.iter().any(|&ptr| {
+            !matches!(
+                unsafe { &*ptr },
+                Zval::Null | Zval::Long(_) | Zval::Bool(_) | Zval::Double(_) | Zval::Str(_)
+            )
+        })
+    {
+        return 0;
+    }
+    let list = ZArray::from_exact_values(inputs.iter().enumerate().map(|(index, &ptr)| {
+        if moves & (1 << index) != 0 {
+            std::mem::take(unsafe { &mut *ptr })
+        } else {
+            crate::kernel::vec::clone_slot(unsafe { &*ptr })
+        }
+    }));
+    unsafe { out.write(Zval::arr(list)) };
+    usize::from(!crate::mem::overflow_pending())
 }
 
 /// Fast `InitArray` (empty or 1 plain element).

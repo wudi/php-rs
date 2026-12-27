@@ -100,9 +100,11 @@ thread_local! {
     static TEST_COMPILED_LOOPS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMPILED_FUNCS: Cell<usize> = const { Cell::new(0) };
     static TEST_METHOD_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
+    static TEST_CLOSURE_TAILS: Cell<usize> = const { Cell::new(0) };
     static TEST_CLOSURE_SENDS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    static TEST_FIRST_FETCHES: Cell<usize> = const { Cell::new(0) };
     static TEST_ARRAY_PREFIXES: Cell<usize> = const { Cell::new(0) };
     static TEST_RESERVED_CTORS: Cell<usize> = const { Cell::new(0) };
     static TEST_PREPARED_METHODS: Cell<usize> = const { Cell::new(0) };
@@ -3281,12 +3283,19 @@ mod tests {
                 $obj = new Sample([$n, $n]);
                 return $obj->record(['value' => $obj->value, 'n' => $n]);
             }
-            for ($i = 0; $i < 150; ++$i) $value = build($i);
+            // A mixed key keeps the prepared constructor path live alongside
+            // the direct packed-argument call in build().
+            function prepared($n) { return new Sample([$n, $n, 'tag' => 1]); }
+            for ($i = 0; $i < 150; ++$i) {
+                $value = build($i);
+                $row = prepared($i);
+            }
+            echo $row->value, ':';
             try { build(-1); } catch (Exception $e) { echo $e->getMessage(), ':'; }
             echo $value, ':', build(0);
             "#,
         );
-        assert_eq!(out, "negative:301:153");
+        assert_eq!(out, "151:negative:301:153");
         assert!(super::TEST_RESERVED_CTORS.get() > ctors);
         assert!(super::TEST_PREPARED_METHODS.get() > frames);
         assert!(super::TEST_ARRAY_PREFIXES.get() - arrays > 200);
@@ -3371,6 +3380,85 @@ mod tests {
         );
         assert_eq!(out, "7380");
         assert!(super::TEST_PENDING_ENTRIES.get() > before);
+    }
+
+    #[test]
+    fn closure_calls_consume_local_and_transformed_arguments() {
+        let before = super::TEST_CLOSURE_TAILS.get();
+        let out = eval_php(
+            r#"<?php
+            function apply($f, $v) { return $f($v); }
+            function run($items, $n) {
+                $a = apply(static fn($v) => $v + $n, $n);
+                return apply(static fn($v) => $v[0] + $a, array_values($items));
+            }
+            for ($i = 0; $i < 160; ++$i) $result = run(['x' => $i], $i);
+            echo $result;
+            "#,
+        );
+        assert_eq!(out, "477");
+        assert!(super::TEST_CLOSURE_TAILS.get() - before > 200);
+    }
+
+    #[test]
+    fn framed_reset_fetches_first_key_and_value_once() {
+        let before = super::TEST_FIRST_FETCHES.get();
+        let out = eval_php(
+            r#"<?php
+            function walk($rows) {
+                static $calls = 0;
+                ++$calls;
+                $sum = 0;
+                foreach ($rows as $key => $value) $sum += $key * $value;
+                return $sum;
+            }
+            $rows = [10, 3, 5];
+            unset($rows[0]);
+            for ($i = 0; $i < 160; ++$i) $total = walk($rows);
+            echo $total, ':', walk([]), ':', walk(new ArrayIterator($rows));
+            "#,
+        );
+        assert_eq!(out, "13:0:13");
+        assert!(super::TEST_FIRST_FETCHES.get() - before > 100);
+    }
+
+    #[test]
+    fn lexical_defaults_and_argument_expressions_stay_frameless() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class Base { const DEFAULT_VALUE = 'a'; }
+                class Choices extends Base {
+                    const A = 'a', B = 'b';
+                    function selected(string $s = parent::DEFAULT_VALUE): bool {
+                        return in_array($s, [self::A, self::B], true);
+                    }
+                    function strip($s, $p) { return substr($s, strlen($p)); }
+                }
+                $choices = new Choices;
+                for ($i = 0; $i < 160; ++$i) {
+                    $a = $choices->selected();
+                    $b = $choices->strip('abc', 'ab');
+                }
+                echo (int)$a, $b, (int)$choices->selected('x');
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"1c0");
+        let ce = &vm.classes[b"choices".as_slice()];
+        for name in ["selected", "strip"] {
+            let jit = ce.methods[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing frameless entry for {name}");
+            };
+            assert_eq!(f.meta.exit_score.get(), 0, "{name}");
+        }
     }
 
     #[test]

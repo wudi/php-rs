@@ -135,6 +135,9 @@ impl ColdSites {
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
                     oa.cached_function(ip as usize).is_some()
                 }
+                Opcode::RecvInit => self.scope.is_some_and(|id| {
+                    op.jmp != 0 && oa.class_constant_cache.get(op.jmp, id).is_some()
+                }),
                 Opcode::InitMethodCall => {
                     let site = op.ext & !METHOD_NAME_LOWERCASE;
                     site != 0 && oa.method_cache.get_named(site).is_some()
@@ -333,6 +336,14 @@ impl VirtualArg {
 
 enum VirtualInterOp {
     SplitFirst(crate::vm::calls_fast::split::SplitFirst),
+    StringLength {
+        src: u32,
+        dst: u32,
+    },
+    ArrayArgument {
+        values: Vec<Operand>,
+        dst: u32,
+    },
     ScalarCast {
         cv: u32,
         kind: u32,
@@ -1525,10 +1536,12 @@ fn emit_method_code(
         let op = &ops[ip];
 
         if !mode.is_frameless()
-            && let Some(site) = closure_send(oa, ip, &jump_targets)
+            && let Some(site) = closure_send(vm, oa, ip, &jump_targets)
         {
-            let next =
-                site.declaration + 2 + site.captures.len() + usize::from(site.invoke.is_some());
+            let next = site
+                .invoke
+                .as_ref()
+                .map_or(site.declaration + 2 + site.captures.len(), |(ip, _)| ip + 1);
             a.mov(ARG0, MJ_VM);
             load_fi_or_depth(&mut a, ARG1);
             a.mov_imm64(ARG2, pinned_tables.pin(site) as u64);
@@ -1706,6 +1719,13 @@ fn emit_method_code(
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     let done = a.label();
+                    if op.code == Opcode::RecvInit
+                        && op.jmp != 0
+                        && scope_id
+                            .is_some_and(|id| oa.class_constant_cache.get(op.jmp, id).is_none())
+                    {
+                        cold_sites.push(ip as u32);
+                    }
                     a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
                     // Only a missing argument needs its default. A supplied
                     // argument can skip even a deferred default expression.
@@ -1725,6 +1745,21 @@ fn emit_method_code(
                             a.bl(lbl_stub_clone);
                         }
                         a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
+                        a.b(done);
+                        a.bind(present);
+                    } else if op.code == Opcode::RecvInit
+                        && op.jmp != 0
+                        && let Some(value) =
+                            cached_lexical_default(oa, scope_id, op, param.ty.as_ref())
+                    {
+                        let present = a.label();
+                        a.cmp_w_imm(MJ_SCR0, abi.tag_undef as u16);
+                        a.b_cond(Cond::Ne, present);
+                        emit_load_const_cloned(&mut a, abi, &value, RET0, RET1, lbl_stub_clone);
+                        a.stp_slot(RET0, RET1, MJ_SLOTS, cv, MJ_SCR3);
+                        if matches!(value, Zval::Str(_)) {
+                            pinned_consts.push(value);
+                        }
                         a.b(done);
                         a.bind(present);
                     } else if param.ty.is_none() {
@@ -3999,7 +4034,25 @@ fn emit_method_code(
                         emit_operand_ptr(&mut a, op.op1, ARG2);
                         a.mov_imm64(ARG3, u64::from(matches!(op.op1, Operand::Tmp(_))));
                         a.mov_imm64(ARG4, iter as u64);
+                        let first = ops
+                            .get(ip + 1)
+                            .filter(|fetch| {
+                                fetch.code == Opcode::FeFetchR
+                                    && fetch.op1 == op.result
+                                    && ip + 2 < ops.len()
+                            })
+                            .and_then(super::abi::FirstFetch::new)
+                            .map(|site| pinned_tables.pin(site));
+                        a.mov_imm64(ARG5, first.map_or(0, |site| site as u64));
                         a.call_abs(CALL_TMP, jit_fe_reset_r_framed as *const () as usize);
+                        if first.is_some() {
+                            let regular = a.label();
+                            a.cmp_imm(RET0, 3);
+                            a.b_cond(Cond::Ne, regular);
+                            emit_fe_key_assignment(&mut a, abi, ops, ip + 1, &op_labels);
+                            a.b(op_labels[ip + 2]);
+                            a.bind(regular);
+                        }
                         a.cmp_imm(RET0, 2);
                         a.b_cond(Cond::Eq, slow);
                         a.cmp_imm(RET0, 1);
@@ -5865,6 +5918,86 @@ fn constant_byte_table(
     Some((ip, input, table))
 }
 
+/// A packed argument can contain computed values as well as lexical
+/// constants. Delay allocation until every input is available, crossing
+/// only foldable, non-observable reads. The ordinary SEND owns the array.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Use the enclosing call's scope, control-flow bounds and speculative temporaries."
+)]
+fn packed_argument(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    start: usize,
+    end: usize,
+    targets: &[bool],
+    produced: &mut Vec<u32>,
+    inter: &mut Vec<VirtualInterOp>,
+) -> Option<(usize, Vec<Operand>)> {
+    let init = &oa.ops[start];
+    let mut values = Vec::new();
+    let mut folded = Vec::new();
+    let mut i = start;
+    loop {
+        let op = &oa.ops[i];
+        if op.result != init.result
+            || op.ext != 0
+            || !op.op2.is_unused()
+            || !matches!(op.op1, Operand::Const(_) | Operand::Cv(_))
+                && !matches!(op.op1, Operand::Tmp(t) if !values.contains(&op.op1)
+                    && (produced.contains(&t) || folded.iter().any(|(slot, _)| *slot == t)))
+        {
+            return None;
+        }
+        values.push(op.op1);
+        i += 1;
+        if i >= end || targets[i] {
+            return None;
+        }
+        let next = &oa.ops[i];
+        if next.code == Opcode::SendVal
+            && next.op1 == init.result
+            && next.op2.is_unused()
+            && values.len() >= 2
+        {
+            break;
+        }
+        if values.len() >= 8 {
+            return None;
+        }
+        if next.code == Opcode::FetchClassConstant {
+            let Operand::Tmp(t) = next.result else {
+                return None;
+            };
+            if next.jmp == 0 && !next.op1.is_unused()
+                || next.result == init.result
+                || produced.contains(&t)
+                || folded.iter().any(|(slot, _)| *slot == t)
+                || i + 1 >= end
+                || targets[i + 1]
+                || oa.ops[i + 1].op1 != next.result
+            {
+                return None;
+            }
+            let value = resolve_folded_class_const(vm, oa, scope, next)?;
+            if !is_inline_literal_copyable(&value) {
+                return None;
+            }
+            folded.push((t, value));
+            i += 1;
+        }
+        if oa.ops[i].code != Opcode::AddArrayElement {
+            return None;
+        }
+    }
+    for (dst_tmp, val) in folded {
+        produced.push(dst_tmp);
+        inter.push(VirtualInterOp::FoldedConst { dst_tmp, val });
+    }
+    Some((i, values))
+}
+
 fn positional_cast(
     ops: &[Op],
     ip: usize,
@@ -6341,7 +6474,35 @@ fn analyze_virtual_builtin_calls(
                         break;
                     }
                 }
-                Opcode::InitArray => {
+                Opcode::Strlen
+                    if let (Operand::Cv(src), Operand::Tmp(dst)) = (cur.op1, cur.result)
+                        && !produced_tmps.contains(&dst) =>
+                {
+                    produced_tmps.push(dst);
+                    inter_ops.push(VirtualInterOp::StringLength { src, dst });
+                }
+                Opcode::InitArray
+                    if cur.ext == 0
+                        && cur.op2.is_unused()
+                        && let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && let Some((end, values)) = packed_argument(
+                            vm,
+                            oa,
+                            scope_id,
+                            p,
+                            max_end,
+                            jump_targets,
+                            &mut produced_tmps,
+                            &mut inter_ops,
+                        ) =>
+                {
+                    produced_tmps.push(dst);
+                    inter_ops.push(VirtualInterOp::ArrayArgument { values, dst });
+                    p = end;
+                    continue;
+                }
+                Opcode::InitArray if cur.ext & 1 == 0 => {
                     let op_ok = |o: Operand| {
                         o.is_unused()
                             || matches!(o, Operand::Cv(_) | Operand::Const(_))
@@ -8053,7 +8214,35 @@ fn analyze_virtual_user_calls(
                         break;
                     }
                 }
-                Opcode::InitArray => {
+                Opcode::Strlen
+                    if let (Operand::Cv(src), Operand::Tmp(dst)) = (cur.op1, cur.result)
+                        && !produced_tmps.contains(&dst) =>
+                {
+                    produced_tmps.push(dst);
+                    inter_ops.push(VirtualInterOp::StringLength { src, dst });
+                }
+                Opcode::InitArray
+                    if cur.ext == 0
+                        && cur.op2.is_unused()
+                        && let Operand::Tmp(dst) = cur.result
+                        && !produced_tmps.contains(&dst)
+                        && let Some((end, values)) = packed_argument(
+                            vm,
+                            oa,
+                            scope_id,
+                            p,
+                            max_end,
+                            jump_targets,
+                            &mut produced_tmps,
+                            &mut inter_ops,
+                        ) =>
+                {
+                    produced_tmps.push(dst);
+                    inter_ops.push(VirtualInterOp::ArrayArgument { values, dst });
+                    p = end;
+                    continue;
+                }
+                Opcode::InitArray if cur.ext & 1 == 0 => {
                     let op_ok = |o: Operand| {
                         o.is_unused()
                             || matches!(o, Operand::Cv(_) | Operand::Const(_))
@@ -9122,6 +9311,34 @@ fn emit_virtual_inter_ops(
     for inter in inter_ops {
         match inter {
             VirtualInterOp::SplitFirst(plan) => emit_split_first(a, plan, lbl_abort),
+            VirtualInterOp::StringLength { src, dst } => {
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, *src, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+                a.b_cond(Cond::Hs, lbl_abort);
+                a.ldr_slot_payload(MJ_SCR1, MJ_SLOTS, *src, MJ_SCR3);
+                a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
+                a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
+                a.stp_slot(MJ_SCR0, MJ_SCR2, MJ_SLOTS, *dst, MJ_SCR3);
+            }
+            VirtualInterOp::ArrayArgument { values, dst } => {
+                let mut moves = 0;
+                for (i, &value) in values.iter().enumerate() {
+                    if matches!(value, Operand::Tmp(_)) {
+                        moves |= 1 << i;
+                    }
+                    emit_operand_ptr(a, value, MJ_SCR0);
+                    a.str(MJ_SCR0, SP, OFF_ARG_PTRS + i as u32 * 8);
+                }
+                a.add_imm(ARG0, SP, OFF_ARG_PTRS as u16);
+                a.mov_imm64(ARG1, values.len() as u64);
+                a.slot_addr(ARG2, MJ_SLOTS, *dst);
+                a.mov_imm64(ARG3, moves);
+                a.call_abs(
+                    CALL_TMP,
+                    super::abi::jit_packed_argument as *const () as usize,
+                );
+                a.cbz(RET0, lbl_abort);
+            }
             VirtualInterOp::ScalarCast {
                 cv,
                 kind,
@@ -11825,6 +12042,31 @@ fn emit_guard_prop_write_type(
     a.bind(lbl_ok);
 }
 
+/// Only the VM publishes these sites, after evaluating a lexical default.
+/// Preserve the cache's declaring scope and leave coercion to RECV_INIT.
+fn cached_lexical_default(
+    oa: &OpArray,
+    scope: Option<ClassId>,
+    op: &Op,
+    ty: Option<&TypeDecl>,
+) -> Option<Zval> {
+    let id = scope?;
+    let index = oa.class_constant_cache.get(op.jmp, id)?;
+    let (parent, name) = op.lexical_default(&oa.cexprs)?;
+    let scope = crate::class::class_by_id(id);
+    let class = if parent {
+        scope.parent.as_ref()?
+    } else {
+        &scope
+    };
+    let (key, constant) = class.consts.get_index(index)?;
+    let value = constant.value.try_borrow().ok()?;
+    (key == name
+        && is_inline_literal_copyable(&value)
+        && ty.is_none_or(|ty| crate::vm::calls::accepts_plain_value_cached(ty, &value, None)))
+    .then(|| value.clone())
+}
+
 fn resolve_folded_class_const(
     vm: &Vm<'_>,
     oa: &OpArray,
@@ -12132,9 +12374,69 @@ fn array_prefix(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<(u32, usize
     (count >= 2 && (keyed || count >= capacity)).then_some((dst, end, keyed))
 }
 
+fn closure_tail(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    targets: &[bool],
+    start: usize,
+    argno: usize,
+) -> Option<(usize, super::abi::ClosureTail)> {
+    use crate::compile::expr::SEND_ARGS;
+    let ops = &oa.ops;
+    let first = ops.get(start)?;
+    let (send_ip, cv, transform) = match first.code {
+        Opcode::SendVarEx | Opcode::SendVar => {
+            let Operand::Cv(cv) = first.op1 else {
+                return None;
+            };
+            (start, cv, None)
+        }
+        Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
+            let (end, builtin, args) = nested_builtin(
+                vm,
+                oa,
+                None,
+                None,
+                targets,
+                start,
+                (start + 3).min(ops.len()),
+            )?;
+            let [VirtualArg::Op(Operand::Cv(cv))] = args.as_slice() else {
+                return None;
+            };
+            let Operand::Tmp(tmp) = ops[end].result else {
+                return None;
+            };
+            if ops.get(end + 1)?.op1 != Operand::Tmp(tmp) {
+                return None;
+            }
+            (end + 1, *cv, Some((builtin, tmp)))
+        }
+        _ => return None,
+    };
+    let send = &ops[send_ip];
+    let call_ip = send_ip + 1;
+    if !matches!(
+        send.code,
+        Opcode::SendVarEx | Opcode::SendVar | Opcode::SendVal
+    ) || !send.op2.is_unused()
+        || (send.ext & SEND_ARGS) as usize != argno
+        || ops.get(call_ip)?.code != Opcode::DoFcall
+        || targets[start..=call_ip].contains(&true)
+    {
+        return None;
+    }
+    Some((call_ip, super::abi::ClosureTail { cv, transform }))
+}
+
 /// Merge a closure declaration, its value captures and its positional
 /// SEND. An interior entry must still execute the original instructions.
-fn closure_send(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<super::abi::ClosureSend> {
+fn closure_send(
+    vm: &Vm<'_>,
+    oa: &OpArray,
+    ip: usize,
+    targets: &[bool],
+) -> Option<super::abi::ClosureSend> {
     use crate::compile::expr::{BIND_REF, SEND_ARGS};
     let ops = &oa.ops;
     let init = match ops[ip].code {
@@ -12183,10 +12485,14 @@ fn closure_send(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<super::abi:
         return None;
     }
     let argument = (send.ext & SEND_ARGS).checked_sub(1)? as usize;
+    let (call_ip, tail) = match closure_tail(vm, oa, targets, p + 1, argument + 2) {
+        Some((ip, tail)) => (ip, Some(tail)),
+        None => (p + 1, None),
+    };
     let invoke = ops
-        .get(p + 1)
-        .filter(|next| next.code == Opcode::DoFcall && !targets[p + 1])
-        .cloned();
+        .get(call_ip)
+        .filter(|next| next.code == Opcode::DoFcall && !targets[call_ip])
+        .map(|op| (call_ip, op.clone()));
     Some(super::abi::ClosureSend {
         init,
         declaration,
@@ -12195,6 +12501,7 @@ fn closure_send(oa: &OpArray, ip: usize, targets: &[bool]) -> Option<super::abi:
         captures: captures.into_boxed_slice(),
         argument,
         invoke,
+        tail,
     })
 }
 
