@@ -1518,22 +1518,28 @@ pub(super) extern "C" fn jit_property_dimension(
 /// Non-adjacent calls can start with an argument expression instead of
 /// a SEND. Resolve the target before moving a temporary receiver.
 #[inline]
-fn cached_pending_call(frame: &mut crate::vm::Frame, ip: usize) -> Option<crate::vm::Call> {
+fn cached_pending_call(
+    frame: &mut crate::vm::Frame,
+    ip: usize,
+) -> Option<impl FnOnce() -> crate::vm::Call + use<>> {
     use crate::opcode::{METHOD_NAME_LOWERCASE, Opcode};
     use crate::vm::Call;
 
     let oa = frame.oa.as_ref()?;
     let op = &oa.ops[ip];
-    match op.code {
+    let (func, called_scope, this, implicit_this) = match op.code {
         Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
-            Some(Call::new(oa.cached_function(ip)?))
+            (oa.cached_function(ip)?, None, None, false)
         }
         Opcode::InitStaticMethodCall => {
             let (id, index) = oa.static_method_cache.get_named(op.jmp)?;
             let ce = crate::class::class_by_id(id);
-            let mut call = Call::new(ce.methods.get_index(index)?.1.clone());
-            call.called_scope = Some(ce);
-            Some(call)
+            (
+                ce.methods.get_index(index)?.1.clone(),
+                Some(ce),
+                None,
+                false,
+            )
         }
         Opcode::InitMethodCall => {
             let receiver = match op.op1 {
@@ -1553,31 +1559,45 @@ fn cached_pending_call(frame: &mut crate::vm::Frame, ip: usize) -> Option<crate:
                 ce.id,
                 frame.scope.as_ref().map(|s| s.id),
             )?;
-            let mut call = Call::new(ce.methods.get_index(index)?.1.clone());
-            call.called_scope = Some(ce.clone());
-            call.implicit_this = op.op1.is_unused();
+            let func = ce.methods.get_index(index)?.1.clone();
+            let called_scope = ce.clone();
             // Transfer a temporary only after the last possible miss.
-            call.this = Some(if let Operand::Tmp(i) = op.op1 {
+            let this = if let Operand::Tmp(i) = op.op1 {
                 let Zval::Obj(o) = std::mem::take(&mut frame.slots[i as usize]) else {
                     unreachable!()
                 };
                 o
             } else {
                 receiver.clone()
-            });
-            Some(call)
+            };
+            (func, Some(called_scope), Some(this), op.op1.is_unused())
         }
         _ => unreachable!(),
-    }
+    };
+    // Carry only the resolved target across buffer growth. Construct the
+    // argument storage and remaining call fields in their final location.
+    Some(move || Call {
+        called_scope,
+        this,
+        implicit_this,
+        ..Call::new(func)
+    })
 }
 
 pub(super) extern "C" fn jit_begin_pending(vm: &mut Vm<'_>, fi: usize, ip: usize) -> SlowOpResult {
-    let Some(call) = cached_pending_call(&mut vm.frames[fi], ip) else {
+    let Some(init) = cached_pending_call(&mut vm.frames[fi], ip) else {
         let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
         return SlowOpResult { next_ip, status };
     };
     vm.frames[fi].ip = ip as u32 + 1;
-    vm.push_call(fi, call);
+    let state: &mut crate::vm::VmState = vm;
+    let calls = &mut state.frames[fi].calls;
+    if calls.capacity() == 0
+        && let Some(buf) = state.call_buf_pool.pop()
+    {
+        calls.install_payload(buf);
+    }
+    calls.push_with(init);
     if vm.jit_has_pending_events() {
         // Buffer growth can request an OOM check. Finish the committed
         // INIT through the normal event boundary without pushing twice.
@@ -1933,35 +1953,21 @@ pub(crate) unsafe extern "C" fn jit_coalesce_dim(
 /// (`oa.clone()` + `DispatchCursor` + `match op.code`).
 /// Returns `0` (continue JIT at `ip + 1`), `1` (exit to interpreter at `frame.ip`),
 /// or `2` (frame unwound / depth limit / child left on stack).
-pub(crate) unsafe extern "C" fn jit_do_fcall_framed(
-    vm: *mut Vm<'_>,
+#[inline]
+pub(super) extern "C" fn jit_do_fcall_framed(
+    vm: &mut Vm<'_>,
     fi: usize,
     ip: usize,
-    res_tag_and_idx: usize,
-    ext: u32,
+    op: &Op,
 ) -> usize {
-    let vm = unsafe { &mut *vm };
     let depth = fi + 1;
     if vm.frames.len() != depth {
         return 2;
     }
-    let result = match res_tag_and_idx >> 32 {
-        1 => Operand::Tmp(res_tag_and_idx as u32),
-        2 => Operand::Cv(res_tag_and_idx as u32),
-        _ => Operand::Unused,
-    };
+    debug_assert_eq!(op.code, crate::opcode::Opcode::DoFcall);
     vm.frames[fi].ip = ip as u32 + 1;
-    let op = crate::opcode::Op {
-        code: crate::opcode::Opcode::DoFcall,
-        op1: Operand::Unused,
-        op2: Operand::Unused,
-        result,
-        jmp: 0,
-        ext,
-        line: 0,
-    };
-    if !vm.try_fast_do_fcall_user(fi, &op) {
-        vm.op_do_fcall(fi, &op);
+    if !vm.try_fast_do_fcall_user(fi, op) {
+        vm.op_do_fcall(fi, op);
     }
     if vm.frames.len() > depth {
         if vm.depth >= 24 {
@@ -1985,18 +1991,19 @@ pub(crate) unsafe extern "C" fn jit_do_fcall_framed(
 /// bypassing `jit_exec_op_slow` (`oa.clone()` + `DispatchCursor` + `match op.code`).
 /// `argno_and_flags`: bits 0..24 = `argno` (1-based), bit 24 = `is_tmp`, bit 25 = `is_send_var_ex_cv`.
 /// Returns `1` on hit, `0` on bailout to slow path.
+#[inline]
 pub(crate) unsafe extern "C" fn jit_send_positional_framed(
-    vm: *mut Vm<'_>,
+    vm: &mut Vm<'_>,
     fi: usize,
     src: *mut Zval,
     argno_and_flags: usize,
 ) -> usize {
-    let vm = unsafe { &mut *vm };
     let argno = argno_and_flags & 0x00FF_FFFF;
     if argno == 0 || fi >= vm.frames.len() {
         return 0;
     }
-    let Some(call) = vm.frames[fi].calls.last_mut() else {
+    let state: &mut crate::vm::VmState = vm;
+    let Some(call) = state.frames[fi].calls.last_mut() else {
         return 0;
     };
     if call.magic_name.is_some() {
@@ -2005,11 +2012,11 @@ pub(crate) unsafe extern "C" fn jit_send_positional_framed(
     let is_tmp = (argno_and_flags & (1 << 24)) != 0;
     let is_send_var_ex_cv = (argno_and_flags & (1 << 25)) != 0;
     let by_ref = call.func.arg_by_ref(argno - 1);
-    let slot = unsafe { &mut *src };
     let value = if by_ref {
         if !is_send_var_ex_cv {
             return 0;
         }
+        let slot = unsafe { &mut *src };
         match slot {
             Zval::Ref(r) => Zval::Ref(r.clone()),
             Zval::Indirect(_) => return 0,
@@ -2021,12 +2028,14 @@ pub(crate) unsafe extern "C" fn jit_send_positional_framed(
             }
         }
     } else if is_tmp {
+        let slot = unsafe { &mut *src };
         match slot {
             Zval::Undef | Zval::Ref(_) | Zval::Indirect(_) => return 0,
             _ => std::mem::replace(slot, Zval::Undef),
         }
     } else {
-        match slot {
+        // A literal send borrows immutable op-array storage.
+        match unsafe { &*src } {
             Zval::Ref(r) if is_send_var_ex_cv => {
                 let inner = r.borrow();
                 if inner.is_undef() {
@@ -2038,13 +2047,35 @@ pub(crate) unsafe extern "C" fn jit_send_positional_framed(
             v => v.clone(),
         }
     };
-    let state: &mut crate::vm::VmState = vm;
-    state.frames[fi]
-        .calls
-        .last_mut()
-        .unwrap()
-        .push_positional(&mut state.slot_pool, value);
+    call.push_positional(&mut state.slot_pool, value);
     1
+}
+
+/// Complete the final positional SEND and its DO_FCALL in one bridge.
+/// A miss still owns the source. After a committed SEND, buffer growth
+/// can require an event check at the SEND before the call may run.
+pub(super) unsafe extern "C" fn jit_send_and_call_framed(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    src: *mut Zval,
+    flags: usize,
+    ip: usize,
+    call: &Op,
+) -> SlowOpResult {
+    // SAFETY: the emitter supplies the same live operand and flags as a
+    // standalone send. Only temporary and by-reference CV sends can write.
+    if unsafe { jit_send_positional_framed(vm, fi, src, flags) } == 0 {
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, Vm::try_jit_dispatch);
+        return SlowOpResult { next_ip, status };
+    }
+    if vm.jit_has_pending_events() {
+        let (next_ip, status) = vm.exec_single_op_for_jit(fi, ip, |_, _, _| true);
+        return SlowOpResult { next_ip, status };
+    }
+    SlowOpResult {
+        next_ip: ip + 2,
+        status: jit_do_fcall_framed(vm, fi, ip + 1, call),
+    }
 }
 
 /// Fast `CaseDispatch` lookup for `CaseStrict` / `Case`.
@@ -5923,49 +5954,74 @@ pub(crate) unsafe extern "C" fn jit_frameless_materialize(
     METHOD_EXIT_RETURN
 }
 
-/// Polymorphic `FetchObjR` fallback for AST hierarchies (CommonMark, PHP-Parser)
-/// when a cached monomorphic `ce_id` misses. Avoids `jit_exec_op_slow` and
-/// `jit_frameless_materialize`. Returns `1` on hit (writing cloned value to `*out`),
-/// `0` on slow path.
-pub(crate) unsafe extern "C" fn jit_fetch_obj_r_poly(
-    vm: *mut Vm<'_>,
-    obj_slot: *const Zval,
-    name_ptr: *const ZStr,
-    scope_id_plus_1: usize,
-    out: *mut Zval,
+/// The compiled site fixes the literal name and lexical scope. Cache only
+/// declared offsets, never an object or a pointer into its property storage.
+pub(super) struct PropertyReadSite {
+    pub(super) name: ZStr,
+    pub(super) scope: Option<ClassId>,
+    pub(super) cache_site: u32,
+    pub(super) entries: [std::cell::Cell<Option<(ClassId, u32)>>; 4],
+}
+
+/// A temporary receiver has no interpreter property cache. It can share
+/// the lookup used for receivers outside a compiled class guard.
+pub(super) extern "C" fn jit_fetch_obj_r_poly(
+    vm: &mut Vm<'_>,
+    receiver: &Zval,
+    site: &PropertyReadSite,
+    out: &mut std::mem::MaybeUninit<Zval>,
+    cache: &crate::opcode::PropertyCache,
 ) -> usize {
-    let Zval::Obj(o) = (unsafe { &*obj_slot }) else {
-        return 0;
-    };
+    let Zval::Obj(o) = receiver else { return 0 };
     let ce = &o.ce;
     if ce.has_internal_property_handlers
-        || o.flags() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0
+        || ce.builtin.is_some()
+        || o.flags() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
+        // The caller releases a temporary immediately after the read.
+        // Leave a possible last-owner destructor to the VM.
+        || (site.cache_site == 0 && o.refcount() == 1)
     {
         return 0;
     }
-    let name = unsafe { &*name_ptr };
-    let scope = scope_id_plus_1
-        .checked_sub(1)
-        .map(|id| crate::class::class_by_id(id as ClassId));
-    let vm = unsafe { &mut *vm };
-    let crate::vm::objects::PropLookup::Slot(slot, info) =
-        vm.prop_lookup_inner(ce, name.as_bytes(), scope.as_ref(), false)
-    else {
-        return 0;
+    let entry = &site.entries[ce.id as usize % site.entries.len()];
+    let slot = if let Some((id, slot)) = entry.get()
+        && id == ce.id
+    {
+        slot as usize
+    } else {
+        let scope = site.scope.map(crate::class::class_by_id);
+        // A speculative lookup must leave static-as-instance notices to
+        // the opcode that replays the miss with a complete PHP frame.
+        let crate::vm::objects::PropLookup::Slot(slot, info) =
+            vm.prop_lookup_inner(ce, site.name.as_bytes(), scope.as_ref(), true)
+        else {
+            return 0;
+        };
+        if info.is_virtual() || info.has_hooks() {
+            return 0;
+        }
+        // Feed cold-site recompilation for fixed receivers. Temporary
+        // receivers have no corresponding slot in the bytecode cache.
+        if site.cache_site != 0
+            && cache
+                .recent_for_scope(site.cache_site, site.scope)
+                .is_none()
+        {
+            cache.insert(site.cache_site, ce.id, site.scope, info.slot);
+        }
+        entry.set(Some((ce.id, info.slot)));
+        slot
     };
-    if info.is_virtual() || info.has_hooks() {
-        return 0;
-    }
     let Ok(props) = o.props.try_borrow() else {
         return 0;
     };
     let Some(v) = props.get(slot) else {
         return 0;
     };
-    if matches!(v, Zval::Undef | Zval::Ref(_)) {
+    if matches!(v, Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)) {
         return 0;
     }
-    unsafe { out.write(v.clone()) };
+    out.write(crate::kernel::vec::clone_slot(v));
     1
 }
 

@@ -2334,16 +2334,11 @@ fn emit_method_code(
             }
 
             Opcode::DoFcall if !mode.is_frameless() => {
-                let res_packed: usize = match op.result {
-                    Operand::Tmp(t) => (1usize << 32) | (t as usize),
-                    Operand::Cv(c) => (2usize << 32) | (c as usize),
-                    _ => 0,
-                };
+                // The method's immutable op array outlives its generated code.
                 a.mov(ARG0, MJ_VM);
                 load_fi_or_depth(&mut a, ARG1);
                 a.mov_imm64(ARG2, ip as u64);
-                a.mov_imm64(ARG3, res_packed as u64);
-                a.mov_imm64(ARG4, op.ext as u64);
+                a.mov_imm64(ARG3, std::ptr::from_ref(op) as u64);
                 a.call_abs(CALL_TMP, jit_do_fcall_framed as *const () as usize);
                 let lbl_cont = a.label();
                 a.cbz(RET0, lbl_cont);
@@ -2368,21 +2363,36 @@ fn emit_method_code(
                     && matches!(op.op1, Operand::Cv(_));
                 let packed =
                     argno | (usize::from(is_tmp) << 24) | (usize::from(is_send_var_ex_cv) << 25);
-                let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                 a.mov(ARG0, MJ_VM);
                 load_fi_or_depth(&mut a, ARG1);
-                match op.op1 {
-                    Operand::Cv(s) | Operand::Tmp(s) => a.slot_addr(ARG2, MJ_SLOTS, s),
-                    Operand::Const(ci) => {
-                        load_lits(&mut a, MJ_SCR0);
-                        a.slot_addr(ARG2, MJ_SCR0, ci);
-                    }
-                    _ => unreachable!(),
-                }
+                emit_operand_ptr(&mut a, op.op1, ARG2);
                 a.mov_imm64(ARG3, packed as u64);
-                a.call_abs(CALL_TMP, jit_send_positional_framed as *const () as usize);
-                a.cbz(RET0, slow);
-                ip += 1;
+                if let Some(call) = ops.get(ip + 1)
+                    && call.code == Opcode::DoFcall
+                    && !jump_targets[ip + 1]
+                {
+                    a.mov_imm64(ARG4, ip as u64);
+                    a.mov_imm64(ARG5, std::ptr::from_ref(call) as u64);
+                    a.call_abs(
+                        CALL_TMP,
+                        super::abi::jit_send_and_call_framed as *const () as usize,
+                    );
+                    emit_framed_result(
+                        &mut a,
+                        ip + 2,
+                        &op_labels,
+                        lbl_dispatch_ip,
+                        lbl_exit_interp,
+                        lbl_exit_frame_done,
+                    );
+                    bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..ip + 2);
+                    ip += 2;
+                } else {
+                    let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
+                    a.call_abs(CALL_TMP, jit_send_positional_framed as *const () as usize);
+                    a.cbz(RET0, slow);
+                    ip += 1;
+                }
             }
 
             Opcode::FetchConstant => {
@@ -2484,7 +2494,12 @@ fn emit_method_code(
                 ip += 1;
             }
 
-            Opcode::FetchObjR | Opcode::FetchObjIs if op.ext != 0 => {
+            Opcode::FetchObjR | Opcode::FetchObjIs
+                if op.ext != 0
+                    || (op.code == Opcode::FetchObjR
+                        && matches!(op.op1, Operand::Tmp(_))
+                        && matches!(op.op2, Operand::Const(_))) =>
+            {
                 if op.code == Opcode::FetchObjR {
                     emit_property_comparison(&mut a, abi, oa, scope_id, ip, &op_labels);
                 }
@@ -2517,62 +2532,60 @@ fn emit_method_code(
                         Some(prop_slot),
                     );
                 } else if let Operand::Tmp(dst) = op.result
-                    && matches!(op.op1, Operand::Cv(_) | Operand::Tmp(_))
-                    && let Some((cached_ce, prop_slot)) =
-                        oa.property_cache.recent_for_scope(op.ext, scope_id)
+                    && let Operand::Cv(obj_idx) | Operand::Tmp(obj_idx) = op.op1
+                    && let Operand::Const(ci) = op.op2
+                    && let Some(Zval::Str(name)) = literals.get(ci as usize)
+                    && (op.code == Opcode::FetchObjR
+                        || oa
+                            .property_cache
+                            .recent_for_scope(op.ext, scope_id)
+                            .is_some())
                 {
-                    let (obj_idx, is_tmp) = match op.op1 {
-                        Operand::Cv(i) => (i, false),
-                        Operand::Tmp(i) => (i, true),
-                        _ => unreachable!(),
-                    };
+                    let temporary = matches!(op.op1, Operand::Tmp(_));
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
-                    if !is_tmp || obj_idx != dst {
+                    if !temporary || obj_idx != dst {
                         emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
                     }
-                    if is_tmp {
-                        emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, obj_idx, slow);
-                    }
-                    let poly_name_ptr = if op.code == Opcode::FetchObjR
-                        && let Operand::Const(ci) = op.op2
-                        && let Some(Zval::Str(name)) = literals.get(ci as usize)
-                    {
-                        pinned_names.push(Box::new(name.clone()));
-                        Some((&**pinned_names.last().unwrap() as *const crate::zval::ZStr) as usize)
-                    } else {
-                        None
-                    };
-                    let lbl_miss = if poly_name_ptr.is_some() {
-                        a.label()
-                    } else {
-                        slow
-                    };
-                    let lbl_fetch_done = a.label();
-                    emit_resolve_cv_obj_props(&mut a, abi, obj_idx, cached_ce, lbl_miss);
-                    a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
-                    a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
-                    emit_clone_defined_prop_to_slot(&mut a, abi, dst, slow, lbl_stub_clone, None);
-                    if is_tmp && obj_idx != dst {
-                        emit_drop_slot_already_guarded(
+                    let cached = oa.property_cache.recent_for_scope(op.ext, scope_id);
+                    let poly = op.code == Opcode::FetchObjR;
+                    let miss = if poly { a.label() } else { slow };
+                    let done = a.label();
+                    if let Some((cached_ce, prop_slot)) = cached {
+                        // Only fixed receivers have a VM property cache site.
+                        debug_assert!(!temporary);
+                        emit_resolve_cv_obj_props(&mut a, abi, obj_idx, cached_ce, miss);
+                        a.ldr(MJ_SCR5, SP, OFF_CV_PROPS);
+                        a.ldp_slot(RET0, RET1, MJ_SCR5, prop_slot as u32, MJ_SCR3);
+                        emit_clone_defined_prop_to_slot(
                             &mut a,
                             abi,
-                            MJ_SLOTS,
-                            obj_idx,
-                            lbl_stub_drop,
+                            dst,
+                            slow,
+                            lbl_stub_clone,
+                            None,
                         );
-                        emit_store_undef(&mut a, abi, MJ_SLOTS, obj_idx);
+                        if poly {
+                            a.b(done);
+                        }
+                    } else if !temporary {
+                        cold_sites.push(ip as u32);
                     }
-                    if let Some(name_ptr) = poly_name_ptr {
-                        a.b(lbl_fetch_done);
-                        a.bind(lbl_miss);
+                    if poly {
+                        a.bind(miss);
+                        let site = pinned_tables.pin(super::abi::PropertyReadSite {
+                            name: name.clone(),
+                            scope: scope_id,
+                            cache_site: op.ext,
+                            entries: Default::default(),
+                        });
                         a.mov(ARG0, MJ_VM);
                         a.slot_addr(ARG1, MJ_SLOTS, obj_idx);
-                        a.mov_imm64(ARG2, name_ptr as u64);
-                        a.mov_imm64(ARG3, scope_id.map_or(0, |id| id as u64 + 1));
-                        a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+                        a.mov_imm64(ARG2, site as u64);
+                        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+                        a.mov_imm64(ARG4, std::ptr::from_ref(&oa.property_cache) as u64);
                         a.call_abs(CALL_TMP, jit_fetch_obj_r_poly as *const () as usize);
                         a.cbz(RET0, slow);
-                        if is_tmp {
+                        if temporary {
                             emit_drop_slot_already_guarded(
                                 &mut a,
                                 abi,
@@ -2587,8 +2600,8 @@ fn emit_method_code(
                         a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
                         a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
                         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
-                        a.bind(lbl_fetch_done);
                     }
+                    a.bind(done);
                 } else {
                     if oa
                         .property_cache
@@ -11911,6 +11924,24 @@ fn emit_framed_handler(
     load_fi_or_depth(a, ARG1);
     a.mov_imm64(ARG2, ip as u64);
     a.call_abs(CALL_TMP, handler);
+    emit_framed_result(
+        a,
+        expected_next,
+        op_labels,
+        lbl_dispatch_ip,
+        lbl_exit_interp,
+        lbl_exit_frame_done,
+    );
+}
+
+fn emit_framed_result(
+    a: &mut Assembler,
+    expected_next: usize,
+    op_labels: &[Label],
+    lbl_dispatch_ip: Label,
+    lbl_exit_interp: Label,
+    lbl_exit_frame_done: Label,
+) {
     let lbl_ok = a.label();
     a.cbz(RET1, lbl_ok);
     a.cmp_imm(RET1, 2);
