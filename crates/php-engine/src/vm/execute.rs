@@ -66,12 +66,23 @@ pub(crate) fn query_plain_dimension_isset(
     Some(found.unwrap_or(false))
 }
 
+/// Keep integer and string hits in the dimension handler. Other owners
+/// and references use the full dereferencing copy while the bucket is live.
+#[inline(always)]
+fn copy_dimension_value(value: &Zval) -> Zval {
+    match value {
+        Zval::Long(n) => Zval::Long(*n),
+        Zval::Str(text) => Zval::Str(text.clone()),
+        other => other.deref(),
+    }
+}
+
 #[inline(always)]
 pub(crate) fn query_plain_dimension_get(
     arr: &crate::array::ZArray,
     key: &Zval,
 ) -> Option<Option<Zval>> {
-    query_plain_dimension(arr, key, Zval::deref)
+    query_plain_dimension(arr, key, copy_dimension_value)
 }
 
 /// A successful lookup cannot emit a diagnostic or invoke PHP. A missing
@@ -101,8 +112,12 @@ impl DimensionRead {
         // A missing ordinary offset still reaches diagnostics with both inputs intact.
         if matches!(self, Self::Read | Self::Silent) {
             let found = match (container, key) {
-                (Zval::Arr(array), Zval::Long(index)) => array.query_int(*index, Zval::deref),
-                (Zval::Arr(array), Zval::Str(name)) => array.query_string_offset(name, Zval::deref),
+                (Zval::Arr(array), Zval::Long(index)) => {
+                    array.query_int(*index, copy_dimension_value)
+                }
+                (Zval::Arr(array), Zval::Str(name)) => {
+                    array.query_string_offset(name, copy_dimension_value)
+                }
                 (Zval::Str(string), Zval::Long(offset)) => {
                     string_byte(string, *offset).map(|byte| Zval::Str(ZStr::one_byte(byte)))
                 }

@@ -86,23 +86,27 @@ pub fn numeric_key(b: &[u8]) -> Option<i64> {
     }
 }
 
+// Keep decimal parsing out of the string probe in each dimension handler.
+#[inline(never)]
 fn numeric_digits(digits: &[u8], neg: bool) -> Option<i64> {
-    if digits.is_empty() || digits.len() > 19 || !digits.iter().all(|c| c.is_ascii_digit()) {
+    if digits.is_empty() || digits.len() > 19 || (digits[0] == b'0' && (neg || digits.len() != 1)) {
         return None;
     }
-    if digits[0] == b'0' && (digits.len() > 1 || neg) {
+    // Every 19-digit magnitude fits in u64. Validate each byte while
+    // accumulating, then check the asymmetric signed bounds just once.
+    let mut magnitude = 0_u64;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        magnitude = magnitude * 10 + u64::from(digit);
+    }
+    if magnitude > i64::MAX as u64 + u64::from(neg) {
         return None;
     }
-    let mut v: i64 = 0;
-    for &c in digits {
-        let d = (c - b'0') as i64;
-        v = if neg {
-            v.checked_mul(10)?.checked_sub(d)?
-        } else {
-            v.checked_mul(10)?.checked_add(d)?
-        };
-    }
-    Some(v)
+    let value = magnitude as i64;
+    Some(if neg { value.wrapping_neg() } else { value })
 }
 
 #[inline]
@@ -1321,10 +1325,6 @@ impl ArrayBody {
         }
     }
 
-    pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
-        self.find_str_pos_with(k, || hash_bytes(k))
-    }
-
     // Duplicate property names have last-live-bucket semantics. Keep the
     // reverse scan separate from ordinary indexed lookups.
     #[cold]
@@ -1427,15 +1427,27 @@ impl ArrayBody {
     }
 
     #[inline]
-    fn find_str_pos_with(&self, k: &[u8], hash: impl FnOnce() -> u64) -> Option<usize> {
+    pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
+        if self.n_live == 0 {
+            return None;
+        }
         let (buckets, ix) = self.string_lookup_table()?;
         if self.has_duplicate_keys {
             return Self::last_string_position(buckets, k);
         }
-        ix.find(
-            hash(),
-            |&p| matches!(&*buckets[p as usize].key, Key::Str(s) if equal_key_bytes(s, k)),
-        )
+        let hash = hash_bytes(k);
+        ix.find(hash, |&p| {
+            let Some(stored) = buckets[p as usize].key.string_key() else {
+                return false;
+            };
+            // As with ZStr probes, the entire short key is in the cached
+            // word. Only longer names need a second read of the bytes.
+            if hash & EXACT_KEY != 0 {
+                stored.cached_array_hash() == hash
+            } else {
+                equal_key_bytes(stored, k)
+            }
+        })
         .map(|p| p as usize)
     }
 
@@ -2279,6 +2291,30 @@ mod entry_read_tests {
     }
 
     #[test]
+    fn decimal_keys_require_canonical_signed_integers() {
+        for n in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX] {
+            assert_eq!(numeric_key(n.to_string().as_bytes()), Some(n));
+        }
+        for invalid in [
+            b"".as_slice(),
+            b"-",
+            b"-0",
+            b"+1",
+            b"00",
+            b"-01",
+            b"1 ",
+            b"2\0",
+            b"9\xff",
+            b"9223372036854775808",
+            b"-9223372036854775809",
+            b"9999999999999999999",
+            b"10000000000000000000",
+        ] {
+            assert_eq!(numeric_key(invalid), None);
+        }
+    }
+
+    #[test]
     fn cached_offset_classification_follows_string_mutation_and_separation() {
         let _request = crate::RequestGuard::begin();
         for bytes in [
@@ -2347,8 +2383,10 @@ mod entry_read_tests {
             }
         }
         assert_eq!(table.find_zstr_pos(&query), Some(3));
+        assert_eq!(table.find_str_pos(&query), Some(3));
         let reads = [0, 1, 2, 3].map(|p| table.read_entry_at(p).unwrap());
         assert_eq!(table.find_zstr_pos(&query), Some(3));
+        assert_eq!(table.find_str_pos(&query), Some(3));
         assert!(matches!(
             table.query_zstr(&key, Zval::clone),
             Some(Zval::Long(3))

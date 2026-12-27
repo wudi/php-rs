@@ -693,13 +693,12 @@ impl KernelVec<crate::array::Bucket> {
                 unsafe { key.release() };
             }
         };
-        // Read each tag once, before a final release can interrupt the
-        // group. The borrowed handles still release in bucket order.
+        // Consume a key as soon as its tag is known. A final release
+        // need not preserve the other handles across the allocator call.
         let (groups, tail) = buckets.as_chunks::<4>();
         for group in groups {
-            let keys = group.each_ref().map(|b| b.key.counted_string_key());
-            for key in keys {
-                release_key(key);
+            for bucket in group {
+                release_key(bucket.key.counted_string_key());
             }
         }
         for bucket in tail {
@@ -714,14 +713,6 @@ impl KernelVec<crate::array::Bucket> {
         let mut out = Self::with_capacity(capacity.max(self.len));
         let (groups, tail) = self.as_slice().as_chunks::<4>();
         for group in groups {
-            // Validate the whole group before retaining its first key. Load
-            // the key tags before writing the copy, so a mixed group (including
-            // gaps left by unset) needs no second pass through Key::clone.
-            assert!(
-                group.iter().fold(true, |ok, b| ok & b.key.is_inline_key()),
-                "expected an unpromoted array key"
-            );
-            let keys = group.each_ref().map(|b| b.key.counted_string_key());
             // SAFETY: the reservation covers all source buckets. Only the
             // initialized prefix whose owners we retained is live on unwind.
             unsafe {
@@ -731,9 +722,17 @@ impl KernelVec<crate::array::Bucket> {
                     group.len(),
                 );
             }
-            for key in keys {
-                if let Some(key) = key {
+            // A counted string is already known to be inline. Check the
+            // remaining representations only for non-owning keys. Publish
+            // one bucket at a time so a failed check drops just the prefix.
+            for bucket in group {
+                if let Some(key) = bucket.key.counted_string_key() {
                     key.retain();
+                } else {
+                    assert!(
+                        bucket.key.is_inline_key(),
+                        "expected an unpromoted array key"
+                    );
                 }
                 out.len += 1;
             }
@@ -799,16 +798,19 @@ fn retain_default(value: &Zval) {
 
 #[inline(always)]
 fn copy_slot<const DEFAULT: bool>(value: &Zval) -> Zval {
-    if DEFAULT {
-        // Array defaults share their table until a write. They only need
-        // one strong count, even if a nested element is a reference.
+    // String flags occupy a range of tags. Peel that range off first so
+    // the adjacent scalar tags can be tested without decoding the flags.
+    if let Zval::Str(text) = value {
+        std::mem::forget(text.clone());
+    } else if !scalar_slot(value) {
         if let Zval::Arr(array) = value {
+            // Array defaults share their table even with nested references.
             std::mem::forget(array.clone());
-        } else if !scalar_slot(value) {
+        } else if DEFAULT {
             retain_default(value);
+        } else {
+            bump_zval_refcount(value);
         }
-    } else {
-        bump_zval_refcount(value);
     }
     // SAFETY: every owning variant has just acquired one additional handle.
     // The source remains live and the returned value owns that handle.
@@ -905,12 +907,13 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
 pub(crate) fn reset_property_prefix(mut live: &mut [Zval]) -> (&mut [Zval], bool) {
     let mut compound = false;
     while let Some(slot) = live.first_mut() {
-        if scalar_slot(slot) {
+        if let Zval::Str(text) = slot {
+            release_slot_owner!(slot, text);
+        } else if scalar_slot(slot) {
             // SAFETY: these variants have no owning payload.
             unsafe { ptr::write(slot, Zval::Undef) };
         } else {
             match slot {
-                Zval::Str(text) => release_slot_owner!(slot, text),
                 Zval::Arr(array)
                     if crate::array::ArrayHandle::strong_count(array) > 1
                         || array.has_only_scalars() =>
@@ -948,6 +951,10 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
     // must also reset scalar slots before they can be reused.
     let mut remaining = Remaining(slots.iter_mut());
     for slot in remaining.0.by_ref() {
+        if let Zval::Str(text) = slot {
+            release_slot_owner!(slot, text);
+            continue;
+        }
         if scalar_slot(slot) {
             if ON_STACK {
                 // SAFETY: no scalar holds an owner. Assignment here would
@@ -957,7 +964,6 @@ fn reset_slot_owners<const ON_STACK: bool>(slots: &mut [Zval]) {
             continue;
         }
         match slot {
-            Zval::Str(text) => release_slot_owner!(slot, text),
             Zval::Arr(array) => release_slot_owner!(slot, array),
             Zval::Obj(object) => release_slot_owner!(slot, object),
             Zval::Ref(reference) => release_slot_owner!(slot, reference),
