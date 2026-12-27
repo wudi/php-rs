@@ -201,6 +201,7 @@ pub(crate) struct Assembler {
     calls: Vec<(usize, usize)>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
+    byte_comparison: Option<Label>,
     failed: bool,
 }
 
@@ -218,6 +219,7 @@ impl Assembler {
             calls: Vec::new(),
             labels: Vec::with_capacity(32),
             fixups: Vec::with_capacity(32),
+            byte_comparison: None,
             failed: false,
         }
     }
@@ -578,6 +580,80 @@ impl Assembler {
         self.emit(0x6b00_0000 | (rm.code() << 16) | (rn.code() << 5) | Reg::SpZr.code());
     }
 
+    /// Set Z for equal byte spans at X2 and X3 of length X4. Clobbers
+    /// X2..X6 and LR. Share one leaf routine per code buffer.
+    pub(super) fn cmp_bytes(&mut self) {
+        use Reg::{X2, X3, X4, X5, X6};
+        if let Some(entry) = self.byte_comparison {
+            self.bl(entry);
+            return;
+        }
+        let entry = self.label();
+        self.byte_comparison = Some(entry);
+        let call = self.label();
+        let words = self.label();
+        let tail = self.label();
+        let short = self.label();
+        let done = self.label();
+        self.b(call);
+        self.bind(entry);
+        self.cmp_imm(X4, 0);
+        self.b_cond(Cond::Eq, done);
+        self.cmp_imm(X4, 8);
+        self.b_cond(Cond::Lo, short);
+        // At the tail branch X2/X3 still point to the word just compared.
+        // Adding the remaining count starts the last load at length - 8,
+        // overlapping that word without reading past the end of the span.
+        self.bind(words);
+        self.ldr(X5, X2, 0);
+        self.ldr(X6, X3, 0);
+        self.cmp(X5, X6);
+        self.b_cond(Cond::Ne, done);
+        self.subs_imm(X4, X4, 8);
+        self.b_cond(Cond::Eq, done);
+        self.cmp_imm(X4, 8);
+        self.b_cond(Cond::Ls, tail);
+        self.add_imm(X2, X2, 8);
+        self.add_imm(X3, X3, 8);
+        self.b(words);
+        self.bind(tail);
+        self.add(X2, X2, X4);
+        self.add(X3, X3, X4);
+        self.ldr(X5, X2, 0);
+        self.ldr(X6, X3, 0);
+        self.cmp(X5, X6);
+        self.ret();
+        self.bind(short);
+        // Compare the first and last fitting words for sub-eight-byte
+        // spans. Only a single byte remains when neither width fits.
+        for width in [4, 2] {
+            let smaller = self.label();
+            self.cmp_imm(X4, width);
+            self.b_cond(Cond::Lo, smaller);
+            let load = if width == 4 { Self::ldr_w } else { Self::ldrh };
+            load(self, X5, X2, 0);
+            load(self, X6, X3, 0);
+            self.cmp_w(X5, X6);
+            self.b_cond(Cond::Ne, done);
+            self.subs_imm(X4, X4, width);
+            self.b_cond(Cond::Eq, done);
+            self.add(X2, X2, X4);
+            self.add(X3, X3, X4);
+            load(self, X5, X2, 0);
+            load(self, X6, X3, 0);
+            self.cmp_w(X5, X6);
+            self.ret();
+            self.bind(smaller);
+        }
+        self.ldrb(X5, X2, 0);
+        self.ldrb(X6, X3, 0);
+        self.cmp_w(X5, X6);
+        self.bind(done);
+        self.ret();
+        self.bind(call);
+        self.bl(entry);
+    }
+
     pub(crate) fn cset(&mut self, rd: Reg, cond: Cond) {
         let inv = cond.invert() as u32;
         self.emit(0x9a9f_07e0 | (inv << 12) | rd.code());
@@ -701,6 +777,12 @@ impl Assembler {
     pub(crate) fn str_w(&mut self, rt: Reg, rn: Reg, offset: u32) {
         debug_assert!(offset.is_multiple_of(4) && offset < 16384);
         self.emit(0xb900_0000 | ((offset / 4) << 10) | (rn.code() << 5) | rt.code());
+    }
+
+    /// `LDRH Wt, [Xn, #off]` (unsigned offset in halfwords).
+    fn ldrh(&mut self, rt: Reg, rn: Reg, offset: u32) {
+        debug_assert!(offset.is_multiple_of(2) && offset < 8192);
+        self.emit(0x7940_0000 | ((offset / 2) << 10) | (rn.code() << 5) | rt.code());
     }
 
     /// `LDRB Wt, [Xn, #off]` (unsigned byte offset, up to 4095).

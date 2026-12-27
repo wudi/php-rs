@@ -918,6 +918,8 @@ fn emit_method_code(
 
     let lbl_stub_clone = a.label();
     let lbl_stub_drop = a.label();
+    #[cfg(target_arch = "aarch64")]
+    let mut scalar_ref_store = None;
     let lbl_dispatch_ip = a.label();
     let lbl_exit_interp = a.label();
     let lbl_exit_frame_done = a.label();
@@ -2236,16 +2238,19 @@ fn emit_method_code(
                         if op.result.is_unused() {
                             a.b(lbl_assign_done);
 
-                            // Fast untyped `Zval::Ref` write (e.g., closure `use (&$x)` captures!)
+                            // Only the destination reference guard branches here.
                             a.bind(lbl_not_safe);
-                            a.ldrb_slot(MJ_SCR0, MJ_SLOTS, dst, MJ_SCR3);
-                            a.cmp_w_imm(MJ_SCR0, abi.tag_ref as u16);
-                            a.b_cond(Cond::Ne, slow);
                             a.mov(ARG0, MJ_VM);
                             a.slot_addr(ARG1, MJ_SLOTS, dst);
                             emit_operand_ptr(&mut a, op.op2, ARG2);
                             a.mov_imm64(ARG3, u64::from(matches!(op.op2, Operand::Tmp(_))));
                             a.mov_imm64(ARG4, u64::from(mode.is_frameless()));
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                let store = *scalar_ref_store.get_or_insert_with(|| a.label());
+                                a.bl(store);
+                            }
+                            #[cfg(target_arch = "x86_64")]
                             a.call_abs(CALL_TMP, jit_assign_ref_slot as *const () as usize);
                             a.cbz(RET0, slow);
                             a.cmp_imm(RET0, 2);
@@ -2825,8 +2830,22 @@ fn emit_method_code(
                             name: name.clone(),
                             scope: scope_id,
                             cache_site: op.ext,
-                            entries: Default::default(),
+                            entries: std::array::from_fn(|_| std::cell::Cell::new([usize::MAX, 0])),
                         });
+                        let loaded = a.label();
+                        // Cold frameless sites still sample reads to trigger
+                        // recompilation with a fixed receiver guard.
+                        if temporary || cached.is_some() || !mode.is_frameless() {
+                            emit_cached_property_read(
+                                &mut a,
+                                abi,
+                                obj_idx,
+                                temporary,
+                                site,
+                                lbl_stub_clone,
+                                loaded,
+                            );
+                        }
                         a.mov(ARG0, MJ_VM);
                         a.slot_addr(ARG1, MJ_SLOTS, obj_idx);
                         a.mov_imm64(ARG2, site as u64);
@@ -2843,6 +2862,7 @@ fn emit_method_code(
                         };
                         a.call_abs(CALL_TMP, helper as usize);
                         a.cbz(RET0, slow);
+                        a.bind(loaded);
                         if temporary {
                             emit_drop_slot_already_guarded(
                                 &mut a,
@@ -5687,6 +5707,12 @@ fn emit_method_code(
         a.ldr(MJ_SCR1, MJ_SCR3, 0);
         a.add(MJ_SCR1, MJ_SCR1, MJ_SCR4);
         a.br(MJ_SCR1);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if let Some(store) = scalar_ref_store {
+        a.bind(store);
+        emit_scalar_ref_store(&mut a, abi, vm);
     }
 
     // ---- Shared Inline Refcount Helpers ------------------------------------
@@ -11085,9 +11111,13 @@ fn emit_virtual_builtin_call(
             } else if builtin == FastBuiltin::StrStartsWith && vcall.args.len() == 2 {
                 emit_varg_ptr(a, vcall.args[0], ARG0);
                 emit_varg_ptr(a, vcall.args[1], ARG1);
+                #[cfg(target_arch = "aarch64")]
+                let done = emit_string_prefix(a, abi, lbl_abort);
                 a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
                 a.call_abs(CALL_TMP, jit_str_starts_with as *const () as usize);
                 a.cbz(RET0, lbl_abort);
+                #[cfg(target_arch = "aarch64")]
+                a.bind(done);
             } else if builtin == FastBuiltin::Strtr && vcall.args.len() == 3 {
                 emit_varg_ptr(a, vcall.args[0], ARG0);
                 emit_varg_ptr(a, vcall.args[1], ARG1);
@@ -14139,6 +14169,73 @@ fn emit_property_offset(
     a.bind(fallback);
 }
 
+/// The resolver populates a line only after a declared, visible, unhooked
+/// lookup. An exact class hit can reuse the offset, but the object, backing
+/// store, borrow state and value must all be checked on every read.
+fn emit_cached_property_read(
+    a: &mut Assembler,
+    abi: &ZvalAbi,
+    receiver: u32,
+    temporary: bool,
+    site: *const super::abi::PropertyReadSite,
+    clone: Label,
+    loaded: Label,
+) {
+    use super::abi::{PROPERTY_READ_LINES, PropertyReadSite};
+    const { assert!(PROPERTY_READ_LINES.is_power_of_two() && size_of::<[usize; 2]>() == 16) };
+    let miss = a.label();
+    let heap = a.label();
+    let bounds = a.label();
+    a.ldrb_slot(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
+    a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, receiver, MJ_SCR3);
+    if temporary {
+        a.ldr(MJ_SCR1, MJ_SCR0, 0);
+        a.cmp_imm(MJ_SCR1, 1);
+        a.b_cond(Cond::Ls, miss);
+    }
+    a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
+    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_ce_off);
+    a.ldr_w(MJ_SCR1, MJ_SCR1, abi.ce_rc_id_off);
+    a.and_mask(MJ_SCR2, MJ_SCR1, (PROPERTY_READ_LINES - 1) as u64, MJ_SCR3);
+    let lines = site as usize + std::mem::offset_of!(PropertyReadSite, entries);
+    a.mov_imm64(MJ_SCR5, lines as u64);
+    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR2, 4);
+    a.ldp_slot(MJ_SCR2, MJ_SCR3, MJ_SCR5, 0, MJ_SCR4);
+    a.cmp(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr_w(MJ_SCR1, MJ_SCR0, abi.zobj_flags_off);
+    a.mov_imm64(MJ_SCR2, BLOCKED_OBJ_FLAGS as u64);
+    a.tst_w(MJ_SCR1, MJ_SCR2);
+    a.b_cond(Cond::Ne, miss);
+    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_borrow_off);
+    a.cbnz(MJ_SCR1, miss);
+    a.ldrb(MJ_SCR1, MJ_SCR0, abi.zobj_props_tag_off);
+    a.cmp_w_imm(MJ_SCR1, 5);
+    a.b_cond(Cond::Eq, heap);
+    a.add_imm(MJ_SCR5, MJ_SCR0, abi.zobj_props_inline_off as u16);
+    a.b(bounds);
+    a.bind(heap);
+    a.ldr(MJ_SCR1, MJ_SCR0, abi.zobj_props_len_off);
+    a.ldr(MJ_SCR5, MJ_SCR0, abi.zobj_props_ptr_off);
+    a.bind(bounds);
+    a.cmp(MJ_SCR3, MJ_SCR1);
+    a.b_cond(Cond::Hs, miss);
+    a.add_lsl(MJ_SCR5, MJ_SCR5, MJ_SCR3, 4);
+    a.ldp_slot(RET0, RET1, MJ_SCR5, 0, MJ_SCR4);
+    a.uxtb(MJ_SCR3, RET0);
+    a.branch_tag(MJ_SCR3, plain_tag_mask(abi), MJ_SCR4, OutsideMask(miss));
+    let store = a.label();
+    a.branch_tag(MJ_SCR3, abi.scalar_tag_mask, MJ_SCR4, InMask(store));
+    a.bl(clone);
+    a.bind(store);
+    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
+    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+    a.b(loaded);
+    a.bind(miss);
+}
+
 fn emit_resolve_cv_obj_props(
     a: &mut Assembler,
     abi: &ZvalAbi,
@@ -14618,6 +14715,50 @@ fn emit_guard_return_tag(a: &mut Assembler, abi: &ZvalAbi, required: Option<u32>
         a.cmp_w_imm(MJ_SCR3, abi.tag_ref as u16);
         a.b_cond(Cond::Eq, slow);
     }
+}
+
+/// Same arguments and status as jit_assign_ref_slot. A scalar replacement
+/// cannot allocate or queue a destructor. Keep the original arguments live
+/// until every guard passes so the bridge can handle all other writes.
+#[cfg(target_arch = "aarch64")]
+fn emit_scalar_ref_store(a: &mut Assembler, abi: &ZvalAbi, vm: &Vm<'_>) {
+    let fallback = a.label();
+    if abi.zref_fast_layout
+        && let Some((borrow, len)) = abi.zref_sources
+    {
+        a.ldr(MJ_SCR0, ARG1, 8);
+        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_rc_delta as u16);
+        for offset in [abi.zref_borrow_off, borrow, len] {
+            a.ldr(MJ_SCR1, MJ_SCR0, offset);
+            a.cbnz(MJ_SCR1, fallback);
+        }
+        a.add_imm(MJ_SCR0, MJ_SCR0, abi.zref_val_off as u16);
+        a.ldrb(MJ_SCR1, MJ_SCR0, 0);
+        a.branch_tag(MJ_SCR1, abi.scalar_tag_mask, MJ_SCR2, OutsideMask(fallback));
+        a.ldp(MJ_SCR1, MJ_SCR2, ARG2, 0);
+        a.uxtb(MJ_SCR3, MJ_SCR1);
+        a.branch_tag(
+            MJ_SCR3,
+            abi.scalar_tag_mask & !(1 << abi.tag_undef),
+            MJ_SCR4,
+            OutsideMask(fallback),
+        );
+        // The request keeps this thread's safepoint word alive. Pending
+        // work still needs the bridge's post-assignment handling.
+        a.mov_imm64(MJ_SCR3, vm.safepoint.as_ptr() as u64);
+        a.ldrb(MJ_SCR3, MJ_SCR3, 0);
+        a.cbnz_w(MJ_SCR3, fallback);
+        a.stp(MJ_SCR1, MJ_SCR2, MJ_SCR0, 0);
+        let done = a.label();
+        a.cbz(ARG3, done);
+        a.store_constant_pair(ARG2, 0, abi.raw_undef);
+        a.bind(done);
+        a.mov_imm64(RET0, 1);
+        a.ret();
+    }
+    a.bind(fallback);
+    a.mov_imm64(CALL_TMP, jit_assign_ref_slot as *const () as u64);
+    a.br(CALL_TMP);
 }
 
 fn emit_guard_scalar_slot(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, slow: Label) {
@@ -15128,6 +15269,62 @@ fn emit_slot_truth_branch(
     a.b(lbl_true);
 }
 
+/// Both headers (SCR1, SCR3) have at least SCR4 bytes. Leave the original
+/// operands intact on fallthrough for transferred buffers and long inputs.
+#[cfg(target_arch = "aarch64")]
+fn emit_inline_bytes(a: &mut Assembler, equal: Label, different: Label) {
+    use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+    let fallback = a.label();
+    a.cmp_w_imm(MJ_SCR4, 64);
+    a.b_cond(Cond::Hi, fallback);
+    for header in [MJ_SCR1, MJ_SCR3] {
+        a.ldrb(
+            MJ_SCR5,
+            header,
+            std::mem::offset_of!(PhpStringHeader, bin) as u32,
+        );
+        a.cmp_w_imm(MJ_SCR5, BUFFER_BIN as u16);
+        a.b_cond(Cond::Eq, fallback);
+    }
+    a.add_imm(ARG2, MJ_SCR1, HEADER_SIZE as u16);
+    a.add_imm(ARG3, MJ_SCR3, HEADER_SIZE as u16);
+    a.mov(ARG4, MJ_SCR4);
+    a.cmp_bytes();
+    a.b_cond(Cond::Eq, equal);
+    a.b(different);
+    a.bind(fallback);
+}
+
+/// Borrow both operands until the surrounding builtin span consumes its
+/// temporaries. Non-string arguments still require PHP argument handling.
+#[cfg(target_arch = "aarch64")]
+fn emit_string_prefix(a: &mut Assembler, abi: &ZvalAbi, abort: Label) -> Label {
+    let yes = a.label();
+    let no = a.label();
+    let done = a.label();
+    let fallback = a.label();
+    for (arg, header) in [(ARG0, MJ_SCR1), (ARG1, MJ_SCR3)] {
+        a.ldrb(MJ_SCR0, arg, 0);
+        a.cmp_w_imm(MJ_SCR0, abi.str_tag_limit as u16);
+        a.b_cond(Cond::Hs, abort);
+        a.ldr(header, arg, 8);
+    }
+    a.ldr_w(MJ_SCR4, MJ_SCR3, 16);
+    a.ldr_w(MJ_SCR5, MJ_SCR1, 16);
+    a.cmp_w(MJ_SCR4, MJ_SCR5);
+    a.b_cond(Cond::Hi, no);
+    emit_inline_bytes(a, yes, no);
+    a.b(fallback);
+    a.bind(yes);
+    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_true);
+    a.b(done);
+    a.bind(no);
+    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_false);
+    a.b(done);
+    a.bind(fallback);
+    done
+}
+
 /// Compare an already length-checked string in SCR0/SCR1 with a literal.
 /// The op array owns the string for the lifetime of the compiled code.
 fn emit_string_literal_eq(a: &mut Assembler, literal: &Zval, equal: Label) {
@@ -15135,12 +15332,41 @@ fn emit_string_literal_eq(a: &mut Assembler, literal: &Zval, equal: Label) {
     a.mov_imm64(MJ_SCR3, ptr);
     a.cmp(MJ_SCR1, MJ_SCR3);
     a.b_cond(Cond::Eq, equal);
+    #[cfg(target_arch = "aarch64")]
+    let different = {
+        let different = a.label();
+        let Zval::Str(text) = literal else {
+            unreachable!()
+        };
+        if let [byte] = text.as_bytes() {
+            use crate::kernel::string::{BUFFER_BIN, HEADER_SIZE, PhpStringHeader};
+            let fallback = a.label();
+            a.ldrb(
+                MJ_SCR4,
+                MJ_SCR1,
+                std::mem::offset_of!(PhpStringHeader, bin) as u32,
+            );
+            a.cmp_w_imm(MJ_SCR4, BUFFER_BIN as u16);
+            a.b_cond(Cond::Eq, fallback);
+            a.ldrb(MJ_SCR4, MJ_SCR1, HEADER_SIZE as u32);
+            a.cmp_w_imm(MJ_SCR4, u16::from(*byte));
+            a.b_cond(Cond::Eq, equal);
+            a.b(different);
+            a.bind(fallback);
+        } else if text.len() <= 64 {
+            a.mov_imm64(MJ_SCR4, text.len() as u64);
+            emit_inline_bytes(a, equal, different);
+        }
+        different
+    };
     a.mov(ARG0, MJ_SCR0);
     a.mov(ARG1, MJ_SCR1);
     a.mov_imm64(ARG2, tag);
     a.mov(ARG3, MJ_SCR3);
     a.call_abs(CALL_TMP, jit_str_eq_raw as *const () as usize);
     a.cbnz(RET0, equal);
+    #[cfg(target_arch = "aarch64")]
+    a.bind(different);
 }
 
 /// A literal fixes the only tag that can match. Keep the dynamic operand
@@ -15335,6 +15561,8 @@ fn emit_strict_identity(
     a.ldr_w(MJ_SCR5, MJ_SCR3, 16);
     a.cmp_w(MJ_SCR4, MJ_SCR5);
     a.b_cond(Cond::Ne, lbl_ne);
+    #[cfg(target_arch = "aarch64")]
+    emit_inline_bytes(a, lbl_eq, lbl_ne);
     a.mov(ARG0, MJ_SCR0);
     a.mov(ARG1, MJ_SCR1);
     a.mov(ARG2, MJ_SCR2);

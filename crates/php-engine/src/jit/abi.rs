@@ -95,12 +95,53 @@ pub(crate) struct ZvalAbi {
     pub(crate) zref_rc_delta: u32,
     pub(crate) zref_borrow_off: u32,
     pub(crate) zref_val_off: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub(super) zref_sources: Option<(u32, u32)>,
     /// Runtime-verified: `*(w1 as *const usize)` is the `usize` strong refcount
     /// for `Zval::Str`, `Zval::Arr`, and `Zval::Obj`.
     pub(crate) fast_rc_at_zero: bool,
 }
 
 static ZVAL_ABI: LazyLock<ZvalAbi> = LazyLock::new(ZvalAbi::detect);
+
+/// Locate the borrow flag and live length of the typed property sources.
+/// Vec guarantees a pointer, capacity and length, in unspecified order.
+/// With a nonzero reservation only the length can be zero. Decline the
+/// specialization unless both container layouts can be verified.
+#[cfg(target_arch = "aarch64")]
+fn reference_source_offsets() -> Option<(u32, u32)> {
+    use std::cell::RefCell;
+    type Sources = Vec<crate::class::PropInfoRef>;
+    let sources = RefCell::new(Sources::with_capacity(4));
+    let base = std::ptr::from_ref(&sources);
+    if size_of::<Sources>() != 3 * size_of::<usize>()
+        || size_of::<RefCell<Sources>>() != 4 * size_of::<usize>()
+        || sources.as_ptr().addr() != base.addr() + size_of::<usize>()
+    {
+        return None;
+    }
+    // The only word outside the Vec must track the RefCell borrow.
+    let flag = base.cast::<isize>();
+    let values = sources.borrow();
+    // SAFETY: the layout checks above cover all four initialized words.
+    let words = unsafe { sources.as_ptr().cast::<[usize; 3]>().read() };
+    if unsafe { flag.read() } != 1
+        || !words.contains(&values.as_ptr().addr())
+        || !words.contains(&values.capacity())
+    {
+        return None;
+    }
+    drop(values);
+    if unsafe { flag.read() } != 0 {
+        return None;
+    }
+    let len = words.iter().position(|&word| word == 0)?;
+    let borrow = std::mem::offset_of!(crate::zval::Reference, sources);
+    Some((
+        borrow as u32,
+        (borrow + (len + 1) * size_of::<usize>()) as u32,
+    ))
+}
 
 /// Native string offsets return the same immortal, interned byte strings
 /// as the VM. Copy only initialized fields, including the byte-specific
@@ -562,6 +603,8 @@ impl ZvalAbi {
             zref_rc_delta,
             zref_borrow_off,
             zref_val_off,
+            #[cfg(target_arch = "aarch64")]
+            zref_sources: reference_source_offsets(),
             fast_rc_at_zero,
         }
     }
@@ -6918,8 +6961,12 @@ pub(super) struct PropertyReadSite {
     pub(super) name: ZStr,
     pub(super) scope: Option<ClassId>,
     pub(super) cache_site: u32,
-    pub(super) entries: [std::cell::Cell<Option<(ClassId, u32)>>; 4],
+    // Native readers load [class, slot] as a pair. usize::MAX is outside
+    // the ClassId range, including when the first registered class is zero.
+    pub(super) entries: [std::cell::Cell<[usize; 2]>; PROPERTY_READ_LINES],
 }
+
+pub(super) const PROPERTY_READ_LINES: usize = 8;
 
 /// Only unresolved local receivers in frameless code need to sample
 /// successful reads. The old activation and its pinned site stay live when
@@ -6959,10 +7006,9 @@ pub(super) extern "C" fn jit_fetch_obj_r_poly(
         return 0;
     }
     let entry = &site.entries[ce.id as usize % site.entries.len()];
-    let slot = if let Some((id, slot)) = entry.get()
-        && id == ce.id
-    {
-        slot as usize
+    let [id, cached] = entry.get();
+    let slot = if id == ce.id as usize {
+        cached
     } else {
         let scope = site.scope.map(crate::class::class_by_id);
         // A speculative lookup must leave static-as-instance notices to
@@ -6984,7 +7030,7 @@ pub(super) extern "C" fn jit_fetch_obj_r_poly(
         {
             cache.insert(site.cache_site, ce.id, site.scope, info.slot);
         }
-        entry.set(Some((ce.id, info.slot)));
+        entry.set([ce.id as usize, slot]);
         slot
     };
     let Ok(props) = o.props.try_borrow() else {
