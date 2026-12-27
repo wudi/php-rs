@@ -308,6 +308,16 @@ impl Arguments {
     #[inline]
     pub(crate) fn deref_prefix<const N: usize>(&self) -> [Zval; N] {
         let storage = self.storage.as_ref().map(|s| s.borrow());
+        // Installed builtin frames normally contain a full positional prefix.
+        // Check its bounds and representation once for the entire snapshot.
+        if self.start == 0
+            && self.end >= N
+            && let Some(storage) = &storage
+            && storage.slots.is_empty()
+            && let Some(values) = storage.backing.first_chunk::<N>()
+        {
+            return std::array::from_fn(|i| values[i].deref());
+        }
         std::array::from_fn(|i| {
             self.absolute_index(i)
                 .and_then(|index| storage.as_ref()?.inspect(index, Zval::deref))
@@ -584,12 +594,28 @@ impl Arguments {
             return;
         }
         self.assert_full_view();
-        let mut storage = self.ensure_storage().borrow_mut();
-        for param in params {
+        let defaults = params.iter().map(|param| {
             let Some(crate::constexpr::CExpr::Lit(value)) = &param.default else {
                 unreachable!("plain builtin defaults are literals");
             };
-            storage.push(value.clone());
+            value.clone()
+        });
+        // Before the handler takes its shared view the frame usually owns
+        // the original SEND buffer exclusively, with space for the defaults.
+        if let Some(cell) = self.storage.as_mut().and_then(KernelRc::get_mut) {
+            let storage = cell.get_mut();
+            if storage.slots.is_empty()
+                && params.len() <= storage.backing.capacity() - storage.backing.len()
+            {
+                for value in defaults {
+                    storage.backing.push(value);
+                }
+                return;
+            }
+        }
+        let mut storage = self.ensure_storage().borrow_mut();
+        for value in defaults {
+            storage.push(value);
         }
     }
 

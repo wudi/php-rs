@@ -120,6 +120,7 @@ pub(crate) const SHORT_SUBJECT: usize = 64;
 const CACHED_SUBJECT: usize = 128;
 const SHORT_OFFSETS: usize = 8;
 const SHORT_MATCH_SLOTS: usize = 512;
+const _: () = assert!(SHORT_MATCH_SLOTS <= u16::MAX as usize);
 const _: () = assert!(CACHED_SUBJECT < u8::MAX as usize);
 const _: () = assert!(SHORT_OFFSETS <= u8::MAX as usize);
 
@@ -180,6 +181,7 @@ struct ShortMatch {
     prefix: u64,
     start: u8,
     len: u8,
+    check_utf: bool,
     result: ShortResult,
 }
 
@@ -206,12 +208,13 @@ impl ShortMatch {
     fn index(pce: &Pce, subject: &[u8], prefix: u64, start: usize) -> usize {
         let mut word = prefix ^ (subject.len() as u64).rotate_left(17);
         if subject.len() > 8 {
-            let mut rest = subject;
-            while rest.len() > 16 {
-                rest = &rest[8..];
-                word = word.rotate_left(23) ^ u64::from_le_bytes(*rest.first_chunk().unwrap());
+            // Avoid hashing the entire tail before comparing it again.
+            // Sample a middle word too when the ends do not cover the key.
+            if subject.len() > 16 {
+                let middle = &subject[subject.len() / 2 - 4..];
+                word ^= u64::from_le_bytes(*middle.first_chunk().unwrap()).rotate_left(23);
             }
-            word ^= u64::from_le_bytes(*rest.last_chunk().unwrap()).rotate_left(29);
+            word ^= u64::from_le_bytes(*subject.last_chunk().unwrap()).rotate_left(29);
         }
         // Mix aligned pattern addresses and subject bytes before selecting
         // the set. The index alone never establishes equality.
@@ -822,6 +825,15 @@ struct Matcher<'a> {
     subject: &'a [u8],
 }
 
+/// Store the result with exactly the search mode used by the probe. A
+/// validating PCRE search and a direct JIT search can have different limits.
+#[derive(Clone, Copy)]
+struct MatchSlot {
+    index: u16,
+    start: u8,
+    check_utf: bool,
+}
+
 impl Globals {
     /// Probe the recent way first. On a miss return the older slot for
     /// replacement, so a stream of new subjects cannot evict a hot neighbor.
@@ -833,11 +845,19 @@ impl Globals {
         options: u32,
         start: usize,
         project: impl Fn(&ShortResult) -> T,
-    ) -> (Option<usize>, Option<T>) {
-        // JIT patterns needing UTF validation use the ordinary match path.
-        if subject.len() > CACHED_SUBJECT || (pce.jit && options != PCRE2_NO_UTF_CHECK) {
+    ) -> (Option<MatchSlot>, Option<T>) {
+        if subject.len() > CACHED_SUBJECT || start > subject.len() {
             return (None, None);
         }
+        debug_assert!(matches!(options, 0 | PCRE2_NO_UTF_CHECK));
+        let check_utf = options == 0;
+        let slot = |index| {
+            Some(MatchSlot {
+                index: index as u16,
+                start: start as u8,
+                check_utf,
+            })
+        };
         let prefix = ShortMatch::prefix(subject);
         let set = ShortMatch::index(pce, subject, prefix, start);
         let way = &mut self.recent_way[set];
@@ -846,6 +866,7 @@ impl Globals {
             let entry = self.short_matches[i].as_ref()?;
             // Weak reserves the address even after cache eviction.
             (std::ptr::eq(entry.pattern.as_ptr(), pce)
+                && entry.check_utf == check_utf
                 && usize::from(entry.start) == start
                 && usize::from(entry.len) == subject.len()
                 && entry.prefix == prefix
@@ -854,26 +875,21 @@ impl Globals {
                 .then(|| project(&entry.result))
         };
         if let Some(result) = lookup(first) {
-            return (Some(first), Some(result));
+            return (slot(first), Some(result));
         }
         *way ^= 1;
-        (Some(first ^ 1), lookup(first ^ 1))
+        (slot(first ^ 1), lookup(first ^ 1))
     }
 
-    fn store_match(
-        &mut self,
-        i: usize,
-        pce: &Pce,
-        subject: &[u8],
-        start: usize,
-        result: ShortResult,
-    ) {
+    fn store_match(&mut self, slot: MatchSlot, pce: &Pce, subject: &[u8], result: ShortResult) {
+        let i = usize::from(slot.index);
         let prefix = ShortMatch::prefix(subject);
         let entry = self.short_matches[i].get_or_insert_with(|| ShortMatch {
             pattern: pce.identity.clone(),
             prefix,
-            start: 0,
-            len: 0,
+            start: slot.start,
+            len: subject.len() as u8,
+            check_utf: slot.check_utf,
             result,
         });
         if !std::ptr::eq(entry.pattern.as_ptr(), pce) {
@@ -885,7 +901,8 @@ impl Globals {
         }
         entry.prefix = prefix;
         entry.len = subject.len() as u8;
-        entry.start = start as u8;
+        entry.start = slot.start;
+        entry.check_utf = slot.check_utf;
         entry.result = result;
     }
 
@@ -1005,7 +1022,7 @@ impl ReplacementSpans {
                         len: run.len as u8,
                     }
                 };
-                g.store_match(i, &pce, subject, 0, result);
+                g.store_match(i, &pce, subject, result);
             }
             Some(run)
         })
@@ -1141,7 +1158,7 @@ impl Globals {
             } else {
                 ShortResult::Matched
             };
-            self.store_match(i, pce, subject, 0, result);
+            self.store_match(i, pce, subject, result);
         }
         Some(matched)
     }
@@ -1210,7 +1227,7 @@ pub(crate) fn fast_preg_match_matches(
     let rc = m.first(start_offset as usize, options);
     let remember = |result| {
         if let Some(i) = index {
-            with_g(|g| g.store_match(i, &pce, subject, start_offset as usize, result));
+            with_g(|g| g.store_match(i, &pce, subject, result));
         }
     };
     if rc == PCRE2_ERROR_NOMATCH {
@@ -1266,7 +1283,7 @@ impl<'a> Matcher<'a> {
                 && !matches!(first, Some(ShortResult::Spans { .. }))
                 && let Some(result) = matcher.md.short_result(count)
             {
-                g.store_match(i, pce, subject, start, result);
+                g.store_match(i, pce, subject, result);
             }
             (matcher, count, None)
         })

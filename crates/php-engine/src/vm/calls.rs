@@ -2842,7 +2842,7 @@ impl Vm<'_> {
     /// These handlers need the complete positional signature check, including
     /// callable visibility. Keep the caller on top until that check finishes.
     fn checked_builtin_result(&self, call: &Call, method: Option<FuncRef>) -> Option<Zval> {
-        use crate::builtins::{array, pcre};
+        use crate::builtins::{array, pcre, string};
         use crate::func::BuiltinFn;
 
         let FuncBody::Builtin(handler) = call.func.body else {
@@ -2856,6 +2856,16 @@ impl Vm<'_> {
                 && !crate::mem::overflow_pending()
         };
         match &*call.args {
+            [Zval::Str(query), Zval::Ref(out)]
+                if std::ptr::fn_addr_eq(handler, string::parse_str as BuiltinFn)
+                    && can_omit()
+                    && !out.has_sources()
+                    && super::execute::slot_is_safe_overwrite(&out.borrow()) =>
+            {
+                let result = string::short_query(self, query)?;
+                out.set(Zval::arr(result));
+                Some(Zval::Null)
+            }
             [Zval::Obj(callback), Zval::Arr(input)]
                 if std::ptr::fn_addr_eq(handler, array::array_map as BuiltinFn) && can_omit() =>
             {
@@ -5284,19 +5294,26 @@ impl Vm<'_> {
         if array.len() != 2 {
             return None;
         }
-        let name = array.query_int(1, |v| match v {
-            Zval::Str(s) if find_double_colon(s).is_none() => Some(s.clone()),
-            _ => None,
+        // Materialize only the lookup bytes. Keeping a PHP string owner
+        // across the receiver probe would add a retain and release per call.
+        let mut buffer = [0; 64];
+        let len = array.query_int(1, |v| {
+            let Zval::Str(name) = v else { return None };
+            let dst = buffer.get_mut(..name.len())?;
+            if find_double_colon(name).is_some() {
+                return None;
+            }
+            dst.copy_from_slice(name);
+            dst.make_ascii_lowercase();
+            Some(dst.len())
         })??;
         array.query_int(0, |v| {
             let Zval::Obj(receiver) = v else { return None };
             let ce = receiver.ce();
-            if receiver.gc_idx.get() == 0 || ce.has_internal_handlers || name.len() > 64 {
+            if receiver.gc_idx.get() == 0 || ce.has_internal_handlers {
                 return None;
             }
-            let mut buffer = [0; 64];
-            let lc = super::lowercase_lookup_name(&name, &mut buffer);
-            let method = ce.methods.get(lc.as_ref())?;
+            let method = ce.methods.get(&buffer[..len])?;
             // CHANGED can select a different private method in the caller.
             // The pending builtin's caller is still the top frame here.
             (method.flags & (acc::ABSTRACT | acc::CHANGED) == 0

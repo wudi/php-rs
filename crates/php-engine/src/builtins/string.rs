@@ -2146,6 +2146,12 @@ fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, depth: usize) -> bool {
     // ignore leading spaces in the variable name
     let name = &name[name.iter().take_while(|&&c| c == b' ').count()..];
+    if memchr::memchr3(b' ', b'.', b'[', name).is_none() {
+        if !name.is_empty() {
+            root.set(Key::from_bytes(name), val.clone());
+        }
+        return true;
+    }
     // spaces and dots in the base name become underscores
     let mut base = name.to_vec();
     for c in base.iter_mut() {
@@ -2248,14 +2254,33 @@ pub(crate) enum DataKind {
     String,
 }
 
+/// Cookie names are literal. Query names usually need no decoding and can
+/// stay borrowed until registration has copied the key.
+fn input_pair(pair: &[u8], cookie: bool) -> Option<(Cow<'_, [u8]>, &[u8])> {
+    let eq = memchr::memchr(b'=', pair);
+    let (name, value) = eq.map_or((pair, &[][..]), |i| (&pair[..i], &pair[i + 1..]));
+    let name = if cookie {
+        let name = name.trim_ascii_start();
+        if eq.is_some() && name.is_empty() {
+            return None;
+        }
+        Cow::Borrowed(name)
+    } else if let Some(start) = memchr::memchr2(b'%', b'+', name) {
+        Cow::Owned(decode_from(name, true, start))
+    } else {
+        Cow::Borrowed(name)
+    };
+    Some((name, value))
+}
+
 pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: DataKind) {
-    let seps = match kind {
-        DataKind::Cookie => b";".to_vec(),
+    let seps: Cow<'_, [u8]> = match kind {
+        DataKind::Cookie => Cow::Borrowed(b";"),
         _ => vm
             .ini
             .get(b"arg_separator.input".as_slice())
-            .map(|v| v.to_vec())
-            .unwrap_or_else(|| b"&".to_vec()),
+            .map(|v| Cow::Owned(v.to_vec()))
+            .unwrap_or(Cow::Borrowed(b"&")),
     };
     let max_vars = vm
         .ini
@@ -2288,28 +2313,10 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
             vm.warn(format!("{f}(): {m}"));
             break;
         }
-        let eq = pair.iter().position(|&c| c == b'=');
-        let mut name = match eq {
-            Some(e) => &pair[..e],
-            None => pair,
+        let Some((name, value)) = input_pair(pair, cookie) else {
+            continue;
         };
-        if cookie {
-            // "needed for multi-cookie header where ; can be followed by a space"
-            name = name.trim_ascii_start();
-            if eq.is_some() && name.is_empty() {
-                continue;
-            }
-        }
-        let value = match eq {
-            Some(e) => url_decode(&pair[e + 1..], !cookie),
-            None => Vec::new(),
-        };
-        // the name of a cookie is not decoded
-        let name = if cookie {
-            name.to_vec()
-        } else {
-            url_decode(name, true)
-        };
+        let value = url_decode(value, !cookie);
         if let Some(source) = source {
             super::filter::register_form_input(
                 vm,
@@ -2644,10 +2651,34 @@ fn write_upload(_filename: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn parse_str(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+/// A bounded query cannot exceed the default 1000 input variables. With
+/// default filtering and separators no PHP diagnostic or callback is needed.
+/// Keep decoding and name normalization identical to treat_data.
+pub(crate) fn short_query(vm: &Vm, input: &[u8]) -> Option<ZArray> {
+    if input.len() > 256
+        || vm.ini.contains_key(b"arg_separator.input".as_slice())
+        || vm.ini.contains_key(b"max_input_vars".as_slice())
+        || vm.ini.contains_key(b"filter.default".as_slice())
+        || !crate::mem::has_reference_headroom()
+    {
+        return None;
+    }
+    let mut result = ZArray::new();
+    for pair in input.split(|&c| c == b'&').filter(|p| !p.is_empty()) {
+        let (name, value) = input_pair(pair, false)?;
+        register_variable(
+            &mut result,
+            &name,
+            &Zval::Str(url_decode_string(value, true)),
+            0,
+        );
+    }
+    Some(result)
+}
+
+pub(crate) fn parse_str(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let input = s(args, 0);
-    let output = args.get(1);
-    let Some(Zval::Ref(r)) = output.as_deref() else {
+    let Some(r) = args.reference_at(1) else {
         return Zval::Null;
     };
     // try_array_init always installs a fresh array, discarding any
