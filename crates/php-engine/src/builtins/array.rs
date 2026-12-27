@@ -159,9 +159,8 @@ pub(crate) fn array_values_from(a: ArrayHandle) -> Zval {
 
 fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // array.c:4346: the total is checked before anything is copied
-    let count: u64 = args
-        .iter()
-        .map(|a| a.deref().as_arr().map_or(0, |a| a.len() as u64))
+    let count: u64 = (0..args.len())
+        .map(|i| arg(args, i).as_arr().map_or(0, |a| a.len() as u64))
         .sum();
     if count >= HT_MAX_SIZE {
         vm.plain_error(format!(
@@ -173,8 +172,8 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // two arguments need no numeric-key renumbering. Preserve its references,
     // internal cursor and next-free index, just as PHP's ZVAL_COPY does.
     if args.len() == 2 {
-        let left = args.at(0).deref();
-        let right = args.at(1).deref();
+        let left = arg(args, 0);
+        let right = arg(args, 1);
         if let (Zval::Arr(left), Zval::Arr(right)) = (left, right) {
             let candidate = if left.is_empty() {
                 Some(right)
@@ -203,23 +202,29 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     let mut out = ZArray::with_capacity(count as usize);
-    for a in args.iter() {
-        if let Zval::Arr(a) = a.deref() {
-            a.for_each_entry(|k, v| {
-                // array.c:4165: a lone reference in the source is unwrapped
-                let v = crate::array::unref_copy(v);
-                match k {
-                    Key::Int(_) => {
-                        out.push(v);
-                    }
-                    k => {
-                        out.set(k.clone(), v);
-                    }
-                }
-            });
+    for i in 0..args.len() {
+        if let Some(Zval::Arr(a)) = args.deref_value(i) {
+            merge_into(&mut out, &a);
         }
     }
     Zval::arr(out)
+}
+
+/// Numeric keys are renumbered, including across holes. Packed unpacking
+/// already implements array.c:4165's rule for lone and shared references.
+pub(crate) fn merge_into(out: &mut ZArray, input: &ZArray) {
+    if out.unpack_packed(input) {
+        return;
+    }
+    input.for_each_entry(|k, v| {
+        let v = crate::array::unref_copy(v);
+        match k {
+            Key::Int(_) => {
+                out.push(v);
+            }
+            Key::Str(_) => out.set(k.clone(), v),
+        }
+    });
 }
 
 fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<usize>) -> bool {
@@ -670,7 +675,7 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         if a.is_packed() && n == a.used() {
             if n == 1
-                && let Some((_, value)) = a.map_input_at(0)
+                && let Some(value) = a.query_entry_at(0, |_, v| v.deref())
             {
                 let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
                     return Zval::Null;
@@ -679,7 +684,7 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
             let mut out = ZArray::with_capacity(n);
             for position in 0..n {
-                let Some((_, value)) = a.map_input_at(position) else {
+                let Some(value) = a.query_entry_at(position, |_, v| v.deref()) else {
                     continue;
                 };
                 let Some(r) = vm.invoke_call_fixed(&call, [value]) else {
@@ -3166,7 +3171,7 @@ fn array_uintersect_uassoc(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 // php_range_process_input's return codes, which are ordered so that
 // `>= IS_STRING` means "string-ish" (array.c:2933)
 /// `HT_MAX_SIZE` on a 64-bit build (types.h:470).
-const HT_MAX_SIZE: u64 = 0x4000_0000;
+pub(crate) const HT_MAX_SIZE: u64 = 0x4000_0000;
 
 /// `HT_MIN_SIZE` (types.h:453).
 const HT_MIN_SIZE: u64 = 8;

@@ -50,3 +50,17 @@ $c = $a;
 $b = array_merge([], $a);
 $b['x'] = 2;
 var_dump($x, $a, $b, $c);
+
+$shared = 'shared';
+$lone = 'lone';
+$left = ['remove', &$shared, &$lone, 'tail'];
+unset($left[0], $lone);
+$right = [1, 2, 3];
+unset($right[1]);
+for ($i = 0; $i < 128; ++$i) {
+    $merged = array_merge($left, $right);
+}
+$merged[0] = 'updated';
+$merged[1] = 'copy';
+$merged[] = 'appended';
+var_dump($left, $merged, $shared, array_merge($left, ['k' => 1], $right, ['k' => 2]));

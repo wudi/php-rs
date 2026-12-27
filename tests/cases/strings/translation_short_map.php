@@ -28,3 +28,8 @@ class Replacement {
 }
 $rules = ['a' => new Replacement, 'b' => 'other'];
 var_dump(translate_short('none', $rules), translate_short('aa', $rules));
+foreach ([["\0" => 'zero', '&' => 'and'], ["\0" => '&', '&' => 'and', "\xff" => 'high']] as $rules) {
+    foreach (["plain", "\xff&\0", str_repeat('p', 64) . "&\0\xff"] as $text) {
+        echo bin2hex(translate_short($text, $rules)), "\n";
+    }
+}

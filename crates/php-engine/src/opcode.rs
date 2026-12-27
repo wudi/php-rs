@@ -2029,11 +2029,17 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             builtin,
         };
     }
-    if let [first, init, send, call, ..] = &ops[..]
+    // A string cast is an identity only for the plain strings accepted by
+    // the evaluator. A namespace fallback is a candidate until the request's
+    // function cache confirms the actual builtin.
+    if let [first, init, tail @ ..] = &ops[..]
         && first.code == Opcode::Recv
         && first.result == Operand::Cv(0)
-        && init.code == Opcode::InitFcallByName
-        && let Operand::Const(name) = init.op2
+        && let Operand::Const(name) = match init.code {
+            Opcode::InitFcallByName => init.op2,
+            Opcode::InitNsFcallByName => init.op1,
+            _ => Operand::Unused,
+        }
         && let Some(Zval::Str(name)) = payload.literals.get(name as usize)
         && let Some(
             builtin @ (crate::func::FastBuiltin::Strtolower
@@ -2041,21 +2047,35 @@ fn detect_leaf_plan(payload: &OpArray) -> LeafPlan {
             | crate::func::FastBuiltin::Rawurldecode
             | crate::func::FastBuiltin::Urldecode),
         ) = crate::func::FastBuiltin::from_name(name.as_bytes())
-        && matches!(
-            send.code,
-            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-        )
-        && send.op1 == first.result
-        && send.op2.is_unused()
-        && send.ext & crate::compile::expr::SEND_ARGS == 1
-        && call.code == Opcode::DoFcall
-        && matches!(call.result, Operand::Tmp(_))
-        && returns(4, call.result)
     {
-        return LeafPlan::StringUnaryTransform {
-            call_ip: 1,
-            builtin,
+        let (input, tail, return_ip) = match tail {
+            [cast, rest @ ..]
+                if cast.code == Opcode::Cast
+                    && cast.ext == crate::compile::expr::CAST_STRING
+                    && cast.op1 == first.result
+                    && matches!(cast.result, Operand::Tmp(_)) =>
+            {
+                (cast.result, rest, 5)
+            }
+            _ => (first.result, tail, 4),
         };
+        if let [send, call, ..] = tail
+            && matches!(
+                send.code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            )
+            && send.op1 == input
+            && send.op2.is_unused()
+            && send.ext & crate::compile::expr::SEND_ARGS == 1
+            && call.code == Opcode::DoFcall
+            && matches!(call.result, Operand::Tmp(_))
+            && returns(return_ip, call.result)
+        {
+            return LeafPlan::StringUnaryTransform {
+                call_ip: 1,
+                builtin,
+            };
+        }
     }
     if let [first, second, third, init, send_a, send_b, send_c, call, ..] = &ops[..]
         && first.code == Opcode::Recv

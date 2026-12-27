@@ -167,7 +167,10 @@ impl Arguments {
             storage.values.borrow_mut().clear();
             // A refill replaces the backing unconditionally. Only the slot
             // metadata is reusable, so release the completed call's charge.
-            *storage.backing.borrow_mut() = ArgumentValues::default();
+            let mut backing = std::mem::take(&mut *storage.backing.borrow_mut());
+            // The values were moved to ValueSlots at entry. All later
+            // pushes also placed only Undef placeholders in the backing.
+            backing.clamp_frame_len(0);
             self.start = 0;
             self.end = usize::MAX;
             return true;
@@ -228,6 +231,13 @@ impl Arguments {
             .borrow()
             .get(index)
             .map(ValueSlot::value_type)
+    }
+
+    /// Copy an argument with its reference wrapper, without promoting the
+    /// slot to an escaping read. The copy can outlive a reentrant coercion.
+    #[inline]
+    pub(crate) fn copy_value(&self, index: usize) -> Option<Zval> {
+        self.with_slots(|slots| slots.get(index).map(ValueSlot::to_value))
     }
 
     #[inline]

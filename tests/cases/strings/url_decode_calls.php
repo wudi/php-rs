@@ -39,3 +39,29 @@ if (true) {
     function rawurldecode($v) { return 'local:' . $v; }
 }
 var_dump(queryKey('a%20b=c'), decode('a+b'));
+
+// A cached unary callback can omit a string cast only on strings. Preserve
+// the conversion point and observe writes to later references.
+$decode = static fn($v): string => urldecode((string) $v);
+$lower = static fn(string $v): string => strtolower($v);
+for ($i = 0; $i < 128; ++$i) {
+    array_map($decode, ['a+b', 'c%2Bd']);
+    array_map($lower, ['ALPHA', 'beta']);
+}
+class ChangeNext {
+    public function __construct(private string &$next) {}
+    public function __toString(): string {
+        $this->next = 'changed+later';
+        return 'object%21';
+    }
+}
+$next = 'before';
+var_dump(array_map($decode, ['x+y', new ChangeNext($next), &$next, 123]));
+var_dump(array_map($lower, ['name' => 'ONE', 8 => 'TWO', 'unchanged']));
+$local = static fn($v): string => rawurldecode((string) $v);
+var_dump(array_map($local, ['%21', '%22']));
+try {
+    array_map(static fn($v): int => urldecode((string) $v), ['42', 'x']);
+} catch (\TypeError $e) {
+    echo "return type error\n";
+}

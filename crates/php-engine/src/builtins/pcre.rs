@@ -117,6 +117,7 @@ struct Globals {
     mru: Vec<(ZStr, Rc<Pce>)>,
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
+    applied_limits: Option<(u32, u32, bool)>,
     jit_stack: *mut pcre2_jit_stack_8,
     /// `char_tables`: locale name -> `pcre2_maketables()`. Never freed: a
     /// compiled code keeps the pointer (`re->tables`) for its whole life.
@@ -143,6 +144,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                 mru: Vec::with_capacity(16),
                 cctx,
                 mctx,
+                applied_limits: None,
                 jit_stack,
                 tables: Vec::new(),
             }
@@ -153,7 +155,22 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
 
 pub(super) fn ini_long(vm: &Vm, name: &[u8], def: i64) -> i64 {
     match vm.ini.get(name) {
-        Some(v) => to_long(&Zval::Str(v.clone())),
+        Some(v) => {
+            // Short unsigned decimal INI values fit exactly. Leave signs,
+            // whitespace, exponents and numeric prefixes to PHP conversion.
+            let bytes = v.as_bytes();
+            if bytes.len() <= 18 {
+                let mut n = 0i64;
+                for &byte in bytes {
+                    if !byte.is_ascii_digit() {
+                        return to_long(&Zval::Str(v.clone()));
+                    }
+                    n = n * 10 + i64::from(byte - b'0');
+                }
+                return n;
+            }
+            to_long(&Zval::Str(v.clone()))
+        }
         None => def,
     }
 }
@@ -165,6 +182,9 @@ fn ini_jit(vm: &Vm) -> bool {
     match vm.ini.get(b"pcre.jit".as_slice()) {
         Some(v) => {
             let b = v.as_bytes();
+            if b == b"1" {
+                return true;
+            }
             !(b.is_empty()
                 || b == b"0"
                 || b.eq_ignore_ascii_case(b"off")
@@ -182,17 +202,23 @@ fn ini_jit(vm: &Vm) -> bool {
 
 /// The match context with the current INI limits applied.
 fn mctx(vm: &Vm) -> *mut pcre2_match_context_8 {
-    let bt = ini_long(vm, b"pcre.backtrack_limit", 1000000);
-    let rl = ini_long(vm, b"pcre.recursion_limit", 100000);
+    let bt = ini_long(vm, b"pcre.backtrack_limit", 1000000) as u32;
+    let rl = ini_long(vm, b"pcre.recursion_limit", 100000) as u32;
     let jit = ini_jit(vm);
     with_g(|g| unsafe {
-        pcre2_set_match_limit_8(g.mctx, bt as u32);
-        pcre2_set_depth_limit_8(g.mctx, rl as u32);
+        // This thread can serve several VMs. Compare the live settings
+        // on every match, including after nested calls.
+        if g.applied_limits == Some((bt, rl, jit)) {
+            return g.mctx;
+        }
+        pcre2_set_match_limit_8(g.mctx, bt);
+        pcre2_set_depth_limit_8(g.mctx, rl);
         if jit && !g.jit_stack.is_null() {
             pcre2_jit_stack_assign_8(g.mctx, None, g.jit_stack as *mut libc::c_void);
         } else {
             pcre2_jit_stack_assign_8(g.mctx, None, std::ptr::null_mut());
         }
+        g.applied_limits = Some((bt, rl, jit));
         g.mctx
     })
 }

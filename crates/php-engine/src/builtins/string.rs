@@ -2705,7 +2705,12 @@ fn translate_byte_keys(input: &ZStr, map: &ZArray) -> Option<Zval> {
         if all_1byte_str {
             let src = input.as_bytes();
             let active = &keys[..count];
-            let Some(mut pos) = src.iter().position(|b| active.contains(b)) else {
+            let first = match active {
+                [a, b] => memchr::memchr2(*a, *b, src),
+                [a, b, c] => memchr::memchr3(*a, *b, *c, src),
+                _ => src.iter().position(|b| active.contains(b)),
+            };
+            let Some(mut pos) = first else {
                 return Some(Zval::Str(input.clone()));
             };
             let mut vals: [Option<ZStr>; 8] = [const { None }; 8];

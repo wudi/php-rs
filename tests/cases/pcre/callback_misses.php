@@ -29,3 +29,13 @@ class OldCount {
 }
 $count = new OldCount;
 var_dump(replaceText('/x/', $collect, 'abc', $count), $alias);
+
+// Reusing a compiled pattern must still apply the current match limits.
+$original = ini_get('pcre.backtrack_limit');
+$pattern = '/(*NO_JIT)^(a+)+$/';
+foreach (['100000', '1', '1', '100000'] as $limit) {
+    ini_set('pcre.backtrack_limit', $limit);
+    var_dump(preg_match($pattern, 'aaaaa!'), preg_last_error());
+    var_dump(preg_replace_callback($pattern, static fn($m) => 'matched', 'aaaaa!'), preg_last_error());
+}
+ini_set('pcre.backtrack_limit', $original);

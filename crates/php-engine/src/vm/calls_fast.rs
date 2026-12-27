@@ -655,6 +655,49 @@ impl Vm<'_> {
         Some(value)
     }
 
+    /// Share the checked string-only leaf between positional calls and
+    /// callbacks. No conversion, reference or return check may enter PHP.
+    pub(super) fn string_transform_leaf(
+        &self,
+        fi: usize,
+        func: &FuncRef,
+        result: Operand,
+        call_ip: u32,
+        builtin: FastBuiltin,
+        value: &Zval,
+    ) -> Option<Zval> {
+        let [param] = func.params.as_slice() else {
+            return None;
+        };
+        let Zval::Str(s) = value else { return None };
+        if param.by_ref
+            || param.default.is_some()
+            || param.variadic
+            || param
+                .ty
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
+            || func
+                .ret_type
+                .as_ref()
+                .is_some_and(|ty| !ty.accepts_scalar(crate::zval::Ty::String))
+            || !crate::mem::has_string_result_headroom(s.len())
+        {
+            return None;
+        }
+        self.check_leaf_frame(fi, func, result)?;
+        let inner = func.op_array()?.cached_function(call_ip as usize)?;
+        if inner.fast_builtin() != Some(builtin)
+            || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
+            || !self.bundled_function_semantics(&inner)
+            || !inner.accepts_positional_values(1)
+        {
+            return None;
+        }
+        let value = self.eval_fast_fused_builtin(builtin, &[value])?;
+        self.guard_builtin_oom(value)
+    }
+
     /// Both callers validated the positional sends and the plan's arity.
     #[inline(always)]
     fn try_value_leaf(
@@ -759,48 +802,14 @@ impl Vm<'_> {
             return Some(value);
         }
         if let crate::opcode::LeafPlan::StringUnaryTransform { call_ip, builtin } = plan {
-            if sends.len() != 1
-                || func.params.len() != 1
-                || func.params[0].by_ref
-                || func.params[0].default.is_some()
-                || func.params[0].variadic
-            {
-                return None;
-            }
-            self.check_leaf_frame(fi, func, result)?;
-            let oa = func.op_array()?;
-            let inner = oa.cached_function(call_ip as usize)?;
-            if inner.fast_builtin() != Some(builtin)
-                || inner.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) != 0
-                || !self.bundled_function_semantics(&inner)
-                || !inner.accepts_positional_values(1)
-            {
-                return None;
-            }
+            let [send] = sends else { return None };
             let frame = &self.frames[fi];
-            let value = match sends[0].op1 {
+            let value = match send.op1 {
                 Operand::Cv(i) => &frame.slots[i as usize],
                 Operand::Const(i) => &frame.oa.as_ref()?.literals[i as usize],
                 _ => return None,
             };
-            if !matches!(value, Zval::Str(_))
-                || func.params[0]
-                    .ty
-                    .as_ref()
-                    .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
-            {
-                return None;
-            }
-            let value = self.eval_fast_fused_builtin(builtin, &[value])?;
-            let value = self.guard_builtin_oom(value)?;
-            if func
-                .ret_type
-                .as_ref()
-                .is_some_and(|ty| !ty.accepts_scalar(value.ty()))
-            {
-                return None;
-            }
-            return Some(value);
+            return self.string_transform_leaf(fi, func, result, call_ip, builtin, value);
         }
         if let crate::opcode::LeafPlan::StringSubstring { call_ip, args } = plan {
             let count = args as usize;
@@ -3069,25 +3078,13 @@ impl Vm<'_> {
             (FastBuiltin::ArrayMerge, [Zval::Arr(a), Zval::Arr(b)])
                 if !a.is_empty() && !b.is_empty() =>
             {
-                let mut out = ZArray::with_capacity(a.len() + b.len());
-                a.for_each_entry(|k, v| {
-                    let v = crate::array::unref_copy(v);
-                    match k {
-                        Key::Int(_) => {
-                            out.push(v);
-                        }
-                        Key::Str(_) => out.set(k.clone(), v),
-                    }
-                });
-                b.for_each_entry(|k, v| {
-                    let v = crate::array::unref_copy(v);
-                    match k {
-                        Key::Int(_) => {
-                            out.push(v);
-                        }
-                        Key::Str(_) => out.set(k.clone(), v),
-                    }
-                });
+                let count = a.len() as u64 + b.len() as u64;
+                if count >= crate::builtins::array::HT_MAX_SIZE {
+                    return None;
+                }
+                let mut out = ZArray::with_capacity(count as usize);
+                crate::builtins::array::merge_into(&mut out, a);
+                crate::builtins::array::merge_into(&mut out, b);
                 Some(Zval::arr(out))
             }
             (FastBuiltin::ArrayKeyFirst, [Zval::Arr(a)]) => {

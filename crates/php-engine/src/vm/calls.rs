@@ -3589,7 +3589,7 @@ impl Vm<'_> {
             };
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
-            let v = self.frames[idx].args.at(i).to_value();
+            let v = self.frames[idx].args.copy_value(i).unwrap();
             let declared_native_ref = by_ref && !bundled;
             let dereferenced;
             let checked = if declared_native_ref
@@ -4328,6 +4328,17 @@ impl Vm<'_> {
             && (self.stack_limit == 0 || crate::vm::stack_position() > self.stack_limit)
         {
             let fi = self.frames.len() - 1;
+            if let [value @ Zval::Str(_)] = args.as_slice()
+                && let crate::opcode::LeafPlan::StringUnaryTransform { call_ip, builtin } =
+                    oa.leaf_plan()
+                && call.this.is_none()
+                && func.flags & acc::FAKE_CLOSURE == 0
+                && oa.statics.is_empty()
+                && let Some(result) =
+                    self.string_transform_leaf(fi, func, Operand::Unused, call_ip, builtin, value)
+            {
+                return Some(result);
+            }
             let scope = func
                 .scope
                 .map(|sid| self.resolve_scope_ce(fi, sid, call.called_scope.as_ref()));
