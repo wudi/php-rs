@@ -555,7 +555,12 @@ impl OpArrayJit {
 
     /// Recompile cold sites first. When the same code keeps materializing
     /// frames, keep it alive but route new calls through the framed tier.
-    pub(crate) fn note_frameless_materialize(&self, vm: &Vm<'_>, meta: &abi::FramelessMeta) {
+    pub(crate) fn note_frameless_materialize(
+        &self,
+        vm: &Vm<'_>,
+        meta: &abi::FramelessMeta,
+        ip: usize,
+    ) {
         let refresh = {
             let state = self.frameless_state.borrow();
             let FramelessState::Compiled(f) = &*state else {
@@ -564,7 +569,11 @@ impl OpArrayJit {
             if self.frameless_pause.get() != 0 || !std::ptr::eq(f.meta.as_ref(), meta) {
                 return;
             }
-            let exits = meta.exit_score.get() + Self::EXIT_COST;
+            let before = meta.exit_score.get();
+            let exits = before + Self::EXIT_COST;
+            let mut run = meta.exit_run.get();
+            let repeated = run.record(ip, before, exits);
+            meta.exit_run.set(run);
             meta.exit_score.set(exits);
             if exits == Self::EXIT_COST {
                 // Native returns cleared the previous exits, including a
@@ -572,7 +581,9 @@ impl OpArrayJit {
                 meta.retry_delay.set(0);
             }
             let can_refresh = self.frameless_recompiles.get() < 2;
-            if exits < Self::EXIT_THRESHOLD {
+            // A deterministic exit rebuilds the same frame chain on every
+            // invocation. Check for newly warmed sites before pausing it.
+            if !repeated && exits < Self::EXIT_THRESHOLD {
                 // Direct native calls skip get_or_compile_frameless. Sample
                 // their misses too, even if other paths keep paying down the
                 // exit score before the pause threshold is reached.
@@ -680,6 +691,7 @@ impl OpArrayJit {
             f.meta
                 .exit_score
                 .set(Self::EXIT_THRESHOLD - 2 * Self::EXIT_COST);
+            f.meta.exit_run.set(Default::default());
             self.frameless_entry.set(f.entry as usize);
         }
     }
@@ -3553,6 +3565,56 @@ mod tests {
     }
 
     #[test]
+    fn repeated_exit_run_requires_same_site_and_no_native_return() {
+        let mut run = super::abi::ExitRun::default();
+        assert!(!run.record(3, 0, 2));
+        assert!(!run.record(3, 2, 4));
+        assert!(!run.record(7, 4, 6));
+        assert!(!run.record(7, 6, 8));
+        // A native return pays down one unit, breaking the run.
+        assert!(!run.record(7, 7, 9));
+        assert!(!run.record(7, 9, 11));
+        assert!(!run.record(7, 11, 13));
+        assert!(run.record(7, 13, 15));
+    }
+
+    #[test]
+    fn unresolved_literal_instanceof_stays_native_and_observes_late_aliases() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class BaseType {}
+                class DerivedType extends BaseType {}
+                function accepts($value) {
+                    if ($value instanceof FutureAlias) return 1;
+                    return 0;
+                }
+                $obj = new DerivedType;
+                $hits = 0;
+                for ($i = 0; $i < 100; ++$i) $hits += accepts($obj);
+                class_alias(BaseType::class, 'futurealias');
+                echo $hits, accepts($obj), accepts(new stdClass);
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"010");
+        let jit = vm.functions[b"accepts".as_slice()]
+            .op_array()
+            .unwrap()
+            .jit();
+        assert_ne!(jit.frameless_entry.get(), 0);
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing native entry");
+        };
+        assert_eq!(f.meta.exit_score.get(), 0);
+    }
+
+    #[test]
     fn frequent_side_exits_pause_even_with_native_returns() {
         let _request = crate::RequestGuard::begin();
         let mut vm = crate::Vm::new();
@@ -3697,9 +3759,9 @@ mod tests {
             let delay = f.meta.retry_delay.get();
             jit.retry_frameless();
             assert_eq!(jit.frameless_entry.get(), f.entry as usize);
-            jit.note_frameless_materialize(&vm, &f.meta);
+            jit.note_frameless_materialize(&vm, &f.meta, 0);
             assert_eq!(jit.frameless_entry.get(), f.entry as usize);
-            jit.note_frameless_materialize(&vm, &f.meta);
+            jit.note_frameless_materialize(&vm, &f.meta, 0);
             assert_eq!(jit.frameless_entry.get(), 0);
             assert_eq!(jit.frameless_pause.get(), delay.saturating_mul(2));
         }

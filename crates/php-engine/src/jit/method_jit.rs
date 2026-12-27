@@ -741,6 +741,7 @@ pub(crate) fn compile_frameless_method(
         fe_iter_tmps: fe_iter_tmps.clone().into_boxed_slice(),
         pending_outer: Vec::new(),
         exit_score: std::cell::Cell::new(0),
+        exit_run: Default::default(),
         retry_delay: std::cell::Cell::new(0),
     });
     let meta_ptr = (&*meta as *const FramelessMeta) as usize;
@@ -907,11 +908,18 @@ fn emit_method_code(
             a.mov(MJ_THIS, ARG3);
             a.mov(MJ_TIMEOUT, ARG4);
             store_out_ret(&mut a, ARG5);
-            a.mov_imm64(MJ_SCR0, 0xFFFF_FFFF);
-            a.and(MJ_SCR1, ARG1, MJ_SCR0);
-            store_fi_or_depth(&mut a, MJ_SCR1);
-            a.lsr_imm(MJ_SCR2, ARG1, 32);
-            a.str(MJ_SCR2, SP, OFF_SAVED_SP);
+            // The saved stack position is dead until the first child call.
+            // Keep the resume IP there across any prologue helpers.
+            let fi = MJ_FI.unwrap_or(MJ_SCR1);
+            a.and_mask(fi, ARG1, u32::MAX as u64, MJ_SCR0);
+            if MJ_FI.is_none() {
+                a.str(fi, SP, OFF_FI_OR_DEPTH);
+            }
+            let start = MJ_SAVED_SP.unwrap_or(MJ_SCR2);
+            a.lsr_imm(start, ARG1, 32);
+            if MJ_SAVED_SP.is_none() {
+                a.str(start, SP, OFF_SAVED_SP);
+            }
             a.mov_imm64(MJ_SCR0, oa.literals.as_ptr() as u64);
             store_lits(&mut a, MJ_SCR0);
             if has_native_calls {
@@ -954,25 +962,23 @@ fn emit_method_code(
             store_lits(&mut a, MJ_SCR0);
             // Only nested native calls read the header and shadow link.
             if has_native_calls {
-                // Locate 256 KiB aligned `VmStackHeader` in 1 bitwise AND — ZERO C call, ZERO TLS!
-                a.mov_imm64(MJ_SCR0, !(256 * 1024 - 1) as u64);
-                a.and(MJ_SCR0, MJ_SLOTS, MJ_SCR0);
+                // The segment containing the slots is aligned to 256 KiB.
+                a.and_mask(MJ_SCR0, MJ_SLOTS, !(256 * 1024 - 1), MJ_SCR0);
                 store_stack_header(&mut a, MJ_SCR0);
                 // These fields describe this activation, including the closure
                 // that entered it. Only prev and call_ip vary between children.
-                if func.is_closure() {
+                let zero = a.store_operand(MJ_SCR2, 0);
+                let closure = if func.is_closure() {
                     a.ldr(MJ_SCR1, MJ_SCR0, VM_STACK_ACTIVE_CLOSURE_OFFSET);
+                    MJ_SCR1
                 } else {
-                    a.mov_imm64(MJ_SCR1, 0);
-                }
-                a.str(MJ_SCR1, SP, OFF_FL_LINK + 32);
-                a.mov_imm64(MJ_SCR1, meta_ptr as u64);
-                a.str(MJ_SCR1, SP, OFF_FL_LINK + 8);
-                a.add_imm(MJ_SCR1, SP, OFF_PARENT_MAT_PKT as u16);
-                a.str(MJ_SCR1, SP, OFF_FL_LINK + 16);
+                    zero
+                };
                 // Materialization always exits through the no-cleanup epilogue.
-                a.mov_imm64(MJ_SCR1, 0);
-                a.str(MJ_SCR1, SP, OFF_FL_LINK + 40);
+                a.stp(closure, zero, SP, (OFF_FL_LINK + 32) as i32);
+                a.mov_imm64(MJ_SCR1, meta_ptr as u64);
+                a.add_imm(MJ_SCR2, SP, OFF_PARENT_MAT_PKT as u16);
+                a.stp(MJ_SCR1, MJ_SCR2, SP, (OFF_FL_LINK + 8) as i32);
                 emit_materialize_packet(&mut a, num_fe_iters);
             }
             // Zero active on-stack `JitFeIter` slots (`arr_ptr = 0, pos = 0, packed_ptr = 0, packed_len = 0`).
@@ -987,9 +993,8 @@ fn emit_method_code(
         }
     }
 
-    // A method's scope alone does not require a property table. Include
-    // paths and implicit calls that can lower to an inlined getter. Keep
-    // the null sentinel for any future consumer missed by this scan.
+    // Inlined getters guard and load their own receiver's storage. Only
+    // direct property operations and paths need the caller's table.
     if (scope_id.is_some() || expected_this_ce.is_some())
         && oa.ops.iter().any(|op| {
             op.op1.is_unused()
@@ -1004,7 +1009,6 @@ fn emit_method_code(
                         | Opcode::PreDecObj
                         | Opcode::PostDecObj
                         | Opcode::IssetIsEmptyPropObj
-                        | Opcode::InitMethodCall
                         | Opcode::PathBegin
                 )
         })
@@ -1096,7 +1100,11 @@ fn emit_method_code(
     // For Framed mode: if `start_ip != 0` (e.g. `prepared_entry` skipping Recv!),
     // jump straight into `op_labels[start_ip]` via `lbl_dispatch_ip`!
     if !mode.is_frameless() {
-        a.ldr(RET0, SP, OFF_SAVED_SP);
+        if let Some(start) = MJ_SAVED_SP {
+            a.mov(RET0, start);
+        } else {
+            a.ldr(RET0, SP, OFF_SAVED_SP);
+        }
         a.cbnz(RET0, lbl_dispatch_ip);
     }
 
@@ -2323,8 +2331,7 @@ fn emit_method_code(
                     // including an extra argument but excluding default values.
                     load_fi_or_depth(&mut a, RET0);
                     a.lsr_imm(RET0, RET0, 32);
-                    a.mov_imm64(MJ_SCR1, u16::MAX as u64);
-                    a.and(RET0, RET0, MJ_SCR1);
+                    a.and_mask(RET0, RET0, u16::MAX as u64, MJ_SCR1);
                 } else {
                     a.mov(ARG0, MJ_VM);
                     load_fi_or_depth(&mut a, ARG1);
@@ -4638,9 +4645,7 @@ fn emit_method_code(
             }
 
             Opcode::InstanceOf => {
-                // Resolve RHS class from either `oa.cached_class(ip)` OR already-loaded `vm.classes`!
-                // Even when RHS is unresolved, emit the 2-instruction non-object fast path FIRST
-                // (`$arr instanceof ArrayAccess` -> false in 2 insns, ZERO materialization!).
+                let mut unresolved = None;
                 let cached_ce_id = oa.cached_class(ip).map(|ce| ce.id).or_else(|| {
                     if op.op2.is_unused() {
                         // The compiled scope is guarded at entry. Late static
@@ -4661,9 +4666,18 @@ fn emit_method_code(
                     {
                         let b = cname.as_bytes();
                         let trimmed = b.strip_prefix(b"\\").unwrap_or(b);
-                        vm.classes
-                            .get(trimmed.to_ascii_lowercase().as_slice())
-                            .map(|c| c.id)
+                        let key = trimmed.to_ascii_lowercase();
+                        if let Some(ce) = vm.classes.get(key.as_slice())
+                            && !vm.linking.contains_key(key.as_slice())
+                        {
+                            return Some(ce.id);
+                        }
+                        // Resolving a lazy internal definition can link its
+                        // dependencies. Leave that work to the VM.
+                        if !crate::builtins::classes::is_builtin_class(vm, &key) {
+                            unresolved = Some(key);
+                        }
+                        None
                     } else {
                         None
                     }
@@ -4705,6 +4719,23 @@ fn emit_method_code(
                         a.cmp_w(MJ_SCR2, MJ_SCR3);
                         a.b_cond(Cond::Eq, lbl_true);
                         emit_subtype_check(&mut a, abi, MJ_SCR1, target_ce);
+                        a.cbnz(RET0, lbl_true);
+                    } else if let Some(key) = unresolved {
+                        let name = {
+                            let _pause = crate::mem::pause();
+                            pinned_tables.pin(crate::zval::ZStr::from_slice(&key))
+                        };
+                        let check = if matches!(op.op1, Operand::Tmp(_)) {
+                            super::abi::jit_instanceof_literal::<true> as *const ()
+                        } else {
+                            super::abi::jit_instanceof_literal::<false> as *const ()
+                        };
+                        a.mov(ARG0, MJ_VM);
+                        a.slot_addr(ARG1, MJ_SLOTS, src);
+                        a.mov_imm64(ARG2, name as u64);
+                        a.call_abs(CALL_TMP, check as usize);
+                        a.cmp_imm(RET0, 2);
+                        a.b_cond(Cond::Eq, slow);
                         a.cbnz(RET0, lbl_true);
                     } else if matches!(op.op2, Operand::Cv(_)) {
                         a.ldr_slot_payload(ARG1, MJ_SLOTS, src, MJ_SCR3);
@@ -9398,8 +9429,7 @@ fn emit_fe_fetch_inline(
 
         a.bind(hash);
         if key.is_unused() || abi.slot_key_matches_zval {
-            a.mov_imm64(MJ_SCR0, 0x7FFF_FFFF_FFFF_FFFF);
-            a.and(MJ_SCR4, MJ_SCR4, MJ_SCR0);
+            a.and_mask(MJ_SCR4, MJ_SCR4, 0x7FFF_FFFF_FFFF_FFFF, MJ_SCR0);
             emit_fe_scan(a, abi, 5, allow_read, allow_ref, exhausted, fallback);
             if matches!(key, Operand::Tmp(_)) {
                 emit_fe_bucket_key(a, abi, fallback, clone);
@@ -10381,8 +10411,7 @@ fn emit_virtual_user_call(
                     a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
                     a.b_cond(Cond::Lo, slow_init);
                 }
-                a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
-                a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+                a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
             }
         };
 
@@ -10719,8 +10748,7 @@ fn emit_virtual_user_call(
                 a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
                 a.ldr(MJ_SCR2, MJ_SCR4, base + 16);
                 if !may_have_extra {
-                    a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
-                    a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+                    a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
                 }
                 a.ldr(MJ_SCR1, MJ_SCR4, base + 24);
                 a.str(MJ_SCR1, SP, OFF_CALLEE_THIS);
@@ -10757,8 +10785,7 @@ fn emit_virtual_user_call(
             a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
             a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8); // slots_and_params
             if !may_have_extra {
-                a.mov_imm64(MJ_SCR1, 0xFFFF_FFFF);
-                a.and(MJ_SCR2, MJ_SCR2, MJ_SCR1);
+                a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
             }
             a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET + 16); // this_obj
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
@@ -10829,8 +10856,7 @@ fn emit_virtual_user_call(
     a.bind(lbl_arm_ready);
     // Save `alloc_slots` into `OFF_ARGV` (and `callee_num_slots` / `callee_num_params` when surplus args are possible).
     if may_have_extra {
-        a.mov_imm64(MJ_SCR3, 0xFFFF_FFFF);
-        a.and(MJ_SCR0, MJ_SCR2, MJ_SCR3); // callee_num_slots
+        a.and_mask(MJ_SCR0, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR3); // callee_num_slots
         a.lsr_imm(MJ_SCR1, MJ_SCR2, 32); // callee_num_params
         a.str(MJ_SCR0, SP, OFF_ARGV + 16);
         a.str(MJ_SCR1, SP, OFF_ARGV + 24);
@@ -11758,24 +11784,32 @@ fn emit_called_class(
         a.b(slow);
     }
     a.bind(inherited);
-    a.mov_imm64(MJ_SCR0, super::abi::CALL_CONTEXT_MASK as u64);
-    a.and(MJ_SCR3, MJ_SCR3, MJ_SCR0);
+    a.and_mask(
+        MJ_SCR3,
+        MJ_SCR3,
+        super::abi::CALL_CONTEXT_MASK as u64,
+        MJ_SCR0,
+    );
     a.bind(done);
 }
 
 fn emit_materialize_packet(a: &mut Assembler, num_fe_iters: usize) {
-    a.str(MJ_SLOTS, SP, OFF_PARENT_MAT_PKT);
-    a.str(MJ_THIS, SP, OFF_PARENT_MAT_PKT + 8);
-    if num_fe_iters > 0 {
+    a.stp(MJ_SLOTS, MJ_THIS, SP, OFF_PARENT_MAT_PKT as i32);
+    let iters = if num_fe_iters > 0 {
         a.add_imm(MJ_SCR0, SP, OFF_FE_ITERS as u16);
+        MJ_SCR0
     } else {
-        a.mov_imm64(MJ_SCR0, 0);
+        a.store_operand(MJ_SCR0, 0)
+    };
+    a.str(iters, SP, OFF_PARENT_MAT_PKT + 16);
+    if let (Some(out), Some(info)) = (MJ_OUT_RET, MJ_FI) {
+        a.stp(out, info, SP, (OFF_PARENT_MAT_PKT + 24) as i32);
+    } else {
+        load_out_ret(a, MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
+        load_fi_or_depth(a, MJ_SCR0);
+        a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
     }
-    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 16);
-    load_out_ret(a, MJ_SCR0);
-    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 24);
-    load_fi_or_depth(a, MJ_SCR0);
-    a.str(MJ_SCR0, SP, OFF_PARENT_MAT_PKT + 32);
 }
 
 // AArch64 already saves two more registers in the method prologue.
@@ -12085,6 +12119,18 @@ fn raw_zval_words(val: &Zval) -> [u64; 2] {
 }
 
 impl Assembler {
+    /// Extract a contiguous field in place. The scratch register may be
+    /// the destination when the mask must be materialized separately.
+    fn and_mask(&mut self, dst: Reg, src: Reg, mask: u64, scratch: Reg) {
+        debug_assert_ne!(src, scratch);
+        #[cfg(target_arch = "aarch64")]
+        if self.and_immediate(dst, src, mask) {
+            return;
+        }
+        self.mov_imm64(scratch, mask);
+        self.and(dst, src, scratch);
+    }
+
     fn load_scratch(&mut self, lo: Reg, hi: Reg) {
         #[cfg(target_arch = "aarch64")]
         self.ldp(lo, hi, SP, OFF_SCRATCH_ZVAL as i32);

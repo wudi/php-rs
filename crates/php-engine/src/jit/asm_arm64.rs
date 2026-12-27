@@ -612,6 +612,19 @@ impl Assembler {
         self.emit(0x8a00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
 
+    /// Encode a single contiguous run of ones as a 64-bit logical immediate.
+    /// N=1 selects a 64-bit element. Rotate its low ones into position.
+    pub(super) fn and_immediate(&mut self, rd: Reg, rn: Reg, mask: u64) -> bool {
+        let width = mask.count_ones();
+        let shift = mask.trailing_zeros();
+        if width == 0 || width == 64 || shift + width + mask.leading_zeros() != 64 {
+            return false;
+        }
+        let immr = (64 - shift) & 63;
+        self.emit(0x9240_0000 | (immr << 16) | ((width - 1) << 10) | (rn.code() << 5) | rd.code());
+        true
+    }
+
     pub(crate) fn orr(&mut self, rd: Reg, rn: Reg, rm: Reg) {
         self.emit(0xaa00_0000 | (rm.code() << 16) | (rn.code() << 5) | rd.code());
     }
@@ -1125,6 +1138,26 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_masks_extract_fields_in_one_instruction() {
+        let mut a = Assembler::new();
+        for mask in [0, u64::MAX, 0x55, 0x8000_0000_0000_0001] {
+            assert!(!a.and_immediate(Reg::X0, Reg::X0, mask));
+        }
+        assert!(a.code.is_empty());
+        for mask in [0xffff, 0xffff_ffff, !0x3ffff, 0x7fff_ffff_ffff_ffff, 0x7800] {
+            let mut a = Assembler::new();
+            assert!(a.and_immediate(Reg::X0, Reg::X0, mask));
+            assert_eq!(a.code.len(), 1);
+            a.ret();
+            let (code, _) = crate::jit::memory::emit_code(a.finish().unwrap()).unwrap();
+            // SAFETY: the emitted leaf masks its sole integer argument in X0.
+            let extract: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(code) };
+            assert_eq!(extract(u64::MAX), mask);
+            assert_eq!(extract(0x1234_5678_9abc_def0), mask & 0x1234_5678_9abc_def0);
+        }
+    }
 
     #[test]
     fn helper_branch_range_and_alignment() {

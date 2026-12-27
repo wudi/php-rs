@@ -3637,6 +3637,30 @@ pub(super) extern "C" fn jit_subtype<const INTERFACE: bool>(
     0
 }
 
+/// A literal user class may be declared or aliased after compilation.
+/// Mirror find_class_noload without autoloading or caching a negative result.
+/// The emitter excludes lazy builtin definitions and aliases.
+pub(super) extern "C" fn jit_instanceof_literal<const TEMPORARY: bool>(
+    vm: &Vm<'_>,
+    slot: &Zval,
+    name: &ZStr,
+) -> usize {
+    let Zval::Obj(obj) = slot else {
+        return 2;
+    };
+    // A temporary is released immediately after the comparison. Leave
+    // final releases and new GC roots to the full opcode handler.
+    if TEMPORARY && !obj.is_buffered_and_shared() {
+        return 2;
+    }
+    let key = name.as_bytes();
+    usize::from(
+        vm.classes
+            .get(key)
+            .is_some_and(|target| !vm.linking.contains_key(key) && obj.ce().instance_of(target)),
+    )
+}
+
 /// Dynamic `$obj instanceof $rhs` when `$rhs` is a runtime string class name or object.
 /// Returns `0` = false, `1` = true, `2` = slow path (undef/ref/relative/non-str-obj).
 pub(crate) unsafe extern "C" fn jit_instanceof_dynamic(
@@ -5591,6 +5615,29 @@ pub(super) struct PendingOuter {
     pub(super) literals: Box<[u32]>,
 }
 
+/// The generated return path already pays down the exit score. Comparing
+/// snapshots here detects intervening native returns without another store
+/// on the successful path.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ExitRun {
+    ip: usize,
+    score: u32,
+    count: u32,
+}
+
+impl ExitRun {
+    pub(super) fn record(&mut self, ip: usize, before: u32, after: u32) -> bool {
+        self.count = if self.ip == ip && self.score == before {
+            self.count + 1
+        } else {
+            1
+        };
+        self.ip = ip;
+        self.score = after;
+        self.count >= 4
+    }
+}
+
 /// Metadata owned by a compiled `FramelessMethod` so lazy frame materialization
 /// (`jit_frameless_materialize`) can seamlessly reconstruct a real PHP `Frame`
 /// at any opcode boundary on slow path, warning, or exception.
@@ -5602,6 +5649,7 @@ pub(crate) struct FramelessMeta {
     pub(crate) fe_iter_tmps: Box<[u32]>,
     pub(super) pending_outer: Vec<PendingOuter>,
     pub(crate) exit_score: std::cell::Cell<u32>,
+    pub(super) exit_run: std::cell::Cell<ExitRun>,
     /// Observation window used after the last unsuccessful frameless probe.
     pub(crate) retry_delay: std::cell::Cell<u16>,
 }
@@ -6003,7 +6051,9 @@ pub(crate) unsafe extern "C" fn jit_resume_materialized_parent(
     }
     // The child forced this activation to rebuild its frame too. Only
     // count completed returns, just as for the innermost side exit.
-    meta.oa.jit().note_frameless_materialize(vm, meta);
+    meta.oa
+        .jit()
+        .note_frameless_materialize(vm, meta, link.call_ip);
     unsafe { *parent_out_ret = ret_val };
     METHOD_EXIT_RETURN
 }
@@ -6051,7 +6101,7 @@ pub(crate) unsafe extern "C" fn jit_frameless_materialize(
         drop(ret_val);
         return METHOD_EXIT_FRAME_DONE;
     }
-    meta.oa.jit().note_frameless_materialize(vm, meta);
+    meta.oa.jit().note_frameless_materialize(vm, meta, ip);
     unsafe { *pkt.out_ret = ret_val };
     METHOD_EXIT_RETURN
 }
