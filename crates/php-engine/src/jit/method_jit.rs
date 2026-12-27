@@ -456,6 +456,8 @@ enum InlinedLeafBody {
     /// `return $this->prop;` (plain declared instance property, no hooks).
     ThisPropRead {
         prop_slot: usize,
+        /// A null value takes the method's general path.
+        non_null: bool,
         /// Plain value tags accepted without conversion, or None for mixed.
         required_tag_mask: Option<u32>,
         /// A resolved class or interface is an alternative to the plain tags.
@@ -477,6 +479,19 @@ struct InlinedLeafCall {
     do_ip: usize,
     receiver: UserCallReceiver,
     arms: Vec<InlinedLeafArm>,
+}
+
+impl InlinedLeafCall {
+    /// A cache miss can run the rest of the method. Keep the ordinary
+    /// nested call plan so its caller need not replay earlier arguments.
+    fn has_fallback_body(&self) -> bool {
+        self.arms.iter().any(|arm| {
+            matches!(
+                arm.body,
+                InlinedLeafBody::ThisPropRead { non_null: true, .. }
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -681,9 +696,9 @@ pub(crate) fn compile_method(
         None,
     )?;
 
-    let entry_ptr = emit_code(&code)?;
+    let (entry_ptr, _size) = emit_code(code)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(entry_ptr, code.len(), "framed", func, oa);
+    map.publish(entry_ptr, _size, "framed", func, oa);
     oa.jit().published(vm, oa);
     let ip_offsets = offsets.into_boxed_slice();
     meta.code_base = entry_ptr as usize;
@@ -752,9 +767,9 @@ pub(crate) fn compile_frameless_method(
             Some(&mut meta.pending_outer),
         )?;
 
-    let entry_ptr = emit_code(&code)?;
+    let (entry_ptr, _size) = emit_code(code)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(entry_ptr, code.len(), "frameless", func, oa_ref);
+    map.publish(entry_ptr, _size, "frameless", func, oa_ref);
     oa_ref.jit().published(vm, oa_ref);
     Some(CompiledFrameless {
         entry: unsafe { std::mem::transmute::<*const u8, FramelessEntryFn>(entry_ptr) },
@@ -790,7 +805,7 @@ fn emit_method_code(
     fe_iter_tmps: &[u32],
     mut pending_outer: Option<&mut Vec<super::abi::PendingOuter>>,
 ) -> Option<(
-    Vec<u8>,
+    super::memory::Code,
     Vec<u32>,
     Vec<Zval>,
     PinnedTables,
@@ -962,13 +977,11 @@ fn emit_method_code(
             }
             // Zero active on-stack `JitFeIter` slots (`arr_ptr = 0, pos = 0, packed_ptr = 0, packed_len = 0`).
             if num_fe_iters > 0 {
-                a.mov_imm64(MJ_SCR0, 0);
+                let zero = a.store_operand(MJ_SCR0, 0);
                 for k in 0..num_fe_iters {
-                    let off = OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE;
-                    a.str(MJ_SCR0, SP, off);
-                    a.str(MJ_SCR0, SP, off + 8);
-                    a.str(MJ_SCR0, SP, off + 16);
-                    a.str(MJ_SCR0, SP, off + 24);
+                    let off = (OFF_FE_ITERS + (k as u32) * FE_ITER_STRIDE) as i32;
+                    a.stp(zero, zero, SP, off);
+                    a.stp(zero, zero, SP, off + 16);
                 }
             }
         }
@@ -1254,14 +1267,13 @@ fn emit_method_code(
                 a.cmp_imm(RET0, 2);
                 a.b_cond(Cond::Eq, exit);
             } else {
-                emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
                 a.slot_addr(ARG0, MJ_THIS_PROPS, prop_slot as u32);
                 a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
                 a.call_abs(CALL_TMP, helper);
                 a.cbz(RET0, slow);
                 a.str(RET0, SP, OFF_ARGV);
-                a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
-                a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.load_scratch(ARG0, ARG1);
                 let lbl_done = a.label();
                 let exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 5);
                 a.uxtb(MJ_SCR0, ARG0);
@@ -1451,8 +1463,8 @@ fn emit_method_code(
                 }
                 _ => None,
             };
-            // A local can change class after compilation. Keep the direct
-            // call's runtime method lookup available on an inline cache miss.
+            // Keep the direct call available when the receiver changes
+            // class or a guarded getter takes its initialization path.
             let next_ip = leaf.do_ip + 1;
             let fallback = virtual_user_calls.contains_key(&ip).then(|| a.label());
             let slow = fallback.unwrap_or_else(|| make_slow(&mut a, &mut slow_sites, ip, next_ip));
@@ -2044,8 +2056,7 @@ fn emit_method_code(
                             emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                         }
                     }
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.load_scratch(MJ_SCR0, MJ_SCR1);
                     a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                 } else {
                     emit_op_slow(
@@ -2591,8 +2602,7 @@ fn emit_method_code(
                                 emit_store_undef(&mut a, abi, MJ_SLOTS, obj_idx);
                             }
                         }
-                        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                        a.load_scratch(MJ_SCR0, MJ_SCR1);
                         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                     }
                     a.bind(done);
@@ -2624,13 +2634,12 @@ fn emit_method_code(
                 {
                     let slow = make_slow(&mut a, &mut slow_sites, ip, ip + 1);
                     emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, slow);
-                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
                     a.mov_imm64(ARG0, cell_ptr as u64);
                     a.add_imm(ARG1, SP, OFF_SCRATCH_ZVAL as u16);
                     a.call_abs(CALL_TMP, jit_fetch_static_prop_r as *const () as usize);
                     a.cbz(RET0, slow);
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.load_scratch(MJ_SCR0, MJ_SCR1);
                     a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                 } else {
                     emit_op_slow(
@@ -2870,8 +2879,7 @@ fn emit_method_code(
                         a.call_abs(CALL_TMP, jit_clone_plain_obj as *const () as usize);
                         a.cbz(RET0, slow);
                         let dtor_exit = make_dtor_exit(&mut a, &mut slow_sites, ip + 1);
-                        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-                        a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                        a.load_scratch(RET0, RET1);
                         emit_overwrite_slot_and_drop(
                             &mut a,
                             abi,
@@ -3589,7 +3597,7 @@ fn emit_method_code(
                     if let Operand::Tmp(t) = op.op2 {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
                     }
-                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
                     if op.op2.is_unused() {
                         a.mov_imm64(ARG0, 0);
                     } else {
@@ -3610,8 +3618,7 @@ fn emit_method_code(
                         emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, t, lbl_stub_drop);
                         emit_store_undef(&mut a, abi, MJ_SLOTS, t);
                     }
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.load_scratch(MJ_SCR0, MJ_SCR1);
                     a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                     a.ldr(RET0, SP, OFF_ARGV);
                     let lbl_ok = a.label();
@@ -3815,8 +3822,7 @@ fn emit_method_code(
                         emit_consume_two_tmps(&mut a, abi, container, key, lbl_stub_drop);
                     }
                     if !direct {
-                        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                        a.load_scratch(MJ_SCR0, MJ_SCR1);
                         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                     }
                 } else {
@@ -4607,15 +4613,14 @@ fn emit_method_code(
                     if let Operand::Tmp(t) = op.op2 {
                         emit_guard_safe_overwrite_or_str(&mut a, abi, MJ_SLOTS, t, slow);
                     }
-                    emit_store_undef_at(&mut a, abi, SP, OFF_SCRATCH_ZVAL);
+                    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
                     emit_operand_ptr(&mut a, op.op1, ARG0);
                     emit_operand_ptr(&mut a, op.op2, ARG1);
                     a.add_imm(ARG2, SP, OFF_SCRATCH_ZVAL as u16);
                     a.call_abs(CALL_TMP, jit_concat_zvals as *const () as usize);
                     a.cbz(RET0, slow);
                     emit_consume_two_tmps(&mut a, abi, op.op1, op.op2, lbl_stub_drop);
-                    a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                    a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.load_scratch(MJ_SCR0, MJ_SCR1);
                     a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
                 } else {
                     emit_op_slow(
@@ -5082,10 +5087,7 @@ fn emit_method_code(
                     || matches!(op.op1, Operand::Const(i) if matches!(literals[i as usize], Zval::Null));
                 if func.flags & acc::CTOR != 0 && ctor_null_ret {
                     load_out_ret(&mut a, MJ_SCR3);
-                    a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
-                    a.mov_imm64(MJ_SCR1, abi.raw_null[1]);
-                    a.str(MJ_SCR0, MJ_SCR3, 0);
-                    a.str(MJ_SCR1, MJ_SCR3, 8);
+                    a.store_constant_pair(MJ_SCR3, 0, abi.raw_null);
                     a.b(lbl_exit_return);
                 } else if func.flags & acc::CTOR != 0 {
                     emit_op_slow(
@@ -5102,10 +5104,7 @@ fn emit_method_code(
                     match op.op1 {
                         Operand::Unused => {
                             load_out_ret(&mut a, MJ_SCR3);
-                            a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
-                            a.mov_imm64(MJ_SCR1, abi.raw_null[1]);
-                            a.str(MJ_SCR0, MJ_SCR3, 0);
-                            a.str(MJ_SCR1, MJ_SCR3, 8);
+                            a.store_constant_pair(MJ_SCR3, 0, abi.raw_null);
                             a.b(lbl_exit_return);
                         }
                         op1 if is_readable_op(op1) => {
@@ -5187,10 +5186,7 @@ fn emit_method_code(
     a.region("return", None);
     if mode.is_frameless() {
         load_out_ret(&mut a, MJ_SCR3);
-        a.mov_imm64(MJ_SCR0, abi.raw_null[0]);
-        a.mov_imm64(MJ_SCR1, abi.raw_null[1]);
-        a.str(MJ_SCR0, MJ_SCR3, 0);
-        a.str(MJ_SCR1, MJ_SCR3, 8);
+        a.store_constant_pair(MJ_SCR3, 0, abi.raw_null);
         a.b(lbl_exit_return);
     } else {
         a.mov_imm64(RET0, ops.len() as u64);
@@ -5598,9 +5594,7 @@ fn emit_frameless_slot_cleanup(
     a.bind(lbl_write_undef);
     #[cfg(feature = "jit-profile")]
     let store = a.byte_offset();
-    a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
-    a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
-    a.stp(MJ_SCR3, MJ_SCR4, MJ_THIS, 0);
+    a.store_constant_pair(MJ_THIS, 0, abi.raw_undef);
     #[cfg(feature = "jit-profile")]
     a.span(store, "store");
 
@@ -6087,6 +6081,7 @@ fn analyze_virtual_builtin_calls(
                 }
                 Opcode::InitMethodCall
                     if let Some(leaf) = inlined_leaf_calls.get(&p)
+                        && !leaf.has_fallback_body()
                         && leaf.do_ip < max_end
                         && let Operand::Tmp(dst) = ops[leaf.do_ip].result
                         && ops[leaf.do_ip].ext & crate::compile::stmt::RESULT_UNUSED == 0
@@ -6449,6 +6444,57 @@ fn analyze_virtual_builtin_calls(
 /// `InitStaticMethodCall`, `Init[Ns]FcallByName`, `InitDynamicCall` -> `0..=4` positional args -> `DoFcall`).
 type ResolvedUserCall = (Option<ClassId>, FuncRef, OpArrayRef);
 
+/// Recognize the fallthrough edge of a strict null test followed by a
+/// second read of the same literal property. Nothing from the other edge
+/// is speculative, including the initialization of a missing value.
+fn non_null_getter_verification(oa: &OpArray) -> Option<bool> {
+    let [first, test, branch, second, tail @ ..] = &*oa.ops else {
+        return None;
+    };
+    let name = |op: &Op| {
+        let (Opcode::FetchObjR, Operand::Unused, Operand::Const(i), Operand::Tmp(_)) =
+            (op.code, op.op1, op.op2, op.result)
+        else {
+            return None;
+        };
+        let Zval::Str(name) = oa.literals.get(i as usize)? else {
+            return None;
+        };
+        Some(name)
+    };
+    let null = if test.op1 == first.result {
+        test.op2
+    } else if test.op2 == first.result {
+        test.op1
+    } else {
+        return None;
+    };
+    if !matches!(null, Operand::Const(i) if matches!(oa.literals.get(i as usize), Some(Zval::Null)))
+        || !matches!(test.result, Operand::Tmp(_))
+        || branch.op1 != test.result
+        || !matches!(
+            (test.code, branch.code),
+            (Opcode::IsNotIdentical, Opcode::JmpZ) | (Opcode::IsIdentical, Opcode::JmpNz)
+        )
+        || name(first)? != name(second)?
+    {
+        return None;
+    }
+    match tail {
+        [ret, ..] if ret.code == Opcode::Return && ret.op1 == second.result => Some(false),
+        [verify, ret, ..]
+            if verify.code == Opcode::VerifyReturnType
+                && verify.op1 == second.result
+                && matches!(verify.result, Operand::Tmp(_))
+                && ret.code == Opcode::Return
+                && ret.op1 == verify.result =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 /// Classify a 0-arg user method/function into an inlineable pure leaf body.
 fn classify_inlined_leaf(
     vm: &Vm<'_>,
@@ -6501,16 +6547,39 @@ fn classify_inlined_leaf(
     // Use the same successful return edge as the VM. A verifier produces
     // its own temporary and the compiler can append an unreachable epilogue.
     let ce = ce?;
-    let crate::opcode::LeafPlan::GetThisProp {
-        cache_slot,
-        verify_ret,
-    } = oa.leaf_plan()
-    else {
-        return None;
+    let (cache_slot, verify_ret, non_null) = match oa.leaf_plan() {
+        crate::opcode::LeafPlan::GetThisProp {
+            cache_slot,
+            verify_ret,
+        } => (cache_slot, verify_ret, false),
+        _ => (oa.ops.first()?.ext, non_null_getter_verification(oa)?, true),
     };
-    // Only reuse an ordinary property read resolved for this receiver and
-    // declaring scope. This also handles shadowed private properties.
-    let prop_slot = oa.property_cache.get(cache_slot, ce.id, func.scope)?;
+    if cache_slot == 0 {
+        return None;
+    }
+    // An eagerly compiled getter can read its own declared slot without
+    // ever filling the VM cache. Require an exact declaring class in that
+    // case. Inherited and shadowed slots still need a scoped cache hit.
+    let prop_slot = oa
+        .property_cache
+        .get(cache_slot, ce.id, func.scope)
+        .or_else(|| {
+            let Operand::Const(i) = oa.ops.first()?.op2 else {
+                return None;
+            };
+            let Zval::Str(name) = oa.literals.get(i as usize)? else {
+                return None;
+            };
+            let prop = ce.props.get(name)?;
+            (func.scope == Some(ce.id)
+                && prop.ce == ce.id
+                && !ce.has_internal_property_handlers
+                && prop.flags & acc::DEPRECATED == 0
+                && !prop.has_hooks()
+                && !prop.is_static()
+                && !prop.is_virtual())
+            .then_some(prop.slot as usize)
+        })?;
     let mut return_class = None;
     let required_tag_mask = if verify_ret {
         let ty = func.ret_type.as_ref()?;
@@ -6531,6 +6600,7 @@ fn classify_inlined_leaf(
     };
     Some(InlinedLeafBody::ThisPropRead {
         prop_slot,
+        non_null,
         required_tag_mask,
         return_class,
     })
@@ -6751,6 +6821,7 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
             }
             InlinedLeafBody::ThisPropRead {
                 prop_slot,
+                non_null,
                 required_tag_mask,
                 return_class,
             } => {
@@ -6775,6 +6846,13 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                 a.ldp_slot(RET0, RET1, MJ_SCR1, *prop_slot as u32, MJ_SCR3);
                 // Check defined, non-ref, and optional return type tag mask.
                 a.uxtb(MJ_SCR3, RET0);
+                if *non_null {
+                    // The first read would release a temporary before the
+                    // return. Leave arrays and unrooted objects to that path.
+                    let accepted =
+                        plain_tag_mask(abi) & !((1 << abi.tag_null) | (1 << abi.tag_arr));
+                    a.branch_tag(MJ_SCR3, accepted, MJ_SCR4, OutsideMask(slow_init));
+                }
                 if let Some(class) = return_class {
                     let valid = a.label();
                     if let Some(tags) = required_tag_mask
@@ -6790,19 +6868,17 @@ fn emit_inlined_leaf_call<const SPECULATIVE: bool>(
                     a.cmp_w(MJ_SCR4, MJ_SCR5);
                     a.b_cond(Cond::Eq, valid);
                     // A subtype or interface match needs the inheritance table.
-                    a.str(RET0, SP, OFF_SCRATCH_ZVAL);
-                    a.str(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.stp(RET0, RET1, SP, OFF_SCRATCH_ZVAL as i32);
                     emit_subtype_check(a, abi, RET1, *class);
                     a.cbz(RET0, slow_init);
-                    a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-                    a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+                    a.load_scratch(RET0, RET1);
                     a.uxtb(MJ_SCR3, RET0);
                     a.bind(valid);
                 } else {
                     emit_guard_return_tag(a, abi, *required_tag_mask, slow_init);
                 }
                 if let Some(dst) = dst {
-                    if SPECULATIVE {
+                    if SPECULATIVE || *non_null {
                         // An abort drops the speculative copy. For an object
                         // that release must also be invisible to the collector.
                         let plain = a.label();
@@ -7228,7 +7304,8 @@ fn analyze_virtual_user_calls(
             continue;
         }
         if let Some(leaf) = inlined_leaf_calls.get(&i)
-            && (!matches!(leaf.receiver, UserCallReceiver::Cv(_)) || leaf.do_ip + 1 >= ops.len())
+            && (leaf.do_ip + 1 >= ops.len()
+                || (!matches!(leaf.receiver, UserCallReceiver::Cv(_)) && !leaf.has_fallback_body()))
         {
             i = leaf.do_ip + 1;
             continue;
@@ -7893,6 +7970,7 @@ fn analyze_virtual_user_calls(
                 }
                 Opcode::InitMethodCall
                     if let Some(leaf) = inlined_leaf_calls.get(&p)
+                        && !leaf.has_fallback_body()
                         && leaf.do_ip < max_end
                         && let Operand::Tmp(dst) = ops[leaf.do_ip].result
                         && ops[leaf.do_ip].ext & crate::compile::stmt::RESULT_UNUSED == 0
@@ -9196,8 +9274,7 @@ fn emit_virtual_inter_ops(
                     a.b_cond(Cond::Ne, lbl_abort);
                 }
                 emit_fast_builtin(a, *builtin, args, lbl_abort);
-                a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.load_scratch(MJ_SCR0, MJ_SCR1);
                 a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, *dst_tmp, MJ_SCR3);
             }
         }
@@ -9669,8 +9746,7 @@ fn emit_virtual_builtin_call(
         let resume = make_slow(a, slow_sites, inner.do_ip + 1, vcall.do_ip + 1);
         emit_fast_builtin(a, builtin, &vcall.args, resume);
         let exit = make_dtor_exit(a, slow_sites, vcall.do_ip + 1);
-        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-        a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.load_scratch(RET0, RET1);
         if arg == dst {
             emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, dst, lbl_stub_drop, exit);
         } else {
@@ -9708,7 +9784,7 @@ fn emit_virtual_builtin_call(
                 emit_varg_ptr(a, arg, MJ_SCR0);
                 a.str(MJ_SCR0, SP, OFF_ARGV + (idx as u32) * 8);
             }
-            emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+            a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
             a.mov(ARG0, MJ_VM);
             a.mov_imm64(ARG1, func_ptr as u64);
             let argc_bits = (vcall.args.len() as u64)
@@ -9770,7 +9846,7 @@ fn emit_virtual_builtin_call(
                 }
                 a.str(MJ_SCR0, SP, OFF_ARGV + 24);
 
-                emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
                 a.mov(ARG0, MJ_VM);
                 a.slot_addr(ARG1, MJ_SLOTS, matches_cv);
                 a.add_imm(ARG2, SP, OFF_ARGV as u16);
@@ -9791,8 +9867,7 @@ fn emit_virtual_builtin_call(
                 a.ldr(MJ_SCR1, MJ_SCR1, 8);
                 a.ldr_w(MJ_SCR2, MJ_SCR1, 16);
                 a.mov_imm64(MJ_SCR0, abi.raw_long_tag_word);
-                a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                a.str(MJ_SCR2, SP, OFF_SCRATCH_ZVAL + 8);
+                a.stp(MJ_SCR0, MJ_SCR2, SP, OFF_SCRATCH_ZVAL as i32);
             } else if vcall.args.len() == 1
                 && let Some(tc_mask) = builtin.typecheck_mask()
                 && let Some(tag_mask) = typecheck_fast_tag_mask(abi, tc_mask)
@@ -9807,16 +9882,10 @@ fn emit_virtual_builtin_call(
                 let lbl_true = a.label();
                 let lbl_done_tc = a.label();
                 a.branch_tag(MJ_SCR0, tag_mask, MJ_SCR1, InMask(lbl_true));
-                a.mov_imm64(MJ_SCR0, abi.raw_bool_false[0]);
-                a.mov_imm64(MJ_SCR1, abi.raw_bool_false[1]);
-                a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_false);
                 a.b(lbl_done_tc);
                 a.bind(lbl_true);
-                a.mov_imm64(MJ_SCR0, abi.raw_bool_true[0]);
-                a.mov_imm64(MJ_SCR1, abi.raw_bool_true[1]);
-                a.str(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-                a.str(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+                a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_bool_true);
                 a.bind(lbl_done_tc);
             } else if matches!(builtin, FastBuiltin::Strspn | FastBuiltin::Strcspn)
                 && (2..=4).contains(&vcall.args.len())
@@ -9954,16 +10023,14 @@ fn emit_virtual_builtin_call(
     }
 
     if result_unused {
-        a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
-        a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.load_scratch(ARG0, ARG1);
         let lbl_done = a.label();
         a.uxtb(MJ_SCR0, ARG0);
         a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
         a.bl(lbl_stub_drop);
         a.bind(lbl_done);
     } else if let Operand::Tmp(dst) = do_op.result {
-        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.load_scratch(MJ_SCR0, MJ_SCR1);
         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
     }
 
@@ -10079,7 +10146,7 @@ fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, l
             a.cbnz(MJ_SCR0, label);
             label
         });
-        emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+        a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
         a.mov_imm64(ARG2, site as u64);
@@ -10152,7 +10219,7 @@ fn emit_framed_packet(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall,
         | ((ucall.do_ip + 1) as u64);
     a.mov_imm64(MJ_SCR0, packed);
     a.str(MJ_SCR0, SP, OFF_FE_ITERS + 40);
-    emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
     a.mov(ARG0, MJ_VM);
     load_fi_or_depth(a, ARG1);
     a.add_imm(ARG2, SP, OFF_FE_ITERS as u16);
@@ -10927,7 +10994,7 @@ fn emit_virtual_user_call(
     }
 
     // Pass the caller continuation so materialization can publish its call site.
-    emit_store_undef_at(a, abi, SP, OFF_SCRATCH_ZVAL);
+    a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
     a.mov(ARG0, MJ_VM);
     a.ldr(ARG1, SP, OFF_CALLEE_SLOTS);
     a.ldr(ARG2, SP, OFF_CALLEE_THIS);
@@ -11078,8 +11145,7 @@ fn emit_virtual_user_call(
     let lbl_call_ok = a.label();
     a.b_cond(Cond::Eq, lbl_call_ok);
     // Drop any owned return value written before a destructor exception unwound!
-    a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
-    a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+    a.load_scratch(ARG0, ARG1);
     let lbl_unwind_drop_done = a.label();
     a.uxtb(MJ_SCR0, ARG0);
     a.branch_tag(
@@ -11102,8 +11168,7 @@ fn emit_virtual_user_call(
     a.bind(lbl_call_ok);
     let deferred_receiver = receiver_tmp.filter(|_| mode.is_frameless());
     if result_unused {
-        a.ldr(ARG0, SP, OFF_SCRATCH_ZVAL);
-        a.ldr(ARG1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.load_scratch(ARG0, ARG1);
         let lbl_done = a.label();
         a.uxtb(MJ_SCR0, ARG0);
         a.branch_tag(MJ_SCR0, abi.scalar_tag_mask, MJ_SCR1, InMask(lbl_done));
@@ -11112,16 +11177,14 @@ fn emit_virtual_user_call(
     } else if let Operand::Tmp(dst) = do_op.result
         && deferred_receiver != Some(dst)
     {
-        a.ldr(MJ_SCR0, SP, OFF_SCRATCH_ZVAL);
-        a.ldr(MJ_SCR1, SP, OFF_SCRATCH_ZVAL + 8);
+        a.load_scratch(MJ_SCR0, MJ_SCR1);
         a.stp_slot(MJ_SCR0, MJ_SCR1, MJ_SLOTS, dst, MJ_SCR3);
     }
 
     if let Some(slot) = deferred_receiver {
         let exit = make_dtor_exit(a, slow_sites, ucall.do_ip + 1);
         if !result_unused && do_op.result == Operand::Tmp(slot) {
-            a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
-            a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+            a.load_scratch(RET0, RET1);
             emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, slot, lbl_stub_drop, exit);
         } else {
             a.ldp_slot(ARG0, ARG1, MJ_SLOTS, slot, MJ_SCR3);
@@ -12021,17 +12084,40 @@ fn raw_zval_words(val: &Zval) -> [u64; 2] {
     unsafe { std::ptr::read(val as *const Zval as *const [u64; 2]) }
 }
 
-fn emit_store_undef(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32) {
-    a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
-    a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
-    a.stp_slot(MJ_SCR3, MJ_SCR4, base, slot_idx, MJ_SCR5);
+impl Assembler {
+    fn load_scratch(&mut self, lo: Reg, hi: Reg) {
+        #[cfg(target_arch = "aarch64")]
+        self.ldp(lo, hi, SP, OFF_SCRATCH_ZVAL as i32);
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.ldr(lo, SP, OFF_SCRATCH_ZVAL);
+            self.ldr(hi, SP, OFF_SCRATCH_ZVAL + 8);
+        }
+    }
+
+    /// In a store source operand AArch64 register 31 denotes the zero
+    /// register. Keep the full payload initialized even for tag-only values.
+    fn store_operand(&mut self, tmp: Reg, word: u64) -> Reg {
+        #[cfg(target_arch = "aarch64")]
+        if word == 0 {
+            return Reg::SpZr;
+        }
+        self.mov_imm64(tmp, word);
+        tmp
+    }
+
+    fn store_constant_pair(&mut self, base: Reg, offset: u32, words: [u64; 2]) {
+        debug_assert!(base != MJ_SCR0 && base != MJ_SCR1);
+        let lo = self.store_operand(MJ_SCR0, words[0]);
+        let hi = self.store_operand(MJ_SCR1, words[1]);
+        self.stp(lo, hi, base, offset as i32);
+    }
 }
 
-fn emit_store_undef_at(a: &mut Assembler, abi: &ZvalAbi, base: Reg, off: u32) {
+fn emit_store_undef(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32) {
     a.mov_imm64(MJ_SCR3, abi.raw_undef[0]);
-    a.mov_imm64(MJ_SCR4, abi.raw_undef[1]);
-    a.str(MJ_SCR3, base, off);
-    a.str(MJ_SCR4, base, off + 8);
+    let hi = a.store_operand(MJ_SCR4, abi.raw_undef[1]);
+    a.stp_slot(MJ_SCR3, hi, base, slot_idx, MJ_SCR5);
 }
 
 fn emit_store_bool_const(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: u32, val: bool) {
@@ -12041,8 +12127,8 @@ fn emit_store_bool_const(a: &mut Assembler, abi: &ZvalAbi, base: Reg, slot_idx: 
         abi.raw_bool_false
     };
     a.mov_imm64(MJ_SCR3, raw[0]);
-    a.mov_imm64(MJ_SCR4, raw[1]);
-    a.stp_slot(MJ_SCR3, MJ_SCR4, base, slot_idx, MJ_SCR5);
+    let hi = a.store_operand(MJ_SCR4, raw[1]);
+    a.stp_slot(MJ_SCR3, hi, base, slot_idx, MJ_SCR5);
 }
 
 fn emit_operand_ptr(a: &mut Assembler, op: Operand, dst: Reg) {
@@ -12524,8 +12610,7 @@ fn emit_inline_return_operand(
         }
     }
     load_out_ret(a, MJ_SCR3);
-    a.str(RET0, MJ_SCR3, 0);
-    a.str(RET1, MJ_SCR3, 8);
+    a.stp(RET0, RET1, MJ_SCR3, 0);
     if let Some(untouched) = untouched {
         a.mov_imm64(MJ_SCR0, untouched as u64);
         a.str_w(
@@ -13481,6 +13566,59 @@ mod tests {
             0
         );
         assert_eq!(vm.take_output(), b"3:2:0:2:type");
+    }
+
+    #[test]
+    fn inline_getter_checks_the_non_null_edge_and_return_type() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Item {}
+            class Box {
+                public mixed $cached = null;
+                function get(): Item {
+                    if ($this->cached !== null) return $this->cached;
+                    echo "init:";
+                    return $this->cached = new Item;
+                }
+                function other() {
+                    if ($this->cached !== null) return $this->different;
+                    return null;
+                }
+            }
+            function readBox($box) { return $box->get(); }
+            $box = new Box;
+            for ($i = 0; $i < 200; ++$i) readBox($box);
+            $box->cached = null;
+            readBox($box);
+            $box->cached = false;
+            try { readBox($box); } catch (TypeError $e) { echo "type"; }
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"init:init:type");
+        let oa = vm.functions[b"readbox".as_slice()].op_array().unwrap();
+        let leaves =
+            analyze_inlined_leaf_calls(&vm, oa, &collect_jump_targets(oa), &mut Vec::new());
+        assert!(
+            leaves
+                .values()
+                .any(|leaf| leaf.arms.iter().any(|arm| matches!(
+                    arm.body,
+                    InlinedLeafBody::ThisPropRead {
+                        non_null: true,
+                        return_class: Some(_),
+                        ..
+                    }
+                )))
+        );
+        let ce = &vm.classes[b"box".as_slice()];
+        let other = &ce.methods[b"other".as_slice()];
+        assert!(classify_inlined_leaf(&vm, Some(ce), other, other.op_array().unwrap()).is_none());
     }
 
     #[test]

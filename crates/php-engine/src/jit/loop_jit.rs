@@ -2709,9 +2709,9 @@ pub(crate) fn compile_loop(
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
-    let ptr = emit_code(&words)?;
+    let (ptr, _size) = emit_code(words)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(ptr, words.len(), "loop", &frame.func, oa);
+    map.publish(ptr, _size, "loop", &frame.func, oa);
     Some(unsafe { std::mem::transmute::<*const u8, LoopEntryFn>(ptr) })
 }
 

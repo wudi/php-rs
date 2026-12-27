@@ -148,10 +148,57 @@ struct Fixup {
     kind: FixupKind,
 }
 
+/// Calls occupy one instruction even before the arena address is known.
+/// This keeps resume offsets and branch targets independent of placement.
+pub(crate) struct Code {
+    bytes: Vec<u8>,
+    calls: Vec<(usize, usize)>,
+}
+
+fn encode_bl(pc: usize, target: usize) -> Option<u32> {
+    let delta = target.wrapping_sub(pc) as isize;
+    (delta & 3 == 0 && (-(1 << 27)..1 << 27).contains(&delta))
+        .then_some(0x9400_0000 | ((delta as u32 >> 2) & 0x03ff_ffff))
+}
+
+impl Code {
+    pub(super) fn max_len(&self) -> usize {
+        // At most one alignment word and one 16-byte veneer per call.
+        self.bytes.len() + self.calls.len() * 20
+    }
+
+    pub(super) fn link(mut self, base: usize) -> Option<Vec<u8>> {
+        let mut veneers = std::collections::HashMap::new();
+        for (offset, target) in self.calls {
+            let pc = base + offset;
+            let bl = if let Some(bl) = encode_bl(pc, target) {
+                bl
+            } else {
+                // Share a tail jump for calls outside BL's signed 128 MiB
+                // reach. BR preserves the return address set by the caller.
+                let veneer = *veneers.entry(target).or_insert_with(|| {
+                    if !self.bytes.len().is_multiple_of(8) {
+                        self.bytes.extend_from_slice(&[0; 4]);
+                    }
+                    let address = base + self.bytes.len();
+                    self.bytes.extend_from_slice(&0x5800_0050u32.to_le_bytes()); // LDR X16, PC+8
+                    self.bytes.extend_from_slice(&0xd61f_0200u32.to_le_bytes()); // BR X16
+                    self.bytes.extend_from_slice(&target.to_le_bytes());
+                    address
+                });
+                encode_bl(pc, veneer)?
+            };
+            self.bytes[offset..offset + 4].copy_from_slice(&bl.to_le_bytes());
+        }
+        Some(self.bytes)
+    }
+}
+
 pub(crate) struct Assembler {
     #[cfg(feature = "jit-profile")]
     pub(super) profile: super::profile::Map,
     code: Vec<u32>,
+    calls: Vec<(usize, usize)>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
     failed: bool,
@@ -168,6 +215,7 @@ impl Assembler {
             #[cfg(feature = "jit-profile")]
             profile: super::profile::Map::default(),
             code: Vec::with_capacity(256),
+            calls: Vec::new(),
             labels: Vec::with_capacity(32),
             fixups: Vec::with_capacity(32),
             failed: false,
@@ -195,13 +243,13 @@ impl Assembler {
         self.labels[label.0] = Some(self.code.len());
     }
 
-    /// Resolve all branch fixups and return the final little-endian machine code bytes.
-    pub(crate) fn finish(self) -> Option<Vec<u8>> {
+    /// Resolve local branches, leaving external calls for arena placement.
+    pub(crate) fn finish(self) -> Option<Code> {
         self.finish_with_labels(&[]).map(|(code, _)| code)
     }
 
     /// Resolve all branch fixups and also return the byte offset of each requested `Label`.
-    pub(crate) fn finish_with_labels(mut self, labels: &[Label]) -> Option<(Vec<u8>, Vec<u32>)> {
+    pub(crate) fn finish_with_labels(mut self, labels: &[Label]) -> Option<(Code, Vec<u32>)> {
         if self.failed {
             return None;
         }
@@ -261,7 +309,13 @@ impl Assembler {
         for w in self.code {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
-        Some((bytes, offsets))
+        Some((
+            Code {
+                bytes,
+                calls: self.calls,
+            },
+            offsets,
+        ))
     }
 
     // ---- Branches & Calls --------------------------------------------------
@@ -394,8 +448,13 @@ impl Assembler {
 
     /// Call an absolute function pointer via scratch register `tmp` (usually `X16`).
     pub(crate) fn call_abs(&mut self, tmp: Reg, addr: usize) {
-        self.mov_imm64(tmp, addr as u64);
-        self.blr(tmp);
+        if tmp == Reg::X16 {
+            self.calls.push((self.code.len() * 4, addr));
+            self.emit(0);
+        } else {
+            self.mov_imm64(tmp, addr as u64);
+            self.blr(tmp);
+        }
     }
 
     // ---- Moves & Immediates ------------------------------------------------
@@ -1060,5 +1119,43 @@ impl Assembler {
     /// Set flags so `Cond::Eq` is unconditionally true and `Cond::Ne` is false.
     pub(crate) fn cmp_always_true(&mut self) {
         self.cmp(Reg::SpZr, Reg::SpZr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_branch_range_and_alignment() {
+        let pc = 0x2000_0000;
+        assert_eq!(encode_bl(pc, pc - (1 << 27)), Some(0x9600_0000));
+        assert_eq!(encode_bl(pc, pc + (1 << 27) - 4), Some(0x95ff_ffff));
+        assert_eq!(encode_bl(pc, pc - (1 << 27) - 4), None);
+        assert_eq!(encode_bl(pc, pc + (1 << 27)), None);
+        assert_eq!(encode_bl(pc, pc + 2), None);
+    }
+
+    #[test]
+    fn near_and_distant_helpers_preserve_resume_offsets() {
+        let mut a = Assembler::new();
+        let resume = a.label();
+        let base = 0x2000_0000;
+        let far = 0x1_4000_0000;
+        a.call_abs(Reg::X16, base - 4);
+        a.bind(resume);
+        a.call_abs(Reg::X16, far);
+        a.call_abs(Reg::X16, far);
+        let (code, offsets) = a.finish_with_labels(&[resume]).unwrap();
+        let linked = code.link(base).unwrap();
+        assert_eq!(offsets, [4]);
+        assert_eq!(linked.len(), 32);
+        let word = |i: usize| u32::from_le_bytes(linked[i..i + 4].try_into().unwrap());
+        assert_eq!(word(0), 0x97ff_ffff);
+        assert_eq!(word(4), 0x9400_0003);
+        assert_eq!(word(8), 0x9400_0002);
+        assert_eq!(word(16), 0x5800_0050);
+        assert_eq!(word(20), 0xd61f_0200);
+        assert_eq!(&linked[24..], &far.to_le_bytes());
     }
 }

@@ -1097,9 +1097,9 @@ fn compile_int_or_array_body(
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
-    let ptr = emit_code(&words)?;
+    let (ptr, _size) = emit_code(words)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(ptr, words.len(), "function", func, oa);
+    map.publish(ptr, _size, "function", func, oa);
     Some((ptr, returns_bool))
 }
 
@@ -1888,9 +1888,9 @@ fn compile_obj_method_int(func: &FuncRef, oa: &OpArray, this_obj: &ZObj) -> Opti
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
-    let ptr = emit_code(&words)?;
+    let (ptr, _size) = emit_code(words)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(ptr, words.len(), "object_method", func, oa);
+    map.publish(ptr, _size, "object_method", func, oa);
     Some(CompiledFunc::ObjMethodInt {
         entry: unsafe { std::mem::transmute::<*const u8, ObjMethodEntry>(ptr) },
         expected_ce_id,
@@ -2306,9 +2306,9 @@ fn compile_obj_factory_int(func: &FuncRef, oa: &OpArray) -> Option<CompiledFunc>
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
-    let ptr = emit_code(&words)?;
+    let (ptr, _size) = emit_code(words)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(ptr, words.len(), "factory", func, oa);
+    map.publish(ptr, _size, "factory", func, oa);
     Some(CompiledFunc::ObjFactoryInt {
         entry: unsafe { std::mem::transmute::<*const u8, ObjFactoryEntry>(ptr) },
     })
@@ -3037,9 +3037,9 @@ fn compile_obj_method_array_int(
     #[cfg(feature = "jit-profile")]
     let map = std::mem::take(&mut a.profile);
     let words = a.finish()?;
-    let ptr = emit_code(&words)?;
+    let (ptr, _size) = emit_code(words)?;
     #[cfg(feature = "jit-profile")]
-    map.publish(ptr, words.len(), "array_method", func, oa);
+    map.publish(ptr, _size, "array_method", func, oa);
     Some(CompiledFunc::ObjMethodArrayInt {
         entry: unsafe { std::mem::transmute::<*const u8, ObjMethodArrayEntry>(ptr) },
         expected_ce_id,

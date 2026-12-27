@@ -8,6 +8,11 @@ use std::cell::RefCell;
 use std::ptr;
 use std::rc::Rc;
 
+#[cfg(target_arch = "aarch64")]
+pub(super) use super::asm_arm64::Code;
+#[cfg(target_arch = "x86_64")]
+pub(super) type Code = Vec<u8>;
+
 const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB per executable slab
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -80,13 +85,16 @@ impl CodeArena {
         }
     }
 
-    fn emit(&mut self, bytes: &[u8]) -> Option<*const u8> {
-        let byte_len = bytes.len();
-        if byte_len == 0 {
+    fn emit(&mut self, code: Code) -> Option<(*const u8, usize)> {
+        #[cfg(target_arch = "aarch64")]
+        let max_len = code.max_len();
+        #[cfg(target_arch = "x86_64")]
+        let max_len = code.len();
+        if max_len == 0 {
             return None;
         }
         // Align every entry point to 16 bytes for optimal instruction fetch alignment.
-        let aligned_len = byte_len.next_multiple_of(16);
+        let aligned_len = max_len.next_multiple_of(16);
         while let Some(slab) = self.slabs.get(self.current) {
             if slab.len - slab.used >= aligned_len {
                 break;
@@ -104,7 +112,15 @@ impl CodeArena {
         }
         let slab = &mut self.slabs[self.current];
         let dst = unsafe { slab.base.add(slab.used) };
-        slab.used += aligned_len;
+        // Complete relocations in ordinary memory before enabling writes
+        // to executable pages. Charge only the bytes actually published.
+        #[cfg(target_arch = "aarch64")]
+        let bytes = code.link(dst.addr())?;
+        #[cfg(target_arch = "x86_64")]
+        let bytes = code;
+        let byte_len = bytes.len();
+        assert!(byte_len <= max_len);
+        slab.used += byte_len.next_multiple_of(16);
 
         unsafe {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -125,7 +141,7 @@ impl CodeArena {
                 );
             }
         }
-        Some(dst as *const u8)
+        Some((dst as *const u8, byte_len))
     }
 }
 
@@ -175,28 +191,34 @@ impl RequestCode {
 }
 
 /// Copy assembled machine code bytes into executable memory, flush the
-/// instruction cache where required, and return the 16-byte-aligned entry pointer.
-pub(crate) fn emit_code(bytes: &[u8]) -> Option<*const u8> {
-    ARENA.with(|arena| arena.borrow_mut().emit(bytes))
+/// instruction cache where required, and return the 16-byte-aligned entry pointer and published size.
+pub(crate) fn emit_code(code: Code) -> Option<(*const u8, usize)> {
+    ARENA.with(|arena| arena.borrow_mut().emit(code))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn emit_stub() -> *const u8 {
+        let mut a = super::super::arch::Assembler::new();
+        a.ret();
+        emit_code(a.finish().unwrap()).unwrap().0
+    }
+
     #[test]
     fn recycle_only_after_last_code_owner() {
         let outer = acquire();
-        let first = emit_code(&[0; 16]).unwrap();
+        let first = emit_stub();
         let inner = acquire();
-        let second = emit_code(&[0; 16]).unwrap();
+        let second = emit_stub();
         assert_ne!(first, second);
         drop(inner);
         let overlapping = acquire();
-        assert_ne!(first, emit_code(&[0; 16]).unwrap());
+        assert_ne!(first, emit_stub());
         drop(overlapping);
         drop(outer);
         let _next = acquire();
-        assert_eq!(first, emit_code(&[0; 16]).unwrap());
+        assert_eq!(first, emit_stub());
     }
 }

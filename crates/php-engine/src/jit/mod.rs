@@ -2114,7 +2114,7 @@ mod tests {
             a.mov(RET0, ARG0);
             a.ret();
             let bytes = a.finish().unwrap();
-            let code = emit_code(&bytes).unwrap();
+            let (code, _) = emit_code(bytes).unwrap();
             let address: extern "C" fn(usize) -> usize = unsafe { std::mem::transmute(code) };
             assert_eq!(address(0x1234_0000), 0x1234_0000 + slot as usize * 16);
         }
@@ -2137,7 +2137,7 @@ mod tests {
         a.mov(RET0, LOOP_SCR0);
         a.ret();
         let bytes = a.finish().expect("assemble");
-        let code = emit_code(&bytes).expect("emit executable code");
+        let (code, _) = emit_code(bytes).expect("emit executable code");
         let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code) };
         assert_eq!(f(100), 4950);
         assert_eq!(f(10_000), 49_995_000);
@@ -2150,7 +2150,7 @@ mod tests {
         fa.fadd_d(FSCR0, FSCR0, f2);
         fa.ret();
         let fbytes = fa.finish().expect("assemble fp");
-        let fcode = emit_code(&fbytes).expect("emit fp code");
+        let (fcode, _) = emit_code(fbytes).expect("emit fp code");
         let ff: extern "C" fn(f64) -> f64 = unsafe { std::mem::transmute(fcode) };
         assert!((ff(4.0) - 11.25).abs() < 1e-12);
     }
