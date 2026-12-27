@@ -30,3 +30,27 @@ try {
     }, $a);
 } catch (Exception $e) { echo $e->getMessage(), "\n"; }
 var_dump($events);
+
+// A miss after warmup must still run the original send and any user code once.
+function convertField($row, $key) { return trim($row[$key]); }
+function hasField($line, $names) {
+    return in_array(urldecode(explode(':', $line)[0]), $names, true);
+}
+class FieldText {
+    public function __toString(): string { echo "convert\n"; return ' text '; }
+}
+for ($i = 0; $i < 128; ++$i) {
+    convertField(['a' => ' x '], 'a');
+    hasField('a+b:c', ['a b']);
+}
+$s = ' s ';
+$fields = ['s' => &$s, 'v' => new FieldText, 'i' => 42];
+var_dump(array_map('trim', $fields), array_filter([' ', '0', ' x '], 'trim'));
+var_dump(convertField($fields, 's'), convertField($fields, 'v'), convertField($fields, 'i'));
+set_error_handler(function ($level, $message) { echo $level, ' ', $message, "\n"; });
+var_dump(convertField([], 'missing'));
+restore_error_handler();
+var_dump(hasField('a+b:c', ['a b']), hasField('a+b:c', ['a+b']),
+    hasField(str_repeat('x', 129) . ':z', ['x']), hasField(new FieldText, [' text ']));
+try { hasField('k:v', 1); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
+try { array_map('trim', [' a ', []]); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }

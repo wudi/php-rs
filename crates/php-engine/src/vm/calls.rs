@@ -4387,6 +4387,21 @@ impl Vm<'_> {
             frame.call_line = self.frames[fi].line();
             return self.execute_nested_frame(frame);
         }
+        // The builtin owns the resolved call. Exact unary scalar callbacks
+        // need neither a cloned Call nor a heap argument buffer per row.
+        if direct
+            && let [value] = args.as_slice()
+            && let Some(builtin) = func.fast_builtin()
+            && call.magic_name.is_none()
+            && call.closure.is_none()
+            && call.this.is_none()
+            && func.flags & (acc::ABSTRACT | acc::DEPRECATED | acc::NODISCARD) == 0
+            && func.accepts_positional_values(1)
+            && self.bundled_function_semantics(func)
+            && let Some(result) = self.eval_unary_scalar(builtin, value)
+        {
+            return Some(result);
+        }
         self.invoke_call_args(crate::builtins::array::clone_call(call), args)
     }
 

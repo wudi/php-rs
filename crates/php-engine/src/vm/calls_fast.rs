@@ -94,6 +94,23 @@ fn pure_query(builtin: FastBuiltin, args: &[&Zval]) -> Option<Zval> {
     }
 }
 
+/// Only exact, side-effect-free unary operations may borrow a bucket.
+/// The bound includes the encoder's initial reservation before truncation.
+pub(crate) fn unary_scalar_bound(builtin: FastBuiltin, len: usize) -> Option<usize> {
+    match builtin {
+        FastBuiltin::Rawurlencode | FastBuiltin::Urlencode => Some(len.saturating_mul(3)),
+        FastBuiltin::Rawurldecode
+        | FastBuiltin::Urldecode
+        | FastBuiltin::Strtolower
+        | FastBuiltin::Strtoupper
+        | FastBuiltin::Trim
+        | FastBuiltin::Ltrim
+        | FastBuiltin::Rtrim => Some(len),
+        FastBuiltin::Strlen => Some(0),
+        _ => builtin.typecheck_mask().map(|_| 0),
+    }
+}
+
 /// Flat captures and offset pairs can be released without entering PHP.
 /// Stop at the first non-scalar child of a pair, including references.
 pub(crate) fn can_replace_matches(value: &Zval) -> bool {
@@ -2802,6 +2819,31 @@ impl Vm<'_> {
         }
     }
 
+    /// A callback row or array bucket can supply a scalar directly. Keep
+    /// coercions, references and anything that could reenter PHP on the
+    /// ordinary call path. Leave room for both argument and result storage.
+    pub(crate) fn eval_unary_scalar(&self, builtin: FastBuiltin, value: &Zval) -> Option<Zval> {
+        if value.is_undef()
+            || !super::execute::slot_is_safe_overwrite(value)
+            || !self.can_enter_direct_call()
+            || !self.can_omit_prefix_frame()
+            || self.exiting
+            || self.bailout
+            || self.abandoning
+            || crate::mem::overflow_pending()
+        {
+            return None;
+        }
+        let len = match value {
+            Zval::Str(s) => s.len(),
+            _ => 0,
+        };
+        if !crate::mem::has_string_result_headroom(unary_scalar_bound(builtin, len)?) {
+            return None;
+        }
+        self.eval_fast_fused_builtin(builtin, &[value])
+    }
+
     /// Resolve short queries without entering the larger builtin evaluator.
     /// All callers have already checked the target and rejected references
     /// and undefined arguments. Keep key conversions that can warn on the
@@ -3066,47 +3108,30 @@ impl Vm<'_> {
                 },
                 None => Some(Zval::Null),
             },
-            (FastBuiltin::InArray, [needle, Zval::Arr(a), Zval::Bool(true)]) => {
-                let found = match needle {
-                    Zval::Str(ns) => a
-                        .try_for_each_entry(|_, v| {
-                            if matches!(v.deref(), Zval::Str(vs) if vs.as_bytes() == ns.as_bytes())
-                            {
-                                Err(())
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .is_err(),
-                    Zval::Long(nl) => a
-                        .try_for_each_entry(|_, v| {
-                            if matches!(v.deref(), Zval::Long(vl) if vl == *nl) {
-                                Err(())
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .is_err(),
-                    Zval::Bool(nb) => a
-                        .try_for_each_entry(|_, v| {
-                            if matches!(v.deref(), Zval::Bool(vb) if vb == *nb) {
-                                Err(())
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .is_err(),
-                    Zval::Null => a
-                        .try_for_each_entry(|_, v| {
-                            if matches!(v.deref(), Zval::Null) {
-                                Err(())
-                            } else {
-                                Ok(())
-                            }
-                        })
-                        .is_err(),
-                    _ => return None,
-                };
+            (FastBuiltin::InArray, [needle, Zval::Arr(a), Zval::Bool(true)])
+                if matches!(
+                    needle,
+                    Zval::Str(_) | Zval::Long(_) | Zval::Bool(_) | Zval::Null
+                ) =>
+            {
+                // Strict comparison with a scalar never enters PHP. Inspect
+                // references in place without copying owners into the scan.
+                let found = a
+                    .try_for_each_entry(|_, value| {
+                        let guard;
+                        let value = if let Zval::Ref(r) = value {
+                            guard = r.borrow();
+                            &*guard
+                        } else {
+                            value
+                        };
+                        if super::execute::scalar_case_matches(needle, value, true) == Some(true) {
+                            Err(())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .is_err();
                 Some(Zval::Bool(found))
             }
             (FastBuiltin::Explode, [Zval::Str(sep), Zval::Str(s)]) if !sep.is_empty() => {
@@ -3215,13 +3240,12 @@ impl Vm<'_> {
                     builtin == FastBuiltin::Urldecode,
                 )))
             }
-            (FastBuiltin::Rawurlencode, [Zval::Str(s)]) => {
-                let enc = crate::builtins::string::url_encode(s.as_bytes(), true);
-                Some(Zval::Str(ZStr::from_slice(&enc)))
-            }
-            (FastBuiltin::Urlencode, [Zval::Str(s)]) => {
-                let enc = crate::builtins::string::url_encode(s.as_bytes(), false);
-                Some(Zval::Str(ZStr::from_slice(&enc)))
+            (FastBuiltin::Rawurlencode | FastBuiltin::Urlencode, [Zval::Str(s)]) => {
+                let enc = crate::builtins::string::url_encode(
+                    s.as_bytes(),
+                    builtin == FastBuiltin::Rawurlencode,
+                );
+                Some(Zval::Str(ZStr::from_buffer(enc)))
             }
             (FastBuiltin::ArraySearch, [needle, Zval::Arr(a), Zval::Bool(true)])
                 if matches!(

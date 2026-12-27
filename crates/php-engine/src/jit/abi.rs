@@ -3220,6 +3220,36 @@ pub(crate) unsafe extern "C" fn jit_call_builtin_direct(
     1
 }
 
+/// Borrow a scalar array element for a by-value builtin. A failed lookup
+/// must resume at INIT so the original path can report diagnostics.
+///
+/// # Safety
+/// The emitter supplies a live VM, readable CV and key, and disjoint
+/// scratch space for the owned result. Only a hit initializes the output.
+pub(crate) unsafe extern "C" fn jit_dimension_builtin(
+    vm: *const Vm<'_>,
+    builtin: usize,
+    container: *const Zval,
+    key: *const Zval,
+    out: *mut Zval,
+) -> usize {
+    let Some(builtin) = crate::func::FastBuiltin::from_u8(builtin as u8) else {
+        return 0;
+    };
+    let Zval::Arr(array) = (unsafe { &*container }) else {
+        return 0;
+    };
+    let vm = unsafe { &*vm };
+    let key = unsafe { &*key };
+    let Some(Some(Some(value))) =
+        crate::vm::execute::query_plain_dimension(array, key, |v| vm.eval_unary_scalar(builtin, v))
+    else {
+        return 0;
+    };
+    unsafe { out.write(value) };
+    1
+}
+
 /// Evaluate a positional builtin without taking ownership of its arguments.
 /// Returns 1 after initializing `out`, or 0 without touching it.
 ///

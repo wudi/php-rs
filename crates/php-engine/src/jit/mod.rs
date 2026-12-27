@@ -2794,6 +2794,37 @@ mod tests {
     }
 
     #[test]
+    fn scalar_builtin_arguments_keep_callbacks_frameless() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            function field(array $row): string { return rawurlencode($row['field']); }
+            function selected(string $s): bool {
+                return in_array(urldecode(explode(':', $s)[0]), ['a b'], true);
+            }
+            $rows = array_fill(0, 128, ['field' => 'a b']);
+            echo array_map('field', $rows)[127];
+            echo count(array_filter(array_fill(0, 128, 'a+b:c'), 'selected'));
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"a%20b128");
+        for name in ["field", "selected"] {
+            let oa = vm.functions[name.as_bytes()].op_array().unwrap();
+            let state = oa.jit().frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing frameless entry for {name}")
+            };
+            assert_eq!(f.meta.consecutive_exits.get(), 0, "{name}");
+            assert_ne!(oa.jit().frameless_entry.get(), 0, "{name}");
+        }
+    }
+
+    #[test]
     fn frameless_scalar_callback_preserves_extra_key() {
         let before = super::TEST_SCALAR_CALLBACKS.get();
         let out = eval_php(

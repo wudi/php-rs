@@ -306,6 +306,7 @@ enum VirtualArg {
 }
 
 enum VirtualInterOp {
+    SplitFirst(crate::vm::calls_fast::split::SplitFirst),
     ScalarCast {
         cv: u32,
         kind: u32,
@@ -403,6 +404,7 @@ enum VirtualInterOp {
 /// Pre-analyzed virtualized builtin call span (`Init*Fcall* ... DoFcall`).
 enum BuiltinDispatch {
     Fast(FastBuiltin),
+    Dimension(FastBuiltin, Operand, Operand),
     Direct(FuncRef),
 }
 
@@ -1036,13 +1038,7 @@ fn emit_method_code(
             let miss = a.label();
             emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, plan.array, miss);
             emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, plan.result, miss);
-            a.mov(ARG0, MJ_VM);
-            a.mov_imm64(ARG1, u64::from(plan.delimiter));
-            a.slot_addr(ARG2, MJ_SLOTS, plan.input);
-            a.mov_imm64(ARG3, plan.consumer as u64);
-            a.slot_addr(ARG4, MJ_SLOTS, plan.result);
-            a.call_abs(CALL_TMP, super::abi::jit_split_first as *const () as usize);
-            a.cbz(RET0, miss);
+            emit_split_first(&mut a, &plan, miss);
             if plan.array != plan.result {
                 emit_store_undef(&mut a, abi, MJ_SLOTS, plan.array);
             }
@@ -5592,6 +5588,44 @@ fn analyze_virtual_builtin_calls(
             continue;
         };
 
+        // A local array offset passed by value needs no pending call or
+        // writable path. Keep temporary operands and named sends unfused.
+        if let BuiltinDispatch::Fast(builtin) = dispatch
+            && let [begin, dim, send, call, ..] = &ops[i + 1..]
+            && begin.code == Opcode::PathBegin
+            && begin.ext == path_base::VAR
+            && matches!(begin.op1, Operand::Cv(_))
+            && dim.code == Opcode::PathDim
+            && dim.op1 == Operand::Path
+            && matches!(dim.op2, Operand::Const(_) | Operand::Cv(_))
+            && send.code == Opcode::SendVarEx
+            && send.op1 == Operand::Path
+            && send.op2.is_unused()
+            && send.ext == 1
+            && call.code == Opcode::DoFcall
+            && matches!(call.result, Operand::Tmp(_) | Operand::Unused)
+            && !jump_targets[i + 1..=i + 4].contains(&true)
+            && func.accepts_positional_values(1)
+            && crate::vm::calls_fast::unary_scalar_bound(builtin, 0).is_some()
+        {
+            out.insert(
+                i,
+                VirtualBuiltinCall {
+                    init_ip: i,
+                    do_ip: i + 4,
+                    dispatch: BuiltinDispatch::Dimension(builtin, begin.op1, dim.op2),
+                    args: Vec::new(),
+                    preg_matches_cv: None,
+                    byte_table: None,
+                    produced_tmps: Vec::new(),
+                    inter_ops: Vec::new(),
+                    nested_user_call: None,
+                },
+            );
+            i += 5;
+            continue;
+        }
+
         if let BuiltinDispatch::Fast(builtin) = dispatch
             && matches!(builtin, FastBuiltin::Strtr | FastBuiltin::Strpbrk)
             && func.accepts_positional_values(if builtin == FastBuiltin::Strtr { 3 } else { 2 })
@@ -5753,6 +5787,30 @@ fn analyze_virtual_builtin_calls(
                         ok = false;
                         break;
                     }
+                }
+                // The split projection already guards both resolved calls.
+                // Its sole output may feed a further by-value fast builtin.
+                Opcode::InitFcallByName | Opcode::InitNsFcallByName
+                    if matches!(dispatch, BuiltinDispatch::Fast(_))
+                        && inter_ops.is_empty()
+                        && let Some(plan) =
+                            crate::vm::calls_fast::split::SplitFirst::resolve(vm, oa, p)
+                        && plan.next < max_end
+                        && !jump_targets[p + 1..plan.next].contains(&true)
+                        && matches!(
+                            ops[plan.next].code,
+                            Opcode::SendVal | Opcode::SendVarEx | Opcode::SendVar
+                        )
+                        && ops[plan.next].op1 == Operand::Tmp(plan.result)
+                        && ops[plan.next].op2.is_unused() =>
+                {
+                    produced_tmps.push(plan.result);
+                    if plan.array != plan.result {
+                        produced_tmps.push(plan.array);
+                    }
+                    p = plan.next;
+                    inter_ops.push(VirtualInterOp::SplitFirst(plan));
+                    continue;
                 }
                 // 1-level nested `FastBuiltin` call (e.g. `str_replace("\0", "\u{FFFD}", substr($this->html, ...))`)!
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
@@ -6010,6 +6068,19 @@ fn analyze_virtual_builtin_calls(
             continue;
         };
         if !ok || sends.is_empty() || sends.len() > 5 {
+            i += 1;
+            continue;
+        }
+        // On a miss the enclosing call restarts at INIT. Only plain
+        // positional reads may accompany the projected temporary.
+        if let Some(VirtualInterOp::SplitFirst(plan)) = inter_ops.first()
+            && (inter_ops.len() != 1
+                || sends.iter().any(|(_, arg)| {
+                    !matches!(arg, VirtualArg::Op(Operand::Cv(_) | Operand::Const(_)))
+                        && *arg != VirtualArg::Op(Operand::Tmp(plan.result))
+                })
+                || !func.accepts_positional_values(sends.len()))
+        {
             i += 1;
             continue;
         }
@@ -8129,6 +8200,20 @@ fn emit_fast_builtin(a: &mut Assembler, builtin: FastBuiltin, args: &[VirtualArg
     a.cbz(RET0, abort);
 }
 
+fn emit_split_first(
+    a: &mut Assembler,
+    plan: &crate::vm::calls_fast::split::SplitFirst,
+    miss: Label,
+) {
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, u64::from(plan.delimiter));
+    a.slot_addr(ARG2, MJ_SLOTS, plan.input);
+    a.mov_imm64(ARG3, plan.consumer as u64);
+    a.slot_addr(ARG4, MJ_SLOTS, plan.result);
+    a.call_abs(CALL_TMP, super::abi::jit_split_first as *const () as usize);
+    a.cbz(RET0, miss);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_virtual_inter_ops(
     a: &mut Assembler,
@@ -8142,6 +8227,7 @@ fn emit_virtual_inter_ops(
 ) {
     for inter in inter_ops {
         match inter {
+            VirtualInterOp::SplitFirst(plan) => emit_split_first(a, plan, lbl_abort),
             VirtualInterOp::ScalarCast {
                 cv,
                 kind,
@@ -8922,6 +9008,18 @@ fn emit_virtual_builtin_call(
 
     let mut lbl_post_err: Option<Label> = None;
     match &vcall.dispatch {
+        BuiltinDispatch::Dimension(builtin, container, key) => {
+            a.mov(ARG0, MJ_VM);
+            a.mov_imm64(ARG1, *builtin as u64);
+            emit_operand_ptr(a, *container, ARG2);
+            emit_operand_ptr(a, *key, ARG3);
+            a.add_imm(ARG4, SP, OFF_SCRATCH_ZVAL as u16);
+            a.call_abs(
+                CALL_TMP,
+                super::abi::jit_dimension_builtin as *const () as usize,
+            );
+            a.cbz(RET0, lbl_abort);
+        }
         BuiltinDispatch::Direct(func_ref) => {
             let func_ptr = pinned_tables.pin(func_ref.clone()) as usize;
             for (idx, &arg) in vcall.args.iter().enumerate() {
