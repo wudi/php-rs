@@ -98,12 +98,14 @@ impl HashIndex {
                 let slot = i;
                 let e = slice[slot];
                 let pos = e as u32;
+                i = (slot + 1) & mask;
+                // Test a live tag first. A direct hit does not need a
+                // separate branch for either sentinel, even for tag MAX.
+                if ((e >> 32) as u32 == tag) & (pos < TOMBSTONE) {
+                    return Some((slot, pos));
+                }
                 if pos == EMPTY {
                     return None;
-                }
-                i = (slot + 1) & mask;
-                if (e >> 32) as u32 == tag && pos != TOMBSTONE {
-                    return Some((slot, pos));
                 }
             }
         })

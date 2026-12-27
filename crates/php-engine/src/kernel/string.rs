@@ -445,6 +445,12 @@ impl StringHandle {
         a.ptr == b.ptr
     }
 
+    // Both representations publish their initialized length here.
+    #[inline(always)]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.header().len as usize
+    }
+
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         let h = self.header();

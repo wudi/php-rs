@@ -3679,7 +3679,7 @@ impl Vm<'_> {
     /// value, so a later write does not alias the original (bug #68262). A
     /// reference something else still aliases is shared. This also applies
     /// to typed properties (variables.c, zval_add_ref).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn separate_clone_prop(v: &Zval) -> Zval {
         if let Zval::Ref(r) = v
             && r.refcount() == 1
@@ -4387,33 +4387,38 @@ pub(crate) fn declared_properties_array(ce: &ClassEntry, props: &[Zval]) -> ZArr
 }
 
 /// Mangled property name: "\0Class\0name" (private), "\0*\0name" (protected).
+#[inline]
 pub fn mangle_prop_name(info: &PropInfo) -> ZStr {
     if info.flags & (acc::PRIVATE | acc::PROTECTED) == 0 {
         return info.name.clone();
     }
     info.mangled_name
-        .get_or_init(|| {
-            let s = if info.flags & acc::PRIVATE != 0 {
-                let c = crate::class::class_by_id(info.ce);
-                let cname = c.name.as_bytes();
-                let pname = info.name.as_bytes();
-                let mut buf = Vec::with_capacity(2 + cname.len() + pname.len());
-                buf.push(0);
-                buf.extend_from_slice(cname);
-                buf.push(0);
-                buf.extend_from_slice(pname);
-                ZStr::from_slice(&buf)
-            } else {
-                let pname = info.name.as_bytes();
-                let mut buf = Vec::with_capacity(3 + pname.len());
-                buf.extend_from_slice(b"\0*\0");
-                buf.extend_from_slice(pname);
-                ZStr::from_slice(&buf)
-            };
-            let _ = s.array_hash();
-            s
-        })
+        .get_or_init(|| build_mangled_name(info))
         .clone()
+}
+
+// Only the first lookup needs the declaring class and a name buffer.
+#[cold]
+fn build_mangled_name(info: &PropInfo) -> ZStr {
+    let s = if info.flags & acc::PRIVATE != 0 {
+        let c = crate::class::class_by_id(info.ce);
+        let cname = c.name.as_bytes();
+        let pname = info.name.as_bytes();
+        let mut buf = Vec::with_capacity(2 + cname.len() + pname.len());
+        buf.push(0);
+        buf.extend_from_slice(cname);
+        buf.push(0);
+        buf.extend_from_slice(pname);
+        ZStr::from_slice(&buf)
+    } else {
+        let pname = info.name.as_bytes();
+        let mut buf = Vec::with_capacity(3 + pname.len());
+        buf.extend_from_slice(b"\0*\0");
+        buf.extend_from_slice(pname);
+        ZStr::from_slice(&buf)
+    };
+    let _ = s.array_hash();
+    s
 }
 
 /// Split a mangled name into (class or "*", name).

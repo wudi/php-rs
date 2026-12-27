@@ -145,6 +145,14 @@ impl ZStr {
         }
         true
     }
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.0.byte_len()
+    }
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
@@ -158,8 +166,14 @@ impl ZStr {
         self.compute_array_hash()
     }
 
-    // Both sides of a string-key probe can consult the cache. Keep byte
-    // storage selection and hashing out of the already-cached path.
+    /// Index insertion has already hashed the stored key. Its contents
+    /// cannot change while it belongs to the table.
+    #[inline(always)]
+    pub(crate) fn indexed_hash(&self) -> u64 {
+        self.0.cached_hash()
+    }
+
+    // Keep byte storage selection and hashing out of the cached path.
     #[inline(never)]
     fn compute_array_hash(&self) -> u64 {
         let hash = crate::array::hash_bytes(self.0.as_bytes());
@@ -295,8 +309,10 @@ impl std::ops::Deref for ZStr {
 }
 
 impl PartialEq for ZStr {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Self::ptr_eq(self, other) || self.as_bytes() == other.as_bytes()
+        Self::ptr_eq(self, other)
+            || (self.len() == other.len() && self.as_bytes() == other.as_bytes())
     }
 }
 impl Eq for ZStr {}

@@ -118,7 +118,7 @@ fn hash_int(i: i64) -> u64 {
 // the top bit to distinguish these exact encodings from longer keys.
 const EXACT_KEY: u64 = 1 << 63;
 
-#[inline(never)]
+#[inline]
 pub(crate) const fn hash_bytes(bytes: &[u8]) -> u64 {
     if bytes.len() >= 8 {
         return hash_words(bytes) & !EXACT_KEY;
@@ -151,14 +151,21 @@ const fn tail_word(bytes: &[u8]) -> u64 {
 
 // Keep the full byte loop out of the monomorphized internal map operations.
 #[inline(never)]
-const fn hash_words(mut bytes: &[u8]) -> u64 {
+const fn hash_words(input: &[u8]) -> u64 {
+    let mut bytes = input;
     let mut h = 0x1319_8a2e_0370_7344 ^ bytes.len() as u64;
     while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
         h = fold_mul(h ^ u64::from_le_bytes(*chunk), 0x9e37_79b9_7f4a_7c15);
         bytes = rest;
     }
     if !bytes.is_empty() {
-        h = fold_mul(h ^ tail_word(bytes), 0xa076_1d64_78bd_642f);
+        // After a full word the final eight bytes are in bounds. Shift
+        // away the already mixed prefix to zero-pad any partial word.
+        let tail = match input.last_chunk::<8>() {
+            Some(word) => u64::from_le_bytes(*word) >> ((8 - bytes.len()) * 8),
+            None => tail_word(bytes),
+        };
+        h = fold_mul(h ^ tail, 0xa076_1d64_78bd_642f);
     }
     fold_mul(h, 0xe703_7ed1_a0b4_28db)
 }
@@ -572,6 +579,7 @@ impl ArrayBody {
         self.copy_with_data(source, data)
     }
 
+    #[inline(always)]
     fn copy_with_data(&self, source: *const ZArray, data: ArrayData) -> ArrayBody {
         let empty = self.n_live == 0;
         ArrayBody {
@@ -878,8 +886,9 @@ impl ArrayBody {
         let cap = body.bucket_capacity();
         let mut buckets = OwnedVec::with_capacity(cap);
         let mut index = HashIndex::with_capacity(cap);
+        let mut flags = 0;
         index.fill_unique(entries.into_iter().map(|(key, value)| {
-            body.note_val(&value);
+            flags |= Self::value_flags(&value);
             let hash = key.array_hash();
             buckets.push(Bucket {
                 key: ArraySlot::new(Key::Str(key)),
@@ -887,6 +896,7 @@ impl ArrayBody {
             });
             hash
         }));
+        body.set_flag(flags);
         body.n_live = buckets.len() as u32;
         if body.n_live != 0 {
             body.storage_flags.set(body.storage_flags.get() | 0x80);
@@ -1345,15 +1355,12 @@ impl ArrayBody {
         let Some(stored) = bucket.key.string_key() else {
             return false;
         };
-        if ZStr::ptr_eq(stored, key) {
-            return true;
-        }
+        // A short key is fully identified by its cached word, including
+        // the length. Longer keys still require identity or byte equality.
         if hash & EXACT_KEY != 0 {
-            return stored.array_hash() == hash;
+            return stored.indexed_hash() == hash;
         }
-        // A non-exact query has at least eight bytes. Keep the variable
-        // length comparison out of the pointer and exact-word hit paths.
-        Self::matches_long_key(stored, key)
+        ZStr::ptr_eq(stored, key) || Self::matches_long_key(stored, key)
     }
 
     #[inline(never)]
@@ -1591,21 +1598,26 @@ impl ArrayBody {
         p
     }
 
-    /// Insert or overwrite without exposing a writable slot.
-    pub fn set(&mut self, k: Key, v: Zval) {
-        self.note_val(&v);
-        let p = self.lookup_or_insert(k, Zval::Null).0;
-        let slot = self.val_slot_mut_known(p).exclusive_mut();
-        *slot = v;
+    #[inline]
+    fn probe_write(&self, key: &Key) -> Result<usize, Option<index::Vacancy>> {
+        match key {
+            Key::Str(name) => self.probe_string_write(name),
+            Key::Int(index) => self.find_int_pos(*index).ok_or(None),
+        }
     }
 
-    /// Find `k`, inserting `default` at the end when missing. Returns the
-    /// position and whether it was inserted.
-    pub fn lookup_or_insert(&mut self, k: Key, default: Zval) -> (usize, bool) {
-        if let Some(p) = self.find_pos(&k) {
-            return (p, false);
+    /// Insert or overwrite without exposing a writable slot.
+    pub fn set(&mut self, key: Key, value: Zval) {
+        match self.probe_write(&key) {
+            Ok(p) => {
+                drop(key);
+                self.note_val(&value);
+                *self.val_slot_mut_known(p).exclusive_mut() = value;
+            }
+            Err(vacant) => {
+                self.insert_probed(key, value, vacant);
+            }
         }
-        (self.insert_missing(k, default), true)
     }
 
     /// Append at the physical end only when both the logical bucket storage

@@ -493,9 +493,7 @@ impl<T: Clone> KernelVec<T> {
             return Self::new();
         }
         let mut out = Self::with_capacity(self.len);
-        for item in self.as_slice() {
-            out.push(item.clone());
-        }
+        out.extend_exact(self.as_slice().iter().cloned());
         out
     }
 
@@ -565,7 +563,14 @@ impl KernelVec<crate::zval::Zval> {
         if self.is_on_stack() {
             reset_stack_values(self.as_mut_slice());
         } else if self.len != 0 {
-            let live = trim_undef_tail(self.as_mut_slice());
+            // Property tables and short argument lists usually have a
+            // defined last slot. Avoid a second walk for small buffers.
+            let live = self.as_mut_slice();
+            let live = if live.len() <= 16 {
+                live
+            } else {
+                trim_undef_tail(live)
+            };
             if let Some(first) = live.iter().position(|slot| !scalar_slot(slot)) {
                 reset_slot_owners::<false>(&mut live[first..]);
             }
@@ -836,8 +841,9 @@ fn trim_undef_tail(slots: &mut [Zval]) -> &mut [Zval] {
     &mut slots[..used]
 }
 
-/// A stack reservation must read as Undef on reuse. Process leading scalars
-/// without an unwind guard and transfer the remaining slice at the first owner.
+/// A stack reservation must read as Undef on reuse. Non-final strings
+/// and arrays can only decrement a count. Enter guarded cleanup before
+/// the first release that could run a destructor or retire an allocation.
 #[inline(always)]
 pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
     // A short frame fits in two groups of four tags. Walk it once in
@@ -853,6 +859,20 @@ pub(crate) fn reset_stack_values(slots: &mut [Zval]) {
             Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) => {
                 // SAFETY: scalars have no destructor.
                 unsafe { ptr::write(slot, Zval::Undef) };
+            }
+            Zval::Str(text) if text.rc_count() > 1 => {
+                // The other owner keeps the bytes alive, including when
+                // several parameters refer to the same string.
+                let Zval::Str(text) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                drop(text);
+            }
+            Zval::Arr(array) if crate::array::ArrayHandle::strong_count(array) > 1 => {
+                let Zval::Arr(array) = std::mem::take(slot) else {
+                    unreachable!()
+                };
+                drop(array);
             }
             _ => return reset_slot_owners::<true>(&mut live[i..]),
         }
@@ -1420,6 +1440,28 @@ mod tests {
                 assert!(reused.iter().all(Zval::is_undef));
             }
         }
+    }
+
+    #[test]
+    fn stack_reset_rechecks_repeated_owners_before_final_release() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::zval::ZStr;
+
+        let _request = crate::RequestGuard::begin();
+        let text = ZStr::from_slice(b"payload");
+        let array = ArrayHandle::new(ZArray::from_list(vec![Zval::Str(text.clone())]));
+        let weak = ArrayHandle::downgrade(&array);
+        let mut slots = [
+            Zval::Str(text.clone()),
+            Zval::Arr(array.clone()),
+            Zval::Arr(array),
+            Zval::Str(text.clone()),
+            Zval::Long(42),
+        ];
+        reset_stack_values(&mut slots);
+        assert!(slots.iter().all(Zval::is_undef));
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(text.rc_count(), 1);
     }
 
     #[test]

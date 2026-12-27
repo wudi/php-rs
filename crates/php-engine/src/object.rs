@@ -325,7 +325,7 @@ impl ObjectProps {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn from_exact_iter(mut iter: impl ExactSizeIterator<Item = Zval>) -> Self {
         match iter.len() {
             0 => Self::Empty,
@@ -947,32 +947,36 @@ impl Drop for ZObject {
         let mut has_compound =
             self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
         let mut plain = !has_compound && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
-        let mut has_ref = false;
-        for value in props.iter() {
-            match value {
-                Zval::Ref(_) => {
-                    has_compound = true;
-                    plain = false;
-                    has_ref = true;
-                    break;
+        // Once nested cleanup is required, only reference sources can
+        // still affect the release path. Scan the suffix for that tag alone.
+        let mut suffix = &props[..];
+        if !has_compound {
+            while let [value, rest @ ..] = suffix {
+                match value {
+                    Zval::Ref(_) | Zval::Obj(_) => {
+                        has_compound = true;
+                        plain = false;
+                        break;
+                    }
+                    Zval::Arr(array) => {
+                        has_compound = true;
+                        plain = plain && array.has_only_scalars();
+                        if !plain {
+                            break;
+                        }
+                    }
+                    Zval::Resource(_) | Zval::Indirect(_) => {
+                        plain = false;
+                        if has_compound {
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
-                Zval::Obj(_) => {
-                    has_compound = true;
-                    plain = false;
-                }
-                Zval::Arr(array) => {
-                    has_compound = true;
-                    plain = plain && array.has_only_scalars();
-                }
-                Zval::Resource(_) | Zval::Indirect(_) => plain = false,
-                Zval::Undef
-                | Zval::Null
-                | Zval::Bool(_)
-                | Zval::Long(_)
-                | Zval::Double(_)
-                | Zval::Str(_) => {}
+                suffix = rest;
             }
         }
+        let has_ref = suffix.iter().any(|v| matches!(v, Zval::Ref(_)));
 
         if flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0
             && self.gc_idx.get() == 0

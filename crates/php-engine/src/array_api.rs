@@ -281,16 +281,29 @@ impl super::ArrayHandle {
         key: &ZStr,
         can_release: impl FnOnce(&Zval) -> bool,
     ) -> bool {
-        let (pos, slot) = {
-            let body = self.body.borrow();
-            let Some((pos, slot, bucket)) = body.find_zstr_entry(key) else {
-                return true;
-            };
-            if !can_release(&bucket.val) {
-                return false;
-            }
-            (pos, slot)
+        let body = self.body.borrow();
+        let Some((pos, slot, bucket)) = body.find_zstr_entry(key) else {
+            return true;
         };
+        if !can_release(&bucket.val) {
+            return false;
+        }
+        if Self::strong_count(self) > 1 {
+            // The copy has its own inline storage. Remove at the probed
+            // position before publishing it, keeping the displaced value
+            // alive until the new header has replaced the old owner.
+            let mut removed = None;
+            let copy = Self::new_with(|| {
+                let mut copy = body.copy(Self::as_ptr(self), false);
+                removed = Some(copy.remove_at_indexed(pos, slot));
+                ZArray::from_body(copy)
+            });
+            drop(body);
+            *self = copy;
+            drop(removed);
+            return true;
+        }
+        drop(body);
         let displaced = Self::make_mut(self)
             .body
             .borrow_mut()
@@ -1091,6 +1104,20 @@ impl ZArray {
         Some(query(value))
     }
 
+    /// Existence tests need only the bucket position. In particular a
+    /// promoted value can stay behind its read handle even on a hit.
+    #[inline]
+    pub(crate) fn contains_string_offset(&self, key: &ZStr) -> bool {
+        let body = self.body.borrow();
+        if body.n_live == 0 {
+            return false;
+        }
+        match super::numeric_key(key) {
+            Some(index) => body.find_int_pos(index).is_some(),
+            None => body.find_nonempty_zstr_entry(key).is_some(),
+        }
+    }
+
     /// A string dimension, unlike a property name, can denote an integer.
     /// Check the table first so empty reads need no string data at all.
     #[inline(always)]
@@ -1770,11 +1797,7 @@ impl ZArray {
     /// a temporary Rust Rc. Displaced ownership leaves the borrow first.
     pub(crate) fn native_replace(&self, key: Key, value: Zval) -> crate::slot::DisplacedValue {
         let mut body = self.body.borrow_mut();
-        let probe = match &key {
-            Key::Str(name) => body.probe_string_write(name),
-            Key::Int(index) => body.find_int_pos(*index).ok_or(None),
-        };
-        match probe {
+        match body.probe_write(&key) {
             Ok(position) => {
                 body.note_val(&value);
                 body.val_slot_mut_known(position).displace(value)
@@ -1902,11 +1925,13 @@ impl ZArray {
         // Keep an unused default outside the storage operation: its destructor
         // may reenter the engine even when no insertion was needed.
         let mut body = self.body.borrow_mut();
-        if let Some(position) = body.find_pos(&key) {
-            drop(body);
-            return (position, false);
+        match body.probe_write(&key) {
+            Ok(position) => {
+                drop(body);
+                (position, false)
+            }
+            Err(vacant) => (body.insert_probed(key, default, vacant), true),
         }
-        (body.insert_missing(key, default), true)
     }
     pub(crate) fn shift(&mut self) -> Zval {
         self.body.borrow_mut().shift()

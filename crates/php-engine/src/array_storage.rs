@@ -131,13 +131,9 @@ impl ArraySlot<crate::array::Key> {
     #[inline(always)]
     pub(crate) fn string_key(&self) -> Option<&crate::zval::ZStr> {
         use crate::array::Key;
-        match &self.0 {
-            Repr::Inline(Key::Str(s)) => Some(s),
-            Repr::Read(key) => match key.as_ref() {
-                Key::Str(s) => Some(s),
-                Key::Int(_) => None,
-            },
-            _ => None,
+        match &**self {
+            Key::Str(s) => Some(s),
+            Key::Int(_) => None,
         }
     }
 

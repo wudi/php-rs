@@ -630,7 +630,15 @@ pub(crate) fn scalar_case_matches(a: &Zval, b: &Zval, strict: bool) -> Option<bo
         (Zval::Long(x), Zval::Long(y)) => x == y,
         (Zval::Double(x), Zval::Double(y)) => x == y,
         (Zval::Null, Zval::Null) => true,
-        (Zval::Str(x), Zval::Str(y)) => x == y || (!strict && super::ops::smart_strcmp(x, y) == 0),
+        (Zval::Str(x), Zval::Str(y)) => {
+            // Distinct byte strings can compare equal only as numbers.
+            // Every numeric prefix, including whitespace, is at most '9'.
+            x == y
+                || (!strict
+                    && x.first().is_some_and(|&c| c <= b'9')
+                    && y.first().is_some_and(|&c| c <= b'9')
+                    && super::ops::smart_strcmp(x, y) == 0)
+        }
         _ if strict
             && slot_is_safe_overwrite(a)
             && slot_is_safe_overwrite(b)
@@ -5365,7 +5373,10 @@ impl Vm<'_> {
         if !handler(self, fi, &mut cursor) {
             self.dispatch(fi, &mut cursor);
         }
-        self.finish_jit_dispatch(fi, &oa, cursor)
+        if cursor.fast_pure {
+            return (self.frames[fi].ip as usize, 0);
+        }
+        self.finish_jit_dispatch(fi, &oa, &mut cursor)
     }
 
     #[cfg(all(
@@ -5433,13 +5444,10 @@ impl Vm<'_> {
         &mut self,
         fi: usize,
         oa: &OpArray,
-        mut cursor: DispatchCursor<'_>,
+        cursor: &mut DispatchCursor<'_>,
     ) -> (usize, usize) {
         let depth = fi + 1;
         loop {
-            if cursor.fast_pure {
-                return (self.frames[fi].ip as usize, 0);
-            }
             let child = self.frames.len() > depth;
             if child {
                 // Avoid deep C-stack recursion through Vm::execute.
@@ -5474,11 +5482,14 @@ impl Vm<'_> {
                         | Opcode::DoFcall
                 )
                 && !self.abandoning
-                && self.can_fuse_jit_next_op(fi, &cursor)
+                && self.can_fuse_jit_next_op(fi, cursor)
             {
                 // Only a successful send or call changes the completed site.
                 cursor.timeout_countdown -= 1;
-                if self.try_jit_call_tail(fi, &mut cursor, next_ip) {
+                if self.try_jit_call_tail(fi, cursor, next_ip) {
+                    if cursor.fast_pure {
+                        return (self.frames[fi].ip as usize, 0);
+                    }
                     continue;
                 }
                 cursor.timeout_countdown += 1;
@@ -5493,7 +5504,7 @@ impl Vm<'_> {
             break;
         }
         let mut timeout_countdown = cursor.timeout_countdown;
-        let Some(next_ip) = self.finish_opcode(fi, oa, &cursor, false, &mut timeout_countdown)
+        let Some(next_ip) = self.finish_opcode(fi, oa, cursor, false, &mut timeout_countdown)
         else {
             if self.frames.len() != depth {
                 return (0, 2);
@@ -8712,7 +8723,7 @@ pub(crate) fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> 
     match subject {
         Zval::Arr(array) => match key {
             Zval::Long(index) => Some(array.query_int(*index, |_| ()).is_some()),
-            Zval::Str(name) => Some(array.query_string_offset(name, |_| ()).is_some()),
+            Zval::Str(name) => Some(array.contains_string_offset(name)),
             Zval::Bool(value) => Some(array.query_int(i64::from(*value), |_| ()).is_some()),
             Zval::Ref(reference) => array_key_exists_fast(subject, &reference.borrow()),
             _ => None,
