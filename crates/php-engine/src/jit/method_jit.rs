@@ -24,6 +24,8 @@ mod array_predicate;
 mod guarded_read;
 mod property_dim;
 
+use super::setter::Setter;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -457,6 +459,8 @@ struct VirtualBuiltinCall {
 
 #[derive(Clone, Copy)]
 struct UserCallArm {
+    /// Every compiled arm at a site uses the same calling convention.
+    short_call: Option<*const super::abi::ShortCall>,
     ce_id: Option<ClassId>,
     entry_slot_ptr: usize,
     callee_num_slots: u32,
@@ -556,8 +560,6 @@ struct VirtualUserCall {
     relative_scope: Option<(ClassId, ClassId)>,
     /// Up to 4 PIC arms for polymorphic method calls; 1 arm for monomorphic / static / free calls.
     arms: Vec<UserCallArm>,
-    /// Register arguments replace the general framed packet for a fixed target.
-    short_call: Option<*const super::abi::ShortCall>,
     array_predicate: Option<array_predicate::ArrayPredicate>,
     /// Runtime lookup for receiver classes missing from the compiled arms.
     megamorphic_method: Option<MethodMiss>,
@@ -1182,6 +1184,51 @@ fn emit_method_code(
             a.cmp_imm(RET0, 2);
             a.b_cond(Cond::Eq, exit);
             a.b(op_labels[next]);
+            a.bind(miss);
+        }
+
+        // Keep the ordinary call and assignment lowerings as guard exits.
+        // A setter only commits after checking both parameter and storage.
+        if let Some(store) = Setter::analyze(oa, ip, scope_id, &jump_targets, mode.is_frameless())
+            && let Some(&done) = op_labels.get(store.next)
+        {
+            let miss = a.label();
+            if let Some(dst) = store.result {
+                emit_guard_scalar_slot(&mut a, abi, MJ_SLOTS, dst, miss);
+            }
+            if let Some(cv) = store.receiver {
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, cv, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+                a.b_cond(Cond::Ne, miss);
+                a.ldr_slot_payload(ARG1, MJ_SLOTS, cv, MJ_SCR3);
+                a.add_imm(ARG1, ARG1, abi.zobj_rc_delta as u16);
+            } else {
+                a.cbz(MJ_THIS, miss);
+                a.mov(ARG1, MJ_THIS);
+            }
+            a.mov(ARG0, MJ_VM);
+            emit_operand_ptr(&mut a, store.value, ARG2);
+            a.mov_imm64(ARG3, pinned_tables.pin(store.plan) as u64);
+            a.call_abs(CALL_TMP, super::setter::jit_store as *const () as usize);
+            a.cbz(RET0, miss);
+            // The property now owns a copy, so releasing the argument cannot
+            // run a destructor. The receiver remains live in its original CV.
+            if let Operand::Tmp(tmp) = store.value {
+                emit_drop_slot_already_guarded(&mut a, abi, MJ_SLOTS, tmp, lbl_stub_drop);
+                emit_store_undef(&mut a, abi, MJ_SLOTS, tmp);
+            }
+            if let Some(dst) = store.result {
+                if !store.fluent {
+                    a.slot_addr(MJ_SCR3, MJ_SLOTS, dst);
+                    a.store_constant_pair(MJ_SCR3, 0, abi.raw_null);
+                } else if let Some(cv) = store.receiver {
+                    emit_clone_slot(&mut a, abi, MJ_SLOTS, cv, lbl_stub_clone);
+                    a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+                } else {
+                    emit_fetch_this_to_slot(&mut a, abi, dst);
+                }
+            }
+            a.b(done);
             a.bind(miss);
         }
 
@@ -8483,16 +8530,23 @@ fn analyze_virtual_user_calls(
         );
         let mut final_arms = Vec::new();
         let mut array_predicate = None;
-        let mut short_call = None;
         use super::abi::ShortReceiver;
         let short_receiver = match receiver {
             UserCallReceiver::None => Some(ShortReceiver::None),
-            UserCallReceiver::This if megamorphic_method.is_none() => Some(ShortReceiver::This),
+            UserCallReceiver::This => Some(ShortReceiver::This),
+            UserCallReceiver::NewObject { dst_tmp, .. } => {
+                Some(ShortReceiver::Constructor(dst_tmp))
+            }
             UserCallReceiver::Cv(i) => Some(ShortReceiver::Local(i)),
             UserCallReceiver::Tmp(i) => Some(ShortReceiver::Temporary(i)),
             _ => None,
         };
-        let single_arm = arms.len() == 1;
+        // Extra arguments need the general packet's separate storage.
+        // Select one ABI for the entire PIC before emitting any arms.
+        let fixed = !mode.is_frameless()
+            && arms
+                .iter()
+                .all(|(_, func, _)| args.len() <= func.num_params());
         for (ce_id, callee_func, callee_oa) in arms {
             let num_params = callee_func.num_params();
             if num_params <= callee_oa.num_slots as usize
@@ -8525,12 +8579,8 @@ fn analyze_virtual_user_calls(
                         &args,
                     );
                 }
-                let (func_ptr, oa_ptr) = if !mode.is_frameless()
-                    && single_arm
-                    && let Some(receiver) = short_receiver
-                    && args.len() <= 2
-                    && args.len() <= num_params
-                {
+                let mut short_call = None;
+                let (func_ptr, oa_ptr) = if fixed && let Some(receiver) = short_receiver {
                     short_call = Some(pinned_tables.pin(super::abi::ShortCall {
                         scope: callee_func.scope.map(crate::class::class_by_id),
                         entry: callee_func.positional_entry(args.len() as u32),
@@ -8551,6 +8601,7 @@ fn analyze_virtual_user_calls(
                     (0, 0)
                 };
                 final_arms.push(UserCallArm {
+                    short_call,
                     ce_id,
                     entry_slot_ptr: callee_oa.jit().frameless_entry_ptr() as usize,
                     callee_num_slots: callee_oa.num_slots,
@@ -8576,7 +8627,6 @@ fn analyze_virtual_user_calls(
                 receiver,
                 relative_scope,
                 arms: final_arms,
-                short_call,
                 array_predicate,
                 megamorphic_method,
                 args,
@@ -9135,6 +9185,7 @@ fn promote_nested_user_calls(
                 0
             };
             final_arms.push(UserCallArm {
+                short_call: None,
                 ce_id,
                 entry_slot_ptr,
                 callee_num_slots: callee_oa.num_slots,
@@ -9183,7 +9234,6 @@ fn promote_nested_user_calls(
                 receiver,
                 relative_scope,
                 arms: final_arms,
-                short_call: None,
                 array_predicate: None,
                 megamorphic_method: None,
                 args: args.into_iter().map(VirtualArg::Op).collect(),
@@ -10510,7 +10560,7 @@ fn temporary_send_mask(args: &[VirtualArg]) -> u8 {
 /// Emit the framed fallback after all replay guards. Only the general
 /// packet can represent a committed call with temporaries to clean up.
 fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, line: u32) -> u8 {
-    if let Some(site) = ucall.short_call {
+    if let Some(site) = ucall.arms.first().and_then(|arm| arm.short_call) {
         // A receiver outside the compiled arm can resolve to a different
         // framed target. Only that path supplied a FuncRef in the packet.
         let dynamic = ucall.megamorphic_method.as_ref().map(|_| {
@@ -10522,20 +10572,34 @@ fn emit_framed_call(a: &mut Assembler, abi: &ZvalAbi, ucall: &VirtualUserCall, l
         a.store_constant_pair(SP, OFF_SCRATCH_ZVAL, abi.raw_undef);
         a.mov(ARG0, MJ_VM);
         load_fi_or_depth(a, ARG1);
-        a.mov_imm64(ARG2, site as u64);
-        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
-        for (i, reg) in [ARG4, ARG5].into_iter().enumerate() {
-            if let Some(&arg) = ucall.args.get(i) {
-                emit_varg_ptr(a, arg, reg);
-            } else {
-                a.mov_imm64(reg, 0);
-            }
+        if ucall.arms.len() == 1 {
+            a.mov_imm64(ARG2, site as u64);
+        } else {
+            a.ldr(ARG2, SP, OFF_FE_ITERS + 8);
         }
-        let bridge = match ucall.args.len() {
-            0 => super::abi::jit_call_short::<0> as *const (),
-            1 => super::abi::jit_call_short::<1> as *const (),
-            2 => super::abi::jit_call_short::<2> as *const (),
-            _ => unreachable!(),
+        a.add_imm(ARG3, SP, OFF_SCRATCH_ZVAL as u16);
+        let bridge = if ucall.args.len() <= 2 {
+            for (i, reg) in [ARG4, ARG5].into_iter().enumerate() {
+                if let Some(&arg) = ucall.args.get(i) {
+                    emit_varg_ptr(a, arg, reg);
+                } else {
+                    a.mov_imm64(reg, 0);
+                }
+            }
+            match ucall.args.len() {
+                0 => super::abi::jit_call_short::<0> as *const (),
+                1 => super::abi::jit_call_short::<1> as *const (),
+                2 => super::abi::jit_call_short::<2> as *const (),
+                _ => unreachable!(),
+            }
+        } else {
+            for (i, &arg) in ucall.args.iter().enumerate() {
+                emit_varg_ptr(a, arg, ARG4);
+                a.str(ARG4, SP, OFF_ARG_PTRS + i as u32 * 8);
+            }
+            a.add_imm(ARG4, SP, OFF_ARG_PTRS as u16);
+            a.mov_imm64(ARG5, ucall.args.len() as u64);
+            super::abi::jit_call_wide as *const ()
         };
         a.call_abs(CALL_TMP, bridge as usize);
         if let Some(dynamic) = dynamic {
@@ -10711,99 +10775,158 @@ fn emit_virtual_user_call(
     let lbl_post_call = a.label();
     let lbl_arm_ready = a.label();
 
-    let emit_method_miss =
-        |a: &mut Assembler, pinned_tables: &mut PinnedTables, lbl_mega_or_slow| {
-            let Some(miss) = &ucall.megamorphic_method else {
-                return;
-            };
-            a.bind(lbl_mega_or_slow);
-            let site = pinned_tables.pin(super::abi::MethodSite {
-                name: miss.name.clone(),
-                scope: miss.scope,
-                cold_cache: miss.cold_cache,
-                nargs: ucall.args.len(),
-                allow_framed: lbl_framed_direct.is_some(),
-                entries: Default::default(),
-            });
-            // Probe the same direct-mapped line as the resolver. The class
-            // guard dominates both loads through the publication cell. A
-            // paused entry must still be offered the framed calling path.
-            use super::abi::{METHOD_LINKS, MethodLink, MethodSite};
-            const {
-                assert!(METHOD_LINKS.is_power_of_two());
-                assert!(size_of::<MethodLink>() == 32);
-            }
-            let resolve = a.label();
-            let check_layout = a.label();
-            a.cmp_imm(MJ_TIMEOUT, crate::timer::POLL_INTERVAL as u16);
-            a.b_cond(Cond::Ls, resolve);
-            // Failed compiled arms leave the receiver class in SCR0.
-            if ucall.arms.is_empty() {
-                a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
-                a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
-                a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
-            }
-            a.and_mask(MJ_SCR1, MJ_SCR0, (METHOD_LINKS - 1) as u64, MJ_SCR3);
-            a.mov_imm64(
-                MJ_SCR2,
-                site as u64 + std::mem::offset_of!(MethodSite, entries) as u64,
-            );
-            a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 5);
-            a.ldr(
-                MJ_SCR1,
-                MJ_SCR3,
-                std::mem::offset_of!(MethodLink, class) as u32,
-            );
-            a.cmp(MJ_SCR0, MJ_SCR1);
-            a.b_cond(Cond::Ne, resolve);
-            a.ldr(
-                MJ_SCR1,
-                MJ_SCR3,
-                std::mem::offset_of!(MethodLink, entry_slot) as u32,
-            );
-            a.cbz(MJ_SCR1, resolve);
-            a.ldr(MJ_SCR1, MJ_SCR1, 0);
-            a.cbz(MJ_SCR1, resolve);
-            a.ldr(
-                MJ_SCR2,
-                MJ_SCR3,
-                std::mem::offset_of!(MethodLink, layout) as u32,
-            );
-            a.b(check_layout);
-            a.bind(resolve);
-            a.mov(ARG0, MJ_VM);
-            a.ldr(ARG1, SP, OFF_CALLEE_THIS);
-            a.mov_imm64(ARG2, site as u64);
-            a.add_imm(ARG3, SP, OFF_CALL_TARGET as u16);
-            a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
-            a.cbz(RET0, slow_init);
-            if let Some(lbl_fd) = lbl_framed_direct {
-                let lbl_mega_fl = a.label();
-                a.cmp_imm(RET0, 2);
-                a.b_cond(Cond::Ne, lbl_mega_fl);
-                a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET + 8);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                a.b(lbl_fd);
-                a.bind(lbl_mega_fl);
-            }
-            a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET);
-            a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8);
-            a.bind(check_layout);
-            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-            if !may_have_extra {
-                // Keep the single cached arm's compact argument layout. A
-                // different target with fewer parameters needs the VM's
-                // extra-argument storage before any sends are consumed.
-                if !ucall.args.is_empty() {
-                    a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
-                    a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
-                    a.b_cond(Cond::Lo, slow_init);
+    // A paused entry can still enter its framed specialization. For a
+    // polymorphic site carry the selected plan across argument evaluation.
+    // A resolver miss instead fills both words with the general target.
+    let emit_arm_entry = |a: &mut Assembler, arm: UserCallArm| {
+        a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
+        a.ldr(MJ_SCR1, MJ_SCR1, 0);
+        if let Some(framed) = lbl_framed_direct {
+            if let Some(site) = arm.short_call {
+                if ucall.arms.len() == 1 && ucall.megamorphic_method.is_none() {
+                    a.cbz(MJ_SCR1, framed);
+                } else {
+                    let native = a.label();
+                    a.cbnz(MJ_SCR1, native);
+                    if ucall.megamorphic_method.is_some() {
+                        a.str(MJ_SCR1, SP, OFF_FE_ITERS);
+                    }
+                    if ucall.arms.len() > 1 {
+                        a.mov_imm64(MJ_SCR0, site as u64);
+                        a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                    }
+                    a.b(framed);
+                    a.bind(native);
                 }
-                a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
+            } else {
+                debug_assert_ne!(arm.func_ptr, 0);
+                let native = a.label();
+                a.cbnz(MJ_SCR1, native);
+                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
+                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+                a.b(framed);
+                a.bind(native);
             }
+        } else {
+            a.cbz(MJ_SCR1, slow_init);
+        }
+        a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+        a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
+    };
+
+    let emit_method_miss = |a: &mut Assembler,
+                            pinned_tables: &mut PinnedTables,
+                            lbl_mega_or_slow| {
+        let Some(miss) = &ucall.megamorphic_method else {
+            return;
         };
+        a.bind(lbl_mega_or_slow);
+        let framed: Option<Box<super::abi::FramedLinks>> =
+            lbl_framed_direct.map(|_| Box::default());
+        let framed_ptr = framed.as_ref().map(|table| table.as_ptr() as usize);
+        let site = pinned_tables.pin(super::abi::MethodSite {
+            name: miss.name.clone(),
+            scope: miss.scope,
+            cold_cache: miss.cold_cache,
+            nargs: ucall.args.len(),
+            framed,
+            entries: Default::default(),
+        });
+        // Probe the same direct-mapped line as the resolver. The class
+        // guard dominates both loads through the publication cell. A
+        // paused entry must still be offered the framed calling path.
+        use super::abi::{METHOD_LINKS, MethodLink, MethodSite};
+        const {
+            assert!(METHOD_LINKS.is_power_of_two());
+            assert!(size_of::<MethodLink>() == 32);
+        }
+        let resolve = a.label();
+        let check_layout = a.label();
+        a.cmp_imm(MJ_TIMEOUT, crate::timer::POLL_INTERVAL as u16);
+        a.b_cond(Cond::Ls, resolve);
+        // Failed compiled arms leave the receiver class in SCR0.
+        if ucall.arms.is_empty() {
+            a.ldr(MJ_SCR0, SP, OFF_CALLEE_THIS);
+            a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_ce_off);
+            a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
+        }
+        a.and_mask(MJ_SCR1, MJ_SCR0, (METHOD_LINKS - 1) as u64, MJ_SCR3);
+        a.mov_imm64(
+            MJ_SCR2,
+            site as u64 + std::mem::offset_of!(MethodSite, entries) as u64,
+        );
+        a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 5);
+        a.ldr(
+            MJ_SCR1,
+            MJ_SCR3,
+            std::mem::offset_of!(MethodLink, class) as u32,
+        );
+        a.cmp(MJ_SCR0, MJ_SCR1);
+        a.b_cond(Cond::Ne, resolve);
+        a.ldr(
+            MJ_SCR1,
+            MJ_SCR3,
+            std::mem::offset_of!(MethodLink, entry_slot) as u32,
+        );
+        a.cbz(MJ_SCR1, resolve);
+        a.ldr(MJ_SCR1, MJ_SCR1, 0);
+        let paused = framed_ptr.map(|_| a.label());
+        a.cbz(MJ_SCR1, paused.unwrap_or(resolve));
+        a.ldr(
+            MJ_SCR2,
+            MJ_SCR3,
+            std::mem::offset_of!(MethodLink, layout) as u32,
+        );
+        a.b(check_layout);
+        if let (Some(paused), Some(table), Some(framed)) = (paused, framed_ptr, lbl_framed_direct) {
+            // Recheck the live publication cell on every probe. The
+            // first native retry takes effect without relinking the site.
+            a.bind(paused);
+            a.and_mask(MJ_SCR1, MJ_SCR0, (METHOD_LINKS - 1) as u64, MJ_SCR3);
+            a.mov_imm64(MJ_SCR2, table as u64);
+            a.add_lsl(MJ_SCR3, MJ_SCR2, MJ_SCR1, 4);
+            a.ldr(MJ_SCR0, MJ_SCR3, 0);
+            a.cbz(MJ_SCR0, resolve);
+            a.ldr(MJ_SCR1, MJ_SCR3, 8);
+            a.stp(MJ_SCR0, MJ_SCR1, SP, OFF_FE_ITERS as i32);
+            a.b(framed);
+        }
+        a.bind(resolve);
+        a.mov(ARG0, MJ_VM);
+        a.ldr(ARG1, SP, OFF_CALLEE_THIS);
+        a.mov_imm64(ARG2, site as u64);
+        a.add_imm(ARG3, SP, OFF_CALL_TARGET as u16);
+        a.call_abs(CALL_TMP, jit_prepare_method_call as *const () as usize);
+        a.cbz(RET0, slow_init);
+        if let Some(lbl_fd) = lbl_framed_direct {
+            let lbl_mega_fl = a.label();
+            a.cmp_imm(RET0, 2);
+            a.b_cond(Cond::Ne, lbl_mega_fl);
+            a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS);
+            a.ldr(MJ_SCR0, SP, OFF_CALL_TARGET + 8);
+            a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
+            a.b(lbl_fd);
+            a.bind(lbl_mega_fl);
+        }
+        a.ldr(MJ_SCR1, SP, OFF_CALL_TARGET);
+        a.ldr(MJ_SCR2, SP, OFF_CALL_TARGET + 8);
+        a.bind(check_layout);
+        a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
+        if !may_have_extra {
+            // Keep the single cached arm's compact argument layout. A
+            // different target with fewer parameters needs the VM's
+            // extra-argument storage before any sends are consumed.
+            if !ucall.args.is_empty() {
+                a.lsr_imm(MJ_SCR1, MJ_SCR2, 32);
+                a.cmp_imm(MJ_SCR1, ucall.args.len() as u16);
+                a.b_cond(Cond::Lo, slow_init);
+            }
+            a.and_mask(MJ_SCR2, MJ_SCR2, 0xFFFF_FFFF, MJ_SCR1);
+        }
+    };
 
     // A miss before the child runs can replay INIT. Once it returns,
     // resume a frameless caller at SEND or use the framed committed packet.
@@ -10969,28 +11092,7 @@ fn emit_virtual_user_call(
                 a.mov_imm64(MJ_SCR0, 0);
                 a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
             }
-            a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
-            a.ldr(MJ_SCR1, MJ_SCR1, 0);
-            if let Some(lbl_fd) = lbl_framed_direct
-                && ucall.short_call.is_some()
-            {
-                a.cbz(MJ_SCR1, lbl_fd);
-            } else if let Some(lbl_fd) = lbl_framed_direct
-                && arm.func_ptr != 0
-            {
-                let lbl_has_fl = a.label();
-                a.cbnz(MJ_SCR1, lbl_has_fl);
-                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                a.b(lbl_fd);
-                a.bind(lbl_has_fl);
-            } else {
-                a.cbz(MJ_SCR1, slow_init);
-            }
-            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-            a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
+            emit_arm_entry(a, arm);
         }
         UserCallReceiver::This => {
             a.cbz(MJ_THIS, slow_init);
@@ -11012,28 +11114,7 @@ fn emit_virtual_user_call(
                     a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
                     a.cmp_w(MJ_SCR0, MJ_SCR3);
                     a.b_cond(Cond::Ne, lbl_next_arm);
-                    a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
-                    a.ldr(MJ_SCR1, MJ_SCR1, 0);
-                    if let Some(lbl_fd) = lbl_framed_direct
-                        && ucall.short_call.is_some()
-                    {
-                        a.cbz(MJ_SCR1, lbl_fd);
-                    } else if let Some(lbl_fd) = lbl_framed_direct
-                        && arm.func_ptr != 0
-                    {
-                        let lbl_has_fl = a.label();
-                        a.cbnz(MJ_SCR1, lbl_has_fl);
-                        a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                        a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                        a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                        a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                        a.b(lbl_fd);
-                        a.bind(lbl_has_fl);
-                    } else {
-                        a.cbz(MJ_SCR1, slow_init);
-                    }
-                    a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-                    a.mov_imm64(MJ_SCR2, pack_arm_slots(*arm));
+                    emit_arm_entry(a, *arm);
                     if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
                         a.b(lbl_arm_ready);
                     }
@@ -11068,34 +11149,7 @@ fn emit_virtual_user_call(
                     a.mov_imm64(MJ_SCR3, arm.ce_id.unwrap() as u64);
                     a.cmp_w(MJ_SCR0, MJ_SCR3);
                     a.b_cond(Cond::Ne, lbl_next_arm);
-                    a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
-                    a.ldr(MJ_SCR1, MJ_SCR1, 0);
-                    if let Some(lbl_fd) = lbl_framed_direct
-                        && ucall.short_call.is_some()
-                    {
-                        let native = a.label();
-                        a.cbnz(MJ_SCR1, native);
-                        // A zero entry also marks the fixed target. A PIC
-                        // miss writes the actual function and op array here.
-                        a.str(MJ_SCR1, SP, OFF_FE_ITERS);
-                        a.b(lbl_fd);
-                        a.bind(native);
-                    } else if let Some(lbl_fd) = lbl_framed_direct
-                        && arm.func_ptr != 0
-                    {
-                        let lbl_has_fl = a.label();
-                        a.cbnz(MJ_SCR1, lbl_has_fl);
-                        a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                        a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                        a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                        a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                        a.b(lbl_fd);
-                        a.bind(lbl_has_fl);
-                    } else {
-                        a.cbz(MJ_SCR1, slow_init);
-                    }
-                    a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-                    a.mov_imm64(MJ_SCR2, pack_arm_slots(*arm));
+                    emit_arm_entry(a, *arm);
                     if idx + 1 < ucall.arms.len() || ucall.megamorphic_method.is_some() {
                         a.b(lbl_arm_ready);
                     }
@@ -11223,24 +11277,7 @@ fn emit_virtual_user_call(
         }
         UserCallReceiver::NewObject { .. } => {
             let arm = ucall.arms[0];
-            a.mov_imm64(MJ_SCR1, arm.entry_slot_ptr as u64);
-            a.ldr(MJ_SCR1, MJ_SCR1, 0);
-            if let Some(lbl_fd) = lbl_framed_direct
-                && arm.func_ptr != 0
-            {
-                let lbl_has_fl = a.label();
-                a.cbnz(MJ_SCR1, lbl_has_fl);
-                a.mov_imm64(MJ_SCR0, arm.func_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS);
-                a.mov_imm64(MJ_SCR0, arm.oa_ptr as u64);
-                a.str(MJ_SCR0, SP, OFF_FE_ITERS + 8);
-                a.b(lbl_fd);
-                a.bind(lbl_has_fl);
-            } else {
-                a.cbz(MJ_SCR1, slow_init);
-            }
-            a.str(MJ_SCR1, SP, OFF_CALLEE_ENTRY);
-            a.mov_imm64(MJ_SCR2, pack_arm_slots(arm));
+            emit_arm_entry(a, arm);
         }
     }
     a.bind(lbl_arm_ready);

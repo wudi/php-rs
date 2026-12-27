@@ -3056,6 +3056,7 @@ pub(super) enum ShortReceiver {
     None,
     This,
     Local(u32),
+    Constructor(u32),
     Temporary(u32),
 }
 
@@ -3086,7 +3087,49 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
     first: *const Zval,
     second: *const Zval,
 ) -> usize {
+    unsafe { call_fixed(vm, fi, site, out, &[first, second][..N]) }
+}
+
+/// Wider signatures pass just the operand addresses. The guarded arm
+/// supplies all frame metadata, including scope and the prepared entry.
+///
+/// # Safety
+/// The caller supplies 3..=8 live pointers with the same ownership and
+/// destination guarantees as `jit_call_short`.
+pub(super) unsafe extern "C" fn jit_call_wide(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ShortCall,
+    out: *mut Zval,
+    argv: *const *const Zval,
+    argc: usize,
+) -> usize {
+    debug_assert!((3..=8).contains(&argc));
+    let args = unsafe { std::slice::from_raw_parts(argv, argc) };
+    unsafe { call_fixed(vm, fi, site, out, args) }
+}
+
+#[inline(always)]
+unsafe fn call_fixed(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    site: &ShortCall,
+    out: *mut Zval,
+    args: &[*const Zval],
+) -> usize {
     if !can_push_direct_frame(vm, fi) {
+        return 0;
+    }
+    // NEW allocates between the last value guard and entry. As on the
+    // general packet path, recheck its arguments before taking any owner.
+    if matches!(site.receiver, ShortReceiver::Constructor(_))
+        && args.iter().any(|&arg| {
+            matches!(
+                unsafe { &*arg },
+                Zval::Undef | Zval::Ref(_) | Zval::Indirect(_)
+            )
+        })
+    {
         return 0;
     }
     let this = match site.receiver {
@@ -3097,7 +3140,7 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
             };
             Some(receiver.clone())
         }
-        ShortReceiver::Local(i) => {
+        ShortReceiver::Local(i) | ShortReceiver::Constructor(i) => {
             let Zval::Obj(receiver) = &vm.frames[fi].slots[i as usize] else {
                 return 0;
             };
@@ -3121,13 +3164,12 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
         .maybe_compile_frameless(vm, &site.func, oa, site.scope.as_ref(), this.as_ref());
     #[cfg(test)]
     super::TEST_SHORT_CALLS.set(super::TEST_SHORT_CALLS.get() + 1);
-    let args = [first, second];
     let count = oa.num_slots as usize;
     let mut slots = vm.slot_pool.pending(count);
     slots.resize_undef(count);
     // The fixed prefix is fresh Undef storage. Swap a moved argument
     // directly into its slot, leaving the original temporary empty.
-    for (i, dst) in slots[..N].iter_mut().enumerate() {
+    for (i, dst) in slots[..args.len()].iter_mut().enumerate() {
         debug_assert!(dst.is_undef());
         if site.moves & (1 << i) != 0 {
             std::mem::swap(dst, unsafe { &mut *args[i].cast_mut() });
@@ -3143,9 +3185,9 @@ pub(super) unsafe extern "C" fn jit_call_short<const N: usize>(
         scope: site.scope.clone(),
         this,
         entry: site.entry,
-        argc: N as u32,
+        argc: args.len() as u32,
         implicit_this: matches!(site.receiver, ShortReceiver::This),
-        is_ctor: false,
+        is_ctor: matches!(site.receiver, ShortReceiver::Constructor(_)),
         line: site.line,
     }
     .push(vm, slots);
@@ -3475,6 +3517,7 @@ impl Default for MethodLink {
 }
 
 pub(super) const METHOD_LINKS: usize = 8;
+pub(super) type FramedLinks = [std::cell::Cell<[usize; 2]>; METHOD_LINKS];
 
 /// A compiled site fixes the literal name, caller scope and positional
 /// sends. Linked class tables keep stable indices for the request. Never
@@ -3484,8 +3527,10 @@ pub(super) struct MethodSite {
     pub(super) name: ZStr,
     pub(super) scope: Option<ClassId>,
     pub(super) nargs: usize,
-    pub(super) allow_framed: bool,
     pub(super) entries: [std::cell::Cell<MethodLink>; METHOD_LINKS],
+    // Only framed callers need these two stable table addresses. Keep the
+    // native lookup stride unchanged and invalidate both rows together.
+    pub(super) framed: Option<Box<FramedLinks>>,
 }
 
 /// Resolve a receiver outside the emitted arms. Return 1 for a native
@@ -3509,7 +3554,8 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
         return 0;
     }
     use crate::func::acc;
-    let slot = &site.entries[ce.id as usize % site.entries.len()];
+    let row = ce.id as usize % site.entries.len();
+    let slot = &site.entries[row];
     let link = slot.get();
     let cached = link.class == ce.id as usize;
     let (index, table_method) = if cached {
@@ -3555,6 +3601,9 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
         || is_public_direct
         || (site.scope.is_some() && crate::func::FuncRef::ptr_eq(m, table_method));
     if !cached && cacheable {
+        if let Some(framed) = &site.framed {
+            framed[row].set([0; 2]);
+        }
         slot.set(MethodLink {
             class: ce.id as usize,
             index,
@@ -3593,16 +3642,27 @@ pub(super) unsafe extern "C" fn jit_prepare_method_call(
         entry = callee_oa.jit().frameless_entry.get();
     }
     if entry == 0 {
-        if site.allow_framed
+        if let Some(framed) = &site.framed
             && is_public_direct
             && super::method_jit::is_framed_direct_eligible(m, callee_oa)
         {
-            unsafe {
-                out.write([
-                    std::ptr::from_ref(m) as usize,
-                    std::ptr::from_ref(callee_oa) as usize,
-                ]);
+            // Only direct table entries live as long as the class. A
+            // private ancestor substitution could point at a local clone.
+            let target = [
+                std::ptr::from_ref(table_method) as usize,
+                std::ptr::from_ref(callee_oa) as usize,
+            ];
+            // A later publication must belong to the same trait scope.
+            if callee_oa.jit().check_or_bind_scope(m.scope) {
+                framed[row].set(target);
+                slot.set(MethodLink {
+                    class: ce.id as usize,
+                    index,
+                    entry_slot: callee_oa.jit().frameless_entry_ptr() as usize,
+                    layout: (num_params << 32) | callee_oa.num_slots as usize,
+                });
             }
+            unsafe { out.write(target) };
             return 2;
         }
         return 0;

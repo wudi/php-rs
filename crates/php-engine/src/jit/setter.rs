@@ -1,0 +1,352 @@
+//! Inline one-argument methods and backed property setters. A plan describes
+//! one successful path. Misses retain both the receiver and the original SEND
+//! or OP_DATA, including when the setter would coerce or throw.
+
+use crate::class::{ClassEntry, ClassId, PropInfo};
+use crate::func::{FuncRef, acc};
+use crate::object::{ZObject, oflags};
+use crate::opcode::{LeafPlan, METHOD_NAME_LOWERCASE, OpArray, Opcode, Operand, fetch_class};
+use crate::types::{TypeDecl, mask};
+use crate::vm::{Vm, calls::accepts_plain_value_cached, execute::slot_is_safe_overwrite};
+use crate::zval::Zval;
+
+pub(super) struct Setter {
+    pub(super) receiver: Option<u32>,
+    pub(super) value: Operand,
+    pub(super) result: Option<u32>,
+    pub(super) fluent: bool,
+    pub(super) next: usize,
+    pub(super) plan: StorePlan,
+}
+
+pub(super) struct StorePlan {
+    class: ClassId,
+    slot: usize,
+    frame_slots: usize,
+    parameter: Option<TypeDecl>,
+    property: Option<TypeDecl>,
+    hook: bool,
+    condition: Option<(usize, bool)>,
+    release_receiver: bool,
+}
+
+impl Setter {
+    pub(super) fn analyze(
+        oa: &OpArray,
+        ip: usize,
+        scope: Option<ClassId>,
+        targets: &[bool],
+        frameless: bool,
+    ) -> Option<Self> {
+        let op = &oa.ops[ip];
+        match op.code {
+            Opcode::InitMethodCall if op.ext & !METHOD_NAME_LOWERCASE != 0 => {
+                let [send, call, ..] = &oa.ops[ip + 1..] else {
+                    return None;
+                };
+                if call.code != Opcode::DoFcall
+                    || !matches!(
+                        send.code,
+                        Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                    )
+                    || !send.op2.is_unused()
+                    || send.ext & crate::compile::expr::SEND_ARGS != 1
+                    || !matches!(
+                        send.op1,
+                        Operand::Cv(_) | Operand::Const(_) | Operand::Tmp(_)
+                    )
+                    || targets[ip + 1..=ip + 2].contains(&true)
+                {
+                    return None;
+                }
+                let receiver = match op.op1 {
+                    Operand::Unused => None,
+                    Operand::Cv(cv) => Some(cv),
+                    _ => return None,
+                };
+                let result = match call.result {
+                    Operand::Unused => None,
+                    Operand::Tmp(_) if call.ext & crate::compile::stmt::RESULT_UNUSED != 0 => None,
+                    Operand::Tmp(dst) => Some(dst),
+                    _ => return None,
+                };
+                let site = op.ext & !METHOD_NAME_LOWERCASE;
+                let (id, index) = oa.method_cache.get_named(site)?;
+                if oa.method_cache.get_scoped(site, id, scope) != Some(index) {
+                    return None;
+                }
+                crate::class::query_class_by_id(id, |ce| {
+                    let (_, func) = ce.methods.get_index(index)?;
+                    let body = func.op_array()?;
+                    let LeafPlan::SetThisProp { return_this, .. } = body.leaf_plan() else {
+                        return None;
+                    };
+                    let Operand::Const(ci) = body.ops[1].op2 else {
+                        return None;
+                    };
+                    let Zval::Str(name) = &body.literals[ci as usize] else {
+                        return None;
+                    };
+                    let info = ce.props.get(name)?;
+                    if info.has_hooks()
+                        || func.hook.is_some()
+                        || func.ret_type.as_ref().is_some_and(|ty| {
+                            if return_this {
+                                ty.mask & (mask::STATIC | mask::OBJECT | mask::MIXED) == 0
+                                    && !crate::vm::calls::accepts_plain_object(ty, ce, None)
+                            } else {
+                                !ty.is_void() && !ty.allows_null() && !ty.is_mixed()
+                            }
+                        })
+                    {
+                        return None;
+                    }
+                    let mut plan = StorePlan::new(ce, info, func)?;
+                    plan.release_receiver = receiver.is_some() || (return_this && result.is_none());
+                    Some(Self {
+                        receiver,
+                        value: send.op1,
+                        result,
+                        fluent: return_this,
+                        next: ip + 3,
+                        plan,
+                    })
+                })?
+            }
+            // Only a real caller lets us inspect the current hook stack.
+            Opcode::AssignObj
+                if !frameless
+                    && op.op1.is_unused()
+                    && op.ext == 0
+                    && op.jmp != 0
+                    && op.result.is_unused() =>
+            {
+                let data = oa.ops.get(ip + 1)?;
+                if data.code != Opcode::OpData
+                    || targets[ip + 1]
+                    || !matches!(
+                        data.op1,
+                        Operand::Cv(_) | Operand::Tmp(_) | Operand::Const(_)
+                    )
+                {
+                    return None;
+                }
+                let id = scope?;
+                let (slot, accepted) = oa.property_cache.get_write(op.jmp, id, scope)?;
+                if accepted.mask != 0 || accepted.classes.is_some() {
+                    return None;
+                }
+                crate::class::query_class_by_id(id, |ce| {
+                    let info = ce.slots.get(slot)?;
+                    let setter = info.hooks[1].as_ref()?;
+                    let mut plan = StorePlan::new(ce, info, setter)?;
+                    plan.condition = backing_path(ce, info, setter)?;
+                    Some(Self {
+                        receiver: None,
+                        value: data.op1,
+                        result: None,
+                        fluent: false,
+                        next: ip + 2,
+                        plan,
+                    })
+                })?
+            }
+            _ => None,
+        }
+    }
+}
+
+impl StorePlan {
+    fn new(ce: &ClassEntry, info: &PropInfo, func: &FuncRef) -> Option<Self> {
+        let body = func.op_array()?;
+        let [param] = &*func.params else { return None };
+        if ce.has_internal_handlers
+            || info.ce != ce.id
+            || func.scope != Some(ce.id)
+            || info.is_static()
+            || info.is_virtual()
+            || info.is_readonly()
+            || info.flags & acc::DEPRECATED != 0
+            || func.flags
+                & (acc::STATIC
+                    | acc::CTOR
+                    | acc::ABSTRACT
+                    | acc::DEPRECATED
+                    | acc::NODISCARD
+                    | acc::RETURN_REFERENCE)
+                != 0
+            || func.is_closure()
+            || param.by_ref
+            || param.variadic
+            || body.is_generator
+            || !body.try_catch.is_empty()
+            || !body.auto_globals.is_empty()
+            || body.ops.first()?.result != Operand::Cv(0)
+        {
+            return None;
+        }
+        let hook = func.hook.is_some();
+        Some(Self {
+            class: ce.id,
+            slot: info.slot as usize,
+            frame_slots: body.num_slots as usize,
+            parameter: param.ty.clone(),
+            property: (param.ty != info.ty).then(|| info.ty.clone()).flatten(),
+            hook,
+            condition: None,
+            release_receiver: hook,
+        })
+    }
+}
+
+/// Follow a straight backing write, or a forward branch that skips the
+/// entire side path. Read only a plain boolean from a lexical static cell.
+fn backing_path(
+    ce: &ClassEntry,
+    info: &PropInfo,
+    setter: &FuncRef,
+) -> Option<Option<(usize, bool)>> {
+    let body = setter.op_array()?;
+    let ops = &body.ops;
+    if !matches!(&setter.hook, Some((name, true)) if name == &info.name)
+        || !setter.ret_type.as_ref().is_some_and(TypeDecl::is_void)
+        || ops.first()?.code != Opcode::Recv
+    {
+        return None;
+    }
+    let (at, guard) = if ops.get(1)?.code == Opcode::FetchStaticPropR {
+        let read = &ops[1];
+        let Operand::Const(index) = read.op2 else {
+            return None;
+        };
+        let Zval::Str(name) = &body.literals[index as usize] else {
+            return None;
+        };
+        let prop = ce.props.get(name)?;
+        if !read.op1.is_unused()
+            || read.ext != fetch_class::SELF
+            || !matches!(read.result, Operand::Tmp(_))
+            || !ce.statics_ready.get()
+            || !prop.is_static()
+            || prop.ce != ce.id
+            || prop.flags & acc::DEPRECATED != 0
+        {
+            return None;
+        }
+        let invert = ops.get(2)?.code == Opcode::BoolNot;
+        if invert && (ops[2].op1 != read.result || !matches!(ops[2].result, Operand::Tmp(_))) {
+            return None;
+        }
+        let pos = 2 + usize::from(invert);
+        let branch = ops.get(pos)?;
+        if !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+            || branch.op1 != ops[pos - 1].result
+            || branch.jmp as usize <= pos
+        {
+            return None;
+        }
+        (
+            branch.jmp as usize,
+            Some((prop.slot as usize, (branch.code == Opcode::JmpNz) ^ invert)),
+        )
+    } else {
+        (1, None)
+    };
+    let [write, data, ret, ..] = ops.get(at..)? else {
+        return None;
+    };
+    let Operand::Const(index) = write.op2 else {
+        return None;
+    };
+    (write.code == Opcode::AssignObj
+        && write.op1.is_unused()
+        && write.ext == 0
+        && write.result.is_unused()
+        && matches!(&body.literals[index as usize], Zval::Str(name) if name == &info.name)
+        && data.code == Opcode::OpData
+        && data.op1 == Operand::Cv(0)
+        && ret.code == Opcode::Return
+        && (ret.op1.is_unused()
+            || matches!(ret.op1, Operand::Const(i) if body.literals[i as usize].is_null())))
+    .then_some(guard)
+}
+
+/// # Safety
+/// The receiver must be backed by a live ZObj owner for the entire call,
+/// including when recording its address in the collector's root buffer.
+pub(super) unsafe extern "C" fn jit_store(
+    vm: &Vm<'_>,
+    receiver: &ZObject,
+    value: &Zval,
+    plan: &StorePlan,
+) -> usize {
+    if receiver.ce.id != plan.class
+        || receiver.flags.get() & crate::vm::objects::PROPERTY_CACHE_BLOCKED_FLAGS != 0
+        || receiver.slot_flag(plan.slot) != 0
+        || !matches!(
+            value,
+            Zval::Null
+                | Zval::Bool(_)
+                | Zval::Long(_)
+                | Zval::Double(_)
+                | Zval::Str(_)
+                | Zval::Obj(_)
+                | Zval::Arr(_)
+        )
+        || super::abi::jit_can_inline_leaf(vm, plan.frame_slots) == 0
+        || vm.const_expr_loc.is_some()
+        || (plan.hook
+            && vm
+                .frames
+                .iter()
+                .rev()
+                .take(8)
+                .any(|f| f.func.hook.is_some()))
+    {
+        return 0;
+    }
+    if let Some((slot, expected)) = plan.condition
+        && !matches!(receiver.ce.statics[slot].try_borrow().as_deref(), Ok(Zval::Bool(b)) if *b == expected)
+    {
+        return 0;
+    }
+    for ty in [&plan.parameter, &plan.property].into_iter().flatten() {
+        if !ty.is_mixed() && !accepts_plain_value_cached(ty, value, None) {
+            return 0;
+        }
+    }
+    let Ok(mut props) = receiver.props.try_borrow_mut() else {
+        return 0;
+    };
+    let Some(old) = props.get_mut(plan.slot) else {
+        return 0;
+    };
+    if !slot_is_safe_overwrite(old) {
+        return 0;
+    }
+    *old = crate::kernel::vec::clone_slot(value);
+    drop(props);
+    // The omitted parameter and explicit receiver would each release a
+    // non-final owner. Preserve their order in the collector's root buffer.
+    if let Zval::Obj(obj) = value
+        && obj.gc_idx.get() == 0
+        && obj.flags() & oflags::FREE_CALLED == 0
+    {
+        obj.note_possible_root();
+    }
+    if plan.release_receiver
+        && receiver.gc_idx.get() == 0
+        && receiver.flags.get() & oflags::FREE_CALLED == 0
+    {
+        // SAFETY: the caller retains its CV or implicit receiver through the store.
+        unsafe { super::abi::jit_note_obj_possible_root(receiver) };
+    }
+    #[cfg(test)]
+    TEST_STORES.set(TEST_STORES.get() + 1);
+    1
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_STORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}

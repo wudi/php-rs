@@ -52,6 +52,11 @@ pub(crate) mod memory;
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 pub(crate) mod method_jit;
+#[cfg(all(
+    not(target_os = "wasi"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod setter;
 
 #[cfg(all(
     not(target_os = "wasi"),
@@ -2981,6 +2986,121 @@ mod tests {
         );
         assert_eq!(out, "!125:outer:ChildFrame!150");
         assert!(super::TEST_SHORT_CALLS.get() > before);
+    }
+
+    #[test]
+    fn setter_paths_keep_hooks_and_types_live() {
+        let before = super::setter::TEST_STORES.get();
+        let out = eval_php(
+            r#"<?php
+            class Store {
+                static bool $quiet = true;
+                public int $n {
+                    set {
+                        if (!self::$quiet) { echo 'hook:'; $value++; }
+                        $this->n = $value;
+                    }
+                }
+                function write($x) {
+                    static $runs = 0;
+                    ++$runs;
+                    $this->n = $x;
+                }
+            }
+            $s = new Store;
+            for ($i = 0; $i < 180; ++$i) $s->write($i);
+            echo $s->n, ':';
+            Store::$quiet = false;
+            $s->write('21');
+            echo $s->n, ':';
+            try { $s->write([]); } catch (TypeError $e) { echo 'type'; }
+            "#,
+        );
+        assert_eq!(out, "179:hook:22:type");
+        assert!(super::setter::TEST_STORES.get() - before > 100);
+    }
+
+    #[test]
+    fn fluent_store_preserves_result_and_falls_back_on_aliases() {
+        let before = super::setter::TEST_STORES.get();
+        let out = eval_php(
+            r#"<?php
+            class Writer {
+                public int $n = 0;
+                function put(int $n): static { $this->n = $n; return $this; }
+            }
+            class Other extends Writer {
+                function put(int $n): static { $this->n = -$n; return $this; }
+            }
+            function write($o, $n) { return $o->put($n); }
+            $w = new Writer;
+            for ($i = 0; $i < 180; ++$i) $same = write($w, $i);
+            echo (int)($same === $w), ':', $same->n, ':';
+            $alias =& $w->n;
+            write($w, '18');
+            echo $alias, ':', write(new Other, 4)->n;
+            "#,
+        );
+        assert_eq!(out, "1:179:18:-4");
+        assert!(super::setter::TEST_STORES.get() - before > 100);
+    }
+
+    #[test]
+    fn polymorphic_framed_calls_keep_wide_arguments_and_scope() {
+        let before = super::TEST_SHORT_CALLS.get();
+        let out = eval_php(
+            r#"<?php
+            class Base {
+                function act($a, $b, $c, $d = 7) {
+                    static $n = 0;
+                    return static::class . ':' . (++$n + $a + $b + $c + $d);
+                }
+            }
+            class Child extends Base {}
+            class Alt {
+                function act($a, $b, $c) {
+                    static $n = 0;
+                    return static::class . ':' . (++$n + $a - $b - $c);
+                }
+            }
+            function send($o, $n) { return $o->act($n, 2, 3); }
+            $a = new Child;
+            $b = new Alt;
+            for ($i = 0; $i < 180; ++$i) $r = send($i % 2 ? $a : $b, $i);
+            echo $r, ':', send($b, 10);
+            "#,
+        );
+        assert_eq!(out, "Child:281:Alt:96");
+        assert!(super::TEST_SHORT_CALLS.get() - before > 100);
+    }
+
+    #[test]
+    fn late_framed_receiver_reuses_its_resolved_target() {
+        let before = super::TEST_METHOD_RESOLUTIONS.get();
+        let out = eval_php(
+            r#"<?php
+            class First { function run($a, $b, $c) { return $a + $b + $c; } }
+            class Later {
+                function run($a, $b, $c) {
+                    static $calls = 0;
+                    return ++$calls + $a + $b + $c;
+                }
+            }
+            function dispatch($obj, $n) {
+                static $invocations = 0;
+                ++$invocations;
+                return $obj->run($n, 2, 3);
+            }
+            $a = new First;
+            $b = new Later;
+            for ($i = 0; $i < 120; ++$i) dispatch($a, $i);
+            for ($i = 0; $i < 200; ++$i) $last = dispatch($b, $i);
+            echo $last, ':', dispatch($a, 3);
+            "#,
+        );
+        assert_eq!(out, "404:8");
+        let resolutions = super::TEST_METHOD_RESOLUTIONS.get() - before;
+        assert!((1..20).contains(&resolutions), "{resolutions} resolutions");
     }
 
     #[test]
