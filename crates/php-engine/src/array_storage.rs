@@ -89,30 +89,28 @@ impl<T: ArrayPayload> ArraySlot<T> {
 }
 
 impl ArraySlot<crate::array::Key> {
-    /// Inspect the common inline string directly. A held read can promote
-    /// either kind of key without changing the hash index.
+    /// The index also covers keys promoted by a held read.
     #[inline(always)]
     pub(crate) fn string_key(&self) -> Option<&crate::zval::ZStr> {
-        use crate::array::Key;
-        match &self.0 {
-            Repr::Inline(Key::Str(s)) => Some(s),
-            Repr::Read(key) => match &**key {
-                Key::Str(s) => Some(s),
-                Key::Int(_) => None,
-            },
-            _ => None,
+        let key = match &self.0 {
+            Repr::Inline(key) => key,
+            Repr::Read(key) => key.as_ref(),
+            _ => return None,
+        };
+        match key {
+            crate::array::Key::Str(s) => Some(s),
+            crate::array::Key::Int(_) => None,
         }
     }
 
-    /// Scalar bucket copies and releases run only before any slot promotion.
-    /// Match the inline payload directly, without following a read handle.
+    /// Bulk copies are only valid before slot promotion. Validate the
+    /// representation separately from retaining the key's PHP owner.
     #[inline(always)]
-    pub(crate) fn inline_string_key(&self) -> Option<&crate::zval::ZStr> {
-        match &self.0 {
-            Repr::Inline(crate::array::Key::Str(s)) => Some(s),
-            Repr::Inline(crate::array::Key::Int(_)) => None,
-            _ => unreachable!("expected an unpromoted array key"),
-        }
+    pub(crate) fn inline_key(&self) -> &crate::array::Key {
+        let Repr::Inline(key) = &self.0 else {
+            unreachable!("expected an unpromoted array key");
+        };
+        key
     }
 }
 

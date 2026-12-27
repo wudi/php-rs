@@ -39,11 +39,16 @@ impl ArrayStorage {
     /// Treat a busy or externally writable body as potentially nested.
     #[inline]
     pub(super) fn is_leaf(&self) -> bool {
+        self.inline_without(ArrayBody::MAY_HAVE_NESTED_ARR)
+    }
+
+    #[inline]
+    fn inline_without(&self, flags: u8) -> bool {
         self.shared.get().is_none()
             && self
                 .inline
                 .try_borrow()
-                .is_ok_and(|body| !body.has_flag(ArrayBody::MAY_HAVE_NESTED_ARR))
+                .is_ok_and(|body| !body.has_flag(flags))
     }
 
     pub(super) fn borrow_mut(&self) -> RefMut<'_, ArrayBody> {
@@ -383,6 +388,13 @@ impl ZArray {
         self.body.borrow().has_flag(ArrayBody::IMMUTABLE)
     }
 
+    /// Even a final release of this table can only free scalar buckets
+    /// and string keys. A leaf alone could still contain objects.
+    #[inline]
+    pub(crate) fn has_only_scalars(&self) -> bool {
+        self.body.inline_without(ArrayBody::MAY_HAVE_OWNED_VAL)
+    }
+
     scalar_queries! {
         len -> usize, is_empty -> bool, next_index -> i64,
         generation -> u32, foreach_epoch -> u32, foreach_offset -> i64,
@@ -523,11 +535,7 @@ impl ZArray {
         capacity: usize,
         entries: impl IntoIterator<Item = (ZStr, Zval)>,
     ) -> Self {
-        let mut body = ArrayBody::with_hash_capacity(capacity);
-        for (key, value) in entries {
-            body.insert_unique_str_key(key, value);
-        }
-        Self::from_body(body)
+        Self::from_body(ArrayBody::from_unique_str_keys(capacity, entries))
     }
 
     pub fn from_list(values: Vec<Zval>) -> Self {

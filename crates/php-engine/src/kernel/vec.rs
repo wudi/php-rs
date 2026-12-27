@@ -692,7 +692,7 @@ impl KernelVec<crate::array::Bucket> {
                                 | Zval::Double(_)
                         )
                 );
-                if b.key.inline_string_key().is_some() {
+                if !b.key.inline_key().is_int() {
                     ptr::drop_in_place(&mut b.key);
                 }
             }
@@ -722,8 +722,8 @@ impl KernelVec<crate::array::Bucket> {
         for group in groups {
             // Validate the whole group first. No owning handle needs to
             // survive the next slot's representation check on unwind.
-            let keys = group.each_ref().map(|b| b.key.inline_string_key());
-            let retained = keys.map(|key| key.cloned());
+            let keys = group.each_ref().map(|b| b.key.inline_key());
+            let retained = keys.map(Clone::clone);
             // SAFETY: the destination has room for all source buckets.
             // Each retained key becomes the owner in its copied bucket.
             unsafe { ptr::copy_nonoverlapping(group.as_ptr(), out.ptr.as_ptr().add(out.len), 4) };
@@ -731,7 +731,7 @@ impl KernelVec<crate::array::Bucket> {
             out.len += 4;
         }
         for bucket in tail {
-            let key = bucket.key.inline_string_key().cloned();
+            let key = bucket.key.inline_key().clone();
             // SAFETY: same as above for the final partial group.
             unsafe { ptr::copy_nonoverlapping(bucket, out.ptr.as_ptr().add(out.len), 1) };
             std::mem::forget(key);
@@ -755,9 +755,7 @@ impl KernelVec<crate::array::Bucket> {
                 ptr::copy_nonoverlapping(self.ptr.as_ptr(), dst, len);
                 for i in 0..len {
                     let b = &*dst.add(i);
-                    if let Some(s) = b.key.inline_string_key() {
-                        std::mem::forget(s.clone());
-                    }
+                    std::mem::forget(b.key.inline_key().clone());
                     if !b.val.is_hole() {
                         bump_zval_refcount(&b.val);
                     }

@@ -131,6 +131,23 @@ impl HashIndex {
         }
     }
 
+    /// A preallocated table has no tombstones. Publish the two occupancy
+    /// counts together after the last bucket, including for filtered input.
+    #[inline]
+    pub(super) fn fill_unique(&mut self, hashes: impl Iterator<Item = u64>) {
+        assert_eq!(self.used, 0);
+        let slots = self.slots.as_mut_slice();
+        let limit = slots.len() / 4 * 3;
+        let mut count = 0;
+        for hash in hashes {
+            assert!(count < limit, "too many entries for preallocated index");
+            Self::place_entry(slots, pack(hash, count as u32));
+            count += 1;
+        }
+        self.live = count as u32;
+        self.used = self.live;
+    }
+
     /// Populate a fresh or cleared index in bucket order. Check the load
     /// limit once, before inserting into the tombstone-free probe chains.
     pub(super) fn fill_from_buckets(&mut self, buckets: &[super::Bucket]) {

@@ -149,12 +149,19 @@ impl ZStr {
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
-    #[inline]
+    #[inline(always)]
     pub(crate) fn array_hash(&self) -> u64 {
         let cached = self.0.cached_hash();
         if cached != 0 {
             return cached;
         }
+        self.compute_array_hash()
+    }
+
+    // Both sides of a string-key probe can consult the cache. Keep byte
+    // storage selection and hashing out of the already-cached path.
+    #[inline(never)]
+    fn compute_array_hash(&self) -> u64 {
         let hash = crate::array::hash_bytes(self.0.as_bytes());
         self.0.set_cached_hash(hash);
         hash

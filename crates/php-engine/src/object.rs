@@ -946,16 +946,31 @@ impl Drop for ZObject {
         let props = self.props.get_mut();
         let mut has_compound =
             self.dyn_props.get_mut().is_some() || !matches!(*self.extra.get_mut(), Extra::None);
+        let mut plain = !has_compound && flags & (oflags::HAS_WEAK | oflags::HAD_LAZY) == 0;
         let mut has_ref = false;
         for value in props.iter() {
             match value {
                 Zval::Ref(_) => {
                     has_compound = true;
+                    plain = false;
                     has_ref = true;
                     break;
                 }
-                Zval::Obj(_) | Zval::Arr(_) => has_compound = true,
-                _ => {}
+                Zval::Obj(_) => {
+                    has_compound = true;
+                    plain = false;
+                }
+                Zval::Arr(array) => {
+                    has_compound = true;
+                    plain = plain && array.has_only_scalars();
+                }
+                Zval::Resource(_) | Zval::Indirect(_) => plain = false,
+                Zval::Undef
+                | Zval::Null
+                | Zval::Bool(_)
+                | Zval::Long(_)
+                | Zval::Double(_)
+                | Zval::Str(_) => {}
             }
         }
 
@@ -985,7 +1000,15 @@ impl Drop for ZObject {
                 // reset_store already dismantled this object's request.
                 return;
             }
-            let defer_dtor = self.release_contents(has_compound, has_ref);
+            let defer_dtor = if plain {
+                // Strings and scalar tables cannot enqueue a destructor.
+                // Retire the GC entry only after checking request identity.
+                crate::vm::gc::remove_root(&self.gc_idx);
+                self.release_declared_properties();
+                false
+            } else {
+                self.release_contents(has_compound, has_ref)
+            };
             if let Ok(mut s) = store.try_borrow_mut() {
                 s.release_handle(self, defer_dtor);
             }
@@ -1044,16 +1067,21 @@ impl ZObject {
                 }
             }
         }
+        self.release_declared_properties();
+        drop(self.dyn_props.get_mut().take());
+        let extra = self.extra.get_mut();
+        if !matches!(*extra, Extra::None) {
+            drop(std::mem::replace(extra, Extra::None));
+        }
+    }
+
+    #[inline]
+    fn release_declared_properties(&mut self) {
         // Detach before nested destruction. The owning iterator releases
         // the remaining slots in order on unwind and keeps the allocation
         // charged through the last element. Inline tables drop in place.
         if let ObjectProps::Heap(values) = std::mem::take(self.props.get_mut()) {
             values.into_iter().for_each(drop_slot);
-        }
-        drop(self.dyn_props.get_mut().take());
-        let extra = self.extra.get_mut();
-        if !matches!(*extra, Extra::None) {
-            drop(std::mem::replace(extra, Extra::None));
         }
     }
 }
@@ -1584,6 +1612,55 @@ mod tests {
             assert_eq!(child.refcount(), 2);
             assert_eq!(reference.refcount(), 2);
         }
+    }
+
+    #[test]
+    fn rooted_scalar_tables_release_keys_and_handles_before_reuse() {
+        use crate::array::ZArray;
+
+        let _request = crate::RequestGuard::begin();
+        let ce = bare_object().ce.clone();
+        let text = ZStr::from_slice(b"shared key");
+        for count in [2, 5] {
+            let mut table = ZArray::new();
+            table.set(Key::Str(text.clone()), Zval::Long(7));
+            assert!(table.has_only_scalars());
+            let mut props = vec![Zval::Str(text.clone()), Zval::arr(table)];
+            props.resize(count, Zval::Null);
+            let parent = ZObj::new(ce.clone(), props, Extra::None);
+            let handle = parent.handle();
+            drop(parent.clone());
+            assert_eq!(crate::vm::gc::status().3, 1);
+            assert_eq!(text.rc_count(), 3);
+            drop(parent);
+            assert_eq!(text.rc_count(), 1);
+            assert_eq!(crate::vm::gc::status().3, 0);
+            assert_eq!(bare_object().handle(), handle);
+        }
+    }
+
+    #[test]
+    fn a_leaf_array_with_an_object_still_defers_parent_handle_reuse() {
+        use crate::array::ZArray;
+
+        let _request = crate::RequestGuard::begin();
+        let child = bare_object();
+        child.set_flag(oflags::NATIVE_DTOR);
+        let ce = child.ce.clone();
+        let child_handle = child.handle();
+        let table = ZArray::from_list(vec![Zval::Obj(child)]);
+        assert!(!table.has_only_scalars());
+        let parent = ZObj::new(ce, vec![Zval::arr(table)], Extra::None);
+        let handle = parent.handle();
+        drop(parent);
+        let other = bare_object();
+        assert_ne!(other.handle(), handle);
+        let queue = take_dtor_queue();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].handle, child_handle);
+        drop(queue);
+        flush_deferred_handles();
+        assert_eq!(bare_object().handle(), handle);
     }
 
     #[test]

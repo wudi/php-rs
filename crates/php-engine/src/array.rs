@@ -857,32 +857,32 @@ impl ArrayBody {
         a
     }
 
-    pub fn with_hash_capacity(n: usize) -> ArrayBody {
-        let mut a = ArrayBody::new();
-        a.set_bucket_capacity(n);
-        let cap = a.bucket_capacity();
-        if cap != 0 {
-            a.data = ArrayData::Hash(OwnedVec::with_capacity(cap), HashIndex::with_capacity(cap));
+    /// Build an unpublished table in bucket order. Reserve both buffers
+    /// before evaluating the entries, even when every property is unset.
+    fn from_unique_str_keys(
+        capacity: usize,
+        entries: impl IntoIterator<Item = (ZStr, Zval)>,
+    ) -> Self {
+        let mut body = Self::new();
+        body.set_bucket_capacity(capacity);
+        let cap = body.bucket_capacity();
+        let mut buckets = OwnedVec::with_capacity(cap);
+        let mut index = HashIndex::with_capacity(cap);
+        index.fill_unique(entries.into_iter().map(|(key, value)| {
+            body.note_val(&value);
+            let hash = key.array_hash();
+            buckets.push(Bucket {
+                key: ArraySlot::new(Key::Str(key)),
+                val: ArraySlot::new(value),
+            });
+            hash
+        }));
+        body.n_live = buckets.len() as u32;
+        if body.n_live != 0 {
+            body.storage_flags.set(body.storage_flags.get() | 0x80);
         }
-        a
-    }
-
-    /// Insert a guaranteed-unique non-numeric string key into a preallocated hash body.
-    #[inline]
-    pub fn insert_unique_str_key(&mut self, key: ZStr, val: Zval) {
-        self.storage_flags.set(self.storage_flags.get() | 0x80);
-        self.note_val(&val);
-        let h = key.array_hash();
-        let ArrayData::Hash(buckets, ix) = &mut self.data else {
-            unreachable!("insert_unique_str_key called on non-hash array");
-        };
-        let p = buckets.len();
-        buckets.push(Bucket {
-            key: ArraySlot::new(Key::Str(key)),
-            val: ArraySlot::new(val),
-        });
-        ix.insert_unique(h, p as u32, |&q| hash_key(&buckets[q as usize].key));
-        self.n_live += 1;
+        body.data = ArrayData::Hash(buckets, index);
+        body
     }
 
     /// A packed list `[v0, v1, ...]`.
@@ -2147,6 +2147,37 @@ const _: () = {
 mod entry_read_tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn filtered_string_tables_preserve_capacity_and_probe_order() {
+        let _request = crate::RequestGuard::begin();
+        let keys: Vec<_> = (0..)
+            .map(|i| ZStr::from_slice(format!("field-{i}").as_bytes()))
+            .filter(|key| key.array_hash() & 31 == 31)
+            .take(13)
+            .collect();
+        for count in [0, 1, 7, keys.len()] {
+            let entries = keys
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i < count)
+                .map(|(i, key)| (key.clone(), Zval::Long(i as i64)));
+            let mut table = ZArray::from_unique_str_keys(keys.len(), entries);
+            assert_eq!(table.body.borrow().bucket_capacity(), 16);
+            assert_eq!(table.has_bucket_allocation(), count != 0);
+            assert_eq!((table.len(), table.used()), (count, count));
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(table.find_str_pos(key), (i < count).then_some(i));
+            }
+            if count > 0 {
+                table.remove(&Key::Str(keys[0].clone()));
+            }
+            table.set(Key::from("new"), Zval::Long(42));
+            for (i, key) in keys[..count].iter().enumerate().skip(1) {
+                assert_eq!(table.find_zstr_pos(key), Some(i));
+            }
+        }
+    }
 
     #[test]
     fn exact_key_words_preserve_length_and_every_byte_across_storage_kinds() {
