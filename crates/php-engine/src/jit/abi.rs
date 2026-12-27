@@ -3105,6 +3105,30 @@ pub(super) extern "C" fn jit_can_inline_leaf(vm: &Vm<'_>, slots: usize) -> usize
     )
 }
 
+/// A nested argument may have entered PHP and invalidated the outer
+/// target. Check the live artifact before the caller moves any arguments.
+/// The original activation keeps an implicit receiver alive.
+pub(super) extern "C" fn jit_nested_entry(vm: &Vm<'_>, func: &crate::func::FuncRef) -> usize {
+    let Some(oa) = func.op_array() else { return 0 };
+    let jit = oa.jit();
+    let entry = jit.frameless_entry.get();
+    if entry == 0
+        || func.hook.is_some()
+        || func.is_closure()
+        || !vm.can_enter_direct_call()
+        || !vm.can_omit_prefix_frame()
+        || !super::OpArrayJit::can_enter_frameless(vm)
+        || vm.frames.len() >= vm.frames.capacity()
+        || !matches!(&*jit.frameless_state.borrow(), super::FramelessState::Compiled(f)
+            if crate::func::FuncRef::ptr_eq(func, &f.meta.func))
+    {
+        return 0;
+    }
+    #[cfg(test)]
+    super::TEST_COMMITTED_ENTRIES.set(super::TEST_COMMITTED_ENTRIES.get() + 1);
+    entry
+}
+
 /// A relative instance call owns its receiver on materialization. The
 /// caller keeps it alive on a native return, and an existing GC entry
 /// makes the omitted non-final release a no-op for the collector.
@@ -5036,6 +5060,16 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call_pic(
     1
 }
 
+/// An outer call suspended while its argument runs. Only literal sends
+/// precede the inner call, so the prefix can be rebuilt without reading
+/// mutable locals or re-evaluating PHP expressions.
+pub(super) struct PendingOuter {
+    pub(super) resume_ip: usize,
+    pub(super) func: crate::func::FuncRef,
+    pub(super) implicit_this: bool,
+    pub(super) literals: Box<[u32]>,
+}
+
 /// Metadata owned by a compiled `FramelessMethod` so lazy frame materialization
 /// (`jit_frameless_materialize`) can seamlessly reconstruct a real PHP `Frame`
 /// at any opcode boundary on slow path, warning, or exception.
@@ -5045,6 +5079,7 @@ pub(crate) struct FramelessMeta {
     pub(crate) scope: Option<std::rc::Rc<crate::class::ClassEntry>>,
     pub(crate) num_slots: u32,
     pub(crate) fe_iter_tmps: Box<[u32]>,
+    pub(super) pending_outer: Vec<PendingOuter>,
     pub(crate) exit_score: std::cell::Cell<u32>,
     /// Observation window used after the last unsuccessful frameless probe.
     pub(crate) retry_delay: std::cell::Cell<u16>,
@@ -5283,6 +5318,26 @@ unsafe fn push_materialized_frameless_frame(
     }
     let base = vm.frames.len();
     vm.frames.push(frame);
+    // Both child materialization and a guard after the child returned
+    // resume at its SEND. Restore the pending call before any callback
+    // can inspect, suspend or unwind the reconstructed stack.
+    if let Some(outer) = meta.pending_outer.iter().find(|p| p.resume_ip == ip) {
+        let mut call = crate::vm::Call::new(outer.func.clone());
+        if outer.implicit_this {
+            let receiver = vm.frames[base].this.as_ref().expect("guarded receiver");
+            call.called_scope = Some(receiver.ce().clone());
+            call.this = Some(receiver.clone());
+            call.implicit_this = true;
+        } else {
+            // Static sites guard the called class against the declaration
+            // before the inner call. Free functions have neither scope.
+            call.called_scope = outer.func.scope.map(crate::class::class_by_id);
+        }
+        for &index in &outer.literals {
+            call.push_positional(&mut vm.slot_pool, meta.oa.literals[index as usize].clone());
+        }
+        vm.push_call(base, call);
+    }
     base
 }
 

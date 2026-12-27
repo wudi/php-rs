@@ -646,6 +646,7 @@ pub(crate) fn compile_method(
         EmitMode::Framed,
         meta_ptr,
         &[],
+        None,
     )?;
 
     let entry_ptr = emit_code(&code)?;
@@ -685,12 +686,13 @@ pub(crate) fn compile_frameless_method(
     let scope_id = scope.as_ref().map(|s| s.id);
     let expected_this_ce = this_obj.map(|o| o.ce().id);
     let num_fe_iters = fe_iter_tmps.len();
-    let meta = Box::new(FramelessMeta {
+    let mut meta = Box::new(FramelessMeta {
         func: func.clone(),
         oa: oa_ref.clone(),
         scope,
         num_slots: oa_ref.num_slots,
         fe_iter_tmps: fe_iter_tmps.clone().into_boxed_slice(),
+        pending_outer: Vec::new(),
         exit_score: std::cell::Cell::new(0),
         retry_delay: std::cell::Cell::new(0),
     });
@@ -715,6 +717,7 @@ pub(crate) fn compile_frameless_method(
             },
             0,
             &fe_iter_tmps,
+            Some(&mut meta.pending_outer),
         )?;
 
     let entry_ptr = emit_code(&code)?;
@@ -749,6 +752,7 @@ fn emit_method_code(
     mode: EmitMode,
     framed_meta_ptr: usize,
     fe_iter_tmps: &[u32],
+    mut pending_outer: Option<&mut Vec<super::abi::PendingOuter>>,
 ) -> Option<(
     Vec<u8>,
     Vec<u32>,
@@ -789,29 +793,31 @@ fn emit_method_code(
         &mut pinned_tables,
         &mut cold_sites,
     );
-    if !mode.is_frameless() {
-        promote_nested_builtin_calls(
+    promote_nested_builtin_calls(
+        vm,
+        oa,
+        &inlined_leaf_calls,
+        &jump_targets,
+        &mut virtual_builtins,
+        &mut virtual_user_calls,
+        pending_outer.as_deref_mut(),
+    );
+    // A frameless continuation represents exactly one pending outer call.
+    let passes = if mode.is_frameless() { 1 } else { 2 };
+    for _ in 0..passes {
+        if !promote_nested_user_calls(
             vm,
             oa,
+            scope_id,
+            expected_this_ce,
+            &virtual_builtins,
             &inlined_leaf_calls,
             &jump_targets,
-            &mut virtual_builtins,
+            &mut pinned_tables,
             &mut virtual_user_calls,
-        );
-        for _ in 0..2 {
-            if !promote_nested_user_calls(
-                vm,
-                oa,
-                scope_id,
-                expected_this_ce,
-                &virtual_builtins,
-                &inlined_leaf_calls,
-                &jump_targets,
-                &mut pinned_tables,
-                &mut virtual_user_calls,
-            ) {
-                break;
-            }
+            pending_outer.as_deref_mut(),
+        ) {
+            break;
         }
     }
 
@@ -8144,9 +8150,47 @@ fn analyze_virtual_user_calls(
     out
 }
 
-/// Framed-mode pass 2: fuse outer direct-safe builtin calls whose arguments
-/// contain a single already-analyzed `VirtualUserCall` (e.g., Guzzle's
-/// `implode(', ', $this->getHeader($header))`).
+/// On a side exit the VM must see the original pending target and every
+/// argument already sent. Restrict the prefix to literals and the suffix
+/// to ordinary reads. A live TMP may have been consumed by the inner call.
+fn pending_argument(
+    ops: &[Op],
+    init: usize,
+    inner: &VirtualUserCall,
+    end: usize,
+    func: &FuncRef,
+) -> Option<super::abi::PendingOuter> {
+    let resume_ip = inner.do_ip + 1;
+    if inner.nested_user_call.is_some()
+        || ops[inner.do_ip].ext & crate::compile::stmt::RESULT_UNUSED != 0
+        || ops[resume_ip + 1..end].iter().any(|op| {
+            !matches!(
+                op.code,
+                Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+            ) || !op.op2.is_unused()
+                || !matches!(op.op1, Operand::Const(_) | Operand::Cv(_))
+        })
+    {
+        return None;
+    }
+    let literals = ops[init + 1..inner.init_ip]
+        .iter()
+        .map(|op| match op.op1 {
+            Operand::Const(index) if op.code == Opcode::SendVal && op.op2.is_unused() => {
+                Some(index)
+            }
+            _ => None,
+        })
+        .collect::<Option<Box<[_]>>>()?;
+    Some(super::abi::PendingOuter {
+        resume_ip,
+        func: func.clone(),
+        implicit_this: ops[init].code == Opcode::InitMethodCall,
+        literals,
+    })
+}
+
+/// Fuse an outer builtin with a single user call in its arguments.
 fn promote_nested_builtin_calls(
     vm: &Vm<'_>,
     oa: &OpArray,
@@ -8154,6 +8198,7 @@ fn promote_nested_builtin_calls(
     jump_targets: &[bool],
     virtual_builtins: &mut HashMap<usize, VirtualBuiltinCall>,
     virtual_user_calls: &mut HashMap<usize, VirtualUserCall>,
+    mut pending: Option<&mut Vec<super::abi::PendingOuter>>,
 ) {
     let ops = &oa.ops;
     let literals = &oa.literals;
@@ -8272,13 +8317,35 @@ fn promote_nested_builtin_calls(
             i += 1;
             continue;
         }
+        let dispatch = if let Some(sites) = pending.as_deref_mut() {
+            let Some(builtin) = func_ref.fast_builtin() else {
+                i += 1;
+                continue;
+            };
+            let Some(site) = pending_argument(ops, i, &virtual_user_calls[&nip], end, &func_ref)
+            else {
+                i += 1;
+                continue;
+            };
+            if !matches!(ops[end].result, Operand::Tmp(_))
+                || ops[end].ext & crate::compile::stmt::RESULT_UNUSED != 0
+                || !func_ref.plain_builtin_arity(args.len())
+            {
+                i += 1;
+                continue;
+            }
+            sites.push(site);
+            BuiltinDispatch::Fast(builtin)
+        } else {
+            BuiltinDispatch::Direct(func_ref)
+        };
         let inner = virtual_user_calls.remove(&nip).unwrap();
         virtual_builtins.insert(
             i,
             VirtualBuiltinCall {
                 init_ip: i,
                 do_ip: end,
-                dispatch: BuiltinDispatch::Direct(func_ref),
+                dispatch,
                 args,
                 preg_matches_cv: None,
                 byte_table: None,
@@ -8291,10 +8358,8 @@ fn promote_nested_builtin_calls(
     }
 }
 
-/// Framed-mode pass 2+: fuse outer `This`/`None`/`NewObject` user calls whose
-/// arguments contain a single already-analyzed `VirtualUserCall` (e.g.,
-/// `$this->renderNodes($node->children())` or
-/// `new HtmlElement($tag, $attrs, $this->renderNodes(...))`).
+/// Fuse a single user call into a positional argument. Only a framed
+/// caller can commit a constructor or a polymorphic outer target.
 #[allow(clippy::too_many_arguments)]
 fn promote_nested_user_calls(
     vm: &Vm<'_>,
@@ -8306,6 +8371,7 @@ fn promote_nested_user_calls(
     jump_targets: &[bool],
     pinned_tables: &mut PinnedTables,
     virtual_user_calls: &mut HashMap<usize, VirtualUserCall>,
+    mut pending: Option<&mut Vec<super::abi::PendingOuter>>,
 ) -> bool {
     let ops = &oa.ops;
     let literals = &oa.literals;
@@ -8327,16 +8393,38 @@ fn promote_nested_user_calls(
         let op = &ops[i];
         let mut relative_scope = None;
         let (receiver, resolved): (UserCallReceiver, Vec<ResolvedUserCall>) = match op.code {
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName if pending.is_some() => {
+                let Some(func) = oa.cached_function(i) else {
+                    i += 1;
+                    continue;
+                };
+                let FuncBody::User(body) = &func.body else {
+                    i += 1;
+                    continue;
+                };
+                (
+                    UserCallReceiver::None,
+                    vec![(None, func.clone(), body.clone())],
+                )
+            }
             Opcode::InitMethodCall if op.ext != 0 && op.op1.is_unused() => {
                 let site = op.ext & !METHOD_NAME_LOWERCASE;
                 let entries = oa.method_cache.entries_at(site);
-                if entries.is_empty() {
+                if entries.is_empty() || (pending.is_some() && entries.len() != 1) {
                     i += 1;
                     continue;
                 }
                 let mut res = Vec::new();
                 for (ce_id, method_idx) in &entries {
+                    if pending.is_some()
+                        && oa.method_cache.get_scoped(site, *ce_id, scope_id) != Some(*method_idx)
+                    {
+                        continue;
+                    }
                     let maybe = crate::class::query_class_by_id(*ce_id, |ce| {
+                        if pending.is_some() && ce.has_internal_handlers {
+                            return None;
+                        }
                         let (_, m) = ce.methods.get_index(*method_idx)?;
                         if let FuncBody::User(callee_oa) = &m.body
                             && !m.is_static()
@@ -8404,7 +8492,8 @@ fn promote_nested_user_calls(
                 (UserCallReceiver::None, vec![item])
             }
             Opcode::New
-                if let Operand::Tmp(dst_tmp) = op.result
+                if pending.is_none()
+                    && let Operand::Tmp(dst_tmp) = op.result
                     && let Some(ce) = oa.cached_class(i)
                     && ce.plain_instantiation
                     && ce.defaults_ready.get()
@@ -8560,6 +8649,31 @@ fn promote_nested_user_calls(
             i += 1;
             continue;
         }
+        let mut continuation = None;
+        if pending.is_some() {
+            let (_, func, body) = &resolved[0];
+            let Some(site) = pending_argument(ops, i, &virtual_user_calls[&nip], end, func) else {
+                i += 1;
+                continue;
+            };
+            if !inter_ops.is_empty()
+                || func.is_closure()
+                || func.hook.is_some()
+                || !is_frameless_eligible(func, body)
+                || func.num_params() > body.num_slots as usize
+            {
+                i += 1;
+                continue;
+            }
+            body.jit().compile_frameless_now(
+                vm,
+                func,
+                body,
+                func.scope.map(crate::class::class_by_id),
+                None,
+            );
+            continuation = Some(site);
+        }
         let mut final_arms = Vec::with_capacity(resolved.len().min(4));
         for (ce_id, func, callee_oa) in resolved.into_iter().take(4) {
             if args.len() < func.required as usize || !func.accepts_positional_values(args.len()) {
@@ -8567,7 +8681,11 @@ fn promote_nested_user_calls(
             }
             let entry_slot_ptr = callee_oa.jit().frameless_entry_ptr() as usize;
             let func_ptr = pinned_tables.pin(func.clone()) as usize;
-            let oa_ptr = pinned_tables.pin(callee_oa.clone()) as usize;
+            let oa_ptr = if pending.is_none() {
+                pinned_tables.pin(callee_oa.clone()) as usize
+            } else {
+                0
+            };
             final_arms.push(UserCallArm {
                 ce_id,
                 entry_slot_ptr,
@@ -8590,6 +8708,9 @@ fn promote_nested_user_calls(
         {
             i += 1;
             continue;
+        }
+        if let (Some(sites), Some(site)) = (pending.as_deref_mut(), continuation) {
+            sites.push(site);
         }
         let inner = virtual_user_calls.remove(&nip).unwrap();
         virtual_user_calls.insert(
@@ -9363,7 +9484,9 @@ fn emit_virtual_builtin_call(
     let result_unused =
         do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
 
-    let lbl_abort = if vcall.produced_tmps.is_empty() {
+    let lbl_abort = if vcall.produced_tmps.is_empty()
+        || (mode.is_frameless() && vcall.nested_user_call.is_some())
+    {
         slow_init
     } else {
         a.label()
@@ -9439,6 +9562,33 @@ fn emit_virtual_builtin_call(
             lbl_exit_frame_done_no_cleanup,
             Some(lbl_abort),
         );
+    }
+
+    if mode.is_frameless()
+        && let Some(inner) = &vcall.nested_user_call
+    {
+        // The inner call has committed. A failed pure builtin probe leaves
+        // its result intact for SEND, including object conversions in PHP.
+        let BuiltinDispatch::Fast(builtin) = vcall.dispatch else {
+            unreachable!()
+        };
+        let (Operand::Tmp(arg), Operand::Tmp(dst)) = (ops[inner.do_ip].result, do_op.result) else {
+            unreachable!()
+        };
+        let resume = make_slow(a, slow_sites, inner.do_ip + 1, vcall.do_ip + 1);
+        emit_fast_builtin(a, builtin, &vcall.args, resume);
+        let exit = make_dtor_exit(a, slow_sites, vcall.do_ip + 1);
+        a.ldr(RET0, SP, OFF_SCRATCH_ZVAL);
+        a.ldr(RET1, SP, OFF_SCRATCH_ZVAL + 8);
+        if arg == dst {
+            emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, dst, lbl_stub_drop, exit);
+        } else {
+            a.stp_slot(RET0, RET1, MJ_SLOTS, dst, MJ_SCR3);
+            a.mov_imm64(RET0, abi.raw_undef[0]);
+            a.mov_imm64(RET1, abi.raw_undef[1]);
+            emit_overwrite_slot_and_drop(a, abi, MJ_SLOTS, arg, lbl_stub_drop, exit);
+        }
+        return;
     }
 
     let mut lbl_post_err: Option<Label> = None;
@@ -9774,6 +9924,27 @@ fn emit_guard_user_arg(
     }
 }
 
+/// A monomorphic target with a successful inner call can enter the
+/// normal native send path. No argument has changed ownership yet.
+fn emit_nested_entry(a: &mut Assembler, call: &VirtualUserCall, miss: Label, ready: Label) {
+    let arm = call.arms[0];
+    debug_assert_eq!(call.arms.len(), 1);
+    debug_assert!(call.args.len() <= arm.callee_num_params as usize);
+    a.mov(ARG0, MJ_VM);
+    a.mov_imm64(ARG1, arm.func_ptr as u64);
+    a.call_abs(CALL_TMP, super::abi::jit_nested_entry as *const () as usize);
+    a.cbz(RET0, miss);
+    a.str(RET0, SP, OFF_CALLEE_ENTRY);
+    if call.receiver == UserCallReceiver::This {
+        a.str(MJ_THIS, SP, OFF_CALLEE_THIS);
+    } else {
+        a.mov_imm64(MJ_SCR0, 0);
+        a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
+    }
+    a.mov_imm64(MJ_SCR2, arm.callee_num_slots as u64);
+    a.b(ready);
+}
+
 /// Emit a direct 7-instruction `VmStack` frameless JIT-to-JIT call!
 #[allow(clippy::too_many_arguments)]
 fn emit_virtual_user_call(
@@ -9810,7 +9981,8 @@ fn emit_virtual_user_call(
     let result_unused =
         do_op.result.is_unused() || do_op.ext & crate::compile::stmt::RESULT_UNUSED != 0;
 
-    let lbl_abort = if ucall.produced_tmps.is_empty() {
+    let nested_native = mode.is_frameless() && ucall.nested_user_call.is_some();
+    let lbl_abort = if ucall.produced_tmps.is_empty() || nested_native {
         slow_init
     } else {
         a.label()
@@ -9932,13 +10104,16 @@ fn emit_virtual_user_call(
             }
         };
 
-    // When this outer Framed call contains a `nested_user_call`, run all
-    // side-effect-free pre-checks, pre-nested `inter_ops`, `NewObject`
-    // allocation, and the nested call FIRST; then dispatch the outer call
-    // directly through `lbl_framed_direct` with `FRAMED_CALL_MUST_COMPLETE`
-    // so the nested call is never re-executed on any outer fallback.
+    // A miss before the child runs can replay INIT. Once it returns,
+    // resume a frameless caller at SEND or use the framed committed packet.
+    let mut committed_miss = None;
     if let Some(ref inner) = ucall.nested_user_call {
-        let lbl_fd = lbl_framed_direct.expect("nested_user_call requires framed_direct");
+        if mode.is_frameless() {
+            debug_assert!(!may_have_extra && ucall.inter_ops.is_empty());
+            a.mov_imm64(MJ_SCR1, ucall.arms[0].entry_slot_ptr as u64);
+            a.ldr(MJ_SCR1, MJ_SCR1, 0);
+            a.cbz(MJ_SCR1, slow_init);
+        }
         if matches!(ucall.receiver, UserCallReceiver::This) {
             a.cbz(MJ_THIS, slow_init);
             a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
@@ -9988,6 +10163,30 @@ fn emit_virtual_user_call(
             lbl_exit_frame_done_no_cleanup,
             Some(lbl_abort),
         );
+        if mode.is_frameless() {
+            let resume = make_slow(a, slow_sites, inner.do_ip + 1, ucall.do_ip + 1);
+            committed_miss = Some(resume);
+            emit_nested_entry(a, ucall, resume, lbl_arm_ready);
+        } else if ucall.arms.len() == 1
+            && !may_have_extra
+            && ucall.inter_ops.is_empty()
+            && matches!(
+                ucall.receiver,
+                UserCallReceiver::This | UserCallReceiver::None
+            )
+        {
+            let miss = a.label();
+            committed_miss = Some(miss);
+            a.mov_imm64(MJ_SCR1, ucall.arms[0].entry_slot_ptr as u64);
+            a.ldr(MJ_SCR1, MJ_SCR1, 0);
+            a.cbz(MJ_SCR1, miss);
+            emit_nested_entry(a, ucall, miss, lbl_arm_ready);
+            a.bind(miss);
+        }
+    }
+    if let Some(lbl_fd) = lbl_framed_direct
+        && ucall.nested_user_call.is_some()
+    {
         match ucall.receiver {
             UserCallReceiver::None => {
                 let arm = ucall.arms[0];
@@ -10040,6 +10239,8 @@ fn emit_virtual_user_call(
     }
 
     match ucall.receiver {
+        // Nested calls already branched to the native sends or committed fallback.
+        _ if ucall.nested_user_call.is_some() => {}
         UserCallReceiver::None
         | UserCallReceiver::InheritedStatic(_)
         | UserCallReceiver::Forwarded { .. } => {
@@ -10344,7 +10545,7 @@ fn emit_virtual_user_call(
     let lbl_abort_post_closure = if is_dynamic_closure {
         a.label()
     } else {
-        lbl_abort
+        committed_miss.unwrap_or(lbl_abort)
     };
 
     // Execute any pure intermediate ops (producing `produced_tmps`) BEFORE checking args & bumping VmStack!
@@ -10743,7 +10944,10 @@ fn emit_virtual_user_call(
         }
     }
 
-    if is_dynamic_closure || !ucall.produced_tmps.is_empty() || lbl_framed_direct.is_some() {
+    if is_dynamic_closure
+        || (!nested_native && !ucall.produced_tmps.is_empty())
+        || lbl_framed_direct.is_some()
+    {
         let lbl_after_abort = a.label();
         a.b(lbl_after_abort);
         if let Some(lbl_fd) = lbl_framed_direct {
@@ -12068,8 +12272,11 @@ fn emit_inline_return_operand(
         ReturnOperand::Verified(op, untouched) => (op, true, untouched),
     };
     match op {
-        Operand::Const(ci) if is_inline_literal_copyable(&literals[ci as usize]) => {
-            emit_load_const_cloned(a, abi, &literals[ci as usize], RET0, RET1, lbl_stub_clone);
+        Operand::Const(ci)
+            if is_inline_literal_copyable(&literals[ci as usize])
+                || matches!(literals[ci as usize], Zval::Arr(_)) =>
+        {
+            emit_read_owned_value(a, abi, literals, op, RET0, RET1, lbl_stub_clone);
         }
         Operand::Tmp(i) | Operand::Cv(i) => {
             a.ldp_slot(RET0, RET1, MJ_SLOTS, i, MJ_SCR3);

@@ -2927,6 +2927,43 @@ mod tests {
     }
 
     #[test]
+    fn nested_positional_calls_keep_frameless_continuations() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                function pieces($slow) {
+                    if ($slow) echo '!';
+                    return ['a', 'b'];
+                }
+                function join_pieces($slow) { return implode('-', pieces($slow)); }
+                function select_piece($index, $parts) { return $parts[$index]; }
+                function pick($slow) { return select_piece(1, pieces($slow)); }
+                for ($i = 0; $i < 160; ++$i) {
+                    $a = join_pieces(false);
+                    $b = pick(false);
+                }
+                echo $a, $b, join_pieces(true), pick(true);
+                "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"a-bb!a-b!b");
+        for name in ["join_pieces", "pick"] {
+            let jit = vm.functions[name.as_bytes()].op_array().unwrap().jit();
+            assert_ne!(jit.frameless_entry.get(), 0, "{name}");
+            let state = jit.frameless_state.borrow();
+            let super::FramelessState::Compiled(f) = &*state else {
+                panic!("missing compiled {name}");
+            };
+            assert_eq!(f.meta.pending_outer.len(), 1, "{name}");
+            assert_eq!(f.meta.pending_outer[0].literals.len(), 1, "{name}");
+        }
+    }
+
+    #[test]
     fn inherited_entry_recovers_without_bypassing_overridden_hooks() {
         let _request = crate::RequestGuard::begin();
         let mut vm = crate::Vm::new();
