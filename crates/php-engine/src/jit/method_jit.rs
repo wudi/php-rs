@@ -137,6 +137,9 @@ impl ColdSites {
                 Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
                     oa.cached_function(ip as usize).is_some()
                 }
+                Opcode::New => oa.cached_class(ip as usize).is_some_and(|ce| {
+                    ce.plain_instantiation && ce.defaults_ready.get() && ce.statics_ready.get()
+                }),
                 Opcode::RecvInit => self.scope.is_some_and(|id| {
                     op.jmp != 0 && oa.class_constant_cache.get(op.jmp, id).is_some()
                 }),
@@ -1593,6 +1596,41 @@ fn emit_method_code(
             load_fi_or_depth(&mut a, ARG1);
             a.mov_imm64(ARG2, pinned_tables.pin(site) as u64);
             a.call_abs(CALL_TMP, super::abi::jit_send_closure as *const () as usize);
+            emit_framed_result(
+                &mut a,
+                next,
+                &op_labels,
+                lbl_dispatch_ip,
+                lbl_exit_interp,
+                lbl_exit_frame_done,
+            );
+            bind_fused_interior(&mut a, mode, &mut slow_sites, &op_labels, ip + 1..next);
+            ip = next;
+            continue;
+        }
+
+        if !mode.is_frameless()
+            && let Some((start, next)) = positional_run(ops, ip, &jump_targets)
+        {
+            a.mov(ARG0, MJ_VM);
+            load_fi_or_depth(&mut a, ARG1);
+            a.mov_imm64(ARG2, ip as u64);
+            a.mov_imm64(ARG3, next as u64);
+            let call = &ops[next - 1];
+            a.mov_imm64(
+                ARG4,
+                if call.code == Opcode::DoFcall {
+                    std::ptr::from_ref(call) as u64
+                } else {
+                    0
+                },
+            );
+            let helper = if start == ip {
+                super::abi::jit_positional_run::<false> as *const ()
+            } else {
+                super::abi::jit_positional_run::<true> as *const ()
+            };
+            a.call_abs(CALL_TMP, helper as usize);
             emit_framed_result(
                 &mut a,
                 next,
@@ -4568,7 +4606,10 @@ fn emit_method_code(
                         let operands = u64::from(matches!(op.op1, Operand::Cv(_)))
                             | (u64::from(matches!(op.op2, Operand::Cv(_))) << 1)
                             | (u64::from(matches!(op.op1, Operand::Tmp(_))) << 2)
-                            | (u64::from(matches!(op.op2, Operand::Tmp(_))) << 3);
+                            | (u64::from(matches!(op.op2, Operand::Tmp(_))) << 3)
+                            | (u64::from(
+                                op.code == Opcode::Add && fresh_array_lhs(ops, ip, &jump_targets),
+                            ) << 4);
                         a.mov_imm64(ARG4, operands);
                         a.mov(ARG5, MJ_VM);
                         a.call_abs(CALL_TMP, jit_binary_arith as *const () as usize);
@@ -7835,6 +7876,13 @@ fn analyze_virtual_user_calls(
                 };
                 (UserCallReceiver::DynamicClosureTmp(tmp), Vec::new())
             }
+            Opcode::New if matches!(op.op1, Operand::Const(_)) && oa.cached_class(i).is_none() => {
+                // Eager compilation can precede the first autoload. Let the
+                // VM resolve the class and refresh the caller after warmup.
+                cold_sites.push(i as u32);
+                i += 1;
+                continue;
+            }
             Opcode::New
                 if matches!(op.op1, Operand::Const(_))
                     && let Operand::Tmp(dst_tmp) = op.result
@@ -8652,7 +8700,8 @@ fn pending_argument(
 ) -> Option<super::abi::PendingOuter> {
     let resume_ip = inner.do_ip + 1;
     if inner.nested_user_call.is_some()
-        || ops[inner.do_ip].ext & crate::compile::stmt::RESULT_UNUSED != 0
+        || (!matches!(inner.receiver, UserCallReceiver::NewObject { .. })
+            && ops[inner.do_ip].ext & crate::compile::stmt::RESULT_UNUSED != 0)
         || ops[resume_ip + 1..end].iter().any(|op| {
             !matches!(
                 op.code,
@@ -8676,7 +8725,11 @@ fn pending_argument(
         resume_ip,
         func: func.clone(),
         receiver: match (ops[init].code, ops[init].result) {
-            (Opcode::InitMethodCall, _) => PendingReceiver::This,
+            (Opcode::InitMethodCall, _) => match ops[init].op1 {
+                Operand::Unused => PendingReceiver::This,
+                Operand::Cv(slot) => PendingReceiver::Local(slot),
+                _ => return None,
+            },
             (Opcode::New, Operand::Tmp(slot)) => PendingReceiver::Constructor(slot),
             _ => PendingReceiver::None,
         },
@@ -8852,6 +8905,37 @@ fn promote_nested_builtin_calls(
     }
 }
 
+/// NEW owns the constructed value, while its DO_FCALL has no result.
+/// Its skip edge marks the SEND as a target even with a known constructor.
+/// Never absorb an independently reachable SEND into a native continuation.
+fn nested_result(
+    oa: &OpArray,
+    inner: &VirtualUserCall,
+    targets: &[bool],
+    frameless: bool,
+) -> Option<u32> {
+    let send = inner.do_ip + 1;
+    if let Operand::Tmp(slot) = oa.ops[inner.do_ip].result {
+        return (!targets[send]).then_some(slot);
+    }
+    let UserCallReceiver::NewObject { dst_tmp, .. } = inner.receiver else {
+        return None;
+    };
+    (frameless
+        && oa.ops[inner.do_ip].result.is_unused()
+        && oa.ops[inner.init_ip].jmp as usize == send
+        && !oa
+            .ops
+            .iter()
+            .enumerate()
+            .any(|(i, op)| i != inner.init_ip && op.jmp as usize == send)
+        && !oa
+            .try_catch
+            .iter()
+            .any(|tc| [tc.catch_op, tc.finally_op, tc.finally_end].contains(&(send as u32))))
+    .then_some(dst_tmp)
+}
+
 /// Fuse a single user call into a positional argument. Only a framed
 /// caller can commit a polymorphic outer target.
 #[allow(clippy::too_many_arguments)]
@@ -8901,7 +8985,11 @@ fn promote_nested_user_calls(
                     vec![(None, func.clone(), body.clone())],
                 )
             }
-            Opcode::InitMethodCall if op.ext != 0 && op.op1.is_unused() => {
+            Opcode::InitMethodCall
+                if op.ext != 0
+                    && (op.op1.is_unused()
+                        || (pending.is_some() && matches!(op.op1, Operand::Cv(_)))) =>
+            {
                 let site = op.ext & !METHOD_NAME_LOWERCASE;
                 let entries = oa.method_cache.entries_at(site);
                 if entries.is_empty() || (pending.is_some() && entries.len() != 1) {
@@ -8939,7 +9027,14 @@ fn promote_nested_user_calls(
                     i += 1;
                     continue;
                 }
-                (UserCallReceiver::This, res)
+                // A frameless CV is private until materialization. A framed
+                // caller may expose its local via a symbol table during the
+                // nested call and must keep the original pending owner.
+                let receiver = match op.op1 {
+                    Operand::Cv(slot) => UserCallReceiver::Cv(slot),
+                    _ => UserCallReceiver::This,
+                };
+                (receiver, res)
             }
             Opcode::InitStaticMethodCall if op.jmp != 0 => {
                 let entries = oa.static_method_cache.entries_at(op.jmp);
@@ -9030,8 +9125,7 @@ fn promote_nested_user_calls(
                 && let Some(inner) = virtual_user_calls.get(&p)
                 && inner.can_promote_into_argument()
                 && inner.do_ip + 1 < max_end
-                && !jump_targets[inner.do_ip + 1]
-                && let Operand::Tmp(dst_tmp) = ops[inner.do_ip].result
+                && let Some(dst_tmp) = nested_result(oa, inner, jump_targets, pending.is_some())
                 && !produced_tmps.contains(&dst_tmp)
                 && matches!(
                     ops[inner.do_ip + 1].code,
@@ -10530,9 +10624,9 @@ fn emit_nested_entry(
     a.str(RET0, SP, OFF_CALLEE_ENTRY);
     match call.receiver {
         UserCallReceiver::This => a.str(MJ_THIS, SP, OFF_CALLEE_THIS),
-        UserCallReceiver::NewObject { dst_tmp, .. } => {
-            // NEW precedes argument evaluation. The inner call used our
-            // outgoing packet, so recover the receiver from its owner.
+        UserCallReceiver::NewObject { dst_tmp, .. } | UserCallReceiver::Cv(dst_tmp) => {
+            // The inner call used our outgoing packet. Recover the receiver
+            // from its owner after a native return.
             a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, dst_tmp, MJ_SCR3);
             a.add_imm(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta as u16);
             a.str(MJ_SCR0, SP, OFF_CALLEE_THIS);
@@ -10938,9 +11032,21 @@ fn emit_virtual_user_call(
             a.ldr(MJ_SCR1, MJ_SCR1, 0);
             a.cbz(MJ_SCR1, slow_init);
         }
-        if matches!(ucall.receiver, UserCallReceiver::This) {
-            a.cbz(MJ_THIS, slow_init);
-            a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+        if matches!(
+            ucall.receiver,
+            UserCallReceiver::This | UserCallReceiver::Cv(_)
+        ) {
+            if let UserCallReceiver::Cv(slot) = ucall.receiver {
+                debug_assert!(mode.is_frameless());
+                a.ldrb_slot(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+                a.cmp_w_imm(MJ_SCR0, abi.tag_obj as u16);
+                a.b_cond(Cond::Ne, slow_init);
+                a.ldr_slot_payload(MJ_SCR0, MJ_SLOTS, slot, MJ_SCR3);
+                a.ldr(MJ_SCR0, MJ_SCR0, abi.zobj_rc_delta + abi.zobj_ce_off);
+            } else {
+                a.cbz(MJ_THIS, slow_init);
+                a.ldr(MJ_SCR0, MJ_THIS, abi.zobj_ce_off);
+            }
             a.ldr_w(MJ_SCR0, MJ_SCR0, abi.ce_rc_id_off);
             let lbl_this_ok = a.label();
             for arm in &ucall.arms {
@@ -12542,12 +12648,27 @@ fn closure_send(
     })
 }
 
-fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
-    use super::abi;
-    let op = ops.get(ip)?;
-    // Preserve the VM's fused sends and adjacent call spans. A named
-    // static cache entry needs no late-bound or lexical scope lookup.
-    let pending = match op.code {
+/// Recognize a private literal, optionally followed by a property read
+/// supplying the other operand. Do not cross an incoming control-flow edge.
+fn fresh_array_lhs(ops: &[Op], ip: usize, targets: &[bool]) -> bool {
+    let add = &ops[ip];
+    if !matches!(add.op1, Operand::Tmp(_)) || targets[ip] || ip == 0 {
+        return false;
+    }
+    let mut start = ip - 1;
+    if ops[start].code == Opcode::FetchObjR
+        && ops[start].result == add.op2
+        && start > 0
+        && !targets[start]
+    {
+        start -= 1;
+    }
+    let init = &ops[start];
+    init.code == Opcode::InitArray && init.ext & 1 == 0 && init.result == add.op1
+}
+
+fn pending_init(op: &Op) -> bool {
+    match op.code {
         Opcode::InitMethodCall => op.jmp == 0 && op.ext & !METHOD_NAME_LOWERCASE != 0,
         Opcode::InitFcallByName | Opcode::InitNsFcallByName => op.jmp == 0 && op.ext == 0,
         Opcode::InitStaticMethodCall => {
@@ -12557,8 +12678,58 @@ fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
                 && op.ext & crate::opcode::PARENT_HOOK == 0
         }
         _ => false,
-    };
-    if pending
+    }
+}
+
+/// A call with an argument expression cannot be virtualized as a whole.
+/// Keep its pending target in the VM, but lower each contiguous group
+/// of positional sends as one operation with a single by-value guard.
+fn positional_run(ops: &[Op], ip: usize, targets: &[bool]) -> Option<(usize, usize)> {
+    use crate::compile::expr::{SEND_ARGS, SEND_FROM_CALL, SEND_VAL_EX};
+    let init = pending_init(&ops[ip]);
+    if !init
+        && !matches!(
+            ops[ip].code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+    {
+        return None;
+    }
+    let start = ip + usize::from(init);
+    let first = ops.get(start)?.ext & SEND_ARGS;
+    if first == 0 || (init && first != 1) {
+        return None;
+    }
+    let mut end = start;
+    while let Some(send) = ops.get(end)
+        && end - start < crate::opcode::MAX_ADJACENT_ARGS as usize
+        && (end == ip || !targets[end])
+        && matches!(
+            send.code,
+            Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+        )
+        && send.op2.is_unused()
+        && send.ext & !(SEND_ARGS | SEND_FROM_CALL | SEND_VAL_EX) == 0
+        && send.ext & SEND_ARGS == first + (end - start) as u32
+        && is_readable_op(send.op1)
+    {
+        end += 1;
+    }
+    if end - ip < 2 {
+        return None;
+    }
+    let invoke = ops
+        .get(end)
+        .is_some_and(|op| op.code == Opcode::DoFcall && !targets[end]);
+    Some((start, end + usize::from(invoke)))
+}
+
+fn framed_handler(ops: &[Op], ip: usize) -> Option<(usize, usize)> {
+    use super::abi;
+    let op = ops.get(ip)?;
+    // Preserve the VM's fused sends and adjacent call spans. A named
+    // static cache entry needs no late-bound or lexical scope lookup.
+    if pending_init(op)
         && ops.get(ip + 1).is_some_and(|next| {
             !matches!(
                 next.code,

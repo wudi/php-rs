@@ -2419,6 +2419,90 @@ pub(super) extern "C" fn jit_send_closure(
     }
 }
 
+/// Transfer a positional prefix or tail without entering the dispatcher
+/// between sends. An incomplete run resumes at its first unconsumed operand.
+pub(super) extern "C" fn jit_positional_run<const INIT: bool>(
+    vm: &mut Vm<'_>,
+    fi: usize,
+    ip: usize,
+    next: usize,
+    invoke: Option<&Op>,
+) -> SlowOpResult {
+    let start = ip + usize::from(INIT);
+    if INIT {
+        let result = jit_begin_pending(vm, fi, ip);
+        if result.status != 0 || result.next_ip != start {
+            return result;
+        }
+    }
+    let mut pos = start;
+    if !vm.timer.armed()
+        && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        && !vm.jit_has_pending_events()
+    {
+        let state: &mut crate::vm::VmState = vm;
+        let frame = &mut state.frames[fi];
+        let oa = frame.oa.as_ref().unwrap();
+        let end = next - usize::from(invoke.is_some());
+        if let Some(call) = frame.calls.last_mut()
+            && !call.has_named
+            && call.named.is_none()
+            && call.magic_name.is_none()
+            && call.args.len() + 1 == (oa.ops[start].ext & crate::compile::expr::SEND_ARGS) as usize
+            && call
+                .func
+                .accepts_positional_values(call.args.len() + end - start)
+        {
+            for send in &oa.ops[start..end] {
+                let value = match send.op1 {
+                    Operand::Const(i) => &oa.literals[i as usize],
+                    Operand::Cv(i) | Operand::Tmp(i) => &frame.slots[i as usize],
+                    _ => unreachable!(),
+                };
+                if matches!(value, Zval::Undef | Zval::Indirect(_) | Zval::Ref(_)) {
+                    break;
+                }
+                let grow = call.args.len() == call.args.capacity();
+                let value = if let Operand::Tmp(i) = send.op1 {
+                    std::mem::take(&mut frame.slots[i as usize])
+                } else {
+                    crate::kernel::vec::clone_slot(value)
+                };
+                call.push_positional(&mut state.slot_pool, value);
+                pos += 1;
+                // Only buffer growth can allocate. Preserve the SEND
+                // location for an OOM or pending collection.
+                if grow
+                    && (state.safepoint.get() != 0
+                        || state.delayed_oom.is_some()
+                        || crate::builtins::pcntl::interrupt_requested())
+                {
+                    let (next_ip, status) = vm.exec_single_op_for_jit(fi, pos - 1, |_, _, _| true);
+                    return SlowOpResult { next_ip, status };
+                }
+            }
+            if pos == end {
+                #[cfg(test)]
+                super::TEST_SEND_RUNS.set(super::TEST_SEND_RUNS.get() + 1);
+                if let Some(call) = invoke {
+                    let status = jit_do_fcall_framed(vm, fi, end, call);
+                    return SlowOpResult {
+                        next_ip: next,
+                        status,
+                    };
+                }
+                frame.ip = next as u32;
+                return SlowOpResult {
+                    next_ip: next,
+                    status: 0,
+                };
+            }
+        }
+    }
+    let (next_ip, status) = vm.exec_single_op_for_jit(fi, pos, Vm::try_jit_dispatch);
+    SlowOpResult { next_ip, status }
+}
+
 /// Complete the final positional SEND and its DO_FCALL in one bridge.
 /// A miss still owns the source. After a committed SEND, buffer growth
 /// can require an event check at the SEND before the call may run.
@@ -3802,9 +3886,29 @@ pub(crate) extern "C" fn jit_identical_longs(a: &Zval, b: &Zval) -> usize {
     }
 }
 
+/// The destination is private. Reading the source in one borrow avoids
+/// promoting each bucket to a versioned read. No entry is ever replaced.
+fn extend_union(table: &mut ZArray, source: &ZArray) {
+    source.for_each_entry(|key, value| {
+        // Avoid even a temporary release of a duplicate reference or
+        // object. Its drop can change the set of possible GC roots.
+        if matches!(
+            value,
+            Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) | Zval::Indirect(_)
+        ) {
+            if !table.contains_key(key) {
+                table.set(key.clone(), value.clone());
+            }
+        } else {
+            table.lookup_or_insert(key.clone(), crate::kernel::vec::clone_slot(value));
+        }
+    });
+}
+
 /// A miss leaves both operands intact. A committed array union can schedule
 /// work while releasing its operands, in which case resume after the ADD.
 /// The low two mask bits mark CVs and the next two mark owned temporaries.
+/// Bit 4 marks a fresh, by-value array literal on the left.
 pub(crate) unsafe extern "C" fn jit_binary_arith(
     a: *const Zval,
     b: *const Zval,
@@ -3828,9 +3932,23 @@ pub(crate) unsafe extern "C" fn jit_binary_arith(
                 unsafe { (*p).clone() }
             }
         };
-        let left = read(a, 4);
+        let mut left = read(a, 4);
         let right = read(b, 8);
-        let result = vm.binary_op(Opcode::Add, &left, &right);
+        let (Zval::Arr(x), Zval::Arr(y)) = (&mut left, &right) else {
+            unreachable!()
+        };
+        // A fresh, unshared literal has no iterator state or singleton
+        // references to separate. All other inputs use the normal table copy.
+        let result = if operands & 16 != 0
+            && let Some(table) = ArrayHandle::get_mut(x)
+        {
+            extend_union(table, y);
+            std::mem::take(&mut left)
+        } else {
+            let mut table = (**x).clone();
+            extend_union(&mut table, y);
+            Zval::arr(table)
+        };
         unsafe { out.write(result) };
         drop(left);
         drop(right);
@@ -6170,6 +6288,7 @@ pub(crate) unsafe extern "C" fn jit_prepare_closure_call_pic(
 pub(super) enum PendingReceiver {
     None,
     This,
+    Local(u32),
     Constructor(u32),
 }
 
@@ -6516,6 +6635,15 @@ unsafe fn push_materialized_frameless_frame(
                 call.called_scope = Some(receiver.ce().clone());
                 call.this = Some(receiver.clone());
                 call.implicit_this = true;
+            }
+            PendingReceiver::Local(slot) => {
+                // Only an unaliased native local is eligible. Restore the
+                // receiver before the child can run any PHP on a side exit.
+                let Zval::Obj(receiver) = &vm.frames[base].slots[slot as usize] else {
+                    unreachable!("guarded local receiver")
+                };
+                call.called_scope = Some(receiver.ce().clone());
+                call.this = Some(receiver.clone());
             }
             PendingReceiver::Constructor(slot) => {
                 // NEW has already published its result. As in op_new, the

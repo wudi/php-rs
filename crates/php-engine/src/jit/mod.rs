@@ -107,6 +107,7 @@ thread_local! {
     static TEST_METHOD_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
     static TEST_CLOSURE_TAILS: Cell<usize> = const { Cell::new(0) };
     static TEST_CLOSURE_SENDS: Cell<usize> = const { Cell::new(0) };
+    static TEST_SEND_RUNS: Cell<usize> = const { Cell::new(0) };
     static TEST_SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     static TEST_COMMITTED_ENTRIES: Cell<usize> = const { Cell::new(0) };
     static TEST_FIRST_FETCHES: Cell<usize> = const { Cell::new(0) };
@@ -3338,6 +3339,67 @@ mod tests {
             assert_eq!(f.meta.pending_outer.len(), 1, "{name}");
             assert_eq!(f.meta.pending_outer[0].literals.len(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn positional_runs_preserve_early_arguments_across_callbacks() {
+        let before = super::TEST_SEND_RUNS.get();
+        let out = eval_php(
+            r#"<?php
+            function collect($a, $b, $c, $d, $e) {
+                return "$a:$b:$c:$d:$e";
+            }
+            function send_group($a, $change, $tail) {
+                return collect($a, 2, $change($a), $a, $tail);
+            }
+            $change = function (&$a) { $a++; return 9; };
+            for ($i = 0; $i < 120; $i++) $value = send_group($i, $change, 'end');
+            echo $value;
+        "#,
+        );
+        assert_eq!(out, "119:2:9:120:end");
+        assert!(super::TEST_SEND_RUNS.get() - before > 100);
+    }
+
+    #[test]
+    fn local_receiver_survives_nested_construction_and_materialization() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+            class Item {
+                public int $n;
+                function __construct(int $n) {
+                    if ($n < 0) echo '!';
+                    $this->n = $n + 1;
+                }
+            }
+            class Sink {
+                function accept(Item $item, int $fee = 2): int {
+                    return $item->n + $fee;
+                }
+            }
+            function deliver($sink, $n) { return $sink->accept(new Item($n)); }
+            $s = new Sink;
+            for ($i = 0; $i < 180; ++$i) $v = deliver($s, $i);
+            echo $v, deliver($s, -1), deliver($s, 0);
+        "#
+            ),
+            0
+        );
+        assert_eq!(vm.take_output(), b"182!23");
+        let jit = vm.functions[b"deliver".as_slice()]
+            .op_array()
+            .unwrap()
+            .jit();
+        let state = jit.frameless_state.borrow();
+        let super::FramelessState::Compiled(f) = &*state else {
+            panic!("missing native caller");
+        };
+        assert_eq!(f.meta.pending_outer.len(), 1);
+        assert_ne!(jit.frameless_entry.get(), 0);
     }
 
     #[test]
